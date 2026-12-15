@@ -1225,6 +1225,25 @@ struct LogStreamOpts {
     follow: bool,
 }
 
+impl LogStreamOpts {
+    fn until(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, FfiError> {
+        self.until_ms
+            .map(|ms| {
+                chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
+                    FfiError::invalid_argument(format!("invalid until_ms timestamp: {ms}"))
+                })
+            })
+            .transpose()
+    }
+
+    fn log_sources(&self) -> Result<Vec<microsandbox::logs::LogSource>, FfiError> {
+        self.sources
+            .iter()
+            .map(|source| parse_log_source(source))
+            .collect()
+    }
+}
+
 #[derive(serde::Deserialize, Default)]
 struct SnapshotCreateOpts {
     name: Option<String>,
@@ -4149,17 +4168,7 @@ fn parse_log_options(opts_json: *const c_char) -> Result<LogOptions, FfiError> {
     })
 }
 
-fn parse_log_stream_options(
-    opts_json: *const c_char,
-) -> Result<
-    (
-        microsandbox::logs::LogStreamOptions,
-        Vec<microsandbox::logs::EventCategory>,
-    ),
-    FfiError,
-> {
-    use microsandbox::logs::{LogCursor, LogCursorParseError, LogStreamStart};
-
+fn parse_stream_options_json(opts_json: *const c_char) -> Result<LogStreamOpts, FfiError> {
     let raw = if opts_json.is_null() {
         "{}".to_string()
     } else {
@@ -4172,41 +4181,58 @@ fn parse_log_stream_options(
             "since_ms and from_cursor are mutually exclusive",
         ));
     }
+    Ok(opts)
+}
+
+fn parse_log_stream_options(
+    opts_json: *const c_char,
+) -> Result<microsandbox::logs::LogStreamOptions, FfiError> {
+    use microsandbox::logs::{LogCursorParseError, LogStreamStart};
+
+    let opts = parse_stream_options_json(opts_json)?;
     let start = if let Some(ms) = opts.since_ms {
         let ts = chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
             FfiError::invalid_argument(format!("invalid since_ms timestamp: {ms}"))
         })?;
         LogStreamStart::Since(ts)
     } else if let Some(token) = opts.from_cursor.as_deref() {
-        let cursor: LogCursor = token.parse().map_err(|e: LogCursorParseError| {
+        let cursor = token.parse().map_err(|e: LogCursorParseError| {
             FfiError::invalid_argument(format!("invalid from_cursor: {e}"))
         })?;
         LogStreamStart::From(cursor)
     } else {
         LogStreamStart::Beginning
     };
-    let until = opts
-        .until_ms
-        .map(|ms| {
-            chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
-                FfiError::invalid_argument(format!("invalid until_ms timestamp: {ms}"))
-            })
-        })
-        .transpose()?;
-    let sources = opts
-        .sources
-        .iter()
-        .map(|s| parse_log_source(s))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((
-        microsandbox::logs::LogStreamOptions {
-            sources,
-            start,
-            until,
-            follow: opts.follow,
-        },
-        opts.categories,
-    ))
+    let until = opts.until()?;
+    let sources = opts.log_sources()?;
+    Ok(microsandbox::logs::LogStreamOptions {
+        sources,
+        start,
+        until,
+        follow: opts.follow,
+    })
+}
+
+fn parse_event_stream_options(
+    opts_json: *const c_char,
+) -> Result<microsandbox::logs::EventStreamOptions, FfiError> {
+    use microsandbox::logs::{EventCursorParseError, EventStreamOptions, EventStreamStart};
+
+    let opts = parse_stream_options_json(opts_json)?;
+    let start = if let Some(ms) = opts.since_ms {
+        EventStreamStart::Since(chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
+            FfiError::invalid_argument(format!("invalid since_ms timestamp: {ms}"))
+        })?)
+    } else if let Some(cursor) = opts.from_cursor.as_deref() {
+        EventStreamStart::From(cursor.parse().map_err(|error: EventCursorParseError| {
+            FfiError::invalid_argument(format!("invalid from_cursor: {error}"))
+        })?)
+    } else {
+        EventStreamStart::Beginning
+    };
+    let until = opts.until()?;
+    opts.log_sources()?;
+    Ok(EventStreamOptions::new(start, until, opts.follow).categories(opts.categories))
 }
 
 fn log_entry_json(entry: microsandbox::logs::LogEntry) -> serde_json::Value {
@@ -5537,7 +5563,7 @@ pub unsafe extern "C" fn msb_sandbox_log_stream(
     buf_len: usize,
 ) -> *mut c_char {
     run_c(cancel_id, buf, buf_len, || {
-        let (opts, _) = parse_log_stream_options(opts_json)?;
+        let opts = parse_log_stream_options(opts_json)?;
         Ok(Box::pin(async move {
             let sb = get(handle)?;
             let stream = sb.log_stream(&opts).await.map_err(FfiError::from)?;
@@ -5559,7 +5585,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_log_stream(
 ) -> *mut c_char {
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?.to_owned();
-        let (opts, _) = parse_log_stream_options(opts_json)?;
+        let opts = parse_log_stream_options(opts_json)?;
         Ok(Box::pin(async move {
             let handle = sandbox_record(&name).await.map_err(FfiError::from)?;
             let stream = handle.log_stream(&opts).await.map_err(FfiError::from)?;
@@ -5579,9 +5605,7 @@ pub unsafe extern "C" fn msb_sandbox_event_stream(
     buf_len: usize,
 ) -> *mut c_char {
     run_c(cancel_id, buf, buf_len, || {
-        let (opts, categories) = parse_log_stream_options(opts_json)?;
-        let opts = microsandbox::logs::EventStreamOptions::new(opts.start, opts.until, opts.follow)
-            .categories(categories);
+        let opts = parse_event_stream_options(opts_json)?;
         Ok(Box::pin(async move {
             let sandbox = get(handle)?;
             let stream = sandbox.event_stream(&opts).await.map_err(FfiError::from)?;

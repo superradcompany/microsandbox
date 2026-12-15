@@ -28,7 +28,7 @@ use crate::engine::dns::{
     interceptor::DnsInterceptor,
     proxies::{dot::DotProxy, tcp::DnsTcpProxy},
 };
-use crate::engine::policy_event;
+use crate::engine::policy_event::POLICY_EVENTS;
 use crate::engine::tls::{proxy::TlsProxy, state::TlsState};
 use crate::icmp::relay::IcmpRelay;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
@@ -390,7 +390,7 @@ pub fn smoltcp_poll_loop(
                             if tls_state.is_some() {
                                 TcpAcceptMode::AcceptImmediately
                             } else {
-                                policy_event::connection(
+                                POLICY_EVENTS.connection(
                                     dst,
                                     Protocol::Tcp,
                                     None,
@@ -406,7 +406,7 @@ pub fn smoltcp_poll_loop(
                         // "upstream unavailable" and falls back to
                         // plain TCP/53.
                         DnsPortType::AlternativeDns => {
-                            policy_event::connection(
+                            POLICY_EVENTS.connection(
                                 dst,
                                 Protocol::Tcp,
                                 None,
@@ -432,7 +432,7 @@ pub fn smoltcp_poll_loop(
 
                             match (platform_allows, evaluation) {
                                 (false, _) => {
-                                    policy_event::connection(
+                                    POLICY_EVENTS.connection(
                                         dst,
                                         Protocol::Tcp,
                                         None,
@@ -445,7 +445,7 @@ pub fn smoltcp_poll_loop(
                                         !tls.config.intercepted_ports.contains(&dst.port())
                                     }) && !conn_tracker.has_socket_for(&src, &dst)
                                     {
-                                        policy_event::connection(dst, Protocol::Tcp, None, None);
+                                        POLICY_EVENTS.connection(dst, Protocol::Tcp, None, None);
                                     }
                                     TcpAcceptMode::WaitForUpstream
                                 }
@@ -469,7 +469,7 @@ pub fn smoltcp_poll_loop(
                                             HostnameSource::Deferred,
                                         ) =>
                                 {
-                                    policy_event::connection(
+                                    POLICY_EVENTS.connection(
                                         dst,
                                         Protocol::Tcp,
                                         None,
@@ -478,7 +478,7 @@ pub fn smoltcp_poll_loop(
                                     TcpAcceptMode::RespondWithDenial
                                 }
                                 (true, EgressEvaluation::Deny) => {
-                                    policy_event::connection(
+                                    POLICY_EVENTS.connection(
                                         dst,
                                         Protocol::Tcp,
                                         None,
@@ -888,7 +888,7 @@ fn relay_udp_frame(
         && tls.config.intercepted_ports.contains(&dst.port())
         && tls.config.block_quic_on_intercept
     {
-        policy_event::connection(dst, Protocol::Udp, None, Some("quic_blocked"));
+        POLICY_EVENTS.connection(dst, Protocol::Udp, None, Some("quic_blocked"));
         return;
     }
 
@@ -899,7 +899,7 @@ fn relay_udp_frame(
         // Alternative DNS protocols on well-known UDP ports are dropped —
         // forces fall-back to UDP/53.
         DnsPortType::AlternativeDns => {
-            policy_event::connection(dst, Protocol::Udp, None, Some("unsupported_dns_transport"));
+            POLICY_EVENTS.connection(dst, Protocol::Udp, None, Some("unsupported_dns_transport"));
             tracing::debug!(%dst, "alternative-DNS UDP port dropped; stub should fall back to UDP/53");
             return;
         }
@@ -910,22 +910,22 @@ fn relay_udp_frame(
     if platform_policy
         .is_some_and(|policy| policy.evaluate_egress(dst, Protocol::Udp, shared).is_deny())
     {
-        policy_event::connection(dst, Protocol::Udp, None, Some("platform_policy"));
+        POLICY_EVENTS.connection(dst, Protocol::Udp, None, Some("platform_policy"));
         return;
     }
 
     let decision = network_policy.evaluate_cached_egress(dst, Protocol::Udp, shared);
     if decision.action.is_deny() {
-        policy_event::connection(dst, Protocol::Udp, None, Some("egress_policy"));
+        POLICY_EVENTS.connection(dst, Protocol::Udp, None, Some("egress_policy"));
         return;
     }
     if strict && decision.allowed_by_hostname {
-        policy_event::connection(dst, Protocol::Udp, None, Some("strict_hostname_policy"));
+        POLICY_EVENTS.connection(dst, Protocol::Udp, None, Some("strict_hostname_policy"));
         tracing::debug!(%dst, "UDP egress denied by strict hostname policy");
         return;
     }
 
-    policy_event::connection(dst, Protocol::Udp, None, None);
+    POLICY_EVENTS.connection(dst, Protocol::Udp, None, None);
 
     // Resolve the host-side destination for the dial. `dst` stays unchanged so
     // reply frames are stamped with the IP the guest expects.
@@ -1066,7 +1066,7 @@ fn handle_gateway_icmp_echo(
     } else {
         tenant_denied.then_some("egress_policy")
     };
-    policy_event::connection(SocketAddr::new(reply.dst, 0), reply.protocol, None, reason);
+    POLICY_EVENTS.connection(SocketAddr::new(reply.dst, 0), reply.protocol, None, reason);
     if tenant_denied || platform_denied {
         tracing::debug!(
             dst = %reply.dst,

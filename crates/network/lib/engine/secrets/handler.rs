@@ -22,7 +22,7 @@ use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
 use crate::engine::addr::normalize_ip_addr;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
-use crate::engine::policy_event;
+use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::secrets::config::{
@@ -897,7 +897,7 @@ impl SecretsHandler {
     /// Publish accepted substitutions without carrying rewritten HTTP data.
     fn flush_observations(&self) {
         for observation in &self.pending_observations {
-            policy_event::emit(|| {
+            POLICY_EVENTS.emit(|| {
                 let mut secret = NetworkEventSecret::new(
                     observation.env_var.clone(),
                     observation.location.to_string(),
@@ -2079,7 +2079,7 @@ impl SecretsHandler {
             return;
         }
 
-        policy_event::emit(|| {
+        POLICY_EVENTS.emit(|| {
             let mut record = self.secret_event(
                 NetworkEventOutcome::Denied,
                 report.protocol,
@@ -2530,7 +2530,7 @@ impl Http2State {
 /// True when the success-observation target is enabled at `debug`. Skipping hit
 /// construction when it is off keeps the disabled path allocation-free.
 fn observations_enabled() -> bool {
-    policy_event::enabled()
+    POLICY_EVENTS.enabled()
 }
 
 /// Returns true when `name` is an allowed header field name.
@@ -2770,7 +2770,7 @@ fn validate_authority(
             ) {
                 EgressEvaluation::Allow => Ok(()),
                 EgressEvaluation::Deny | EgressEvaluation::DeferUntilHostname => {
-                    policy_event::connection(
+                    POLICY_EVENTS.connection(
                         authority_dst,
                         Protocol::Tcp,
                         Some(&hostname),

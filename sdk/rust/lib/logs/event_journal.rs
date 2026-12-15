@@ -7,12 +7,11 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures::{StreamExt, stream};
-use microsandbox_runtime::policy_journal::{self, Run, SegmentReader};
+use microsandbox_runtime::policy_journal::{Journal, Run, SegmentReader};
 
-use super::LogStreamStart;
-use super::cursor::LogCursor;
 use super::event::{EventCategory, EventSource, EventStream, EventStreamOptions, SandboxEvent};
 use super::stream::SourceItem;
+use super::{EventCursor, EventStreamStart};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -75,7 +74,7 @@ impl JournalReplay {
         let mut replay = Self::from_snapshot(home, name, sandbox_id, options, VecDeque::new());
         replay = tokio::task::spawn_blocking(move || {
             replay.refresh()?;
-            if let LogStreamStart::From(cursor) = &replay.options.start
+            if let EventStreamStart::From(cursor) = &replay.options.start
                 && let Some((boot, segment, offset)) = cursor.journal_position()
             {
                 let Some(run) = replay.runs.iter().find(|run| run.metadata.boot_id == boot) else {
@@ -172,7 +171,11 @@ impl JournalReplay {
 
     fn refresh(&mut self) -> MicrosandboxResult<()> {
         let name = self.name.as_deref().filter(|_| self.sandbox_id.is_none());
-        self.runs = policy_journal::discover(&self.home, name, self.sandbox_id)?
+        let runs = match Journal::open(&self.home)? {
+            Some(journal) => journal.discover(name, self.sandbox_id)?,
+            None => Vec::new(),
+        };
+        self.runs = runs
             .into_iter()
             .filter(|run| self.first_run_id.is_none_or(|id| id <= run.metadata.run_id))
             .collect();
@@ -263,7 +266,7 @@ impl JournalReplay {
             {
                 continue;
             }
-            let cursor = LogCursor::for_journal(&run.metadata.boot_id, segment, offset);
+            let cursor = EventCursor::for_journal(&run.metadata.boot_id, segment, offset);
             self.pending.push_back(SandboxEvent::from_record(
                 run.metadata.sandbox.clone(),
                 entry.timestamp_ms,

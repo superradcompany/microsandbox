@@ -2,7 +2,7 @@
 
 use super::{Sandbox, SandboxConfigInspection, SandboxId, SandboxStatus};
 use crate::MicrosandboxResult;
-use crate::logs::{EventStream, EventStreamOptions, event_stream};
+use crate::logs::{EventStream, EventStreamOptions};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -51,7 +51,9 @@ impl Sandbox {
             crate::context::sandbox::SandboxIdentity::Local(id) => Some(id),
             _ => None,
         };
-        event_stream(self.backend.as_ref(), &self.name, id, opts, None).await
+        self.backend
+            .sandbox_event_stream(&self.name, id, opts, None)
+            .await
     }
 
     /// Return captured launch outcomes without I/O or runtime preparation.

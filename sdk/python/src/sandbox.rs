@@ -1416,21 +1416,9 @@ impl PySandbox {
         follow: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let log_opts = crate::logs::parse_log_stream_options(
-            py,
-            None,
-            since_ms,
-            from_cursor,
-            until_ms,
-            follow,
-        )?;
-        let categories = parse_event_categories(categories.unwrap_or_default())?;
-        let opts = microsandbox::logs::EventStreamOptions::new(
-            log_opts.start,
-            log_opts.until,
-            log_opts.follow,
-        )
-        .categories(categories);
+        let opts =
+            crate::logs::parse_event_stream_options(since_ms, from_cursor, until_ms, follow)?
+                .categories(parse_event_categories(categories.unwrap_or_default())?);
         crate::runtime::future_into_py(py, async move {
             let sandbox = Self::clone_sandbox(&inner).await?;
             let stream = sandbox.event_stream(&opts).await.map_err(to_py_err)?;

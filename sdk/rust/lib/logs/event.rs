@@ -14,6 +14,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 #[cfg(all(unix, feature = "local"))]
 use microsandbox_db::entity::sandbox as sandbox_entity;
 #[cfg(all(unix, feature = "local"))]
+use microsandbox_runtime::policy_journal::Journal;
+#[cfg(all(unix, feature = "local"))]
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 
 pub use microsandbox_types::network_event::{
@@ -24,12 +26,14 @@ pub use microsandbox_types::network_event::{
 use microsandbox_types::network_event::{RECORD_PREFIX, VERSION};
 
 #[cfg(all(unix, feature = "local"))]
-use super::cursor::{CombinedEventAnchor, CombinedEventCursor};
+use super::LogStreamStart;
+#[cfg(all(unix, feature = "local"))]
+use super::event_cursor::{CombinedEventAnchor, CombinedEventCursor};
 #[cfg(all(unix, feature = "local"))]
 use super::event_journal::JournalReplay;
 #[cfg(all(unix, feature = "local"))]
 use super::stream::SourceItem;
-use super::{LogCursor, LogRegistry, LogStreamStart};
+use super::{EventCursor, LogRegistry};
 #[cfg(all(unix, feature = "local"))]
 use super::{LogEngine, LogFileConfig, LogFileFormat, LogSource, SandboxLogger};
 use crate::context::Context;
@@ -76,13 +80,25 @@ pub enum EventCategory {
 #[non_exhaustive]
 pub struct EventStreamOptions {
     /// Where to start reading policy records.
-    pub start: LogStreamStart,
+    pub start: EventStreamStart,
     /// Stop before a record on or after this timestamp.
     pub until: Option<DateTime<Utc>>,
     /// Continue delivering records as they are written.
     pub follow: bool,
     /// Only yield events in these categories. An empty list yields all recorded categories.
     pub categories: Vec<EventCategory>,
+}
+
+/// Where an event stream begins.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum EventStreamStart {
+    /// Replay from the beginning of retained history.
+    #[default]
+    Beginning,
+    /// Replay events at or after this time.
+    Since(DateTime<Utc>),
+    /// Resume after a previously delivered event.
+    From(EventCursor),
 }
 
 /// A structured event and its capture position.
@@ -99,7 +115,7 @@ pub struct SandboxEvent {
     pub timestamp_ms: i64,
     /// Resume from this position using this same sandbox's event stream.
     #[serde(serialize_with = "serialize_cursor")]
-    pub cursor: LogCursor,
+    pub cursor: EventCursor,
     /// Category-specific event data.
     #[serde(flatten)]
     pub event: SandboxEventData,
@@ -189,7 +205,7 @@ impl EventCategory {
 
 impl EventStreamOptions {
     /// Create options that start from the given position.
-    pub fn new(start: LogStreamStart, until: Option<DateTime<Utc>>, follow: bool) -> Self {
+    pub fn new(start: EventStreamStart, until: Option<DateTime<Utc>>, follow: bool) -> Self {
         Self {
             start,
             until,
@@ -205,10 +221,21 @@ impl EventStreamOptions {
     }
 
     #[cfg(all(unix, feature = "local"))]
+    fn runtime_log_start(&self) -> LogStreamStart {
+        match self.start {
+            EventStreamStart::Beginning => LogStreamStart::Beginning,
+            EventStreamStart::Since(since) => LogStreamStart::Since(since),
+            EventStreamStart::From(cursor) => LogStreamStart::From(cursor.runtime_log_cursor()),
+        }
+    }
+
+    #[cfg(all(unix, feature = "local"))]
     pub(super) fn since_ms(&self) -> Option<i64> {
         match &self.start {
-            LogStreamStart::Since(since) => Some(since.timestamp_millis()),
-            LogStreamStart::From(cursor) => cursor.combined.and_then(|combined| combined.since_ms),
+            EventStreamStart::Since(since) => Some(since.timestamp_millis()),
+            EventStreamStart::From(cursor) => {
+                cursor.combined.and_then(|combined| combined.since_ms)
+            }
             _ => None,
         }
     }
@@ -248,6 +275,266 @@ impl SandboxEvent {
     }
 }
 
+impl dyn Context {
+    pub(crate) async fn sandbox_event_stream(
+        &self,
+        name: &str,
+        sandbox_id: Option<i32>,
+        opts: &EventStreamOptions,
+        registry: Option<&LogRegistry>,
+    ) -> MicrosandboxResult<EventStream> {
+        #[cfg(all(unix, feature = "local"))]
+        if let Some(local) = self.as_local() {
+            return local.event_stream(name, sandbox_id, opts, registry).await;
+        }
+        #[cfg(not(all(unix, feature = "local")))]
+        let _ = (name, sandbox_id, opts, registry);
+
+        Err(MicrosandboxError::local_only(
+            crate::Operation::SandboxEventStream,
+        ))
+    }
+}
+
+#[cfg(all(unix, feature = "local"))]
+impl LocalContext {
+    pub(crate) async fn event_stream(
+        &self,
+        name: &str,
+        sandbox_id: Option<i32>,
+        opts: &EventStreamOptions,
+        registry: Option<&LogRegistry>,
+    ) -> MicrosandboxResult<EventStream> {
+        crate::sandbox::validate_sandbox_name(name)?;
+        let initial = match opts.start {
+            EventStreamStart::From(cursor) => cursor,
+            _ => EventCursor::default(),
+        };
+        let journal =
+            JournalReplay::open(self.config().home(), Some(name), sandbox_id, opts).await?;
+
+        let logger = SandboxLogger::for_local(self, name);
+        let log_exists = tokio::fs::try_exists(logger.log_dir()).await?;
+        let owns_log = if let Some(id) = sandbox_id.filter(|_| log_exists) {
+            let pools = self.db().await?;
+            sandbox_entity::Entity::find_by_id(id)
+                .filter(sandbox_entity::Column::Name.eq(name))
+                .select_only()
+                .column(sandbox_entity::Column::Id)
+                .into_tuple::<i32>()
+                .one(pools.read())
+                .await?
+                .is_some()
+        } else {
+            log_exists
+        };
+        if !owns_log {
+            if initial.journal.is_none() && initial.runtime.is_some() {
+                return Err(MicrosandboxError::InvalidCursor(
+                    "the runtime log for this policy event cursor was not retained".into(),
+                ));
+            }
+            if journal.is_empty() {
+                return Err(MicrosandboxError::SandboxNotFound(name.to_owned()));
+            }
+            return Ok(journal.into_stream());
+        }
+
+        combine_sources(journal, logger, opts, initial, registry).await
+    }
+
+    /// Open event replay by retained name, or across all journals in this local home.
+    #[doc(hidden)]
+    pub async fn retained_event_stream(
+        &self,
+        name: Option<&str>,
+        opts: &EventStreamOptions,
+    ) -> MicrosandboxResult<EventStream> {
+        if let Some(name) = name {
+            return self.event_stream(name, None, opts, None).await;
+        }
+
+        let journal = JournalReplay::open(self.config().home(), None, None, opts).await?;
+        Ok(journal.into_stream())
+    }
+
+    /// Replay each sandbox's retained journal and runtime logs together.
+    #[doc(hidden)]
+    pub async fn replay_all_events(
+        &self,
+        names: Vec<String>,
+        opts: &EventStreamOptions,
+    ) -> MicrosandboxResult<EventStream> {
+        if opts.follow || matches!(opts.start, EventStreamStart::From(_)) {
+            return Err(MicrosandboxError::InvalidConfig(
+                "all-sandbox replay requires a beginning or time-based start".into(),
+            ));
+        }
+        let home = self.config().home();
+        let journal_home = home.clone();
+        let runs = tokio::task::spawn_blocking(move || match Journal::open(&journal_home)? {
+            Some(journal) => journal.discover(None, None),
+            None => Ok(Vec::new()),
+        })
+        .await
+        .map_err(super::event_journal::worker_error)??;
+        let mut by_name: BTreeMap<String, VecDeque<_>> = names
+            .into_iter()
+            .map(|name| (name, VecDeque::new()))
+            .collect();
+        for run in runs {
+            by_name
+                .entry(run.metadata.sandbox.clone())
+                .or_default()
+                .push_back(run);
+        }
+        let sources = by_name
+            .into_iter()
+            .map(|(name, runs)| {
+                crate::sandbox::validate_sandbox_name(&name)?;
+                let journal = JournalReplay::from_snapshot(home.clone(), None, None, opts, runs);
+                Ok((journal, SandboxLogger::for_local(self, &name)))
+            })
+            .collect::<MicrosandboxResult<Vec<_>>>()?;
+
+        let opts = opts.clone();
+        Ok(Box::pin(
+            stream::iter(sources)
+                .then(move |(journal, logger)| {
+                    let opts = opts.clone();
+                    async move {
+                        if !tokio::fs::try_exists(logger.log_dir()).await? {
+                            return Ok(journal.into_stream());
+                        }
+                        combine_sources(journal, logger, &opts, EventCursor::default(), None).await
+                    }
+                })
+                .try_flatten(),
+        ))
+    }
+
+    /// Read older policy log records during node-wide CLI discovery.
+    #[doc(hidden)]
+    pub async fn runtime_event_stream(
+        &self,
+        name: &str,
+        opts: &EventStreamOptions,
+        registry: Option<&LogRegistry>,
+    ) -> MicrosandboxResult<EventStream> {
+        crate::sandbox::validate_sandbox_name(name)?;
+
+        let source = SandboxLogger::for_local(self, name)
+            .policy_records(opts, registry, false)
+            .await?;
+        Ok(Box::pin(
+            source.filter_map(|item| std::future::ready(item.into_entry())),
+        ))
+    }
+}
+
+#[cfg(all(unix, feature = "local"))]
+impl SandboxLogger {
+    async fn policy_records(
+        self,
+        opts: &EventStreamOptions,
+        registry: Option<&LogRegistry>,
+        include_journaled: bool,
+    ) -> MicrosandboxResult<EventSource> {
+        let name = Arc::<str>::from(self.name());
+        if !tokio::fs::try_exists(self.log_dir()).await? {
+            return Err(MicrosandboxError::SandboxNotFound(name.to_string()));
+        }
+
+        // The system stream also reads guest console output. Only the host runtime
+        // log is authoritative for policy events.
+        let sources = vec![LogSource::System];
+        let start = opts.runtime_log_start();
+        let engine = if let Some(registry) = registry.filter(|_| opts.follow) {
+            let log_dir = self.log_dir.clone();
+            let host_file_policy = self.host_file_policy.clone();
+            let registration = registry.register(self).await?;
+            LogEngine::new_registry(
+                log_dir,
+                RUNTIME_LOG,
+                sources,
+                &start,
+                opts.until,
+                registration.subscribe(),
+                host_file_policy,
+            )
+            .await?
+        } else {
+            LogEngine::new(
+                self.log_dir,
+                RUNTIME_LOG,
+                sources,
+                &start,
+                opts.until,
+                opts.follow,
+                self.host_file_policy,
+            )
+            .await?
+        };
+        let include_network =
+            opts.categories.is_empty() || opts.categories.contains(&EventCategory::Network);
+        let stream = engine.into_source().filter_map(move |entry| {
+            let name = name.clone();
+            async move {
+                let SourceItem::Entry(entry) = entry else {
+                    return Some(SourceItem::CaughtUp);
+                };
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => return Some(SourceItem::Entry(Err(error))),
+                };
+
+                let body = std::str::from_utf8(&entry.data).ok()?;
+                let payload = body.strip_prefix(RECORD_PREFIX)?;
+                if !include_network {
+                    return None;
+                }
+
+                let record: RuntimeEventRecord = match serde_json::from_str(payload) {
+                    Ok(record) => record,
+                    Err(error) => return Some(SourceItem::Entry(Err(error.into()))),
+                };
+                if record.journaled && !include_journaled {
+                    return None;
+                }
+
+                Some(SourceItem::Entry(SandboxEvent::from_record(
+                    name.to_string(),
+                    entry.timestamp.timestamp_millis(),
+                    EventCursor::for_runtime(entry.cursor.positions.first().copied()),
+                    record.event,
+                )))
+            }
+        });
+        Ok(Box::pin(stream))
+    }
+
+    async fn policy_cursor_anchor(
+        &self,
+        cursor: &EventCursor,
+    ) -> MicrosandboxResult<Option<(Option<i32>, i64)>> {
+        let Some(wanted) = cursor.runtime else {
+            return Ok(None);
+        };
+        let opts = EventStreamOptions::default();
+        let mut events = self.clone().policy_records(&opts, None, true).await?;
+        while let Some(event) = events.next().await {
+            let Some(event) = event.into_entry() else {
+                continue;
+            };
+            let event = event?;
+            if event.cursor.runtime == Some(wanted) {
+                return Ok(Some((event.run_id, event.timestamp_ms)));
+            }
+        }
+        Ok(None)
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
@@ -269,204 +556,24 @@ impl std::str::FromStr for EventCategory {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-pub(crate) async fn event_stream(
-    backend: &dyn Context,
-    name: &str,
-    sandbox_id: Option<i32>,
-    opts: &EventStreamOptions,
-    registry: Option<&LogRegistry>,
-) -> MicrosandboxResult<EventStream> {
-    #[cfg(all(unix, feature = "local"))]
-    if let Some(local) = backend.as_local() {
-        return stream_local(local, name, sandbox_id, opts, registry).await;
-    }
-    #[cfg(not(all(unix, feature = "local")))]
-    let _ = (backend, name, sandbox_id, opts, registry);
-
-    Err(MicrosandboxError::local_only(
-        crate::Operation::SandboxEventStream,
-    ))
-}
-
-/// Open event replay by retained name, or across all journals in the local home.
-#[doc(hidden)]
-pub async fn retained_event_stream(
-    backend: &dyn Context,
-    name: Option<&str>,
-    opts: &EventStreamOptions,
-) -> MicrosandboxResult<EventStream> {
-    if let Some(name) = name {
-        return event_stream(backend, name, None, opts, None).await;
-    }
-    #[cfg(all(unix, feature = "local"))]
-    if let Some(local) = backend.as_local() {
-        return Ok(JournalReplay::open(local.config().home(), None, None, opts)
-            .await?
-            .into_stream());
-    }
-    #[cfg(not(all(unix, feature = "local")))]
-    let _ = (backend, opts);
-    Err(MicrosandboxError::local_only(
-        crate::Operation::SandboxEventStream,
-    ))
-}
-
-/// Replay each sandbox's retained journal and runtime logs together.
-#[doc(hidden)]
-pub async fn replay_all_events(
-    backend: &dyn Context,
-    names: Vec<String>,
-    opts: &EventStreamOptions,
-) -> MicrosandboxResult<EventStream> {
-    #[cfg(all(unix, feature = "local"))]
-    if let Some(local) = backend.as_local() {
-        if opts.follow || matches!(opts.start, LogStreamStart::From(_)) {
-            return Err(MicrosandboxError::InvalidConfig(
-                "all-sandbox replay requires a beginning or time-based start".into(),
-            ));
-        }
-        let home = local.config().home();
-        let journal_home = home.clone();
-        let runs = tokio::task::spawn_blocking(move || {
-            microsandbox_runtime::policy_journal::discover(&journal_home, None, None)
-        })
-        .await
-        .map_err(super::event_journal::worker_error)??;
-        let mut by_name: BTreeMap<String, VecDeque<_>> = names
-            .into_iter()
-            .map(|name| (name, VecDeque::new()))
-            .collect();
-        for run in runs {
-            by_name
-                .entry(run.metadata.sandbox.clone())
-                .or_default()
-                .push_back(run);
-        }
-        let sources = by_name
-            .into_iter()
-            .map(|(name, runs)| {
-                crate::sandbox::validate_sandbox_name(&name)?;
-                let journal = JournalReplay::from_snapshot(home.clone(), None, None, opts, runs);
-                Ok((journal, SandboxLogger::for_local(local, &name)))
-            })
-            .collect::<MicrosandboxResult<Vec<_>>>()?;
-
-        let opts = opts.clone();
-        return Ok(Box::pin(
-            stream::iter(sources)
-                .then(move |(journal, logger)| {
-                    let opts = opts.clone();
-                    async move {
-                        if !tokio::fs::try_exists(logger.log_dir()).await? {
-                            return Ok(journal.into_stream());
-                        }
-                        combine_sources(journal, logger, &opts, LogCursor::empty(), None).await
-                    }
-                })
-                .try_flatten(),
-        ));
-    }
-    #[cfg(not(all(unix, feature = "local")))]
-    let _ = (backend, names, opts);
-    Err(MicrosandboxError::local_only(
-        crate::Operation::SandboxEventStream,
-    ))
-}
-
-/// Read older policy log records during node-wide CLI discovery.
-#[doc(hidden)]
-pub async fn runtime_event_stream(
-    backend: &dyn Context,
-    name: &str,
-    opts: &EventStreamOptions,
-    registry: Option<&LogRegistry>,
-) -> MicrosandboxResult<EventStream> {
-    #[cfg(all(unix, feature = "local"))]
-    if let Some(local) = backend.as_local() {
-        crate::sandbox::validate_sandbox_name(name)?;
-        return legacy_runtime_stream(SandboxLogger::for_local(local, name), opts, registry).await;
-    }
-    #[cfg(not(all(unix, feature = "local")))]
-    let _ = (backend, name, opts, registry);
-    Err(MicrosandboxError::local_only(
-        crate::Operation::SandboxEventStream,
-    ))
-}
-
-#[cfg(all(unix, feature = "local"))]
-async fn stream_local(
-    local: &LocalContext,
-    name: &str,
-    sandbox_id: Option<i32>,
-    opts: &EventStreamOptions,
-    registry: Option<&LogRegistry>,
-) -> MicrosandboxResult<EventStream> {
-    crate::sandbox::validate_sandbox_name(name)?;
-    let initial = match &opts.start {
-        LogStreamStart::From(cursor) if cursor.positions.len() > 1 => {
-            return Err(MicrosandboxError::InvalidCursor(
-                "a multi-source log cursor cannot resume a sandbox event stream".into(),
-            ));
-        }
-        LogStreamStart::From(cursor) => cursor.clone(),
-        _ => LogCursor::empty(),
-    };
-    let journal = JournalReplay::open(local.config().home(), Some(name), sandbox_id, opts).await?;
-
-    let logger = SandboxLogger::for_local(local, name);
-    let log_exists = tokio::fs::try_exists(logger.log_dir()).await?;
-    let owns_log = if let Some(id) = sandbox_id.filter(|_| log_exists) {
-        let pools = local.db().await?;
-        sandbox_entity::Entity::find_by_id(id)
-            .filter(sandbox_entity::Column::Name.eq(name))
-            .select_only()
-            .column(sandbox_entity::Column::Id)
-            .into_tuple::<i32>()
-            .one(pools.read())
-            .await?
-            .is_some()
-    } else {
-        log_exists
-    };
-    if !owns_log {
-        if initial.journal.is_none() && !initial.positions.is_empty() {
-            return Err(MicrosandboxError::InvalidCursor(
-                "the runtime log for this policy event cursor was not retained".into(),
-            ));
-        }
-        if journal.is_empty() {
-            return Err(MicrosandboxError::SandboxNotFound(name.to_owned()));
-        }
-        return Ok(journal.into_stream());
-    }
-
-    combine_sources(journal, logger, opts, initial, registry).await
-}
-
 #[cfg(all(unix, feature = "local"))]
 async fn combine_sources(
     mut journal: JournalReplay,
     logger: SandboxLogger,
     opts: &EventStreamOptions,
-    initial: LogCursor,
+    initial: EventCursor,
     registry: Option<&LogRegistry>,
 ) -> MicrosandboxResult<EventStream> {
     let since_ms = opts.since_ms();
-    let mut legacy_opts = opts.clone();
-    if initial.combined.is_some() || initial.journal.is_some() {
-        legacy_opts.start = LogStreamStart::From(LogCursor {
-            positions: initial.positions.clone(),
-            ..LogCursor::empty()
-        });
-    }
     // A single-source cursor needs a boundary in the other source. Preserve
     // that original boundary even when following delivers one source first.
     let anchor = if let Some(combined) = initial.combined {
         combined.anchor
     } else if let Some((run, timestamp)) = journal.anchor() {
         Some(CombinedEventAnchor::Journal(run, timestamp))
-    } else if !initial.positions.is_empty() && (opts.follow || !journal.is_empty()) {
-        legacy_cursor_anchor(&logger, &initial)
+    } else if initial.runtime.is_some() && (opts.follow || !journal.is_empty()) {
+        logger
+            .policy_cursor_anchor(&initial)
             .await?
             .map(|(run, timestamp)| CombinedEventAnchor::Runtime(run, timestamp))
     } else {
@@ -476,10 +583,10 @@ async fn combine_sources(
         journal.after_runtime((run, timestamp));
     }
     let log_dir = Arc::new(logger.log_dir().to_path_buf());
-    let legacy = match runtime_records(logger, &legacy_opts, registry, false).await {
+    let legacy = match logger.policy_records(opts, registry, false).await {
         Ok(stream) => stream,
         Err(MicrosandboxError::SandboxNotFound(_))
-            if initial.positions.is_empty() || initial.journal.is_some() =>
+            if initial.runtime.is_none() || initial.journal.is_some() =>
         {
             return Ok(journal.into_stream());
         }
@@ -528,10 +635,10 @@ async fn combine_sources(
                 if event.cursor.journal.is_some() {
                     cursor.journal = event.cursor.journal;
                 } else {
-                    cursor.positions.clone_from(&event.cursor.positions);
+                    cursor.runtime = event.cursor.runtime;
                 }
                 cursor.combined = Some(CombinedEventCursor { since_ms, anchor });
-                event.cursor = cursor.clone();
+                event.cursor = *cursor;
             }
             std::future::ready(Some(entry))
         },
@@ -592,132 +699,11 @@ fn merge_sources(legacy: EventSource, journal: EventSource) -> EventStream {
 }
 
 #[cfg(all(unix, feature = "local"))]
-async fn legacy_cursor_anchor(
-    logger: &SandboxLogger,
-    cursor: &LogCursor,
-) -> MicrosandboxResult<Option<(Option<i32>, i64)>> {
-    let Some(wanted) = cursor.positions.first() else {
-        return Ok(None);
-    };
-    let opts = EventStreamOptions::default();
-    let mut events = runtime_records(logger.clone(), &opts, None, true).await?;
-    while let Some(event) = events.next().await {
-        let Some(event) = event.into_entry() else {
-            continue;
-        };
-        let event = event?;
-        if event.cursor.positions.first().is_some_and(|position| {
-            position.generation == wanted.generation && position.offset == wanted.offset
-        }) {
-            return Ok(Some((event.run_id, event.timestamp_ms)));
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(all(unix, feature = "local"))]
-async fn legacy_runtime_stream(
-    logger: SandboxLogger,
-    opts: &EventStreamOptions,
-    registry: Option<&LogRegistry>,
-) -> MicrosandboxResult<EventStream> {
-    let source = runtime_records(logger, opts, registry, false).await?;
-    Ok(Box::pin(
-        source.filter_map(|item| std::future::ready(item.into_entry())),
-    ))
-}
-
-#[cfg(all(unix, feature = "local"))]
-async fn runtime_records(
-    logger: SandboxLogger,
-    opts: &EventStreamOptions,
-    registry: Option<&LogRegistry>,
-    include_journaled: bool,
-) -> MicrosandboxResult<EventSource> {
-    let name = Arc::<str>::from(logger.name());
-    if !tokio::fs::try_exists(logger.log_dir()).await? {
-        return Err(MicrosandboxError::SandboxNotFound(name.to_string()));
-    }
-
-    // The system stream also reads guest console output. Only the host runtime
-    // log is authoritative for policy events.
-    let sources = vec![LogSource::System];
-    let engine = if let Some(registry) = registry.filter(|_| opts.follow) {
-        let log_dir = logger.log_dir.clone();
-        let host_file_policy = logger.host_file_policy.clone();
-        let registration = registry.register(logger).await?;
-        LogEngine::new_registry(
-            log_dir,
-            RUNTIME_LOG,
-            sources,
-            &opts.start,
-            opts.until,
-            registration.subscribe(),
-            host_file_policy,
-        )
-        .await?
-    } else {
-        LogEngine::new(
-            logger.log_dir,
-            RUNTIME_LOG,
-            sources,
-            &opts.start,
-            opts.until,
-            opts.follow,
-            logger.host_file_policy,
-        )
-        .await?
-    };
-    let include_network =
-        opts.categories.is_empty() || opts.categories.contains(&EventCategory::Network);
-    let stream = engine.into_source().filter_map(move |entry| {
-        let name = name.clone();
-        async move {
-            let SourceItem::Entry(entry) = entry else {
-                return Some(SourceItem::CaughtUp);
-            };
-            let mut entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => return Some(SourceItem::Entry(Err(error))),
-            };
-
-            let body = std::str::from_utf8(&entry.data).ok()?;
-            let payload = body.strip_prefix(RECORD_PREFIX)?;
-            if !include_network {
-                return None;
-            }
-
-            let record: RuntimeEventRecord = match serde_json::from_str(payload) {
-                Ok(record) => record,
-                Err(error) => return Some(SourceItem::Entry(Err(error.into()))),
-            };
-            if record.journaled && !include_journaled {
-                return None;
-            }
-
-            // Event replay always reads the runtime rotation chain. The
-            // ordinary log cursor's rotation marker is unnecessary here.
-            if let Some(position) = entry.cursor.positions.first_mut() {
-                position.rotated_runtime = false;
-            }
-
-            Some(SourceItem::Entry(SandboxEvent::from_record(
-                name.to_string(),
-                entry.timestamp.timestamp_millis(),
-                entry.cursor,
-                record.event,
-            )))
-        }
-    });
-    Ok(Box::pin(stream))
-}
-
-#[cfg(all(unix, feature = "local"))]
 impl SandboxEvent {
     pub(super) fn from_record(
         sandbox: String,
         timestamp_ms: i64,
-        cursor: LogCursor,
+        cursor: EventCursor,
         record: NetworkEventRecord,
     ) -> MicrosandboxResult<Self> {
         if record.version != VERSION {
@@ -767,7 +753,7 @@ impl SandboxEvent {
 }
 
 fn serialize_cursor<S: serde::Serializer>(
-    cursor: &LogCursor,
+    cursor: &EventCursor,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.collect_str(cursor)
@@ -828,7 +814,7 @@ mod tests {
         let before = dns_event(1, &format!("before-{}", "a".repeat(48 * 1024)));
         let after = dns_event(1, &format!("after-{}", "b".repeat(48 * 1024)));
         writer.append(&before).unwrap();
-        let options = EventStreamOptions::new(LogStreamStart::Beginning, None, true);
+        let options = EventStreamOptions::new(EventStreamStart::Beginning, None, true);
         let mut events = JournalReplay::open(home.path().to_path_buf(), None, None, &options)
             .await
             .unwrap()
@@ -850,7 +836,7 @@ mod tests {
             after.destination
         );
 
-        let expired = EventStreamOptions::new(LogStreamStart::From(first.cursor), None, false);
+        let expired = EventStreamOptions::new(EventStreamStart::From(first.cursor), None, false);
         assert!(matches!(
             JournalReplay::open(home.path().to_path_buf(), Some("sbx"), None, &expired).await,
             Err(MicrosandboxError::InvalidCursor(_))
@@ -891,9 +877,9 @@ mod tests {
         .unwrap();
 
         let replay = async |options: EventStreamOptions| {
-            let initial = match &options.start {
-                LogStreamStart::From(cursor) => cursor.clone(),
-                _ => LogCursor::empty(),
+            let initial = match options.start {
+                EventStreamStart::From(cursor) => cursor,
+                _ => EventCursor::default(),
             };
             let journal =
                 JournalReplay::open(home.path().to_path_buf(), Some("sbx"), None, &options)
@@ -927,24 +913,21 @@ mod tests {
         for (index, event) in all.iter().enumerate() {
             let cursor = event.cursor.to_string().parse().unwrap();
             let resumed = replay(EventStreamOptions::new(
-                LogStreamStart::From(cursor),
+                EventStreamStart::From(cursor),
                 None,
                 false,
             ))
             .await;
             assert_eq!(names(&resumed), names(&all[index + 1..]));
         }
-        let legacy_only = LogCursor {
-            positions: all[0].cursor.positions.clone(),
-            ..LogCursor::empty()
-        };
-        let journal_only = LogCursor {
+        let legacy_only = EventCursor::for_runtime(all[0].cursor.runtime);
+        let journal_only = EventCursor {
             journal: all[1].cursor.journal,
-            ..LogCursor::empty()
+            ..EventCursor::default()
         };
         for (cursor, expected_index) in [(legacy_only, 1), (journal_only, 2)] {
             let resumed = replay(EventStreamOptions::new(
-                LogStreamStart::From(cursor),
+                EventStreamStart::From(cursor),
                 None,
                 false,
             ))
@@ -954,14 +937,14 @@ mod tests {
 
         let since = DateTime::from_timestamp_millis(all[1].timestamp_ms).unwrap();
         let filtered = replay(EventStreamOptions::new(
-            LogStreamStart::Since(since),
+            EventStreamStart::Since(since),
             None,
             false,
         ))
         .await;
         assert_eq!(names(&filtered), names(&all[1..]));
         let resumed = replay(EventStreamOptions::new(
-            LogStreamStart::From(filtered[0].cursor.to_string().parse().unwrap()),
+            EventStreamStart::From(filtered[0].cursor.to_string().parse().unwrap()),
             None,
             false,
         ))
@@ -1025,8 +1008,9 @@ mod tests {
         }
         let destination =
             |event: &SandboxEvent| event.json_details().unwrap()["destination"].clone();
-        let follow = EventStreamOptions::new(LogStreamStart::Beginning, None, true);
-        let mut events = stream_local(&local, "sbx", None, &follow, None)
+        let follow = EventStreamOptions::new(EventStreamStart::Beginning, None, true);
+        let mut events = local
+            .event_stream("sbx", None, &follow, None)
             .await
             .unwrap();
         for name in [
@@ -1052,22 +1036,23 @@ mod tests {
             "live-journal.example"
         );
 
-        let filter = EventStreamOptions::new(LogStreamStart::Since(since), None, false);
-        let mut filtered = stream_local(&local, "sbx", None, &filter, None)
+        let filter = EventStreamOptions::new(EventStreamStart::Since(since), None, false);
+        let mut filtered = local
+            .event_stream("sbx", None, &filter, None)
             .await
             .unwrap();
         let first = next_event(&mut filtered).await;
         assert_eq!(destination(&first), "fallback.example");
-        let start = LogStreamStart::From(first.cursor.to_string().parse().unwrap());
-        let mut resumed = stream_local(
-            &local,
-            "sbx",
-            None,
-            &EventStreamOptions::new(start, None, false),
-            None,
-        )
-        .await
-        .unwrap();
+        let start = EventStreamStart::From(first.cursor.to_string().parse().unwrap());
+        let mut resumed = local
+            .event_stream(
+                "sbx",
+                None,
+                &EventStreamOptions::new(start, None, false),
+                None,
+            )
+            .await
+            .unwrap();
         let expected = filtered
             .map(|event| destination(&event.unwrap()))
             .collect::<Vec<_>>()
@@ -1080,31 +1065,28 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 4);
 
-        let old_cursor = LogCursor {
-            positions: first.cursor.positions,
-            ..LogCursor::empty()
-        };
-        let mut since_runtime = stream_local(
-            &local,
-            "sbx",
-            None,
-            &EventStreamOptions::new(LogStreamStart::From(old_cursor), None, false),
-            None,
-        )
-        .await
-        .unwrap();
+        let old_cursor = EventCursor::for_runtime(first.cursor.runtime);
+        let mut since_runtime = local
+            .event_stream(
+                "sbx",
+                None,
+                &EventStreamOptions::new(EventStreamStart::From(old_cursor), None, false),
+                None,
+            )
+            .await
+            .unwrap();
         let second = next_event(&mut since_runtime).await;
         assert_eq!(destination(&second), "second-fallback.example");
-        let start = LogStreamStart::From(second.cursor.to_string().parse().unwrap());
-        let resumed = stream_local(
-            &local,
-            "sbx",
-            None,
-            &EventStreamOptions::new(start, None, false),
-            None,
-        )
-        .await
-        .unwrap();
+        let start = EventStreamStart::From(second.cursor.to_string().parse().unwrap());
+        let resumed = local
+            .event_stream(
+                "sbx",
+                None,
+                &EventStreamOptions::new(start, None, false),
+                None,
+            )
+            .await
+            .unwrap();
         let events = resumed
             .map(|event| destination(&event.unwrap()))
             .collect::<Vec<_>>()
@@ -1164,7 +1146,8 @@ mod tests {
             .append(&dns_event(1, "second-journal.example"))
             .unwrap();
         drop(writer);
-        let mut events = stream_local(&local, "sbx", Some(1), &EventStreamOptions::default(), None)
+        let mut events = local
+            .event_stream("sbx", Some(1), &EventStreamOptions::default(), None)
             .await
             .unwrap();
         let runtime_cursor = events.next().await.unwrap().unwrap().cursor;
@@ -1183,22 +1166,20 @@ mod tests {
         fs::create_dir_all(&log_dir).unwrap();
         fs::write(&runtime, "replacement log\n").unwrap();
 
-        let legacy = LogCursor {
-            positions: runtime_cursor.positions.clone(),
-            ..LogCursor::empty()
-        };
+        let legacy = EventCursor::for_runtime(runtime_cursor.runtime);
         for cursor in [legacy, runtime_cursor] {
-            let start = LogStreamStart::From(cursor.to_string().parse().unwrap());
+            let start = EventStreamStart::From(cursor.to_string().parse().unwrap());
             let opts = EventStreamOptions::new(start, None, false);
             assert!(matches!(
-                stream_local(&local, "sbx", Some(1), &opts, None).await,
+                local.event_stream("sbx", Some(1), &opts, None).await,
                 Err(MicrosandboxError::InvalidCursor(_)),
             ));
         }
 
-        let start = LogStreamStart::From(journal_cursor.to_string().parse().unwrap());
+        let start = EventStreamStart::From(journal_cursor.to_string().parse().unwrap());
         let opts = EventStreamOptions::new(start, None, false);
-        let mut replay = stream_local(&local, "sbx", Some(1), &opts, None)
+        let mut replay = local
+            .event_stream("sbx", Some(1), &opts, None)
             .await
             .unwrap();
         let event = replay.next().await.unwrap().unwrap();
@@ -1231,8 +1212,9 @@ mod tests {
             Some(EventRetention::default()),
         )
         .unwrap();
-        let follow = EventStreamOptions::new(LogStreamStart::Beginning, None, true);
-        let mut events = stream_local(&local, "sbx", None, &follow, None)
+        let follow = EventStreamOptions::new(EventStreamStart::Beginning, None, true);
+        let mut events = local
+            .event_stream("sbx", None, &follow, None)
             .await
             .unwrap();
 
@@ -1262,11 +1244,9 @@ mod tests {
             "later-fallback.example"
         );
 
-        let start = LogStreamStart::From(first.cursor.to_string().parse().unwrap());
+        let start = EventStreamStart::From(first.cursor.to_string().parse().unwrap());
         let opts = EventStreamOptions::new(start, None, false);
-        let mut resumed = stream_local(&local, "sbx", None, &opts, None)
-            .await
-            .unwrap();
+        let mut resumed = local.event_stream("sbx", None, &opts, None).await.unwrap();
         let event = resumed.next().await.unwrap().unwrap();
         assert_eq!(
             event.json_details().unwrap()["destination"],
@@ -1275,19 +1255,17 @@ mod tests {
         assert!(event.timestamp_ms < first.timestamp_ms);
         assert!(resumed.next().await.is_none());
 
-        let journal_only = LogCursor {
+        let journal_only = EventCursor {
             journal: event.cursor.journal,
-            ..LogCursor::empty()
+            ..EventCursor::default()
         };
-        let cursor: LogCursor = journal_only.to_string().parse().unwrap();
-        let ordinary = super::super::LogStreamOptions {
-            start: LogStreamStart::From(cursor.clone()),
-            ..Default::default()
-        };
-        assert!(matches!(
-            super::super::log_stream_local(&local, "sbx", &ordinary).await,
-            Err(MicrosandboxError::InvalidCursor(_)),
-        ));
+        let cursor: EventCursor = journal_only.to_string().parse().unwrap();
+        assert!(
+            journal_only
+                .to_string()
+                .parse::<super::super::LogCursor>()
+                .is_err()
+        );
 
         let matching_time = DateTime::from_timestamp_millis(event.timestamp_ms)
             .unwrap()
@@ -1301,10 +1279,8 @@ mod tests {
             ),
         )
         .unwrap();
-        let opts = EventStreamOptions::new(LogStreamStart::From(cursor), None, false);
-        let mut resumed = stream_local(&local, "sbx", None, &opts, None)
-            .await
-            .unwrap();
+        let opts = EventStreamOptions::new(EventStreamStart::From(cursor), None, false);
+        let mut resumed = local.event_stream("sbx", None, &opts, None).await.unwrap();
         let fallback = resumed.next().await.unwrap().unwrap();
         assert_eq!(
             fallback.json_details().unwrap()["destination"],
@@ -1352,17 +1328,12 @@ mod tests {
             .unwrap();
         let mut ordinary = std::pin::pin!(ordinary);
         let entry = ordinary.next().await.unwrap().unwrap();
-        let ordinary_cursor = entry.cursor.to_string().parse().unwrap();
-        let wrong_start =
-            EventStreamOptions::new(LogStreamStart::From(ordinary_cursor), None, false);
         assert!(matches!(
-            stream_local(&local, "sbx", None, &wrong_start, None).await,
-            Err(MicrosandboxError::InvalidCursor(_)),
+            entry.cursor.to_string().parse::<EventCursor>(),
+            Err(super::super::EventCursorParseError::MultipleLogPositions),
         ));
 
-        let mut first = stream_local(&local, "sbx", None, &opts, None)
-            .await
-            .unwrap();
+        let mut first = local.event_stream("sbx", None, &opts, None).await.unwrap();
         let event = first.next().await.unwrap().unwrap();
         assert_exported(&event, dns);
         assert!(first.next().await.is_none());
@@ -1370,22 +1341,21 @@ mod tests {
         fs::rename(&runtime_log, log_dir.join("runtime.log.1")).unwrap();
         fs::write(&runtime_log, secret_line + &connection_line).unwrap();
 
-        let follow = EventStreamOptions::new(LogStreamStart::Beginning, None, true);
-        let mut rotated = stream_local(&local, "sbx", None, &follow, None)
+        let follow = EventStreamOptions::new(EventStreamStart::Beginning, None, true);
+        let mut rotated = local
+            .event_stream("sbx", None, &follow, None)
             .await
             .unwrap();
         let rotated = rotated.next().await.unwrap().unwrap();
         assert_exported(&rotated, dns);
         assert_eq!(
-            rotated.cursor.to_string().parse::<LogCursor>().unwrap(),
+            rotated.cursor.to_string().parse::<EventCursor>().unwrap(),
             rotated.cursor
         );
 
         let cursor = event.cursor.to_string().parse().unwrap();
-        let opts = EventStreamOptions::new(LogStreamStart::From(cursor), None, true);
-        let mut live = stream_local(&local, "sbx", None, &opts, None)
-            .await
-            .unwrap();
+        let opts = EventStreamOptions::new(EventStreamStart::From(cursor), None, true);
+        let mut live = local.event_stream("sbx", None, &opts, None).await.unwrap();
         let event = tokio::time::timeout(Duration::from_secs(2), live.next())
             .await
             .unwrap()
@@ -1395,20 +1365,17 @@ mod tests {
         let event = live.next().await.unwrap().unwrap();
         assert_exported(&event, connection);
 
-        let cursor: LogCursor = event.cursor.to_string().parse().unwrap();
+        let cursor: EventCursor = event.cursor.to_string().parse().unwrap();
         assert_eq!(cursor, event.cursor);
-        let wrong_start = super::super::LogStreamOptions {
-            start: LogStreamStart::From(cursor.clone()),
-            ..ordinary_opts
-        };
-        assert!(matches!(
-            super::super::log_stream_local(&local, "sbx", &wrong_start).await,
-            Err(MicrosandboxError::InvalidCursor(_)),
-        ));
-        let opts = EventStreamOptions::new(LogStreamStart::From(cursor), None, false);
-        let mut exhausted = stream_local(&local, "sbx", None, &opts, None)
-            .await
-            .unwrap();
+        assert!(
+            event
+                .cursor
+                .to_string()
+                .parse::<super::super::LogCursor>()
+                .is_err()
+        );
+        let opts = EventStreamOptions::new(EventStreamStart::From(cursor), None, false);
+        let mut exhausted = local.event_stream("sbx", None, &opts, None).await.unwrap();
         assert!(exhausted.next().await.is_none());
     }
 }

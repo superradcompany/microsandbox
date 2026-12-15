@@ -593,6 +593,8 @@ Resuming from a single-source cursor carries its boundary into the other
 source, including events in the same millisecond when no offset is available.
 Followers merge retained entries before switching to live delivery
 with the same readers. The reader still accepts the single-source formats.
+The Rust SDK uses `EventCursor` and `EventStreamStart` for event replay.
+The string encoding of all three event cursor forms is unchanged.
 Previous readers reject the event prefixes. The launch
 flag, capability, and public event JSON schema stay the same.
 Network policy records can include an optional `run_id` assigned by the

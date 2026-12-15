@@ -78,9 +78,14 @@ pub struct SegmentReader {
     length: u64,
 }
 
+/// The event journal directory for a local Microsandbox home.
+pub struct Journal {
+    root: File,
+}
+
 /// The writer for a single VM run.
 pub struct Writer {
-    root: File,
+    journal: Journal,
     directory: File,
     _lease: File,
     file: Option<File>,
@@ -219,6 +224,45 @@ impl SegmentReader {
     }
 }
 
+impl Journal {
+    /// Open the event journal directory, if one has been created in this home.
+    pub fn open(home: &Path) -> io::Result<Option<Self>> {
+        match open_root(home) {
+            Ok(root) => Ok(Some(Self { root })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn lock_retention(&self) -> io::Result<retention::RetentionGuard<'_>> {
+        retention::RetentionGuard::lock(&self.root)
+    }
+
+    /// Find published run journals without consulting the sandbox catalog.
+    pub fn discover(
+        &self,
+        sandbox_name: Option<&str>,
+        sandbox_id: Option<i32>,
+    ) -> io::Result<Vec<Run>> {
+        let mut runs = Vec::new();
+        if let Some(id) = sandbox_id {
+            let sandbox = match directory(&self.root, &id.to_string(), false) {
+                Ok(sandbox) => sandbox,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(runs),
+                Err(error) => return Err(error),
+            };
+            discover_runs(&sandbox, id, sandbox_name, &mut runs)?;
+        } else {
+            visit_sandboxes(&self.root, |sandbox, id| {
+                discover_runs(sandbox, id, sandbox_name, &mut runs)
+            })?;
+        }
+        // Preserve launch order for a sandbox even when the wall clock moves backward.
+        runs.sort_unstable_by_key(|run| (run.metadata.run_id, run.metadata.started_at_ms));
+        Ok(runs)
+    }
+}
+
 impl Writer {
     /// Publish an owner-private journal before any policy events can be emitted.
     pub fn create(
@@ -233,22 +277,23 @@ impl Writer {
             return Err(invalid("invalid policy journal owner"));
         }
         let home = cap_fs::open_ambient_dir(home, cap_primitives::ambient_authority())?;
-        let root = directory(&home, DIRECTORY, true)?;
-        let _guard = retention::lock_home(&root)?;
+        let journal = Journal {
+            root: directory(&home, DIRECTORY, true)?,
+        };
+        let mut guard = journal.lock_retention()?;
         let bytes = serde_json::to_vec(&metadata)?;
         if bytes.len() as u64 > MAX_METADATA_BYTES {
             return Err(invalid("policy event metadata exceeds the size limit"));
         }
         let retention = match configured {
             Some(retention) => {
-                retention::publish_policy(&root, retention)?;
+                guard.publish_policy(retention)?;
                 retention
             }
-            None => retention::read_policy(&root)?.unwrap_or_default(),
+            None => guard.read_policy()?.unwrap_or_default(),
         };
         let segment_bytes = retention::segment_bytes(retention.max_bytes.get());
-        retention::make_room(
-            &root,
+        guard.make_room(
             retention,
             retention::Allocation::NewRun(retention::new_run_charge(
                 bytes.len() as u64,
@@ -256,7 +301,7 @@ impl Writer {
             )),
         )?;
         let sandbox_name = metadata.sandbox_id.to_string();
-        let sandbox = directory(&root, &sandbox_name, true)?;
+        let sandbox = directory(&journal.root, &sandbox_name, true)?;
 
         let run_directory = metadata.directory();
         let pending_name = format!(".pending-{}", metadata.boot_id);
@@ -283,13 +328,15 @@ impl Writer {
                 Path::new(&run_directory),
             )?;
             sandbox.sync_all()?;
-            root.sync_all()?;
+            journal.root.sync_all()?;
             // On Unix the ambient cap handle can be O_PATH. Open "." for the directory sync.
             let mut options = cap_fs::OpenOptions::new();
             options.read(true).custom_flags(libc::O_DIRECTORY);
             cap_fs::open(&home, Path::new("."), &options)?.sync_all()?;
             Ok(Self {
-                root: root.try_clone()?,
+                journal: Journal {
+                    root: journal.root.try_clone()?,
+                },
                 directory: pending.try_clone()?,
                 _lease: lease,
                 file: Some(file),
@@ -305,7 +352,7 @@ impl Writer {
         let result = publish();
         if result.is_err() {
             let _ = cap_fs::remove_dir_all(&sandbox, Path::new(&pending_name));
-            let _ = cap_fs::remove_dir(&root, Path::new(&sandbox_name));
+            let _ = cap_fs::remove_dir(&journal.root, Path::new(&sandbox_name));
         }
         result
     }
@@ -348,8 +395,8 @@ impl Writer {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        let _guard = retention::lock_home(&self.root)?;
-        let retention = retention::read_policy(&self.root)?.unwrap_or(self.retention);
+        let mut guard = self.journal.lock_retention()?;
+        let retention = guard.read_policy()?.unwrap_or(self.retention);
         if let Some(file) = &self.file {
             file.sync_data()?;
         }
@@ -366,8 +413,7 @@ impl Writer {
                 Err(error) => return Err(error),
             }
         }
-        retention::make_room(
-            &self.root,
+        guard.make_room(
             retention,
             retention::Allocation::Rotate {
                 sandbox_id: self.sandbox_id,
@@ -385,35 +431,6 @@ impl Writer {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
-
-/// Find published run journals without consulting the sandbox catalog.
-pub fn discover(
-    home: &Path,
-    sandbox_name: Option<&str>,
-    sandbox_id: Option<i32>,
-) -> io::Result<Vec<Run>> {
-    let root = match open_root(home) {
-        Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut runs = Vec::new();
-    if let Some(id) = sandbox_id {
-        let sandbox = match directory(&root, &id.to_string(), false) {
-            Ok(sandbox) => sandbox,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(runs),
-            Err(error) => return Err(error),
-        };
-        discover_runs(&sandbox, id, sandbox_name, &mut runs)?;
-    } else {
-        visit_sandboxes(&root, |sandbox, id| {
-            discover_runs(sandbox, id, sandbox_name, &mut runs)
-        })?;
-    }
-    // Preserve launch order for a sandbox even when the wall clock moves backward.
-    runs.sort_unstable_by_key(|run| (run.metadata.run_id, run.metadata.started_at_ms));
-    Ok(runs)
-}
 
 fn discover_runs(
     sandbox: &File,
@@ -661,7 +678,11 @@ mod tests {
         }
         drop(writer);
 
-        let mut runs = discover(home.path(), Some("web"), None).unwrap();
+        let mut runs = Journal::open(home.path())
+            .unwrap()
+            .unwrap()
+            .discover(Some("web"), None)
+            .unwrap();
         let run = runs.pop().unwrap();
         assert!(runs.is_empty());
         assert_eq!(
@@ -685,7 +706,7 @@ mod tests {
         symlink(outside.path(), home.path().join(DIRECTORY)).unwrap();
 
         assert!(Writer::create(home.path(), owner(), Some(EventRetention::default())).is_err());
-        assert!(discover(home.path(), None, None).is_err());
+        assert!(Journal::open(home.path()).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
@@ -742,7 +763,11 @@ mod tests {
 
         let _second = Writer::create(home.path(), owner_for(2), Some(limits)).unwrap();
         let _third = Writer::create(home.path(), owner_for(3), Some(limits)).unwrap();
-        let runs = discover(home.path(), None, None).unwrap();
+        let runs = Journal::open(home.path())
+            .unwrap()
+            .unwrap()
+            .discover(None, None)
+            .unwrap();
         let first = &runs[0];
         assert_eq!(first.segments.keys().copied().collect::<Vec<_>>(), [2, 3]);
         assert_eq!(first.metadata.labels.get("team").unwrap(), "payments");
@@ -778,7 +803,15 @@ mod tests {
             for error in results.iter().filter_map(|result| result.as_ref().err()) {
                 assert!(error.to_string().contains("has reached its"));
             }
-            assert_eq!(discover(home.path(), None, None).unwrap().len(), 2);
+            assert_eq!(
+                Journal::open(home.path())
+                    .unwrap()
+                    .unwrap()
+                    .discover(None, None)
+                    .unwrap()
+                    .len(),
+                2
+            );
         });
     }
 
@@ -799,7 +832,11 @@ mod tests {
         first.append(&event).unwrap();
         first.append(&event).unwrap();
 
-        let runs = discover(home.path(), Some("web"), None).unwrap();
+        let runs = Journal::open(home.path())
+            .unwrap()
+            .unwrap()
+            .discover(Some("web"), None)
+            .unwrap();
         assert_eq!(runs[0].segments.keys().copied().collect::<Vec<_>>(), [2]);
         assert_eq!(runs[0].read(home.path(), 2, 0).unwrap()[0].1.event, event);
         assert_eq!(runs[1].read(home.path(), 1, 0).unwrap()[0].1.event, other);
@@ -818,13 +855,21 @@ mod tests {
         let event = event();
         old.append(&event).unwrap();
         old.append(&event).unwrap();
-        let runs = discover(home.path(), None, Some(1)).unwrap();
+        let runs = Journal::open(home.path())
+            .unwrap()
+            .unwrap()
+            .discover(None, Some(1))
+            .unwrap();
         assert_eq!(runs[0].segments.keys().copied().collect::<Vec<_>>(), [1, 2]);
 
         assert!(Writer::create(home.path(), owner_for(3), Some(small)).is_err());
         assert!(Writer::create(home.path(), owner_for(4), None).is_err());
         old.append(&event).unwrap();
-        let runs = discover(home.path(), None, Some(1)).unwrap();
+        let runs = Journal::open(home.path())
+            .unwrap()
+            .unwrap()
+            .discover(None, Some(1))
+            .unwrap();
         assert_eq!(runs[0].segments.keys().copied().collect::<Vec<_>>(), [3]);
         assert_eq!(runs[0].read(home.path(), 3, 0).unwrap()[0].1.event, event);
     }
@@ -874,7 +919,11 @@ mod tests {
         record.run_id = Some(3);
         valid.append(&record).unwrap();
         valid.append(&record).unwrap();
-        let runs = discover(home.path(), None, None).unwrap();
+        let runs = Journal::open(home.path())
+            .unwrap()
+            .unwrap()
+            .discover(None, None)
+            .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].metadata.run_id, 3);
         assert_eq!(runs[0].segments.keys().copied().collect::<Vec<_>>(), [2]);

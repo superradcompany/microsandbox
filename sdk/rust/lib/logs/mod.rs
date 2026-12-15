@@ -60,6 +60,7 @@
 
 mod cursor;
 mod event;
+mod event_cursor;
 #[cfg(all(unix, feature = "local"))]
 mod event_journal;
 #[cfg(feature = "local")]
@@ -70,14 +71,12 @@ mod types;
 mod watch;
 
 pub use cursor::{LogCursor, LogCursorParseError};
-pub(crate) use event::event_stream;
 pub use event::{
-    EventCategory, EventStream, EventStreamOptions, NetworkDetails, NetworkEventDetails,
-    NetworkEventKind, NetworkEventOutcome, NetworkEventRecord, NetworkEventSecret, SandboxEvent,
-    SandboxEventData,
+    EventCategory, EventStream, EventStreamOptions, EventStreamStart, NetworkDetails,
+    NetworkEventDetails, NetworkEventKind, NetworkEventOutcome, NetworkEventRecord,
+    NetworkEventSecret, SandboxEvent, SandboxEventData,
 };
-#[doc(hidden)]
-pub use event::{replay_all_events, retained_event_stream, runtime_event_stream};
+pub use event_cursor::{EventCursor, EventCursorParseError};
 #[cfg(feature = "local")]
 pub use logger::{RegisteredSandboxLogger, SandboxLogger};
 pub use microsandbox_protocol::core::InitFailureReason;

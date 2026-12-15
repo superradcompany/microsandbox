@@ -133,11 +133,7 @@ impl NetworkEventRecord {
     }
     /// Direction spelling used in the event schema.
     pub const fn direction_name(&self) -> &'static str {
-        match self.direction {
-            Direction::Ingress => "ingress",
-            Direction::Egress => "egress",
-            Direction::Any => "any",
-        }
+        self.direction.as_str()
     }
 }
 

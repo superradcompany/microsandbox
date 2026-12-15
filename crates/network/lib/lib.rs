@@ -26,9 +26,7 @@ pub mod proxy;
 pub(crate) use engine::addr;
 #[cfg(feature = "engine")]
 #[doc(hidden)]
-pub use engine::policy_event::{
-    policy_event_capture_enabled, set_vm_process_policy_event_sink, set_vm_process_run_id,
-};
+pub use engine::policy_event::{POLICY_EVENTS, PolicyEventPublisher};
 #[cfg(feature = "engine")]
 pub use engine::{http_deny, icmp, netstack, network, ports, tcp, udp};
 pub use model::{config, dns, policy, secrets, tls};

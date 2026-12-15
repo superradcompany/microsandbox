@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use microsandbox::logs::{EventStream, EventStreamOptions, SandboxEvent};
+use microsandbox::logs::{
+    EventCursorParseError, EventStream, EventStreamOptions, EventStreamStart,
+    NetworkEventDetails as RustNetworkEventDetails, SandboxEvent, SandboxEventData,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::sync::{Mutex, watch};
@@ -104,7 +107,6 @@ pub struct JsSandboxEvent {
 }
 
 /// Details of a network policy decision.
-#[derive(serde::Deserialize)]
 #[napi(object, object_from_js = false, js_name = "NetworkEventDetails")]
 pub struct NetworkEventDetails {
     pub destination: String,
@@ -1105,20 +1107,122 @@ impl Sandbox {
         categories: Option<Vec<String>>,
     ) -> Result<JsEventStream> {
         let sandbox = self.inner.get().await.ok_or_else(consumed_error)?;
-        let opts = log_stream_options_from_js(opts).map_err(napi::Error::from_reason)?;
+        let (start, until, follow) = match opts {
+            Some(opts) => {
+                if opts.since_ms.is_some() && opts.from_cursor.is_some() {
+                    return Err(napi::Error::from_reason(
+                        "sinceMs and fromCursor are mutually exclusive",
+                    ));
+                }
+                let start = if let Some(ms) = opts.since_ms {
+                    EventStreamStart::Since(ms_to_datetime(ms).ok_or_else(|| {
+                        napi::Error::from_reason(format!("invalid sinceMs value {ms}"))
+                    })?)
+                } else if let Some(cursor) = opts.from_cursor {
+                    EventStreamStart::From(cursor.parse().map_err(
+                        |error: EventCursorParseError| {
+                            napi::Error::from_reason(format!("invalid fromCursor: {error}"))
+                        },
+                    )?)
+                } else {
+                    EventStreamStart::Beginning
+                };
+                log_stream_sources(opts.sources).map_err(napi::Error::from_reason)?;
+                (
+                    start,
+                    opts.until_ms.and_then(ms_to_datetime),
+                    opts.follow.unwrap_or(false),
+                )
+            }
+            None => (EventStreamStart::Beginning, None, false),
+        };
         let categories = categories
             .unwrap_or_default()
             .iter()
             .map(|category| category.parse())
             .collect::<microsandbox::MicrosandboxResult<Vec<_>>>()
             .map_err(to_napi_error)?;
-        let opts =
-            EventStreamOptions::new(opts.start, opts.until, opts.follow).categories(categories);
+        let opts = EventStreamOptions::new(start, until, follow).categories(categories);
         let stream = sandbox.event_stream(&opts).await.map_err(to_napi_error)?;
         Ok(JsEventStream {
             stream: Mutex::new(Some(stream)),
             closed: watch::Sender::new(false),
         })
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl TryFrom<SandboxEvent> for JsSandboxEvent {
+    type Error = napi::Error;
+
+    fn try_from(event: SandboxEvent) -> Result<Self> {
+        let category = event.category().as_str().to_owned();
+        let kind = event.kind().to_owned();
+        let outcome = event.outcome().to_owned();
+
+        let SandboxEventData::Network { event: details, .. } = event.event else {
+            return Err(napi::Error::from_reason("unsupported event category"));
+        };
+
+        Ok(Self {
+            version: u32::from(event.version),
+            category,
+            kind,
+            outcome,
+            sandbox: event.sandbox,
+            run_id: event.run_id,
+            details: details.try_into()?,
+            cursor: event.cursor.to_string(),
+            timestamp_ms: event.timestamp_ms as f64,
+        })
+    }
+}
+
+impl TryFrom<RustNetworkEventDetails> for NetworkEventDetails {
+    type Error = napi::Error;
+
+    fn try_from(event: RustNetworkEventDetails) -> Result<Self> {
+        let (common, peer, guest_dst, secret) = match event {
+            RustNetworkEventDetails::Dns(common) => (common, None, None, None),
+            RustNetworkEventDetails::Connection {
+                common,
+                peer,
+                guest_dst,
+            } => (common, peer, guest_dst, None),
+            RustNetworkEventDetails::Secret {
+                common,
+                guest_dst,
+                secret,
+            } => (common, None, guest_dst, secret),
+            _ => return Err(napi::Error::from_reason("unsupported network event kind")),
+        };
+        let mut details = Self {
+            destination: common.destination,
+            direction: common.direction.as_str().to_owned(),
+            protocol: common.protocol,
+            reason: common.reason,
+            peer: peer.map(|addr| addr.to_string()),
+            guest_dst: guest_dst.map(|addr| addr.to_string()),
+            secret_env_var: None,
+            location: None,
+            field: None,
+            method: None,
+            path: None,
+            http2_stream_id: None,
+        };
+        if let Some(secret) = secret {
+            details.secret_env_var = Some(secret.secret_env_var);
+            details.location = Some(secret.location);
+            details.field = secret.field;
+            details.method = secret.method;
+            details.path = secret.path;
+            details.http2_stream_id = secret.http2_stream_id;
+        }
+
+        Ok(details)
     }
 }
 
@@ -1252,26 +1356,6 @@ impl JsEventStream {
     }
 }
 
-impl TryFrom<SandboxEvent> for JsSandboxEvent {
-    type Error = napi::Error;
-
-    fn try_from(event: SandboxEvent) -> Result<Self> {
-        let details = serde_json::from_value(event.json_details().map_err(to_napi_error)?)
-            .map_err(|error| napi::Error::from_reason(error.to_string()))?;
-        Ok(Self {
-            version: u32::from(event.version),
-            category: event.category().as_str().to_owned(),
-            kind: event.kind().to_owned(),
-            outcome: event.outcome().to_owned(),
-            sandbox: event.sandbox,
-            run_id: event.run_id,
-            details,
-            cursor: event.cursor.to_string(),
-            timestamp_ms: event.timestamp_ms as f64,
-        })
-    }
-}
-
 /// Open a log stream against the given sandbox name and bridge it
 /// onto a JS-side mpsc channel. Shared between `Sandbox::log_stream`
 /// and `Sandbox::log_stream`.
@@ -1372,8 +1456,20 @@ pub fn log_stream_options_from_js(
     } else {
         microsandbox::logs::LogStreamStart::Beginning
     };
+    let sources = log_stream_sources(o.sources)?;
+    Ok(microsandbox::logs::LogStreamOptions {
+        sources,
+        start,
+        until: o.until_ms.and_then(ms_to_datetime),
+        follow: o.follow.unwrap_or(false),
+    })
+}
+
+fn log_stream_sources(
+    input: Option<Vec<String>>,
+) -> std::result::Result<Vec<microsandbox::logs::LogSource>, String> {
     let mut sources = Vec::new();
-    if let Some(srcs) = o.sources {
+    if let Some(srcs) = input {
         for s in srcs {
             match s.as_str() {
                 "stdout" => sources.push(microsandbox::logs::LogSource::Stdout),
@@ -1392,12 +1488,7 @@ pub fn log_stream_options_from_js(
             }
         }
     }
-    Ok(microsandbox::logs::LogStreamOptions {
-        sources,
-        start,
-        until: o.until_ms.and_then(ms_to_datetime),
-        follow: o.follow.unwrap_or(false),
-    })
+    Ok(sources)
 }
 
 fn ms_to_datetime(ms: f64) -> Option<chrono::DateTime<chrono::Utc>> {

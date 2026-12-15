@@ -39,6 +39,12 @@ struct Segment {
     bytes: u64,
 }
 
+/// Holds the exclusive home lock for every retention operation.
+pub(super) struct RetentionGuard<'a> {
+    root: &'a File,
+    _lock: File,
+}
+
 struct RunUsage {
     sandbox_id: i32,
     name: String,
@@ -202,21 +208,151 @@ impl RunUsage {
     }
 }
 
+impl<'a> RetentionGuard<'a> {
+    pub(super) fn lock(root: &'a File) -> io::Result<Self> {
+        let lock = match open_file(root, HOME_LOCK, true) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                open_file(root, HOME_LOCK, false)?
+            }
+            Err(error) => return Err(error),
+        };
+        process_lock::lock_exclusive(&lock)?;
+        Ok(Self { root, _lock: lock })
+    }
+
+    /// Read the policy established by the latest recording launch request.
+    pub(super) fn read_policy(&self) -> io::Result<Option<EventRetention>> {
+        let mut file = match open_file(self.root, HOME_POLICY, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = [0; 20];
+        file.read_exact(&mut bytes)?;
+        let seconds = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let nanos = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let max_bytes = NonZeroU64::new(u64::from_le_bytes(bytes[12..].try_into().unwrap()))
+            .filter(|_| nanos < 1_000_000_000)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid event retention policy")
+            })?;
+        Ok(Some(EventRetention {
+            max_age: Duration::new(seconds, nanos),
+            max_bytes,
+        }))
+    }
+
+    /// Publish the launcher's limits before attempting admission, even when the
+    /// reservations of already-running sandboxes leave no room for a new writer.
+    pub(super) fn publish_policy(&mut self, retention: EventRetention) -> io::Result<()> {
+        if self.read_policy()?.is_some_and(|current| {
+            current.max_age == retention.max_age && current.max_bytes == retention.max_bytes
+        }) {
+            return Ok(());
+        }
+        let pending = Path::new(PENDING_POLICY);
+        match cap_fs::remove_file(self.root, pending) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut file = open_file(self.root, PENDING_POLICY, true)?;
+        file.write_all(&retention.max_age.as_secs().to_le_bytes())?;
+        file.write_all(&retention.max_age.subsec_nanos().to_le_bytes())?;
+        file.write_all(&retention.max_bytes.get().to_le_bytes())?;
+        file.sync_all()?;
+        cap_fs::rename(self.root, pending, self.root, Path::new(HOME_POLICY))?;
+        self.root.sync_all()
+    }
+
+    /// Remove expired closed segments, then reclaim just enough additional history
+    /// for the requested allocation.
+    pub(super) fn make_room(
+        &mut self,
+        retention: EventRetention,
+        allocation: Allocation<'_>,
+    ) -> io::Result<()> {
+        let mut runs = Vec::new();
+        visit_sandboxes(self.root, |sandbox, id| {
+            for entry in cap_fs::read_base_dir(sandbox)? {
+                let entry_name = entry?.file_name();
+                let Some(name) = entry_name.to_str() else {
+                    continue;
+                };
+                if is_run_directory(name) {
+                    let rotating = matches!(&allocation, Allocation::Rotate { sandbox_id, run }
+                        if *sandbox_id == id && *run == name);
+                    runs.push(RunUsage::read(sandbox, id, name, rotating)?);
+                } else if name
+                    .strip_prefix(".pending-")
+                    .is_some_and(|boot| is_run_directory(&format!("1-{boot}")))
+                    || name
+                        .strip_prefix(EXPIRED_PREFIX)
+                        .is_some_and(is_run_directory)
+                {
+                    // Publishers and evictors hold the home lock, so these directories are abandoned.
+                    let _abandoned = directory(sandbox, name, false)?;
+                    cap_fs::remove_dir_all(sandbox, Path::new(name))?;
+                }
+            }
+            remove_empty_sandbox(self.root, id)
+        })?;
+
+        let mut total = HOME_CHARGE;
+        let mut mandatory = HOME_CHARGE;
+        let now = SystemTime::now();
+        for run in &mut runs {
+            while run.oldest_closed().is_some_and(|segment| {
+                now.duration_since(segment.modified)
+                    .is_ok_and(|age| age >= retention.max_age)
+            }) {
+                run.evict_oldest(self.root)?;
+            }
+            if run.remove_if_empty(self.root)? == 0 {
+                total = total.saturating_add(run.charge());
+            }
+            if run.protected {
+                mandatory = mandatory.saturating_add(run.charge());
+            } else if let Some(segment_bytes) = run.reservation {
+                mandatory =
+                    mandatory.saturating_add(run.base_charge + segment_reservation(segment_bytes));
+            }
+        }
+
+        let budget = retention.max_bytes.get();
+        let (required, limit, admitted) = match allocation {
+            Allocation::NewRun(required) if mandatory.saturating_add(required) <= budget => {
+                (required, budget, true)
+            }
+            Allocation::NewRun(_) => (0, budget.max(mandatory), false),
+            // After a decrease, already-admitted writers can still reuse their
+            // reservations. No new writers can join until they fit the new limit.
+            Allocation::Rotate { .. } => (0, budget.max(mandatory), true),
+        };
+
+        while total.saturating_add(required) > limit {
+            let Some(oldest) = runs
+                .iter_mut()
+                .filter(|run| run.oldest_closed().is_some())
+                .min_by_key(|run| run.oldest_closed().map(|segment| segment.modified))
+            else {
+                return Err(budget_exhausted(limit));
+            };
+            total -= oldest.evict_oldest(self.root)?;
+            total -= oldest.remove_if_empty(self.root)?;
+        }
+
+        if !admitted {
+            return Err(budget_exhausted(budget));
+        }
+        Ok(())
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
-
-pub(super) fn lock_home(root: &File) -> io::Result<File> {
-    let lock = match open_file(root, HOME_LOCK, true) {
-        Ok(lock) => lock,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            open_file(root, HOME_LOCK, false)?
-        }
-        Err(error) => return Err(error),
-    };
-    process_lock::lock_exclusive(&lock)?;
-    Ok(lock)
-}
 
 pub(super) fn segment_bytes(max_bytes: u64) -> u64 {
     (max_bytes / 4).clamp(MAX_RECORD_BYTES, SEGMENT_BYTES)
@@ -228,135 +364,6 @@ pub(super) fn segment_reservation(segment_bytes: u64) -> u64 {
 
 pub(super) fn new_run_charge(metadata_bytes: u64, segment_bytes: u64) -> u64 {
     RUN_CHARGE + metadata_bytes + segment_reservation(segment_bytes)
-}
-
-/// Read the policy established by the latest recording launch request.
-/// The caller holds the home lock.
-pub(super) fn read_policy(root: &File) -> io::Result<Option<EventRetention>> {
-    let mut file = match open_file(root, HOME_POLICY, false) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let mut bytes = [0; 20];
-    file.read_exact(&mut bytes)?;
-    let seconds = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let nanos = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    let max_bytes = NonZeroU64::new(u64::from_le_bytes(bytes[12..].try_into().unwrap()))
-        .filter(|_| nanos < 1_000_000_000)
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid event retention policy")
-        })?;
-    Ok(Some(EventRetention {
-        max_age: Duration::new(seconds, nanos),
-        max_bytes,
-    }))
-}
-
-/// Publish the launcher's limits before attempting admission, even when the
-/// reservations of already-running sandboxes leave no room for a new writer.
-pub(super) fn publish_policy(root: &File, retention: EventRetention) -> io::Result<()> {
-    if read_policy(root)?.is_some_and(|current| {
-        current.max_age == retention.max_age && current.max_bytes == retention.max_bytes
-    }) {
-        return Ok(());
-    }
-    let pending = Path::new(PENDING_POLICY);
-    match cap_fs::remove_file(root, pending) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let mut file = open_file(root, PENDING_POLICY, true)?;
-    file.write_all(&retention.max_age.as_secs().to_le_bytes())?;
-    file.write_all(&retention.max_age.subsec_nanos().to_le_bytes())?;
-    file.write_all(&retention.max_bytes.get().to_le_bytes())?;
-    file.sync_all()?;
-    cap_fs::rename(root, pending, root, Path::new(HOME_POLICY))?;
-    root.sync_all()
-}
-
-/// Remove expired closed segments, then reclaim just enough additional history
-/// for the requested allocation. The caller holds the home lock throughout.
-pub(super) fn make_room(
-    root: &File,
-    retention: EventRetention,
-    allocation: Allocation<'_>,
-) -> io::Result<()> {
-    let mut runs = Vec::new();
-    visit_sandboxes(root, |sandbox, id| {
-        for entry in cap_fs::read_base_dir(sandbox)? {
-            let entry_name = entry?.file_name();
-            let Some(name) = entry_name.to_str() else {
-                continue;
-            };
-            if is_run_directory(name) {
-                let rotating = matches!(&allocation, Allocation::Rotate { sandbox_id, run }
-                    if *sandbox_id == id && *run == name);
-                runs.push(RunUsage::read(sandbox, id, name, rotating)?);
-            } else if name
-                .strip_prefix(".pending-")
-                .is_some_and(|boot| is_run_directory(&format!("1-{boot}")))
-                || name
-                    .strip_prefix(EXPIRED_PREFIX)
-                    .is_some_and(is_run_directory)
-            {
-                // Publishers and evictors hold the home lock, so these directories are abandoned.
-                let _abandoned = directory(sandbox, name, false)?;
-                cap_fs::remove_dir_all(sandbox, Path::new(name))?;
-            }
-        }
-        remove_empty_sandbox(root, id)
-    })?;
-
-    let mut total = HOME_CHARGE;
-    let mut mandatory = HOME_CHARGE;
-    let now = SystemTime::now();
-    for run in &mut runs {
-        while run.oldest_closed().is_some_and(|segment| {
-            now.duration_since(segment.modified)
-                .is_ok_and(|age| age >= retention.max_age)
-        }) {
-            run.evict_oldest(root)?;
-        }
-        if run.remove_if_empty(root)? == 0 {
-            total = total.saturating_add(run.charge());
-        }
-        if run.protected {
-            mandatory = mandatory.saturating_add(run.charge());
-        } else if let Some(segment_bytes) = run.reservation {
-            mandatory =
-                mandatory.saturating_add(run.base_charge + segment_reservation(segment_bytes));
-        }
-    }
-
-    let budget = retention.max_bytes.get();
-    let (required, limit, admitted) = match allocation {
-        Allocation::NewRun(required) if mandatory.saturating_add(required) <= budget => {
-            (required, budget, true)
-        }
-        Allocation::NewRun(_) => (0, budget.max(mandatory), false),
-        // After a decrease, already-admitted writers can still reuse their
-        // reservations. No new writers can join until they fit the new limit.
-        Allocation::Rotate { .. } => (0, budget.max(mandatory), true),
-    };
-
-    while total.saturating_add(required) > limit {
-        let Some(oldest) = runs
-            .iter_mut()
-            .filter(|run| run.oldest_closed().is_some())
-            .min_by_key(|run| run.oldest_closed().map(|segment| segment.modified))
-        else {
-            return Err(budget_exhausted(limit));
-        };
-        total -= oldest.evict_oldest(root)?;
-        total -= oldest.remove_if_empty(root)?;
-    }
-
-    if !admitted {
-        return Err(budget_exhausted(budget));
-    }
-    Ok(())
 }
 
 /// Charge an unfamiliar run's current contents without using its file formats.

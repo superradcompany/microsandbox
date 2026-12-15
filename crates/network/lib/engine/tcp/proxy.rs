@@ -22,7 +22,7 @@ use super::connection::ProxyConnectStatus;
 use super::upstream::UpstreamTcpTarget;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
-use crate::engine::policy_event;
+use crate::engine::policy_event::POLICY_EVENTS;
 use crate::engine::secrets::config::SecretsConfigExt;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
@@ -268,7 +268,7 @@ impl TcpProxy {
                             dst = %guest_dst,
                             "TCP egress denied by strict hostname policy",
                         );
-                        policy_event::connection(
+                        POLICY_EVENTS.connection(
                             guest_dst,
                             Protocol::Tcp,
                             sni.as_deref(),
@@ -281,7 +281,7 @@ impl TcpProxy {
                     require_http
                 }
                 EgressEvaluation::Deny => {
-                    policy_event::connection(
+                    POLICY_EVENTS.connection(
                         guest_dst,
                         Protocol::Tcp,
                         sni.as_deref(),
@@ -312,7 +312,7 @@ impl TcpProxy {
                     .await;
                 }
                 EgressEvaluation::DeferUntilHostname => {
-                    policy_event::connection(
+                    POLICY_EVENTS.connection(
                         guest_dst,
                         Protocol::Tcp,
                         sni.as_deref(),
@@ -369,7 +369,7 @@ impl TcpProxy {
         }
 
         if upstream.is_none() {
-            policy_event::connection(guest_dst, Protocol::Tcp, sni.as_deref(), None);
+            POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, sni.as_deref(), None);
         }
 
         // Connect upstream *before* finishing the secrets-side classification. A
@@ -809,7 +809,7 @@ async fn handle_connect_tunnel(
                 HostnameSource::Sni(expected_sni),
             )
         {
-            policy_event::connection(
+            POLICY_EVENTS.connection(
                 tunnel_dst,
                 Protocol::Tcp,
                 Some(expected_sni),
@@ -824,7 +824,7 @@ async fn handle_connect_tunnel(
             shared.proxy_wake.wake();
             return Ok(());
         }
-        policy_event::connection(
+        POLICY_EVENTS.connection(
             tunnel_dst,
             Protocol::Tcp,
             connect_req.target.expected_sni.as_deref(),

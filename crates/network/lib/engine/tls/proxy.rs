@@ -19,7 +19,7 @@ use super::sni;
 use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
-use crate::engine::policy_event;
+use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
@@ -186,7 +186,7 @@ impl TlsProxy {
                 dst = %connect_dst,
                 "TLS SNI did not match CONNECT authority",
             );
-            policy_event::connection(
+            POLICY_EVENTS.connection(
                 guest_dst,
                 Protocol::Tcp,
                 event_hostname,
@@ -213,7 +213,7 @@ impl TlsProxy {
                 dst = %guest_dst,
                 "TLS egress denied by domain policy",
             );
-            policy_event::connection(
+            POLICY_EVENTS.connection(
                 guest_dst,
                 Protocol::Tcp,
                 event_hostname,
@@ -248,7 +248,7 @@ impl TlsProxy {
                 dst = %guest_dst,
                 "TLS bypass denied by strict hostname policy",
             );
-            policy_event::connection(
+            POLICY_EVENTS.connection(
                 guest_dst,
                 Protocol::Tcp,
                 event_hostname,
@@ -259,7 +259,7 @@ impl TlsProxy {
             return Ok(());
         }
 
-        policy_event::connection(guest_dst, Protocol::Tcp, event_hostname, None);
+        POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, event_hostname, None);
 
         if should_bypass {
             tracing::debug!(sni = %sni_name, dst = %connect_dst, guest_dst = %guest_dst, "TLS bypass");

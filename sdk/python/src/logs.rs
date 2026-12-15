@@ -329,6 +329,40 @@ pub fn parse_log_stream_options(
     })
 }
 
+/// Decode the Python event stream's time and cursor options.
+pub(crate) fn parse_event_stream_options(
+    since_ms: Option<f64>,
+    from_cursor: Option<String>,
+    until_ms: Option<f64>,
+    follow: bool,
+) -> PyResult<microsandbox::logs::EventStreamOptions> {
+    use microsandbox::logs::{EventCursorParseError, EventStreamOptions, EventStreamStart};
+    use pyo3::exceptions::PyValueError;
+
+    if since_ms.is_some() && from_cursor.is_some() {
+        return Err(PyValueError::new_err(
+            "since_ms and from_cursor are mutually exclusive",
+        ));
+    }
+    let start = if let Some(ms) = since_ms {
+        EventStreamStart::Since(
+            ms_to_datetime(ms)
+                .ok_or_else(|| PyValueError::new_err(format!("invalid since_ms value {ms}")))?,
+        )
+    } else if let Some(cursor) = from_cursor {
+        EventStreamStart::From(cursor.parse().map_err(|error: EventCursorParseError| {
+            PyValueError::new_err(format!("invalid from_cursor: {error}"))
+        })?)
+    } else {
+        EventStreamStart::Beginning
+    };
+    Ok(EventStreamOptions::new(
+        start,
+        until_ms.and_then(ms_to_datetime),
+        follow,
+    ))
+}
+
 fn ms_to_datetime(ms: f64) -> Option<chrono::DateTime<chrono::Utc>> {
     let secs = (ms / 1000.0).trunc() as i64;
     let nsecs = ((ms - secs as f64 * 1000.0) * 1_000_000.0).round() as u32;

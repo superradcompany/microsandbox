@@ -7,7 +7,7 @@ use magnus::{
     Error, RArray, RClass, RHash, RModule, Ruby, Value, method, prelude::*, scan_args::scan_args,
     typed_data,
 };
-use microsandbox_core::logs::{EventCategory, EventStream, EventStreamOptions, LogStreamStart};
+use microsandbox_core::logs::{EventCategory, EventStream, EventStreamOptions, EventStreamStart};
 use tokio::sync::{Mutex, watch};
 
 use super::{
@@ -63,15 +63,15 @@ impl RubySandbox {
         }
         let start =
             if let Some(cursor) = cursor {
-                LogStreamStart::From(cursor.parse().map_err(|error| {
+                EventStreamStart::From(cursor.parse().map_err(|error| {
                     argument_error(ruby, format!("invalid from_cursor: {error}"))
                 })?)
             } else if let Some(since) = since {
-                LogStreamStart::Since(since.parse().map_err(|error| {
+                EventStreamStart::Since(since.parse().map_err(|error| {
                     argument_error(ruby, format!("invalid since timestamp: {error}"))
                 })?)
             } else {
-                LogStreamStart::Beginning
+                EventStreamStart::Beginning
             };
         let until = keyword::<String>(options, "until")?
             .map(|until| {

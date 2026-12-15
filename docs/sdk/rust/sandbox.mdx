@@ -500,7 +500,7 @@ pub async fn event_stream(&self, opts: &EventStreamOptions) -> MicrosandboxResul
 
 Read [recorded sandbox events](/sandboxes/logs#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
 
-Set `categories` to the categories to include, `start` to the beginning, a timestamp, or a prior event cursor, and `until` to an optional exclusive end time. `follow` defaults to `false`.
+Set `categories` to the categories to include and `until` to an optional exclusive end time. `follow` defaults to `false`. Use `EventStreamStart::Beginning`, `EventStreamStart::Since(timestamp)`, or `EventStreamStart::From(cursor)` with a prior `EventCursor`.
 
 Each result contains `version`, `sandbox`, optional `run_id`, `timestamp_ms`, `cursor`, and `event`. Match `SandboxEventData::Network { outcome, event }` for the typed network data. In JSON, the event exposes `category`, `kind`, `outcome`, and `details`. Drop the stream to release its watcher.
 

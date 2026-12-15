@@ -1343,6 +1343,17 @@ pub enum LogSource {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl Direction {
+    /// Return the direction's stable serialized name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Egress => "egress",
+            Self::Ingress => "ingress",
+            Self::Any => "any",
+        }
+    }
+}
+
 impl SandboxResourcesPatch {
     /// Whether this patch explicitly sets the initial vCPU count, even to its default value.
     pub fn has_cpus(&self) -> bool {

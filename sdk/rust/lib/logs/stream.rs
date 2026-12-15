@@ -302,12 +302,6 @@ impl LogEngine {
         follow: FollowMode,
         host_file_policy: HostFilePolicy,
     ) -> MicrosandboxResult<Self> {
-        if matches!(start, LogStreamStart::From(cursor) if cursor.journal.is_some() || cursor.combined.is_some())
-        {
-            return Err(MicrosandboxError::InvalidCursor(
-                "a policy journal cursor cannot resume an ordinary log stream".into(),
-            ));
-        }
         let since = match start {
             LogStreamStart::Since(t) => Some(*t),
             _ => None,
@@ -358,8 +352,6 @@ impl LogEngine {
     /// time.
     fn snapshot_cursor(&self) -> LogCursor {
         LogCursor {
-            journal: None,
-            combined: None,
             positions: self.readers.iter().map(|r| r.last_position).collect(),
         }
     }
@@ -388,8 +380,6 @@ impl LogEngine {
         for entry in &mut entries {
             positions[entry.reader_idx] = entry.position;
             entry.entry.cursor = LogCursor {
-                journal: None,
-                combined: None,
                 positions: positions.clone(),
             };
         }
@@ -1043,8 +1033,6 @@ mod tests {
             Some(1),
         )]);
         let bogus = LogCursor {
-            journal: None,
-            combined: None,
             positions: vec![FilePosition::new(u64::MAX, 0)],
         };
         let result = make_state(

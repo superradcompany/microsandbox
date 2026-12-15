@@ -16,12 +16,23 @@ use crate::policy::Protocol;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-static VM_PROCESS_RUN_ID: OnceLock<i32> = OnceLock::new();
-static VM_PROCESS_SINK: OnceLock<Box<PolicyEventSink>> = OnceLock::new();
+/// Policy-event publisher for the run owned by this runtime process.
+#[doc(hidden)]
+pub static POLICY_EVENTS: PolicyEventPublisher = PolicyEventPublisher {
+    run_id: OnceLock::new(),
+    sink: OnceLock::new(),
+};
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Publishes network decisions and optionally records them in the VM run's journal.
+#[doc(hidden)]
+pub struct PolicyEventPublisher {
+    run_id: OnceLock<i32>,
+    sink: OnceLock<Box<PolicyEventSink>>,
+}
 
 type PolicyEventSink = dyn Fn(&NetworkEventRecord) -> io::Result<()> + Send + Sync;
 
@@ -34,46 +45,43 @@ struct TracedRecord<'a> {
 }
 
 //--------------------------------------------------------------------------------------------------
-// Functions
+// Methods
 //--------------------------------------------------------------------------------------------------
 
-/// Attribute events to the single VM run owned by the runtime subprocess.
-#[doc(hidden)]
-pub fn set_vm_process_run_id(run_id: i32) {
-    let _ = VM_PROCESS_RUN_ID.set(run_id);
-}
+impl PolicyEventPublisher {
+    /// Attribute events to the single VM run owned by the runtime subprocess.
+    #[doc(hidden)]
+    pub fn set_run_id(&self, run_id: i32) {
+        let _ = self.run_id.set(run_id);
+    }
 
-/// Install the host sink before the VM starts producing policy events.
-#[doc(hidden)]
-pub fn set_vm_process_policy_event_sink(
-    sink: impl Fn(&NetworkEventRecord) -> io::Result<()> + Send + Sync + 'static,
-) {
-    let _ = VM_PROCESS_SINK.set(Box::new(sink));
-}
+    /// Install the host sink before the VM starts producing policy events.
+    #[doc(hidden)]
+    pub fn set_sink(
+        &self,
+        sink: impl Fn(&NetworkEventRecord) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        let _ = self.sink.set(Box::new(sink));
+    }
 
-/// Whether the runtime enabled the dedicated tracing target.
-#[doc(hidden)]
-pub fn policy_event_capture_enabled() -> bool {
-    enabled()
-}
+    /// Whether the current subscriber enables the policy event target.
+    pub fn enabled(&self) -> bool {
+        tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
+    }
 
-pub(crate) fn enabled() -> bool {
-    tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
-}
-
-pub(crate) fn emit(build: impl FnOnce() -> NetworkEventRecord) {
-    if enabled() {
+    pub(crate) fn emit(&self, build: impl FnOnce() -> NetworkEventRecord) {
+        if !self.enabled() {
+            return;
+        }
         let mut record = build();
-        record.run_id = VM_PROCESS_RUN_ID.get().copied();
-        let journaled = VM_PROCESS_SINK
-            .get()
-            .is_some_and(|sink| match sink(&record) {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::error!(%error, "failed to persist sandbox policy event");
-                    false
-                }
-            });
+        record.run_id = self.run_id.get().copied();
+        let journaled = self.sink.get().is_some_and(|sink| match sink(&record) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(%error, "failed to persist sandbox policy event");
+                false
+            }
+        });
         let Ok(record) = serde_json::to_string(&TracedRecord {
             record: &record,
             journaled,
@@ -82,67 +90,83 @@ pub(crate) fn emit(build: impl FnOnce() -> NetworkEventRecord) {
         };
         tracing::debug!(target: TARGET, "{record}");
     }
+
+    pub(crate) fn dns(
+        &self,
+        name: &str,
+        protocol: &'static str,
+        denied_reason: Option<&'static str>,
+    ) {
+        self.emit(|| {
+            let mut record = NetworkEventRecord::new(
+                NetworkEventKind::Dns,
+                outcome(denied_reason),
+                name.to_owned(),
+                Direction::Egress,
+                protocol,
+            );
+
+            record.reason = denied_reason.map(str::to_owned);
+            record
+        });
+    }
+
+    pub(crate) fn connection(
+        &self,
+        dst: SocketAddr,
+        protocol: Protocol,
+        hostname: Option<&str>,
+        denied_reason: Option<&'static str>,
+    ) {
+        self.emit(|| {
+            let mut record = NetworkEventRecord::new(
+                NetworkEventKind::Connection,
+                outcome(denied_reason),
+                match hostname {
+                    Some(hostname) => format!("{hostname}:{}", dst.port()),
+                    None if dst.port() == 0 => dst.ip().to_string(),
+                    None => dst.to_string(),
+                },
+                Direction::Egress,
+                protocol_name(protocol),
+            );
+
+            record.guest_dst = Some(dst);
+            record.reason = denied_reason.map(str::to_owned);
+            record
+        });
+    }
+
+    pub(crate) fn ingress(
+        &self,
+        peer: SocketAddr,
+        bind_addr: SocketAddr,
+        protocol: Protocol,
+        denied: bool,
+    ) {
+        self.emit(|| {
+            let mut record = NetworkEventRecord::new(
+                NetworkEventKind::Connection,
+                if denied {
+                    NetworkEventOutcome::Denied
+                } else {
+                    NetworkEventOutcome::Allowed
+                },
+                bind_addr.to_string(),
+                Direction::Ingress,
+                protocol_name(protocol),
+            );
+
+            record.peer = Some(peer);
+            record.reason = denied.then(|| "ingress_policy".to_owned());
+            record
+        });
+    }
 }
 
-pub(crate) fn dns(name: &str, protocol: &'static str, denied_reason: Option<&'static str>) {
-    emit(|| {
-        let mut record = NetworkEventRecord::new(
-            NetworkEventKind::Dns,
-            outcome(denied_reason),
-            name.to_owned(),
-            Direction::Egress,
-            protocol,
-        );
-
-        record.reason = denied_reason.map(str::to_owned);
-        record
-    });
-}
-
-pub(crate) fn connection(
-    dst: SocketAddr,
-    protocol: Protocol,
-    hostname: Option<&str>,
-    denied_reason: Option<&'static str>,
-) {
-    emit(|| {
-        let mut record = NetworkEventRecord::new(
-            NetworkEventKind::Connection,
-            outcome(denied_reason),
-            match hostname {
-                Some(hostname) => format!("{hostname}:{}", dst.port()),
-                None if dst.port() == 0 => dst.ip().to_string(),
-                None => dst.to_string(),
-            },
-            Direction::Egress,
-            protocol_name(protocol),
-        );
-
-        record.guest_dst = Some(dst);
-        record.reason = denied_reason.map(str::to_owned);
-        record
-    });
-}
-
-pub(crate) fn ingress(peer: SocketAddr, bind_addr: SocketAddr, protocol: Protocol, denied: bool) {
-    emit(|| {
-        let mut record = NetworkEventRecord::new(
-            NetworkEventKind::Connection,
-            if denied {
-                NetworkEventOutcome::Denied
-            } else {
-                NetworkEventOutcome::Allowed
-            },
-            bind_addr.to_string(),
-            Direction::Ingress,
-            protocol_name(protocol),
-        );
-
-        record.peer = Some(peer);
-        record.reason = denied.then(|| "ingress_policy".to_owned());
-        record
-    });
-}
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
 
 fn outcome(denied_reason: Option<&str>) -> NetworkEventOutcome {
     if denied_reason.is_some() {

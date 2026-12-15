@@ -519,7 +519,9 @@ impl SandboxRecord {
             SandboxRecordInner::Local(state) => Some(state.db_id),
             _ => None,
         };
-        crate::logs::event_stream(self.backend.as_ref(), &self.name, id, opts, registry).await
+        self.backend
+            .sandbox_event_stream(&self.name, id, opts, registry)
+            .await
     }
 
     /// Replay a filtered log snapshot, then follow new entries.

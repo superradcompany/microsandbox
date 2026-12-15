@@ -1,28 +1,41 @@
 //! The `msb sandbox events` command.
 
-use std::collections::HashMap;
-use std::io::{self, Write};
-use std::sync::Arc;
-use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+    sync::Arc,
+    time::Duration,
+};
 
+#[cfg(unix)]
 use anyhow::Context;
 use clap::Args;
+#[cfg(unix)]
 use futures::StreamExt;
+#[cfg(unix)]
 use futures::stream::{AbortHandle, Abortable, BoxStream, SelectAll};
-use microsandbox::Context as SandboxContext;
+#[cfg(unix)]
+use microsandbox::LocalContext;
+use microsandbox::logs::EventCategory;
+#[cfg(unix)]
 use microsandbox::logs::{
-    EventCategory, EventStreamOptions, LogRegistry, LogStreamStart, NetworkEventDetails,
-    SandboxEvent, SandboxEventData, replay_all_events, retained_event_stream, runtime_event_stream,
+    EventStreamOptions, EventStreamStart, LogRegistry, NetworkEventDetails, SandboxEvent,
+    SandboxEventData,
 };
+#[cfg(unix)]
 use microsandbox::sandbox::{SandboxId, SandboxRecord};
+#[cfg(unix)]
 use microsandbox::{MicrosandboxError, MicrosandboxResult};
 
+#[cfg(unix)]
 use super::{common, logs};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
 
+#[cfg(unix)]
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
 
 //--------------------------------------------------------------------------------------------------
@@ -61,12 +74,30 @@ pub struct EventsArgs {
     json: bool,
 }
 
+#[cfg(unix)]
 type NamedEvent = (Arc<FollowedSandbox>, MicrosandboxResult<SandboxEvent>);
+#[cfg(unix)]
 type EventStreams = SelectAll<BoxStream<'static, NamedEvent>>;
 
+#[cfg(unix)]
 struct FollowedSandbox {
     id: SandboxId,
     name: String,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+impl FollowedSandbox {
+    async fn was_removed(&self) -> MicrosandboxResult<bool> {
+        match common::sandbox_record(&self.name).await {
+            Ok(current) => Ok(current.id() != self.id),
+            Err(MicrosandboxError::SandboxNotFound(_)) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -74,27 +105,27 @@ struct FollowedSandbox {
 //--------------------------------------------------------------------------------------------------
 
 /// Execute the `msb sandbox events` command.
+#[cfg(unix)]
 pub async fn run(args: EventsArgs) -> anyhow::Result<()> {
-    if !cfg!(unix) {
-        anyhow::bail!("network event logs require a local Linux or macOS host");
-    }
     let backend = common::resolve_local_backend()?;
+    let local = common::local_backend_ref(&backend)?;
     let start = match &args.from_cursor {
-        Some(cursor) => LogStreamStart::From(cursor.parse()?),
+        Some(cursor) => EventStreamStart::From(cursor.parse()?),
         None => logs::parse_time_arg(args.since.as_deref())?
-            .map(LogStreamStart::Since)
+            .map(EventStreamStart::Since)
             .unwrap_or_default(),
     };
     let options = EventStreamOptions::new(start, None, args.follow)
         .categories(args.categories.iter().copied());
     let mut output = io::stdout();
-    let result = if args.follow {
+    let read = read_events(local, &args, &options, &mut output);
+    let result = if options.follow {
         tokio::select! {
-            result = follow_events(backend.as_ref(), &args, &options, &mut output) => result,
+            result = read => result,
             signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
         }
     } else {
-        replay_events(backend.as_ref(), &args, &options, &mut output).await
+        read.await
     };
     match result {
         Err(error)
@@ -108,44 +139,48 @@ pub async fn run(args: EventsArgs) -> anyhow::Result<()> {
     }
 }
 
-async fn replay_events(
-    backend: &dyn SandboxContext,
+/// Report that `msb sandbox events` is unavailable on this host.
+#[cfg(not(unix))]
+pub async fn run(_args: EventsArgs) -> anyhow::Result<()> {
+    anyhow::bail!("network event logs require a local Linux or macOS host");
+}
+
+#[cfg(unix)]
+async fn read_events(
+    local: &LocalContext,
     args: &EventsArgs,
     options: &EventStreamOptions,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
     let mut events = if let Some(name) = &args.name {
-        retained_event_stream(backend, Some(name), options).await?
+        local.retained_event_stream(Some(name), options).await?
+    } else if options.follow {
+        return follow_all_events(local, options, output, args.json).await;
     } else {
         let names = common::list_sandboxes(&[])
             .await?
             .into_iter()
             .map(|sandbox| sandbox.name().to_owned())
             .collect();
-        replay_all_events(backend, names, options).await?
+        local.replay_all_events(names, options).await?
     };
+
     while let Some(event) = events.next().await {
         write_event(output, &event?, args.json)?;
     }
+
     Ok(())
 }
 
-async fn follow_events(
-    backend: &dyn SandboxContext,
-    args: &EventsArgs,
+#[cfg(unix)]
+async fn follow_all_events(
+    local: &LocalContext,
     options: &EventStreamOptions,
     output: &mut impl Write,
+    json: bool,
 ) -> anyhow::Result<()> {
-    if let Some(name) = &args.name {
-        let mut stream = retained_event_stream(backend, Some(name), options).await?;
-        while let Some(event) = stream.next().await {
-            write_event(output, &event?, args.json)?;
-        }
-        return Ok(());
-    }
-
     let registry = LogRegistry::new()?;
-    let mut journals = retained_event_stream(backend, None, options).await?;
+    let mut journals = local.retained_event_stream(None, options).await?;
     let mut attached = HashMap::new();
     let mut streams = SelectAll::new();
     let mut discovery = tokio::time::interval(DISCOVERY_INTERVAL);
@@ -153,16 +188,16 @@ async fn follow_events(
     loop {
         tokio::select! {
             _ = discovery.tick() => {
-                refresh_streams(backend, &registry, options, &mut attached, &mut streams).await?;
+                refresh_streams(local, &registry, options, &mut attached, &mut streams).await?;
             }
             Some(event) = journals.next() => {
-                write_event(output, &event?, args.json)?;
+                write_event(output, &event?, json)?;
             }
             Some((sandbox, event)) = streams.next(), if !streams.is_empty() => {
                 let event = match event {
                     Ok(event) => event,
                     Err(MicrosandboxError::MissedRotation { .. } | MicrosandboxError::SandboxNotFound(_))
-                        if sandbox_was_removed(&sandbox).await? =>
+                        if sandbox.was_removed().await? =>
                     {
                         attached.remove(&sandbox.id);
                         continue;
@@ -171,14 +206,15 @@ async fn follow_events(
                         return Err(error).with_context(|| format!("read network events for {}", sandbox.name));
                     }
                 };
-                write_event(output, &event, args.json)?;
+                write_event(output, &event, json)?;
             }
         }
     }
 }
 
+#[cfg(unix)]
 async fn refresh_streams(
-    backend: &dyn SandboxContext,
+    local: &LocalContext,
     registry: &LogRegistry,
     options: &EventStreamOptions,
     attached: &mut HashMap<SandboxId, AbortHandle>,
@@ -202,16 +238,18 @@ async fn refresh_streams(
             continue;
         }
         // A sandbox can retain events from a prior run that used managed recording.
-        let events =
-            match runtime_event_stream(backend, sandbox.name(), options, Some(registry)).await {
-                Ok(events) => events,
-                // A starting sandbox may not have its log directory yet.
-                Err(MicrosandboxError::SandboxNotFound(_)) => continue,
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("open network events for {}", sandbox.name()));
-                }
-            };
+        let events = match local
+            .runtime_event_stream(sandbox.name(), options, Some(registry))
+            .await
+        {
+            Ok(events) => events,
+            // A starting sandbox may not have its log directory yet.
+            Err(MicrosandboxError::SandboxNotFound(_)) => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("open network events for {}", sandbox.name()));
+            }
+        };
         let followed = Arc::new(FollowedSandbox {
             id: id.clone(),
             name: sandbox.name().to_owned(),
@@ -226,14 +264,7 @@ async fn refresh_streams(
     Ok(())
 }
 
-async fn sandbox_was_removed(sandbox: &FollowedSandbox) -> MicrosandboxResult<bool> {
-    match common::sandbox_record(&sandbox.name).await {
-        Ok(current) => Ok(current.id() != sandbox.id),
-        Err(MicrosandboxError::SandboxNotFound(_)) => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
+#[cfg(unix)]
 fn write_event(output: &mut impl Write, event: &SandboxEvent, json: bool) -> anyhow::Result<()> {
     if json {
         writeln!(output, "{}", serde_json::to_string(event)?)?;
@@ -249,11 +280,7 @@ fn write_event(output: &mut impl Write, event: &SandboxEvent, json: bool) -> any
             _ => anyhow::bail!("unsupported network event kind"),
         };
         let run_id = event.run_id.map_or_else(|| "-".into(), |id| id.to_string());
-        let direction = match common.direction {
-            microsandbox_types::Direction::Ingress => "ingress",
-            microsandbox_types::Direction::Egress => "egress",
-            microsandbox_types::Direction::Any => "any",
-        };
+        let direction = common.direction.as_str();
         write!(
             output,
             "{} {} run={} {} {} {} {} {:?}",
