@@ -57,20 +57,26 @@ async fn collect_with_neighbor_probes(
         let marker = format!("stress-ready {phase} pid=");
         let pid = async {
             let mut stdout = String::new();
+            let mut stderr = String::new();
             loop {
                 match handle.recv().await {
                     Some(ExecEvent::Stdout(bytes)) => {
                         stdout.push_str(&String::from_utf8_lossy(&bytes));
-                        if stdout.ends_with('\n')
+                        if let Some((completed, _)) = stdout.rsplit_once('\n')
                             && let Some(pid) =
-                                stdout.lines().find_map(|line| line.strip_prefix(&marker))
+                                completed.lines().find_map(|line| line.strip_prefix(&marker))
                         {
                             break pid.parse::<u32>().expect("numeric stress PID");
                         }
                     }
+                    Some(ExecEvent::Stderr(bytes)) => {
+                        stderr.push_str(&String::from_utf8_lossy(&bytes));
+                    }
                     Some(ExecEvent::Started { .. }) => {}
                     event => {
-                        panic!("{phase} ended before holding stress resources: {event:?}; {stdout}")
+                        panic!(
+                            "{phase} ended before holding stress resources: {event:?}; stdout={stdout} stderr={stderr}"
+                        )
                     }
                 }
             }
