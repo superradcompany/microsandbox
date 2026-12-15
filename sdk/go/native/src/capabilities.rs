@@ -70,6 +70,12 @@ pub extern "C" fn msb_supports_fs_handle_streams() -> bool {
     true
 }
 
+/// Capability marker for directory handle reads in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_handle_dir_reads() -> bool {
+    true
+}
+
 /// Advertise enforcement of the snapshot import byte limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_snapshot_import_budget() {}

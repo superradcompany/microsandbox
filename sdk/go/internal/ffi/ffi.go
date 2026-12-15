@@ -207,6 +207,7 @@ typedef char *(*msb_fs_handle_read_owned_fn)(uint64_t cancel_id, uint64_t fs_han
 typedef char *(*msb_fs_handle_write_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, const char *data_b64, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_handle_read_stream_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_handle_write_stream_fn)(uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_read_dir_owned_fn)(uint64_t cancel_id, uint64_t fs_handle, uint32_t limit, bool has_limit, uint8_t **out, size_t *out_len);
 
 typedef char *(*msb_sandbox_metrics_stream_fn)(uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_metrics_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -429,6 +430,7 @@ struct msb_library {
     msb_fs_handle_write_fn ptr_msb_fs_handle_write;
     msb_fs_handle_read_stream_fn ptr_msb_fs_handle_read_stream;
     msb_fs_handle_write_stream_fn ptr_msb_fs_handle_write_stream;
+    msb_fs_handle_read_dir_owned_fn ptr_msb_fs_handle_read_dir_owned;
     msb_sandbox_metrics_stream_fn ptr_msb_sandbox_metrics_stream;
     msb_metrics_recv_fn ptr_msb_metrics_recv;
     msb_metrics_close_fn ptr_msb_metrics_close;
@@ -737,6 +739,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE_OPTIONAL(msb_fs_handle_write);
 	RESOLVE_OPTIONAL(msb_fs_handle_read_stream);
 	RESOLVE_OPTIONAL(msb_fs_handle_write_stream);
+	RESOLVE_OPTIONAL(msb_fs_handle_read_dir_owned);
 	RESOLVE(msb_sandbox_metrics_stream);
 	RESOLVE(msb_metrics_recv);
 	RESOLVE(msb_metrics_close);
@@ -1253,6 +1256,9 @@ bool provider_has_fs_handle_io(msb_library *library) {
 bool provider_has_fs_handle_streams(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_fs_handle_streams") != NULL;
 }
+bool provider_has_fs_handle_dir_reads(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_handle_dir_reads") != NULL;
+}
 char * provider_call_msb_fs_open_file(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, const char *opts_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_open_file ? library->ptr_msb_fs_open_file(cancel_id, handle, path, opts_json, buf, buf_len) : NULL;
 }
@@ -1276,6 +1282,9 @@ char * provider_call_msb_fs_handle_read_stream(msb_library *library, uint64_t ca
 }
 char * provider_call_msb_fs_handle_write_stream(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_handle_write_stream ? library->ptr_msb_fs_handle_write_stream(cancel_id, fs_handle, offset, len, has_len, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_read_dir_owned(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint32_t limit, bool has_limit, uint8_t **out, size_t *out_len) {
+	return library->ptr_msb_fs_handle_read_dir_owned ? library->ptr_msb_fs_handle_read_dir_owned(cancel_id, fs_handle, limit, has_limit, out, out_len) : NULL;
 }
 char * provider_call_msb_sandbox_metrics_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_metrics_stream ? library->ptr_msb_sandbox_metrics_stream(cancel_id, handle, interval_ms, buf, buf_len) : NULL;
@@ -5126,6 +5135,19 @@ func (library *Library) requireFsHandleStreams() error {
 	return nil
 }
 
+// requireFsHandleDirReads refuses directory handle reads on a native library
+// that predates the directory-read marker, before any registry or guest
+// access.
+func (library *Library) requireFsHandleDirReads() error {
+	if !bool(C.provider_has_fs_handle_dir_reads(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "filesystem directory handle reads require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
 // lengthArgs maps the Go optional length onto the FFI (has_len, len) pair. A
 // nil length means unbounded; a supplied zero is a real bound.
 func lengthArgs(length *uint64) (C.bool, C.uint64_t) {
@@ -5133,6 +5155,16 @@ func lengthArgs(length *uint64) (C.bool, C.uint64_t) {
 		return C.bool(false), C.uint64_t(0)
 	}
 	return C.bool(true), C.uint64_t(*length)
+}
+
+// dirLimitArgs maps the Go optional directory limit onto the FFI
+// (has_limit, limit) pair. A nil limit asks for the guest default; a supplied
+// zero is passed through instead of being rewritten.
+func dirLimitArgs(limit *uint32) (C.bool, C.uint32_t) {
+	if limit == nil {
+		return C.bool(false), C.uint32_t(0)
+	}
+	return C.bool(true), C.uint32_t(*limit)
 }
 
 // decodeFsStreamHandle decodes an open response {"stream_handle":u64}. The Rust
@@ -5387,6 +5419,31 @@ func (h *FsHandleHandle) WriteAt(ctx context.Context, offset uint64, data []byte
 		return C.provider_call_msb_fs_handle_write(h.lib().table, cancelID, h.handle, C.uint64_t(offset), cData, buf, bufLen)
 	})
 	return err
+}
+
+// ReadDir returns the next directory entries from an open directory handle. A
+// nil limit asks for the guest default batch size; a supplied limit, including
+// zero, is passed through to the guest. An empty result means there are no
+// more entries.
+func (h *FsHandleHandle) ReadDir(ctx context.Context, limit *uint32) ([]FsEntry, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandleDirReads(); err != nil {
+		return nil, err
+	}
+	hasLimit, limitValue := dirLimitArgs(limit)
+	payload, err := h.lib().callOwned(ctx, func(cancelID C.uint64_t, out **C.uint8_t, outLen *C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_read_dir_owned(h.lib().table, cancelID, h.handle, limitValue, hasLimit, out, outLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var entries []FsEntry
+	if err := json.Unmarshal(payload, &entries); err != nil {
+		return nil, fmt.Errorf("parse fs_handle_read_dir: %w", err)
+	}
+	return entries, nil
 }
 
 // ReadStreamAt opens a chunked read from the handle at an explicit offset,

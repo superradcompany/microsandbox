@@ -1111,6 +1111,11 @@ bool msb_supports_fs_handle_io(void);
 bool msb_supports_fs_handle_streams(void);
 
 /**
+ * Capability marker for directory handle reads in the Go bindings.
+ */
+bool msb_supports_fs_handle_dir_reads(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
@@ -1231,6 +1236,22 @@ char *msb_fs_handle_read_owned(uint64_t cancel_id,
                                bool has_len,
                                unsigned char **out_ptr,
                                uintptr_t *out_len);
+
+/**
+ * Read the next directory entries from an owned directory handle.
+ *
+ * `has_limit == false` uses the guest default batch size; any supplied limit,
+ * including zero, is passed through unchanged. Entries are serialized with
+ * their full metadata and transferred through an exact-size owned allocation,
+ * so a batch larger than the legacy fixed buffer still arrives intact. The
+ * caller must release a successful response with `msb_agent_free_bytes`.
+ */
+char *msb_fs_handle_read_dir_owned(uint64_t cancel_id,
+                                   Handle fs_handle,
+                                   uint32_t limit,
+                                   bool has_limit,
+                                   unsigned char **out_ptr,
+                                   uintptr_t *out_len);
 
 /**
  * Write bytes to an owned filesystem handle at an explicit offset.

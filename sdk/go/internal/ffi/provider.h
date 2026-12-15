@@ -170,6 +170,8 @@ char * provider_call_msb_fs_handle_write(msb_library *library, uint64_t cancel_i
 bool provider_has_fs_handle_streams(msb_library *library);
 char * provider_call_msb_fs_handle_read_stream(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_handle_write_stream(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint64_t offset, uint64_t len, bool has_len, uint8_t *buf, size_t buf_len);
+bool provider_has_fs_handle_dir_reads(msb_library *library);
+char * provider_call_msb_fs_handle_read_dir_owned(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint32_t limit, bool has_limit, uint8_t **out, size_t *out_len);
 char * provider_call_msb_agent_open_sandbox(msb_library *library, uint64_t cancel_id, const char *name, uint64_t timeout_ms, uint64_t *out_handle);
 char * provider_call_msb_agent_open_path(msb_library *library, uint64_t cancel_id, const char *path, uint64_t timeout_ms, uint64_t *out_handle);
 char * provider_call_msb_agent_request(msb_library *library, uint64_t cancel_id, uint64_t agent_handle, uint8_t flags, const uint8_t *body_ptr, size_t body_len, uint32_t *out_id, uint8_t *out_flags, uint8_t **out_body_ptr, size_t *out_body_len);

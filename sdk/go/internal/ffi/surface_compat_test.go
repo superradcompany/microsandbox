@@ -172,6 +172,14 @@ func TestFsHandleStreamsRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
 	}())
 }
 
+func TestFsHandleDirReadsRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).ReadDir(context.Background(), nil)
+		return err
+	}())
+}
+
 // The positive side: a current native library exposes every optional surface
 // marker asserted below.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
@@ -211,6 +219,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireFsHandleStreams(); err != nil {
 		t.Errorf("fs handle streams marker missing: %v", err)
+	}
+	if err := library.requireFsHandleDirReads(); err != nil {
+		t.Errorf("fs handle directory reads marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")
