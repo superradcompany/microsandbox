@@ -347,3 +347,80 @@ func TestFsSetStatRejectsEmbeddedNUL(t *testing.T) {
 		t.Fatalf("content = %q, want %q; the prefix path was modified", got, "abcdef")
 	}
 }
+
+// TestFsSetStatHandleTimesUseTheDescriptor verifies handle times still update
+// after a rename or unlink and that an omitted time comes from the open file,
+// not from a replacement at the original path.
+func TestFsSetStatHandleTimesUseTheDescriptor(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	const path = "/tmp/fs-setstat-handle-times.txt"
+	const moved = "/tmp/fs-setstat-handle-times-moved.txt"
+	if err := fs.WriteString(ctx, path, "abcdef"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	cleanupGuestPath(t, "file "+path, func() error { return fs.Remove(ctx, path) })
+	cleanupGuestPath(t, "moved file "+moved, func() error { return fs.Remove(ctx, moved) })
+
+	handle, err := fs.OpenFile(ctx, path, microsandbox.FsOpenOptions{Read: true, Write: true})
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	t.Cleanup(func() { _ = handle.Close() })
+
+	atime := time.Unix(1_600_000_000, 0)
+	mtime := time.Unix(1_600_000_100, 0)
+	if err := handle.SetStat(ctx, microsandbox.FsSetAttrs{AccessTime: &atime, ModTime: &mtime}); err != nil {
+		t.Fatalf("SetStat baseline: %v", err)
+	}
+
+	if err := fs.Rename(ctx, path, moved); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if err := fs.WriteString(ctx, path, "replacement"); err != nil {
+		t.Fatalf("Write replacement: %v", err)
+	}
+	replacementAtime := time.Unix(1_600_000_200, 0)
+	replacementMtime := time.Unix(1_600_000_300, 0)
+	if err := fs.SetStat(ctx, path, true, microsandbox.FsSetAttrs{
+		AccessTime: &replacementAtime,
+		ModTime:    &replacementMtime,
+	}); err != nil {
+		t.Fatalf("SetStat replacement: %v", err)
+	}
+
+	updatedAtime := time.Unix(1_600_000_400, 0)
+	if err := handle.SetStat(ctx, microsandbox.FsSetAttrs{AccessTime: &updatedAtime}); err != nil {
+		t.Fatalf("handle SetStat after rename: %v", err)
+	}
+	stat, err := handle.Stat(ctx)
+	if err != nil {
+		t.Fatalf("handle Stat: %v", err)
+	}
+	if !stat.AccessTime.Equal(updatedAtime) {
+		t.Errorf("access time = %v, want %v", stat.AccessTime, updatedAtime)
+	}
+	if !stat.ModTime.Equal(mtime) {
+		t.Errorf("mod time = %v, want the open file's %v, not the replacement's %v", stat.ModTime, mtime, replacementMtime)
+	}
+
+	if err := fs.Remove(ctx, path); err != nil {
+		t.Fatalf("Remove replacement: %v", err)
+	}
+	updatedMtime := time.Unix(1_600_000_500, 0)
+	if err := handle.SetStat(ctx, microsandbox.FsSetAttrs{ModTime: &updatedMtime}); err != nil {
+		t.Fatalf("handle SetStat after unlink: %v", err)
+	}
+	stat, err = handle.Stat(ctx)
+	if err != nil {
+		t.Fatalf("handle Stat after unlink: %v", err)
+	}
+	if !stat.AccessTime.Equal(updatedAtime) {
+		t.Errorf("access time = %v, want preserved %v", stat.AccessTime, updatedAtime)
+	}
+	if !stat.ModTime.Equal(updatedMtime) {
+		t.Errorf("mod time = %v, want %v", stat.ModTime, updatedMtime)
+	}
+}
