@@ -1121,6 +1121,11 @@ bool msb_supports_fs_handle_streams(void);
 bool msb_supports_fs_handle_dir_reads(void);
 
 /**
+ * Capability marker for path and handle metadata mutation in the Go bindings.
+ */
+bool msb_supports_fs_set_stat(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
@@ -1211,6 +1216,23 @@ char *msb_fs_open_dir(uint64_t cancel_id,
                       uintptr_t buf_len);
 
 /**
+ * Update metadata for a guest path.
+ *
+ * `follow_symlink` selects the final symlink itself when false and its target
+ * when true. `attrs_json` decodes the requested attributes; absent fields are
+ * left unchanged, and a null pointer requests no changes. Success writes
+ * `{"ok":true}`. Path support and rejected values are the backend's decision;
+ * the guest error is surfaced unchanged.
+ */
+char *msb_fs_set_stat(uint64_t cancel_id,
+                      Handle handle,
+                      const char *path,
+                      bool follow_symlink,
+                      const char *attrs_json,
+                      unsigned char *buf,
+                      uintptr_t buf_len);
+
+/**
  * Close an owned filesystem handle. Synchronous, not cancellable.
  *
  * The registry entry is removed even when the guest close fails, so the id
@@ -1230,6 +1252,20 @@ char *msb_fs_handle_stat(uint64_t cancel_id,
                          Handle fs_handle,
                          unsigned char *buf,
                          uintptr_t buf_len);
+
+/**
+ * Update metadata for an owned filesystem handle.
+ *
+ * `attrs_json` decodes the requested attributes; absent fields are left
+ * unchanged, and a null pointer requests no changes. The handle stays
+ * registered. Success writes `{"ok":true}` and surfaces any guest rejection
+ * unchanged.
+ */
+char *msb_fs_handle_set_stat(uint64_t cancel_id,
+                             Handle fs_handle,
+                             const char *attrs_json,
+                             unsigned char *buf,
+                             uintptr_t buf_len);
 
 /**
  * Read bytes from an owned filesystem handle at an explicit offset.
