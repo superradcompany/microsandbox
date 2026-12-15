@@ -615,6 +615,106 @@ Open a streaming writer for a file. Use this for files too large to fit in memor
   </div>
 </div>
 
+#### <span className="msb-recv">fs.</span><span className="msb-hn">OpenFile()</span>
+
+<Tooltip tip="Owned filesystem handles are local-only; remote sandboxes return ErrUnsupportedOperation."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+```go
+func (fs *SandboxFSOps) OpenFile(ctx context.Context, path string, options FsOpenOptions) (*FsHandle, error)
+```
+
+<Accordion title="Example">
+
+```go
+handle, err := fs.OpenFile(ctx, "/tmp/app.log", microsandbox.FsOpenOptions{Read: true})
+if err != nil {
+    return err
+}
+defer handle.Close()
+
+stat, err := handle.Stat(ctx)
+```
+
+</Accordion>
+
+Open a guest file and return an owned [`*FsHandle`](#fshandle). The sandbox must be a local, SDK-owned sandbox; other backends return `ErrUnsupportedOperation`.
+
+The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry until the process exits.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the open.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>options</code><a className="msb-type" href="#fsopenoptions">FsOpenOptions</a></div>
+    <div className="msb-param-desc">Open flags; see <a href="#fsopenoptions">FsOpenOptions</a>.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#fshandle">*FsHandle</a></div>
+    <div className="msb-param-desc">Owned file handle; close it when done.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">OpenDir()</span>
+
+<Tooltip tip="Owned filesystem handles are local-only; remote sandboxes return ErrUnsupportedOperation."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+```go
+func (fs *SandboxFSOps) OpenDir(ctx context.Context, path string) (*FsHandle, error)
+```
+
+<Accordion title="Example">
+
+```go
+handle, err := fs.OpenDir(ctx, "/tmp")
+if err != nil {
+    return err
+}
+defer handle.Close()
+
+stat, err := handle.Stat(ctx)
+```
+
+</Accordion>
+
+Open a guest directory and return an owned [`*FsHandle`](#fshandle). The sandbox must be a local, SDK-owned sandbox; other backends return `ErrUnsupportedOperation`.
+
+The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry until the process exits.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the open.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute directory path inside the guest.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#fshandle">*FsHandle</a></div>
+    <div className="msb-param-desc">Owned directory handle; close it when done.</div>
+  </div>
+</div>
+
 ## FsReadStream
 
 
@@ -713,6 +813,38 @@ Send the EOF marker and wait for the guest to confirm; must be called to complet
 
 `error`
 
+## FsHandle
+
+<Tooltip tip="Owned filesystem handles are local-only; remote sandboxes return ErrUnsupportedOperation."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+An owned handle to an open guest file or directory. Obtain via [`OpenFile`](#fs-openfile) or [`OpenDir`](#fs-opendir).
+
+A handle retains the run that opened it, so it stays usable after `Sandbox.Close`. There is no finalizer: call `Close` explicitly when done. A second `Close` is a no-op, and any operation after `Close` returns `ErrInvalidHandle`.
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">Close()</span>
+
+```go
+Close()
+```
+
+Release the handle; a second `Close` is a no-op
+
+<p className="msb-label">Returns</p>
+
+`error`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">Stat()</span>
+
+```go
+Stat(ctx context.Context)
+```
+
+Return metadata for the open entry; `FsStat.Path` is the path used to open the handle
+
+<p className="msb-label">Returns</p>
+
+`(*FsStat, error)`
+
 ## Types
 
 ### FsEntry
@@ -791,6 +923,47 @@ const FsEntryKindOther FsEntryKind = "other"
 ```
 
 Other entry type
+
+### FsOpenOptions
+
+Options accepted by [`OpenFile`](#fs-openfile). The zero value follows the guest's all-flags-unset behavior (normally a read-only open); set `Read` or `Write` explicitly when the intent matters. The guest is authoritative for flag combinations: every flag is passed through, and an invalid combination returns the guest error.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Read</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Open for reading</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Write</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Open for writing</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Append</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Position writes at the end of the file</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Create</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Create the file when it is missing</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Truncate</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Truncate the file after opening</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CreateNew</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Create a new file; fail when it already exists</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Permission bits applied when the file is created; ignored for an existing file. Nil uses the guest default</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>User</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Guest user (<code>user[:group]</code>) to open as. Nil uses root</div>
+  </div>
+</div>
 
 ### FsStat
 

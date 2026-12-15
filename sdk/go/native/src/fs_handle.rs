@@ -128,7 +128,7 @@ fn get_fs_handle(handle: Handle) -> Result<FsHandleEntry, FfiError> {
         .map_err(|_| FfiError::internal("fs_handle registry lock poisoned"))?
         .get(&handle)
         .cloned()
-        .ok_or_else(|| FfiError::invalid_handle(handle))
+        .ok_or_else(|| FfiError::invalid_fs_handle(handle))
 }
 
 /// Remove a handle's registry entry and take the handle out of its slot.
@@ -174,7 +174,9 @@ fn with_fs_handle<T>(
     let token = lookup_cancel_token(cancel_id)?;
     let entry = get_fs_handle(id)?;
     let slot = lock_fs_slot(&entry)?;
-    let handle = slot.as_ref().ok_or_else(|| FfiError::invalid_handle(id))?;
+    let handle = slot
+        .as_ref()
+        .ok_or_else(|| FfiError::invalid_fs_handle(id))?;
     rt().block_on(run_cancellable(token, f(handle)))
 }
 
@@ -373,10 +375,9 @@ mod tests {
 
     #[test]
     fn stale_and_closed_registry_slots_are_invalid_handles() {
-        assert_eq!(
-            expect_error(get_fs_handle(9_999_999)).kind,
-            error_kind::INVALID_HANDLE
-        );
+        let absent = expect_error(get_fs_handle(9_999_999));
+        assert_eq!(absent.kind, error_kind::INVALID_HANDLE);
+        assert_eq!(absent.message, "unknown filesystem handle: 9999999");
         fs_handle_registry()
             .write()
             .unwrap()
@@ -410,6 +411,7 @@ mod tests {
         }));
         crate::cancel_unregister(cancel);
         assert_eq!(error.kind, error_kind::INVALID_HANDLE);
+        assert_eq!(error.message, "unknown filesystem handle: 4243");
         assert!(expect_ok(take_fs_handle(4243)).is_none());
     }
 

@@ -160,6 +160,22 @@ func TestSandboxSecretPassthroughRefusesOlderNativeLibrary(t *testing.T) {
 	expectUnsupported(t, err)
 }
 
+func TestFsHandlesRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&Sandbox{}).FsOpenFile(context.Background(), "/tmp/x", FsOpenOptions{})
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := (&Sandbox{}).FsOpenDir(context.Background(), "/tmp/x")
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).Stat(context.Background())
+		return err
+	}())
+}
+
 // A current native library exposes the capability markers.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	path := os.Getenv("MSB_CURRENT_SURFACE_NATIVE")
@@ -195,6 +211,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.CheckSandboxSecretPassthrough([]string{"api.anthropic.com"}); err != nil {
 		t.Errorf("sandbox secret passthrough marker missing: %v", err)
+	}
+	if err := library.requireFsHandles(); err != nil {
+		t.Errorf("fs handles marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")
