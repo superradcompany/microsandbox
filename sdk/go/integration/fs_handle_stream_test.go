@@ -256,6 +256,58 @@ func TestFsHandleWriteStreamAtWriteCancelled(t *testing.T) {
 	}
 }
 
+// TestFsHandleWriteStreamAtBoundRejectsOutOfRangeChunks verifies that the
+// declared length caps each chunk before it reaches the guest, so a zero-length
+// or oversized write cannot change the file.
+func TestFsHandleWriteStreamAtBoundRejectsOutOfRangeChunks(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	const path = "/tmp/fs-handle-stream-bound.txt"
+	if err := fs.WriteString(ctx, path, "abcdef"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	handle, err := fs.OpenFile(ctx, path, microsandbox.FsOpenOptions{Write: true})
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	t.Cleanup(func() { _ = handle.Close() })
+
+	zero, err := handle.WriteStreamAt(ctx, 1, fsHandleLength(0))
+	if err != nil {
+		t.Fatalf("WriteStreamAt zero length: %v", err)
+	}
+	if err := zero.WriteCtx(ctx, []byte("X")); !microsandbox.IsKind(err, microsandbox.ErrInvalidArgument) {
+		_ = zero.Close(ctx)
+		t.Fatalf("WriteCtx on zero-length stream = %v, want ErrInvalidArgument", err)
+	}
+	if err := zero.Close(ctx); err != nil {
+		t.Fatalf("Close zero-length stream: %v", err)
+	}
+
+	oversized, err := handle.WriteStreamAt(ctx, 1, fsHandleLength(2))
+	if err != nil {
+		t.Fatalf("WriteStreamAt bounded: %v", err)
+	}
+	if err := oversized.WriteCtx(ctx, []byte("XYZ")); !microsandbox.IsKind(err, microsandbox.ErrInvalidArgument) {
+		_ = oversized.Close(ctx)
+		t.Fatalf("WriteCtx oversized chunk = %v, want ErrInvalidArgument", err)
+	}
+	if err := oversized.Close(ctx); err == nil {
+		t.Fatal("Close short write = nil, want a length-mismatch error")
+	}
+
+	got, err := fs.ReadString(ctx, path)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if got != "abcdef" {
+		t.Errorf("content = %q, want %q", got, "abcdef")
+	}
+}
+
 // TestFsHandleWriteStreamAtCloseCancelled cancels the finalizing close and
 // verifies the write stream is released while the filesystem handle remains
 // usable.
