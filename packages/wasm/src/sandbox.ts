@@ -431,7 +431,7 @@ async function applyGuestPatches(
 
 /**
  * Fluent builder for a `Sandbox`, matching the full `microsandbox` (`sdk/node-ts`)
- * `SandboxBuilder` surface plus additive browser/mobile/unkernel setters.
+ * `SandboxBuilder` surface plus additive browser/mobile/wasm setters.
  */
 export class SandboxBuilder {
   private readonly opts: SandboxOptions;
@@ -634,7 +634,7 @@ export class SandboxBuilder {
   maxDurationSeconds(secs: number): this { this._maxDurationSeconds = secs; return this; }
   idleTimeoutSeconds(secs: number): this { this._idleTimeoutSeconds = secs; return this; }
 
-  // -- Additive unkernel / browser / mobile setters -----------------------
+  // -- Additive wasm / browser / mobile setters ---------------------------
 
   rootBlockDevice(disk: BlockDevice | DiskSpec): this { this.opts.rootDisk = disk; return this; }
   upperBlockDevice(disk: BlockDevice | DiskSpec): this { this.opts.upperDisk = disk; return this; }
@@ -825,7 +825,7 @@ export class SandboxBuilder {
 }
 
 /**
- * Running Microsandbox (`agentd` + `unkernel`) exposing the full `Sandbox` API
+ * Running Microsandbox (`agentd` + Wasm Linux) exposing the full `Sandbox` API
  * across browsers, mobile WebViews (iOS WKWebView / Android WebView), and Node.
  */
 export class Sandbox implements AsyncDisposable {
@@ -1116,7 +1116,14 @@ export class Sandbox implements AsyncDisposable {
   static async loadSnapshot(store: SnapshotStore, id: string) {
     const encoded = await store.load(id);
     if (!encoded) return null;
-    return decodeSnapshot(encoded);
+    try {
+      return decodeSnapshot(encoded);
+    } catch (err) {
+      if (err instanceof Error && err.constructor === Error && err.message === "not an unkernel snapshot") {
+        throw new Error("not a wasm snapshot");
+      }
+      throw err;
+    }
   }
 
   /** @internal */
@@ -1262,7 +1269,7 @@ export class Sandbox implements AsyncDisposable {
         }
         share = options.hostShareResolver(vol.host, vol.readonly);
       } else {
-        throw new UnsupportedError(`volume mount kind "${vol.kind}" is not supported on unkernel`);
+        throw new UnsupportedError(`volume mount kind "${vol.kind}" is not supported on wasm runtime`);
       }
       shares.set(tag, share);
       dirMounts.push({
@@ -1432,7 +1439,7 @@ export class Sandbox implements AsyncDisposable {
     if (!vm.vsock) {
       vm.stop();
       netCloser?.close?.();
-      throw new Error("unkernel instance has no AF_VSOCK device");
+      throw new Error("wasm runtime instance has no AF_VSOCK device");
     }
 
     const p9Server = serveP9Shares(vm.vsock, P9_PORT, shares);
@@ -1829,7 +1836,7 @@ export class Sandbox implements AsyncDisposable {
 
   async setCpus(target: number, opts?: { timeout?: number }): Promise<number> {
     if (!this.vm.setCpus) {
-      throw new UnsupportedError("unkernel instance does not support live CPU hotplug");
+      throw new UnsupportedError("wasm runtime instance does not support live CPU hotplug");
     }
     const actual = await this.vm.setCpus(target, opts);
     this._cpus = actual;
@@ -1838,7 +1845,7 @@ export class Sandbox implements AsyncDisposable {
 
   async setMemory(targetMiB: number, opts?: { timeout?: number }): Promise<number> {
     if (!this.vm.setMemory) {
-      throw new UnsupportedError("unkernel instance does not support live memory resize");
+      throw new UnsupportedError("wasm runtime instance does not support live memory resize");
     }
     const actual = await this.vm.setMemory(targetMiB, opts);
     this._memoryMib = actual;

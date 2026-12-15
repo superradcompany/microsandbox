@@ -141,7 +141,7 @@ class RustCore {
     }
   }
 
-  /// Return `true` when this native library includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+  /// Return `true` when this native library includes the desktop local VM runtime (`msb` + `vm` / `wasm`).
   bool hasLocalRuntime() => _hasLocalRuntime() != 0;
 
   /// Return `true` when this native library includes the Managed Cloud backend (`RemoteContext`).
@@ -162,7 +162,7 @@ class RustCore {
   /// Decode an `msb_ffi_*` JSON envelope and free the native string.
   String? decodeEnvelope(Pointer<Utf8> raw) => _decodeEnvelope(raw);
 
-  /// Create a native desktop `LocalContext` client (`msb` + `libkrun` / `unkernel`).
+  /// Create a native desktop `LocalContext` client (`msb` + `vm` / `wasm`).
   RustNativeClient createLocalClient({Map<String, dynamic>? options}) {
     return RustNativeClient.open(this, 'msb_ffi_client_new_local', options);
   }

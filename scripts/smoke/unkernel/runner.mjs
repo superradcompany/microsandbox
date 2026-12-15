@@ -28,7 +28,7 @@ const MAX_DGRAM_FRAME_BYTES = 65536;
  */
 async function connectDgramBridge(bridgeSockPath, vsock, dgramRoutes) {
   if (!vsock || typeof vsock.bindDgram !== "function") {
-    throw new Error("unkernel instance does not support AF_VSOCK SOCK_DGRAM");
+    throw new Error("wasm runtime instance does not support AF_VSOCK SOCK_DGRAM");
   }
 
   const sock = await new Promise((resolve, reject) => {
@@ -78,7 +78,7 @@ async function connectDgramBridge(bridgeSockPath, vsock, dgramRoutes) {
           target.send(guestPort, payload);
         } catch (err) {
           console.error(
-            `[unkernel-dgram:${hostPort}] host->guest send error: ${err?.message ?? err}`,
+            `[wasm-dgram:${hostPort}] host->guest send error: ${err?.message ?? err}`,
           );
         }
       }
@@ -205,7 +205,7 @@ function bridgeVsockToUnix(conn, sockPath, label, onFirstData) {
       }
     } catch (err) {
       if (!closed && err?.message !== "the kernel exited") {
-        console.error(`[unkernel-bridge:${label}] guest->host error: ${err.message}`);
+        console.error(`[wasm-bridge:${label}] guest->host error: ${err.message}`);
       }
     } finally {
       cleanup();
@@ -224,7 +224,7 @@ function bridgeVsockToUnix(conn, sockPath, label, onFirstData) {
         if (!closed) sock.resume();
       })
       .catch((err) => {
-        if (!closed) console.error(`[unkernel-bridge:${label}] host->guest error: ${err.message}`);
+        if (!closed) console.error(`[wasm-bridge:${label}] host->guest error: ${err.message}`);
         cleanup();
       });
   });
@@ -233,7 +233,7 @@ function bridgeVsockToUnix(conn, sockPath, label, onFirstData) {
     writeChain.finally(cleanup);
   });
   sock.on("error", (err) => {
-    if (!closed) console.error(`[unkernel-bridge:${label}] unix error: ${err.message}`);
+    if (!closed) console.error(`[wasm-bridge:${label}] unix error: ${err.message}`);
     cleanup();
   });
 }
@@ -563,7 +563,7 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket, decision,
       if (!entry) throw new Error(`unknown disk guest_name: ${req.guest_name}`);
       const resize = async (expected) => {
         if (typeof vm.resizeDisk !== "function") {
-          throw new Error("live disk resize requires an unkernel build supporting kwblk capacity notifications");
+          throw new Error("live disk resize requires a wasm runtime build supporting kwblk capacity notifications");
         }
         const actual = await vm.resizeDisk(entry.index);
         if (actual !== expected) throw new Error(`kwblk acknowledged ${actual} bytes, expected ${expected}`);
@@ -599,7 +599,7 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket, decision,
         return;
       }
       if (typeof vm.setCpus !== "function") {
-        reply({ ok: false, error: "this unkernel runtime does not support live CPU hotplug" });
+        reply({ ok: false, error: "this wasm runtime does not support live CPU hotplug" });
         return;
       }
       const prevCpus = currentCpus();
@@ -630,7 +630,7 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket, decision,
         return;
       }
       if (typeof vm.setMemory !== "function") {
-        reply({ ok: false, error: "this unkernel runtime does not support live memory resize" });
+        reply({ ok: false, error: "this wasm runtime does not support live memory resize" });
         return;
       }
       const prevMemoryMiB = vm.memoryMiB;
@@ -704,9 +704,17 @@ async function main() {
   const spec = JSON.parse(await readFile(specPath, "utf8"));
   const isRestore = Boolean(spec.restore_snapshot);
   const initrd = isRestore ? undefined : buildAgentdInitrd(await readFile(spec.agentd_bin));
-  const restore = isRestore
-    ? decodeSnapshot(new Uint8Array(await readFile(spec.restore_snapshot)))
-    : undefined;
+  let restore;
+  if (isRestore) {
+    try {
+      restore = decodeSnapshot(new Uint8Array(await readFile(spec.restore_snapshot)));
+    } catch (err) {
+      if (err instanceof Error && err.constructor === Error && err.message === "not an unkernel snapshot") {
+        throw new Error("not a wasm snapshot");
+      }
+      throw err;
+    }
+  }
 
   const disks = [];
   const diskRegistry = new Map();
@@ -795,7 +803,7 @@ async function main() {
     );
   }
 
-  const verboseConsole = process.env.MSB_UNKERNEL_VERBOSE === "1";
+  const verboseConsole = process.env.MSB_WASM_VERBOSE === "1";
   if (kernelLogStream || verboseConsole) {
     vm.onOutput((bytes) => {
       if (kernelLogStream && !kernelLogStream.destroyed) {

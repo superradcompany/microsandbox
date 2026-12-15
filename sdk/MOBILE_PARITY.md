@@ -27,7 +27,7 @@ Legend:
 | `.rootDisk(sizeMiB \| b -> RootDiskBuilder)` (`size`, `tmpfs`, `flat`, `disk`, `format`, `fstype`, `cloneStrategy`) | [x] | [x] | [x] | [~] | [ ] |
 | `.cpus(n)` / `.maxCpus(n)` | [x] | [x] | [x] | [~] | [ ] |
 | `.memory(MiB(n))` / `.maxMemory(MiB(n))` (`KiB`, `MiB`, `GiB`, `TiB`) | [x] | [x] | [x] | [~] | [ ] |
-| `.runtime("unkernel" \| "auto")` | [x] | [x] | [x] | [~] | [ ] |
+| `.runtime("wasm" \| "auto")` | [x] | [x] | [x] | [~] | [ ] |
 | `.hostname(name)` | [x] | [x] | [x] | [~] | [ ] |
 | `.workdir(path)` | [x] | [x] | [x] | [~] | [ ] |
 | `.shell(path)` | [x] | [x] | [x] | [~] | [ ] |

@@ -33,7 +33,7 @@ const DNS_TYPE_AAAA = 28;
 /** Options for [`wrapNetBackendWithWasmNetwork`]. */
 export interface WasmNetworkWrapOptions {
   /**
-   * Set to `true` when `inner` is `unkernel`'s synthetic Wisp backend (`wispBackend()`
+   * Set to `true` when `inner` is the synthetic Wisp backend (`wispBackend()`
    * without a custom DNS resolver), which hands out `198.18.0.0/15` placeholder IPs
    * mapped internally to guest domain names.
    */
@@ -211,7 +211,7 @@ function queryNameserverUdp(
 }
 
 /**
- * Wrap any `unkernel` [`NetBackend`] (Browser Wisp `wispBackend`, Node `direct`, or custom)
+ * Wrap any Wasm [`NetBackend`] (Browser Wisp `wispBackend`, Node `direct`, or custom)
  * with the Rust `crates/network` (`core` feature) [`WasmNetworkSessionHandle`].
  */
 export function wrapNetBackendWithWasmNetwork(

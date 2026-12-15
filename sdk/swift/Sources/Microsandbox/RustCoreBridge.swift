@@ -45,7 +45,7 @@ public enum RustCore {
         MicrosandboxUniFFI.sdkVersion()
     }
 
-    /// Whether this target slice includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+    /// Whether this target slice includes the desktop local VM runtime (`msb` + `vm` / `wasm`).
     public static var hasLocalRuntime: Bool {
         MicrosandboxUniFFI.hasLocalRuntime()
     }

@@ -115,7 +115,7 @@ function fromBase64(b64: string): Uint8Array {
 }
 
 /**
- * Create an `unkernel` [`NetBackend`] that forwards guest TCP/DNS calls over
+ * Create a Wasm [`NetBackend`] that forwards guest TCP/DNS calls over
  * a [`NativeBridgeClient`] to the enclosing iOS/Android native app (e.g., into
  * Rust `SmoltcpNetwork` or host sockets), removing the need for an external Wisp proxy.
  */
@@ -435,7 +435,7 @@ export function createNativeBridgeShare(
 }
 
 /**
- * Active native `SmoltcpNetwork` L2 session bridged into `unkernel`'s `kwnet` device.
+ * Active native `SmoltcpNetwork` L2 session bridged into the Wasm `kwnet` device.
  */
 export interface NativeFrameNetworkSession {
   sessionId: number;
@@ -447,7 +447,7 @@ export interface NativeFrameNetworkSession {
 }
 
 /**
- * Create an `unkernel` [`NetDevice`] exchanging raw L2 Ethernet frames with the
+ * Create a Wasm [`NetDevice`] exchanging raw L2 Ethernet frames with the
  * enclosing native app's Rust `SmoltcpNetwork` session (`net.txFrames` / `net.rxFrames`).
  *
  * Outgoing guest frames are microtask-batched into a single `net.txFrames` RPC per turn

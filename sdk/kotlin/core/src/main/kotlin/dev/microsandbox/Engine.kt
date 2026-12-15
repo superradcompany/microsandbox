@@ -25,7 +25,7 @@ data class SuspendResult(
  * Pluggable execution backend for the Kotlin / Android Microsandbox SDK.
  *
  * Implementations include:
- * - `dev.microsandbox.android.AndroidWebViewEngine` (on-device `unkernel` + `agentd` inside Android `WebView`)
+ * - `dev.microsandbox.android.AndroidWebViewEngine` (on-device Wasm Linux + `agentd` inside Android `WebView`)
  * - Future scoped-token remote / Cloud engines sharing the exact same [Sandbox] API.
  */
 interface SandboxEngine : Closeable {

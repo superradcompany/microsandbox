@@ -127,7 +127,7 @@ async function bootOrResume(): Promise<void> {
     activeSandbox = await builder.resume(snapshotStore, SNAPSHOT_ID);
     log("Resumed! All guest RAM and 9P mounts are live.");
   } else {
-    log("Cold-booting agentd inside unkernel...");
+    log("Cold-booting agentd inside Wasm runtime...");
     activeSandbox = await builder.create();
     log(`Ready! agentd=${activeSandbox.ready.agent_version}`);
   }

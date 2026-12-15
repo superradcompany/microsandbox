@@ -156,7 +156,7 @@ impl GuestBackend for UnkernelBackend {
     fn resolve_disk_device(&self, id: &str) -> AgentdResult<String> {
         let candidate = resolve_kwblk_path(id).ok_or_else(|| {
             AgentdError::Init(format!(
-                "disk mount: invalid unkernel block device id '{id}' (expected 'wd*' or '/dev/wd*')"
+                "disk mount: invalid wasm block device id '{id}' (expected 'wd*' or '/dev/wd*')"
             ))
         })?;
 

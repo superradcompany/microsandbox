@@ -1,19 +1,19 @@
 #!/usr/bin/env node
-// Build `unkernel` host worker distribution artifacts:
+// Build wasm runtime host worker distribution artifacts:
 //
 // 1. Lean JS + WASM bundle (`--bundle-dir <dir>`):
-//    Produces a self-contained 2-file directory (`runner.mjs` + `unkernel.wasm`,
+//    Produces a self-contained directory (`runner.mjs` + `unkernel*.wasm`,
 //    zero `node_modules`) runnable with any Node.js >= 24.
 //
 // 2. Standalone SEA binary (`--output <path>`, default):
 //    Uses Node.js Single Executable Applications (`node --build-sea`, requires
-//    Node.js >= 25.5) to produce a single `unkernel-worker` executable with
-//    `unkernel.wasm` embedded so `msb run --unkernel` needs no Node.js
+//    Node.js >= 25.5) to produce a single `msb-wasm-worker` executable with
+//    `unkernel.wasm` embedded so `msb run --runtime wasm` needs no Node.js
 //    at runtime.
 //
 // Usage:
-//   node scripts/build-unkernel-worker.mjs [--output build/unkernel-worker]
-//   node scripts/build-unkernel-worker.mjs --bundle-dir ~/.microsandbox/unkernel
+//   node scripts/build-unkernel-worker.mjs [--output build/msb-wasm-worker]
+//   node scripts/build-unkernel-worker.mjs --bundle-dir ~/.microsandbox/wasm
 
 import { execFileSync } from "node:child_process";
 import {
@@ -37,7 +37,7 @@ function parseArgs(argv) {
   let outputPath = resolve(
     repoRoot,
     "build",
-    process.platform === "win32" ? "unkernel-worker.exe" : "unkernel-worker",
+    process.platform === "win32" ? "msb-wasm-worker.exe" : "msb-wasm-worker",
   );
   let bundleDir = null;
   let agentdPath = null;
@@ -112,14 +112,14 @@ function ensureRuntimeBuilt() {
   const runtimeDir = resolve(repoRoot, "packages/wasm");
   const runtimeDist = join(runtimeDir, "dist/node.js");
   if (!existsSync(runtimeDist)) {
-    console.log("==> Building @microsandbox/unkernel...");
+    console.log("==> Building @microsandbox/wasm...");
     run("npm", ["run", "build"], { cwd: runtimeDir });
   }
 }
 
 function bundleRunner(outfile) {
   const entryPath = resolve(repoRoot, "scripts/smoke/unkernel/runner.mjs");
-  console.log("==> Bundling unkernel runner...");
+  console.log("==> Bundling wasm runner...");
   run(
     "npx",
     [
@@ -165,7 +165,7 @@ function main() {
     if (bundleDir) {
       if (major < 24) {
         throw new Error(
-          `unkernel bundle requires Node.js >= 24 at runtime, found v${process.versions.node}`,
+          `wasm bundle requires Node.js >= 24 at runtime, found v${process.versions.node}`,
         );
       }
       mkdirSync(bundleDir, { recursive: true });
@@ -173,7 +173,7 @@ function main() {
       const wasmDest = join(bundleDir, "unkernel.wasm");
       atomicInstall(bundlePath, runnerDest);
       atomicInstall(wasmPath, wasmDest);
-      console.log(`Installed self-contained unkernel bundle -> ${bundleDir}`);
+      console.log(`Installed self-contained wasm bundle -> ${bundleDir}`);
       console.log(`  - ${runnerDest}`);
       console.log(`  - ${wasmDest}`);
       if (wasm64Path) {
@@ -191,7 +191,7 @@ function main() {
 
     if (major < 25) {
       throw new Error(
-        `building standalone unkernel-worker requires Node.js >= 25.5 (--build-sea), found v${process.versions.node} (use --bundle-dir for Node >= 24)`,
+        `building standalone msb-wasm-worker requires Node.js >= 25.5 (--build-sea), found v${process.versions.node} (use --bundle-dir for Node >= 24)`,
       );
     }
 
@@ -221,7 +221,7 @@ function main() {
     }
 
     renameSync(tmpExe, outputPath);
-    console.log(`Built standalone unkernel-worker: ${outputPath}`);
+    console.log(`Built standalone msb-wasm-worker: ${outputPath}`);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

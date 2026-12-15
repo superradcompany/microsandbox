@@ -444,8 +444,8 @@ jobs:
       source_sha: ${{ needs.release-context.outputs.source_sha }}
       release_tag: ${{ needs.release-context.outputs.tag }}
 
-  unkernel-bundle:
-    name: Build unkernel worker bundle
+  wasm-bundle:
+    name: Build wasm worker bundle
     needs: [release-context, agentd-aarch64]
     runs-on: ubuntu-latest
     steps:
@@ -463,7 +463,7 @@ jobs:
           name: agentd-aarch64-linux-musl
           path: dist/agentd-aarch64/
 
-      - name: Bundle self-contained unkernel worker
+      - name: Bundle self-contained wasm worker
         run: |
           npm --prefix packages/microsandbox-types/typescript install --no-audit --no-fund
           npm --prefix packages/microsandbox-types/typescript run build
@@ -475,23 +475,23 @@ jobs:
           npm --prefix packages/wasm ci --no-audit --no-fund
           npm --prefix packages/wasm run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
-          node scripts/build-unkernel-worker.mjs --bundle-dir dist/unkernel --agentd dist/agentd-aarch64/agentd
-          chmod 755 dist/unkernel/agentd-aarch64
-          test -f dist/unkernel/unkernel.wasm
-          test -f dist/unkernel/unkernel-m64.wasm
-          mkdir -p release-unkernel
-          tar -czf release-unkernel/msb-unkernel-bundle.tar.gz -C dist/unkernel runner.mjs unkernel.wasm unkernel-m64.wasm agentd-aarch64
-          (cd dist/unkernel && zip -q ../../release-unkernel/msb-unkernel-bundle.zip runner.mjs unkernel.wasm unkernel-m64.wasm agentd-aarch64)
+          node scripts/build-unkernel-worker.mjs --bundle-dir dist/wasm --agentd dist/agentd-aarch64/agentd
+          chmod 755 dist/wasm/agentd-aarch64
+          test -f dist/wasm/unkernel.wasm
+          test -f dist/wasm/unkernel-m64.wasm
+          mkdir -p release-wasm
+          tar -czf release-wasm/msb-wasm-bundle.tar.gz -C dist/wasm runner.mjs unkernel.wasm unkernel-m64.wasm agentd-aarch64
+          (cd dist/wasm && zip -q ../../release-wasm/msb-wasm-bundle.zip runner.mjs unkernel.wasm unkernel-m64.wasm agentd-aarch64)
 
-      - name: Upload unkernel bundle artifacts
+      - name: Upload wasm bundle artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-unkernel-bundle
-          path: release-unkernel/*
+          name: release-wasm-bundle
+          path: release-wasm/*
           if-no-files-found: error
 
-  unkernel-sea:
-    name: Build unkernel standalone SEA (${{ matrix.target }})
+  wasm-sea:
+    name: Build wasm standalone SEA (${{ matrix.target }})
     needs: [release-context, agentd-aarch64]
     strategy:
       fail-fast: false
@@ -528,7 +528,7 @@ jobs:
           name: agentd-aarch64-linux-musl
           path: dist/agentd-aarch64/
 
-      - name: Build standalone unkernel worker (Unix)
+      - name: Build standalone wasm worker (Unix)
         if: ${{ !matrix.is_windows }}
         run: |
           set -euo pipefail
@@ -542,14 +542,14 @@ jobs:
           npm --prefix packages/wasm ci --no-audit --no-fund
           npm --prefix packages/wasm run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
-          mkdir -p dist/unkernel-sea release-unkernel-sea
-          node scripts/build-unkernel-worker.mjs --output dist/unkernel-sea/unkernel-worker --agentd dist/agentd-aarch64/agentd
-          cp dist/agentd-aarch64/agentd dist/unkernel-sea/agentd-aarch64
-          chmod 755 dist/unkernel-sea/unkernel-worker dist/unkernel-sea/agentd-aarch64
-          tar -czf release-unkernel-sea/msb-unkernel-worker-${{ matrix.target }}.tar.gz \
-            -C dist/unkernel-sea unkernel-worker agentd-aarch64
+          mkdir -p dist/wasm-sea release-wasm-sea
+          node scripts/build-unkernel-worker.mjs --output dist/wasm-sea/msb-wasm-worker --agentd dist/agentd-aarch64/agentd
+          cp dist/agentd-aarch64/agentd dist/wasm-sea/agentd-aarch64
+          chmod 755 dist/wasm-sea/msb-wasm-worker dist/wasm-sea/agentd-aarch64
+          tar -czf release-wasm-sea/msb-wasm-worker-${{ matrix.target }}.tar.gz \
+            -C dist/wasm-sea msb-wasm-worker agentd-aarch64
 
-      - name: Build standalone unkernel worker (Windows)
+      - name: Build standalone wasm worker (Windows)
         if: ${{ matrix.is_windows }}
         shell: pwsh
         run: |
@@ -564,19 +564,19 @@ jobs:
           npm --prefix packages/wasm ci --no-audit --no-fund
           npm --prefix packages/wasm run build
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
-          New-Item -ItemType Directory -Force -Path dist\unkernel-sea, release-unkernel-sea | Out-Null
-          node scripts/build-unkernel-worker.mjs --output dist/unkernel-sea/unkernel-worker.exe --agentd dist/agentd-aarch64/agentd
-          Copy-Item dist\agentd-aarch64\agentd dist\unkernel-sea\agentd-aarch64 -Force
-          Compress-Archive -Path dist\unkernel-sea\unkernel-worker.exe, dist\unkernel-sea\agentd-aarch64 `
-            -DestinationPath release-unkernel-sea\msb-unkernel-worker-${{ matrix.target }}.zip -Force
-          tar -czf release-unkernel-sea/msb-unkernel-worker-${{ matrix.target }}.tar.gz `
-            -C dist/unkernel-sea unkernel-worker.exe agentd-aarch64
+          New-Item -ItemType Directory -Force -Path dist\wasm-sea, release-wasm-sea | Out-Null
+          node scripts/build-unkernel-worker.mjs --output dist/wasm-sea/msb-wasm-worker.exe --agentd dist/agentd-aarch64/agentd
+          Copy-Item dist\agentd-aarch64\agentd dist\wasm-sea\agentd-aarch64 -Force
+          Compress-Archive -Path dist\wasm-sea\msb-wasm-worker.exe, dist\wasm-sea\agentd-aarch64 `
+            -DestinationPath release-wasm-sea\msb-wasm-worker-${{ matrix.target }}.zip -Force
+          tar -czf release-wasm-sea/msb-wasm-worker-${{ matrix.target }}.tar.gz `
+            -C dist/wasm-sea msb-wasm-worker.exe agentd-aarch64
 
-      - name: Upload standalone unkernel worker
+      - name: Upload standalone wasm worker
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-unkernel-worker-${{ matrix.target }}
-          path: release-unkernel-sea/*
+          name: release-wasm-worker-${{ matrix.target }}
+          path: release-wasm-sea/*
           if-no-files-found: error
 
   # Completeness barrier: no publisher may run until every platform and SDK
@@ -594,8 +594,8 @@ jobs:
       - windows-x86_64
       - windows-aarch64
       - ruby
-      - unkernel-bundle
-      - unkernel-sea
+      - wasm-bundle
+      - wasm-sea
     runs-on: ubuntu-latest
     steps:
       - name: Assert every platform build succeeded
@@ -607,8 +607,8 @@ jobs:
           test "${{ needs.windows-x86_64.result }}" = success
           test "${{ needs.windows-aarch64.result }}" = success
           test "${{ needs.ruby.result }}" = success
-          test "${{ needs.unkernel-bundle.result }}" = success
-          test "${{ needs.unkernel-sea.result }}" = success
+          test "${{ needs.wasm-bundle.result }}" = success
+          test "${{ needs.wasm-sea.result }}" = success
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

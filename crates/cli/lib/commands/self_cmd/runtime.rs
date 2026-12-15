@@ -4,7 +4,7 @@ use std::path::Path;
 
 use clap::{Args, Subcommand, ValueEnum};
 use microsandbox::config::{GlobalConfig, GlobalConfigPatch, load_persisted_config_or_default};
-use microsandbox::setup::{self, UnkernelInstallMode, UnkernelRuntimeStatus, UnkernelWorkerKind};
+use microsandbox::setup::{self, WasmInstallMode, WasmRuntimeStatus, WasmWorkerKind};
 use serde::Serialize;
 
 use crate::ui::{self, OutputFormat};
@@ -98,7 +98,7 @@ pub struct RuntimeInstallArgs {
     #[arg(long, conflicts_with = "bundle")]
     pub standalone: bool,
 
-    /// For `unkernel`: force the lean JS+Wasm bundle (requires Node.js >= 24).
+    /// For `wasm`: force the lean JS+Wasm bundle (requires Node.js >= 24).
     #[arg(long, conflicts_with = "standalone")]
     pub bundle: bool,
 }
@@ -106,7 +106,7 @@ pub struct RuntimeInstallArgs {
 /// Arguments for `msb self runtime remove`.
 #[derive(Debug, Args)]
 pub struct RuntimeRemoveArgs {
-    /// Which runtime to remove (`libkrun`, `unkernel`, or `all`).
+    /// Which runtime to remove (`vm`, `wasm`, or `all`).
     #[arg(value_enum)]
     pub target: RuntimeTarget,
 }
@@ -147,24 +147,24 @@ fn load_effective_local_config() -> GlobalConfig {
     config
 }
 
-/// Detect the packaging mode of an existing `$MSB_HOME/unkernel` install so
+/// Detect the packaging mode of an existing `$MSB_HOME/wasm` install so
 /// `msb self update` preserves the user's standalone vs Node-bundle choice.
-pub fn installed_unkernel_mode(base_dir: &Path) -> Option<UnkernelInstallMode> {
-    let unkernel_dir = base_dir.join("unkernel");
-    if !unkernel_dir.is_dir() {
+pub fn installed_wasm_mode(base_dir: &Path) -> Option<WasmInstallMode> {
+    let wasm_dir = base_dir.join("wasm");
+    if !wasm_dir.is_dir() {
         return None;
     }
     let worker_name = if cfg!(windows) {
-        "unkernel-worker.exe"
+        "msb-wasm-worker.exe"
     } else {
-        "unkernel-worker"
+        "msb-wasm-worker"
     };
-    if unkernel_dir.join(worker_name).is_file() {
-        Some(UnkernelInstallMode::Standalone)
-    } else if unkernel_dir.join("runner.mjs").is_file() {
-        Some(UnkernelInstallMode::NodeBundle)
+    if wasm_dir.join(worker_name).is_file() {
+        Some(WasmInstallMode::Standalone)
+    } else if wasm_dir.join("runner.mjs").is_file() {
+        Some(WasmInstallMode::NodeBundle)
     } else {
-        Some(UnkernelInstallMode::Auto)
+        Some(WasmInstallMode::Auto)
     }
 }
 
@@ -247,23 +247,23 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
 
     if install_unkernel {
         let requested_mode = if args.standalone {
-            UnkernelInstallMode::Standalone
+            WasmInstallMode::Standalone
         } else if args.bundle {
-            UnkernelInstallMode::NodeBundle
+            WasmInstallMode::NodeBundle
         } else {
-            UnkernelInstallMode::Auto
+            WasmInstallMode::Auto
         };
-        let resolved_mode = setup::resolve_unkernel_install_mode(requested_mode);
+        let resolved_mode = setup::resolve_wasm_install_mode(requested_mode);
         let flavor_label = match resolved_mode {
-            UnkernelInstallMode::NodeBundle => "lean bundle (Node.js >= 24 detected)",
-            UnkernelInstallMode::Standalone => "standalone SEA worker",
-            UnkernelInstallMode::Auto => "auto",
+            WasmInstallMode::NodeBundle => "lean bundle (Node.js >= 24 detected)",
+            WasmInstallMode::Standalone => "standalone SEA worker",
+            WasmInstallMode::Auto => "auto",
         };
         let spinner = ui::Spinner::start(
             "Installing",
             &format!("wasm runtime v{version} ({flavor_label})"),
         );
-        match setup::install_unkernel_runtime(config, version, resolved_mode).await {
+        match setup::install_wasm_runtime(config, version, resolved_mode).await {
             Ok(installed) => {
                 spinner.finish_clear();
                 ui::success(
@@ -298,7 +298,7 @@ fn run_remove(config: &GlobalConfig, args: RuntimeRemoveArgs) -> anyhow::Result<
     }
 
     if remove_unkernel {
-        if setup::remove_unkernel_runtime(config)? {
+        if setup::remove_wasm_runtime(config)? {
             ui::success("Removed", "wasm runtime");
         } else {
             ui::notice("runtime", "wasm runtime was not installed in MSB_HOME");
@@ -353,8 +353,7 @@ fn run_default(
             )
             .ok()
             .map(|r| r.msb_path);
-            if !setup::probe_unkernel_runtime(Some(base_dir), msb_path.as_deref(), true).is_ready()
-            {
+            if !setup::probe_wasm_runtime(Some(base_dir), msb_path.as_deref(), true).is_ready() {
                 ui::warn("wasm is not currently ready; run `msb self runtime install wasm`");
             }
         }
@@ -417,10 +416,10 @@ fn inspect_libkrun_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
 }
 
 fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: bool) -> RuntimeRow {
-    match setup::probe_unkernel_runtime(Some(base_dir), msb_bin, true) {
-        UnkernelRuntimeStatus::Ready {
+    match setup::probe_wasm_runtime(Some(base_dir), msb_bin, true) {
+        WasmRuntimeStatus::Ready {
             path,
-            kind: UnkernelWorkerKind::Standalone,
+            kind: WasmWorkerKind::Standalone,
         } => {
             let path_str = path.display().to_string();
             RuntimeRow {
@@ -433,9 +432,9 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
                 detail: format!("{path_str} (standalone)"),
             }
         }
-        UnkernelRuntimeStatus::Ready {
+        WasmRuntimeStatus::Ready {
             path,
-            kind: UnkernelWorkerKind::NodeBundle { node_version },
+            kind: WasmWorkerKind::NodeBundle { node_version },
         } => {
             let path_str = path.display().to_string();
             RuntimeRow {
@@ -448,7 +447,7 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
                 detail: format!("{path_str} (node {node_version})"),
             }
         }
-        UnkernelRuntimeStatus::Unavailable { path, reason } => {
+        WasmRuntimeStatus::Unavailable { path, reason } => {
             let path_str = path.display().to_string();
             RuntimeRow {
                 name: "wasm",
@@ -460,7 +459,7 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
                 detail: format!("{path_str} ({reason})"),
             }
         }
-        UnkernelRuntimeStatus::NotInstalled => RuntimeRow {
+        WasmRuntimeStatus::NotInstalled => RuntimeRow {
             name: "wasm",
             installed: false,
             ready: false,
@@ -481,27 +480,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn installed_unkernel_mode_detects_standalone_bundle_and_absent() {
+    fn installed_wasm_mode_detects_standalone_bundle_and_absent() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(installed_unkernel_mode(dir.path()), None);
+        assert_eq!(installed_wasm_mode(dir.path()), None);
 
-        let unkernel_dir = dir.path().join("unkernel");
-        std::fs::create_dir_all(&unkernel_dir).unwrap();
-        std::fs::write(unkernel_dir.join("runner.mjs"), "").unwrap();
+        let wasm_dir = dir.path().join("wasm");
+        std::fs::create_dir_all(&wasm_dir).unwrap();
+        std::fs::write(wasm_dir.join("runner.mjs"), "").unwrap();
         assert_eq!(
-            installed_unkernel_mode(dir.path()),
-            Some(UnkernelInstallMode::NodeBundle)
+            installed_wasm_mode(dir.path()),
+            Some(WasmInstallMode::NodeBundle)
         );
 
         let worker_name = if cfg!(windows) {
-            "unkernel-worker.exe"
+            "msb-wasm-worker.exe"
         } else {
-            "unkernel-worker"
+            "msb-wasm-worker"
         };
-        std::fs::write(unkernel_dir.join(worker_name), "").unwrap();
+        std::fs::write(wasm_dir.join(worker_name), "").unwrap();
         assert_eq!(
-            installed_unkernel_mode(dir.path()),
-            Some(UnkernelInstallMode::Standalone)
+            installed_wasm_mode(dir.path()),
+            Some(WasmInstallMode::Standalone)
         );
     }
 

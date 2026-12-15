@@ -9,7 +9,7 @@ import 'errors.dart';
 import 'rust_ffi.dart';
 import 'sandbox.dart';
 
-/// Direct `dart:ffi` wrapper over `LocalContext` (`msb` + `libkrun` / `unkernel`)
+/// Direct `dart:ffi` wrapper over `LocalContext` (`msb` + `vm` / `wasm`)
 /// and `RemoteContext` (Managed Cloud) compiled into `libmicrosandbox_uniffi`.
 class RustNativeClient {
   final RustCore _core;
@@ -285,7 +285,7 @@ class RustNativeClient {
   }
 }
 
-/// High-level desktop Dart context (`msb` + `libkrun` KVM/HVF/WHP or `--runtime unkernel`).
+/// High-level desktop Dart context (`msb` + `vm` KVM/HVF/WHP or `--runtime wasm`).
 class LocalContext {
   final RustNativeClient client;
 

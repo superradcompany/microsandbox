@@ -29,7 +29,7 @@ import Microsandbox
 // 1. Configure the on-device WKWebView engine once at app launch.
 let engine = WKWebViewEngine(
     configuration: WKWebViewEngineConfiguration(
-        assetsDirectory: Bundle.main.resourceURL!.appendingPathComponent("unkernel-assets"),
+        assetsDirectory: Bundle.main.resourceURL!.appendingPathComponent("WebViewBundle"),
         shareRootDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("msb-share")
     )
 )

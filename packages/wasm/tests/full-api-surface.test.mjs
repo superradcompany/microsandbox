@@ -27,7 +27,7 @@ import {
 import { NodeFsShare } from "../dist/node.js";
 
 const ALPINE_EROFS =
-  process.env.MSB_UNKERNEL_ALPINE_EROFS ||
+  process.env.MSB_WASM_ALPINE_EROFS ||
   join(process.env.HOME || "", ".cache/unkernel/v0.3.0-261208-e33fa0c/alpine.erofs");
 
 const HAS_ALPINE = (() => {

@@ -55,7 +55,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn fetch_alpine_erofs(smoke_dir: &Path) -> PathBuf {
-    if let Ok(explicit) = std::env::var("MSB_UNKERNEL_ALPINE_EROFS")
+    if let Ok(explicit) = std::env::var("MSB_WASM_ALPINE_EROFS")
         && !explicit.trim().is_empty()
     {
         return PathBuf::from(explicit);
@@ -135,7 +135,7 @@ async fn run_exec(client: &AgentClient, cmd: &str, args: &[&str]) -> (String, St
 async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = std::env::var_os("MSB_UNKERNEL_RUNNER")
+    let runner_script = std::env::var_os("MSB_WASM_RUNNER")
         .map(PathBuf::from)
         .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     assert!(
@@ -426,7 +426,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
 
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = std::env::var_os("MSB_UNKERNEL_RUNNER")
+    let runner_script = std::env::var_os("MSB_WASM_RUNNER")
         .map(PathBuf::from)
         .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
@@ -721,7 +721,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
 async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = std::env::var_os("MSB_UNKERNEL_RUNNER")
+    let runner_script = std::env::var_os("MSB_WASM_RUNNER")
         .map(PathBuf::from)
         .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
@@ -936,7 +936,7 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
 async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = std::env::var_os("MSB_UNKERNEL_RUNNER")
+    let runner_script = std::env::var_os("MSB_WASM_RUNNER")
         .map(PathBuf::from)
         .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);

@@ -105,10 +105,10 @@ pub struct FixCommand {
     pub args: Vec<String>,
 }
 
-/// How the local `unkernel` worker is packaged on disk.
+/// How the local `wasm` worker is packaged on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnkernelWorkerKind {
-    /// Standalone single-executable binary (`unkernel-worker` / `unkernel-worker.exe`).
+pub enum WasmWorkerKind {
+    /// Standalone single-executable binary (`msb-wasm-worker` / `msb-wasm-worker.exe`).
     Standalone,
     /// Lean JavaScript + Wasm bundle (`runner.mjs` + `unkernel*.wasm`) backed by local Node.js >= 24.
     NodeBundle {
@@ -117,15 +117,15 @@ pub enum UnkernelWorkerKind {
     },
 }
 
-/// Probe result for the local `unkernel` runtime installation.
+/// Probe result for the local `wasm` runtime installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnkernelRuntimeStatus {
-    /// Ready to launch `unkernel` sandboxes.
+pub enum WasmRuntimeStatus {
+    /// Ready to launch `wasm` sandboxes.
     Ready {
         /// Resolved worker executable or `runner.mjs` path.
         path: PathBuf,
         /// Packaging mode.
-        kind: UnkernelWorkerKind,
+        kind: WasmWorkerKind,
     },
     /// Installed (or explicitly configured), but missing a prerequisite (e.g. Node.js >= 24).
     Unavailable {
@@ -138,8 +138,8 @@ pub enum UnkernelRuntimeStatus {
     NotInstalled,
 }
 
-impl UnkernelRuntimeStatus {
-    /// Return true when `unkernel` is ready to run sandboxes.
+impl WasmRuntimeStatus {
+    /// Return true when `wasm` is ready to run sandboxes.
     pub fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { .. })
     }
@@ -287,20 +287,18 @@ pub fn diagnose() -> Diagnosis {
         .checks
         .iter()
         .any(|c| c.label == "libkrunfw" && c.state == CheckState::Pass);
-    let unkernel_status = probe_unkernel_runtime(msb_home.as_deref(), msb_bin.as_deref(), true);
+    let unkernel_status = probe_wasm_runtime(msb_home.as_deref(), msb_bin.as_deref(), true);
     let unkernel_ready = msb_ok && unkernel_status.is_ready();
 
     // Insert the `unkernel` file/worker path check right after `libkrunfw` so both
     // runtimes display their resolved files in the same place and keep their status
     // lines symmetrical below.
     let unkernel_file_check = match &unkernel_status {
-        UnkernelRuntimeStatus::Ready { path, .. } => {
-            Check::pass("wasm", &path.display().to_string())
-        }
-        UnkernelRuntimeStatus::Unavailable { path, reason } => {
+        WasmRuntimeStatus::Ready { path, .. } => Check::pass("wasm", &path.display().to_string()),
+        WasmRuntimeStatus::Unavailable { path, reason } => {
             Check::warn("wasm", &format!("{} ({reason})", path.display()))
         }
-        UnkernelRuntimeStatus::NotInstalled => Check::info(
+        WasmRuntimeStatus::NotInstalled => Check::info(
             "wasm",
             "not installed (optional; run `msb self runtime install wasm`)",
         ),
@@ -512,7 +510,7 @@ fn resolve_libkrunfw_runtime_file(config: &GlobalConfig) -> Result<PathBuf, Stri
         .map_err(|error| error.to_string())
 }
 
-fn backends_section(libkrun_ready: bool, unkernel_status: &UnkernelRuntimeStatus) -> Section {
+fn backends_section(libkrun_ready: bool, unkernel_status: &WasmRuntimeStatus) -> Section {
     let libkrun_check = if libkrun_ready {
         Check::pass("vm runtime", "ready")
     } else {
@@ -529,72 +527,72 @@ fn backends_section(libkrun_ready: bool, unkernel_status: &UnkernelRuntimeStatus
     }
 }
 
-fn check_from_unkernel_status(status: &UnkernelRuntimeStatus) -> Check {
+fn check_from_unkernel_status(status: &WasmRuntimeStatus) -> Check {
     const LABEL: &str = "wasm runtime";
     match status {
-        UnkernelRuntimeStatus::Ready {
-            kind: UnkernelWorkerKind::Standalone,
+        WasmRuntimeStatus::Ready {
+            kind: WasmWorkerKind::Standalone,
             ..
         } => Check::pass(LABEL, "ready (standalone)"),
-        UnkernelRuntimeStatus::Ready {
-            kind: UnkernelWorkerKind::NodeBundle { node_version },
+        WasmRuntimeStatus::Ready {
+            kind: WasmWorkerKind::NodeBundle { node_version },
             ..
         } => Check::pass(LABEL, &format!("ready (node {node_version})")),
-        UnkernelRuntimeStatus::Unavailable { reason, .. } => {
+        WasmRuntimeStatus::Unavailable { reason, .. } => {
             Check::warn(LABEL, &format!("unavailable ({reason})"))
         }
-        UnkernelRuntimeStatus::NotInstalled => Check::info(
+        WasmRuntimeStatus::NotInstalled => Check::info(
             LABEL,
             "not installed (optional; run `msb self runtime install wasm`)",
         ),
     }
 }
 
-/// Probe `unkernel` worker availability using the same search order as
+/// Probe `wasm` worker availability using the same search order as
 /// `UnkernelBackend::resolve_worker_launcher`.
 ///
-/// Set `include_dev_fallback` to `false` when checking whether `unkernel` is
+/// Set `include_dev_fallback` to `false` when checking whether `wasm` is
 /// explicitly installed for zero-config auto-selection.
-pub fn probe_unkernel_runtime(
+pub fn probe_wasm_runtime(
     msb_home: Option<&Path>,
     msb_bin: Option<&Path>,
     include_dev_fallback: bool,
-) -> UnkernelRuntimeStatus {
-    if let Ok(explicit_bin) = std::env::var("MSB_UNKERNEL_BIN")
+) -> WasmRuntimeStatus {
+    if let Ok(explicit_bin) = std::env::var("MSB_WASM_BIN")
         && !explicit_bin.trim().is_empty()
     {
         let path = PathBuf::from(explicit_bin.trim());
         return if path.is_file() {
-            UnkernelRuntimeStatus::Ready {
+            WasmRuntimeStatus::Ready {
                 path,
-                kind: UnkernelWorkerKind::Standalone,
+                kind: WasmWorkerKind::Standalone,
             }
         } else {
-            UnkernelRuntimeStatus::Unavailable {
+            WasmRuntimeStatus::Unavailable {
                 path,
-                reason: "MSB_UNKERNEL_BIN not found".to_string(),
+                reason: "MSB_WASM_BIN not found".to_string(),
             }
         };
     }
 
-    if let Ok(explicit_runner) = std::env::var("MSB_UNKERNEL_RUNNER")
+    if let Ok(explicit_runner) = std::env::var("MSB_WASM_RUNNER")
         && !explicit_runner.trim().is_empty()
     {
         let path = PathBuf::from(explicit_runner.trim());
         return if path.is_file() {
             probe_unkernel_script(&path)
         } else {
-            UnkernelRuntimeStatus::Unavailable {
+            WasmRuntimeStatus::Unavailable {
                 path,
-                reason: "MSB_UNKERNEL_RUNNER not found".to_string(),
+                reason: "MSB_WASM_RUNNER not found".to_string(),
             }
         };
     }
 
     let worker_bin_name = if cfg!(windows) {
-        "unkernel-worker.exe"
+        "msb-wasm-worker.exe"
     } else {
-        "unkernel-worker"
+        "msb-wasm-worker"
     };
 
     let exe_dir = msb_bin
@@ -613,26 +611,26 @@ pub fn probe_unkernel_runtime(
     if let Some(dir) = exe_dir {
         let adjacent_bin = dir.join(worker_bin_name);
         if adjacent_bin.is_file() {
-            return UnkernelRuntimeStatus::Ready {
+            return WasmRuntimeStatus::Ready {
                 path: adjacent_bin,
-                kind: UnkernelWorkerKind::Standalone,
+                kind: WasmWorkerKind::Standalone,
             };
         }
-        let adjacent_script = dir.join("unkernel").join("runner.mjs");
+        let adjacent_script = dir.join("wasm").join("runner.mjs");
         if adjacent_script.is_file() {
             return probe_unkernel_script(&adjacent_script);
         }
     }
 
     if let Some(home) = msb_home {
-        let home_bin = home.join("unkernel").join(worker_bin_name);
+        let home_bin = home.join("wasm").join(worker_bin_name);
         if home_bin.is_file() {
-            return UnkernelRuntimeStatus::Ready {
+            return WasmRuntimeStatus::Ready {
                 path: home_bin,
-                kind: UnkernelWorkerKind::Standalone,
+                kind: WasmWorkerKind::Standalone,
             };
         }
-        let home_script = home.join("unkernel").join("runner.mjs");
+        let home_script = home.join("wasm").join("runner.mjs");
         if home_script.is_file() {
             return probe_unkernel_script(&home_script);
         }
@@ -645,31 +643,31 @@ pub fn probe_unkernel_runtime(
         }
     }
 
-    UnkernelRuntimeStatus::NotInstalled
+    WasmRuntimeStatus::NotInstalled
 }
 
 /// Probe the configured/default `node` executable and return `(major, raw_version)`.
 pub fn probe_default_node_version() -> Result<(u32, String), String> {
-    let node = std::env::var("MSB_UNKERNEL_NODE")
+    let node = std::env::var("MSB_WASM_NODE")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "node".to_string());
     probe_node_version(&node)
 }
 
-fn probe_unkernel_script(script: &Path) -> UnkernelRuntimeStatus {
+fn probe_unkernel_script(script: &Path) -> WasmRuntimeStatus {
     match probe_default_node_version() {
-        Ok((major, version)) if major >= 24 => UnkernelRuntimeStatus::Ready {
+        Ok((major, version)) if major >= 24 => WasmRuntimeStatus::Ready {
             path: script.to_path_buf(),
-            kind: UnkernelWorkerKind::NodeBundle {
+            kind: WasmWorkerKind::NodeBundle {
                 node_version: version,
             },
         },
-        Ok((_, version)) => UnkernelRuntimeStatus::Unavailable {
+        Ok((_, version)) => WasmRuntimeStatus::Unavailable {
             path: script.to_path_buf(),
             reason: format!("node {version} found; requires Node.js >= 24"),
         },
-        Err(reason) => UnkernelRuntimeStatus::Unavailable {
+        Err(reason) => WasmRuntimeStatus::Unavailable {
             path: script.to_path_buf(),
             reason: format!("Node.js >= 24 unavailable: {reason}"),
         },
@@ -678,7 +676,7 @@ fn probe_unkernel_script(script: &Path) -> UnkernelRuntimeStatus {
 
 #[cfg(test)]
 fn diagnose_unkernel_backend(msb_home: Option<&Path>, msb_bin: Option<&Path>) -> Check {
-    check_from_unkernel_status(&probe_unkernel_runtime(msb_home, msb_bin, true))
+    check_from_unkernel_status(&probe_wasm_runtime(msb_home, msb_bin, true))
 }
 
 fn probe_node_version(node: &str) -> Result<(u32, String), String> {
@@ -896,12 +894,8 @@ mod tests {
     #[test]
     fn diagnose_unkernel_backend_detects_standalone_and_home_layouts() {
         let _env_guard = crate::test_support::lock_env();
-        let previous = [
-            "MSB_UNKERNEL_BIN",
-            "MSB_UNKERNEL_RUNNER",
-            "MSB_UNKERNEL_NODE",
-        ]
-        .map(|name| (name, std::env::var_os(name)));
+        let previous = ["MSB_WASM_BIN", "MSB_WASM_RUNNER", "MSB_WASM_NODE"]
+            .map(|name| (name, std::env::var_os(name)));
         let _restore = scopeguard::guard(previous, |previous| {
             for (name, value) in previous {
                 // SAFETY: shared environment lock is held by `_env_guard`.
@@ -915,25 +909,25 @@ mod tests {
         });
         // SAFETY: shared environment lock is held by `_env_guard`.
         unsafe {
-            std::env::remove_var("MSB_UNKERNEL_BIN");
-            std::env::remove_var("MSB_UNKERNEL_RUNNER");
+            std::env::remove_var("MSB_WASM_BIN");
+            std::env::remove_var("MSB_WASM_RUNNER");
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let home_bin = dir.path().join("unkernel").join(if cfg!(windows) {
-            "unkernel-worker.exe"
+        let home_bin = dir.path().join("wasm").join(if cfg!(windows) {
+            "msb-wasm-worker.exe"
         } else {
-            "unkernel-worker"
+            "msb-wasm-worker"
         });
         std::fs::create_dir_all(home_bin.parent().unwrap()).unwrap();
         std::fs::write(&home_bin, "").unwrap();
 
-        let status = probe_unkernel_runtime(Some(dir.path()), None, true);
+        let status = probe_wasm_runtime(Some(dir.path()), None, true);
         assert_eq!(
             status,
-            UnkernelRuntimeStatus::Ready {
+            WasmRuntimeStatus::Ready {
                 path: home_bin.clone(),
-                kind: UnkernelWorkerKind::Standalone,
+                kind: WasmWorkerKind::Standalone,
             }
         );
         let check = diagnose_unkernel_backend(Some(dir.path()), None);
@@ -943,14 +937,10 @@ mod tests {
     }
 
     #[test]
-    fn probe_unkernel_runtime_without_dev_fallback_ignores_empty_home() {
+    fn probe_wasm_runtime_without_dev_fallback_ignores_empty_home() {
         let _env_guard = crate::test_support::lock_env();
-        let previous = [
-            "MSB_UNKERNEL_BIN",
-            "MSB_UNKERNEL_RUNNER",
-            "MSB_UNKERNEL_NODE",
-        ]
-        .map(|name| (name, std::env::var_os(name)));
+        let previous = ["MSB_WASM_BIN", "MSB_WASM_RUNNER", "MSB_WASM_NODE"]
+            .map(|name| (name, std::env::var_os(name)));
         let _restore = scopeguard::guard(previous, |previous| {
             for (name, value) in previous {
                 // SAFETY: shared environment lock is held by `_env_guard`.
@@ -964,14 +954,14 @@ mod tests {
         });
         // SAFETY: shared environment lock is held by `_env_guard`.
         unsafe {
-            std::env::remove_var("MSB_UNKERNEL_BIN");
-            std::env::remove_var("MSB_UNKERNEL_RUNNER");
+            std::env::remove_var("MSB_WASM_BIN");
+            std::env::remove_var("MSB_WASM_RUNNER");
         }
 
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            probe_unkernel_runtime(Some(dir.path()), None, false),
-            UnkernelRuntimeStatus::NotInstalled
+            probe_wasm_runtime(Some(dir.path()), None, false),
+            WasmRuntimeStatus::NotInstalled
         );
     }
 }

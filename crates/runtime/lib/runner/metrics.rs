@@ -302,7 +302,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
             tracing::info!(
                 sandbox_id,
                 worker_pid,
-                "unkernel metrics slot reclaimed before first sample; stopping sampler"
+                "wasm metrics slot reclaimed before first sample; stopping sampler"
             );
             return;
         }
@@ -311,7 +311,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
                 sandbox_id,
                 worker_pid,
                 error = %err,
-                "failed to write initial unkernel sandbox metrics"
+                "failed to write initial wasm sandbox metrics"
             );
         }
     }
@@ -324,7 +324,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
             tracing::debug!(
                 sandbox_id,
                 worker_pid,
-                "unkernel worker exited; stopping metrics sampler"
+                "wasm worker exited; stopping metrics sampler"
             );
             break;
         }
@@ -366,7 +366,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
                 tracing::info!(
                     sandbox_id,
                     worker_pid,
-                    "unkernel metrics slot reclaimed; stopping sampler"
+                    "wasm metrics slot reclaimed; stopping sampler"
                 );
                 break;
             }
@@ -375,7 +375,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
                     sandbox_id,
                     worker_pid,
                     error = %err,
-                    "failed to write unkernel sandbox metrics"
+                    "failed to write wasm sandbox metrics"
                 );
             }
         }
@@ -405,7 +405,7 @@ async fn paired_process_snapshot(pid: u32) -> PairedProcessSnapshot {
         }
     })
     .await
-    .expect("unkernel metrics snapshot task panicked")
+    .expect("wasm metrics snapshot task panicked")
 }
 
 fn write_unkernel_sample(

@@ -248,20 +248,20 @@ pub fn msb_binary_download_url(version: &str, arch: &str, os: &str) -> String {
     )
 }
 
-/// Returns the GitHub release download URL for the lean cross-platform `unkernel` bundle.
-pub fn unkernel_bundle_download_url(version: &str, os: &str) -> String {
+/// Returns the GitHub release download URL for the lean cross-platform `wasm` bundle.
+pub fn wasm_bundle_download_url(version: &str, os: &str) -> String {
     let ext = if os == "windows" { "zip" } else { "tar.gz" };
     format!(
-        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/msb-unkernel-bundle.{ext}"
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/msb-wasm-bundle.{ext}"
     )
 }
 
-/// Returns the GitHub release download URL for the standalone `unkernel` SEA worker archive.
-pub fn unkernel_worker_download_url(version: &str, arch: &str, os: &str) -> String {
+/// Returns the GitHub release download URL for the standalone `wasm` SEA worker archive.
+pub fn wasm_worker_download_url(version: &str, arch: &str, os: &str) -> String {
     let target_os = release_target_os(os);
     let ext = if os == "windows" { "zip" } else { "tar.gz" };
     format!(
-        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/msb-unkernel-worker-{target_os}-{arch}.{ext}"
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/msb-wasm-worker-{target_os}-{arch}.{ext}"
     )
 }
 

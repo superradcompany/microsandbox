@@ -180,7 +180,7 @@ impl NativeBridgeClient {
     }
 
     /// Construct a desktop [`LocalContext`](microsandbox::LocalContext) client
-    /// backed by `msb` (`libkrun` KVM/HVF/WHP by default, or `unkernel`).
+    /// backed by `msb` (`vm` KVM/HVF/WHP by default, or `wasm`).
     #[uniffi::constructor]
     pub fn new_local(options_json: Option<String>) -> Result<Arc<Self>, NativeBridgeError> {
         let context = runtime_ops::build_local_context(options_json.as_deref())?;
@@ -999,7 +999,7 @@ pub fn sdk_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-/// Return whether this build includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+/// Return whether this build includes the desktop local VM runtime (`msb` + `vm` / `wasm`).
 #[uniffi::export]
 pub fn has_local_runtime() -> bool {
     cfg!(feature = "local")

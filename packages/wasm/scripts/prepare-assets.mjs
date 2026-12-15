@@ -29,8 +29,8 @@ const candidates = [
   explicitPath,
   process.env.MSB_AGENTD_BIN ? resolve(process.env.MSB_AGENTD_BIN) : null,
   resolve(repoRoot, "build/agentd"),
-  process.env.MSB_HOME ? resolve(process.env.MSB_HOME, "unkernel/agentd-aarch64") : null,
-  process.env.HOME ? resolve(process.env.HOME, ".microsandbox/unkernel/agentd-aarch64") : null,
+  process.env.MSB_HOME ? resolve(process.env.MSB_HOME, "wasm/agentd-aarch64") : null,
+  process.env.HOME ? resolve(process.env.HOME, ".microsandbox/wasm/agentd-aarch64") : null,
 ].filter(Boolean);
 
 const source = candidates.find((p) => isAarch64Elf(p));

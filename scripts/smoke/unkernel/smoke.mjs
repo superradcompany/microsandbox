@@ -79,7 +79,7 @@ async function main() {
   vm.onOutput((bytes) => {
     const text = decoder.decode(bytes);
     consoleLines.push(text);
-    if (process.env.MSB_UNKERNEL_VERBOSE === "1") {
+    if (process.env.MSB_WASM_VERBOSE === "1") {
       process.stdout.write(text);
     }
   });

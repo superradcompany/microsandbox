@@ -42,15 +42,15 @@ RELEASE_FILES = {
     "msb-metrics-linux-x86_64",
     "msb-metrics-windows-aarch64.exe",
     "msb-metrics-windows-x86_64.exe",
-    "msb-unkernel-bundle.tar.gz",
-    "msb-unkernel-bundle.zip",
-    "msb-unkernel-worker-darwin-aarch64.tar.gz",
-    "msb-unkernel-worker-linux-aarch64.tar.gz",
-    "msb-unkernel-worker-linux-x86_64.tar.gz",
-    "msb-unkernel-worker-windows-aarch64.tar.gz",
-    "msb-unkernel-worker-windows-aarch64.zip",
-    "msb-unkernel-worker-windows-x86_64.tar.gz",
-    "msb-unkernel-worker-windows-x86_64.zip",
+    "msb-wasm-bundle.tar.gz",
+    "msb-wasm-bundle.zip",
+    "msb-wasm-worker-darwin-aarch64.tar.gz",
+    "msb-wasm-worker-linux-aarch64.tar.gz",
+    "msb-wasm-worker-linux-x86_64.tar.gz",
+    "msb-wasm-worker-windows-aarch64.tar.gz",
+    "msb-wasm-worker-windows-aarch64.zip",
+    "msb-wasm-worker-windows-x86_64.tar.gz",
+    "msb-wasm-worker-windows-x86_64.zip",
 }
 
 UNIX_RELEASE_BUNDLES = {
@@ -59,10 +59,10 @@ UNIX_RELEASE_BUNDLES = {
     "microsandbox-linux-x86_64.tar.gz",
 }
 
-UNIX_UNKERNEL_WORKERS = {
-    "msb-unkernel-worker-darwin-aarch64.tar.gz",
-    "msb-unkernel-worker-linux-aarch64.tar.gz",
-    "msb-unkernel-worker-linux-x86_64.tar.gz",
+UNIX_WASM_WORKERS = {
+    "msb-wasm-worker-darwin-aarch64.tar.gz",
+    "msb-wasm-worker-linux-aarch64.tar.gz",
+    "msb-wasm-worker-linux-x86_64.tar.gz",
 }
 
 WHEEL_MSB_PATH = "microsandbox/_bundled/bin/msb"
@@ -153,8 +153,8 @@ def validate_release_files(root: Path, errors: list[str]) -> list[Path]:
         require_nonempty(path, errors)
         if path.name in UNIX_RELEASE_BUNDLES:
             validate_bundle_executable(path, errors)
-        elif path.name in UNIX_UNKERNEL_WORKERS:
-            validate_bundle_executable(path, errors, "unkernel-worker")
+        elif path.name in UNIX_WASM_WORKERS:
+            validate_bundle_executable(path, errors, "msb-wasm-worker")
     return files
 
 

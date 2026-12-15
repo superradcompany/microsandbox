@@ -62,7 +62,7 @@ object RustCore {
     /** Return the compiled `sdk/rust` (`microsandbox-uniffi`) crate version. */
     fun version(): String = sdkVersion()
 
-    /** Return `true` when this native library includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`). */
+    /** Return `true` when this native library includes the desktop local VM runtime (`msb` + `vm` / `wasm`). */
     fun hasLocalRuntime(): Boolean = isAvailable() && nativeHasLocalRuntime()
 
     /** Return `true` when this native library includes the Managed Cloud backend (`RemoteContext`). */

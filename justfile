@@ -84,9 +84,15 @@ _install-dev-deps:
 # Build all binary dependencies (agentd + libkrunfw).
 build-deps: build-agentd build-libkrunfw
 
-# Build a standalone self-contained `unkernel-worker` executable (Node >= 25.5 SEA).
-build-unkernel-worker output="build/unkernel-worker":
-    node scripts/build-unkernel-worker.mjs --output {{ output }}
+# Build a standalone self-contained `msb-wasm-worker` executable (Node >= 25.5 SEA).
+build-wasm-worker output="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "{{ output }}" ]; then
+        node scripts/build-unkernel-worker.mjs --output "{{ output }}"
+    else
+        node scripts/build-unkernel-worker.mjs
+    fi
 
 # Build agentd as a static Linux/musl binary. Requires: musl-tools (apt) or musl-dev (apk).
 [linux]
@@ -290,7 +296,7 @@ test-snapshot-live *args:
     import runpy
     runpy.run_path("scripts/smoke/cli/snapshot-branch.py", run_name="__main__")
 
-# Run the cross-backend CLI parity smoke test (`--backend unkernel|libkrun --binary <msb>`).
+# Run the cross-backend CLI parity smoke test (`--backend wasm|vm --binary <msb>`).
 [unix]
 [script("python3")]
 [positional-arguments]
@@ -359,35 +365,39 @@ install:
 install:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/dev-windows.ps1 install
 
-# Install the unkernel host worker into ~/.microsandbox/unkernel/ (or $MSB_HOME/unkernel/).
+# Install the wasm host worker into ~/.microsandbox/wasm/ (or $MSB_HOME/wasm/).
 # Modes:
-#   - bundle (default): self-contained {runner.mjs, unkernel.wasm} with zero node_modules (requires Node >= 24)
-#   - standalone: zero-Node SEA executable unkernel-worker (requires Node >= 25.5 at build time)
-install-unkernel mode="bundle":
+#   - bundle (default): self-contained {runner.mjs, unkernel*.wasm} with zero node_modules (requires Node >= 24)
+#   - standalone: zero-Node SEA executable msb-wasm-worker (requires Node >= 25.5 at build time)
+install-wasm mode="bundle":
     #!/usr/bin/env bash
     set -euo pipefail
     home_dir="${MSB_HOME:-$HOME/.microsandbox}"
-    dest_dir="${home_dir}/unkernel"
+    dest_dir="${home_dir}/wasm"
     case "{{ mode }}" in
         bundle)
             node scripts/build-unkernel-worker.mjs --bundle-dir "${dest_dir}"
             ;;
         standalone)
-            node scripts/build-unkernel-worker.mjs --output "${dest_dir}/unkernel-worker"
+            worker_bin="msb-wasm-worker"
+            case "$(uname -s)" in
+                MINGW*|MSYS*|CYGWIN*) worker_bin="msb-wasm-worker.exe" ;;
+            esac
+            node scripts/build-unkernel-worker.mjs --output "${dest_dir}/${worker_bin}"
             ;;
         *)
-            echo "error: unknown install-unkernel mode '{{ mode }}' (expected 'bundle' or 'standalone')" >&2
+            echo "error: unknown install-wasm mode '{{ mode }}' (expected 'bundle' or 'standalone')" >&2
             exit 2
             ;;
     esac
 
-# Remove installed unkernel host worker assets from ~/.microsandbox/unkernel/ (or $MSB_HOME/unkernel/).
-uninstall-unkernel:
+# Remove installed wasm host worker assets from ~/.microsandbox/wasm/ (or $MSB_HOME/wasm/).
+uninstall-wasm:
     #!/usr/bin/env bash
     set -euo pipefail
     home_dir="${MSB_HOME:-$HOME/.microsandbox}"
-    rm -rf "${home_dir}/unkernel"
-    echo "Removed unkernel assets from ${home_dir}/unkernel"
+    rm -rf "${home_dir}/wasm"
+    echo "Removed wasm runtime assets from ${home_dir}/wasm"
 
 # Remove installed binaries from ~/.microsandbox/{bin,lib}/.
 [linux]

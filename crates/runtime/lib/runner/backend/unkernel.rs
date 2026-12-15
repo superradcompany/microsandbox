@@ -64,28 +64,28 @@ use crate::{RuntimeError, RuntimeResult};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Environment override pointing to a standalone bundled `unkernel` worker executable
+/// Environment override pointing to a standalone bundled wasm worker executable
 /// (for example a Node SEA or Bun single-file executable requiring no external Node).
-pub const ENV_UNKERNEL_BIN: &str = "MSB_UNKERNEL_BIN";
+pub const ENV_UNKERNEL_BIN: &str = "MSB_WASM_BIN";
 
-/// Environment override pointing to the `unkernel` Node runner script (`runner.mjs`).
-pub const ENV_UNKERNEL_RUNNER: &str = "MSB_UNKERNEL_RUNNER";
+/// Environment override pointing to the wasm Node runner script (`runner.mjs`).
+pub const ENV_UNKERNEL_RUNNER: &str = "MSB_WASM_RUNNER";
 
-/// Environment override selecting the Node.js executable (>= 24) for the `unkernel` worker.
-pub const ENV_UNKERNEL_NODE: &str = "MSB_UNKERNEL_NODE";
+/// Environment override selecting the Node.js executable (>= 24) for the wasm worker.
+pub const ENV_UNKERNEL_NODE: &str = "MSB_WASM_NODE";
 
 /// Environment override pointing to a static `aarch64-unknown-linux-musl` `agentd` binary.
 pub const ENV_UNKERNEL_AGENTD: &str = "MSB_AGENTD_BIN";
 
-/// Environment override pointing to an `unkernel` checkpoint directory or
+/// Environment override pointing to a wasm checkpoint directory or
 /// `unkernel-memory.bin` snapshot file to restore instead of cold-booting.
-pub const ENV_UNKERNEL_RESTORE: &str = "MSB_UNKERNEL_RESTORE";
+pub const ENV_UNKERNEL_RESTORE: &str = "MSB_WASM_RESTORE";
 
 /// Environment override controlling guest ASLR (`1`/`true`/`on` or `0`/`false`/`off`).
 ///
 /// Defaults to `1` when [`BootstrapSecurityProfile::Restricted`] is active and `0` otherwise
 /// so `kwemu` JIT translation caches stay hot by default.
-pub const ENV_UNKERNEL_ASLR: &str = "MSB_UNKERNEL_ASLR";
+pub const ENV_UNKERNEL_ASLR: &str = "MSB_WASM_ASLR";
 
 /// Metadata filename written inside an `unkernel` checkpoint directory.
 pub const UNKERNEL_CHECKPOINT_MANIFEST: &str = "unkernel-checkpoint.json";
@@ -137,11 +137,11 @@ pub(crate) struct WorkerHold {
     pub(crate) reply: serde_json::Value,
 }
 
-/// Resolved host launcher for the out-of-process `unkernel` worker.
+/// Resolved host launcher for the out-of-process wasm worker.
 ///
 /// Gives operators full control over execution: a standalone bundled executable
-/// (`MSB_UNKERNEL_BIN` or adjacent `unkernel-worker`) with zero Node dependency,
-/// or a Node.js (>= 24) script (`MSB_UNKERNEL_RUNNER`, bundled `unkernel/runner.mjs`,
+/// (`MSB_WASM_BIN` or adjacent `msb-wasm-worker`) with zero Node dependency,
+/// or a Node.js (>= 24) script (`MSB_WASM_RUNNER`, bundled `wasm/runner.mjs`,
 /// or the repo development runner).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnkernelWorkerLauncher {
@@ -150,7 +150,7 @@ pub enum UnkernelWorkerLauncher {
 
     /// Node.js script invoked as `<node> <script> <spec_path>`.
     NodeScript {
-        /// Node.js executable name or path (`MSB_UNKERNEL_NODE` or `"node"`).
+        /// Node.js executable name or path (`MSB_WASM_NODE` or `"node"`).
         node: String,
 
         /// Path to `runner.mjs`.
@@ -303,7 +303,7 @@ pub(crate) struct WorkerCapacityState {
 /// `unkernel` checkpoint directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnkernelCheckpointManifest {
-    /// Always `"unkernel"`; distinguishes from `libkrun` checkpoints.
+    /// Always `"wasm"`; distinguishes from `vm` checkpoints.
     pub backend: String,
 
     /// Version 2 requires activation of a frozen workload.
@@ -756,8 +756,8 @@ impl UnkernelBackend {
     /// Search order:
     /// 1. `MSB_AGENTD_BIN` explicit override
     /// 2. Embedded `agentd` when compiled for an `aarch64` host
-    /// 3. `agentd-aarch64` sibling next to the resolved worker (`MSB_UNKERNEL_BIN` / `MSB_UNKERNEL_RUNNER`)
-    /// 4. `<msb-exe-dir>/unkernel/agentd-aarch64` and `$MSB_HOME/unkernel/agentd-aarch64`
+    /// 3. `agentd-aarch64` sibling next to the resolved worker (`MSB_WASM_BIN` / `MSB_WASM_RUNNER`)
+    /// 4. `<msb-exe-dir>/wasm/agentd-aarch64` and `$MSB_HOME/wasm/agentd-aarch64`
     /// 5. Repo development fallback (`build/agentd` if `aarch64`)
     pub fn resolve_agentd_bin(staging_dir: &Path) -> RuntimeResult<PathBuf> {
         if let Ok(explicit) = env::var(ENV_UNKERNEL_AGENTD)
@@ -794,18 +794,18 @@ impl UnkernelBackend {
         if let Ok(exe) = env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {
-            candidates.push(exe_dir.join("unkernel").join("agentd-aarch64"));
+            candidates.push(exe_dir.join("wasm").join("agentd-aarch64"));
         }
         if let Ok(home) = env::var("MSB_HOME")
             && !home.trim().is_empty()
         {
-            candidates.push(PathBuf::from(home).join("unkernel").join("agentd-aarch64"));
+            candidates.push(PathBuf::from(home).join("wasm").join("agentd-aarch64"));
         }
         if let Some(user_home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
             candidates.push(
                 PathBuf::from(user_home)
                     .join(".microsandbox")
-                    .join("unkernel")
+                    .join("wasm")
                     .join("agentd-aarch64"),
             );
         }
@@ -818,12 +818,12 @@ impl UnkernelBackend {
         }
 
         Err(RuntimeError::Custom(format!(
-            "unkernel requires a static aarch64 Linux agentd binary; install the unkernel runtime (`msb self runtime install unkernel` or `install.sh --runtime unkernel`) or set {ENV_UNKERNEL_AGENTD} to its path"
+            "wasm runtime requires a static aarch64 Linux agentd binary; install the wasm runtime (`msb self runtime install wasm` or `install.sh --runtime wasm`) or set {ENV_UNKERNEL_AGENTD} to its path"
         )))
     }
 
-    /// Resolve an `unkernel` memory snapshot path from `config.vm.checkpoint_restore`
-    /// or `MSB_UNKERNEL_RESTORE`.
+    /// Resolve a wasm memory snapshot path from `config.vm.checkpoint_restore`
+    /// or `MSB_WASM_RESTORE`.
     ///
     /// Rejects `libkrun` checkpoints explicitly so incompatible memory/device
     /// formats fail fast before starting the worker.
@@ -877,7 +877,7 @@ impl UnkernelBackend {
     ) -> Result<WorkerHold, String> {
         let hold = Self::worker_request(path, request).map_err(|e| e.to_string())?;
         if hold.reply["held"] != true {
-            return Err("unkernel worker did not confirm hold; upgrade the worker".into());
+            return Err("wasm worker did not confirm hold; upgrade the worker".into());
         }
         Ok(hold)
     }
@@ -886,7 +886,7 @@ impl UnkernelBackend {
         #[cfg(unix)]
         let mut stream = {
             let stream = WorkerStream::connect(path).map_err(|e| {
-                RuntimeError::Custom(format!("connect unkernel worker {}: {e}", path.display()))
+                RuntimeError::Custom(format!("connect wasm worker {}: {e}", path.display()))
             })?;
             stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
             stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
@@ -895,7 +895,7 @@ impl UnkernelBackend {
         #[cfg(windows)]
         let mut stream = fs::OpenOptions::new().read(true).write(true).open(path)?;
         writeln!(stream, "{request}")
-            .map_err(|e| RuntimeError::Custom(format!("write unkernel worker request: {e}")))?;
+            .map_err(|e| RuntimeError::Custom(format!("write wasm worker request: {e}")))?;
         stream.flush()?;
         let mut stream = BufReader::new(stream);
         // On a timeout the stream drops here. EOF cancels a pending snapshot
@@ -912,12 +912,12 @@ impl UnkernelBackend {
             .read_line(&mut response_line)
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-                    RuntimeError::Custom("timed out waiting for unkernel worker response".into())
+                    RuntimeError::Custom("timed out waiting for wasm worker response".into())
                 }
-                _ => RuntimeError::Custom(format!("read unkernel worker response: {error}")),
+                _ => RuntimeError::Custom(format!("read wasm worker response: {error}")),
             })?;
         serde_json::from_str(response_line.trim())
-            .map_err(|err| RuntimeError::Custom(format!("decode unkernel worker response: {err}")))
+            .map_err(|err| RuntimeError::Custom(format!("decode wasm worker response: {err}")))
     }
 
     fn read_worker_reply(stream: &mut BufReader<WorkerStream>) -> RuntimeResult<serde_json::Value> {
@@ -928,7 +928,7 @@ impl UnkernelBackend {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown worker control failure");
             return Err(RuntimeError::Custom(format!(
-                "unkernel worker control op failed: {reason}"
+                "wasm worker control op failed: {reason}"
             )));
         }
         Ok(value)
@@ -941,7 +941,7 @@ impl UnkernelBackend {
         #[cfg(unix)]
         let mut stream = {
             let stream = WorkerStream::connect(path).map_err(|e| {
-                RuntimeError::Custom(format!("connect unkernel worker {}: {e}", path.display()))
+                RuntimeError::Custom(format!("connect wasm worker {}: {e}", path.display()))
             })?;
             stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
             stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
@@ -950,7 +950,7 @@ impl UnkernelBackend {
         #[cfg(windows)]
         let mut stream = fs::OpenOptions::new().read(true).write(true).open(path)?;
         writeln!(stream, "{request}")
-            .map_err(|e| RuntimeError::Custom(format!("write unkernel worker request: {e}")))?;
+            .map_err(|e| RuntimeError::Custom(format!("write wasm worker request: {e}")))?;
         stream.flush()?;
         let mut stream = BufReader::new(stream);
         Self::read_worker_reply_raw(&mut stream)
@@ -1159,7 +1159,7 @@ impl UnkernelBackend {
                 )
             })
             .await
-            .map_err(|err| format!("join unkernel snapshot task: {err}"))?
+            .map_err(|err| format!("join wasm snapshot task: {err}"))?
             .map_err(|err| err.to_string())
         }
         .await;
@@ -1274,10 +1274,7 @@ impl UnkernelBackend {
                 .get("error")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown worker control failure");
-            return Err((
-                format!("unkernel worker control op failed: {reason}"),
-                actual,
-            ));
+            return Err((format!("wasm worker control op failed: {reason}"), actual));
         }
         Ok(actual.unwrap_or(cpus))
     }
@@ -1308,10 +1305,7 @@ impl UnkernelBackend {
                 .get("error")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown worker control failure");
-            return Err((
-                format!("unkernel worker control op failed: {reason}"),
-                actual,
-            ));
+            return Err((format!("wasm worker control op failed: {reason}"), actual));
         }
         Ok(actual.unwrap_or(memory_mib))
     }
@@ -1325,10 +1319,10 @@ impl UnkernelBackend {
 
     /// Resolve the host worker launcher according to operator preference:
     ///
-    /// 1. `MSB_UNKERNEL_BIN` (standalone bundled executable)
-    /// 2. `MSB_UNKERNEL_RUNNER` (explicit Node.js `runner.mjs` script)
-    /// 3. Bundled alongside the current `msb` executable (`unkernel-worker` or `unkernel/runner.mjs`)
-    /// 4. Installed under `msb_home` (`unkernel/unkernel-worker` or `unkernel/runner.mjs`)
+    /// 1. `MSB_WASM_BIN` (standalone bundled executable)
+    /// 2. `MSB_WASM_RUNNER` (explicit Node.js `runner.mjs` script)
+    /// 3. Bundled alongside the current `msb` executable (`msb-wasm-worker` or `wasm/runner.mjs`)
+    /// 4. Installed under `msb_home` (`wasm/msb-wasm-worker` or `wasm/runner.mjs`)
     /// 5. Repo development fallback (`scripts/smoke/unkernel/runner.mjs`)
     pub fn resolve_worker_launcher(
         msb_home: Option<&Path>,
@@ -1362,9 +1356,9 @@ impl UnkernelBackend {
         }
 
         let worker_bin_name = if cfg!(windows) {
-            "unkernel-worker.exe"
+            "msb-wasm-worker.exe"
         } else {
-            "unkernel-worker"
+            "msb-wasm-worker"
         };
 
         if let Ok(exe) = env::current_exe()
@@ -1374,7 +1368,7 @@ impl UnkernelBackend {
             if adjacent_bin.is_file() {
                 return Ok(UnkernelWorkerLauncher::StandaloneBinary(adjacent_bin));
             }
-            let adjacent_script = exe_dir.join("unkernel").join("runner.mjs");
+            let adjacent_script = exe_dir.join("wasm").join("runner.mjs");
             if adjacent_script.is_file() {
                 return Ok(UnkernelWorkerLauncher::NodeScript {
                     node,
@@ -1384,11 +1378,11 @@ impl UnkernelBackend {
         }
 
         if let Some(home) = msb_home {
-            let home_bin = home.join("unkernel").join(worker_bin_name);
+            let home_bin = home.join("wasm").join(worker_bin_name);
             if home_bin.is_file() {
                 return Ok(UnkernelWorkerLauncher::StandaloneBinary(home_bin));
             }
-            let home_script = home.join("unkernel").join("runner.mjs");
+            let home_script = home.join("wasm").join("runner.mjs");
             if home_script.is_file() {
                 return Ok(UnkernelWorkerLauncher::NodeScript {
                     node,
@@ -1406,7 +1400,7 @@ impl UnkernelBackend {
         }
 
         Err(RuntimeError::Custom(format!(
-            "unkernel backend: worker not found; run 'just install-unkernel', set {ENV_UNKERNEL_BIN} or {ENV_UNKERNEL_RUNNER}, or run 'msb doctor' to inspect runtime availability"
+            "wasm runtime: worker not found; run 'msb self runtime install wasm' (or 'just install-wasm'), set {ENV_UNKERNEL_BIN} or {ENV_UNKERNEL_RUNNER}, or run 'msb doctor' to inspect runtime availability"
         )))
     }
 
@@ -1432,7 +1426,7 @@ impl UnkernelBackend {
         let mut child = Self::spawn_worker(runner_script, spec_path)?;
         child.wait().map_err(|err| {
             RuntimeError::Custom(format!(
-                "failed waiting for unkernel worker ({}): {err}",
+                "failed waiting for wasm worker ({}): {err}",
                 runner_script.display()
             ))
         })
@@ -1459,7 +1453,7 @@ impl UnkernelWorkerLauncher {
             .arg("--capabilities")
             .stderr(Stdio::null())
             .output()
-            .map_err(|err| RuntimeError::Custom(format!("probe unkernel worker: {err}")))?;
+            .map_err(|err| RuntimeError::Custom(format!("probe wasm worker: {err}")))?;
         let capabilities = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok();
         if !output.status.success()
             || capabilities
@@ -1468,7 +1462,7 @@ impl UnkernelWorkerLauncher {
                 != Some(&serde_json::Value::Bool(true))
         {
             return Err(RuntimeError::Custom(
-                "incompatible unkernel worker: upgrade the worker to restore saved 9P state".into(),
+                "incompatible wasm worker: upgrade the worker to restore saved 9P state".into(),
             ));
         }
         Ok(())
@@ -1498,7 +1492,7 @@ impl UnkernelWorkerLauncher {
         }
         command.spawn().map_err(|err| {
             RuntimeError::Custom(format!(
-                "failed to launch unkernel worker ({}): {err}",
+                "failed to launch wasm worker ({}): {err}",
                 self.display()
             ))
         })
@@ -1524,7 +1518,7 @@ impl NetFrameStreamBridge {
         let dup_fd = dup_cloexec(backend.raw_socket_fd())?;
         // SAFETY: `OwnedFd` keeps the duplicated descriptor open and valid until `AsyncFd` drops it.
         let rx_wake = unsafe { AsyncFd::register_with_interest(dup_fd, Interest::READABLE) }
-            .map_err(|err| RuntimeError::Custom(format!("register unkernel net wake fd: {err}")))?;
+            .map_err(|err| RuntimeError::Custom(format!("register wasm net wake fd: {err}")))?;
         let backend = Arc::new(Mutex::new(backend));
 
         let task = tokio::spawn(async move {
@@ -1543,7 +1537,7 @@ impl NetFrameStreamBridge {
                     }
                     let frame_len = u32::from_be_bytes(len_buf) as usize;
                     if frame_len == 0 || frame_len > MAX_ETHERNET_FRAME_BYTES {
-                        tracing::debug!(frame_len, "dropping invalid unkernel TX frame length");
+                        tracing::debug!(frame_len, "dropping invalid wasm TX frame length");
                         break;
                     }
                     frame.resize(frame_len, 0);
@@ -1604,7 +1598,7 @@ impl NetFrameStreamBridge {
             .create(pipe_name)
             .map_err(|err| {
                 RuntimeError::Custom(format!(
-                    "create unkernel network pipe {}: {err}",
+                    "create wasm network pipe {}: {err}",
                     pipe_name.display()
                 ))
             })?;
@@ -1626,7 +1620,7 @@ impl NetFrameStreamBridge {
                     }
                     let frame_len = u32::from_be_bytes(len_buf) as usize;
                     if frame_len == 0 || frame_len > MAX_ETHERNET_FRAME_BYTES {
-                        tracing::debug!(frame_len, "dropping invalid unkernel TX frame length");
+                        tracing::debug!(frame_len, "dropping invalid wasm TX frame length");
                         break;
                     }
                     frame.resize(frame_len, 0);
@@ -1680,7 +1674,7 @@ impl VsockDgramStreamBridge {
             .prefix("msb-uk-dgram-")
             .tempdir_in("/tmp")
             .map_err(|err| {
-                RuntimeError::Custom(format!("create unkernel vsock dgram peer directory: {err}"))
+                RuntimeError::Custom(format!("create wasm vsock dgram peer directory: {err}"))
             })?;
         let peer_dir_path = peer_dir.path().to_path_buf();
 
@@ -1719,7 +1713,7 @@ impl VsockDgramStreamBridge {
                 let guest_port = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
                 let len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
                 if len > MAX_DGRAM_FRAME_BYTES {
-                    tracing::debug!(len, "dropping oversized unkernel vsock dgram frame");
+                    tracing::debug!(len, "dropping oversized wasm vsock dgram frame");
                     break;
                 }
                 payload.resize(len, 0);
@@ -1737,7 +1731,7 @@ impl VsockDgramStreamBridge {
                         tracing::debug!(
                             host_port,
                             guest_port,
-                            "dropping unkernel vsock dgram peer beyond active limit"
+                            "dropping wasm vsock dgram peer beyond active limit"
                         );
                         continue;
                     }
@@ -1749,7 +1743,7 @@ impl VsockDgramStreamBridge {
                             tracing::debug!(
                                 path = %bound_path.display(),
                                 %err,
-                                "failed to bind unkernel vsock dgram peer socket"
+                                "failed to bind wasm vsock dgram peer socket"
                             );
                             continue;
                         }
@@ -1762,7 +1756,7 @@ impl VsockDgramStreamBridge {
                         tracing::debug!(
                             host_socket = %host_socket.display(),
                             %err,
-                            "failed to connect unkernel vsock dgram peer socket"
+                            "failed to connect wasm vsock dgram peer socket"
                         );
                         continue;
                     }
@@ -1842,14 +1836,14 @@ impl VmBackend for UnkernelBackend {
         let effective_max_cpus = vm.max_cpus.max(vm.vcpus);
         if vm.vcpus == 0 || effective_max_cpus > UNKERNEL_MAX_CPUS {
             return Err(RuntimeError::Custom(format!(
-                "unkernel backend supports 1..={UNKERNEL_MAX_CPUS} vCPUs, got vcpus={} max_cpus={}",
+                "wasm runtime supports 1..={UNKERNEL_MAX_CPUS} vCPUs, got vcpus={} max_cpus={}",
                 vm.vcpus, vm.max_cpus
             )));
         }
 
         if vm.memory_mib == 0 {
             return Err(RuntimeError::Custom(
-                "unkernel backend requires memory_mib > 0".into(),
+                "wasm runtime requires memory_mib > 0".into(),
             ));
         }
 
@@ -1868,19 +1862,19 @@ impl VmBackend for UnkernelBackend {
             }
             .map_err(|err| {
                 RuntimeError::Custom(format!(
-                    "unkernel bind rootfs {} is unavailable: {err}",
+                    "wasm bind rootfs {} is unavailable: {err}",
                     rootfs_path.display()
                 ))
             })?;
             if !vm.rootfs_follow_root_symlinks && meta.file_type().is_symlink() {
                 return Err(RuntimeError::Custom(format!(
-                    "unkernel bind rootfs {} must not be a symlink",
+                    "wasm bind rootfs {} must not be a symlink",
                     rootfs_path.display()
                 )));
             }
             if !meta.is_dir() {
                 return Err(RuntimeError::Custom(format!(
-                    "unkernel bind rootfs {} is not a directory",
+                    "wasm bind rootfs {} is not a directory",
                     rootfs_path.display()
                 )));
             }
@@ -1890,7 +1884,7 @@ impl VmBackend for UnkernelBackend {
             && spec.layers.is_empty()
         {
             return Err(RuntimeError::Custom(
-                "unkernel root disk chain must contain at least one layer".into(),
+                "wasm root disk chain must contain at least one layer".into(),
             ));
         }
 
@@ -1898,13 +1892,13 @@ impl VmBackend for UnkernelBackend {
             && spec.layers.is_empty()
         {
             return Err(RuntimeError::Custom(
-                "unkernel upper disk chain must contain at least one layer".into(),
+                "wasm upper disk chain must contain at least one layer".into(),
             ));
         }
 
         if !vm.backends.is_empty() {
             return Err(RuntimeError::Custom(
-                "unkernel backend does not support custom in-process virtiofs backends".into(),
+                "wasm runtime does not support custom in-process virtiofs backends".into(),
             ));
         }
 
@@ -1912,7 +1906,7 @@ impl VmBackend for UnkernelBackend {
         for route in &vm.vsock {
             if route.socket_type != VsockSocketType::Stream {
                 return Err(RuntimeError::Custom(format!(
-                    "unkernel backend only supports AF_VSOCK stream routes on this platform (port {} requested {:?})",
+                    "wasm runtime only supports AF_VSOCK stream routes on this platform (port {} requested {:?})",
                     route.port, route.socket_type
                 )));
             }
@@ -1925,7 +1919,7 @@ impl VmBackend for UnkernelBackend {
         );
         if root_disk_count + vm.disks.len() > UNKERNEL_MAX_DISKS {
             return Err(RuntimeError::Custom(format!(
-                "unkernel backend supports at most {UNKERNEL_MAX_DISKS} total block devices"
+                "wasm runtime supports at most {UNKERNEL_MAX_DISKS} total block devices"
             )));
         }
 
@@ -1967,7 +1961,7 @@ fn dup_cloexec(raw_fd: RawFd) -> RuntimeResult<OwnedFd> {
     let duped = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
         return Err(RuntimeError::Custom(format!(
-            "dup unkernel net wake fd: {}",
+            "dup wasm net wake fd: {}",
             std::io::Error::last_os_error()
         )));
     }
@@ -2223,13 +2217,13 @@ fn read_unkernel_manifest(dir: &Path) -> RuntimeResult<UnkernelCheckpointManifes
     if manifest_path.is_file() {
         let raw = fs::read_to_string(&manifest_path).map_err(|err| {
             RuntimeError::Custom(format!(
-                "read unkernel checkpoint manifest {}: {err}",
+                "read wasm checkpoint manifest {}: {err}",
                 manifest_path.display()
             ))
         })?;
         let manifest: UnkernelCheckpointManifest = serde_json::from_str(&raw).map_err(|err| {
             RuntimeError::Custom(format!(
-                "parse unkernel checkpoint manifest {}: {err}",
+                "parse wasm checkpoint manifest {}: {err}",
                 manifest_path.display()
             ))
         })?;
@@ -2270,20 +2264,19 @@ fn resolve_unkernel_manifest_memory(
 ) -> RuntimeResult<PathBuf> {
     if manifest.backend != AGENT_BACKEND_WASM || !matches!(manifest.version, 1 | 2) {
         return Err(RuntimeError::Custom(format!(
-            "unsupported unkernel checkpoint manifest (backend={}, version={})",
+            "unsupported wasm checkpoint manifest (backend={}, version={})",
             manifest.backend, manifest.version
         )));
     }
     if manifest.memory_file.starts_with("sha256:") {
-        let id = microsandbox_image::checkpoint::ObjectId::new(&manifest.memory_file).map_err(
-            |err| RuntimeError::Custom(format!("invalid unkernel memory object id: {err}")),
-        )?;
+        let id = microsandbox_image::checkpoint::ObjectId::new(&manifest.memory_file)
+            .map_err(|err| RuntimeError::Custom(format!("invalid wasm memory object id: {err}")))?;
         let store = microsandbox_image::checkpoint::LocalObjectStore::open(dir)
             .map_err(|err| RuntimeError::Custom(format!("open checkpoint object store: {err}")))?;
         let object_path = store.object_path(&id);
         if !object_path.is_file() {
             return Err(RuntimeError::Custom(format!(
-                "unkernel checkpoint is missing memory object {}",
+                "wasm checkpoint is missing memory object {}",
                 object_path.display()
             )));
         }
@@ -2294,14 +2287,14 @@ fn resolve_unkernel_manifest_memory(
         || manifest.memory_file.contains("..")
     {
         return Err(RuntimeError::Custom(format!(
-            "invalid unkernel checkpoint memory filename: {}",
+            "invalid wasm checkpoint memory filename: {}",
             manifest.memory_file
         )));
     }
     let memory_path = dir.join(&manifest.memory_file);
     if !memory_path.is_file() {
         return Err(RuntimeError::Custom(format!(
-            "unkernel checkpoint is missing memory snapshot {}",
+            "wasm checkpoint is missing memory snapshot {}",
             memory_path.display()
         )));
     }
@@ -2318,7 +2311,7 @@ fn resolved_node_executable() -> String {
 fn kwblk_name(index: usize) -> RuntimeResult<String> {
     if index >= UNKERNEL_MAX_DISKS {
         return Err(RuntimeError::Custom(format!(
-            "unkernel backend supports at most {UNKERNEL_MAX_DISKS} block devices"
+            "wasm runtime supports at most {UNKERNEL_MAX_DISKS} block devices"
         )));
     }
     let letter = (b'a' + index as u8) as char;
@@ -2336,9 +2329,9 @@ fn disk_format_str(format: DiskImageFormat) -> &'static str {
 fn translate_layer_chain(
     chain: &[crate::vm::UpperLayerSpec],
 ) -> RuntimeResult<(PathBuf, String, Vec<UnkernelDiskLayerSpec>)> {
-    let head = chain.last().ok_or_else(|| {
-        RuntimeError::Custom("unkernel disk layer chain must not be empty".into())
-    })?;
+    let head = chain
+        .last()
+        .ok_or_else(|| RuntimeError::Custom("wasm disk layer chain must not be empty".into()))?;
     let layers = if chain.len() > 1 {
         chain
             .iter()
@@ -2538,7 +2531,7 @@ fn verify_aarch64_elf(path: &Path) -> RuntimeResult<()> {
     })?;
     if !is_aarch64_elf(&header) {
         return Err(RuntimeError::Custom(format!(
-            "{} is not an aarch64 Linux ELF binary (required by unkernel)",
+            "{} is not an aarch64 Linux ELF binary (required by wasm runtime)",
             path.display()
         )));
     }

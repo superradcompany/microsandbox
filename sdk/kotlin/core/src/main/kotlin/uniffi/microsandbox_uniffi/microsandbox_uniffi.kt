@@ -3253,7 +3253,7 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
     /**
      * Construct a desktop [`LocalContext`](microsandbox::LocalContext) client
-     * backed by `msb` (`libkrun` KVM/HVF/WHP by default, or `unkernel`).
+     * backed by `msb` (`vm` KVM/HVF/WHP by default, or `wasm`).
      */
     @Throws(NativeBridgeException::class) fun `newLocal`(`optionsJson`: kotlin.String?): NativeBridgeClient {
             return FfiConverterTypeNativeBridgeClient.lift(
@@ -4841,7 +4841,7 @@ public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.
 
 
         /**
-         * Return whether this build includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+         * Return whether this build includes the desktop local VM runtime (`msb` + `vm` / `wasm`).
          */ fun `hasLocalRuntime`(): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCall() { _status ->

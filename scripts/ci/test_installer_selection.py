@@ -103,7 +103,7 @@ class SelectionTests(unittest.TestCase):
                  "test", str(self.source), *args],
                 text=True, capture_output=True, timeout=5,
                 env={k: v for k, v in os.environ.items()
-                     if k not in ("MSB_INSTALL_RUNTIME", "MSB_INSTALL_UNKERNEL")},
+                     if k not in ("MSB_INSTALL_RUNTIME", "MSB_INSTALL_WASM")},
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, expected)

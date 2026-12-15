@@ -24,7 +24,7 @@ registerLocalFileReader(async (url: URL) => {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 });
 
-/** Create a direct Node TCP/DNS [`NetBackend`] for `unkernel` sandboxes. */
+/** Create a direct Node TCP/DNS [`NetBackend`] for Wasm sandboxes. */
 export function createNodeDirectNetBackend(): NetBackend {
   const activeSockets = new Set<net.Socket>();
   const activeUdpSockets = new Set<dgram.Socket>();
@@ -391,7 +391,7 @@ export interface DiskLayerInput {
 
 /**
  * Open a single disk or an ordered oldest-to-head multi-layer disk chain
- * (`raw` / `vmdk` / `qcow2`) as one `unkernel` [`BlockDevice`].
+ * (`raw` / `vmdk` / `qcow2`) as one Wasm [`BlockDevice`].
  */
 export async function openDiskChain(
   layers: readonly DiskLayerInput[],
@@ -433,7 +433,7 @@ export async function openDiskChain(
 
 /**
  * Open a Microsandbox OCI EROFS fsmerge `.vmdk` extent descriptor as a
- * read-only `unkernel` [`BlockDevice`] with zero image conversion.
+ * read-only Wasm [`BlockDevice`] with zero image conversion.
  */
 export async function openVmdkExtentDisk(vmdkPath: string): Promise<BlockDevice & { close(): void }> {
   const baseDir = dirname(vmdkPath);

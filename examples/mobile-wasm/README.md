@@ -1,7 +1,7 @@
-# Microsandbox on Mobile (`unkernel` + `agentd` + `NativeBridgeClient`)
+# Microsandbox on Mobile (Wasm + `agentd` + `NativeBridgeClient`)
 
 Minimal starter showing how to run a real Linux Microsandbox (`agentd` PID 1 +
-`unkernel` Wasm Linux) inside an **iOS `WKWebView`** or **Android `WebView`**:
+Wasm Linux runtime) inside an **iOS `WKWebView`** or **Android `WebView`**:
 
 - `web/` — Shared browser/WebView entrypoint built on `@microsandbox/wasm`:
   - Detects iOS (`window.webkit.messageHandlers.msbBridge`), Android (`window.MsbBridge`), or pure-browser fallback.

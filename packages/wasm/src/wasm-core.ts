@@ -408,7 +408,7 @@ export async function buildVolumeConfigRust(
 
 /**
  * Create a [`RustBridgeClient`] driven by `sdk/rust`'s [`BridgeContext`] over a
- * host JS RPC callback (e.g. `WebViewRuntimeHost` or direct `unkernel` handler).
+ * host JS RPC callback (e.g. `WebViewRuntimeHost` or direct Wasm runtime handler).
  */
 export async function createRustBridgeClient(
   rpc: RustBridgeRpcCallback,

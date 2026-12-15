@@ -3270,7 +3270,7 @@ fn run_unkernel_backend(
     let staging = tempfile::Builder::new()
         .prefix("unkernel-")
         .tempdir_in(&config.run_dir)
-        .map_err(|err| RuntimeError::Custom(format!("create unkernel staging directory: {err}")))?;
+        .map_err(|err| RuntimeError::Custom(format!("create wasm staging directory: {err}")))?;
     let staging_dir = staging.path();
     let restore_freeze = restore
         .as_ref()
@@ -3367,8 +3367,7 @@ fn run_unkernel_backend(
                 let guest_net = network.guest_bootstrap_network();
                 if guest_net.ipv4.is_none() && guest_net.ipv6.is_none() {
                     return Err(RuntimeError::Custom(
-                        "unkernel backend networking requires at least one IPv4 or IPv6 route"
-                            .into(),
+                        "wasm runtime networking requires at least one IPv4 or IPv6 route".into(),
                     ));
                 }
 
@@ -3385,7 +3384,7 @@ fn run_unkernel_backend(
                 let bridge = tokio_rt.block_on(async {
                     let listener = tokio::net::UnixListener::bind(&net_sock).map_err(|err| {
                         RuntimeError::Custom(format!(
-                            "bind unkernel network bridge {}: {err}",
+                            "bind wasm network bridge {}: {err}",
                             net_sock.display()
                         ))
                     })?;
@@ -3429,7 +3428,7 @@ fn run_unkernel_backend(
             let bridge = tokio_rt.block_on(async {
                 let listener = tokio::net::UnixListener::bind(&sock_path).map_err(|err| {
                     RuntimeError::Custom(format!(
-                        "bind unkernel vsock dgram bridge {}: {err}",
+                        "bind wasm vsock dgram bridge {}: {err}",
                         sock_path.display()
                     ))
                 })?;
@@ -3477,10 +3476,10 @@ fn run_unkernel_backend(
 
     let spec_path = staging_dir.join("launch-spec.json");
     let spec_json = serde_json::to_vec_pretty(&plan.spec)
-        .map_err(|err| RuntimeError::Custom(format!("serialize unkernel launch spec: {err}")))?;
+        .map_err(|err| RuntimeError::Custom(format!("serialize wasm launch spec: {err}")))?;
     std::fs::write(&spec_path, spec_json).map_err(|err| {
         RuntimeError::Custom(format!(
-            "write unkernel launch spec {}: {err}",
+            "write wasm launch spec {}: {err}",
             spec_path.display()
         ))
     })?;
@@ -3815,7 +3814,7 @@ fn run_unkernel_backend(
             control_handler,
         ) {
             tracing::warn!(
-                "failed to start unkernel control listener at {}: {error}",
+                "failed to start wasm control listener at {}: {error}",
                 host_control_sock.display()
             );
         } else {
@@ -3824,7 +3823,7 @@ fn run_unkernel_backend(
                 && error.kind() != std::io::ErrorKind::InvalidInput
             {
                 tracing::warn!(
-                    "legacy unkernel control endpoint unavailable for {}: {error}",
+                    "legacy wasm control endpoint unavailable for {}: {error}",
                     config.sandbox_name
                 );
             }
@@ -3841,7 +3840,7 @@ fn run_unkernel_backend(
     let (_control_bridge, _bulk_bridge) = tokio_rt.block_on(async {
         let control_listener = tokio::net::UnixListener::bind(&control_sock).map_err(|err| {
             RuntimeError::Custom(format!(
-                "bind unkernel control bridge {}: {err}",
+                "bind wasm control bridge {}: {err}",
                 control_sock.display()
             ))
         })?;
@@ -3850,10 +3849,7 @@ fn run_unkernel_backend(
         let bulk_bridge = match (&bulk_sock, &bulk_shared) {
             (Some(path), Some(bulk)) => {
                 let listener = tokio::net::UnixListener::bind(path).map_err(|err| {
-                    RuntimeError::Custom(format!(
-                        "bind unkernel bulk bridge {}: {err}",
-                        path.display()
-                    ))
+                    RuntimeError::Custom(format!("bind wasm bulk bridge {}: {err}", path.display()))
                 })?;
                 Some(AgentConsoleStreamBridge::spawn(listener, Arc::clone(bulk)))
             }
@@ -3870,7 +3866,7 @@ fn run_unkernel_backend(
             AgentConsolePipeBridge::spawn(control_sock.as_os_str(), Arc::clone(&shared), handle)
                 .map_err(|err| {
                     RuntimeError::Custom(format!(
-                        "bind unkernel control pipe {}: {err}",
+                        "bind wasm control pipe {}: {err}",
                         control_sock.display()
                     ))
                 })?;
@@ -3879,7 +3875,7 @@ fn run_unkernel_backend(
                 AgentConsolePipeBridge::spawn(path.as_os_str(), Arc::clone(bulk), handle).map_err(
                     |err| {
                         RuntimeError::Custom(format!(
-                            "bind unkernel bulk pipe {}: {err}",
+                            "bind wasm bulk pipe {}: {err}",
                             path.display()
                         ))
                     },
@@ -3930,7 +3926,7 @@ fn run_unkernel_backend(
         let net_exit = exit_handle.clone();
         let net_reason = Arc::clone(&exit_reason);
         network_termination_handle.set_hook(Arc::new(move || {
-            tracing::warn!("secret violation requested unkernel sandbox termination");
+            tracing::warn!("secret violation requested wasm sandbox termination");
             net_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
             net_exit.trigger();
         }));
@@ -3949,9 +3945,7 @@ fn run_unkernel_backend(
                 let mut file = std::fs::File::from(parent_watchdog);
                 match read_parent_watchdog_signal(&mut file) {
                     Ok(ParentWatchdogSignal::ParentExited) => {
-                        tracing::info!(
-                            "creator process exited; stopping attached unkernel sandbox"
-                        );
+                        tracing::info!("creator process exited; stopping attached wasm sandbox");
                         watch_reason
                             .store(EXIT_REASON_PARENT_EXIT, std::sync::atomic::Ordering::SeqCst);
                         if request_guest_shutdown(&watch_shared).is_ok() {
@@ -3961,7 +3955,7 @@ fn run_unkernel_backend(
                     }
                     Ok(ParentWatchdogSignal::Detached) => {
                         tracing::debug!(
-                            "attached-parent watchdog detached; leaving unkernel sandbox running"
+                            "attached-parent watchdog detached; leaving wasm sandbox running"
                         );
                     }
                     Err(err) => {
@@ -4006,7 +4000,7 @@ fn run_unkernel_backend(
                 relay_retention_source.map(|source| source.configuration),
                 Some(microsandbox_protocol::init_observation::InitObservation::Builtin),
             ) {
-                tracing::warn!(%err, "failed to confirm unkernel activation in retention journal");
+                tracing::warn!(%err, "failed to confirm wasm activation in retention journal");
             }
             drop(journal);
             Ok::<_, RuntimeError>(relay)
@@ -4020,12 +4014,12 @@ fn run_unkernel_backend(
                         sandbox = %relay_sandbox_name,
                         interval_ms = spec.interval_ms.get(),
                         worker_pid = spec.worker_pid,
-                        "starting unkernel metrics sampler after agent ready"
+                        "starting wasm metrics sampler after agent ready"
                     );
                     tokio::spawn(crate::metrics::run_unkernel_metrics_sampler(spec));
                 }
                 if let Err(err) = relay.run(shutdown_rx, drain_tx).await {
-                    tracing::error!(%err, "unkernel agent relay error");
+                    tracing::error!(%err, "wasm agent relay error");
                     relay_reason.store(
                         EXIT_REASON_AGENT_UNRESPONSIVE,
                         std::sync::atomic::Ordering::SeqCst,
@@ -4034,7 +4028,7 @@ fn run_unkernel_backend(
                 }
             }
             Ok(Err(err)) => {
-                tracing::error!(%err, "unkernel agent failed to reach ready");
+                tracing::error!(%err, "wasm agent failed to reach ready");
                 super::progress::publish_failure(&relay_log_dir, &err);
                 relay_reason.store(
                     EXIT_REASON_AGENT_UNRESPONSIVE,
@@ -4043,7 +4037,7 @@ fn run_unkernel_backend(
                 relay_exit.trigger();
             }
             Err(err) => {
-                tracing::error!(%err, "unkernel wait_ready task panicked");
+                tracing::error!(%err, "wasm wait_ready task panicked");
                 super::progress::publish_failure(
                     &relay_log_dir,
                     &RuntimeError::Custom(format!("agent readiness task failed: {err}")),
@@ -4066,7 +4060,7 @@ fn run_unkernel_backend(
                     EXIT_REASON_SHUTDOWN_REQUESTED,
                     std::sync::atomic::Ordering::SeqCst,
                 );
-                tracing::info!("graceful shutdown requested; waiting for unkernel guest poweroff");
+                tracing::info!("graceful shutdown requested; waiting for wasm guest poweroff");
             }
         });
     }
@@ -4081,7 +4075,7 @@ fn run_unkernel_backend(
             tracing::info!(
                 cmd = %startup_command.cmd,
                 args = ?startup_command.args,
-                "starting unkernel startup command"
+                "starting wasm startup command"
             );
             match crate::startup::run_startup_command(&startup_agent_sock_path, startup_command)
                 .await
@@ -4142,10 +4136,7 @@ fn run_unkernel_backend(
                     {
                         continue;
                     }
-                    tracing::info!(
-                        idle_secs,
-                        "unkernel sandbox idle, requesting guest shutdown"
-                    );
+                    tracing::info!(idle_secs, "wasm sandbox idle, requesting guest shutdown");
                     idle_reason.store(
                         EXIT_REASON_IDLE_TIMEOUT,
                         std::sync::atomic::Ordering::SeqCst,
@@ -4167,7 +4158,7 @@ fn run_unkernel_backend(
         let max_shared = Arc::clone(&shared);
         tokio_rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(max_secs)).await;
-            tracing::info!("unkernel max duration {max_secs}s exceeded, triggering exit");
+            tracing::info!("wasm max duration {max_secs}s exceeded, triggering exit");
             max_reason.store(
                 EXIT_REASON_MAX_DURATION,
                 std::sync::atomic::Ordering::SeqCst,
@@ -4218,7 +4209,7 @@ fn run_unkernel_backend(
 
     let worker_result = worker_child.wait().map_err(|err| {
         RuntimeError::Custom(format!(
-            "failed waiting for unkernel worker ({}): {err}",
+            "failed waiting for wasm worker ({}): {err}",
             worker_launcher.display()
         ))
     });
@@ -4262,7 +4253,7 @@ fn run_unkernel_backend(
                 "cannot reconstruct external mount: the older wasm checkpoint omitted its binding. Capture again with an updated runtime".into(),
             ),
             _ => RuntimeError::Custom(format!(
-                "unkernel worker exited before guest became ready (exit code {exit_code})"
+                "wasm worker exited before guest became ready (exit code {exit_code})"
             )),
         };
         super::progress::publish_failure(&config.log_dir, &error);
@@ -4288,14 +4279,14 @@ fn run_unkernel_backend(
         )
         .await
         {
-            tracing::warn!(%error, "unkernel terminal configuration evidence unavailable");
+            tracing::warn!(%error, "wasm terminal configuration evidence unavailable");
         }
 
         if let Err(error) = writeback_guard.release(&db).await {
-            tracing::warn!(%error, "release writeback pressure membership at unkernel exit");
+            tracing::warn!(%error, "release writeback pressure membership at wasm exit");
         }
         if let Err(error) = cpu_guard.release(&db).await {
-            tracing::warn!(%error, "release CPU placement at unkernel exit");
+            tracing::warn!(%error, "release CPU placement at wasm exit");
         }
 
         let _ = run_entity::Entity::update_many()
@@ -4350,7 +4341,7 @@ fn run_unkernel_backend(
             std::process::exit(0);
         }
         Ok(status) => Err(startup_error.unwrap_or_else(|| {
-            RuntimeError::Custom(format!("unkernel worker exited with status {status}"))
+            RuntimeError::Custom(format!("wasm worker exited with status {status}"))
         })),
         Err(err) => Err(err),
     }

@@ -78,11 +78,11 @@ class ParitySmoke:
 
         # Ensure `wasm` worker is discoverable in isolated MSB_HOME when testing wasm.
         if args.backend == "wasm" and not (
-            self.env.get("MSB_UNKERNEL_BIN") or self.env.get("MSB_UNKERNEL_RUNNER")
+            self.env.get("MSB_WASM_BIN") or self.env.get("MSB_WASM_RUNNER")
         ):
             repo_runner = REPOSITORY / "scripts" / "smoke" / "unkernel" / "runner.mjs"
             if repo_runner.is_file():
-                self.env["MSB_UNKERNEL_RUNNER"] = str(repo_runner)
+                self.env["MSB_WASM_RUNNER"] = str(repo_runner)
 
         self.sandboxes = []
         self.step_count = 0

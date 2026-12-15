@@ -700,9 +700,9 @@ impl UnkernelControlHandler {
             return Response::error(
                 ControlError::rejected(
                     "unsupported_operation",
-                    "unkernel worker control socket is unavailable for checkpointing",
+                    "wasm worker control socket is unavailable for checkpointing",
                 ),
-                "unkernel worker control socket is unavailable for checkpointing",
+                "wasm worker control socket is unavailable for checkpointing",
             );
         };
 
@@ -783,12 +783,12 @@ impl UnkernelControlHandler {
                     }
                     Err(err) => {
                         let _ = fs::remove_file(&memory_tmp);
-                        return Err(format!("read captured unkernel snapshot: {err}"));
+                        return Err(format!("read captured wasm snapshot: {err}"));
                     }
                 };
                 let memory_object_id = store
                     .put_bytes(&memory_bytes)
-                    .map_err(|err| format!("store unkernel memory snapshot object: {err}"))?;
+                    .map_err(|err| format!("store wasm memory snapshot object: {err}"))?;
 
                 let memory_manifest = MemoryManifest {
                     schema: "microsandbox.memory/1".into(),
@@ -937,13 +937,13 @@ impl UnkernelControlHandler {
     fn signal_worker_stop(&self) -> Result<(), String> {
         let pid = self.worker_pid.load(Ordering::Acquire);
         if pid == 0 {
-            return Err("unkernel worker is not running".into());
+            return Err("wasm worker is not running".into());
         }
         // SAFETY: `pid` is our direct unkernel worker child process.
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
         if rc != 0 {
             return Err(format!(
-                "SIGSTOP unkernel worker {pid} failed: {}",
+                "SIGSTOP wasm worker {pid} failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -954,27 +954,27 @@ impl UnkernelControlHandler {
     fn signal_worker_stop(&self) -> Result<(), String> {
         let pid = self.worker_pid.load(Ordering::Acquire);
         if pid == 0 {
-            return Err("unkernel worker is not running".into());
+            return Err("wasm worker is not running".into());
         }
         windows_suspend_or_resume_process(pid, true)
     }
 
     #[cfg(not(any(unix, windows)))]
     fn signal_worker_stop(&self) -> Result<(), String> {
-        Err("unkernel backend: live VM pause is only supported on Unix and Windows hosts".into())
+        Err("wasm runtime: live VM pause is only supported on Unix and Windows hosts".into())
     }
 
     #[cfg(unix)]
     fn signal_worker_cont(&self) -> Result<(), String> {
         let pid = self.worker_pid.load(Ordering::Acquire);
         if pid == 0 {
-            return Err("unkernel worker is not running".into());
+            return Err("wasm worker is not running".into());
         }
         // SAFETY: `pid` is our direct unkernel worker child process.
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
         if rc != 0 {
             return Err(format!(
-                "SIGCONT unkernel worker {pid} failed: {}",
+                "SIGCONT wasm worker {pid} failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -985,14 +985,14 @@ impl UnkernelControlHandler {
     fn signal_worker_cont(&self) -> Result<(), String> {
         let pid = self.worker_pid.load(Ordering::Acquire);
         if pid == 0 {
-            return Err("unkernel worker is not running".into());
+            return Err("wasm worker is not running".into());
         }
         windows_suspend_or_resume_process(pid, false)
     }
 
     #[cfg(not(any(unix, windows)))]
     fn signal_worker_cont(&self) -> Result<(), String> {
-        Err("unkernel backend: live VM resume is only supported on Unix and Windows hosts".into())
+        Err("wasm runtime: live VM resume is only supported on Unix and Windows hosts".into())
     }
 
     fn handle_pause(&self, request: Pause) -> Response {
@@ -1515,9 +1515,9 @@ impl UnkernelControlHandler {
             return Response::error(
                 ControlError::rejected(
                     "unsupported_operation",
-                    "disk checkpoints require an active unkernel disk authority",
+                    "disk checkpoints require an active wasm disk authority",
                 ),
-                "disk checkpoints require an active unkernel disk authority",
+                "disk checkpoints require an active wasm disk authority",
             );
         };
 
@@ -1540,7 +1540,7 @@ impl UnkernelControlHandler {
         }
 
         if disk_auth.root_guest_name.is_none() {
-            let msg = "no writable root disk attached to unkernel sandbox";
+            let msg = "no writable root disk attached to wasm sandbox";
             return Response::error(
                 ControlError::rejected("disk_checkpoint_unavailable", msg),
                 msg,
@@ -1641,7 +1641,7 @@ impl UnkernelControlHandler {
     ) -> Result<u64, String> {
         let discard = || {
             if new_head && let Err(error) = fs::remove_file(&spec.path) {
-                tracing::warn!(%error, "remove unpublished unkernel disk head");
+                tracing::warn!(%error, "remove unpublished wasm disk head");
             }
         };
         let hold = UnkernelBackend::hold_worker(
@@ -1709,7 +1709,7 @@ impl UnkernelControlHandler {
         record_integrity: bool,
     ) -> Result<(DiskGenerationManifest, u64), String> {
         let Some(root_guest_name) = disk_auth.root_guest_name.as_deref() else {
-            return Err("no writable root disk attached to unkernel sandbox".into());
+            return Err("no writable root disk attached to wasm sandbox".into());
         };
 
         let mut disks_guard = disk_auth.disks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1960,9 +1960,9 @@ impl UnkernelControlHandler {
             return Response::error(
                 ControlError::rejected(
                     "unsupported_operation",
-                    "unkernel backend: worker control and disk authority are required for branching",
+                    "wasm runtime: worker control and disk authority are required for branching",
                 ),
-                "unkernel backend: worker control and disk authority are required for branching",
+                "wasm runtime: worker control and disk authority are required for branching",
             );
         };
         if let Err(msg) = Self::validate_safe_id(&request.branch_id, "branch id") {
@@ -2082,7 +2082,7 @@ impl UnkernelControlHandler {
         {
             let _ = fs::remove_dir_all(&staging);
             let msg = format!(
-                "stage unkernel branch memory {} -> {}: link={link_err}, copy={copy_err}",
+                "stage wasm branch memory {} -> {}: link={link_err}, copy={copy_err}",
                 ram_path.display(),
                 closure_memory.display()
             );
@@ -2112,13 +2112,13 @@ impl UnkernelControlHandler {
             Ok(b) => b,
             Err(err) => {
                 let _ = fs::remove_dir_all(&staging);
-                let msg = format!("serialize unkernel branch manifest: {err}");
+                let msg = format!("serialize wasm branch manifest: {err}");
                 return Response::error(ControlError::rejected("branch_failed", &msg), msg);
             }
         };
         if let Err(err) = fs::write(staging.join(UNKERNEL_CHECKPOINT_MANIFEST), &manifest_bytes) {
             let _ = fs::remove_dir_all(&staging);
-            let msg = format!("write unkernel branch manifest: {err}");
+            let msg = format!("write wasm branch manifest: {err}");
             return Response::error(ControlError::rejected("branch_failed", &msg), msg);
         }
 
@@ -2216,18 +2216,18 @@ impl UnkernelControlHandler {
             return Response::error(
                 ControlError::rejected(
                     "unsupported_operation",
-                    "root disk growth requires an active unkernel disk authority",
+                    "root disk growth requires an active wasm disk authority",
                 ),
-                "root disk growth requires an active unkernel disk authority",
+                "root disk growth requires an active wasm disk authority",
             );
         };
         let Some(root_guest_name) = disk_auth.root_guest_name.as_deref() else {
             return Response::error(
                 ControlError::rejected(
                     "root_disk_grow_unavailable",
-                    "no writable root disk attached to unkernel sandbox",
+                    "no writable root disk attached to wasm sandbox",
                 ),
-                "no writable root disk attached to unkernel sandbox",
+                "no writable root disk attached to wasm sandbox",
             );
         };
 
@@ -2491,9 +2491,9 @@ impl UnkernelControlHandler {
             return Response::error(
                 ControlError::rejected(
                     "unsupported_operation",
-                    "disk compaction requires an active unkernel disk authority",
+                    "disk compaction requires an active wasm disk authority",
                 ),
-                "disk compaction requires an active unkernel disk authority",
+                "disk compaction requires an active wasm disk authority",
             );
         };
 
@@ -2528,9 +2528,9 @@ impl UnkernelControlHandler {
                     return Response::error(
                         ControlError::rejected(
                             "disk_compact_unavailable",
-                            "no writable root disk attached to unkernel sandbox",
+                            "no writable root disk attached to wasm sandbox",
                         ),
-                        "no writable root disk attached to unkernel sandbox",
+                        "no writable root disk attached to wasm sandbox",
                     );
                 }
             }
@@ -2542,9 +2542,9 @@ impl UnkernelControlHandler {
                         return Response::error(
                             ControlError::rejected(
                                 "disk_compact_unavailable",
-                                "no writable root disk attached to unkernel sandbox",
+                                "no writable root disk attached to wasm sandbox",
                             ),
-                            "no writable root disk attached to unkernel sandbox",
+                            "no writable root disk attached to wasm sandbox",
                         );
                     }
                 } else if let Some((_, guest_name)) = disk_auth
@@ -2787,9 +2787,9 @@ impl Handler for UnkernelControlHandler {
                     Response::error(
                         ControlError::rejected(
                             "unsupported_operation",
-                            "unkernel backend: secret updates require the net feature",
+                            "wasm runtime: secret updates require the net feature",
                         ),
-                        "unkernel backend: live secret reconfiguration is unavailable",
+                        "wasm runtime: live secret reconfiguration is unavailable",
                     )
                 }
             }
@@ -2847,7 +2847,7 @@ impl Handler for UnkernelControlHandler {
             if boot_id != self.runtime_boot_id {
                 return Err(ControlError::rejected(
                     "runtime_incarnation_mismatch",
-                    "runtime boot id does not match the active unkernel instance",
+                    "runtime boot id does not match the active wasm instance",
                 ));
             }
             Ok(())
@@ -3120,7 +3120,7 @@ fn windows_suspend_or_resume_process(pid: u32, suspend: bool) -> Result<(), Stri
             "NtResumeProcess"
         };
         return Err(format!(
-            "{op} unkernel worker {pid} failed with NTSTATUS 0x{:08x}",
+            "{op} wasm worker {pid} failed with NTSTATUS 0x{:08x}",
             status as u32
         ));
     }

@@ -1304,7 +1304,7 @@ export async function serveP9Exports(vsock, p9Port, shareSpecs, options = {}) {
   const serve = (conn, fids, msize) => {
     void handleConnection(conn, sharesByTag, stateTracker, sessions, fids, msize).catch((err) => {
       if (!closed && err?.message !== "the kernel exited") {
-        console.error(`[unkernel-9p] connection error: ${err?.message ?? err}`);
+        console.error(`[wasm-9p] connection error: ${err?.message ?? err}`);
       }
     });
   };

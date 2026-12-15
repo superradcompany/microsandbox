@@ -371,10 +371,10 @@ Runtime selection (--runtime or MSB_INSTALL_RUNTIME):
 
 When omitted, defaults to vm on hosts with hardware virtualization
 (macOS arm64, Linux with /dev/kvm) and wasm on Linux hosts without /dev/kvm.
-Legacy --with-wasm (or --with-unkernel / MSB_INSTALL_UNKERNEL=1) is an alias for --runtime all.
+Legacy --with-wasm (or MSB_INSTALL_WASM=1) is an alias for --runtime all.
 
 Environment: MSB_INSTALL_CHANNEL, MSB_INSTALL_VERSION, MSB_INSTALL_RUNTIME,
-             MSB_INSTALL_UNKERNEL, MSB_HOME.
+             MSB_INSTALL_WASM, MSB_HOME.
 Flags override the corresponding environment variable. Do not combine a
 channel and an exact version. Selection applies only to this invocation.
 USAGE
@@ -384,7 +384,7 @@ parse_selection() {
     CHANNEL=${MSB_INSTALL_CHANNEL:-}
     VERSION=${MSB_INSTALL_VERSION:-}
     RUNTIME=${MSB_INSTALL_RUNTIME:-}
-    WITH_UNKERNEL=${MSB_INSTALL_UNKERNEL:-0}
+    WITH_WASM=${MSB_INSTALL_WASM:-0}
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --channel|--version|--runtime)
@@ -395,8 +395,8 @@ parse_selection() {
                     --runtime) RUNTIME=$2 ;;
                 esac
                 shift 2 ;;
-            --with-wasm|--with-unkernel)
-                WITH_UNKERNEL=1
+            --with-wasm)
+                WITH_WASM=1
                 shift ;;
             --help|-h) usage; exit 0 ;;
             *) error "Unknown option: $1 (see --help)" ;;
@@ -405,7 +405,7 @@ parse_selection() {
     [ -z "$CHANNEL" ] || [ -z "$VERSION" ] || error "Choose --channel or --version, not both"
     case "$CHANNEL" in ''|stable|rc) ;; *) error "Channel must be stable or rc" ;; esac
     CHANNEL=${CHANNEL:-stable}
-    if [ -z "$RUNTIME" ] && [ "${WITH_UNKERNEL:-0}" = "1" ]; then
+    if [ -z "$RUNTIME" ] && [ "${WITH_WASM:-0}" = "1" ]; then
         RUNTIME="all"
     fi
     case "$RUNTIME" in
@@ -739,23 +739,23 @@ main() {
 
     if [ "$RUNTIME" = "wasm" ] || [ "$RUNTIME" = "all" ]; then
         if has_node_24; then
-            _uk_bundle="msb-unkernel-bundle.tar.gz"
-            info "Node.js >= 24 detected; downloading lean wasm bundle (${_uk_bundle})..."
+            _wasm_bundle="msb-wasm-bundle.tar.gz"
+            info "Node.js >= 24 detected; downloading lean wasm bundle (${_wasm_bundle})..."
         else
-            _uk_bundle="msb-unkernel-worker-${TARGET}.tar.gz"
-            info "Downloading standalone wasm worker (${_uk_bundle})..."
+            _wasm_bundle="msb-wasm-worker-${TARGET}.tar.gz"
+            info "Downloading standalone wasm worker (${_wasm_bundle})..."
         fi
-        download "${_base_url}/${_uk_bundle}" "${_tmp_dir}/${_uk_bundle}"
+        download "${_base_url}/${_wasm_bundle}" "${_tmp_dir}/${_wasm_bundle}"
         info "Verifying wasm runtime checksum..."
-        verify_checksum "$_uk_bundle" "$_checksums"
-        _uk_dir="$INSTALL_DIR/unkernel"
-        _uk_stage="$INSTALL_DIR/.unkernel-stage-$$"
-        rm -rf "$_uk_stage"
-        (umask 022; mkdir -p -m 755 "$_uk_stage")
-        tar -xzf "$_uk_bundle" -C "$_uk_stage"
-        rm -rf "$_uk_dir"
-        mv "$_uk_stage" "$_uk_dir"
-        success "Installed wasm runtime to $_uk_dir/"
+        verify_checksum "$_wasm_bundle" "$_checksums"
+        _wasm_dir="$INSTALL_DIR/wasm"
+        _wasm_stage="$INSTALL_DIR/.wasm-stage-$$"
+        rm -rf "$_wasm_stage"
+        (umask 022; mkdir -p -m 755 "$_wasm_stage")
+        tar -xzf "$_wasm_bundle" -C "$_wasm_stage"
+        rm -rf "$_wasm_dir"
+        mv "$_wasm_stage" "$_wasm_dir"
+        success "Installed wasm runtime to $_wasm_dir/"
     fi
 
     link_commands

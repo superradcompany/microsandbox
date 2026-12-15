@@ -896,7 +896,7 @@ public static func newCloud(optionsJson: String?)throws  -> NativeBridgeClient  
 
     /**
      * Construct a desktop [`LocalContext`](microsandbox::LocalContext) client
-     * backed by `msb` (`libkrun` KVM/HVF/WHP by default, or `unkernel`).
+     * backed by `msb` (`vm` KVM/HVF/WHP by default, or `wasm`).
      */
 public static func newLocal(optionsJson: String?)throws  -> NativeBridgeClient  {
     return try  FfiConverterTypeNativeBridgeClient_lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
@@ -2603,7 +2603,7 @@ public func hasCloudRuntime() -> Bool  {
 })
 }
 /**
- * Return whether this build includes the desktop local VM runtime (`msb` + `libkrun` / `unkernel`).
+ * Return whether this build includes the desktop local VM runtime (`msb` + `vm` / `wasm`).
  */
 public func hasLocalRuntime() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {

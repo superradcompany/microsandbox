@@ -12,7 +12,7 @@ import type {
   RuntimeCapabilities,
 } from "./types.js";
 
-/** Default release base URL hosting unkernel EROFS distro images (`alpine.erofs`, `debian.erofs`). */
+/** Default release base URL hosting Wasm EROFS distro images (`alpine.erofs`, `debian.erofs`). */
 export const DEFAULT_IMAGE_BASE_URL =
   "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/";
 
@@ -69,7 +69,7 @@ export function isBrowserRuntime(): boolean {
 }
 
 /**
- * Synchronously detect browser/WebView capabilities relevant to `unkernel`
+ * Synchronously detect browser/WebView capabilities relevant to `@microsandbox/wasm`
  * (cross-origin isolation, `SharedArrayBuffer`, Web Workers, OPFS, recommended vCPUs).
  */
 export function detectBrowserCapabilities(): RuntimeCapabilities {
@@ -99,7 +99,7 @@ export function detectBrowserCapabilities(): RuntimeCapabilities {
   };
 }
 
-/** Wrap an in-memory EROFS / raw byte buffer as a read-only `unkernel` [`BlockDevice`]. */
+/** Wrap an in-memory EROFS / raw byte buffer as a read-only Wasm [`BlockDevice`]. */
 export function memoryRoDisk(bytes: Uint8Array): BlockDevice {
   return {
     size: bytes.length,

@@ -11,7 +11,7 @@ public final class Sandbox: Sendable {
     /// Guest `agentd` protocol/version string reported at boot.
     public let agentVersion: String
 
-    /// Whether the underlying unkernel VM runs in a dedicated worker thread.
+    /// Whether the underlying wasm VM runs in a dedicated worker thread.
     public let inWorker: Bool
 
     /// Backing ``SandboxEngine`` powering this sandbox.
@@ -49,7 +49,7 @@ public final class Sandbox: Sendable {
         }
 
         // Auto-select the platform's default runtime with zero startup boilerplate:
-        // - macOS / Linux desktop: native LocalContext (`libkrun` by default, or `.runtime(.unkernel)`)
+        // - macOS / Linux desktop: native LocalContext (`vm` by default, or `.runtime(.wasm)`)
         // - iOS: auto-discover `WebViewBundle` from `Bundle.main` if bundled
         #if os(macOS) || os(Linux)
         if RustCore.hasLocalRuntime {

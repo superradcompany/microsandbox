@@ -141,7 +141,7 @@ export {
 } from "./errors.js";
 export { KiB, MiB, GiB, TiB, type Mebibytes } from "@microsandbox/types/size";
 
-// Additive browser, WebView & unkernel APIs
+// Additive browser, WebView & Wasm runtime APIs
 export {
   buildSandboxConfigRust,
   buildVolumeConfigRust,

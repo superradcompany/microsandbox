@@ -843,7 +843,7 @@ async fn install_update_release(
     let bin_dir = base_dir.join(microsandbox_utils::BIN_SUBDIR);
     let lib_dir = base_dir.join(microsandbox_utils::LIB_SUBDIR);
     let has_libkrun = runtime::is_libkrunfw_installed(base_dir);
-    let installed_unkernel = runtime::installed_unkernel_mode(base_dir);
+    let installed_unkernel = runtime::installed_wasm_mode(base_dir);
     let unkernel_only = !has_libkrun && installed_unkernel.is_some();
 
     let spinner = ui::Spinner::start("Updating", &format!("to {display_version}"));
@@ -890,7 +890,7 @@ async fn install_update_release(
     if let Some(mode) = installed_unkernel {
         let rt_spinner =
             ui::Spinner::start("Updating", &format!("wasm runtime ({display_version})"));
-        match microsandbox::setup::install_unkernel_runtime(&config, target_version, mode).await {
+        match microsandbox::setup::install_wasm_runtime(&config, target_version, mode).await {
             Ok(installed) => {
                 rt_spinner.finish_clear();
                 done(&format!(
@@ -930,19 +930,15 @@ async fn install_update_release(
     };
 
     start_windows_self_swap_task(&resume.task_name)?;
-    if let Some(mode) = runtime::installed_unkernel_mode(base_dir) {
+    if let Some(mode) = runtime::installed_wasm_mode(base_dir) {
         let config = microsandbox::config::GlobalConfig {
             home: Some(base_dir.to_path_buf()),
             ..Default::default()
         };
         let rt_spinner =
             ui::Spinner::start("Updating", &format!("wasm runtime ({display_version})"));
-        match microsandbox::setup::install_unkernel_runtime(
-            &config,
-            &target_version.to_string(),
-            mode,
-        )
-        .await
+        match microsandbox::setup::install_wasm_runtime(&config, &target_version.to_string(), mode)
+            .await
         {
             Ok(installed) => {
                 rt_spinner.finish_clear();

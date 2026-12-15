@@ -22,10 +22,10 @@ use super::verify::verify_installation;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Preferred environment variable selecting the execution runtime (`libkrun`, `unkernel`, or `auto`).
+/// Preferred environment variable selecting the execution runtime (`vm`, `wasm`, or `auto`).
 pub const ENV_RUNTIME: &str = "MSB_RUNTIME";
 
-/// Legacy alias environment variable selecting the host VMM backend (`libkrun`, `unkernel`, or `auto`).
+/// Legacy alias environment variable selecting the host VMM backend (`vm`, `wasm`, or `auto`).
 pub const ENV_VM_BACKEND: &str = "MSB_VM_BACKEND";
 
 #[cfg(feature = "embed-binaries")]
@@ -113,30 +113,30 @@ pub struct ResolvedSandboxRuntime {
     /// Concrete local VM runtime name (`"vm"` or `"wasm"`).
     pub runtime: &'static str,
 
-    /// Populated when `"auto"` could not use `libkrun` and fell back to `unkernel`.
+    /// Populated when `"auto"` could not use `vm` and fell back to `wasm`.
     pub auto_fallback_reason: Option<String>,
 }
 
-/// Packaging preference when installing the `unkernel` runtime.
+/// Packaging preference when installing the `wasm` runtime.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum UnkernelInstallMode {
+pub enum WasmInstallMode {
     /// Use the 13 MB lean JS+Wasm bundle if local Node.js >= 24 is available;
     /// otherwise download the standalone SEA worker executable.
     #[default]
     Auto,
-    /// Force the lean JS+Wasm bundle (`msb-unkernel-bundle.tar.gz`, requires Node.js >= 24).
+    /// Force the lean JS+Wasm bundle (`msb-wasm-bundle.tar.gz`, requires Node.js >= 24).
     NodeBundle,
-    /// Force the standalone SEA worker executable (`msb-unkernel-worker-<os>-<arch>.tar.gz`).
+    /// Force the standalone SEA worker executable (`msb-wasm-worker-<os>-<arch>.tar.gz`).
     Standalone,
 }
 
-/// Result of installing the `unkernel` runtime into `MSB_HOME/unkernel/`.
+/// Result of installing the wasm runtime into `MSB_HOME/wasm/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstalledUnkernelRuntime {
-    /// Target directory (`$MSB_HOME/unkernel`).
+pub struct InstalledWasmRuntime {
+    /// Target directory (`$MSB_HOME/wasm`).
     pub dir: PathBuf,
     /// Installed packaging flavor (`NodeBundle` or `Standalone`).
-    pub mode: UnkernelInstallMode,
+    pub mode: WasmInstallMode,
     /// Release asset filename that was installed.
     pub asset_name: String,
 }
@@ -165,14 +165,13 @@ impl Default for InstallOptions {
 /// concrete local VM runtime name.
 ///
 /// Priority:
-/// 1. Explicit `requested` value (e.g. from `--runtime` / `--unkernel` / `--libkrun` or
-///    `SandboxBuilder::runtime`).
+/// 1. Explicit `requested` value (e.g. from `--runtime` or `SandboxBuilder::runtime`).
 /// 2. Ambient `MSB_RUNTIME` environment variable (falling back to legacy `MSB_VM_BACKEND`).
 /// 3. Persisted default from `config.sandbox_defaults.runtime` (set via `msb self runtime default`).
 /// 4. Zero-config auto-selection based on installed runtimes:
-///    - `libkrun` when host hardware virtualization and `libkrunfw` are available.
-///    - `unkernel` when `libkrun` is unavailable and an installed `unkernel` runtime is ready.
-///    - `libkrun` otherwise.
+///    - `vm` when host hardware virtualization and `libkrunfw` are available.
+///    - `wasm` when `vm` is unavailable and an installed `wasm` runtime is ready.
+///    - `vm` otherwise.
 ///
 /// `"auto"` explicitly selects `"vm"` when host hardware virtualization and the
 /// `msb` + `libkrunfw` runtime pair are available, and falls back to `"wasm"`
@@ -243,7 +242,7 @@ pub fn resolve_sandbox_runtime(
                     auto_fallback_reason: None,
                 });
             }
-            if is_unkernel_runtime_installed(config) {
+            if is_wasm_runtime_installed(config) {
                 return Ok(ResolvedSandboxRuntime {
                     runtime: microsandbox_protocol::AGENT_BACKEND_WASM,
                     auto_fallback_reason: None,
@@ -257,16 +256,15 @@ pub fn resolve_sandbox_runtime(
     }
 }
 
-/// Return whether an installed `unkernel` runtime (excluding repo-local dev scripts)
+/// Return whether an installed `wasm` runtime (excluding repo-local dev scripts)
 /// is ready for `config`.
-pub fn is_unkernel_runtime_installed(config: &GlobalConfig) -> bool {
+pub fn is_wasm_runtime_installed(config: &GlobalConfig) -> bool {
     let Ok(runtime) =
         resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_WASM))
     else {
         return false;
     };
-    super::host::probe_unkernel_runtime(Some(&config.home()), Some(&runtime.msb_path), false)
-        .is_ready()
+    super::host::probe_wasm_runtime(Some(&config.home()), Some(&runtime.msb_path), false).is_ready()
 }
 
 /// Resolve a complete `msb` and `libkrunfw` pair without network access.
@@ -284,7 +282,7 @@ pub fn resolve_runtime(config: &GlobalConfig) -> MicrosandboxResult<ResolvedRunt
 /// Resolve the host runtime for a specific VM backend without network access.
 ///
 /// When `vm_backend` selects `"wasm"` (or is `None` while `MSB_RUNTIME=wasm`),
-/// `libkrunfw` is optional because `unkernel` runs its own WebAssembly Linux kernel.
+/// `libkrunfw` is optional because the `wasm` runtime runs its own WebAssembly Linux kernel.
 pub fn resolve_runtime_for_backend(
     config: &GlobalConfig,
     vm_backend: Option<&str>,
@@ -374,7 +372,7 @@ pub fn is_runtime_installed(config: &GlobalConfig) -> bool {
 
 /// Install only the standalone `msb` executable for `version` into `MSB_HOME/bin/`.
 ///
-/// Used when updating an `unkernel`-only installation without pulling `libkrunfw`.
+/// Used when updating a `wasm`-only installation without pulling `libkrunfw`.
 pub async fn install_msb_binary(
     config: &GlobalConfig,
     version: &str,
@@ -412,36 +410,36 @@ pub async fn install_libkrun_runtime(
     publish_libkrunfw_bytes(config, &bytes)
 }
 
-/// Install the `unkernel` runtime for `version` into `MSB_HOME/unkernel/`.
+/// Install the wasm runtime for `version` into `MSB_HOME/wasm/`.
 ///
-/// When `mode` is [`UnkernelInstallMode::Auto`], prefers the lean cross-platform
+/// When `mode` is [`WasmInstallMode::Auto`], prefers the lean cross-platform
 /// JS+Wasm bundle if local Node.js >= 24 is found, and falls back to the standalone
 /// SEA worker executable otherwise.
-pub async fn install_unkernel_runtime(
+pub async fn install_wasm_runtime(
     config: &GlobalConfig,
     version: &str,
-    mode: UnkernelInstallMode,
-) -> MicrosandboxResult<InstalledUnkernelRuntime> {
-    let resolved_mode = resolve_unkernel_install_mode(mode);
+    mode: WasmInstallMode,
+) -> MicrosandboxResult<InstalledWasmRuntime> {
+    let resolved_mode = resolve_wasm_install_mode(mode);
     let url = match resolved_mode {
-        UnkernelInstallMode::NodeBundle => {
+        WasmInstallMode::NodeBundle => {
             // Always fetch `.tar.gz` from Rust so Linux/macOS/Windows share one tar+gzip extractor.
-            microsandbox_utils::unkernel_bundle_download_url(version, "linux")
+            microsandbox_utils::wasm_bundle_download_url(version, "linux")
         }
-        UnkernelInstallMode::Standalone => {
+        WasmInstallMode::Standalone => {
             let target_os = match std::env::consts::OS {
                 "macos" => "darwin",
                 "windows" => "windows",
                 _ => "linux",
             };
             format!(
-                "https://github.com/{}/{}/releases/download/v{version}/msb-unkernel-worker-{target_os}-{}.tar.gz",
+                "https://github.com/{}/{}/releases/download/v{version}/msb-wasm-worker-{target_os}-{}.tar.gz",
                 microsandbox_utils::GITHUB_ORG,
                 microsandbox_utils::MICROSANDBOX_REPO,
                 std::env::consts::ARCH,
             )
         }
-        UnkernelInstallMode::Auto => unreachable!("resolved above"),
+        WasmInstallMode::Auto => unreachable!("resolved above"),
     };
     let asset_name = asset_name_from_url(&url).to_string();
     let expected_sha256 = fetch_release_checksum(version, &asset_name).await?;
@@ -450,7 +448,7 @@ pub async fn install_unkernel_runtime(
         verify_archive_digest(&archive, expected)?;
     }
     let dir = install_unkernel_archive_bytes(config, &archive)?;
-    Ok(InstalledUnkernelRuntime {
+    Ok(InstalledWasmRuntime {
         dir,
         mode: resolved_mode,
         asset_name,
@@ -479,26 +477,26 @@ pub fn remove_libkrun_runtime(config: &GlobalConfig) -> MicrosandboxResult<bool>
     })
 }
 
-/// Remove `MSB_HOME/unkernel/` if installed.
+/// Remove `MSB_HOME/wasm/` if installed.
 ///
 /// Returns `true` if the directory existed and was removed.
-pub fn remove_unkernel_runtime(config: &GlobalConfig) -> MicrosandboxResult<bool> {
+pub fn remove_wasm_runtime(config: &GlobalConfig) -> MicrosandboxResult<bool> {
     with_install_lock(config, || {
-        let unkernel_dir = config.home().join("unkernel");
-        if !unkernel_dir.exists() {
+        let wasm_dir = config.home().join("wasm");
+        if !wasm_dir.exists() {
             return Ok(false);
         }
-        fs::remove_dir_all(&unkernel_dir)?;
+        fs::remove_dir_all(&wasm_dir)?;
         Ok(true)
     })
 }
 
-/// Resolve [`UnkernelInstallMode::Auto`] into the concrete packaging mode for this host.
-pub fn resolve_unkernel_install_mode(mode: UnkernelInstallMode) -> UnkernelInstallMode {
+/// Resolve [`WasmInstallMode::Auto`] into the concrete packaging mode for this host.
+pub fn resolve_wasm_install_mode(mode: WasmInstallMode) -> WasmInstallMode {
     match mode {
-        UnkernelInstallMode::Auto => match super::host::probe_default_node_version() {
-            Ok((major, _)) if major >= 24 => UnkernelInstallMode::NodeBundle,
-            _ => UnkernelInstallMode::Standalone,
+        WasmInstallMode::Auto => match super::host::probe_default_node_version() {
+            Ok((major, _)) if major >= 24 => WasmInstallMode::NodeBundle,
+            _ => WasmInstallMode::Standalone,
         },
         explicit => explicit,
     }
@@ -1099,18 +1097,18 @@ fn install_unkernel_archive_bytes(
         "runner.mjs",
         "unkernel.wasm",
         "unkernel-m64.wasm",
-        "unkernel-worker",
-        "unkernel-worker.exe",
+        "msb-wasm-worker",
+        "msb-wasm-worker.exe",
         "agentd-aarch64",
     ];
     const EXECUTABLE_ENTRIES: &[&str] =
-        &["unkernel-worker", "unkernel-worker.exe", "agentd-aarch64"];
+        &["msb-wasm-worker", "msb-wasm-worker.exe", "agentd-aarch64"];
 
     with_install_lock(config, || {
         let home = config.home();
         fs::create_dir_all(&home)?;
         let stage = tempfile::Builder::new()
-            .prefix(".unkernel-stage-")
+            .prefix(".wasm-stage-")
             .tempdir_in(&home)?;
 
         let mut tar = Archive::new(GzDecoder::new(archive));
@@ -1132,19 +1130,19 @@ fn install_unkernel_archive_bytes(
                 }
                 _ => {
                     return Err(MicrosandboxError::Custom(format!(
-                        "unkernel archive contains unexpected entry {}",
+                        "wasm runtime archive contains unexpected entry {}",
                         path.display()
                     )));
                 }
             };
             let Some(name_str) = filename.to_str() else {
                 return Err(MicrosandboxError::Custom(
-                    "unkernel archive contains non-UTF-8 entry name".into(),
+                    "wasm runtime archive contains non-UTF-8 entry name".into(),
                 ));
             };
             if !ALLOWED_ENTRIES.contains(&name_str) {
                 return Err(MicrosandboxError::Custom(format!(
-                    "unkernel archive contains unexpected entry {name_str}"
+                    "wasm runtime archive contains unexpected entry {name_str}"
                 )));
             }
             let dest = stage.path().join(name_str);
@@ -1158,12 +1156,12 @@ fn install_unkernel_archive_bytes(
 
         if unpacked_count == 0 {
             return Err(MicrosandboxError::Custom(
-                "unkernel archive was empty".into(),
+                "wasm runtime archive was empty".into(),
             ));
         }
 
-        let target_dir = home.join("unkernel");
-        let backup_dir = home.join(format!(".unkernel-backup-{}", std::process::id()));
+        let target_dir = home.join("wasm");
+        let backup_dir = home.join(format!(".wasm-backup-{}", std::process::id()));
         if backup_dir.exists() {
             let _ = fs::remove_dir_all(&backup_dir);
         }
@@ -1930,8 +1928,8 @@ mod tests {
         let previous = [
             ENV_RUNTIME,
             ENV_VM_BACKEND,
-            "MSB_UNKERNEL_BIN",
-            "MSB_UNKERNEL_RUNNER",
+            "MSB_WASM_BIN",
+            "MSB_WASM_RUNNER",
         ]
         .map(|name| (name, std::env::var_os(name)));
         let _restore = scopeguard::guard(previous, |previous| {
@@ -1950,8 +1948,8 @@ mod tests {
         unsafe {
             std::env::remove_var(ENV_RUNTIME);
             std::env::remove_var(ENV_VM_BACKEND);
-            std::env::remove_var("MSB_UNKERNEL_BIN");
-            std::env::remove_var("MSB_UNKERNEL_RUNNER");
+            std::env::remove_var("MSB_WASM_BIN");
+            std::env::remove_var("MSB_WASM_RUNNER");
         }
         assert_eq!(
             resolve_sandbox_runtime(None, &config).unwrap().runtime,
@@ -2025,7 +2023,7 @@ mod tests {
         assert_eq!(auto.runtime, "wasm");
         assert!(auto.auto_fallback_reason.is_some());
 
-        // Exclusive wasm install (msb + unkernel-worker, no libkrunfw) auto-selects wasm
+        // Exclusive wasm install (msb + msb-wasm-worker, no libkrunfw) auto-selects wasm
         // with zero configuration.
         let msb = dir
             .path()
@@ -2035,10 +2033,10 @@ mod tests {
             ));
         fs::create_dir_all(msb.parent().unwrap()).unwrap();
         fs::write(&msb, "msb").unwrap();
-        let worker = dir.path().join("unkernel").join(if cfg!(windows) {
-            "unkernel-worker.exe"
+        let worker = dir.path().join("wasm").join(if cfg!(windows) {
+            "msb-wasm-worker.exe"
         } else {
-            "unkernel-worker"
+            "msb-wasm-worker"
         });
         fs::create_dir_all(worker.parent().unwrap()).unwrap();
         fs::write(&worker, "worker").unwrap();
@@ -2074,10 +2072,10 @@ mod tests {
     #[test]
     fn parse_checksums_entry_matches_plain_binary_and_dot_slash_formats() {
         let body = "\
-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  msb-unkernel-bundle.tar.gz\n\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  msb-wasm-bundle.tar.gz\n\
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *./libkrunfw-darwin-aarch64.dylib\n";
         assert_eq!(
-            parse_checksums_entry(body, "msb-unkernel-bundle.tar.gz").as_deref(),
+            parse_checksums_entry(body, "msb-wasm-bundle.tar.gz").as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
         assert_eq!(
@@ -2114,7 +2112,7 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *./libkrunfw-da
         // Unexpected files are rejected before mutating MSB_HOME.
         let bad_archive = make_tar_gz(&[("evil.sh", b"#!/bin/sh")]);
         assert!(install_unkernel_archive_bytes(&config, &bad_archive).is_err());
-        assert!(!dir.path().join("unkernel").exists());
+        assert!(!dir.path().join("wasm").exists());
 
         // Valid lean bundle installs cleanly.
         let bundle = make_tar_gz(&[
@@ -2124,20 +2122,20 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *./libkrunfw-da
             ("agentd-aarch64", b"elf"),
         ]);
         let installed = install_unkernel_archive_bytes(&config, &bundle).unwrap();
-        assert_eq!(installed, dir.path().join("unkernel"));
+        assert_eq!(installed, dir.path().join("wasm"));
         assert!(installed.join("runner.mjs").is_file());
         assert!(installed.join("unkernel-m64.wasm").is_file());
 
         // Switching to standalone SEA replaces previous bundle files cleanly (no stale runner.mjs).
-        let sea = make_tar_gz(&[("unkernel-worker", b"sea"), ("agentd-aarch64", b"elf2")]);
+        let sea = make_tar_gz(&[("msb-wasm-worker", b"sea"), ("agentd-aarch64", b"elf2")]);
         install_unkernel_archive_bytes(&config, &sea).unwrap();
-        assert!(installed.join("unkernel-worker").is_file());
+        assert!(installed.join("msb-wasm-worker").is_file());
         assert!(!installed.join("runner.mjs").exists());
 
         // Removal cleans the directory and reports presence accurately.
-        assert!(remove_unkernel_runtime(&config).unwrap());
+        assert!(remove_wasm_runtime(&config).unwrap());
         assert!(!installed.exists());
-        assert!(!remove_unkernel_runtime(&config).unwrap());
+        assert!(!remove_wasm_runtime(&config).unwrap());
 
         // libkrunfw publish & remove round-trip.
         let lib_path = publish_libkrunfw_bytes(&config, b"libkrunfw-bytes").unwrap();

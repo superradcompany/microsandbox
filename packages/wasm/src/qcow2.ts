@@ -89,7 +89,7 @@ export interface Qcow2BlockDeviceOptions {
   readOnly?: boolean;
   /** Next-older layer in a multi-layer chain (read when this layer has an unallocated cluster). */
   backing?: BlockDevice;
-  /** Stable disk identity for `unkernel`'s `BlockDevice.snapshotState()`. */
+  /** Stable disk identity for `BlockDevice.snapshotState()`. */
   identity?: string;
 }
 

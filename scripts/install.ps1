@@ -22,7 +22,7 @@ Environment overrides:
   MSB_INSTALL_ASSUME_YES=1 Run the setup fix without prompting if the doctor check fails.
   MSB_INSTALL_RUNTIME      Runtime to install: vm, wasm, or all. Defaults to vm when
                            a Windows hypervisor is present, or wasm otherwise.
-  MSB_INSTALL_UNKERNEL=1   Legacy alias for MSB_INSTALL_RUNTIME=all.
+  MSB_INSTALL_WASM=1       Alias for MSB_INSTALL_RUNTIME=all.
 #>
 
 [CmdletBinding()]
@@ -30,7 +30,7 @@ param(
     [string]$Channel = $env:MSB_INSTALL_CHANNEL,
     [string]$Version = $env:MSB_INSTALL_VERSION,
     [string]$Runtime = $env:MSB_INSTALL_RUNTIME,
-    [switch]$WithUnkernel = ($env:MSB_INSTALL_UNKERNEL -eq "1")
+    [switch]$WithWasm = ($env:MSB_INSTALL_WASM -eq "1")
 )
 
 Set-StrictMode -Version 2.0
@@ -298,7 +298,7 @@ function Copy-InstalledFile {
 
 function Resolve-RuntimeSelection {
     $selected = $script:Runtime
-    if ([string]::IsNullOrWhiteSpace($selected) -and $script:WithUnkernel) {
+    if ([string]::IsNullOrWhiteSpace($selected) -and $script:WithWasm) {
         $selected = "all"
     }
     if (-not [string]::IsNullOrWhiteSpace($selected)) {
@@ -541,24 +541,24 @@ try {
 
     if ($runtimeSelection -ceq "wasm" -or $runtimeSelection -ceq "all") {
         if (Test-Node24Available) {
-            $ukBundleName = "msb-unkernel-bundle.zip"
-            Write-Info "Node.js >= 24 detected; downloading lean wasm bundle ($ukBundleName)..."
+            $wasmBundleName = "msb-wasm-bundle.zip"
+            Write-Info "Node.js >= 24 detected; downloading lean wasm bundle ($wasmBundleName)..."
         } else {
-            $ukBundleName = "msb-unkernel-worker-$target.zip"
-            Write-Info "Downloading standalone wasm worker ($ukBundleName)..."
+            $wasmBundleName = "msb-wasm-worker-$target.zip"
+            Write-Info "Downloading standalone wasm worker ($wasmBundleName)..."
         }
-        $ukBundlePath = Join-Path $tempDir $ukBundleName
-        $ukDir = Join-Path $installRoot "unkernel"
-        $ukStageDir = Join-Path $installRoot (".unkernel-stage-" + [Guid]::NewGuid().ToString("N"))
-        Invoke-Download -Url "$baseUrl/$ukBundleName" -Destination $ukBundlePath
-        Test-Checksum -BundlePath $ukBundlePath -ChecksumsPath $checksumsPath
-        New-Item -ItemType Directory -Force -Path $ukStageDir | Out-Null
-        Expand-Archive -LiteralPath $ukBundlePath -DestinationPath $ukStageDir -Force
-        if (Test-Path -LiteralPath $ukDir) {
-            Remove-Item -LiteralPath $ukDir -Recurse -Force
+        $wasmBundlePath = Join-Path $tempDir $wasmBundleName
+        $wasmDir = Join-Path $installRoot "wasm"
+        $wasmStageDir = Join-Path $installRoot (".wasm-stage-" + [Guid]::NewGuid().ToString("N"))
+        Invoke-Download -Url "$baseUrl/$wasmBundleName" -Destination $wasmBundlePath
+        Test-Checksum -BundlePath $wasmBundlePath -ChecksumsPath $checksumsPath
+        New-Item -ItemType Directory -Force -Path $wasmStageDir | Out-Null
+        Expand-Archive -LiteralPath $wasmBundlePath -DestinationPath $wasmStageDir -Force
+        if (Test-Path -LiteralPath $wasmDir) {
+            Remove-Item -LiteralPath $wasmDir -Recurse -Force
         }
-        Move-Item -LiteralPath $ukStageDir -Destination $ukDir
-        Write-Success "Installed wasm runtime to $ukDir"
+        Move-Item -LiteralPath $wasmStageDir -Destination $wasmDir
+        Write-Success "Installed wasm runtime to $wasmDir"
     }
     Add-UserPath -BinDir $binDir
     Invoke-Doctor -MsbPath $msbPath

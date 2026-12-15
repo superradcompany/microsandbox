@@ -48,7 +48,7 @@ afterEvaluate {
                 from(components["release"])
                 pom {
                     name.set("Microsandbox Android SDK")
-                    description.set("On-device Linux microsandbox SDK for Android (API 26+) backed by WebView + unkernel.")
+                    description.set("On-device Linux microsandbox SDK for Android (API 26+) backed by WebView + WebAssembly.")
                     url.set("https://microsandbox.dev")
                 }
             }
