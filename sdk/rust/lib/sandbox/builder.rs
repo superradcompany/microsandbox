@@ -1,9 +1,11 @@
 //! Fluent builder for [`SandboxConfig`].
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 #[cfg(feature = "net")]
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 
 #[cfg(feature = "local")]
@@ -2248,13 +2250,11 @@ impl SandboxBuilder {
     /// Create the sandbox. Boots the VM with agentd ready.
     pub async fn create(self) -> MicrosandboxResult<Sandbox> {
         let detached = self.detached;
-        // Keep configuration and restore state off callers' stacks when they
-        // compose multiple creates in a single async task.
-        Box::pin(self.create_with_mode(
+        self.create_with_mode(
             detached,
             #[cfg(feature = "local")]
             None,
-        ))
+        )
         .await
     }
 
@@ -2304,11 +2304,11 @@ impl SandboxBuilder {
 
     /// Create the sandbox for detached/background use.
     pub async fn create_detached(self) -> MicrosandboxResult<Sandbox> {
-        Box::pin(self.create_with_mode(
+        self.create_with_mode(
             true,
             #[cfg(feature = "local")]
             None,
-        ))
+        )
         .await
     }
 
@@ -2430,40 +2430,54 @@ impl SandboxBuilder {
         Ok((handle, task))
     }
 
-    async fn create_with_mode(
-        mut self,
+    fn create_with_mode(
+        self,
         detached: bool,
         #[cfg(feature = "local")] progress: Option<PullProgressSender>,
-    ) -> MicrosandboxResult<Sandbox> {
-        let backend = self.context.clone();
-        #[cfg(feature = "local")]
-        if let Some(local) = backend.as_local() {
-            let mode = if detached {
-                SpawnMode::Detached
+    ) -> Pin<Box<impl Future<Output = MicrosandboxResult<Sandbox>>>> {
+        // Keep the future's construction temporaries out of callers' poll frames.
+        Box::pin(async move {
+            let backend = self.context.clone();
+            #[cfg(feature = "local")]
+            if let Some(local) = backend.as_local() {
+                let mode = if detached {
+                    SpawnMode::Detached
+                } else {
+                    SpawnMode::Attached
+                };
+                return local
+                    .create_sandbox(backend.clone(), self, mode, progress)
+                    .await;
+            }
+
+            // Cloud doesn't transmit progress information yet.
+            #[cfg(feature = "local")]
+            drop(progress);
+            self.create_nonlocal(backend, detached).await
+        })
+    }
+
+    fn create_nonlocal(
+        mut self,
+        backend: std::sync::Arc<dyn crate::Context>,
+        detached: bool,
+    ) -> Pin<Box<impl Future<Output = MicrosandboxResult<Sandbox>>>> {
+        Box::pin(async move {
+            #[cfg(feature = "cloud")]
+            if let Some(cloud) = backend.as_cloud() {
+                return cloud.create_from_builder(backend.clone(), self, true).await;
+            }
+            self.prepare(backend.clone()).await?;
+
+            // Custom backends receive a concrete request and own their configuration behavior.
+            let sandboxes = backend.sandbox_ops();
+            let config = self.finish(None, None)?;
+            if detached || config.resumed_from_full_snapshot() {
+                sandboxes.create_detached(backend.clone(), config).await
             } else {
-                SpawnMode::Attached
-            };
-            // Keep the local restore future off callers' stacks, including cloud callers.
-            return Box::pin(local.create_sandbox(backend.clone(), self, mode, progress)).await;
-        }
-
-        // Cloud doesn't transmit progress information yet.
-        #[cfg(feature = "local")]
-        drop(progress);
-        #[cfg(feature = "cloud")]
-        if let Some(cloud) = backend.as_cloud() {
-            return cloud.create_from_builder(backend.clone(), self, true).await;
-        }
-        self.prepare(backend.clone()).await?;
-
-        // Custom backends receive a concrete request and own their configuration behavior.
-        let sandboxes = backend.sandbox_ops();
-        let config = self.finish(None, None)?;
-        if detached || config.resumed_from_full_snapshot() {
-            sandboxes.create_detached(backend.clone(), config).await
-        } else {
-            sandboxes.create(backend.clone(), config, true).await
-        }
+                sandboxes.create(backend.clone(), config, true).await
+            }
+        })
     }
 }
 impl SandboxBuilder {
