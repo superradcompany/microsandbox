@@ -18,6 +18,13 @@ use super::owned_disk::{OwnedDiskCompaction, OwnedDiskRetired, RuntimeOwnedDisk}
 // Types
 //--------------------------------------------------------------------------------------------------
 
+/// A replacement for a worker slot. Its staging links are owned until publication.
+#[cfg(feature = "runner")]
+pub(crate) struct WorkerCompaction {
+    disk: Disk,
+    plan: Plan,
+}
+
 enum Disk {
     Root(RuntimeOwnedRootDisk),
     Owned(RuntimeOwnedDisk),
@@ -39,6 +46,56 @@ enum Retired {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "runner")]
+impl WorkerCompaction {
+    pub(crate) fn prepare(
+        runtime_dir: &Path,
+        owned_id: Option<&str>,
+        runtime: &tokio::runtime::Handle,
+        count: usize,
+    ) -> Result<Self, String> {
+        let (disk, plan) = if let Some(id) = owned_id {
+            let disk = RuntimeOwnedDisk::read(runtime_dir, id)?;
+            let plan = disk
+                .prepare_compaction(runtime, Some(count), false)
+                .map_err(|e| e.to_string())?;
+            (Disk::Owned(disk), Plan::Owned(plan))
+        } else {
+            let disk =
+                RuntimeOwnedRootDisk::read(runtime_dir)?.ok_or("missing root disk journal")?;
+            let plan = disk
+                .prepare_compaction(runtime, Some(count), false)
+                .map_err(|e| e.to_string())?;
+            (Disk::Root(disk), Plan::Root(plan))
+        };
+        Ok(Self { disk, plan })
+    }
+
+    pub(crate) fn result(&self) -> &DiskCompactionResult {
+        self.plan.result()
+    }
+
+    pub(crate) fn layers(&self) -> Option<Vec<super::RuntimeOwnedRootLayer>> {
+        match &self.plan {
+            Plan::Root(plan) => plan.replacement_layers(),
+            Plan::Owned(plan) => plan.replacement_layers(),
+            Plan::Fresh(_) => None,
+        }
+    }
+
+    /// Retirement is deferred until the worker confirms the journal decision.
+    pub(crate) fn publish(self) -> Result<impl FnOnce(), Failure> {
+        let retired = match (self.disk, self.plan) {
+            (Disk::Root(mut disk), Plan::Root(plan)) => plan.commit(&mut disk).map(Retired::Root),
+            (Disk::Owned(mut disk), Plan::Owned(plan)) => {
+                plan.commit(&mut disk).map(Retired::Owned)
+            }
+            _ => unreachable!("worker plan created with matching journal"),
+        }?;
+        Ok(move || retired.cleanup())
+    }
+}
 
 impl Plan {
     fn result(&self) -> &DiskCompactionResult {

@@ -5,9 +5,10 @@
 //! worker, while keeping [`crate::relay::AgentRelay`] and all host services
 //! unchanged by bridging `AF_VSOCK` streams into [`crate::console::ConsoleSharedState`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 #[cfg(all(unix, feature = "net"))]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
@@ -20,15 +21,22 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use microsandbox_protocol::bootstrap::{
-    BootstrapBlockRoot, BootstrapBlockRootUpper, GuestBootstrap,
+    BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapSecurityProfile, GuestBootstrap,
 };
+use microsandbox_protocol::core::{
+    CoreError, WorkloadFailureDisposition, WorkloadFreeze, WorkloadFrozen, WorkloadThaw,
+    WorkloadThawMode, WorkloadThawed,
+};
+use microsandbox_protocol::message::{Message, MessageType};
+use microsandbox_protocol::restore_transport::{ActiveHostShareRefs, FreezeResourceEvidence};
 use microsandbox_protocol::{
     AGENT_ASLR_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_WASM,
     AGENT_BACKEND_WASM, AGENT_ROOTFS_SHARE_CMDLINE_PREFIX, AGENT_RUNTIME_FS_CMDLINE_PREFIX,
-    AGENT_TRANSPORT_DUAL_PORT_CMDLINE, AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_9P_PORT_DEFAULT, AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_BULK_PORT_DEFAULT, AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_CONTROL_PORT_DEFAULT, ROOTFS_SHARE_TAG, RUNTIME_FS_TAG,
+    AGENT_TRANSPORT_DUAL_PORT_CMDLINE, AGENT_TRANSPORT_RECONNECT_CMDLINE,
+    AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_DEFAULT,
+    AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, AGENT_VSOCK_BULK_PORT_DEFAULT,
+    AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX, AGENT_VSOCK_CONTROL_PORT_DEFAULT, ROOTFS_SHARE_TAG,
+    RUNTIME_FS_TAG,
 };
 use microsandbox_types::{TransparentHugePagePolicy, VsockSocketType};
 use msb_krun::DiskImageFormat;
@@ -46,8 +54,10 @@ use tokio::sync::mpsc;
 #[cfg(any(unix, feature = "net"))]
 use tokio::task::JoinHandle;
 
+use super::super::workload_control::InputGate;
 use super::{VmBackend, VmBackendKind};
-use crate::vm::Config;
+use crate::console::ConsoleSharedState;
+use crate::vm::{AgentTransportProfile, Config};
 use crate::{RuntimeError, RuntimeResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -71,6 +81,12 @@ pub const ENV_UNKERNEL_AGENTD: &str = "MSB_AGENTD_BIN";
 /// `unkernel-memory.bin` snapshot file to restore instead of cold-booting.
 pub const ENV_UNKERNEL_RESTORE: &str = "MSB_UNKERNEL_RESTORE";
 
+/// Environment override controlling guest ASLR (`1`/`true`/`on` or `0`/`false`/`off`).
+///
+/// Defaults to `1` when [`BootstrapSecurityProfile::Restricted`] is active and `0` otherwise
+/// so `kwemu` JIT translation caches stay hot by default.
+pub const ENV_UNKERNEL_ASLR: &str = "MSB_UNKERNEL_ASLR";
+
 /// Metadata filename written inside an `unkernel` checkpoint directory.
 pub const UNKERNEL_CHECKPOINT_MANIFEST: &str = "unkernel-checkpoint.json";
 
@@ -79,6 +95,9 @@ pub const UNKERNEL_CHECKPOINT_MEMORY: &str = "unkernel-memory.bin";
 
 /// Maximum vCPUs supported by `unkernel`'s SMP kernel (`MAX_CPUS`).
 const UNKERNEL_MAX_CPUS: u8 = 16;
+
+/// Maximum byte length of a guest workload freeze attempt identifier.
+const MAX_SNAPSHOT_ATTEMPT_ID_BYTES: usize = 128;
 
 /// Maximum block devices supported by `unkernel`'s `kwblk` driver (`/dev/wda`..`/dev/wdp`).
 const UNKERNEL_MAX_DISKS: usize = 16;
@@ -106,6 +125,17 @@ const MAX_DGRAM_ACTIVE_PEERS: usize = 256;
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+type WorkerStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type WorkerStream = fs::File;
+
+/// The stream owns the worker hold until its caller commits or aborts.
+pub(crate) struct WorkerHold {
+    stream: BufReader<WorkerStream>,
+    pub(crate) reply: serde_json::Value,
+}
 
 /// Resolved host launcher for the out-of-process `unkernel` worker.
 ///
@@ -244,6 +274,29 @@ pub struct UnkernelLaunchSpec {
     /// packets (`[u32 BE host_port][u32 BE guest_port][u32 BE len][payload]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dgram_bridge_sock: Option<PathBuf>,
+
+    /// Maximum cumulative in-memory state (active fids, cached directory listings, open handles)
+    /// allowed in the 9P2000.L host server before rejecting new requests with `ENOMEM`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_state_limit_bytes: Option<u64>,
+}
+
+/// Validated memory path with its optional guest freeze owner.
+pub(crate) struct UnkernelRestore {
+    pub(crate) memory: PathBuf,
+    pub(crate) frozen_attempt: Option<String>,
+    pub(crate) requires_p9_restore: bool,
+    pub(crate) live_cpus: Option<u8>,
+    pub(crate) live_memory_mib: Option<u32>,
+    pub(crate) actual_cpus: Option<u8>,
+    pub(crate) actual_memory_mib: Option<u32>,
+}
+
+/// Live effective CPU and memory state reported by the running `unkernel` worker.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkerCapacityState {
+    pub(crate) cpus: Option<u32>,
+    pub(crate) memory_mib: Option<u64>,
 }
 
 /// On-disk metadata manifest written alongside `unkernel-memory.bin` inside an
@@ -253,11 +306,19 @@ pub struct UnkernelCheckpointManifest {
     /// Always `"unkernel"`; distinguishes from `libkrun` checkpoints.
     pub backend: String,
 
-    /// Format version (`1`).
+    /// Version 2 requires activation of a frozen workload.
     pub version: u32,
 
     /// Checkpoint identifier.
     pub checkpoint_id: String,
+
+    /// The captured workload still owns the checkpoint freeze at reconnect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workload_frozen: bool,
+
+    /// A resident pause may own a different latch than the capture identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_attempt: Option<String>,
 
     /// Relative filename of the encoded `unkernel` memory snapshot (`"unkernel-memory.bin"`).
     pub memory_file: String,
@@ -270,6 +331,23 @@ pub struct UnkernelCheckpointManifest {
 
     /// Guest memory size in MiB captured in the snapshot.
     pub memory_mib: u32,
+
+    /// Enforced live online vCPU count at the capture boundary (preserved across live CPU resize).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_cpus: Option<u8>,
+
+    /// Enforced live guest memory in MiB at the capture boundary (preserved across live memory resize).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_memory_mib: Option<u32>,
+
+    /// Observed actual online vCPU count at the capture boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_cpus: Option<u8>,
+
+    /// Observed actual effective guest memory in MiB at the capture boundary
+    /// (may exceed requested `live_memory_mib` if boot ballooning fell short).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_memory_mib: Option<u32>,
 }
 
 /// One layer in a block device dependency chain (ordered oldest base to active head).
@@ -314,6 +392,10 @@ pub enum UnkernelShareSpec {
         /// Absolute host directory path.
         host_path: PathBuf,
 
+        /// Only owned directories are copied to the destination with new host inodes.
+        #[serde(default)]
+        private_copy: bool,
+
         /// Reject mutations with `EROFS`.
         readonly: bool,
     },
@@ -331,6 +413,13 @@ pub enum UnkernelShareSpec {
 
         /// Reject mutations with `EROFS`.
         readonly: bool,
+    },
+
+    /// Placeholder share whose root attaches cleanly so the mountpoint stays intact while every
+    /// filesystem operation fails with `EIO` (matching `microsandbox_filesystem::UnavailableFs`).
+    Unavailable {
+        /// Share tag (`aname` in 9P `Tattach`).
+        tag: String,
     },
 }
 
@@ -393,6 +482,16 @@ pub struct VsockDgramStreamBridge {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl WorkerHold {
+    pub(crate) fn finish(mut self, commit: bool) -> Result<(), String> {
+        let decision = if commit { "commit" } else { "abort" };
+        writeln!(self.stream.get_mut(), "{decision}")
+            .map_err(|e| format!("release worker hold: {e}"))?;
+        UnkernelBackend::read_worker_reply(&mut self.stream).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 impl UnkernelBackend {
     /// Create a new `unkernel` host backend.
     pub const fn new() -> Self {
@@ -449,6 +548,7 @@ impl UnkernelBackend {
         let mut shares = vec![UnkernelShareSpec::Directory {
             tag: RUNTIME_FS_TAG.to_owned(),
             host_path: endpoints.guest_dir.clone(),
+            private_copy: false,
             readonly: false,
         }];
 
@@ -458,6 +558,7 @@ impl UnkernelBackend {
             shares.push(UnkernelShareSpec::Directory {
                 tag: ROOTFS_SHARE_TAG.to_owned(),
                 host_path: rootfs_path.clone(),
+                private_copy: false,
                 readonly: false,
             });
             bootstrap.block_root = None;
@@ -466,26 +567,101 @@ impl UnkernelBackend {
             None
         };
 
+        let relaxed_restore = config
+            .vm
+            .checkpoint_restore
+            .as_ref()
+            .is_some_and(|restore| {
+                restore.external_mount_policy
+                    == microsandbox_types::ExternalMountRestorePolicy::Relaxed
+            });
+        let mut seen_share_tags = std::collections::HashSet::new();
+        for share in &shares {
+            match share {
+                UnkernelShareSpec::Directory { tag, .. }
+                | UnkernelShareSpec::SingleFile { tag, .. }
+                | UnkernelShareSpec::Unavailable { tag } => {
+                    seen_share_tags.insert(tag.clone());
+                }
+            }
+        }
+
         for spec in &config.vm.mounts {
             let (tag, host_path, readonly) = parse_simple_mount_spec(spec)?;
-            shares.push(UnkernelShareSpec::Directory {
-                tag,
-                host_path,
-                readonly,
-            });
+            seen_share_tags.insert(tag.clone());
+            let unavailable_relaxed = relaxed_restore
+                && config
+                    .vm
+                    .checkpoint_restore
+                    .as_ref()
+                    .and_then(|r| {
+                        r.external_mounts
+                            .iter()
+                            .find(|b| b.mount.tag == tag && b.filename.is_none())
+                    })
+                    .is_some_and(|b| !b.require_backing)
+                && !host_path.is_dir();
+            if unavailable_relaxed {
+                shares.push(UnkernelShareSpec::Unavailable { tag });
+            } else {
+                let private_copy =
+                    config.vm.owned_volumes.iter().any(|volume| {
+                        microsandbox_types::owned_volume_mount_id(volume.guest()) == tag
+                    });
+                shares.push(UnkernelShareSpec::Directory {
+                    private_copy,
+                    tag,
+                    host_path,
+                    readonly,
+                });
+            }
         }
 
         for file_mount in &config.vm.file_mounts {
             let (tag, host_path, readonly) = parse_simple_mount_spec(&file_mount.mount)?;
-            shares.push(UnkernelShareSpec::SingleFile {
-                tag,
-                host_path,
-                filename: file_mount.filename.clone(),
-                readonly,
-            });
+            seen_share_tags.insert(tag.clone());
+            let unavailable_relaxed = relaxed_restore
+                && config
+                    .vm
+                    .checkpoint_restore
+                    .as_ref()
+                    .and_then(|r| {
+                        r.external_mounts
+                            .iter()
+                            .find(|b| b.mount.tag == tag && b.filename.is_some())
+                    })
+                    .is_some_and(|b| !b.require_backing)
+                && !host_path.is_file();
+            if unavailable_relaxed {
+                shares.push(UnkernelShareSpec::Unavailable { tag });
+            } else {
+                shares.push(UnkernelShareSpec::SingleFile {
+                    tag,
+                    host_path,
+                    filename: file_mount.filename.clone(),
+                    readonly,
+                });
+            }
+        }
+
+        if let Some(restore) = &config.vm.checkpoint_restore {
+            for binding in &restore.external_mounts {
+                if binding.unavailable && !relaxed_restore {
+                    return Err(RuntimeError::Custom(format!(
+                        "strict restore requires backing for external mount {}",
+                        binding.mount.guest_path
+                    )));
+                }
+                if binding.unavailable && seen_share_tags.insert(binding.mount.tag.clone()) {
+                    shares.push(UnkernelShareSpec::Unavailable {
+                        tag: binding.mount.tag.clone(),
+                    });
+                }
+            }
         }
 
         // 4. Build the guest kernel command line selecting `UnkernelBackend` in `agentd`.
+        let aslr_enabled = resolve_unkernel_aslr(bootstrap.security_profile)?;
         let mut cmdline_parts = vec![
             "console=hvc0".to_owned(),
             "rdinit=/init".to_owned(),
@@ -493,7 +669,10 @@ impl UnkernelBackend {
             format!("{AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX}{AGENT_VSOCK_CONTROL_PORT_DEFAULT}"),
             format!("{AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX}{AGENT_VSOCK_9P_PORT_DEFAULT}"),
             format!("{AGENT_RUNTIME_FS_CMDLINE_PREFIX}9p"),
-            format!("{AGENT_ASLR_CMDLINE_PREFIX}0"),
+            format!(
+                "{AGENT_ASLR_CMDLINE_PREFIX}{}",
+                if aslr_enabled { "1" } else { "0" }
+            ),
         ];
 
         if let Some(tag) = rootfs_share_tag {
@@ -501,7 +680,13 @@ impl UnkernelBackend {
         }
 
         let bulk_port = if endpoints.bulk_sock.is_some() {
-            cmdline_parts.push(AGENT_TRANSPORT_DUAL_PORT_CMDLINE.to_owned());
+            // Older agents can bind at boot but cannot rebind after a wasm restore.
+            let hint = if config.agent_transport == AgentTransportProfile::Auto {
+                AGENT_TRANSPORT_RECONNECT_CMDLINE
+            } else {
+                AGENT_TRANSPORT_DUAL_PORT_CMDLINE
+            };
+            cmdline_parts.push(hint.to_owned());
             cmdline_parts.push(format!(
                 "{AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX}{AGENT_VSOCK_BULK_PORT_DEFAULT}"
             ));
@@ -531,6 +716,15 @@ impl UnkernelBackend {
         let boot_memory_mib = config.vm.memory_mib;
         let max_memory_mib = config.vm.max_memory_mib.max(boot_memory_mib);
 
+        if let Some(path) = &config.vm.init_path {
+            let guest = path.to_str().filter(|s| {
+                s.starts_with('/') && !s.contains(['\0', '"']) && !s.contains(char::is_whitespace)
+            }).ok_or_else(|| RuntimeError::Custom(
+                "guest init path must be an absolute UTF-8 kernel argument without whitespace, quotes or NUL".into()
+            ))?;
+            cmdline_parts.push(format!("init={guest}"));
+        }
+
         let spec = UnkernelLaunchSpec {
             agentd_bin: endpoints.agentd_bin.clone(),
             cmdline: cmdline_parts.join(" "),
@@ -551,6 +745,7 @@ impl UnkernelBackend {
             restore_snapshot,
             kernel_log: endpoints.kernel_log.clone(),
             dgram_bridge_sock: endpoints.dgram_bridge_sock.clone(),
+            fs_state_limit_bytes: Some(config.vm.fs_state_limit() as u64),
         };
 
         Ok(UnkernelLaunchPlan { spec, bootstrap })
@@ -559,7 +754,7 @@ impl UnkernelBackend {
     /// Resolve a static `aarch64` `agentd` binary for `unkernel`, verifying its ELF machine header.
     ///
     /// Search order:
-    /// 1. `MSB_UNKERNEL_AGENTD` explicit override
+    /// 1. `MSB_AGENTD_BIN` explicit override
     /// 2. Embedded `agentd` when compiled for an `aarch64` host
     /// 3. `agentd-aarch64` sibling next to the resolved worker (`MSB_UNKERNEL_BIN` / `MSB_UNKERNEL_RUNNER`)
     /// 4. `<msb-exe-dir>/unkernel/agentd-aarch64` and `$MSB_HOME/unkernel/agentd-aarch64`
@@ -633,10 +828,14 @@ impl UnkernelBackend {
     /// Rejects `libkrun` checkpoints explicitly so incompatible memory/device
     /// formats fail fast before starting the worker.
     pub fn resolve_restore_snapshot(config: &Config) -> RuntimeResult<Option<PathBuf>> {
+        Ok(Self::resolve_restore(config)?.map(|restore| restore.memory))
+    }
+
+    /// Resolve memory and its freeze owner together from the same execution state.
+    pub(crate) fn resolve_restore(config: &Config) -> RuntimeResult<Option<UnkernelRestore>> {
         if let Some(restore) = &config.vm.checkpoint_restore {
             return resolve_unkernel_checkpoint_dir(&restore.closure).map(Some);
         }
-
         if let Ok(raw) = env::var(ENV_UNKERNEL_RESTORE)
             && !raw.trim().is_empty()
         {
@@ -645,14 +844,21 @@ impl UnkernelBackend {
                 return resolve_unkernel_checkpoint_dir(&path).map(Some);
             }
             if path.is_file() {
-                return Ok(Some(path));
+                return Ok(Some(UnkernelRestore {
+                    memory: path,
+                    frozen_attempt: None,
+                    requires_p9_restore: true,
+                    live_cpus: None,
+                    live_memory_mib: None,
+                    actual_cpus: None,
+                    actual_memory_mib: None,
+                }));
             }
             return Err(RuntimeError::Custom(format!(
                 "{ENV_UNKERNEL_RESTORE} does not point to an existing snapshot or checkpoint directory: {}",
                 path.display()
             )));
         }
-
         Ok(None)
     }
 
@@ -662,70 +868,60 @@ impl UnkernelBackend {
         worker_control_sock: &Path,
         request: &serde_json::Value,
     ) -> RuntimeResult<serde_json::Value> {
-        use std::io::{BufRead, BufReader, Write};
+        Ok(Self::worker_request(worker_control_sock, request)?.reply)
+    }
 
-        let mut line = serde_json::to_string(request).map_err(|err| {
-            RuntimeError::Custom(format!("serialize unkernel worker request: {err}"))
-        })?;
-        line.push('\n');
+    pub(crate) fn hold_worker(
+        path: &Path,
+        request: &serde_json::Value,
+    ) -> Result<WorkerHold, String> {
+        let hold = Self::worker_request(path, request).map_err(|e| e.to_string())?;
+        if hold.reply["held"] != true {
+            return Err("unkernel worker did not confirm hold; upgrade the worker".into());
+        }
+        Ok(hold)
+    }
 
-        let response_line = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::net::UnixStream;
-                use std::time::Duration;
-
-                let mut stream = UnixStream::connect(worker_control_sock).map_err(|err| {
-                    RuntimeError::Custom(format!(
-                        "connect unkernel worker control socket {}: {err}",
-                        worker_control_sock.display()
-                    ))
-                })?;
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                stream.write_all(line.as_bytes()).map_err(|err| {
-                    RuntimeError::Custom(format!("write unkernel worker request: {err}"))
-                })?;
-
-                let mut reader = BufReader::new(stream);
-                let mut resp = String::new();
-                reader.read_line(&mut resp).map_err(|err| {
-                    RuntimeError::Custom(format!("read unkernel worker response: {err}"))
-                })?;
-                resp
-            }
-            #[cfg(windows)]
-            {
-                let mut pipe = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(worker_control_sock)
-                    .map_err(|err| {
-                        RuntimeError::Custom(format!(
-                            "connect unkernel worker control pipe {}: {err}",
-                            worker_control_sock.display()
-                        ))
-                    })?;
-                pipe.write_all(line.as_bytes()).map_err(|err| {
-                    RuntimeError::Custom(format!("write unkernel worker request: {err}"))
-                })?;
-                pipe.flush().map_err(|err| {
-                    RuntimeError::Custom(format!("flush unkernel worker request: {err}"))
-                })?;
-
-                let mut reader = BufReader::new(pipe);
-                let mut resp = String::new();
-                reader.read_line(&mut resp).map_err(|err| {
-                    RuntimeError::Custom(format!("read unkernel worker response: {err}"))
-                })?;
-                resp
-            }
-        };
-
-        let value: serde_json::Value =
-            serde_json::from_str(response_line.trim()).map_err(|err| {
-                RuntimeError::Custom(format!("decode unkernel worker response: {err}"))
+    fn worker_request(path: &Path, request: &serde_json::Value) -> RuntimeResult<WorkerHold> {
+        #[cfg(unix)]
+        let mut stream = {
+            let stream = WorkerStream::connect(path).map_err(|e| {
+                RuntimeError::Custom(format!("connect unkernel worker {}: {e}", path.display()))
             })?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
+            stream
+        };
+        #[cfg(windows)]
+        let mut stream = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        writeln!(stream, "{request}")
+            .map_err(|e| RuntimeError::Custom(format!("write unkernel worker request: {e}")))?;
+        stream.flush()?;
+        let mut stream = BufReader::new(stream);
+        // On a timeout the stream drops here. EOF cancels a pending snapshot
+        // commit and releases a hold even if its acknowledgement arrived late.
+        let reply = Self::read_worker_reply(&mut stream)?;
+        Ok(WorkerHold { stream, reply })
+    }
+
+    fn read_worker_reply_raw(
+        stream: &mut BufReader<WorkerStream>,
+    ) -> RuntimeResult<serde_json::Value> {
+        let mut response_line = String::new();
+        stream
+            .read_line(&mut response_line)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    RuntimeError::Custom("timed out waiting for unkernel worker response".into())
+                }
+                _ => RuntimeError::Custom(format!("read unkernel worker response: {error}")),
+            })?;
+        serde_json::from_str(response_line.trim())
+            .map_err(|err| RuntimeError::Custom(format!("decode unkernel worker response: {err}")))
+    }
+
+    fn read_worker_reply(stream: &mut BufReader<WorkerStream>) -> RuntimeResult<serde_json::Value> {
+        let value = Self::read_worker_reply_raw(stream)?;
         if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
             let reason = value
                 .get("error")
@@ -738,31 +934,299 @@ impl UnkernelBackend {
         Ok(value)
     }
 
-    /// Ask a running `unkernel` worker over `worker_control_sock` to capture an
-    /// encoded memory snapshot atomically at `output_path`.
-    pub fn request_worker_snapshot(
+    fn send_worker_control_raw(
+        path: &Path,
+        request: &serde_json::Value,
+    ) -> RuntimeResult<serde_json::Value> {
+        #[cfg(unix)]
+        let mut stream = {
+            let stream = WorkerStream::connect(path).map_err(|e| {
+                RuntimeError::Custom(format!("connect unkernel worker {}: {e}", path.display()))
+            })?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
+            stream
+        };
+        #[cfg(windows)]
+        let mut stream = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        writeln!(stream, "{request}")
+            .map_err(|e| RuntimeError::Custom(format!("write unkernel worker request: {e}")))?;
+        stream.flush()?;
+        let mut stream = BufReader::new(stream);
+        Self::read_worker_reply_raw(&mut stream)
+    }
+
+    /// Freeze the guest over `shared`, capture an encoded memory snapshot atomically
+    /// at `output_path` over `worker_control_sock`, and thaw the guest unless `stop`
+    /// stopped the worker.
+    ///
+    /// Callers restoring a snapshot captured by this method must thaw the reconnected
+    /// relay with [`crate::relay::AgentRelay::thaw_reconnected_workload`] using the
+    /// same `attempt_id`.
+    pub async fn request_worker_snapshot(
         worker_control_sock: &Path,
+        shared: &ConsoleSharedState,
+        attempt_id: &str,
+        external_mount_tags: &[String],
         output_path: &Path,
         stop: bool,
     ) -> RuntimeResult<u64> {
-        let request = serde_json::json!({
-            "op": "snapshot",
-            "path": output_path,
-            "stop": stop,
-        });
-        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
-        Ok(value
-            .get("bytes")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0))
+        validate_snapshot_attempt_id(attempt_id)?;
+
+        let workload = &shared.workload_control;
+        let (_capture_guard, gate) = workload
+            .lock_exclusive_gate()
+            .await
+            .map_err(RuntimeError::Custom)?;
+
+        // Dropping an un-armed gate before any WorkloadFreeze is enqueued must
+        // release the input gate without permanently fencing the transport.
+        struct PreFreezeGate(Option<InputGate>);
+        impl Drop for PreFreezeGate {
+            fn drop(&mut self) {
+                if let Some(gate) = self.0.take() {
+                    gate.release();
+                }
+            }
+        }
+
+        let mut pre_freeze = PreFreezeGate(Some(gate));
+        let timeout = std::time::Duration::from_secs(30);
+
+        let rx = {
+            let host_input = tokio::time::timeout(timeout, workload.parked_position())
+                .await
+                .map_err(|_| RuntimeError::Custom("timed out parking guest input".into()))?
+                .map_err(RuntimeError::Custom)?;
+            let freeze = WorkloadFreeze {
+                external_mount_tags: external_mount_tags.to_vec(),
+                attempt_id: attempt_id.to_owned(),
+                host_input,
+            };
+            let message = Message::with_payload(MessageType::WorkloadFreeze, 0, &freeze)
+                .map_err(|e| RuntimeError::Custom(e.to_string()))?;
+            workload
+                .enqueue_request(message, attempt_id)
+                .map_err(RuntimeError::Custom)?
+        };
+
+        // WorkloadFreeze is now enqueued on the wire; from here onward an
+        // un-thawed drop must fence ordinary guest input.
+        let gate = pre_freeze.0.take().expect("pre-freeze gate held");
+        let mut need_thaw = true;
+
+        let freeze_result: Result<(bool, Option<ActiveHostShareRefs>), String> = async {
+            let reply = tokio::time::timeout(timeout, rx)
+                .await
+                .map_err(|_| "guest freeze timed out".to_string())?
+                .map_err(|_| "workload transport closed".to_string())??;
+            if reply.t != MessageType::WorkloadFrozen {
+                let core_error = reply.payload::<CoreError>().ok();
+                let is_unavailable = core_error
+                    .as_ref()
+                    .and_then(|err| err.workload_failure.as_ref())
+                    .is_some_and(|failure| {
+                        failure.disposition == WorkloadFailureDisposition::Unavailable
+                    });
+                if is_unavailable {
+                    need_thaw = false;
+                }
+                let detail = core_error
+                    .map(|err| err.message)
+                    .unwrap_or_else(|| format!("unexpected reply {:?}", reply.t));
+                return Err(format!("guest freeze rejected: {detail}"));
+            }
+            let frozen = reply
+                .payload::<WorkloadFrozen>()
+                .map_err(|e| e.to_string())?;
+            let active_host_shares = reply
+                .payload::<FreezeResourceEvidence>()
+                .ok()
+                .and_then(|evidence| evidence.active_host_shares);
+            if frozen.attempt_id != attempt_id {
+                return Err("guest acknowledged a different freeze attempt".into());
+            }
+            workload.update_credit(frozen.input_credit)?;
+            tokio::time::timeout(
+                timeout,
+                workload.wait_bulk_cut(frozen.guest_bulk_bytes_target),
+            )
+            .await
+            .map_err(|_| "timed out draining guest bulk output".to_string())??;
+            Ok((
+                frozen.external_mounts_synced && !external_mount_tags.is_empty(),
+                active_host_shares,
+            ))
+        }
+        .await;
+
+        let thaw_continue = || async {
+            let thaw = WorkloadThaw {
+                attempt_id: attempt_id.to_owned(),
+                mode: WorkloadThawMode::Continue,
+            };
+            let message = Message::with_payload(MessageType::WorkloadThaw, 0, &thaw)
+                .map_err(|e| e.to_string())?;
+            let reply = tokio::time::timeout(timeout, workload.request(message, attempt_id))
+                .await
+                .map_err(|_| "guest thaw timed out".to_string())??;
+            if reply.t != MessageType::WorkloadThawed
+                || reply
+                    .payload::<WorkloadThawed>()
+                    .map_err(|e| e.to_string())?
+                    .attempt_id
+                    != attempt_id
+            {
+                return Err("guest did not acknowledge workload thaw".to_string());
+            }
+            gate.release();
+            Ok::<(), String>(())
+        };
+
+        let (synced, active_host_shares) = match freeze_result {
+            Ok(result) => result,
+            Err(err) => {
+                if need_thaw {
+                    if let Err(cleanup) = thaw_continue().await {
+                        return Err(RuntimeError::Custom(format!("{err}; {cleanup}")));
+                    }
+                } else {
+                    gate.release();
+                }
+                return Err(RuntimeError::Custom(err));
+            }
+        };
+
+        let guest_p9_resume = workload.guest_supports_p9_resume();
+        let capture_result: Result<u64, String> = async {
+            if active_host_shares
+                .as_ref()
+                .is_some_and(|refs| refs.observation_failed)
+            {
+                return Err(
+                    "cannot capture memory: guest failed to observe active 9P references; \
+                     retry or restart the sandbox"
+                        .into(),
+                );
+            }
+            if guest_p9_resume && active_host_shares.is_none() {
+                return Err(
+                    "cannot capture memory without guest 9P active-reference evidence; \
+                     retry or restart the sandbox"
+                        .into(),
+                );
+            }
+            if !external_mount_tags.is_empty() {
+                if !synced {
+                    if guest_p9_resume || active_host_shares.is_some() {
+                        return Err(
+                            "cannot capture memory: guest failed to sync mounted 9P filesystem(s)"
+                                .into(),
+                        );
+                    }
+                    return Err(
+                        "cannot capture memory without guest acknowledgement of 9P mount sync. \
+                         Upgrade agentd if needed and restart the sandbox before capture"
+                            .into(),
+                    );
+                }
+                if active_host_shares.is_none() {
+                    return Err(
+                        "cannot capture memory without guest 9P active-reference evidence; \
+                         retry or restart the sandbox"
+                            .into(),
+                    );
+                }
+            }
+
+            let legacy_agent = !guest_p9_resume && active_host_shares.is_none();
+            let sock = worker_control_sock.to_path_buf();
+            let request = serde_json::json!({
+                "op": "snapshot",
+                "path": output_path,
+                "stop": stop,
+                "active_host_shares": active_host_shares,
+                "legacy_agent": legacy_agent,
+            });
+            tokio::task::spawn_blocking(move || {
+                Self::request_worker_flush_disks(&sock)?;
+                let value = Self::send_worker_control_request(&sock, &request)?;
+                Ok::<u64, RuntimeError>(
+                    value
+                        .get("bytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                )
+            })
+            .await
+            .map_err(|err| format!("join unkernel snapshot task: {err}"))?
+            .map_err(|err| err.to_string())
+        }
+        .await;
+
+        match capture_result {
+            Ok(bytes) => {
+                if !stop {
+                    thaw_continue().await.map_err(RuntimeError::Custom)?;
+                }
+                Ok(bytes)
+            }
+            Err(err) => {
+                if let Err(cleanup) = thaw_continue().await {
+                    return Err(RuntimeError::Custom(format!("{err}; {cleanup}")));
+                }
+                Err(RuntimeError::Custom(err))
+            }
+        }
     }
 
     /// Ask a running `unkernel` worker to flush all attached block devices to
     /// durable host storage.
     pub fn request_worker_flush_disks(worker_control_sock: &Path) -> RuntimeResult<()> {
-        let request = serde_json::json!({ "op": "flush_disks" });
-        let _ = Self::send_worker_control_request(worker_control_sock, &request)?;
+        let _ = Self::request_worker_flush_disks_with_state(worker_control_sock)?;
         Ok(())
+    }
+
+    /// Flush all attached worker block devices and return both the live attached
+    /// byte capacity of each open device handle (`guest_name -> bytes`) and the
+    /// worker's observed effective CPU/memory capacity.
+    pub(crate) fn request_worker_flush_disks_with_state(
+        worker_control_sock: &Path,
+    ) -> RuntimeResult<(BTreeMap<String, u64>, WorkerCapacityState)> {
+        let request = serde_json::json!({ "op": "flush_disks" });
+        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
+        let mut sizes = BTreeMap::new();
+        if let Some(map) = value.get("sizes").and_then(serde_json::Value::as_object) {
+            for (guest_name, size) in map {
+                if let Some(bytes) = size.as_u64() {
+                    sizes.insert(guest_name.clone(), bytes);
+                }
+            }
+        }
+        let state = WorkerCapacityState {
+            cpus: value
+                .get("cpus")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            memory_mib: value.get("memory_mib").and_then(serde_json::Value::as_u64),
+        };
+        Ok((sizes, state))
+    }
+
+    /// Query the running `unkernel` worker's current effective online vCPUs and
+    /// effective guest memory in MiB (best-effort on older workers).
+    pub(crate) fn request_worker_state(
+        worker_control_sock: &Path,
+    ) -> RuntimeResult<WorkerCapacityState> {
+        let request = serde_json::json!({ "op": "state" });
+        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
+        Ok(WorkerCapacityState {
+            cpus: value
+                .get("cpus")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            memory_mib: value.get("memory_mib").and_then(serde_json::Value::as_u64),
+        })
     }
 
     /// Ask a running `unkernel` worker to atomically swap one attached block
@@ -787,17 +1251,35 @@ impl UnkernelBackend {
     /// Ask a running `unkernel` worker to live-resize the guest's online vCPU
     /// count (`1..=max_cpus`) via Linux CPU hotplug without restarting.
     pub fn request_worker_set_cpus(worker_control_sock: &Path, cpus: u32) -> RuntimeResult<u32> {
+        Self::request_worker_set_cpus_checked(worker_control_sock, cpus)
+            .map_err(|(err, _)| RuntimeError::Custom(err))
+    }
+
+    pub(crate) fn request_worker_set_cpus_checked(
+        worker_control_sock: &Path,
+        cpus: u32,
+    ) -> Result<u32, (String, Option<u32>)> {
         let request = serde_json::json!({
             "op": "set_cpus",
             "cpus": cpus,
         });
-        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
+        let value = Self::send_worker_control_raw(worker_control_sock, &request)
+            .map_err(|err| (err.to_string(), None))?;
         let actual = value
             .get("cpus")
             .and_then(serde_json::Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(cpus);
-        Ok(actual)
+            .and_then(|v| u32::try_from(v).ok());
+        if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            let reason = value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown worker control failure");
+            return Err((
+                format!("unkernel worker control op failed: {reason}"),
+                actual,
+            ));
+        }
+        Ok(actual.unwrap_or(cpus))
     }
 
     /// Ask a running `unkernel` worker to live-resize the guest's effective RAM
@@ -806,16 +1288,32 @@ impl UnkernelBackend {
         worker_control_sock: &Path,
         memory_mib: u64,
     ) -> RuntimeResult<u64> {
+        Self::request_worker_set_memory_checked(worker_control_sock, memory_mib)
+            .map_err(|(err, _)| RuntimeError::Custom(err))
+    }
+
+    pub(crate) fn request_worker_set_memory_checked(
+        worker_control_sock: &Path,
+        memory_mib: u64,
+    ) -> Result<u64, (String, Option<u64>)> {
         let request = serde_json::json!({
             "op": "set_memory",
             "memory_mib": memory_mib,
         });
-        let value = Self::send_worker_control_request(worker_control_sock, &request)?;
-        let actual = value
-            .get("memory_mib")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(memory_mib);
-        Ok(actual)
+        let value = Self::send_worker_control_raw(worker_control_sock, &request)
+            .map_err(|err| (err.to_string(), None))?;
+        let actual = value.get("memory_mib").and_then(serde_json::Value::as_u64);
+        if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            let reason = value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown worker control failure");
+            return Err((
+                format!("unkernel worker control op failed: {reason}"),
+                actual,
+            ));
+        }
+        Ok(actual.unwrap_or(memory_mib))
     }
 
     /// Ask a running `unkernel` worker to stop cleanly over `worker_control_sock`.
@@ -942,35 +1440,68 @@ impl UnkernelBackend {
 }
 
 impl UnkernelWorkerLauncher {
+    fn command(&self) -> Command {
+        match self {
+            Self::StandaloneBinary(bin) => Command::new(bin),
+            Self::NodeScript { node, script } => {
+                let mut command = Command::new(node);
+                command.arg(script);
+                command
+            }
+        }
+    }
+
+    /// Probe without handing the worker a launch spec. An old worker can boot
+    /// the checkpoint and report ready even after resetting every 9P stream.
+    pub(crate) fn require_p9_restore(&self) -> RuntimeResult<()> {
+        let output = self
+            .command()
+            .arg("--capabilities")
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|err| RuntimeError::Custom(format!("probe unkernel worker: {err}")))?;
+        let capabilities = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok();
+        if !output.status.success()
+            || capabilities
+                .as_ref()
+                .and_then(|value| value.get("p9_state_restore"))
+                != Some(&serde_json::Value::Bool(true))
+        {
+            return Err(RuntimeError::Custom(
+                "incompatible unkernel worker: upgrade the worker to restore saved 9P state".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Spawn the resolved worker process for `spec_path`.
     pub fn spawn(&self, spec_path: &Path) -> RuntimeResult<Child> {
-        match self {
-            Self::StandaloneBinary(bin) => Command::new(bin)
-                .arg(spec_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|err| {
-                    RuntimeError::Custom(format!(
-                        "failed to launch standalone unkernel worker ({}): {err}",
-                        bin.display()
-                    ))
-                }),
-            Self::NodeScript { node, script } => Command::new(node)
-                .arg(script)
-                .arg(spec_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|err| {
-                    RuntimeError::Custom(format!(
-                        "failed to launch unkernel worker ({node} {}): {err}",
-                        script.display()
-                    ))
-                }),
+        let mut command = self.command();
+        command.arg(spec_path).stdin(Stdio::null());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+
+            let parent_pid = unsafe { libc::getpid() };
+            // SAFETY: only async-signal-safe syscalls are invoked in `pre_exec`.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
         }
+        command.spawn().map_err(|err| {
+            RuntimeError::Custom(format!(
+                "failed to launch unkernel worker ({}): {err}",
+                self.display()
+            ))
+        })
     }
 
     /// Human-readable description for diagnostics.
@@ -1300,8 +1831,7 @@ impl VmBackend for UnkernelBackend {
 
         if vm.nested_virt {
             return Err(RuntimeError::Custom(
-                "unkernel runtime does not support nested virtualization (use --runtime libkrun)"
-                    .into(),
+                "wasm runtime does not support nested virtualization (use --runtime vm)".into(),
             ));
         }
 
@@ -1325,7 +1855,7 @@ impl VmBackend for UnkernelBackend {
 
         if vm.thp != TransparentHugePagePolicy::default() {
             return Err(RuntimeError::Custom(format!(
-                "unkernel runtime does not support transparent huge-page policy {:?} (use --runtime libkrun or omit --thp)",
+                "wasm runtime does not support transparent huge-page policy {:?} (use --runtime vm or omit --thp)",
                 vm.thp
             )));
         }
@@ -1409,6 +1939,22 @@ impl VmBackend for UnkernelBackend {
 
 const fn default_stream_socket_type() -> VsockSocketType {
     VsockSocketType::Stream
+}
+
+fn resolve_unkernel_aslr(security_profile: BootstrapSecurityProfile) -> RuntimeResult<bool> {
+    if let Ok(raw) = env::var(ENV_UNKERNEL_ASLR)
+        && !raw.trim().is_empty()
+    {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" => Ok(true),
+            "0" | "false" | "off" => Ok(false),
+            other => Err(RuntimeError::Custom(format!(
+                "invalid {ENV_UNKERNEL_ASLR} value `{other}` (expected 1/0, true/false, or on/off)"
+            ))),
+        };
+    }
+
+    Ok(security_profile == BootstrapSecurityProfile::Restricted)
 }
 
 const fn is_stream_socket_type(ty: &VsockSocketType) -> bool {
@@ -1642,7 +2188,37 @@ fn fold_internet_checksum(mut sum: u32) -> u16 {
     sum as u16
 }
 
-fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<PathBuf> {
+fn validate_snapshot_attempt_id(attempt_id: &str) -> RuntimeResult<()> {
+    if attempt_id.is_empty()
+        || attempt_id.len() > MAX_SNAPSHOT_ATTEMPT_ID_BYTES
+        || !attempt_id.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(RuntimeError::Custom(
+            "snapshot freeze attempt id must be 1-128 printable ASCII bytes without spaces".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<UnkernelRestore> {
+    let manifest = read_unkernel_manifest(dir)?;
+    let memory = resolve_unkernel_manifest_memory(dir, &manifest)?;
+    Ok(UnkernelRestore {
+        memory,
+        // Both v2 (saved 9P state) and v1 (missing-share remount guard, exit 79)
+        // require the updated worker before activating a memory restore.
+        requires_p9_restore: true,
+        frozen_attempt: (manifest.version == 2 || manifest.workload_frozen)
+            .then(|| manifest.freeze_attempt.unwrap_or(manifest.checkpoint_id)),
+        live_cpus: manifest.live_cpus.filter(|&n| n > 0),
+        live_memory_mib: manifest.live_memory_mib.filter(|&m| m > 0),
+        actual_cpus: manifest.actual_cpus.filter(|&n| n > 0),
+        actual_memory_mib: manifest.actual_memory_mib.filter(|&m| m > 0),
+    })
+}
+
+fn read_unkernel_manifest(dir: &Path) -> RuntimeResult<UnkernelCheckpointManifest> {
     let manifest_path = dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
     if manifest_path.is_file() {
         let raw = fs::read_to_string(&manifest_path).map_err(|err| {
@@ -1657,7 +2233,7 @@ fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<PathBuf> {
                 manifest_path.display()
             ))
         })?;
-        return resolve_unkernel_manifest_memory(dir, &manifest);
+        return Ok(manifest);
     }
 
     // Full snapshots published through `CheckpointClosure` store the `UnkernelCheckpointManifest`
@@ -1679,7 +2255,7 @@ fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<PathBuf> {
                 RuntimeError::Custom(format!("read checkpoint execution state: {err}"))
             })?;
         if let Ok(manifest) = serde_json::from_slice::<UnkernelCheckpointManifest>(&exec_bytes) {
-            return resolve_unkernel_manifest_memory(dir, &manifest);
+            return Ok(manifest);
         }
     }
 
@@ -1692,7 +2268,7 @@ fn resolve_unkernel_manifest_memory(
     dir: &Path,
     manifest: &UnkernelCheckpointManifest,
 ) -> RuntimeResult<PathBuf> {
-    if manifest.backend != AGENT_BACKEND_WASM || manifest.version != 1 {
+    if manifest.backend != AGENT_BACKEND_WASM || !matches!(manifest.version, 1 | 2) {
         return Err(RuntimeError::Custom(format!(
             "unsupported unkernel checkpoint manifest (backend={}, version={})",
             manifest.backend, manifest.version
@@ -1982,6 +2558,40 @@ mod tests {
     use microsandbox_types::VsockRouteSpec;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    #[test]
+    fn restore_distinguishes_legacy_and_frozen_execution_state() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(UNKERNEL_CHECKPOINT_MEMORY), b"memory").unwrap();
+        let mut manifest = serde_json::json!({
+            "backend": AGENT_BACKEND_WASM, "version": 1, "checkpoint_id": "capture",
+            "memory_file": UNKERNEL_CHECKPOINT_MEMORY, "memory_bytes": 6,
+            "cpus": 1, "memory_mib": 256,
+        });
+        let resolve = |state: &serde_json::Value| {
+            fs::write(
+                dir.path().join(UNKERNEL_CHECKPOINT_MANIFEST),
+                state.to_string(),
+            )
+            .unwrap();
+            resolve_unkernel_checkpoint_dir(dir.path())
+                .map(|restore| (restore.frozen_attempt, restore.requires_p9_restore))
+        };
+
+        assert_eq!(resolve(&manifest).unwrap(), (None, true));
+        manifest["workload_frozen"] = true.into();
+        assert_eq!(resolve(&manifest).unwrap(), (Some("capture".into()), true));
+        manifest["version"] = 2.into();
+        manifest["freeze_attempt"] = "pause".into();
+        assert_eq!(resolve(&manifest).unwrap(), (Some("pause".into()), true));
+        manifest["version"] = 3.into();
+        assert!(
+            resolve(&manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("version=3")
+        );
+    }
+
     fn minimal_config(dir: &Path) -> Config {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2144,6 +2754,7 @@ mod tests {
             UnkernelShareSpec::Directory {
                 tag: RUNTIME_FS_TAG.into(),
                 host_path: PathBuf::from("/sbx/guest-state"),
+                private_copy: false,
                 readonly: false,
             }
         );
@@ -2152,6 +2763,7 @@ mod tests {
             UnkernelShareSpec::Directory {
                 tag: "work".into(),
                 host_path: PathBuf::from("/host/work"),
+                private_copy: false,
                 readonly: true,
             }
         );
@@ -2309,7 +2921,7 @@ mod tests {
         )));
         assert!(plan.spec.shares.iter().any(|share| matches!(
             share,
-            UnkernelShareSpec::Directory { tag, host_path, readonly: false }
+            UnkernelShareSpec::Directory { tag, host_path, readonly: false, private_copy: false }
                 if tag == ROOTFS_SHARE_TAG && host_path == &rootfs_dir
         )));
 
@@ -2409,5 +3021,221 @@ mod tests {
             verify += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
         }
         assert_eq!(fold_internet_checksum(verify), 0xffff);
+    }
+
+    #[test]
+    fn translate_wires_custom_init_path_fs_state_limit_aslr_and_unavailable_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = UnkernelBackend::new();
+
+        let mut cfg = minimal_config(dir.path());
+        cfg.agent_transport = AgentTransportProfile::Auto;
+        cfg.vm.init_path = Some("/sbin/guest-init".into());
+        cfg.vm.fs_state_limit_bytes = Some(123_456);
+        cfg.vm.bootstrap.security_profile = BootstrapSecurityProfile::Restricted;
+
+        let plan = backend.translate(&cfg, &endpoints()).unwrap();
+        assert_eq!(plan.spec.agentd_bin, endpoints().agentd_bin);
+        assert!(
+            plan.spec
+                .cmdline
+                .split_whitespace()
+                .any(|arg| arg == "init=/sbin/guest-init")
+        );
+        assert!(
+            plan.spec
+                .cmdline
+                .contains(AGENT_TRANSPORT_RECONNECT_CMDLINE)
+        );
+        assert!(
+            !plan
+                .spec
+                .cmdline
+                .contains(AGENT_TRANSPORT_DUAL_PORT_CMDLINE)
+        );
+        assert_eq!(plan.spec.fs_state_limit_bytes, Some(123_456));
+        assert!(plan.spec.cmdline.contains("microsandbox.aslr=1"));
+
+        cfg.agent_transport = AgentTransportProfile::DualPortV1;
+        let explicit = backend.translate(&cfg, &endpoints()).unwrap();
+        assert!(
+            explicit
+                .spec
+                .cmdline
+                .contains(AGENT_TRANSPORT_DUAL_PORT_CMDLINE)
+        );
+        assert!(
+            !explicit
+                .spec
+                .cmdline
+                .contains(AGENT_TRANSPORT_RECONNECT_CMDLINE)
+        );
+
+        // Default profile keeps microsandbox.aslr=0 for JIT cache efficiency.
+        cfg.vm.bootstrap.security_profile = BootstrapSecurityProfile::Default;
+        let default_plan = backend.translate(&cfg, &endpoints()).unwrap();
+        assert!(default_plan.spec.cmdline.contains("microsandbox.aslr=0"));
+
+        // Unavailable share JSON serializes with `"kind": "unavailable"`.
+        let unavail = UnkernelShareSpec::Unavailable {
+            tag: "ext_missing".into(),
+        };
+        let encoded = serde_json::to_value(&unavail).unwrap();
+        assert_eq!(encoded["kind"], "unavailable");
+        assert_eq!(encoded["tag"], "ext_missing");
+    }
+
+    #[test]
+    fn validate_snapshot_attempt_id_matches_guest_contract() {
+        assert!(validate_snapshot_attempt_id("checkpoint-1_ok").is_ok());
+        assert!(validate_snapshot_attempt_id(&"a".repeat(128)).is_ok());
+
+        assert!(validate_snapshot_attempt_id("").is_err());
+        assert!(validate_snapshot_attempt_id("bad id").is_err());
+        assert!(validate_snapshot_attempt_id("bad\tid").is_err());
+        assert!(validate_snapshot_attempt_id("bad\nid").is_err());
+        assert!(validate_snapshot_attempt_id("non-ascii-é").is_err());
+        assert!(validate_snapshot_attempt_id(&"x".repeat(129)).is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_worker_snapshot_handles_pre_freeze_cancel_oversized_and_recovery_required() {
+        use std::future::Future;
+
+        use crate::runner::workload_control::WORKLOAD_CONTROL_ID;
+        use microsandbox_protocol::codec;
+        use microsandbox_protocol::core::{
+            CoreErrorKind, Ready, WORKLOAD_TRANSPORT_BARRIER_VERSION, WorkloadFailure,
+        };
+
+        let shared = Arc::new(ConsoleSharedState::new());
+        shared.workload_control.install_ready(
+            12,
+            Ready {
+                workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
+                ..Ready::default()
+            },
+            false,
+        );
+        let mut writes = shared.workload_control.start();
+        let sock = PathBuf::from("/tmp/unused-worker.sock");
+        let out = PathBuf::from("/tmp/unused-snapshot.bin");
+
+        // 1. Cancelling while awaiting parked_position() must not fence input.
+        {
+            let fut = UnkernelBackend::request_worker_snapshot(
+                &sock,
+                &shared,
+                "cancel-before-freeze",
+                &[],
+                &out,
+                false,
+            );
+            tokio::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(
+            shared.workload_control.admit(false, 1).unwrap(),
+            "pre-freeze cancellation must release the gate without fencing"
+        );
+        assert!(writes.try_recv().is_err());
+
+        // 2. Oversized mount selector fails local encoding before sending or fencing.
+        let shared_park = Arc::clone(&shared);
+        let parker = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            shared_park.workload_control.park(false);
+        });
+        let oversized = vec!["x".repeat(4 * 1024 * 1024)];
+        let err = UnkernelBackend::request_worker_snapshot(
+            &sock,
+            &shared,
+            "oversized-selector",
+            &oversized,
+            &out,
+            false,
+        )
+        .await
+        .unwrap_err();
+        parker.await.unwrap();
+        assert!(
+            !err.to_string().is_empty(),
+            "oversized selector must return encode error"
+        );
+        assert!(writes.try_recv().is_err(), "no wire frame should be sent");
+        assert!(
+            shared.workload_control.admit(false, 1).unwrap(),
+            "local encode failure must not fence input"
+        );
+
+        // 3. RecoveryRequired CoreError (even without "rollback failed" text)
+        // must send WorkloadThaw(Continue) before releasing the gate.
+        let shared_guest = Arc::clone(&shared);
+        let guest = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            shared_guest.workload_control.park(false);
+
+            let frame = writes.recv().await.expect("WorkloadFreeze frame");
+            let req = codec::decode_message_frame(&frame.0).unwrap();
+            assert_eq!(req.t, MessageType::WorkloadFreeze);
+            shared_guest
+                .workload_control
+                .reply(
+                    Message::with_payload(
+                        MessageType::CoreError,
+                        WORKLOAD_CONTROL_ID,
+                        &CoreError {
+                            kind: CoreErrorKind::CapabilityUnavailable,
+                            message: "freezer io failure".into(),
+                            offending_type: Some(MessageType::WorkloadFreeze.as_str().into()),
+                            init_failure: None,
+                            workload_failure: Some(WorkloadFailure {
+                                attempt_id: "io-recovery".into(),
+                                disposition: WorkloadFailureDisposition::RecoveryRequired,
+                            }),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            let thaw_frame = writes.recv().await.expect("WorkloadThaw recovery frame");
+            let thaw_req = codec::decode_message_frame(&thaw_frame.0).unwrap();
+            assert_eq!(thaw_req.t, MessageType::WorkloadThaw);
+            let thaw_payload = thaw_req.payload::<WorkloadThaw>().unwrap();
+            assert_eq!(thaw_payload.attempt_id, "io-recovery");
+            assert_eq!(thaw_payload.mode, WorkloadThawMode::Continue);
+            shared_guest
+                .workload_control
+                .reply(
+                    Message::with_payload(
+                        MessageType::WorkloadThawed,
+                        WORKLOAD_CONTROL_ID,
+                        &WorkloadThawed {
+                            attempt_id: "io-recovery".into(),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+        let err = UnkernelBackend::request_worker_snapshot(
+            &sock,
+            &shared,
+            "io-recovery",
+            &[],
+            &out,
+            false,
+        )
+        .await
+        .unwrap_err();
+        guest.await.unwrap();
+        assert!(err.to_string().contains("freezer io failure"));
+        assert!(
+            shared.workload_control.admit(false, 1).unwrap(),
+            "confirmed recovery thaw must release gate without fencing"
+        );
     }
 }

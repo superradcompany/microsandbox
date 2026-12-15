@@ -162,19 +162,6 @@ impl RestoreBuilder {
         }
     }
 
-    /// Resume even when captured external resources have no destination backing.
-    /// Does not inherit host resources or relax validation of supplied objects.
-    pub fn allow_missing_resources(mut self) -> Self {
-        let resources = self
-            .inner
-            .config
-            .restore_resources
-            .get_or_insert_with(Default::default);
-        resources.require_complete = false;
-        resources.allow_missing = true;
-        self
-    }
-
     /// Set the unique destination sandbox name.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.inner.config.spec.name = Some(name.into());
@@ -550,6 +537,18 @@ impl RestoreNetworkBuilder {
 macro_rules! resource_methods {
     ($builder:ty, $($inner:ident).+) => {
         impl $builder {
+            /// Resume even when captured external resources have no destination backing.
+            /// Does not inherit host resources or relax validation of supplied objects.
+            pub fn allow_missing_resources(mut self) -> Self {
+                let resources = self.$($inner).+
+                    .config
+                    .restore_resources
+                    .get_or_insert_with(Default::default);
+                resources.require_complete = false;
+                resources.allow_missing = true;
+                self
+            }
+
             /// Override the default user for new execs, not credentials of captured processes.
             pub fn user(mut self, user: impl Into<String>) -> Self {
                 self.$($inner).+ = self.$($inner).+.user(user);

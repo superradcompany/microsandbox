@@ -1,8 +1,8 @@
 //! Eager construction-only reconstruction from a validated checkpoint closure.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use microsandbox_image::checkpoint::{
@@ -14,6 +14,7 @@ use microsandbox_protocol::core::{
 };
 use microsandbox_protocol::message::{MessageType, PROTOCOL_VERSION};
 use microsandbox_protocol::restore_transport::GuestReady;
+use microsandbox_types::ExternalMountWarning;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -479,11 +480,7 @@ impl msb_krun::VmMemoryRestoreSource for CheckpointMemoryRestore {
 
 impl RestoredAgentState {
     /// Atomically publish health after backend reconstruction and before public activation.
-    pub(crate) fn publish_mount_warnings(
-        &self,
-        runtime_dir: &std::path::Path,
-    ) -> Result<(), String> {
-        use std::io::Write;
+    pub(crate) fn publish_mount_warnings(&self, runtime_dir: &Path) -> Result<(), String> {
         let warnings = self.external_mount_reports.iter().filter_map(|report| {
             let stale_inodes = report.stale_inodes.lock().unwrap().clone();
             let reason = match &report.unavailable {
@@ -491,31 +488,38 @@ impl RestoredAgentState {
                 None if !stale_inodes.is_empty() => "captured objects are missing, replaced, or changed; backend requests for their retained handles return ESTALE (clean cached reads may still succeed)".into(),
                 None => return None,
             };
-            Some(microsandbox_types::ExternalMountWarning { guest_path: report.guest_path.clone(), reason, stale_inodes })
+            Some(ExternalMountWarning { guest_path: report.guest_path.clone(), reason, stale_inodes })
         }).collect::<Vec<_>>();
-        // The guest can write /.msb (runtime_dir); these host-authored diagnostics
-        // must live outside that share so resumed code cannot erase the warning.
-        let sandbox_dir = runtime_dir
-            .parent()
-            .ok_or("runtime has no host-only parent")?;
-        let mut file = tempfile::NamedTempFile::new_in(sandbox_dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        microsandbox_utils::private_file::harden(file.as_file(), false)
-            .map_err(|error| error.to_string())?;
-        file.write_all(&serde_json::to_vec(&warnings).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        // These warnings are diagnostics, not recovery state. Readers need a complete atomic
-        // replacement, but a disk flush must not delay guest activation. Closing the handle
-        // before replacement also permits renaming on Windows; TempPath cleans up on failure.
-        let path = file.into_temp_path();
-        super::replace_file(&path, &sandbox_dir.join("restore-mount-warnings.json"))
-            .map_err(|e| e.to_string())
+        publish_mount_warnings(runtime_dir, &warnings)
     }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Publish the same host-only diagnostics for every full restore backend.
+pub(crate) fn publish_mount_warnings(
+    runtime_dir: &Path,
+    warnings: &[ExternalMountWarning],
+) -> Result<(), String> {
+    // Keep host-authored diagnostics outside the guest-writable /.msb share.
+    let sandbox_dir = runtime_dir
+        .parent()
+        .ok_or("runtime has no host-only parent")?;
+    let mut file = tempfile::NamedTempFile::new_in(sandbox_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    microsandbox_utils::private_file::harden(file.as_file(), false)
+        .map_err(|error| error.to_string())?;
+    file.write_all(&serde_json::to_vec(warnings).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    // These warnings are diagnostics, not recovery state. Readers need a complete atomic
+    // replacement, but a disk flush must not delay guest activation. Closing the handle
+    // before replacement also permits renaming on Windows; TempPath cleans up on failure.
+    let path = file.into_temp_path();
+    super::replace_file(&path, &sandbox_dir.join("restore-mount-warnings.json"))
+        .map_err(|e| e.to_string())
+}
 
 fn decode_devices(
     references: &[microsandbox_image::checkpoint::DeviceStateRef],

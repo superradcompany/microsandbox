@@ -61,6 +61,9 @@ pub struct UnkernelConfig {
     /// Host `AF_VSOCK` port serving 9P2000.L host shares.
     pub p9_port: u32,
 
+    /// The worker preserves live 9P connections and fids across restore.
+    pub preserve_p9: bool,
+
     /// Backing mode for the `/.msb` runtime mount.
     pub runtime_fs: RuntimeFsMode,
 
@@ -88,6 +91,13 @@ pub trait GuestBackend: Send + Sync {
     /// Mount a host-provided directory or single-file staging share by tag.
     fn mount_host_share(&self, tag: &str, target: &str, flags: MsFlags) -> AgentdResult<()>;
 
+    /// Mount an isolated single-file staging share by tag.
+    /// Defaults to [`Self::mount_host_share`]; backends with loose metadata
+    /// caching override this so pinned single-file inodes refresh immediately.
+    fn mount_single_file_share(&self, tag: &str, target: &str, flags: MsFlags) -> AgentdResult<()> {
+        self.mount_host_share(tag, target, flags)
+    }
+
     /// Resolve a user disk-mount identifier to a guest block-device path.
     fn resolve_disk_device(&self, id: &str) -> AgentdResult<String>;
 
@@ -105,6 +115,11 @@ pub trait GuestBackend: Send + Sync {
     /// re-advertise `core.ready` (used by `unkernel` snapshot restore, where
     /// `kwvsock` resets guest streams).
     fn reconnect_control_on_reset(&self) -> bool {
+        false
+    }
+
+    /// Whether restored host shares retain their original guest mounts.
+    fn preserves_host_shares(&self) -> bool {
         false
     }
 
@@ -129,6 +144,7 @@ impl Default for UnkernelConfig {
             control_port: AGENT_VSOCK_CONTROL_PORT_DEFAULT,
             bulk_port: AGENT_VSOCK_BULK_PORT_DEFAULT,
             p9_port: AGENT_VSOCK_9P_PORT_DEFAULT,
+            preserve_p9: false,
             runtime_fs: RuntimeFsMode::P9Vsock,
             aslr: None,
             rootfs_share: None,
@@ -191,6 +207,8 @@ pub fn parse_unkernel_config(cmdline: &str) -> AgentdResult<UnkernelConfig> {
             config.bulk_port = parse_port(AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, raw)?;
         } else if let Some(raw) = token.strip_prefix(AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX) {
             config.p9_port = parse_port(AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, raw)?;
+        } else if token == "microsandbox.p9_resume=1" {
+            config.preserve_p9 = true;
         } else if let Some(raw) = token.strip_prefix(AGENT_RUNTIME_FS_CMDLINE_PREFIX) {
             config.runtime_fs = match raw {
                 "9p" => RuntimeFsMode::P9Vsock,

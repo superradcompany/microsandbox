@@ -35,6 +35,11 @@ const VSOCK_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const P9_MOUNT_OPTIONS: &str =
     "version=9p2000.L,cache=readahead,metatimeout=1000,noxattr,access=client,msize=131072";
 
+/// Uncached 9P2000.L mount options for isolated single-file bind mounts so a
+/// pinned single-file inode never retains a stale size or pagecache across remaps.
+const P9_SINGLE_FILE_MOUNT_OPTIONS: &str =
+    "version=9p2000.L,cache=none,noxattr,access=client,msize=131072";
+
 /// Sysctl path controlling guest address-space layout randomization.
 const ASLR_SYSCTL_PATH: &str = "/proc/sys/kernel/randomize_va_space";
 
@@ -56,6 +61,39 @@ impl UnkernelBackend {
     /// Create a new `unkernel` backend with the given configuration.
     pub const fn new(config: UnkernelConfig) -> Self {
         Self { config }
+    }
+
+    fn mount_p9_share(
+        &self,
+        tag: &str,
+        target: &str,
+        flags: MsFlags,
+        options: &str,
+    ) -> AgentdResult<()> {
+        validate_p9_tag(tag)?;
+
+        let sock = connect_host_vsock(self.config.p9_port, P9_CONNECT_TIMEOUT)?;
+        let raw_fd = sock.as_raw_fd();
+        let source = format!("kw9p:{tag}");
+        let data = format!("trans=fd,rfdno={raw_fd},wfdno={raw_fd},aname={tag},{options}");
+
+        // The kernel's 9p client takes its own reference to the socket during mount(2),
+        // so dropping `sock` right after mount closes only our userspace descriptor.
+        mount::mount(
+            Some(source.as_str()),
+            target,
+            Some("9p"),
+            flags,
+            Some(data.as_str()),
+        )
+        .map_err(|e| {
+            AgentdError::Init(format!(
+                "failed to mount 9p share '{tag}' at {target} via vsock port {}: {e}",
+                self.config.p9_port
+            ))
+        })?;
+
+        Ok(())
     }
 
     /// Return the parsed `unkernel` backend configuration.
@@ -108,30 +146,11 @@ impl GuestBackend for UnkernelBackend {
     }
 
     fn mount_host_share(&self, tag: &str, target: &str, flags: MsFlags) -> AgentdResult<()> {
-        validate_p9_tag(tag)?;
+        self.mount_p9_share(tag, target, flags, P9_MOUNT_OPTIONS)
+    }
 
-        let sock = connect_host_vsock(self.config.p9_port, P9_CONNECT_TIMEOUT)?;
-        let raw_fd = sock.as_raw_fd();
-        let source = format!("kw9p:{tag}");
-        let data = format!("trans=fd,rfdno={raw_fd},wfdno={raw_fd},aname={tag},{P9_MOUNT_OPTIONS}");
-
-        // The kernel's 9p client takes its own reference to the socket during mount(2),
-        // so dropping `sock` right after mount closes only our userspace descriptor.
-        mount::mount(
-            Some(source.as_str()),
-            target,
-            Some("9p"),
-            flags,
-            Some(data.as_str()),
-        )
-        .map_err(|e| {
-            AgentdError::Init(format!(
-                "failed to mount 9p share '{tag}' at {target} via vsock port {}: {e}",
-                self.config.p9_port
-            ))
-        })?;
-
-        Ok(())
+    fn mount_single_file_share(&self, tag: &str, target: &str, flags: MsFlags) -> AgentdResult<()> {
+        self.mount_p9_share(tag, target, flags, P9_SINGLE_FILE_MOUNT_OPTIONS)
     }
 
     fn resolve_disk_device(&self, id: &str) -> AgentdResult<String> {
@@ -167,6 +186,10 @@ impl GuestBackend for UnkernelBackend {
 
     fn reconnect_control_on_reset(&self) -> bool {
         true
+    }
+
+    fn preserves_host_shares(&self) -> bool {
+        self.config.preserve_p9
     }
 
     fn rootfs_share_tag(&self) -> Option<&str> {

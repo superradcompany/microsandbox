@@ -414,7 +414,7 @@ msb snap restore saved.msb --name inspection --allow-missing-resources
 
 Full restores warn about unavailable resources even with `--quiet`; disk restores omit unmapped mounts without warnings. Cached guest memory may remain readable, but device I/O fails and can abort filesystem journals.
 
-`--external-mount-policy relaxed` tolerates supported stale-object mismatches; it does not allow missing backing. `--dangerously-inherit-resources` reuses validated source-local bindings. Direct forks retain their existing unavailable-resource behavior. See [external mounts](/sandboxes/snapshots#external-mounts).
+`--external-mount-policy relaxed` tolerates supported stale-object mismatches; it does not allow missing backing. `--dangerously-inherit-resources` reuses validated source-local bindings. See [external mounts](/sandboxes/snapshots#external-mounts).
 
 </Accordion>
 
@@ -508,6 +508,7 @@ msb fork devbox --names worker-{1..10} # Bash/Zsh expand the names
 | --- | --- |
 | `-n`, `--name NAME` | One child name; conflicts with `--names` |
 | `--names NAME...` | Several child names from one capture |
+| `--allow-missing-resources` | Allow missing external resources. To keep an unavailable wasm mount, also pass `--external-mount-policy relaxed`. |
 | `--guest-flush` | Guest writeback policy: `auto` (default), `required`, or `skip`; see [advanced guest flushing](/sandboxes/snapshots#guest-flushing) |
 | `--integrity` | Record disk content hashes |
 | `--mount-disk` | Rebind a captured disk to a host image: `SOURCE:DEST[:OPTIONS]`, as in `msb create`; it wins over `-v` at the same guest path |

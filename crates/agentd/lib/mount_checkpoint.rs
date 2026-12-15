@@ -1,13 +1,16 @@
 //! Guest-side writeback boundary for external and sandbox-owned filesystem checkpoints.
 
 use std::{
-    collections::BTreeSet,
-    ffi::CString,
+    collections::{BTreeSet, HashMap},
+    ffi::{CString, OsStr},
     fs::File,
     io,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+use microsandbox_protocol::restore_transport::ActiveHostShareRefs;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -71,6 +74,233 @@ pub(crate) fn sync_external_mounts(expected_tags: Vec<String>) -> io::Result<()>
     Ok(())
 }
 
+/// Release clean pagecache plus unreferenced VFS dentries and inodes while the
+/// workload is frozen so idle 9P host shares do not retain stale walked fids or
+/// cached file contents across capture/remapping. Dirty pages are already
+/// flushed and tmpfs (`/dev/shm`) / anonymous RAM is untouched.
+pub(crate) fn drop_unreferenced_dcache() {
+    let _ = std::fs::write("/proc/sys/vm/drop_caches", b"3\n");
+}
+
+/// Scan every frozen workload thread (`/proc/<pid>/task/<tid>/{cwd,root,exe,fd/*}`
+/// plus `/proc/<pid>/maps`) to identify active references to `/.msb` and to 9P
+/// mount roots / single-file mounts. Returns an error on unexpected procfs failures
+/// so callers fail closed rather than treating active mounts as idle.
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mounts = std::fs::read("/proc/self/mountinfo")?;
+
+    let mut runtime_dev: Option<u64> = None;
+    let mut mount_roots: HashMap<(u64, u64), Vec<String>> = HashMap::new();
+
+    for (tag, mountpoint) in parse_p9_mounts_bytes(&mounts) {
+        let Ok(meta) = std::fs::metadata(Path::new(OsStr::from_bytes(&mountpoint))) else {
+            continue;
+        };
+        if tag == "msb_runtime" {
+            runtime_dev = Some(meta.dev());
+        } else {
+            mount_roots
+                .entry((meta.dev(), meta.ino()))
+                .or_default()
+                .push(tag);
+        }
+    }
+
+    if runtime_dev.is_none() && mount_roots.is_empty() {
+        return Ok(ActiveHostShareRefs::default());
+    }
+
+    let self_pid = std::process::id();
+    let mut runtime_share_referenced = false;
+    let mut active_tags = BTreeSet::new();
+
+    let mut record = |dev: u64, ino: u64| {
+        if runtime_dev == Some(dev) {
+            runtime_share_referenced = true;
+        }
+        if let Some(tags) = mount_roots.get(&(dev, ino)) {
+            for tag in tags {
+                active_tags.insert(tag.clone());
+            }
+        }
+    };
+
+    let inspect_task = |task_dir: &Path, record: &mut dyn FnMut(u64, u64)| -> io::Result<()> {
+        for link in ["cwd", "root", "exe"] {
+            match std::fs::metadata(task_dir.join(link)) {
+                Ok(meta) => record(meta.dev(), meta.ino()),
+                Err(err) if is_transient_proc_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let fds = match std::fs::read_dir(task_dir.join("fd")) {
+            Ok(fds) => fds,
+            Err(err) if is_transient_proc_error(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        for fd in fds {
+            let fd = match fd {
+                Ok(entry) => entry,
+                Err(err) if is_transient_proc_error(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            match std::fs::metadata(fd.path()) {
+                Ok(meta) => record(meta.dev(), meta.ino()),
+                Err(err) if is_transient_proc_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    };
+
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if is_transient_proc_error(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let proc_dir = entry.path();
+        match std::fs::read_dir(proc_dir.join("task")) {
+            Ok(tasks) => {
+                for task in tasks {
+                    let task = match task {
+                        Ok(task) => task,
+                        Err(err) if is_transient_proc_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    inspect_task(&task.path(), &mut record)?;
+                }
+            }
+            Err(err) if is_transient_proc_error(&err) => continue,
+            Err(err) => return Err(err),
+        }
+        match std::fs::read(proc_dir.join("maps")) {
+            Ok(maps) => {
+                for (major, minor, ino) in parse_maps_dev_inodes(&maps) {
+                    let dev = libc::makedev(major, minor) as u64;
+                    record(dev, ino);
+                }
+            }
+            Err(err) if is_transient_proc_error(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(ActiveHostShareRefs {
+        observation_failed: false,
+        runtime_share_referenced,
+        active_mount_roots: active_tags.into_iter().collect(),
+    })
+}
+
+/// Procfs errors expected for kernel threads (`exe` -> ENOENT) or exiting tasks.
+#[cfg(target_os = "linux")]
+fn is_transient_proc_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+    ) || matches!(
+        err.raw_os_error(),
+        Some(libc::ESRCH | libc::ENOENT | libc::EACCES | libc::ESTALE | libc::EIO)
+    )
+}
+
+/// Non-Linux host test stub.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> {
+    Ok(ActiveHostShareRefs::default())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_p9_mounts_bytes(mounts: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut results = Vec::new();
+    for line in mounts.split(|&byte| byte == b'\n') {
+        let Some(sep) = line.windows(3).position(|window| window == b" - ") else {
+            continue;
+        };
+        let fields = &line[..sep];
+        let filesystem = &line[sep + 3..];
+        let mut fs_cols = filesystem
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|part| !part.is_empty());
+        if fs_cols.next() != Some(b"9p".as_slice()) {
+            continue;
+        }
+        let Some(tag_bytes) = fs_cols
+            .next()
+            .and_then(|source| source.strip_prefix(b"kw9p:"))
+        else {
+            continue;
+        };
+        let Ok(tag) = std::str::from_utf8(tag_bytes) else {
+            continue;
+        };
+        let Some(encoded_mountpoint) = fields
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|part| !part.is_empty())
+            .nth(4)
+        else {
+            continue;
+        };
+        if let Ok(encoded_str) = std::str::from_utf8(encoded_mountpoint)
+            && let Ok(mountpoint) = decode_mountpoint(encoded_str)
+        {
+            results.push((tag.to_owned(), mountpoint));
+        }
+    }
+    results
+}
+
+/// Extract `(major, minor, inode)` tuples from raw `/proc/<pid>/maps` bytes without
+/// requiring mapped filenames (column 5+) to be valid UTF-8.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_maps_dev_inodes(maps: &[u8]) -> Vec<(u32, u32, u64)> {
+    let mut results = Vec::new();
+    for line in maps.split(|&byte| byte == b'\n') {
+        let mut cols = line
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|part| !part.is_empty());
+        let Some(dev_col) = cols.nth(3) else {
+            continue;
+        };
+        let Some(ino_col) = cols.next() else {
+            continue;
+        };
+        let Ok(ino_str) = std::str::from_utf8(ino_col) else {
+            continue;
+        };
+        let Ok(ino) = ino_str.parse::<u64>() else {
+            continue;
+        };
+        if ino == 0 {
+            continue;
+        }
+        let Ok(dev_str) = std::str::from_utf8(dev_col) else {
+            continue;
+        };
+        let Some((maj, min)) = dev_str.split_once(':') else {
+            continue;
+        };
+        if let (Ok(major), Ok(minor)) = (u32::from_str_radix(maj, 16), u32::from_str_radix(min, 16))
+        {
+            results.push((major, minor, ino));
+        }
+    }
+    results
+}
+
 /// Resolve the complete request before opening anything. A path selector is never
 /// an arbitrary file to sync: it must name a decoded mountpoint in this namespace.
 fn resolve_mountpoints(expected: Vec<String>, mounts: &str) -> io::Result<Vec<Vec<u8>>> {
@@ -104,6 +334,10 @@ fn resolve_mountpoints(expected: Vec<String>, mounts: &str) -> io::Result<Vec<Ve
                     .next()
                     .ok_or_else(|| io::Error::other("missing virtiofs tag"))?,
             )
+        } else if kind == "9p" {
+            filesystem
+                .next()
+                .and_then(|source| source.strip_prefix("kw9p:"))
         } else {
             None
         };
@@ -175,7 +409,16 @@ fn decode_mountpoint(encoded: &str) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_mountpoint, resolve_mountpoints, try_start_sync};
+    use super::{decode_mountpoint, parse_maps_dev_inodes, resolve_mountpoints, try_start_sync};
+
+    #[test]
+    fn parse_maps_handles_non_utf8_mapped_filenames() {
+        let mut maps = Vec::new();
+        maps.extend_from_slice(b"7f000000-7f001000 r--p 00000000 00:1e 4242 /tmp/file-");
+        maps.push(0xff);
+        maps.extend_from_slice(b"\n7f002000-7f003000 rw-p 00000000 00:00 0 [heap]\n");
+        assert_eq!(parse_maps_dev_inodes(&maps), vec![(0, 0x1e, 4242)]);
+    }
 
     const INVENTORY: &str = "1 0 0:1 / / rw - overlay overlay rw\n\
 2 1 8:1 / /var/lib/docker rw - ext4 /dev/vdb rw\n\
@@ -285,5 +528,26 @@ mod tests {
         );
         assert!(decode_mountpoint(r"/bad\0").is_err());
         assert!(decode_mountpoint(r"/bad\xyz").is_err());
+    }
+
+    #[test]
+    fn resolves_kw9p_9p_mount_tags_alongside_block_paths() {
+        let inventory = "\
+1 0 0:1 / / rw - ext4 /dev/wdb rw
+2 1 0:2 / /data-dir rw - 9p kw9p:data-dir_9bc1f00e rw,aname=data-dir_9bc1f00e
+3 1 0:3 / /data-disk rw - ext4 /dev/wdc rw
+";
+        assert_eq!(
+            resolve_mountpoints(
+                vec![
+                    "path:/".into(),
+                    "data-dir_9bc1f00e".into(),
+                    "path:/data-disk".into(),
+                ],
+                inventory,
+            )
+            .unwrap(),
+            vec![b"/".to_vec(), b"/data-dir".to_vec(), b"/data-disk".to_vec()]
+        );
     }
 }

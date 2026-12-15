@@ -22,6 +22,10 @@ pub struct GuestReady {
     /// Private freeze requests may ask for a capacity observation at the acknowledged cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_resources_version: Option<u8>,
+    /// Present only on wasm agents that negotiated `microsandbox.p9_resume=1`
+    /// and report active 9P references during `WorkloadFreeze`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p9_resume_version: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_observation: Option<InitObservation>,
 }
@@ -37,12 +41,30 @@ pub struct GuestFreeze {
     pub observe_resources: Option<crate::resources::ObserveResources>,
 }
 
+/// Active workload references to 9P host shares observed while frozen.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveHostShareRefs {
+    /// True when a `p9_resume=1` agent attempted observation and failed or timed out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observation_failed: bool,
+    /// True when any frozen workload process references the `/.msb` runtime share.
+    #[serde(default)]
+    pub runtime_share_referenced: bool,
+    /// Share tags whose mount root (directory mount) or bind-mounted file
+    /// (single-file mount) is actively referenced by a frozen workload process.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_mount_roots: Vec<String>,
+}
+
 /// An independent decoder lets a missing or unreadable optional observation leave the
 /// ordinary freeze acknowledgement and its transport/flush guarantees intact.
 #[derive(Default, Deserialize)]
 pub struct FreezeResourceEvidence {
     /// Absent when capacity could not be observed at this freeze. The freeze itself remains valid.
     pub frozen_resources: Option<crate::resources::ObservedResources>,
+    /// Active 9P host-share references reported by `p9_resume=1` guests while frozen.
+    #[serde(default)]
+    pub active_host_shares: Option<ActiveHostShareRefs>,
 }
 
 /// Guest acknowledgement with optional observations from the same freeze.
@@ -54,6 +76,9 @@ pub struct GuestFrozen {
     /// Present only when the guest answered the negotiated capacity query.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen_resources: Option<crate::resources::ObservedResources>,
+    /// Present only when a `p9_resume=1` guest observed active 9P host-share references.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_host_shares: Option<ActiveHostShareRefs>,
 }
 
 /// The distinct mode makes an unsupported guest reject a misdirected request
@@ -97,9 +122,18 @@ impl From<Ready> for GuestReady {
             applied_security_profile: None,
             restore_tcp_reset_version: None,
             freeze_resources_version: None,
+            p9_resume_version: None,
             init_observation: None,
         }
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -127,6 +161,7 @@ mod tests {
             public: legacy,
             restore_tcp_reset_version: Some(1),
             freeze_resources_version: Some(1),
+            p9_resume_version: None,
             init_observation: Some(InitObservation::Builtin),
         };
         wire.clear();

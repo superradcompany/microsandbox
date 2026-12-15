@@ -1382,6 +1382,8 @@ Capture once for all names and return outcomes in input order. Each `ForkOutcome
 
 The builders support `.record_integrity()`, `.guest_flush(GuestFlush::Required)`, and `.volume()` for rebinding captured disks. Forks cannot add new block devices, and batch children cannot share a writable disk image. See [fork disk bindings](/sandboxes/snapshots#forking).
 
+To fork a wasm sandbox with an unavailable mount, use `.allow_missing_resources()` and `.external_mount_policy(ExternalMountRestorePolicy::Relaxed)` on either builder. Access to that mount continues to return an I/O error.
+
 The single-child builder also exposes `.fork_with_progress()` with the `local` feature. Import `GuestFlush` from `microsandbox::snapshot`; see [guest writeback](#guest-writeback) for the policy.
 
 `ForkOutcome.name` is a `String`; `ForkOutcome.result` is a `MicrosandboxResult<Sandbox>`.

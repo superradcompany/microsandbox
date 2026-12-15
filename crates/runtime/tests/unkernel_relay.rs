@@ -135,7 +135,9 @@ async fn run_exec(client: &AgentClient, cmd: &str, args: &[&str]) -> (String, St
 async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = smoke_dir.join("runner.mjs");
+    let runner_script = std::env::var_os("MSB_UNKERNEL_RUNNER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     assert!(
         runner_script.is_file(),
         "missing runner script at {}",
@@ -229,7 +231,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
             disks: vec![],
             vsock: vec![],
             backends: vec![],
-            init_path: None,
+            init_path: Some("/sbin/guest-init".into()),
             bootstrap: GuestBootstrap {
                 block_root: Some(BootstrapBlockRoot::OciErofs {
                     lower: "/dev/vda".into(),
@@ -361,6 +363,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
         &[
             "-c",
             "set -e; \
+             grep -qw 'init=/sbin/guest-init' /proc/cmdline; \
              greet.sh; \
              cat /workspace/from-host.txt; \
              echo guest-reply-456 > /workspace/from-guest.txt; \
@@ -423,13 +426,15 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
 
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = smoke_dir.join("runner.mjs");
+    let runner_script = std::env::var_os("MSB_UNKERNEL_RUNNER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
 
-    // 1. Start a local host HTTP server on 127.0.0.1:0 reachable from the guest
-    //    via `host.microsandbox.internal` through Microsandbox's SmoltcpNetwork.
+    // 1. Start local host IPv4 and IPv6 HTTP servers reachable from the guest
+    //    via `host.microsandbox.internal` / gateway IPs through SmoltcpNetwork.
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_port = http_listener.local_addr().unwrap().port();
     let http_task = tokio::spawn(async move {
@@ -446,12 +451,29 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         }
     });
 
-    // 2. Initialize Microsandbox's real SmoltcpNetwork and bridge it to net.sock.
+    let http6_listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let http6_port = http6_listener.local_addr().unwrap().port();
+    let http6_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok((mut stream, _)) = http6_listener.accept().await {
+            let _ = stream.read(&mut buf).await;
+            let body = "hello-ipv6-through-smoltcp-from-unkernel\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    // 2. Initialize Microsandbox's real SmoltcpNetwork (IPv4 + explicit IPv6) and bridge to net.sock.
     let mut net_cfg = NetworkConfig {
         enabled: true,
         policy: NetworkPolicy::allow_all(),
         ..NetworkConfig::default()
     };
+    net_cfg.interface.ipv6_address = Some("fd42:6d73:62:1::2".parse().unwrap());
     net_cfg.tls.enabled = false;
     let resolved_net = ResolvedNetworkConfig::new(net_cfg, None);
 
@@ -467,14 +489,12 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         .expect("start SmoltcpNetwork");
 
     let guest_mac = network.guest_mac();
-    let mut guest_net = network.guest_bootstrap_network();
+    let guest_net = network.guest_bootstrap_network();
     let guest_ipv4 = guest_net
         .ipv4
         .as_ref()
         .expect("host must have IPv4 route for SmoltcpNetwork test")
         .address;
-    // unkernel builds Linux without CONFIG_IPV6.
-    guest_net.ipv6 = None;
     let host_alias = network.guest_host_alias().to_string();
 
     let net_sock = base.join("net.sock");
@@ -650,11 +670,13 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         .await
         .expect("AgentClient connect");
 
-    // 4. Verify eth0 has SmoltcpNetwork's assigned IPv4 and reaches our host
-    //    TCP server over real L2 Ethernet frames -> NetFrameStreamBridge -> SmoltcpNetwork!
+    // 4. Verify eth0 has SmoltcpNetwork's assigned IPv4 and IPv6 addresses and reaches
+    //    both host TCPv4 and TCPv6 servers + ICMPv6 gateway over real L2 Ethernet frames!
     let url = format!("http://{host_alias}:{http_port}/ping");
-    let script =
-        format!("ip addr show eth0; ip route; ping -c 1 -W 2 172.16.0.5; wget -T 3 -O- '{url}'");
+    let url6 = format!("http://[fd42:6d73:62:1::1]:{http6_port}/ping");
+    let script = format!(
+        "set -e; ip addr show eth0; ip -6 route; ping -c 1 -W 2 172.16.0.5; wget -T 3 -O- '{url}'; ping -6 -c 1 -W 2 fd42:6d73:62:1::1; wget -T 3 -O- '{url6}'"
+    );
     let (stdout, stderr, code) = run_exec(&client, "/bin/sh", &["-c", &script]).await;
     assert_eq!(
         code, 0,
@@ -665,8 +687,16 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         "expected eth0 to have {guest_ipv4}, got stdout={stdout}"
     );
     assert!(
+        stdout.contains("fd42:6d73:62:1::2"),
+        "expected eth0 to have fd42:6d73:62:1::2, got stdout={stdout}"
+    );
+    assert!(
         stdout.contains("hello-through-smoltcp-from-unkernel"),
-        "expected HTTP body through SmoltcpNetwork, got stdout={stdout}"
+        "expected IPv4 HTTP body through SmoltcpNetwork, got stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("hello-ipv6-through-smoltcp-from-unkernel"),
+        "expected IPv6 HTTP body through SmoltcpNetwork, got stdout={stdout}"
     );
 
     // 5. Clean shutdown.
@@ -683,6 +713,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
     shared.close();
     relay_task.abort();
     http_task.abort();
+    http6_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -690,7 +721,9 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
 async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = smoke_dir.join("runner.mjs");
+    let runner_script = std::env::var_os("MSB_UNKERNEL_RUNNER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
@@ -903,7 +936,9 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
 async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = smoke_dir.join("runner.mjs");
+    let runner_script = std::env::var_os("MSB_UNKERNEL_RUNNER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
@@ -1094,15 +1129,72 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
     .await;
     assert_eq!(code, 0, "write before checkpoint failed: {stderr}");
 
-    // Capture parked memory snapshot via worker-control.sock!
-    let snapshot_bin = base.join("checkpoint-1").join("unkernel-memory.bin");
-    let snap_bytes = tokio::task::spawn_blocking({
-        let sock = worker_ctl_sock_1.clone();
-        let out = snapshot_bin.clone();
-        move || UnkernelBackend::request_worker_snapshot(&sock, &out, true)
-    })
+    // Invalid attempt IDs must fail before gating/fencing guest input.
+    let bad_err = UnkernelBackend::request_worker_snapshot(
+        &worker_ctl_sock_1,
+        &shared1,
+        "bad id",
+        &["work".to_string()],
+        &base.join("checkpoint-bad").join("unkernel-memory.bin"),
+        false,
+    )
     .await
-    .unwrap()
+    .expect_err("invalid attempt id must be rejected");
+    assert!(
+        bad_err.to_string().contains("printable ASCII"),
+        "unexpected invalid-id error: {bad_err}"
+    );
+    let (stdout, stderr, code) = run_exec(&client1, "/bin/sh", &["-c", "echo still-alive"]).await;
+    assert_eq!(code, 0, "exec after invalid attempt id failed: {stderr}");
+    assert_eq!(stdout.trim(), "still-alive");
+
+    // Concurrent live (`stop: false`) captures must serialize cleanly without disconnecting the relay.
+    let mount_tags = ["work".to_string()];
+    let live_a = base.join("checkpoint-live-a").join("unkernel-memory.bin");
+    let live_b = base.join("checkpoint-live-b").join("unkernel-memory.bin");
+    let (bytes_a, bytes_b) = tokio::join!(
+        UnkernelBackend::request_worker_snapshot(
+            &worker_ctl_sock_1,
+            &shared1,
+            "relay-live-a",
+            &mount_tags,
+            &live_a,
+            false,
+        ),
+        UnkernelBackend::request_worker_snapshot(
+            &worker_ctl_sock_1,
+            &shared1,
+            "relay-live-b",
+            &mount_tags,
+            &live_b,
+            false,
+        ),
+    );
+    assert!(
+        bytes_a.expect("concurrent live snapshot A") > 1024,
+        "expected non-empty live snapshot A"
+    );
+    assert!(
+        bytes_b.expect("concurrent live snapshot B") > 1024,
+        "expected non-empty live snapshot B"
+    );
+    let (stdout, stderr, code) =
+        run_exec(&client1, "/bin/sh", &["-c", "echo after-concurrent"]).await;
+    assert_eq!(code, 0, "exec after concurrent snapshots failed: {stderr}");
+    assert_eq!(stdout.trim(), "after-concurrent");
+
+    // Capture parked memory snapshot via guest freeze + worker-control.sock!
+    let snapshot_attempt = "relay-checkpoint-1";
+    let snapshot_bin = base.join("checkpoint-1").join("unkernel-memory.bin");
+    let snap_bytes = UnkernelBackend::request_worker_snapshot(
+        &worker_ctl_sock_1,
+        &shared1,
+        snapshot_attempt,
+        &["work".to_string()],
+        &snapshot_bin,
+        true,
+    )
+    .await
     .expect("capture unkernel snapshot over worker-control.sock");
     assert!(
         snap_bytes > 1024,
@@ -1166,6 +1258,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
         let ready = tokio::task::spawn_blocking(move || {
             let mut relay = relay2;
             relay.wait_ready()?;
+            relay.thaw_reconnected_workload(snapshot_attempt)?;
             Ok::<_, microsandbox_runtime::RuntimeError>(relay)
         })
         .await

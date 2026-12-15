@@ -1029,7 +1029,10 @@ pub use capture::{
     CapturedConfiguration, FrozenAllocation, FrozenCapacity, disk_configuration_root,
 };
 #[cfg(feature = "runner")]
-pub(crate) use capture::{ConfigurationCaptureContext, PreparedConfigurationReceipt};
+pub(crate) use capture::{
+    ConfigurationCaptureContext, ConfigurationCaptureObservation, PreparedConfigurationReceipt,
+    ReceiptStagingReservation,
+};
 pub use init::read_retained_init;
 pub use live::LiveConfigurationSelection;
 pub use script_backing::{

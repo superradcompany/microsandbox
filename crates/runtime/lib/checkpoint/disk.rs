@@ -608,6 +608,19 @@ impl RuntimeOwnedRootDisk {
 }
 
 impl RootDiskCompaction {
+    #[cfg(feature = "runner")]
+    pub(super) fn replacement_layers(&self) -> Option<Vec<RuntimeOwnedRootLayer>> {
+        self.next.as_ref().map(|next| {
+            next.layers
+                .iter()
+                .map(|layer| RuntimeOwnedRootLayer {
+                    path: layer.path.clone(),
+                    format: layer.format.as_str().into(),
+                })
+                .collect()
+        })
+    }
+
     pub(super) fn is_noop(&self) -> bool {
         self.next.is_none()
     }
@@ -868,19 +881,21 @@ pub(crate) fn persist_runtime_owned_root_chain(
     launch_base: Option<PathBuf>,
     published_generation: u64,
     layers: &[(PathBuf, String)],
-) -> Result<(), String> {
+) -> Result<(), RootDiskRolloverError> {
     let layout = match device_id {
         MANAGED_ROOT_DEVICE_ID => RootDiskLayout::ManagedUpper,
         FLAT_ROOT_DEVICE_ID => RootDiskLayout::FlatRoot,
         other => {
-            return Err(format!(
+            return Err(RootDiskRolloverError::pre_rebind(format!(
                 "unsupported root disk device id '{other}' for runtime chain persistence"
-            ));
+            )));
         }
     };
-    let state_path = super::layout::host_root(runtime_dir)?.join(ROOT_DISK_STATE_FILE);
+    let state_path = super::layout::host_root(runtime_dir)
+        .map_err(RootDiskRolloverError::pre_rebind)?
+        .join(ROOT_DISK_STATE_FILE);
     let existing = if state_path.exists() {
-        read_state(&state_path).ok()
+        Some(read_state(&state_path).map_err(RootDiskRolloverError::pre_rebind)?)
     } else {
         None
     };
@@ -906,9 +921,9 @@ pub(crate) fn persist_runtime_owned_root_chain(
             "raw" => RootDiskFormat::Raw,
             "qcow2" => RootDiskFormat::Qcow2,
             other => {
-                return Err(format!(
+                return Err(RootDiskRolloverError::pre_rebind(format!(
                     "unsupported root disk layer format '{other}' for runtime chain persistence"
-                ));
+                )));
             }
         };
         parsed_layers.push(RootDiskLayer {
@@ -929,8 +944,16 @@ pub(crate) fn persist_runtime_owned_root_chain(
         growth_target: None,
         layers: parsed_layers,
     };
-    state.validate()?;
-    write_state(&state_path, &state)
+    state
+        .validate()
+        .map_err(RootDiskRolloverError::pre_rebind)?;
+    write_state_with_sync(&state_path, &state, sync_directory)
+}
+
+/// Resume numbering from the same validated journal that supplies the active head.
+#[cfg(feature = "runner")]
+pub(crate) fn root_disk_generation(runtime_dir: &Path) -> Result<u64, String> {
+    Ok(RuntimeOwnedRootDisk::read(runtime_dir)?.map_or(0, |disk| disk.state.published_generation))
 }
 
 /// Apply the durable forward chain before VM construction after a runtime restart.

@@ -61,6 +61,15 @@ struct OwnedDiskLayer {
     integrity_root: Option<String>,
 }
 
+/// Owned rollover prepared for worker adoption, still absent from the live journal.
+#[cfg(feature = "runner")]
+pub(crate) struct PreparedOwnedDisk {
+    path: PathBuf,
+    next: OwnedDiskState,
+    pub(crate) manifest: DiskGenerationManifest,
+    pub(crate) layers: Vec<RuntimeOwnedRootLayer>,
+}
+
 /// Expensive materialization is complete; the coordinator owns the final shared pause.
 pub(super) struct OwnedDiskCompaction {
     pub(super) result: DiskCompactionResult,
@@ -77,6 +86,13 @@ pub(super) struct OwnedDiskRetired {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "runner")]
+impl PreparedOwnedDisk {
+    pub(crate) fn publish(&self) -> Result<(), RootDiskRolloverError> {
+        write_state(&self.path, &self.next)
+    }
+}
 
 impl RuntimeOwnedDisk {
     pub(super) fn open(
@@ -448,6 +464,13 @@ impl RuntimeOwnedDisk {
 }
 
 impl OwnedDiskCompaction {
+    #[cfg(feature = "runner")]
+    pub(super) fn replacement_layers(&self) -> Option<Vec<RuntimeOwnedRootLayer>> {
+        self.next
+            .as_ref()
+            .map(|next| resolved_layers(&self.runtime_dir, next))
+    }
+
     pub(super) fn is_noop(&self) -> bool {
         self.next.is_none()
     }
@@ -595,6 +618,28 @@ pub fn capture_stopped_owned_disk(
     write_state(&disk.state_path, &next).map_err(|error| error.to_string())?;
     disk.state = next;
     Ok(manifest)
+}
+
+/// Seal into the capture directory without publishing the new private head yet.
+#[cfg(feature = "runner")]
+pub(crate) fn prepare_owned_disk_capture(
+    runtime_dir: &Path,
+    mount_id: &str,
+    source: &Path,
+    readonly: bool,
+    tokio_handle: &tokio::runtime::Handle,
+    checkpoint_root: &Path,
+    pause_generation: u64,
+) -> Result<PreparedOwnedDisk, String> {
+    let disk = RuntimeOwnedDisk::open(runtime_dir, mount_id, source, readonly)?;
+    let (next, manifest) = disk.prepare_capture(tokio_handle, checkpoint_root, pause_generation)?;
+    let layers = resolved_layers(runtime_dir, &next);
+    Ok(PreparedOwnedDisk {
+        path: disk.state_path,
+        next,
+        manifest,
+        layers,
+    })
 }
 
 //--------------------------------------------------------------------------------------------------

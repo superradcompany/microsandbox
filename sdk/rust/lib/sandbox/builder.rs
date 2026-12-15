@@ -2959,6 +2959,14 @@ pub(crate) fn prepare_local_snapshot_restore(
                 crate::sandbox::require_guest_mounts(config, required_bind_paths)?;
             }
             if config.snapshot_restore_mode == SnapshotRestoreMode::Full {
+                if let Some(local) = snap.context().as_local() {
+                    super::external_mounts::check_legacy_wasm_mounts(
+                        local,
+                        snap.loaded_manifest()?,
+                        state,
+                        &opened,
+                    )?;
+                }
                 apply_checkpoint_restore_constraints(config, state, &opened)?;
                 config.suppress_launch_for_full_restore();
             }

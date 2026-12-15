@@ -147,7 +147,17 @@ impl RuntimeExit {
             return Ok(false);
         }
         // Darwin signals by PID; this check narrows but cannot close the reuse race.
-        let result = unsafe { libc::kill(self.pid, signal) };
+        // When force-killing a runtime that leads its own process group (setsid/setpgid),
+        // signal the whole process group atomically so suspended helper children (such as a
+        // paused WASM Node worker) are torn down with the runtime and never left holding
+        // inherited lifecycle locks or writable disks.
+        let pgid = unsafe { libc::getpgid(self.pid) };
+        let target = if signal == libc::SIGKILL && pgid == self.pid {
+            -pgid
+        } else {
+            self.pid
+        };
+        let result = unsafe { libc::kill(target, signal) };
         if result < 0 {
             let error = io::Error::last_os_error();
             return if error.raw_os_error() == Some(libc::ESRCH) {

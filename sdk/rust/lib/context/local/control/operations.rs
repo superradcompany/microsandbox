@@ -57,10 +57,14 @@ impl LocalContext {
         &self,
         config: &mut crate::sandbox::SandboxConfig,
     ) -> MicrosandboxResult<()> {
+        let is_wasm = config.effective_vm_backend() == microsandbox_protocol::AGENT_BACKEND_WASM;
         let resources = &config.spec.resources;
-        let session = if resources.max_cpus > resources.cpus
-            || resources.max_memory_mib > resources.memory_mib
-        {
+        // libkrun creates CPU/memory controllers only when capacity exceeds boot geometry.
+        // WASM (`unkernel`) always exposes live CPU and memory controllers and supports
+        // shrinking below boot geometry even when `max == boot`.
+        let query_cpus = is_wasm || resources.max_cpus > resources.cpus;
+        let query_memory = is_wasm || resources.max_memory_mib > resources.memory_mib;
+        let session = if query_cpus || query_memory {
             // The restored sandbox is still `Starting` here: readiness is published after this.
             self.control_session_while_starting(&config.spec.name)
                 .await?
@@ -69,9 +73,7 @@ impl LocalContext {
         };
         let mut cpus = resources.cpus;
         let mut memory_mib = resources.memory_mib;
-        // libkrun creates the CPU controller only when capacity exceeds boot CPUs.
-        // A fixed multi-CPU VM has no controller; its captured boot count is already final.
-        if resources.max_cpus > resources.cpus {
+        if query_cpus {
             let state = session
                 .as_ref()
                 .ok_or_else(|| {
@@ -92,7 +94,7 @@ impl LocalContext {
             }
             cpus = state.requested_online as u8;
         }
-        if resources.max_memory_mib > resources.memory_mib {
+        if query_memory {
             let state = session
                 .as_ref()
                 .ok_or_else(|| {
@@ -103,9 +105,10 @@ impl LocalContext {
                 .request(&GetMemoryState)
                 .await
                 .map_err(MicrosandboxError::ControlClient)?;
+            let min_target_mib = if is_wasm { 1 } else { state.boot_mib };
             if state.boot_mib != u64::from(resources.memory_mib)
                 || state.max_mib != u64::from(resources.max_memory_mib)
-                || state.target_mib < state.boot_mib
+                || state.target_mib < min_target_mib
                 || state.target_mib > state.max_mib
             {
                 return Err(crate::MicrosandboxError::Runtime(

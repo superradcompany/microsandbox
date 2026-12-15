@@ -762,6 +762,8 @@ impl LocalContext {
                 cmd.pre_exec(move || {
                     if startup_write_fd.is_some() {
                         detach_from_launcher_session()?;
+                    } else if libc::setpgid(0, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
                     }
 
                     let mut config_mapping =

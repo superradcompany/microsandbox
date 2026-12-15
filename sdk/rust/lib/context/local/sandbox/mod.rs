@@ -449,9 +449,17 @@ impl LocalContext {
                 .signal_runtime(&model, run.as_ref(), libc::SIGKILL)
                 .await?
             {
+                let run_dir = self.config().run_dir();
                 tokio::time::timeout_at(exit_deadline, async {
                     while !departing.has_exited()? {
                         tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    // Confirm any helper worker in the runtime's process group (e.g. a
+                    // paused WASM Node worker) has also exited and released the lifecycle lock.
+                    while microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, name)?
+                        .is_none()
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     Ok::<_, std::io::Error>(())
                 })

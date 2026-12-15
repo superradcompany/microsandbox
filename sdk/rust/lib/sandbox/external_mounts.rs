@@ -2,13 +2,18 @@
 
 use std::collections::BTreeSet;
 
-use microsandbox_image::checkpoint::{CheckpointClosure, ObjectId, ResourceDescriptor};
+use microsandbox_image::checkpoint::{
+    CheckpointClosure, CheckpointManifest, ObjectId, ResourceDescriptor,
+};
+use microsandbox_image::snapshot::CheckpointSnapshotState;
 use microsandbox_protocol::bootstrap::BootstrapDirMount;
 use microsandbox_runtime::{
     checkpoint::ExternalMountAuthorization, launch::ExternalMountRestoreBinding,
+    retention::CapturedConfiguration,
 };
 use microsandbox_types::{
-    ExternalMountRestorePolicy, VolumeKind, VolumeMount, canonicalize_volume_mounts,
+    ExternalMountRestorePolicy, VolumeKind, VolumeMount, canonical_guest_mount_path,
+    canonicalize_volume_mounts,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
@@ -63,6 +68,89 @@ pub(crate) fn external_bind_guest_paths(
     }
 
     Ok(guest_paths)
+}
+
+/// Preserve only source guest paths before the fork builder substitutes child bindings.
+pub(crate) fn wasm_source_mounts(config: &SandboxConfig) -> Vec<String> {
+    if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM {
+        return Vec::new();
+    }
+    config
+        .spec
+        .mounts
+        .iter()
+        .filter_map(|mount| match mount {
+            VolumeMount::Bind { guest, .. }
+            | VolumeMount::Named { guest, .. }
+            | VolumeMount::DiskImage { guest, .. } => Some(guest.clone()),
+            VolumeMount::Owned { .. } | VolumeMount::Tmpfs { .. } => None,
+        })
+        .collect()
+}
+
+/// Missing backing can be waived. Missing reconstruction metadata cannot.
+pub(crate) fn require_captured_mounts(
+    expected: &[String],
+    resources: &[ResourceDescriptor],
+) -> MicrosandboxResult<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let mut recorded = external_bind_guest_paths(resources)?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    for resource in resources {
+        if resource
+            .binding
+            .get("managed_disk")
+            .is_some_and(|value| value == "true")
+            && let Some(path) = resource.binding.get("guest_path")
+        {
+            recorded.insert(path.clone());
+        }
+    }
+    for path in expected {
+        let guest = canonical_guest_mount_path(path)?;
+        if !recorded.contains(&guest) {
+            return Err(integrity(format!(
+                "cannot reconstruct external mount {guest}: the source runtime omitted its checkpoint binding. Restart the source with an updated wasm runtime and capture again"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn records_mount_sync_status(resources: &[ResourceDescriptor]) -> bool {
+    resources.iter().any(|resource| {
+        resource.id == "guest:agentd" && resource.binding.contains_key("external_mounts_synced")
+    })
+}
+
+/// Early wasm full snapshots only recorded the source mount list in a private
+/// receipt. Match the exact capture, never the current config of a reused name.
+pub(crate) fn check_legacy_wasm_mounts(
+    local: &LocalContext,
+    manifest: &Manifest,
+    state: &CheckpointSnapshotState,
+    checkpoint: &CheckpointManifest,
+) -> MicrosandboxResult<()> {
+    if !checkpoint.devices.is_empty() || records_mount_sync_status(&checkpoint.resources) {
+        return Ok(());
+    }
+    let Some(source) = manifest.capture.source_lineage.as_deref() else {
+        return Ok(());
+    };
+    microsandbox_types::validate_sandbox_name(source).map_err(integrity)?;
+    let paths = match CapturedConfiguration::local_external_mount_paths(
+        &local.sandboxes_dir().join(source),
+        &state.checkpoint_id,
+        &format!("full:{}", state.checkpoint_root),
+    ) {
+        Ok(paths) => paths,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(integrity(error)),
+    };
+    require_captured_mounts(&paths, &checkpoint.resources)
 }
 
 /// Require a destination mapping for each guest path unless the restore opted out.
@@ -120,6 +208,11 @@ pub(crate) async fn resolve_external_mounts(
             .map_err(integrity)?
             .resources
     };
+    // An explicit destination cannot supply identity or writeback evidence
+    // that a legacy source omitted, even when its private receipt is gone.
+    if !records_mount_sync_status(&resources) {
+        require_captured_mounts(&wasm_source_mounts(config), &resources)?;
+    }
     let mut bindings = Vec::new();
     let mut missing = BTreeSet::new();
     let mut unavailable_disks = std::collections::BTreeMap::new();
@@ -206,6 +299,7 @@ pub(crate) async fn resolve_external_mounts(
             }
         }
     }
+    let mut captured_unavailable = 0;
     let mut tags = BTreeSet::new();
     for resource in resources.iter().filter(|resource| {
         resource
@@ -242,6 +336,34 @@ pub(crate) async fn resolve_external_mounts(
             .binding
             .get("role")
             .is_some_and(|role| role == "owned_directory");
+        if resource
+            .binding
+            .get("unavailable")
+            .is_some_and(|value| value == "true")
+        {
+            if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM
+                || owned
+                || explicitly_mapped
+                || !config.restore_resources.allow_missing
+                || config.external_mount_policy != ExternalMountRestorePolicy::Relaxed
+            {
+                return Err(MicrosandboxError::InvalidConfig(format!(
+                    "mount {} was unavailable at capture and can only remain unavailable with relaxed validation and explicit permission for missing resources",
+                    mount.guest_path
+                )));
+            }
+            captured_unavailable += 1;
+            missing.insert(format!("filesystem {}", mount.guest_path));
+            bindings.push(ExternalMountRestoreBinding {
+                require_backing: false,
+                device_id,
+                mount,
+                filename: resource.binding.get("filename").cloned(),
+                remapped: false,
+                unavailable: true,
+            });
+            continue;
+        }
         if owned
             && !matches!(
                 explicit,
@@ -360,12 +482,19 @@ pub(crate) async fn resolve_external_mounts(
     }
     // The source's complete writeback evidence belongs to this captured boundary, not a
     // caller option. Relaxed mode does not waive it or repair old dirty memory images.
-    if !bindings.is_empty()
+    // Only exports already unavailable at capture may lack a writeback boundary.
+    // A missing destination never waives proof for a previously present export.
+    let sync_field = if captured_unavailable == 0 {
+        "external_mounts_synced"
+    } else {
+        "available_mounts_synced"
+    };
+    if bindings.len() > captured_unavailable
         && !resources.iter().any(|resource| {
             resource.id == "guest:agentd"
                 && resource
                     .binding
-                    .get("external_mounts_synced")
+                    .get(sync_field)
                     .is_some_and(|value| value == "true")
         })
     {
@@ -530,6 +659,22 @@ mod tests {
                 ("role".into(), role.into()),
                 ("guest_mount".into(), mount.to_string()),
             ]),
+        }
+    }
+
+    #[test]
+    fn missing_capture_metadata_cannot_be_waived_or_replaced_by_an_owned_directory() {
+        let paths = vec!["/mnt/".to_owned()];
+        require_captured_mounts(&[], &[]).unwrap();
+        require_captured_mounts(&paths, &[resource("external_bind", "/mnt")]).unwrap();
+
+        for resources in [
+            vec![],
+            vec![resource("owned_directory", "/mnt")],
+            vec![resource("external_bind", "/other")],
+        ] {
+            let error = require_captured_mounts(&paths, &resources).unwrap_err();
+            assert!(error.to_string().contains("external mount /mnt"));
         }
     }
 

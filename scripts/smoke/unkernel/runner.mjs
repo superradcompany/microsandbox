@@ -10,11 +10,11 @@ import { createConnection, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createKernel, decodeSnapshot, encodeSnapshot, openDisk, openDistroDisk } from "unkernel";
+import { VsockHost, createKernel, decodeSnapshot, encodeSnapshot, openDisk, openDistroDisk } from "unkernel";
 
 import { openQcow2Disk } from "../../../packages/wasm/dist/node.js";
 import { buildAgentdInitrd } from "./initrd.mjs";
-import { serveP9Exports } from "./p9.mjs";
+import { P9IdentityError, serveP9Exports } from "./p9.mjs";
 import { openVmdkExtentDisk } from "./vmdk.mjs";
 
 const decoder = new TextDecoder();
@@ -171,7 +171,7 @@ async function connectFramedNetDevice(netSpec) {
 /**
  * Pipe one guest `AF_VSOCK` connection bidirectionally to a host Unix stream socket.
  */
-function bridgeVsockToUnix(conn, sockPath, label) {
+function bridgeVsockToUnix(conn, sockPath, label, onFirstData) {
   const sock = createConnection(sockPath);
   const reader = conn.readable.getReader();
   const writer = conn.writable.getWriter();
@@ -193,6 +193,8 @@ function bridgeVsockToUnix(conn, sockPath, label) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value || value.length === 0) continue;
+        onFirstData?.();
+        onFirstData = undefined;
         if (!sock.write(value)) {
           await new Promise((resolve, reject) => {
             sock.once("drain", resolve);
@@ -236,7 +238,7 @@ function bridgeVsockToUnix(conn, sockPath, label) {
   });
 }
 
-function listenAndBridge(vsock, port, sockPath, label, singleShot = false) {
+function listenAndBridge(vsock, port, sockPath, label, singleShot = false, onFirstData) {
   const listener = vsock.listen(port);
   let closed = false;
 
@@ -249,7 +251,7 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false) {
         break;
       }
       if (!conn) break;
-      bridgeVsockToUnix(conn, sockPath, label);
+      bridgeVsockToUnix(conn, sockPath, label, onFirstData);
       if (singleShot) break;
     }
   })();
@@ -273,6 +275,9 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false) {
  */
 function createSwappableBlockDevice(initial, guestName) {
   let current = initial;
+  let pending;
+  let fenced = false;
+  const io = new Set(["read", "write", "flush", "discard", "writeZeroes"]);
   const slotIdentity = () => ({
     name: guestName,
     identity: `msb:${guestName}`,
@@ -280,17 +285,46 @@ function createSwappableBlockDevice(initial, guestName) {
     stamp: "",
   });
   const control = {
-    flush() {
-      current?.flush?.();
+    async flush() {
+      await current.flush?.();
     },
-    async swap(nextInner) {
-      const prev = current;
-      prev?.flush?.();
-      current = nextInner;
-      await Promise.resolve().then(() => prev?.close?.()).catch(() => {});
+    fence() {
+      fenced = true;
+    },
+    async swap(spec, resize, publish, refresh) {
+      if (fenced) throw new Error("disk publication decision lost");
+      if (pending) throw new Error("disk rebind already in progress");
+      const previous = current;
+      const gate = Promise.withResolvers();
+      pending = gate.promise;
+      let next;
+      let committed = false;
+      try {
+        // Hold all guest I/O until the journal selects a head. In particular no
+        // write can reach a new qcow2 layer that might still be rolled back.
+        await previous.flush?.();
+        next = await openSpecDisk(spec);
+        current = next;
+        if (refresh || next.size !== previous.size) await resize(next.size);
+        committed = await publish(next.size);
+      } finally {
+        try {
+          if (!committed && !fenced) {
+            current = previous;
+            // Raw files may already have grown in place. Never truncate them.
+            const size = previous.refreshSize?.() ?? previous.size;
+            if (next && next.size !== size) await resize(size);
+          }
+        } finally {
+          pending = undefined;
+          gate.resolve();
+          const retired = committed || fenced ? previous : next;
+          await Promise.resolve().then(() => retired?.close?.()).catch(() => {});
+        }
+      }
     },
     async close() {
-      current?.flush?.();
+      await current?.flush?.();
       await Promise.resolve().then(() => current?.close?.()).catch(() => {});
     },
     get size() {
@@ -303,17 +337,23 @@ function createSwappableBlockDevice(initial, guestName) {
     {
       get(_target, prop) {
         if (prop === "close") return () => control.close();
-        if (prop === "flush") return () => control.flush();
+        if ((pending || fenced) && io.has(prop) && typeof current[prop] === "function") {
+          const ready = pending;
+          return async (...args) => {
+            await ready;
+            if (fenced) throw new Error("disk publication decision lost");
+            return current[prop](...args);
+          };
+        }
         // Microsandbox owns disk sealing, CoW overlays, and cryptographic integrity
         // across snapshots and forks. Expose a stable guest-slot identity so
         // restored/forked sandboxes with fresh qcow2 overlay paths match cleanly.
         if (prop === "snapshotState") return () => slotIdentity();
         if (prop === "snapshotSeal") {
           return () => {
-            current?.flush?.();
             return {
               state: slotIdentity(),
-              done: Promise.resolve(),
+              done: control.flush(),
             };
           };
         }
@@ -348,35 +388,46 @@ async function openSpecDisk(disk) {
       : [{ path: disk.path, format: disk.format }];
 
   let current = undefined;
-  for (let i = 0; i < layers.length; i++) {
-    const layer = layers[i];
-    const isHead = i === layers.length - 1;
-    const readOnly = Boolean(disk.readonly || !isHead);
+  try {
+    for (let i = 0; i < layers.length; i++) {
+      const layer = layers[i];
+      const isHead = i === layers.length - 1;
+      const readOnly = Boolean(disk.readonly || !isHead);
 
-    if (layer.format === "qcow2") {
-      current = openQcow2Disk(layer.path, { readOnly, backing: current });
-    } else if (layer.format === "vmdk") {
-      current = await openVmdkExtentDisk(layer.path);
-    } else if (readOnly) {
-      try {
-        current = await openDistroDisk(layer.path);
-      } catch {
-        current = await openDisk(layer.path, { readOnly: true });
+      if (layer.format === "qcow2") {
+        current = openQcow2Disk(layer.path, { readOnly, backing: current });
+      } else if (layer.format === "vmdk") {
+        current = await openVmdkExtentDisk(layer.path);
+      } else if (readOnly) {
+        try {
+          current = await openDistroDisk(layer.path);
+        } catch {
+          current = await openDisk(layer.path, { readOnly: true });
+        }
+      } else {
+        current = await openDisk(layer.path);
       }
-    } else {
-      current = await openDisk(layer.path);
     }
+  } catch (error) {
+    await Promise.resolve().then(() => current?.close?.()).catch(() => {});
+    throw error;
   }
   return current;
 }
 
-async function serveWorkerControl(sockPath, vm, diskRegistry) {
+async function serveWorkerControl(sockPath, vm, diskRegistry, p9Server) {
   const isWindowsPipe = sockPath.startsWith("\\\\.\\pipe\\");
   if (!isWindowsPipe) {
     await rm(sockPath, { force: true }).catch(() => {});
   }
   const server = createServer((socket) => {
     let buf = "";
+    let decide;
+    socket.on("close", () => decide?.(null));
+    const decision = () => new Promise((resolve) => {
+      if (socket.destroyed) resolve(null);
+      else decide = resolve;
+    });
     socket.on("data", (chunk) => {
       buf += chunk.toString("utf8");
       let nl;
@@ -384,7 +435,12 @@ async function serveWorkerControl(sockPath, vm, diskRegistry) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        void handleWorkerControlLine(line, vm, diskRegistry, socket);
+        if (decide) {
+          decide(line);
+          decide = undefined;
+        } else {
+          void handleWorkerControlLine(line, vm, diskRegistry, socket, decision, p9Server);
+        }
       }
     });
     socket.on("error", () => {});
@@ -405,65 +461,134 @@ async function serveWorkerControl(sockPath, vm, diskRegistry) {
   };
 }
 
-async function handleWorkerControlLine(line, vm, diskRegistry, socket) {
+async function handleWorkerControlLine(line, vm, diskRegistry, socket, decision, p9Server) {
   const reply = (obj) => {
     if (!socket.destroyed) {
       socket.write(JSON.stringify(obj) + "\n");
     }
   };
+  const currentCpus = () =>
+    typeof vm.kernel?.cpus === "number" ? vm.kernel.cpus : vm.stats().cpus;
   try {
     const req = JSON.parse(line);
-    if (req.op === "snapshot") {
+    if (req.op === "snapshot" || req.op === "hold_snapshot") {
       if (typeof req.path !== "string" || req.path.length === 0) {
         reply({ ok: false, error: "snapshot requires a destination path" });
         return;
       }
-      await mkdir(dirname(req.path), { recursive: true });
+      // A held capture writes only inside Rust's request-owned staging directory.
+      // Never recreate that directory after the requester has abandoned it.
+      if (req.op === "snapshot") await mkdir(dirname(req.path), { recursive: true });
       const tmpPath = `${req.path}.tmp.${process.pid}`;
+      const cancelled = new AbortController();
+      const cancel = () => cancelled.abort(new Error("snapshot requester disconnected"));
+      socket.once("close", cancel);
+      if (socket.destroyed) cancel();
       let savedBytes = 0;
 
-      if (req.stop) {
-        await vm.snapshot({
-          commit: async (snap) => {
-            const encoded = encodeSnapshot(snap);
-            savedBytes = encoded.length;
-            await writeFile(tmpPath, encoded);
-            await rename(tmpPath, req.path);
-          },
+      const save = async (snap, deadline) => {
+        const signal = deadline ? AbortSignal.any([deadline, cancelled.signal]) : cancelled.signal;
+        signal.throwIfAborted();
+        snap.devices.vsock.msbP9 = p9Server.save(req.active_host_shares ?? null, {
+          legacyAgent: Boolean(req.legacy_agent),
         });
-      } else {
-        const snap = await vm.snapshot();
         const encoded = encodeSnapshot(snap);
         savedBytes = encoded.length;
-        await writeFile(tmpPath, encoded);
-        await rename(tmpPath, req.path);
+        try {
+          await writeFile(tmpPath, encoded, { flag: "wx", mode: 0o600, signal });
+          signal.throwIfAborted();
+          await rename(tmpPath, req.path);
+          if (signal.aborted) {
+            await rm(req.path, { force: true });
+            signal.throwIfAborted();
+          }
+        } finally {
+          await rm(tmpPath, { force: true }).catch(() => {});
+        }
+      };
+      try {
+        if (req.op === "hold_snapshot") {
+          await vm.snapshot({
+            commit: save,
+            dropCaches: Boolean(req.stop),
+            hold: async () => {
+              // The originating stream owns the hold. EOF and capture failures
+              // always continue the source. Only a completed park may stop it.
+              const result = decision();
+              reply({ ok: true, bytes: savedBytes, held: true });
+              const action = await result;
+              if (action !== "commit") await rm(req.path, { force: true }).catch(() => {});
+              return action === "commit" && req.stop ? "stop" : "continue";
+            },
+          });
+        } else if (req.stop) {
+          await vm.snapshot({ commit: save });
+        } else {
+          await save(await vm.snapshot());
+        }
+      } finally {
+        socket.off("close", cancel);
       }
-
       reply({ ok: true, bytes: savedBytes, path: req.path });
       return;
     }
 
     if (req.op === "flush_disks") {
-      for (const dev of diskRegistry.values()) {
-        dev.flush();
+      const sizes = {};
+      for (const [guestName, entry] of diskRegistry.entries()) {
+        await entry.control.flush();
+        sizes[guestName] = entry.control.size;
       }
-      reply({ ok: true, count: diskRegistry.size });
+      reply({
+        ok: true,
+        count: diskRegistry.size,
+        sizes,
+        cpus: currentCpus(),
+        memory_mib: vm.memoryMiB,
+      });
       return;
     }
 
-    if (req.op === "rebind_disk") {
-      if (typeof req.guest_name !== "string" || !req.spec) {
-        reply({ ok: false, error: "rebind_disk requires guest_name and spec" });
-        return;
+    if (req.op === "state") {
+      reply({
+        ok: true,
+        cpus: currentCpus(),
+        memory_mib: vm.memoryMiB,
+      });
+      return;
+    }
+
+    if (["resize_preflight", "stage_disk", "rebind_disk"].includes(req.op)) {
+      const entry = diskRegistry.get(req.guest_name);
+      if (!entry) throw new Error(`unknown disk guest_name: ${req.guest_name}`);
+      const resize = async (expected) => {
+        if (typeof vm.resizeDisk !== "function") {
+          throw new Error("live disk resize requires an unkernel build supporting kwblk capacity notifications");
+        }
+        const actual = await vm.resizeDisk(entry.index);
+        if (actual !== expected) throw new Error(`kwblk acknowledged ${actual} bytes, expected ${expected}`);
+      };
+      if (req.op === "resize_preflight") {
+        // Exercise both JS support and the running kernel before any host change.
+        await resize(entry.control.size);
+      } else {
+        if (!req.spec) throw new Error("disk rebind requires a spec");
+        await entry.control.swap(req.spec, resize, async (size) => {
+          if (req.op !== "stage_disk") return true;
+          const result = decision();
+          reply({ ok: true, held: true, size });
+          const action = await result;
+          if (action !== "commit" && action !== "abort") {
+            // The journal rename may already have happened. Never guess which
+            // head owns new writes if the runtime disappears during publication.
+            entry.control.fence();
+            vm.stop();
+            throw new Error("lost disk publication decision");
+          }
+          return action === "commit";
+        }, req.op === "rebind_disk" && req.spec.format === "raw");
       }
-      const proxy = diskRegistry.get(req.guest_name);
-      if (!proxy) {
-        reply({ ok: false, error: `unknown disk guest_name: ${req.guest_name}` });
-        return;
-      }
-      const nextDisk = await openSpecDisk(req.spec);
-      await proxy.swap(nextDisk);
-      reply({ ok: true, size: proxy.size, guest_name: req.guest_name });
+      reply({ ok: true, size: entry.control.size, guest_name: req.guest_name });
       return;
     }
 
@@ -477,8 +602,21 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket) {
         reply({ ok: false, error: "this unkernel runtime does not support live CPU hotplug" });
         return;
       }
-      const cpus = await vm.setCpus(target);
-      reply({ ok: true, cpus });
+      const prevCpus = currentCpus();
+      try {
+        const cpus = await vm.setCpus(target);
+        reply({ ok: true, cpus });
+      } catch (err) {
+        const afterCpus = currentCpus();
+        if (Number.isInteger(prevCpus) && prevCpus >= 1 && afterCpus !== prevCpus) {
+          await vm.setCpus(prevCpus).catch(() => {});
+        }
+        reply({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          cpus: currentCpus(),
+        });
+      }
       return;
     }
 
@@ -495,8 +633,24 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket) {
         reply({ ok: false, error: "this unkernel runtime does not support live memory resize" });
         return;
       }
-      const memory_mib = await vm.setMemory(target);
-      reply({ ok: true, memory_mib });
+      const prevMemoryMiB = vm.memoryMiB;
+      try {
+        const memory_mib = await vm.setMemory(target);
+        reply({ ok: true, memory_mib });
+      } catch (err) {
+        if (
+          Number.isInteger(prevMemoryMiB) &&
+          prevMemoryMiB >= 1 &&
+          vm.memoryMiB !== prevMemoryMiB
+        ) {
+          await vm.setMemory(prevMemoryMiB).catch(() => {});
+        }
+        reply({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          memory_mib: vm.memoryMiB,
+        });
+      }
       return;
     }
 
@@ -538,6 +692,10 @@ async function loadBundledKernel(wantMemory64 = false) {
 
 async function main() {
   const specPath = process.argv[2];
+  if (specPath === "--capabilities") {
+    console.log(JSON.stringify({ p9_state_restore: true }));
+    return;
+  }
   if (!specPath) {
     console.error("usage: node runner.mjs <launch-spec.json>");
     process.exit(2);
@@ -563,7 +721,7 @@ async function main() {
     );
     disks.push(device);
     if (typeof diskSpec.guest_name === "string") {
-      diskRegistry.set(diskSpec.guest_name, control);
+      diskRegistry.set(diskSpec.guest_name, { control, index: idx });
     }
   }
 
@@ -572,14 +730,41 @@ async function main() {
   const maxMemoryMiB = Math.max(memoryMiB, spec.max_memory_mib ?? memoryMiB);
   const wantMemory64 = maxMemoryMiB >= 4096 || Boolean(restore?.memory64);
   const embeddedKernel = await loadBundledKernel(wantMemory64);
-  const bootCpus = spec.cpus ?? 1;
+  const bootCpus =
+    isRestore && Number.isInteger(restore?.cpus) && restore.cpus > 0
+      ? restore.cpus
+      : (spec.cpus ?? 1);
   const maxCpus = Math.max(bootCpus, spec.max_cpus ?? bootCpus);
   let cmdline = isRestore ? undefined : spec.cmdline;
   if (cmdline && bootCpus > 1 && !cmdline.includes("kw.smp=")) {
     cmdline = `${cmdline} kw.smp=boot`;
   }
 
+  if (cmdline) cmdline += " microsandbox.p9_resume=1";
+
+  // kwvsock resets every stream except those listed before kernel boot. Adopt
+  // only the captured 9P sessions. Control and bulk always reconnect afresh.
+  let device;
+  const pendingPackets = [];
+  const vsock = new VsockHost({
+    send: (packet) => device ? device.deliver(packet) : pendingPackets.push(packet),
+  });
+  // Version 1 agents remount before sending Ready, but only log a failed
+  // remount. An imported snapshot may have no source-local capture receipt.
+  let remounting = isRestore && !restore?.devices?.vsock?.msbP9;
+  const p9Server = await serveP9Exports(vsock, spec.p9_port ?? 564, spec.shares ?? [], {
+    stateLimitBytes: spec.fs_state_limit_bytes,
+    restore: restore?.devices?.vsock?.msbP9,
+    onMissingShare() {
+      if (remounting) process.exit(79);
+    },
+  });
   const vm = await createKernel({
+    vsock: { raw: {
+      onInit: (cid, rxMax) => vsock.deviceReady(cid, rxMax),
+      onPacket: (packet) => vsock.receive(packet),
+      keep: p9Server.keep,
+    } },
     kernel: embeddedKernel,
     initrd,
     disks,
@@ -593,7 +778,10 @@ async function main() {
     restore,
   });
 
-  const cleanups = [];
+  device = vm.kernel.vsock;
+  device.hostBusy = () => p9Server.snapshotBusy();
+  for (const packet of pendingPackets.splice(0)) device.deliver(packet);
+  const cleanups = [() => vsock.shutdown()];
   let kernelLogStream = null;
   if (typeof spec.kernel_log === "string" && spec.kernel_log.length > 0) {
     await mkdir(dirname(spec.kernel_log), { recursive: true }).catch(() => {});
@@ -622,20 +810,20 @@ async function main() {
   if (netDevice) {
     cleanups.push(() => netDevice.close());
   }
-  const p9Server = await serveP9Exports(vm.vsock, spec.p9_port ?? 564, spec.shares ?? []);
   cleanups.push(() => p9Server.close());
 
   const controlBridge = listenAndBridge(
-    vm.vsock,
+    vsock,
     spec.control_port,
     spec.control_sock,
     "control",
-    true,
+    false,
+    () => { remounting = false; },
   );
   cleanups.push(() => controlBridge.close());
 
   if (spec.bulk_port && spec.bulk_sock) {
-    const bulkBridge = listenAndBridge(vm.vsock, spec.bulk_port, spec.bulk_sock, "bulk", true);
+    const bulkBridge = listenAndBridge(vsock, spec.bulk_port, spec.bulk_sock, "bulk", false);
     cleanups.push(() => bulkBridge.close());
   }
 
@@ -646,7 +834,7 @@ async function main() {
       continue;
     }
     const routeBridge = listenAndBridge(
-      vm.vsock,
+      vsock,
       route.port,
       route.host_socket,
       `vsock:${route.port}`,
@@ -659,12 +847,12 @@ async function main() {
     if (typeof spec.dgram_bridge_sock !== "string" || spec.dgram_bridge_sock.length === 0) {
       throw new Error("AF_VSOCK SOCK_DGRAM routes require dgram_bridge_sock in launch spec");
     }
-    const dgramBridge = await connectDgramBridge(spec.dgram_bridge_sock, vm.vsock, dgramRoutes);
+    const dgramBridge = await connectDgramBridge(spec.dgram_bridge_sock, vsock, dgramRoutes);
     cleanups.push(() => dgramBridge.close());
   }
 
   if (spec.worker_control_sock) {
-    const workerControl = await serveWorkerControl(spec.worker_control_sock, vm, diskRegistry);
+    const workerControl = await serveWorkerControl(spec.worker_control_sock, vm, diskRegistry, p9Server);
     cleanups.push(() => workerControl.close());
   }
 
@@ -690,4 +878,11 @@ async function main() {
   process.exit(exitCode);
 }
 
-await main();
+try {
+  await main();
+} catch (err) {
+  if (!(err instanceof P9IdentityError)) throw err;
+  // Report this pre-boot failure without forwarding host paths or worker logs.
+  console.error(err.message);
+  process.exit(78);
+}

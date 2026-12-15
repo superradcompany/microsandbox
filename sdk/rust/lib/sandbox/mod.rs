@@ -259,8 +259,8 @@ mod restore_warnings;
 mod stop;
 #[cfg(feature = "local")]
 pub(crate) use external_mounts::{
-    external_bind_guest_paths, require_guest_mounts, require_recorded_mounts,
-    resolve_external_mounts,
+    check_legacy_wasm_mounts, external_bind_guest_paths, require_captured_mounts,
+    require_guest_mounts, require_recorded_mounts, resolve_external_mounts, wasm_source_mounts,
 };
 pub use microsandbox_protocol::resize::{
     ResizeObservation, ResizeOperation, ResizeOutcome, ResizeTarget, ResizeTracking,

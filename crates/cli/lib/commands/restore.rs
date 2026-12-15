@@ -40,9 +40,6 @@ pub struct RestoreArgs {
     /// Exact base snapshot or archive for a dependent export.
     #[arg(long)]
     pub snapshot_base: Option<String>,
-    /// Allow missing full-restore resources with warnings instead of refusing activation.
-    #[arg(long)]
-    pub allow_missing_resources: bool,
     /// Destination resource bindings.
     #[command(flatten)]
     pub resources: RestoreResourceArgs,
@@ -57,6 +54,9 @@ pub struct RestoreArgs {
 /// Resource choices shared by restore and branch, separate from fresh-boot configuration.
 #[derive(Debug, Args)]
 pub struct RestoreResourceArgs {
+    /// Allow missing full-restore resources with warnings instead of refusing activation.
+    #[arg(long)]
+    pub allow_missing_resources: bool,
     /// Bind a host socket/named pipe to a guest-to-host vsock port: PATH:PORT[/stream|/dgram].
     #[arg(long)]
     pub vsock: Vec<String>,
@@ -239,9 +239,6 @@ pub async fn run(
     if args.disk_only {
         builder = builder.disk_only();
     }
-    if args.allow_missing_resources {
-        builder = builder.allow_missing_resources();
-    }
     if let Some(base) = args.snapshot_base {
         builder = builder.snapshot_base(base);
     }
@@ -305,6 +302,9 @@ macro_rules! apply_resources {
     ($method:ident, $builder:ty) => {
         impl RestoreResourceArgs {
             pub(crate) fn $method(&self, mut builder: $builder) -> anyhow::Result<$builder> {
+                if self.allow_missing_resources {
+                    builder = builder.allow_missing_resources();
+                }
                 if let Some(user) = &self.user {
                     builder = builder.user(user);
                 }
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn missing_resource_opt_out_is_independent_of_mapping_policy_and_inheritance() {
         let defaults = TestCli::try_parse_from(["restore", "saved", "--name", "child"]).unwrap();
-        assert!(!defaults.args.allow_missing_resources);
+        assert!(!defaults.args.resources.allow_missing_resources);
         let explicit = TestCli::try_parse_from([
             "restore",
             "saved",
@@ -433,7 +433,7 @@ mod tests {
             "--dangerously-inherit-resources",
         ])
         .unwrap();
-        assert!(explicit.args.allow_missing_resources);
+        assert!(explicit.args.resources.allow_missing_resources);
         assert!(explicit.args.resources.dangerously_inherit_resources);
         assert_eq!(
             explicit.args.resources.external_mount_policy.as_deref(),

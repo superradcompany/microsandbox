@@ -1876,16 +1876,36 @@ impl AgentRelay {
                 restored.guest_bulk_bytes_target,
             )
             .map_err(RuntimeError::Custom)?;
+        self.send_restore_thaw(&restored.attempt_id, restored.protocol_generation, mode)
+    }
+
+    /// Thaw a workload captured under `attempt` after a `wasm` reconnect has
+    /// established new ports and fresh input credit.
+    pub fn thaw_reconnected_workload(&mut self, attempt: &str) -> RuntimeResult<()> {
+        let version = self
+            .shared
+            .workload_control
+            .boot_protocol_version()
+            .ok_or_else(|| RuntimeError::Custom("missing reconnected agent version".into()))?;
+        self.send_restore_thaw(attempt, version, WorkloadThawMode::Restore)
+    }
+
+    fn send_restore_thaw(
+        &mut self,
+        attempt: &str,
+        version: u8,
+        mode: WorkloadThawMode,
+    ) -> RuntimeResult<()> {
         let mut request = Message::with_payload(
             MessageType::WorkloadThaw,
             RESTORE_CONTROL_ID,
             &WorkloadThaw {
-                attempt_id: restored.attempt_id.clone(),
+                attempt_id: attempt.to_owned(),
                 mode,
             },
         )
         .map_err(|error| RuntimeError::Custom(format!("encode restored workload thaw: {error}")))?;
-        request.v = restored.protocol_generation;
+        request.v = version;
         let mut frame = Vec::new();
         codec::encode_to_buf(&request, &mut frame).map_err(|error| {
             RuntimeError::Custom(format!("encode restored workload thaw frame: {error}"))
@@ -1968,7 +1988,7 @@ impl AgentRelay {
                 let thawed = message.payload::<WorkloadThawed>().map_err(|error| {
                     RuntimeError::Custom(format!("decode restored workload thaw: {error}"))
                 })?;
-                if thawed.attempt_id != restored.attempt_id {
+                if thawed.attempt_id != attempt {
                     return Err(RuntimeError::Custom(
                         "restored workload thaw belongs to another checkpoint attempt".into(),
                     ));
@@ -9377,6 +9397,7 @@ mod tests {
                 init_observation: None,
                 restore_tcp_reset_version: Some(1),
                 freeze_resources_version: None,
+                p9_resume_version: None,
                 public: Ready {
                     boot_time_ns: 11,
                     init_time_ns: 22,

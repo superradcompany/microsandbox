@@ -4404,6 +4404,135 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn restored_wasm_targets_reconcile_shrunk_cpus_and_memory_while_vm_enforces_boot_floor() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        seed_control_run(&local, "api").await;
+        let agent = local.agent_socket_paths("api").remove(0);
+        let path = microsandbox_runtime::control::control_socket_path_for(&agent);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"],
+                "capabilities"
+            );
+            stream
+                .get_mut()
+                .write_all(b"{\"ok\":true,\"capabilities\":{\"cpu_resize\":true,\"memory_resize\":true,\"secrets_update\":false}}\n")
+                .await
+                .unwrap();
+
+            for (op, response) in [
+                // 1. WASM fixed geometry (4/4 CPUs shrunk to 2, 768/768 MiB shrunk to 512).
+                (
+                    "cpu_state",
+                    serde_json::json!({"ok":true,"cpu":{"possible":4,"requested_online":2,"actual_online":2,"enforced":2}}),
+                ),
+                (
+                    "memory_state",
+                    serde_json::json!({"ok":true,"memory":{"boot_mib":768,"max_mib":768,"target_mib":512,"current_mib":512}}),
+                ),
+                // 2. WASM expandable geometry (768/1024 MiB shrunk to 512).
+                (
+                    "cpu_state",
+                    serde_json::json!({"ok":true,"cpu":{"possible":4,"requested_online":1,"actual_online":1,"enforced":1}}),
+                ),
+                (
+                    "memory_state",
+                    serde_json::json!({"ok":true,"memory":{"boot_mib":768,"max_mib":1024,"target_mib":512,"current_mib":512}}),
+                ),
+                // 3. WASM still rejects target_mib == 0.
+                (
+                    "cpu_state",
+                    serde_json::json!({"ok":true,"cpu":{"possible":2,"requested_online":1,"actual_online":1,"enforced":1}}),
+                ),
+                (
+                    "memory_state",
+                    serde_json::json!({"ok":true,"memory":{"boot_mib":768,"max_mib":1024,"target_mib":0,"current_mib":0}}),
+                ),
+                // 4. VM (libkrun) still rejects target_mib < boot_mib.
+                (
+                    "memory_state",
+                    serde_json::json!({"ok":true,"memory":{"boot_mib":768,"max_mib":1024,"target_mib":512,"current_mib":512}}),
+                ),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"],
+                    op
+                );
+                stream
+                    .get_mut()
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        // 1. WASM fixed geometry (max == boot).
+        let mut wasm_fixed = config(4, 768);
+        wasm_fixed.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_WASM.into());
+        wasm_fixed.spec.resources.max_cpus = 4;
+        wasm_fixed.spec.resources.max_memory_mib = 768;
+        local
+            .restore_requested_resources(&mut wasm_fixed)
+            .await
+            .unwrap();
+        assert_eq!(wasm_fixed.spec.resources.cpus, 2);
+        assert_eq!(wasm_fixed.spec.resources.memory_mib, 512);
+
+        // 2. WASM expandable geometry shrunk below boot memory.
+        let mut wasm_expandable = config(2, 768);
+        wasm_expandable.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_WASM.into());
+        wasm_expandable.spec.resources.max_cpus = 4;
+        wasm_expandable.spec.resources.max_memory_mib = 1024;
+        local
+            .restore_requested_resources(&mut wasm_expandable)
+            .await
+            .unwrap();
+        assert_eq!(wasm_expandable.spec.resources.cpus, 1);
+        assert_eq!(wasm_expandable.spec.resources.memory_mib, 512);
+
+        // 3. WASM still rejects zero memory target.
+        let mut wasm_zero = config(2, 768);
+        wasm_zero.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_WASM.into());
+        wasm_zero.spec.resources.max_cpus = 2;
+        wasm_zero.spec.resources.max_memory_mib = 1024;
+        let err = local
+            .restore_requested_resources(&mut wasm_zero)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside captured capacity"));
+        assert_eq!(wasm_zero.spec.resources.memory_mib, 768);
+
+        // 4. VM (libkrun) still enforces target_mib >= boot_mib.
+        let mut vm_shrunk = config(2, 768);
+        vm_shrunk.spec.resources.max_cpus = 2;
+        vm_shrunk.spec.resources.max_memory_mib = 1024;
+        let err = local
+            .restore_requested_resources(&mut vm_shrunk)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside captured capacity"));
+        assert_eq!(vm_shrunk.spec.resources.memory_mib, 768);
+
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn compaction_uses_selected_backend_for_discovery_and_mutation() {
         use microsandbox_types::DiskCompactionTarget;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

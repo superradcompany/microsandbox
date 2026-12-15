@@ -17,6 +17,8 @@ use microsandbox_runtime::control::ControlRequest;
 #[cfg(feature = "local")]
 use microsandbox_runtime::launch::{CheckpointRestoreConfig, RootfsUpperLayerConfig};
 use microsandbox_types::GuestFlush;
+#[cfg(feature = "local")]
+use microsandbox_types::VolumeMount;
 
 use crate::context::Context;
 #[cfg(feature = "local")]
@@ -410,13 +412,8 @@ pub(super) async fn prepare_branch(
 
     config.caller_config_overrides = options.caller_config_overrides.clone();
 
-    // Owned declarations contain no source host path. Retain them as the required inventory
-    // until capture proves that every one has independent child backing; clear external mounts.
-    config
-        .spec
-        .mounts
-        .retain(|mount| matches!(mount, microsandbox_types::VolumeMount::Owned { .. }));
-    config.spec.mounts.extend(options.spec.mounts);
+    let source_mounts = super::external_mounts::wasm_source_mounts(&config);
+    prepare_fork_mounts(&mut config, options.spec.mounts);
     if !options.restore_resources.inherit || !options.spec.network.ports.is_empty() {
         config.spec.network.ports = options.spec.network.ports;
     }
@@ -424,6 +421,8 @@ pub(super) async fn prepare_branch(
         config.spec.runtime.user = Some(user);
     }
     config.restore_resources = options.restore_resources;
+    config.restore_resources.fork_source_mounts = source_mounts;
+    apply_wasm_fork_restore_policy(&mut config);
     if !config.restore_resources.inherit {
         // Retained guest streams reset; an omitted route grants no source host access.
         config.spec.vsock = Default::default();
@@ -467,6 +466,34 @@ pub(super) async fn prepare_branch(
     });
     config.suppress_launch_for_full_restore();
     Ok(config)
+}
+
+/// Keep the source's owned inventory through the pre-capture builder round trip.
+/// An explicit destination list replaces the entire mount list during that merge.
+#[cfg(feature = "local")]
+fn prepare_fork_mounts(config: &mut SandboxConfig, destinations: Vec<VolumeMount>) {
+    config
+        .spec
+        .mounts
+        .retain(|mount| matches!(mount, VolumeMount::Owned { .. }));
+    config.spec.mounts.extend(destinations);
+
+    if let Some(overrides) = &mut config.caller_config_overrides
+        && overrides.spec.mounts.is_some()
+    {
+        overrides.spec.mounts = Some(config.spec.mounts.clone());
+    }
+}
+
+/// Wasm forks require explicit `--allow-missing-resources` on the first generation
+/// just as they do on subsequent generations and snapshot restores.
+#[cfg(feature = "local")]
+fn apply_wasm_fork_restore_policy(config: &mut SandboxConfig) {
+    if config.effective_vm_backend() == microsandbox_protocol::AGENT_BACKEND_WASM
+        && !config.restore_resources.allow_missing
+    {
+        config.restore_resources.require_complete = true;
+    }
 }
 
 /// A released runtime can write an active config without the host cache binding.
@@ -602,6 +629,10 @@ pub(crate) async fn capture_child(
     if state.id != id {
         return Err(MicrosandboxError::Runtime("branch identity differs".into()));
     }
+    super::external_mounts::require_captured_mounts(
+        &config.restore_resources.fork_source_mounts,
+        &state.resources,
+    )?;
     let pin = Arc::new(state.memory.pin_backing(memory.as_ref())?);
     if let Some(batch) = &source.batch {
         // Keep independent disk links before the first child can launch or fail. A sibling
@@ -857,6 +888,35 @@ mod tests {
     }
 
     #[test]
+    fn explicit_fork_binding_keeps_owned_inventory_before_capture() {
+        let mut source = SandboxBuilder::new("source")
+            .image("alpine")
+            .volume("/data", |v| v.owned())
+            .volume("/mnt", |v| v.bind("/host/source"))
+            .config
+            .into_config();
+        let options = fork()
+            .allow_missing_resources()
+            .volume("/work", |v| v.bind("/host/child"))
+            .config
+            .prepare()
+            .unwrap();
+        assert!(options.restore_resources.allow_missing);
+
+        source.caller_config_overrides = options.caller_config_overrides;
+        prepare_fork_mounts(&mut source, options.spec.mounts);
+        let rebuilt = SandboxBuilder::from(source).finish(None, None).unwrap();
+
+        assert_eq!(rebuilt.spec.mounts.len(), 2);
+        assert!(rebuilt.spec.mounts.iter().any(|mount| matches!(mount,
+            VolumeMount::Owned { guest, .. } if guest == "/data"
+        )));
+        assert!(rebuilt.spec.mounts.iter().any(|mount| matches!(mount,
+            VolumeMount::Bind { guest, host, .. } if guest == "/work" && host == Path::new("/host/child")
+        )));
+    }
+
+    #[test]
     fn forked_bindings_survive_persistence_and_rebuild() {
         for explicit_mount in [false, true] {
             let mut fork = fork();
@@ -913,5 +973,38 @@ mod tests {
             .volume("/data", |v| v.bind("/host/data"))
             .volume("/data", |v| v.disk("/images/seed.img"));
         assert_disk_mount(&builder.config.inner.config.clone().into_config());
+    }
+
+    #[test]
+    fn wasm_fork_requires_complete_mounts_unless_allow_missing_is_set() {
+        let mut strict_relaxed = fork()
+            .external_mount_policy(microsandbox_types::ExternalMountRestorePolicy::Relaxed)
+            .config
+            .prepare()
+            .unwrap();
+        strict_relaxed.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_WASM.into());
+        apply_wasm_fork_restore_policy(&mut strict_relaxed);
+        assert!(strict_relaxed.restore_resources.require_complete);
+        assert!(!strict_relaxed.restore_resources.allow_missing);
+
+        let mut opted_out = fork()
+            .external_mount_policy(microsandbox_types::ExternalMountRestorePolicy::Relaxed)
+            .allow_missing_resources()
+            .config
+            .prepare()
+            .unwrap();
+        opted_out.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_WASM.into());
+        apply_wasm_fork_restore_policy(&mut opted_out);
+        assert!(!opted_out.restore_resources.require_complete);
+        assert!(opted_out.restore_resources.allow_missing);
+
+        let mut vm_fork = fork()
+            .external_mount_policy(microsandbox_types::ExternalMountRestorePolicy::Relaxed)
+            .config
+            .prepare()
+            .unwrap();
+        vm_fork.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_VM.into());
+        apply_wasm_fork_restore_policy(&mut vm_fork);
+        assert!(!vm_fork.restore_resources.require_complete);
     }
 }

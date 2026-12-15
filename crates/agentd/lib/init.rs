@@ -836,7 +836,7 @@ mod linux {
             flags |= MsFlags::MS_RDONLY;
         }
 
-        backend.mount_host_share(spec.tag.as_str(), staging_path.as_str(), flags)?;
+        backend.mount_single_file_share(spec.tag.as_str(), staging_path.as_str(), flags)?;
 
         let bind_result = (|| {
             // 3. Create parent directories for the guest path.

@@ -36,6 +36,9 @@ pub(crate) struct RestoreResources {
     pub mapped: BTreeSet<String>,
     /// Fill unspecified choices only from validated local source records.
     pub inherit: bool,
+    /// Guest paths expected in the source runtime's direct fork capture.
+    #[cfg(feature = "local")]
+    pub fork_source_mounts: Vec<String>,
     /// Immutable CPU and memory layout read from the checkpoint before config resolution.
     #[cfg(feature = "local")]
     pub geometry: Option<CheckpointGeometry>,
@@ -55,6 +58,7 @@ impl RestoreResources {
     pub(crate) fn clear_captured(&mut self) {
         #[cfg(feature = "local")]
         {
+            self.fork_source_mounts.clear();
             self.archive_manifest = None;
             self.geometry = None;
         }

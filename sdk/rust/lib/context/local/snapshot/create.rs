@@ -1270,6 +1270,10 @@ async fn capture_full_snapshot(
             &sandbox_config.spec.mounts,
             &closure.checkpoint().owned_volumes,
         )?;
+        crate::sandbox::require_captured_mounts(
+            &crate::sandbox::wasm_source_mounts(sandbox_config),
+            &closure.checkpoint().resources,
+        )?;
 
         let snapshot_id = SnapshotId::new(format!("snap_{:032x}", rand::random::<u128>()))
             .map_err(|error| MicrosandboxError::SnapshotIntegrity(error.to_string()))?;

@@ -47,6 +47,8 @@ pub use cache_storage::{
     MemoryCacheEntry, MemoryCacheKind, MemoryCacheReport, MemoryCacheState, MemoryPruneOptions,
     MemoryPruneSession, inspect_memory_cache, prune_memory_cache,
 };
+#[cfg(feature = "runner")]
+pub(crate) use compaction::WorkerCompaction;
 pub use compaction::compact_stopped_disks;
 #[cfg(feature = "runner")]
 pub(crate) use coordinator::{
@@ -57,18 +59,27 @@ pub use disk::{
     grow_stopped_root, load_runtime_owned_root_chain, recover_stopped_root_growth,
 };
 #[cfg(feature = "runner")]
-pub(crate) use disk::{persist_runtime_owned_root_chain, recover_runtime_owned_root};
+pub(crate) use disk::{
+    RootDiskRolloverError, persist_runtime_owned_root_chain, recover_runtime_owned_root,
+    root_disk_generation,
+};
 pub use execution::captured_nested_virt;
 pub use external_mounts::ExternalMountAuthorization;
+#[cfg(feature = "runner")]
+pub(crate) use external_mounts::bindings as external_mount_bindings;
 pub use local::LocalBranchState;
 pub use local_memory::{LocalMemory, LocalMemoryPin, LocalMemoryReservation};
 pub use memory_cache::{CachedMemory, CachedMemoryRegion, MemoryCache};
 pub use network::captured_gateway_mac;
+#[cfg(feature = "runner")]
+pub(crate) use owned_disk::prepare_owned_disk_capture;
 pub use owned_disk::{
     capture_stopped_owned_disk, load_runtime_owned_disk_chain, seed_runtime_owned_disk_chain,
 };
 #[cfg(feature = "runner")]
-pub(crate) use restore::{ExternalMountReport, PreparedCheckpointRestore, RestoredAgentState};
+pub(crate) use restore::{
+    ExternalMountReport, PreparedCheckpointRestore, RestoredAgentState, publish_mount_warnings,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Functions

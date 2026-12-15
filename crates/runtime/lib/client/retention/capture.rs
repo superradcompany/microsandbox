@@ -13,7 +13,7 @@ use std::io::Write;
 use microsandbox_db::DbWriteConnection;
 use microsandbox_protocol::control::ConfigurationCaptureReceipt;
 use microsandbox_protocol::init_observation::InitObservation;
-use microsandbox_types::ExecLimits;
+use microsandbox_types::{ExecLimits, VolumeMount};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -217,6 +217,56 @@ impl<'a> ConfigurationCaptureContext<'a> {
     }
 }
 
+/// Pre-allocated writable staging file proving the receipt directory is writable
+/// and `checkpoint_id` is not yet published before any disk rollover mutates state.
+#[cfg(feature = "runner")]
+pub(crate) struct ReceiptStagingReservation {
+    directory: PathBuf,
+    path: PathBuf,
+    temporary: tempfile::NamedTempFile,
+}
+
+#[cfg(feature = "runner")]
+impl RetentionJournal {
+    /// Reserve a writable staging file in `<sandbox>/last-active/captures` before
+    /// rolling over disks. Fails immediately on duplicate receipts or unwritable
+    /// receipt directories (`chmod 0500`, `0000`, `ENOTDIR`, etc.).
+    pub(crate) fn reserve_capture_receipt(
+        &self,
+        checkpoint_id: &str,
+    ) -> io::Result<ReceiptStagingReservation> {
+        let sandbox_directory = self
+            .directory
+            .parent()
+            .ok_or_else(|| invalid("missing capture source directory"))?;
+        let path = receipt_path(sandbox_directory, checkpoint_id)?;
+        let parent = sandbox_directory.join("last-active");
+        private_directory(&parent)?;
+        let directory = path.parent().expect("receipt parent").to_path_buf();
+        private_directory(&directory)?;
+        sync_directory(&parent)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "checkpoint identity is already published",
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        // Verify directory read/sync permission upfront (e.g. chmod 0300 allows
+        // temp-file creation but fails the final sync_directory after rollover).
+        sync_directory(&directory)?;
+        Ok(ReceiptStagingReservation {
+            directory,
+            path,
+            temporary,
+        })
+    }
+}
+
 #[cfg(feature = "runner")]
 impl ConfigurationCaptureObservation<'_> {
     pub(crate) async fn prepare(
@@ -224,12 +274,22 @@ impl ConfigurationCaptureObservation<'_> {
         checkpoint_id: &str,
         capture_root: &str,
     ) -> io::Result<PreparedConfigurationReceipt> {
+        self.prepare_with_reservation(checkpoint_id, capture_root, None)
+            .await
+    }
+
+    pub(crate) async fn prepare_with_reservation(
+        self,
+        checkpoint_id: &str,
+        capture_root: &str,
+        reservation: Option<ReceiptStagingReservation>,
+    ) -> io::Result<PreparedConfigurationReceipt> {
         if let Some(selected) = &self.selected
             && !selected.revalidate().await?
         {
             return Err(invalid("configuration changed during checkpoint capture"));
         }
-        PreparedConfigurationReceipt::prepare_with_evidence(
+        PreparedConfigurationReceipt::prepare_with_evidence_and_staging(
             self.sandbox_directory,
             checkpoint_id,
             capture_root,
@@ -244,6 +304,7 @@ impl ConfigurationCaptureObservation<'_> {
             self.storage,
             self.exec_limits,
             self.capacity,
+            reservation,
         )
     }
 }
@@ -299,6 +360,45 @@ impl CapturedConfiguration {
         capture_root: &str,
         receipt: &ConfigurationCaptureReceipt,
     ) -> io::Result<Self> {
+        let bytes = Self::read_bytes(sandbox_directory, checkpoint_id)?;
+        if hex::encode(Sha256::digest(&bytes)) != receipt.sha256 {
+            return Err(invalid("configuration capture digest mismatch"));
+        }
+        Self::decode(&bytes, checkpoint_id, capture_root)
+    }
+
+    /// Find guest paths omitted by early wasm checkpoint writers. These local
+    /// records lack a portable receipt digest, so they may only veto a restore.
+    /// Never return host bindings or use this lookup to grant access.
+    pub fn local_external_mount_paths(
+        sandbox_directory: &Path,
+        checkpoint_id: &str,
+        capture_root: &str,
+    ) -> io::Result<Vec<String>> {
+        require_directory(sandbox_directory)?;
+        let bytes = Self::read_bytes(sandbox_directory, checkpoint_id)?;
+        let record = Self::decode(&bytes, checkpoint_id, capture_root)?;
+        let Some(mounts) = record
+            .source
+            .and_then(|source| source.source)
+            .and_then(|mut config| config.get_mut("mounts").map(serde_json::Value::take))
+        else {
+            return Ok(Vec::new());
+        };
+        let mounts: Vec<VolumeMount> = serde_json::from_value(mounts)
+            .map_err(|_| invalid("invalid captured mount inventory"))?;
+        Ok(mounts
+            .into_iter()
+            .filter_map(|mount| match mount {
+                VolumeMount::Bind { guest, .. }
+                | VolumeMount::Named { guest, .. }
+                | VolumeMount::DiskImage { guest, .. } => Some(guest),
+                VolumeMount::Owned { .. } | VolumeMount::Tmpfs { .. } => None,
+            })
+            .collect())
+    }
+
+    fn read_bytes(sandbox_directory: &Path, checkpoint_id: &str) -> io::Result<Vec<u8>> {
         let path = receipt_path(sandbox_directory, checkpoint_id)?;
         require_directory(path.parent().expect("receipt parent"))?;
         require_directory(&sandbox_directory.join("last-active"))?;
@@ -322,12 +422,14 @@ impl CapturedConfiguration {
         }
         let mut bytes = Vec::new();
         file.take(MAX_CAPTURE_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_CAPTURE_BYTES
-            || hex::encode(Sha256::digest(&bytes)) != receipt.sha256
-        {
-            return Err(invalid("configuration capture digest mismatch"));
+        if bytes.len() as u64 > MAX_CAPTURE_BYTES {
+            return Err(invalid("invalid configuration capture file"));
         }
-        let record: Self = serde_json::from_slice(&bytes)
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8], checkpoint_id: &str, capture_root: &str) -> io::Result<Self> {
+        let record: Self = serde_json::from_slice(bytes)
             .map_err(|_| invalid("invalid configuration capture document"))?;
         if record.schema != 1
             || record.checkpoint_id != checkpoint_id
@@ -396,6 +498,7 @@ impl PreparedConfigurationReceipt {
 
     // All evidence is selected under one runtime capture authority; no desired defaults enter here.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn prepare_with_evidence(
         sandbox_directory: &Path,
         checkpoint_id: &str,
@@ -408,18 +511,71 @@ impl PreparedConfigurationReceipt {
         exec_limits: Option<ExecLimits>,
         capacity: Option<FrozenCapacity>,
     ) -> io::Result<Self> {
+        Self::prepare_with_evidence_and_staging(
+            sandbox_directory,
+            checkpoint_id,
+            capture_root,
+            source,
+            pending,
+            scripts,
+            init,
+            storage,
+            exec_limits,
+            capacity,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_with_evidence_and_staging(
+        sandbox_directory: &Path,
+        checkpoint_id: &str,
+        capture_root: &str,
+        source: Option<&RetainedConfiguration>,
+        pending: Option<&serde_json::Value>,
+        scripts: Option<ScriptBackingEvidence>,
+        init: Option<InitObservation>,
+        storage: Option<MountedStorageEvidence>,
+        exec_limits: Option<ExecLimits>,
+        capacity: Option<FrozenCapacity>,
+        #[cfg(feature = "runner")] reservation: Option<ReceiptStagingReservation>,
+        #[cfg(not(feature = "runner"))] _reservation: Option<()>,
+    ) -> io::Result<Self> {
         if let Some(storage) = &storage {
             storage.validate()?;
         }
         if let Some(limits) = exec_limits {
             limits.validate().map_err(invalid)?;
         }
-        let path = receipt_path(sandbox_directory, checkpoint_id)?;
-        let parent = sandbox_directory.join("last-active");
-        private_directory(&parent)?;
-        let directory = path.parent().expect("receipt parent").to_path_buf();
-        private_directory(&directory)?;
-        sync_directory(&parent)?;
+        #[cfg(feature = "runner")]
+        let (directory, path, mut temporary) = match reservation {
+            Some(reservation) => (
+                reservation.directory,
+                reservation.path,
+                reservation.temporary,
+            ),
+            None => {
+                let path = receipt_path(sandbox_directory, checkpoint_id)?;
+                let parent = sandbox_directory.join("last-active");
+                private_directory(&parent)?;
+                let directory = path.parent().expect("receipt parent").to_path_buf();
+                private_directory(&directory)?;
+                sync_directory(&parent)?;
+                let temporary = tempfile::NamedTempFile::new_in(&directory)?;
+                (directory, path, temporary)
+            }
+        };
+        #[cfg(not(feature = "runner"))]
+        let (directory, path, mut temporary) = {
+            let path = receipt_path(sandbox_directory, checkpoint_id)?;
+            let parent = sandbox_directory.join("last-active");
+            private_directory(&parent)?;
+            let directory = path.parent().expect("receipt parent").to_path_buf();
+            private_directory(&directory)?;
+            sync_directory(&parent)?;
+            let temporary = tempfile::NamedTempFile::new_in(&directory)?;
+            (directory, path, temporary)
+        };
         let mut record = CapturedConfiguration {
             schema: 1,
             checkpoint_id: checkpoint_id.into(),
@@ -468,7 +624,6 @@ impl PreparedConfigurationReceipt {
         let receipt = ConfigurationCaptureReceipt {
             sha256: hex::encode(Sha256::digest(&bytes)),
         };
-        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
         temporary.write_all(&bytes)?;
         temporary.flush()?;
         temporary.as_file().sync_all()?;
@@ -648,6 +803,8 @@ fn require_directory(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use microsandbox_types::{HostPermissions, StatVirtualization};
 
     use super::*;
     use crate::retention::{
@@ -901,6 +1058,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn legacy_mount_check_only_reports_guest_paths_from_the_matching_capture() {
+        let home = tempfile::tempdir().unwrap();
+        let mut source = source();
+        let mount = VolumeMount::Bind {
+            host: PathBuf::from("/private/source"),
+            guest: "/mnt".into(),
+            options: Default::default(),
+            stat_virtualization: StatVirtualization::Strict,
+            host_permissions: HostPermissions::Private,
+            follow_root_symlinks: false,
+            quota_mib: None,
+        };
+        source.source = Some(serde_json::json!({"mounts": [mount]}));
+        PreparedConfigurationReceipt::prepare(
+            home.path(),
+            "checkpoint_one",
+            "full:root",
+            Some(&source),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .publish();
+
+        let paths =
+            |id, root| CapturedConfiguration::local_external_mount_paths(home.path(), id, root);
+        assert_eq!(paths("checkpoint_one", "full:root").unwrap(), ["/mnt"]);
+        assert!(paths("checkpoint_one", "full:other").is_err());
+        assert!(paths("../checkpoint_one", "full:root").is_err());
     }
 
     #[test]

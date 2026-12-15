@@ -89,6 +89,11 @@ pub const AGENT_BULK_PORT_NAME: &str = "agent-bulk";
 #[doc(hidden)]
 pub const AGENT_TRANSPORT_DUAL_PORT_CMDLINE: &str = "microsandbox.agent_transport=dual-port-v1";
 
+/// Only agents that rebind bulk after a wasm restore may accept this offer.
+#[doc(hidden)]
+pub const AGENT_TRANSPORT_RECONNECT_CMDLINE: &str =
+    "microsandbox.agent_transport=dual-port-reconnect-v1";
+
 /// Kernel command-line key selecting the guest VMM backend (`vm` or `wasm`).
 pub const AGENT_BACKEND_CMDLINE_PREFIX: &str = "microsandbox.backend=";
 

@@ -869,6 +869,12 @@ if err != nil { return err }
 
 Using the same host directory for the source and restored sandbox shares its files.
 
+On wasm, close unlinked files before taking a full snapshot or forking. Under `/.msb`, also close open files and leave or remove any directories your application created. The destination rebuilds `/.msb`, so store application data on the root disk or in an owned volume. Guest renames keep open files and directories attached to the renamed entry. Deleting or replacing an open file or directory on a host mount prevents restore, even with relaxed validation.
+
+If an older wasm runtime omitted a mount binding, restart the source with an updated runtime and capture again. If restore reports an incompatible worker, update the wasm worker before retrying.
+
+To resume or fork with a missing wasm mount, pass both `--external-mount-policy relaxed` and `--allow-missing-resources`. A snapshot taken in this state keeps the mount unavailable. Guest access returns an I/O error and required guest flushing fails.
+
 <Accordion title="Advanced restore options">
 
 - **Reuse source bindings:** Restore on the same host using the source's validated mounts. Missing dependencies still cause restore to fail.
@@ -952,7 +958,7 @@ if err != nil { return err }
 
 Allowing missing resources does not reuse source bindings or accept changed files; see [Validate mounts](#validate-mounts). Warnings remain visible even when progress output is suppressed.
 
-Direct forking keeps its existing behavior for unavailable resources. Disk-only restore boots fresh rather than resuming open filesystem handles.
+On wasm, direct forking enforces the same `--allow-missing-resources` opt-in for unavailable mounts as snapshot restore; on `vm`, direct forking keeps its existing behavior for unavailable resources. Disk-only restore boots fresh rather than resuming open filesystem handles.
 
 </Accordion>
 

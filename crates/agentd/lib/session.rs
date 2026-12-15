@@ -312,6 +312,14 @@ pub enum BulkOutputCommand {
         /// Resolves after the scheduler has crossed the cut.
         completion: oneshot::Sender<()>,
     },
+    /// Swap the underlying bulk port file descriptor after a backend transport reset
+    /// (such as restoring or branching a `wasm` sandbox whose `kwvsock` stream reset).
+    ReplacePort {
+        /// Newly opened non-blocking bulk stream descriptor.
+        file: std::fs::File,
+        /// Resolves once the new descriptor is registered with the scheduler.
+        completion: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// Capacity reserved before a producer reads or encodes a data-bearing event.
@@ -771,6 +779,21 @@ impl SessionOutputSender {
                 .map_err(|_| "bulk scheduler restore barrier failed")?;
         }
         Ok(())
+    }
+
+    /// Replace the dedicated bulk writer descriptor after a transport reset.
+    pub(crate) async fn replace_bulk_port(&self, file: std::fs::File) -> Result<(), String> {
+        let Some(commands) = &self.bulk_command_tx else {
+            return Ok(());
+        };
+        let (completion, completed) = oneshot::channel();
+        commands
+            .send(BulkOutputCommand::ReplacePort { file, completion })
+            .await
+            .map_err(|_| "bulk scheduler closed during port replacement".to_owned())?;
+        completed
+            .await
+            .map_err(|_| "bulk scheduler port replacement barrier failed".to_owned())?
     }
 
     /// Restore one ordered producer queue after boot selected combined mode.

@@ -15,7 +15,6 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{self, Duration};
 
-use microsandbox_protocol::AGENT_TRANSPORT_DUAL_PORT_CMDLINE;
 use microsandbox_protocol::bootstrap::GuestBootstrap;
 use microsandbox_protocol::bulk::{
     BULK_HEADER_SIZE, BULK_PROTOCOL_VERSION, BulkCancel, BulkCancelReason, BulkCredit, BulkFinish,
@@ -55,6 +54,7 @@ use microsandbox_protocol::transport::{
     try_decode_relay_client_disconnected_ack_from_bytes,
     validate_relay_client_range as canonical_relay_client_range,
 };
+use microsandbox_protocol::{AGENT_TRANSPORT_DUAL_PORT_CMDLINE, AGENT_TRANSPORT_RECONNECT_CMDLINE};
 
 use crate::backend::{GuestBackend, LibkrunBackend};
 use crate::config::{AgentdConfig, scripts_path};
@@ -152,6 +152,7 @@ const BULK_FAILURE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 //--------------------------------------------------------------------------------------------------
 
 struct AgentState {
+    preserves_host_shares: bool,
     input_window: InputWindow,
     pending_freeze: Option<Message>,
     aborted_transport_attempt: Option<String>,
@@ -240,6 +241,7 @@ pub struct BoundBulkPort {
 /// control work a scheduling point between filesystem or TCP bursts.
 struct BulkInputState {
     port: AsyncFd<File>,
+    connection_id: [u8; 16],
     read_buf: Vec<u8>,
     input: BytesMut,
 }
@@ -272,6 +274,10 @@ enum BulkOutputCleanup {
         wire_bytes: u64,
     },
     Ack(tokio::sync::oneshot::Sender<()>),
+    ReplacePort {
+        completion: tokio::sync::oneshot::Sender<Result<(), String>>,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Default)]
@@ -287,6 +293,7 @@ struct BulkOutputPosition {
 impl Default for AgentState {
     fn default() -> Self {
         Self {
+            preserves_host_shares: false,
             input_window: InputWindow::new(initial_input_credit()),
             pending_freeze: None,
             aborted_transport_attempt: None,
@@ -385,10 +392,11 @@ impl ActivityTracker {
 }
 
 impl BulkInputState {
-    fn new(file: File) -> AgentdResult<Self> {
+    fn new(file: File, connection_id: [u8; 16]) -> AgentdResult<Self> {
         Ok(Self {
             // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
             port: unsafe { AsyncFd::register(file) }.map_err(std::io::Error::from)?,
+            connection_id,
             read_buf: vec![0u8; BULK_SERIAL_READ_BUF_SIZE],
             input: BytesMut::new(),
         })
@@ -525,7 +533,10 @@ pub async fn run(
     let mut serial_in_buf = BytesMut::from(boot_console.input.as_slice());
     let mut serial_out_buf = Vec::new();
 
-    let mut state = AgentState::default();
+    let mut state = AgentState {
+        preserves_host_shares: backend.preserves_host_shares(),
+        ..AgentState::default()
+    };
     let mut workload = if handoff::is_pid_1() {
         WorkloadLatch::initialize()
     } else {
@@ -595,6 +606,7 @@ pub async fn run(
             init_observation: boot_console.init_observation,
             restore_tcp_reset_version: crate::network_reset::supported().then_some(1),
             freeze_resources_version: Some(1),
+            p9_resume_version: backend.preserves_host_shares().then_some(1),
         },
     )
     .map_err(|e| AgentdError::ExecSession(format!("encode ready: {e}")))?;
@@ -607,12 +619,13 @@ pub async fn run(
     let (mut combined_bulk_rx, mut bulk_input, mut bulk_writer, mut bulk_activity_rx) =
         match bulk_port {
             Some(port) => {
-                let input = BulkInputState::new(port.file.try_clone()?)?;
+                let input = BulkInputState::new(port.file.try_clone()?, port.connection_id)?;
                 let (writer, activity_rx) = spawn_bulk_writer_task(
                     port.file,
                     bulk_session_rx,
                     bulk_command_rx,
                     bulk_cleanup,
+                    backend.reconnect_control_on_reset(),
                 );
                 (None, Some(input), Some(writer), Some(activity_rx))
             }
@@ -647,6 +660,9 @@ pub async fn run(
                 backend,
                 host_shares,
                 &mut async_port,
+                &mut bulk_input,
+                &mut pending_bulk_inputs,
+                &session_tx,
                 &mut state,
                 &mut serial_in_buf,
                 &mut serial_out_buf,
@@ -687,6 +703,9 @@ pub async fn run(
                 backend,
                 host_shares,
                 &mut async_port,
+                &mut bulk_input,
+                &mut pending_bulk_inputs,
+                &session_tx,
                 &mut state,
                 &mut serial_in_buf,
                 &mut serial_out_buf,
@@ -705,6 +724,9 @@ pub async fn run(
                     backend,
                     host_shares,
                     &mut async_port,
+                    &mut bulk_input,
+                    &mut pending_bulk_inputs,
+                    &session_tx,
                     &mut state,
                     &mut serial_in_buf,
                     &mut serial_out_buf,
@@ -741,11 +763,18 @@ pub async fn run(
                     .tick()
                     .await
             }, if reconnect_probe.is_some() => {
-                if control_socket_disconnected(async_port.get_ref().as_raw_fd()) {
+                if control_socket_disconnected(async_port.get_ref().as_raw_fd())
+                    || bulk_input
+                        .as_ref()
+                        .is_some_and(|bulk| control_socket_disconnected(bulk.port.get_ref().as_raw_fd()))
+                {
                     reconnect_control_port(
                         backend,
                         host_shares,
                         &mut async_port,
+                        &mut bulk_input,
+                        &mut pending_bulk_inputs,
+                        &session_tx,
                         &mut state,
                         &mut serial_in_buf,
                         &mut serial_out_buf,
@@ -773,6 +802,9 @@ pub async fn run(
                         backend,
                         host_shares,
                         &mut async_port,
+                        &mut bulk_input,
+                        &mut pending_bulk_inputs,
+                        &session_tx,
                         &mut state,
                         &mut serial_in_buf,
                         &mut serial_out_buf,
@@ -796,6 +828,9 @@ pub async fn run(
                         backend,
                         host_shares,
                         &mut async_port,
+                        &mut bulk_input,
+                        &mut pending_bulk_inputs,
+                        &session_tx,
                         &mut state,
                         &mut serial_in_buf,
                         &mut serial_out_buf,
@@ -816,6 +851,9 @@ pub async fn run(
                         backend,
                         host_shares,
                         &mut async_port,
+                        &mut bulk_input,
+                        &mut pending_bulk_inputs,
+                        &session_tx,
                         &mut state,
                         &mut serial_in_buf,
                         &mut serial_out_buf,
@@ -923,6 +961,9 @@ pub async fn run(
                         backend,
                         host_shares,
                         &mut async_port,
+                        &mut bulk_input,
+                        &mut pending_bulk_inputs,
+                        &session_tx,
                         &mut state,
                         &mut serial_in_buf,
                         &mut serial_out_buf,
@@ -955,6 +996,9 @@ pub async fn run(
                         backend,
                         host_shares,
                         &mut async_port,
+                        &mut bulk_input,
+                        &mut pending_bulk_inputs,
+                        &session_tx,
                         &mut state,
                         &mut serial_in_buf,
                         &mut serial_out_buf,
@@ -972,6 +1016,9 @@ pub async fn run(
                     backend,
                     host_shares,
                     &mut async_port,
+                    &mut bulk_input,
+                    &mut pending_bulk_inputs,
+                    &session_tx,
                     &mut state,
                     &mut serial_in_buf,
                     &mut serial_out_buf,
@@ -994,6 +1041,25 @@ pub async fn run(
                 let frames = match turn {
                     Ok(frames) => frames,
                     Err(error) => {
+                        if backend.reconnect_control_on_reset() {
+                            reconnect_control_port(
+                                backend,
+                                host_shares,
+                                &mut async_port,
+                                &mut bulk_input,
+                                &mut pending_bulk_inputs,
+                                &session_tx,
+                                &mut state,
+                                &mut serial_in_buf,
+                                &mut serial_out_buf,
+                                &ready_frame,
+                                &mut input_refunds,
+                                &mut last_input_credit,
+                                &mut credit_deadline,
+                            )
+                            .await?;
+                            continue;
+                        }
                         cancel_all_bulk_correlations(
                             &mut state,
                             &session_tx,
@@ -1075,6 +1141,9 @@ pub async fn run(
                         backend,
                         host_shares,
                         &mut async_port,
+                        &mut bulk_input,
+                        &mut pending_bulk_inputs,
+                        &session_tx,
                         &mut state,
                         &mut serial_in_buf,
                         &mut serial_out_buf,
@@ -1109,6 +1178,9 @@ pub async fn run(
                                     backend,
                                     host_shares,
                                     &mut async_port,
+                                    &mut bulk_input,
+                                    &mut pending_bulk_inputs,
+                                    &session_tx,
                                     &mut state,
                                     &mut serial_in_buf,
                                     &mut serial_out_buf,
@@ -1312,6 +1384,9 @@ pub async fn run(
                                     backend,
                                     host_shares,
                                     &mut async_port,
+                                    &mut bulk_input,
+                                    &mut pending_bulk_inputs,
+                                    &session_tx,
                                     &mut state,
                                     &mut serial_in_buf,
                                     &mut serial_out_buf,
@@ -1347,6 +1422,9 @@ pub async fn run(
                                 backend,
                                 host_shares,
                                 &mut async_port,
+                                &mut bulk_input,
+                                &mut pending_bulk_inputs,
+                                &session_tx,
                                 &mut state,
                                 &mut serial_in_buf,
                                 &mut serial_out_buf,
@@ -1437,6 +1515,9 @@ pub async fn run(
                                 backend,
                                 host_shares,
                                 &mut async_port,
+                                &mut bulk_input,
+                                &mut pending_bulk_inputs,
+                                &session_tx,
                                 &mut state,
                                 &mut serial_in_buf,
                                 &mut serial_out_buf,
@@ -1455,6 +1536,9 @@ pub async fn run(
                                 backend,
                                 host_shares,
                                 &mut async_port,
+                                &mut bulk_input,
+                                &mut pending_bulk_inputs,
+                                &session_tx,
                                 &mut state,
                                 &mut serial_in_buf,
                                 &mut serial_out_buf,
@@ -1475,6 +1559,9 @@ pub async fn run(
                                 backend,
                                 host_shares,
                                 &mut async_port,
+                                &mut bulk_input,
+                                &mut pending_bulk_inputs,
+                                &session_tx,
                                 &mut state,
                                 &mut serial_in_buf,
                                 &mut serial_out_buf,
@@ -1492,6 +1579,9 @@ pub async fn run(
                             backend,
                             host_shares,
                             &mut async_port,
+                            &mut bulk_input,
+                            &mut pending_bulk_inputs,
+                            &session_tx,
                             &mut state,
                             &mut serial_in_buf,
                             &mut serial_out_buf,
@@ -1513,6 +1603,9 @@ pub async fn run(
                         backend,
                         host_shares,
                         &mut async_port,
+                        &mut bulk_input,
+                        &mut pending_bulk_inputs,
+                        &session_tx,
                         &mut state,
                         &mut serial_in_buf,
                         &mut serial_out_buf,
@@ -1539,6 +1632,7 @@ fn spawn_bulk_writer_task(
     output_rx: tokio::sync::mpsc::Receiver<SessionOutputEnvelope>,
     command_rx: tokio::sync::mpsc::Receiver<BulkOutputCommand>,
     cleanup: BulkCleanup,
+    reconnect_on_reset: bool,
 ) -> (
     tokio::task::JoinHandle<AgentdResult<()>>,
     tokio::sync::mpsc::Receiver<RawActivity>,
@@ -1550,6 +1644,7 @@ fn spawn_bulk_writer_task(
         command_rx,
         cleanup,
         activity_tx,
+        reconnect_on_reset,
     ));
 
     (writer, activity_rx)
@@ -1603,10 +1698,11 @@ async fn bulk_writer_task(
     mut command_rx: tokio::sync::mpsc::Receiver<BulkOutputCommand>,
     cleanup: BulkCleanup,
     activity_tx: tokio::sync::mpsc::Sender<RawActivity>,
+    reconnect_on_reset: bool,
 ) -> AgentdResult<()> {
     let _close_guard = cleanup.close_guard();
     // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
-    let async_port = unsafe { AsyncFd::register(file) }.map_err(std::io::Error::from)?;
+    let mut async_port = unsafe { AsyncFd::register(file) }.map_err(std::io::Error::from)?;
     let mut generation = 0;
     let mut flows = HashMap::<BulkFlowKey, BulkWriteFlow>::new();
     let mut active = VecDeque::<BulkFlowKey>::new();
@@ -1618,6 +1714,7 @@ async fn bulk_writer_task(
     loop {
         apply_pending_bulk_output_commands(
             &mut command_rx,
+            &mut async_port,
             &mut generation,
             &mut flows,
             &mut active,
@@ -1640,6 +1737,7 @@ async fn bulk_writer_task(
         while !transport.parked && !active.is_empty() {
             apply_pending_bulk_output_commands(
                 &mut command_rx,
+                &mut async_port,
                 &mut generation,
                 &mut flows,
                 &mut active,
@@ -1736,7 +1834,19 @@ async fn bulk_writer_task(
                     )
                     .await;
                     cleanup.finish_write(incarnation);
-                    write_result?;
+                    match write_result {
+                        Ok(()) => {}
+                        Err(AgentdError::Io(ref err))
+                            if reconnect_on_reset && is_control_reset_error(err) =>
+                        {
+                            // Wait parked for the main actor to reconnect and send ReplacePort.
+                            transport.parked = true;
+                            flows.clear();
+                            active.clear();
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
 
                     transport.wire_bytes = transport
                         .wire_bytes
@@ -1767,6 +1877,7 @@ async fn bulk_writer_task(
                     // Park.
                     apply_pending_bulk_output_commands(
                         &mut command_rx,
+                        &mut async_port,
                         &mut generation,
                         &mut flows,
                         &mut active,
@@ -1813,6 +1924,7 @@ async fn bulk_writer_task(
             Some(command) = command_rx.recv() => {
                 let completion = apply_bulk_output_command(
                     command,
+                    Some(&mut async_port),
                     &mut generation,
                     &mut flows,
                     &mut active,
@@ -1833,6 +1945,7 @@ async fn bulk_writer_task(
 /// Apply every lifecycle command already queued at a complete-record boundary.
 fn apply_pending_bulk_output_commands(
     command_rx: &mut tokio::sync::mpsc::Receiver<BulkOutputCommand>,
+    async_port: &mut AsyncFd<File>,
     generation: &mut u64,
     flows: &mut HashMap<BulkFlowKey, BulkWriteFlow>,
     active: &mut VecDeque<BulkFlowKey>,
@@ -1840,8 +1953,15 @@ fn apply_pending_bulk_output_commands(
     transport: &mut BulkOutputPosition,
 ) {
     while let Ok(command) = command_rx.try_recv() {
-        let completion =
-            apply_bulk_output_command(command, generation, flows, active, cleanup, transport);
+        let completion = apply_bulk_output_command(
+            command,
+            Some(async_port),
+            generation,
+            flows,
+            active,
+            cleanup,
+            transport,
+        );
         complete_bulk_output_cleanup(completion);
     }
 }
@@ -1863,8 +1983,10 @@ fn publish_bulk_activity(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_bulk_output_command(
     command: BulkOutputCommand,
+    async_port: Option<&mut AsyncFd<File>>,
     generation: &mut u64,
     flows: &mut HashMap<BulkFlowKey, BulkWriteFlow>,
     active: &mut VecDeque<BulkFlowKey>,
@@ -1893,6 +2015,29 @@ fn apply_bulk_output_command(
             cleanup.restore();
             BulkOutputCleanup::Ack(completion)
         }
+        BulkOutputCommand::ReplacePort { file, completion } => {
+            let result = match async_port {
+                Some(port) => {
+                    // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
+                    match unsafe { AsyncFd::register(file) } {
+                        Ok(new_port) => {
+                            *port = new_port;
+                            flows.clear();
+                            active.clear();
+                            cleanup.restore();
+                            // The replacement stream has a new relay. Its first frame
+                            // starts at byte zero, independent of the captured stream.
+                            transport.wire_bytes = 0;
+                            transport.parked = false;
+                            Ok(())
+                        }
+                        Err(err) => Err(format!("register replacement bulk port: {err}")),
+                    }
+                }
+                None => Err("bulk scheduler has no active port to replace".to_owned()),
+            };
+            BulkOutputCleanup::ReplacePort { completion, result }
+        }
     }
 }
 
@@ -1907,6 +2052,9 @@ fn complete_bulk_output_cleanup(cleanup: BulkOutputCleanup) {
         }
         BulkOutputCleanup::Ack(completion) => {
             let _ = completion.send(());
+        }
+        BulkOutputCleanup::ReplacePort { completion, result } => {
+            let _ = completion.send(result);
         }
     }
 }
@@ -2089,6 +2237,9 @@ async fn flush_control_port(
     backend: &dyn GuestBackend,
     host_shares: &init::HostShareMounts,
     async_port: &mut AsyncFd<File>,
+    bulk_input: &mut Option<BulkInputState>,
+    pending_bulk_inputs: &mut VecDeque<PendingBulkInput>,
+    session_tx: &SessionOutputSender,
     state: &mut AgentState,
     serial_in_buf: &mut BytesMut,
     serial_out_buf: &mut Vec<u8>,
@@ -2103,6 +2254,9 @@ async fn flush_control_port(
         backend,
         host_shares,
         async_port,
+        bulk_input,
+        pending_bulk_inputs,
+        session_tx,
         state,
         serial_in_buf,
         serial_out_buf,
@@ -2120,6 +2274,9 @@ async fn handle_control_write_result(
     backend: &dyn GuestBackend,
     host_shares: &init::HostShareMounts,
     async_port: &mut AsyncFd<File>,
+    bulk_input: &mut Option<BulkInputState>,
+    pending_bulk_inputs: &mut VecDeque<PendingBulkInput>,
+    session_tx: &SessionOutputSender,
     state: &mut AgentState,
     serial_in_buf: &mut BytesMut,
     serial_out_buf: &mut Vec<u8>,
@@ -2137,6 +2294,9 @@ async fn handle_control_write_result(
                 backend,
                 host_shares,
                 async_port,
+                bulk_input,
+                pending_bulk_inputs,
+                session_tx,
                 state,
                 serial_in_buf,
                 serial_out_buf,
@@ -2157,6 +2317,9 @@ async fn reconnect_control_port(
     backend: &dyn GuestBackend,
     host_shares: &init::HostShareMounts,
     async_port: &mut AsyncFd<File>,
+    bulk_input: &mut Option<BulkInputState>,
+    pending_bulk_inputs: &mut VecDeque<PendingBulkInput>,
+    session_tx: &SessionOutputSender,
     state: &mut AgentState,
     serial_in_buf: &mut BytesMut,
     serial_out_buf: &mut Vec<u8>,
@@ -2170,10 +2333,37 @@ async fn reconnect_control_port(
     // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
     let new_port = unsafe { AsyncFd::register(new_file) }.map_err(std::io::Error::from)?;
 
-    // Re-establish /.msb and all 9P host directory/file shares over fresh AF_VSOCK streams
-    // before advertising core.ready to the restored host.
-    if let Err(err) = init::remount_host_shares(backend, host_shares) {
+    // A worker that retained the mount connections also restored their fids.
+    // Detaching would strand open descriptions on the old superblock.
+    if !backend.preserves_host_shares()
+        && let Err(err) = init::remount_host_shares(backend, host_shares)
+    {
         eprintln!("agentd: warning: failed to remount host shares after reconnect: {err}");
+    }
+
+    // Re-establish the dedicated bulk stream alongside control so dual-port transport
+    // resumes cleanly after a snapshot restore or live branch. Re-run the bulk binding
+    // hello/ack handshake so the restored host's AgentRelay binds `bulk_connection_id`
+    // before `core.ready` arrives on control.
+    if let Some(existing_bulk) = bulk_input.as_ref() {
+        let connection_id = existing_bulk.connection_id;
+        let timeout = Duration::from_secs(BULK_BINDING_TIMEOUT_SECS);
+        let deadline = Instant::now() + timeout;
+        let new_bulk = backend.open_bulk_port(timeout)?;
+        let fd = new_bulk.as_raw_fd();
+        set_nonblocking(fd)?;
+        write_all_to_fd(fd, &encode_bulk_hello(connection_id), Some(deadline))?;
+        let mut ack = [0u8; BULK_BINDING_SIZE];
+        read_exact_from_fd(fd, &mut ack, deadline, "bulk binding acknowledgement")?;
+        decode_bulk_ack(&ack, connection_id)
+            .map_err(|error| AgentdError::ExecSession(format!("rebind agent-bulk: {error}")))?;
+        let new_bulk_input = BulkInputState::new(new_bulk.try_clone()?, connection_id)?;
+        session_tx
+            .replace_bulk_port(new_bulk)
+            .await
+            .map_err(AgentdError::ExecSession)?;
+        *bulk_input = Some(new_bulk_input);
+        pending_bulk_inputs.clear();
     }
 
     serial_in_buf.clear();
@@ -3229,6 +3419,27 @@ async fn handle_message_with_charge(
                         } else {
                             false
                         };
+                        let active_host_shares = if state.preserves_host_shares {
+                            let observed = time::timeout(
+                                std::time::Duration::from_secs(5),
+                                tokio::task::spawn_blocking(|| {
+                                    crate::mount_checkpoint::drop_unreferenced_dcache();
+                                    crate::mount_checkpoint::observe_active_p9_references()
+                                }),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .and_then(Result::ok);
+                            Some(observed.unwrap_or_else(|| {
+                                microsandbox_protocol::restore_transport::ActiveHostShareRefs {
+                                    observation_failed: true,
+                                    ..Default::default()
+                                }
+                            }))
+                        } else {
+                            None
+                        };
                         // The workload is parked and guest writeback has reached this cut.
                         // Missing or slow optional evidence must not fail the checkpoint.
                         let frozen = WorkloadFrozen {
@@ -3237,14 +3448,18 @@ async fn handle_message_with_charge(
                             input_credit: state.input_window.credit()?,
                             external_mounts_synced,
                         };
-                        let reply = if let Some(query) = query {
-                            let frozen_resources = crate::resources::observe_frozen(query).await;
+                        let reply = if query.is_some() || active_host_shares.is_some() {
+                            let frozen_resources = match query {
+                                Some(query) => crate::resources::observe_frozen(query).await,
+                                None => None,
+                            };
                             Message::with_payload(
                                 MessageType::WorkloadFrozen,
                                 msg.id,
                                 &microsandbox_protocol::restore_transport::GuestFrozen {
                                     frozen,
                                     frozen_resources,
+                                    active_host_shares,
                                 },
                             )
                         } else {
@@ -3343,10 +3558,10 @@ async fn handle_message_with_charge(
                 return Ok(());
             }
             if request.mode != WorkloadThawMode::Continue
-                && !state
+                && state
                     .restored_attempt
                     .as_ref()
-                    .is_some_and(|(attempt, _)| attempt == &request.attempt_id)
+                    .is_none_or(|(attempt, _)| attempt != &request.attempt_id)
             {
                 if let Err(error) = workload.require_frozen_attempt(&request.attempt_id) {
                     encode_workload_error(&msg, &request.attempt_id, error, out_buf)?;
@@ -4549,9 +4764,12 @@ fn set_nonblocking(fd: i32) -> AgentdResult<()> {
 }
 
 fn cmdline_requests_dual_port(cmdline: &str) -> bool {
-    cmdline
-        .split_ascii_whitespace()
-        .any(|argument| argument == AGENT_TRANSPORT_DUAL_PORT_CMDLINE)
+    cmdline.split_ascii_whitespace().any(|argument| {
+        matches!(
+            argument,
+            AGENT_TRANSPORT_DUAL_PORT_CMDLINE | AGENT_TRANSPORT_RECONNECT_CMDLINE
+        )
+    })
 }
 
 fn random_connection_id() -> AgentdResult<[u8; 16]> {
@@ -5043,6 +5261,7 @@ mod tests {
             commands,
             cleanup.clone(),
             activity_tx,
+            false,
         ));
 
         (sender, cleanup, reader, writer, activity_rx)
@@ -5710,7 +5929,9 @@ mod tests {
         let (sender, _control, bulk, commands) = SessionOutputSender::split_channel();
         let cleanup = sender.bulk_cleanup().unwrap();
         let (activity, _activities) = tokio::sync::mpsc::channel(8);
-        let writer = tokio::spawn(bulk_writer_task(file, bulk, commands, cleanup, activity));
+        let writer = tokio::spawn(bulk_writer_task(
+            file, bulk, commands, cleanup, activity, false,
+        ));
         let incarnation = [0x62; CLIENT_INCARNATION_SIZE];
         sender.connect_bulk_incarnation(incarnation);
         let sender = sender.with_incarnation(Some(incarnation));
@@ -5817,7 +6038,9 @@ mod tests {
             .await;
         }
 
-        let writer = tokio::spawn(bulk_writer_task(file, bulk, commands, cleanup, activity));
+        let writer = tokio::spawn(bulk_writer_task(
+            file, bulk, commands, cleanup, activity, false,
+        ));
         let mut input = BytesMut::new();
         let mut small_bytes = 0;
         time::timeout(Duration::from_secs(10), async {
@@ -6064,6 +6287,9 @@ mod tests {
     #[test]
     fn dual_port_cmdline_hint_requires_an_exact_argument() {
         assert!(cmdline_requests_dual_port(
+            AGENT_TRANSPORT_RECONNECT_CMDLINE
+        ));
+        assert!(cmdline_requests_dual_port(
             "console=hvc0 microsandbox.agent_transport=dual-port-v1 quiet"
         ));
         assert!(!cmdline_requests_dual_port(
@@ -6160,7 +6386,7 @@ mod tests {
         let (mut source, input) = UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
         source.write_all(&wire).unwrap();
-        let mut input = BulkInputState::new(File::from(OwnedFd::from(input))).unwrap();
+        let mut input = BulkInputState::new(File::from(OwnedFd::from(input)), [0u8; 16]).unwrap();
         // Model fragmented console reads while keeping the complete wire records unchanged.
         input.read_buf.truncate(1);
 
@@ -6279,7 +6505,7 @@ mod tests {
         codec::encode_bulk_to_buf(&record, &mut wire).unwrap();
         let (mut source, input) = UnixStream::pair().unwrap();
         input.set_nonblocking(true).unwrap();
-        let mut input = BulkInputState::new(File::from(OwnedFd::from(input))).unwrap();
+        let mut input = BulkInputState::new(File::from(OwnedFd::from(input)), [0u8; 16]).unwrap();
         let mut budget = AgentReadBudget::default();
         source.write_all(&wire[..40]).unwrap();
         assert!(input.read_turn(&mut budget).await.unwrap().is_empty());
@@ -6472,7 +6698,14 @@ mod tests {
         let (file, _reader) = bulk_test_socket(None);
         let (activity_tx, _activity_rx) = tokio::sync::mpsc::channel(8);
         let cleanup = sender.bulk_cleanup().unwrap();
-        let writer = tokio::spawn(bulk_writer_task(file, bulk, commands, cleanup, activity_tx));
+        let writer = tokio::spawn(bulk_writer_task(
+            file,
+            bulk,
+            commands,
+            cleanup,
+            activity_tx,
+            false,
+        ));
 
         for client in &clients {
             assert_eq!(
@@ -6707,6 +6940,7 @@ mod tests {
         let mut active = VecDeque::new();
         let completion = apply_bulk_output_command(
             command,
+            None,
             &mut generation,
             &mut flows,
             &mut active,
@@ -6760,6 +6994,7 @@ mod tests {
             commands,
             cleanup.clone(),
             activity_tx,
+            false,
         ));
         let mut wire = vec![0; wire_len];
         test_timeout(reader.read_exact(&mut wire)).await.unwrap();
@@ -7777,6 +8012,7 @@ mod tests {
         let mut cleanup_cache = BulkCleanupCache::default();
         let command_cleanup = apply_bulk_output_command(
             command,
+            None,
             &mut generation,
             &mut flows,
             &mut active,

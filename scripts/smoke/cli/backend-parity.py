@@ -193,7 +193,24 @@ class ParitySmoke:
                 f"msb inspect --format json expected runtime={backend}, got {inspect_obj.get('runtime')}"
             )
 
-        # 4. Exec + persistent disk write + in-RAM tmpfs write.
+        # 4a. Live CPU/RAM resize + live online root disk grow (no restart on either vm or wasm).
+        self.run("modify-live-cpu-ram", "modify", src, "--cpus", "3", "--memory", "768M")
+        self.run("modify-grow-root", "modify", src, "--oci-upper-size", "5G")
+        grown_df, _, _ = self.run(
+            "exec-verify-grown-root",
+            "exec",
+            src,
+            "--",
+            "sh",
+            "-ec",
+            "df -k / | awk 'NR==2 {print $2}'",
+        )
+        if int(grown_df.strip()) < 4_600_000:
+            raise AssertionError(
+                f"expected live grown root filesystem > 4.6 GB KiB, got {grown_df!r}"
+            )
+
+        # 4b. Exec + persistent disk write + in-RAM tmpfs write.
         exec_out, _, _ = self.run(
             "exec-write",
             "exec",
@@ -205,10 +222,6 @@ class ParitySmoke:
         )
         if exec_out != "hello-parity":
             raise AssertionError(f"unexpected exec output: {exec_out!r}")
-
-        # 4b. Live CPU/RAM resize + root disk grow.
-        self.run("modify-live-cpu-ram", "modify", src, "--cpus", "3", "--memory", "768M")
-        self.run("modify-grow-root", "modify", src, "--oci-upper-size", "5G")
 
         # 5. Logs: kernel.log + `msb logs --source system` + `msb logs --source stdout`.
         kernel_log = self.home / "sandboxes" / src / "logs" / "kernel.log"
@@ -313,7 +326,22 @@ class ParitySmoke:
         full_snap = "parity-full-snap"
         full_dst = "parity-full-dst"
         self.run("exec-refresh-ram", "exec", src, "--", "sh", "-ec", "echo ram-parity > /tmp/ram-parity.txt")
-        self.run("snap-full-create", "snap", "create", "--full", "--sandbox", src, full_snap)
+        if backend == "wasm":
+            # A reconnected bulk stream must start at the new relay's byte position.
+            self.run("bulk-file", "exec", src, "--", "dd", "if=/dev/zero", "of=/tmp/bulk", "bs=1024", "count=1024")
+            self.run("bulk-out", "cp", f"{src}:/tmp/bulk", self.root / "bulk")
+            if (self.root / "bulk").stat().st_size != 1024 * 1024:
+                raise AssertionError("incomplete bulk output before checkpoint")
+        self.run(
+            "snap-full-create",
+            "snap",
+            "create",
+            "--full",
+            "--integrity",
+            "--sandbox",
+            src,
+            full_snap,
+        )
         self.run("snap-full-verify", "snap", "verify", full_snap)
         self.sandboxes.append(full_dst)
         self.run(
@@ -353,6 +381,12 @@ class ParitySmoke:
         )
         if "hello-parity" not in fork_out or "v2-parity" not in fork_out or "ram-parity" not in fork_out:
             raise AssertionError(f"fork state mismatch: {fork_out!r}")
+
+        if backend == "wasm":
+            for child in (full_dst, fork_dst):
+                name = f"{child}-again"
+                self.run(name, "snap", "create", "--full", "--integrity", "--sandbox", child, name)
+                self.run(f"verify-{name}", "snap", "verify", name)
 
         # 12. Restart after rollover/grow/fork verifies durable root-disk chain persistence.
         self.run("restart-after-rollover", "restart", src)

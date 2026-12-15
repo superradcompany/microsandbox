@@ -37,9 +37,9 @@ use microsandbox_protocol::{
     codec,
     message::{Message, MessageType},
 };
-use microsandbox_types::CpuPlacement;
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
+use microsandbox_types::{CpuPlacement, ExternalMountWarning};
 #[cfg(windows)]
 use microsandbox_vsock::WindowsNamedPipePortBackend;
 #[cfg(unix)]
@@ -85,6 +85,12 @@ const EXIT_REASON_PARENT_EXIT: u8 = 4;
 const EXIT_REASON_AGENT_UNRESPONSIVE: u8 = 5;
 const EXIT_REASON_SHUTDOWN_REQUESTED: u8 = 6;
 const EXIT_REASON_STARTUP_COMMAND_FAILED: u8 = 7;
+
+/// Worker startup failure reserved by runner.mjs for a stale open 9P file.
+const UNKERNEL_P9_IDENTITY_ERROR: i32 = 78;
+
+/// Legacy agentd attempted to remount a share absent from the checkpoint.
+const UNKERNEL_MISSING_SHARE: i32 = 79;
 
 /// Bounds how long an existing VMM can retain an obsolete fair share after membership changes.
 const WRITEBACK_PRESSURE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -758,13 +764,12 @@ fn run(
     let shutdown_flush_timeout = guest_shutdown_flush_timeout(config.vm.init_path.is_some());
 
     // Each physical port gets an independent byte budget and wake domain.
-    // On `unkernel`, `Auto` selects the combined vsock transport so live forks and
-    // snapshot restores (where `kwvsock` resets host streams and `agentd` reconnects
-    // its control port) resume cleanly without an unbound secondary bulk stream.
+    // On `unkernel`, both control and bulk listeners are reconnectable and `agentd`
+    // re-establishes both streams on reset after a snapshot restore or live branch.
     let shared = Arc::new(ConsoleSharedState::new());
-    let bulk_shared = (config.agent_transport.offers_dual_port()
-        && !(config.backend == crate::backend::VmBackendKind::Unkernel
-            && config.agent_transport == AgentTransportProfile::Auto))
+    let bulk_shared = config
+        .agent_transport
+        .offers_dual_port()
         .then(|| Arc::new(ConsoleSharedState::new()));
     let console_backends = AgentConsoleBackends {
         control: AgentConsoleBackend::new(Arc::clone(&shared)),
@@ -3251,20 +3256,26 @@ fn run_unkernel_backend(
     #[cfg(unix)]
     use crate::console::AgentConsoleStreamBridge;
 
-    let staging_dir = config.run_dir.join(format!(
-        "unkernel-{}-{}",
-        config.sandbox_name,
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&staging_dir).map_err(|err| {
-        RuntimeError::Custom(format!(
-            "create unkernel staging dir {}: {err}",
-            staging_dir.display()
-        ))
-    })?;
-
-    let agentd_bin = UnkernelBackend::resolve_agentd_bin(&staging_dir)?;
+    let restore = UnkernelBackend::resolve_restore(&config)?;
     let worker_launcher = UnkernelBackend::resolve_worker_launcher(config.sandboxes_dir.parent())?;
+    if restore
+        .as_ref()
+        .is_some_and(|image| image.requires_p9_restore)
+    {
+        worker_launcher.require_p9_restore()?;
+    }
+
+    // Own staging across every fallible setup step, including network binding
+    // and mount admission. Normal shutdown exits the process without unwinding.
+    let staging = tempfile::Builder::new()
+        .prefix("unkernel-")
+        .tempdir_in(&config.run_dir)
+        .map_err(|err| RuntimeError::Custom(format!("create unkernel staging directory: {err}")))?;
+    let staging_dir = staging.path();
+    let restore_freeze = restore
+        .as_ref()
+        .and_then(|image| image.frozen_attempt.clone());
+    let agentd_bin = UnkernelBackend::resolve_agentd_bin(staging_dir)?;
     #[cfg(unix)]
     let (control_sock, bulk_sock, worker_control_sock) = (
         staging_dir.join("control.sock"),
@@ -3431,7 +3442,12 @@ fn run_unkernel_backend(
     #[cfg(not(unix))]
     let dgram_bridge_sock: Option<PathBuf> = None;
 
-    let plan = UnkernelBackend::new().translate(
+    let restored_live_cpus = restore.as_ref().and_then(|image| image.live_cpus);
+    let restored_live_memory_mib = restore.as_ref().and_then(|image| image.live_memory_mib);
+    let restored_actual_cpus = restore.as_ref().and_then(|image| image.actual_cpus);
+    let restored_actual_memory_mib = restore.as_ref().and_then(|image| image.actual_memory_mib);
+
+    let mut plan = UnkernelBackend::new().translate(
         &config,
         &UnkernelHostEndpoints {
             guest_dir: guest_dir.clone(),
@@ -3440,11 +3456,24 @@ fn run_unkernel_backend(
             bulk_sock: bulk_sock.clone(),
             net: net_spec,
             worker_control_sock: Some(worker_control_sock.clone()),
-            restore_snapshot: None,
+            restore_snapshot: restore.map(|image| image.memory),
             kernel_log: Some(config.log_dir.join("kernel.log")),
             dgram_bridge_sock,
         },
     )?;
+    if let Some(cpus) = restored_live_cpus {
+        plan.spec.cpus = cpus;
+        plan.spec.max_cpus = Some(plan.spec.max_cpus.unwrap_or(cpus).max(cpus));
+    }
+    if let Some(memory_mib) = restored_live_memory_mib {
+        plan.spec.memory_mib = memory_mib;
+        plan.spec.max_memory_mib = Some(
+            plan.spec
+                .max_memory_mib
+                .unwrap_or(memory_mib)
+                .max(memory_mib),
+        );
+    }
 
     let spec_path = staging_dir.join("launch-spec.json");
     let spec_json = serde_json::to_vec_pretty(&plan.spec)
@@ -3458,7 +3487,7 @@ fn run_unkernel_backend(
 
     let worker_pid_atomic = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let shared_memory_limit_bytes = Arc::new(std::sync::atomic::AtomicU64::new(
-        u64::from(config.vm.memory_mib) * 1024 * 1024,
+        u64::from(plan.spec.memory_mib) * 1024 * 1024,
     ));
     let runtime_boot_id = retention.record().owner.runtime_boot_id.clone();
     let retention = Arc::new(std::sync::Mutex::new(retention));
@@ -3482,18 +3511,27 @@ fn run_unkernel_backend(
                         None,
                     );
                 }
+                crate::backend::UnkernelShareSpec::Unavailable { .. } => {}
             }
         }
         let storage = fs_inventory.guest_evidence(&plan.bootstrap);
-        let block_mounts =
-            super::storage_observation::managed_block_mounts(&config.vm.disks, &plan.bootstrap);
-        let disk_paths = config
+        let block_mounts = super::storage_observation::managed_block_mounts(
+            &config.vm.disks,
+            &config.vm.bootstrap,
+        );
+        let disk_guest_names = config
             .vm
             .disks
             .iter()
-            .map(|disk| (disk.id.clone(), disk.host.clone()))
+            .zip(
+                plan.spec
+                    .disks
+                    .iter()
+                    .skip(plan.spec.disks.len().saturating_sub(config.vm.disks.len())),
+            )
+            .map(|(disk, spec)| (disk.id.clone(), spec.guest_name.clone()))
             .collect();
-        let runtime_script_root = std::fs::File::open(guest_dir.join("scripts")).ok();
+        let runtime_script_root = std::fs::File::open(&guest_dir).ok();
 
         super::control::UnkernelCaptureAuthority {
             retention: Arc::clone(&retention),
@@ -3502,7 +3540,7 @@ fn run_unkernel_backend(
             runtime_script_root,
             storage,
             block_mounts,
-            disk_paths,
+            disk_guest_names,
             exec_limits: plan.bootstrap.exec_limits,
         }
     };
@@ -3532,27 +3570,99 @@ fn run_unkernel_backend(
                     .filter(|d| !d.readonly)
                     .map(|d| d.guest_name.clone())
             };
+            let disk_guest_name_for = |disk: &crate::vm::DiskMountSpec| -> Option<String> {
+                let target_head = disk
+                    .layers
+                    .last()
+                    .map(|layer| layer.path.as_path())
+                    .unwrap_or(disk.host.as_path());
+                plan.spec
+                    .disks
+                    .iter()
+                    .find(|d| d.path == target_head || d.path == disk.host)
+                    .map(|d| d.guest_name.clone())
+            };
             let owned_mounts = config
                 .vm
                 .disks
                 .iter()
                 .filter(|d| d.lifecycle_owned && !d.readonly)
                 .filter_map(|disk| {
-                    let guest_path = plan
+                    let guest_path = config
+                        .vm
                         .bootstrap
                         .disk_mounts
                         .iter()
                         .find(|m| m.id == disk.id)
                         .map(|m| m.guest_path.clone())?;
-                    let guest_name = plan
-                        .spec
-                        .disks
-                        .iter()
-                        .find(|d| d.path == disk.host)
-                        .map(|d| d.guest_name.clone())?;
+                    let guest_name = disk_guest_name_for(disk)?;
                     Some((guest_path, guest_name))
                 })
                 .collect();
+            let mut owned_volumes = Vec::with_capacity(config.vm.owned_volumes.len());
+            for mount in &config.vm.owned_volumes {
+                let mount_id = microsandbox_types::owned_volume_mount_id(mount.guest());
+                let snapshot_meta = microsandbox_image::snapshot::OwnedMountSnapshot::from_mount(
+                    mount,
+                )
+                .map_err(|err| RuntimeError::Custom(format!("owned volume {mount_id}: {err}")))?;
+                let source = match mount {
+                    microsandbox_types::VolumeMount::Owned {
+                        storage: microsandbox_types::OwnedVolumeStorage::Directory { .. },
+                        ..
+                    } => {
+                        let host_path = plan
+                            .spec
+                            .shares
+                            .iter()
+                            .find_map(|share| match share {
+                                crate::backend::UnkernelShareSpec::Directory {
+                                    tag,
+                                    host_path,
+                                    ..
+                                } if tag == &mount_id => Some(host_path.clone()),
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Custom(format!(
+                                    "owned directory volume {mount_id} has no matching 9P share"
+                                ))
+                            })?;
+                        super::control::UnkernelOwnedVolumeSource::Directory { host_path }
+                    }
+                    microsandbox_types::VolumeMount::Owned {
+                        storage: microsandbox_types::OwnedVolumeStorage::Disk { .. },
+                        ..
+                    } => {
+                        let disk = config
+                            .vm
+                            .disks
+                            .iter()
+                            .find(|d| d.id == mount_id)
+                            .ok_or_else(|| {
+                                RuntimeError::Custom(format!(
+                                    "owned disk volume {mount_id} has no matching disk attachment"
+                                ))
+                            })?;
+                        let guest_name = disk_guest_name_for(disk).ok_or_else(|| {
+                            RuntimeError::Custom(format!(
+                                "owned disk volume {mount_id} has no matching kwblk slot"
+                            ))
+                        })?;
+                        super::control::UnkernelOwnedVolumeSource::Disk {
+                            guest_name,
+                            source_path: disk.host.clone(),
+                            readonly: disk.readonly,
+                        }
+                    }
+                    _ => continue,
+                };
+                owned_volumes.push(super::control::UnkernelOwnedVolume {
+                    mount_id,
+                    mount: snapshot_meta,
+                    source,
+                });
+            }
             let root_launch_base = root_guest_name.as_deref().and_then(|guest_name| {
                 plan.spec
                     .disks
@@ -3569,16 +3679,77 @@ fn run_unkernel_backend(
                 sandboxes_dir: config.sandboxes_dir.clone(),
                 source_name: config.sandbox_name.clone(),
                 runtime_dir: config.runtime_dir.clone(),
+                agent_sock: Some(config.agent_sock_path.clone()),
                 launch_base: root_launch_base,
                 tokio_handle: tokio_rt.handle().clone(),
                 root_guest_name,
                 disks: std::sync::Mutex::new(plan.spec.disks.clone()),
                 owned_mounts,
-                generation: std::sync::atomic::AtomicU64::new(0),
+                owned_volumes,
+                generation: std::sync::atomic::AtomicU64::new(
+                    crate::checkpoint::root_disk_generation(&config.runtime_dir)
+                        .map_err(RuntimeError::Custom)?,
+                ),
             }
         };
 
         let mut branch_resources = Vec::new();
+        let bindings = crate::checkpoint::external_mount_bindings(
+            &config.runtime_dir,
+            &config.vm,
+            &plan.bootstrap,
+        )
+        .map_err(RuntimeError::Custom)?;
+        // Missing exports have no host mount spec or source-local access grant.
+        // Keep their guest topology and the original device IDs even when removing
+        // one backing would otherwise renumber subsequent mounts.
+        let mut external = std::collections::BTreeMap::new();
+        for (id, binding) in bindings {
+            if binding["role"] == "external_bind" {
+                external.insert(binding["guest_tag"].clone(), (id, binding));
+            }
+        }
+        if let Some(restore) = &config.vm.checkpoint_restore {
+            let mut warnings = Vec::new();
+            for saved in &restore.external_mounts {
+                let tag = &saved.mount.tag;
+                if plan.spec.shares.iter().any(|share| {
+                    matches!(share, crate::backend::UnkernelShareSpec::Unavailable { tag: missing } if missing == tag)
+                }) {
+                    warnings.push(ExternalMountWarning {
+                        guest_path: saved.mount.guest_path.clone(),
+                        reason: "no trusted destination mapping is available; filesystem operations return EIO".into(),
+                        stale_inodes: Vec::new(),
+                    });
+                    let guest_mount = serde_json::to_string(&saved.mount)
+                        .map_err(|err| RuntimeError::Custom(err.to_string()))?;
+                    let mut binding = std::collections::BTreeMap::from([
+                        ("role".into(), "external_bind".into()),
+                        ("guest_tag".into(), tag.clone()),
+                        ("guest_mount".into(), guest_mount),
+                        ("unavailable".into(), "true".into()),
+                    ]);
+                    if let Some(filename) = &saved.filename {
+                        binding.insert("filename".into(), filename.clone());
+                    }
+                    external.insert(tag.clone(), (saved.device_id.clone(), binding));
+                } else if let Some((id, _)) = external.get_mut(tag) {
+                    id.clone_from(&saved.device_id);
+                }
+            }
+            crate::checkpoint::publish_mount_warnings(&config.runtime_dir, &warnings)
+                .map_err(RuntimeError::Custom)?;
+        }
+        for (device_id, mut binding) in external.into_values() {
+            binding.insert("device_id".into(), device_id.clone());
+            binding.insert("lifecycle_owned".into(), "false".into());
+            branch_resources.push(microsandbox_image::checkpoint::ResourceDescriptor {
+                id: format!("virtio:26:{device_id}"),
+                kind: "virtiofs".into(),
+                treatment: microsandbox_image::checkpoint::ResourceTreatment::Reconnect,
+                binding,
+            });
+        }
         #[cfg(feature = "net")]
         if let Some(network) = &plan.bootstrap.network {
             let gateway = config
@@ -3609,9 +3780,17 @@ fn run_unkernel_backend(
 
         let control_handler = Arc::new(super::control::UnkernelControlHandler::new(
             config.vm.vcpus,
-            config.vm.max_cpus.max(config.vm.vcpus),
+            config
+                .vm
+                .max_cpus
+                .max(plan.spec.cpus)
+                .max(restored_actual_cpus.unwrap_or(0)),
             config.vm.memory_mib,
-            config.vm.max_memory_mib.max(config.vm.memory_mib),
+            config
+                .vm
+                .max_memory_mib
+                .max(plan.spec.memory_mib)
+                .max(restored_actual_memory_mib.unwrap_or(0)),
             Arc::clone(&shared_memory_limit_bytes),
             runtime_boot_id,
             checkpoints_dir,
@@ -3624,6 +3803,12 @@ fn run_unkernel_backend(
             #[cfg(feature = "net")]
             network_secrets_handle.clone(),
         ));
+        control_handler.set_initial_live_capacity(
+            plan.spec.cpus,
+            restored_actual_cpus,
+            plan.spec.memory_mib,
+            restored_actual_memory_mib,
+        );
         let control_handler_ref = Arc::clone(&control_handler);
         if let Err(error) = super::control::spawn_control_listener_with_handler(
             host_control_sock.clone(),
@@ -3799,12 +3984,21 @@ fn run_unkernel_backend(
     let relay_retention = Arc::clone(&retention);
     let relay_retention_source = config.retention_source.clone();
     let relay_control_handler = Arc::clone(&control_handler);
+    let relay_worker_control_sock = worker_control_sock.clone();
     tokio_rt.spawn(async move {
         let ready = tokio::task::spawn_blocking(move || {
             let mut relay = relay;
             relay.wait_ready()?;
+            if let Some(attempt) = restore_freeze {
+                relay.thaw_reconnected_workload(&attempt)?;
+            }
             if let Some(ready_json) = relay.captured_ready_json() {
                 relay_control_handler.set_captured_agent_ready(ready_json);
+            }
+            // Reconcile actual post-boot / post-restore worker capacity (e.g. when boot
+            // ballooning settled above requested memory) before metrics and ready signaling.
+            if let Ok(state) = UnkernelBackend::request_worker_state(&relay_worker_control_sock) {
+                relay_control_handler.sync_actual_capacity(state.cpus, state.memory_mib);
             }
             relay_ready_flag.store(true, std::sync::atomic::Ordering::Release);
             let mut journal = relay_retention.lock().unwrap_or_else(|e| e.into_inner());
@@ -4036,7 +4230,7 @@ fn run_unkernel_backend(
     }
     let _ = crate::ipc::remove_socket_pair(&config.agent_sock_path);
     let _ = socket_paths.remove_artifacts();
-    let _ = std::fs::remove_dir_all(&staging_dir);
+    drop(staging);
 
     let retention_directory = config
         .runtime_dir
@@ -4057,14 +4251,23 @@ fn run_unkernel_backend(
             .unwrap_or(if exit_handle.was_triggered() { 0 } else { 1 }),
         Err(_) => 1,
     };
-    if !relay_ready.load(std::sync::atomic::Ordering::Acquire) {
-        super::progress::publish_failure(
-            &config.log_dir,
-            &RuntimeError::Custom(format!(
+    let startup_error = if relay_ready.load(std::sync::atomic::Ordering::Acquire) {
+        None
+    } else {
+        let error = match (plan.spec.restore_snapshot.is_some(), exit_code) {
+            (true, UNKERNEL_P9_IDENTITY_ERROR) => RuntimeError::Custom(
+                "cannot restore open 9P file descriptor: file identity changed or missing".into(),
+            ),
+            (true, UNKERNEL_MISSING_SHARE) => RuntimeError::Custom(
+                "cannot reconstruct external mount: the older wasm checkpoint omitted its binding. Capture again with an updated runtime".into(),
+            ),
+            _ => RuntimeError::Custom(format!(
                 "unkernel worker exited before guest became ready (exit code {exit_code})"
             )),
-        );
-    }
+        };
+        super::progress::publish_failure(&config.log_dir, &error);
+        Some(error)
+    };
     let reason_tag = exit_reason.load(std::sync::atomic::Ordering::SeqCst);
     let term_reason = termination_reason(reason_tag, exit_code, false);
 
@@ -4146,9 +4349,9 @@ fn run_unkernel_backend(
         Ok(status) if status.success() || exit_handle.was_triggered() => {
             std::process::exit(0);
         }
-        Ok(status) => Err(RuntimeError::Custom(format!(
-            "unkernel worker exited with status {status}"
-        ))),
+        Ok(status) => Err(startup_error.unwrap_or_else(|| {
+            RuntimeError::Custom(format!("unkernel worker exited with status {status}"))
+        })),
         Err(err) => Err(err),
     }
 }

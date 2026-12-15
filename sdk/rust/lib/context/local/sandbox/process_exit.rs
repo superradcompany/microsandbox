@@ -9,7 +9,10 @@ use std::path::Path;
 //--------------------------------------------------------------------------------------------------
 
 /// Pins the departing runtime, not a shared disk which another sandbox may acquire next.
-pub(super) struct RuntimeExit(OwnedFd);
+pub(super) struct RuntimeExit {
+    fd: OwnedFd,
+    pid: i32,
+}
 
 //--------------------------------------------------------------------------------------------------
 // Methods
@@ -41,7 +44,10 @@ impl RuntimeExit {
         }
         // pidfd_open sets CLOEXEC. Neither this handle nor disk descriptors are retained
         // after the stop future finishes, and observing exit never steals Child's wait status.
-        let process = Self(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        let process = Self {
+            fd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
+            pid,
+        };
         let inherited = format!(
             "/proc/{pid}/fd/{}",
             microsandbox_runtime::vm::LIFECYCLE_LOCK_FD
@@ -86,7 +92,7 @@ impl RuntimeExit {
 
     pub(super) fn has_exited(&self) -> std::io::Result<bool> {
         let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
+            fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -107,10 +113,16 @@ impl RuntimeExit {
     }
 
     pub(super) fn send_signal(&self, signal: libc::c_int) -> std::io::Result<bool> {
+        let kill_pgid = if signal == libc::SIGKILL {
+            let pgid = unsafe { libc::getpgid(self.pid) };
+            (pgid == self.pid).then_some(pgid)
+        } else {
+            None
+        };
         let result = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
@@ -123,6 +135,10 @@ impl RuntimeExit {
             } else {
                 Err(error)
             };
+        }
+        if let Some(pgid) = kill_pgid {
+            // Tear down any suspended helper children in the runtime's own process group.
+            let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
         }
         Ok(true)
     }

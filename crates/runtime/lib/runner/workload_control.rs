@@ -16,7 +16,7 @@ use microsandbox_protocol::core::{
 use microsandbox_protocol::init_observation::InitObservation;
 use microsandbox_protocol::message::{Message, MessageType};
 use microsandbox_protocol::restore_transport::GuestReady;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, Notify, mpsc, oneshot};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -59,6 +59,7 @@ struct State {
 /// Shared by the trusted coordinator and relay, never exposed through the SDK socket.
 pub(crate) struct WorkloadControl {
     state: Mutex<State>,
+    capture_lock: AsyncMutex<()>,
     tx: mpsc::Sender<LifecycleWrite>,
     rx: Mutex<Option<mpsc::Receiver<LifecycleWrite>>>,
     pub(crate) changed: Notify,
@@ -75,6 +76,16 @@ pub(crate) struct InputGate {
 //--------------------------------------------------------------------------------------------------
 
 impl WorkloadControl {
+    pub(crate) fn guest_supports_p9_resume(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready
+            .as_ref()
+            .and_then(|(_, ready)| ready.p9_resume_version)
+            .is_some()
+    }
+
     pub(crate) fn new() -> Arc<Self> {
         let (tx, rx) = mpsc::channel(PRIVATE_QUEUE_CAPACITY);
         Arc::new(Self {
@@ -94,6 +105,7 @@ impl WorkloadControl {
                 pending: Vec::new(),
                 ordinary_writer: None,
             }),
+            capture_lock: AsyncMutex::new(()),
             tx,
             rx: Mutex::new(Some(rx)),
             changed: Notify::new(),
@@ -167,6 +179,15 @@ impl WorkloadControl {
         Ok((version, ready))
     }
 
+    pub(crate) fn boot_protocol_version(&self) -> Option<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .ready
+            .as_ref()
+            .map(|(version, _)| *version)
+    }
+
     /// Boot evidence is needed before the relay starts admitting clients. Unlike capture's
     /// ready(), this does not authorize workload commands or require a running writer.
     pub(crate) fn boot_init(&self) -> Option<InitObservation> {
@@ -193,6 +214,38 @@ impl WorkloadControl {
             control: Arc::clone(self),
             released: AtomicBool::new(false),
         }
+    }
+
+    /// Serialize direct snapshot captures and acquire an exclusive [`InputGate`].
+    ///
+    /// Waits for any earlier direct capture on the same transport to finish, then
+    /// refuses to overlap with an active pause/freeze gate or a fenced/closed transport.
+    pub(crate) async fn lock_exclusive_gate(
+        self: &Arc<Self>,
+    ) -> Result<(AsyncMutexGuard<'_, ()>, InputGate), String> {
+        let guard = self.capture_lock.lock().await;
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err("workload transport closed".into());
+        }
+        if state.fenced {
+            return Err("workload transport is fenced".into());
+        }
+        if state.gates != 0 {
+            return Err("another workload freeze or pause is already in progress".into());
+        }
+        state.primary_parked = false;
+        state.bulk_parked = !state.dual_port;
+        state.gates = 1;
+        drop(state);
+        self.changed.notify_waiters();
+        Ok((
+            guard,
+            InputGate {
+                control: Arc::clone(self),
+                released: AtomicBool::new(false),
+            },
+        ))
     }
 
     pub(crate) fn fence(&self) {
@@ -375,11 +428,11 @@ impl WorkloadControl {
         }
     }
 
-    pub(crate) async fn request(
+    pub(crate) fn enqueue_request(
         &self,
         mut message: Message,
         attempt: &str,
-    ) -> Result<Message, String> {
+    ) -> Result<oneshot::Receiver<Result<Message, String>>, String> {
         if !matches!(
             message.t,
             MessageType::WorkloadFreeze | MessageType::WorkloadThaw
@@ -414,6 +467,11 @@ impl WorkloadControl {
                 reply: tx,
             });
         }
+        Ok(rx)
+    }
+
+    pub(crate) async fn request(&self, message: Message, attempt: &str) -> Result<Message, String> {
+        let rx = self.enqueue_request(message, attempt)?;
         rx.await
             .map_err(|_| "workload reply channel closed".to_string())?
     }
@@ -553,6 +611,7 @@ mod tests {
                 applied_security_profile: None,
                 restore_tcp_reset_version: None,
                 freeze_resources_version: None,
+                p9_resume_version: None,
                 public: Ready::default(),
                 init_observation: Some(InitObservation::Builtin),
             },
@@ -739,5 +798,64 @@ mod tests {
                 .update_credit(WorkloadTransportCredit::default())
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn exclusive_gate_serializes_captures_and_rejects_overlap_or_fence() {
+        let control = transport();
+
+        // Active external gate (e.g. resident pause) rejects exclusive capture.
+        let external = control.gate();
+        assert!(
+            control
+                .lock_exclusive_gate()
+                .await
+                .err()
+                .is_some_and(|err| err.contains("already in progress"))
+        );
+        external.release();
+
+        // Concurrent exclusive captures serialize cleanly once the first releases.
+        let (guard1, gate1) = control.lock_exclusive_gate().await.unwrap();
+        let control2 = Arc::clone(&control);
+        let waiter = tokio::spawn(async move {
+            let (guard2, gate2) = control2.lock_exclusive_gate().await.unwrap();
+            gate2.release();
+            drop(guard2);
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        gate1.release();
+        drop(guard1);
+        waiter.await.unwrap();
+        assert!(!control.gated());
+
+        // Dropping an unreleased gate fences the transport for subsequent captures.
+        let (guard3, gate3) = control.lock_exclusive_gate().await.unwrap();
+        drop(gate3);
+        drop(guard3);
+        assert!(
+            control
+                .lock_exclusive_gate()
+                .await
+                .err()
+                .is_some_and(|err| err.contains("fenced"))
+        );
+    }
+
+    #[test]
+    fn enqueue_request_rejects_oversized_frame_before_sending() {
+        let control = transport();
+        let mut writes = control.start();
+        let oversized = WorkloadFreeze {
+            external_mount_tags: vec!["x".repeat(4 * 1024 * 1024)],
+            attempt_id: "oversized".into(),
+            host_input: WorkloadTransportPosition::default(),
+        };
+        let message = Message::with_payload(MessageType::WorkloadFreeze, 0, &oversized).unwrap();
+        assert!(control.enqueue_request(message, "oversized").is_err());
+        assert!(writes.try_recv().is_err());
+        assert!(control.state.lock().unwrap().pending.is_empty());
     }
 }
