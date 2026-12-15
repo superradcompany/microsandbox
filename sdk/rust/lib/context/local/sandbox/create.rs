@@ -1706,15 +1706,16 @@ impl LocalContext {
         // Even detached launches remain creator-owned until catalog publication and validation
         // finish. Cancellation or failure before that boundary must terminate this exact child.
         let process = startup_process.into_handle();
-        let cleanup = Some(process.cleanup_control());
-        let handle = Some(Arc::new(Mutex::new(process)));
+        let cleanup = process.cleanup_control();
+        let handle = Arc::new(Mutex::new(process));
+        cleanup.observe_retained(&handle);
 
         Ok((
             crate::context::SandboxLocalState {
                 db_id: sandbox_id,
                 run_id: Some(run.id),
-                handle,
-                cleanup,
+                handle: Some(handle),
+                cleanup: Some(cleanup),
                 owned_run_id: Some(run.id),
                 client: Arc::new(client),
             },
@@ -3664,10 +3665,10 @@ esac
         } else {
             None
         };
-        let child = tokio::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let child = crate::runtime::child_process::spawn_kill_on_drop(
+            tokio::process::Command::new("/bin/sleep").arg("30"),
+        )
+        .unwrap();
         let mut owner = StartupProcess::new(ProcessHandle::new(
             child.id().unwrap(),
             "slow-restore".into(),
