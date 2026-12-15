@@ -950,6 +950,57 @@ Write `data` at `offset`. Every write is positional and does not move a shared f
 
 `error`
 
+#### <span className="msb-recv">handle.</span><span className="msb-hn">ReadDir()</span>
+
+```go
+ReadDir(ctx context.Context, limit *uint32)
+```
+
+<Accordion title="Example">
+
+```go
+for {
+    entries, err := handle.ReadDir(ctx, nil)
+    if err != nil {
+        return err
+    }
+    if len(entries) == 0 {
+        break
+    }
+    for _, entry := range entries {
+        fmt.Println(entry.Path)
+    }
+}
+```
+
+</Accordion>
+
+Read the next batch of entries from an open directory handle. Each call advances the handle's directory cursor, so call it repeatedly until it returns an empty slice; concatenating the batches yields every entry exactly once. The handle must come from [`OpenDir`](#fs-opendir): a file handle surfaces the guest error.
+
+A nil `limit` uses the guest default batch size. A non-nil `limit`, including zero, is passed through unchanged; the guest decides how a zero limit is handled. After `Close`, returns `ErrInvalidHandle`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the batch read.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>limit</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Maximum entries to return; nil uses the guest default.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">[]FsEntry</span></div>
+    <div className="msb-param-desc">Next batch of entries; empty means no more entries.</div>
+  </div>
+</div>
+
 #### <span className="msb-recv">handle.</span><span className="msb-hn">ReadStreamAt()</span>
 
 ```go
