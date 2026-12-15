@@ -36,6 +36,12 @@ type FsOpenOptions struct {
 // Sandbox Go object is closed. Close it explicitly when done: there is no
 // finalizer, a second Close is a no-op, and any operation after Close
 // returns ErrInvalidHandle.
+//
+// Operations on one handle do not queue: an overlapping call returns an error
+// that reports the handle as busy, so serialize calls per handle.
+//
+// The zero value behaves as an already-closed handle: Close is a no-op and
+// every operation returns ErrInvalidHandle.
 type FsHandle struct {
 	inner *ffi.FsHandleHandle
 	path  string
@@ -80,18 +86,21 @@ func (fs *SandboxFSOps) OpenDir(ctx context.Context, path string) (*FsHandle, er
 
 // Close releases the handle. A second Close is a no-op. The handle is
 // marked closed even when the guest close fails, because the native side
-// consumes it either way.
+// consumes it either way. Close is not cancellable and waits for the guest
+// close, matching FsReadStream.Close. A nil or zero-value handle owns
+// nothing, so closing it is a no-op too.
 func (h *FsHandle) Close() error {
-	if h.closed.Swap(true) {
+	if h == nil || h.inner == nil || h.closed.Swap(true) {
 		return nil
 	}
 	return wrapFFI(h.inner.Close())
 }
 
 // Stat returns metadata for the open entry. FsStat.Path is the path used to
-// open the handle. After Close, Stat returns ErrInvalidHandle.
+// open the handle. After Close, Stat returns ErrInvalidHandle. A nil or
+// zero-value handle is invalid in the same way.
 func (h *FsHandle) Stat(ctx context.Context) (*FsStat, error) {
-	if h.closed.Load() {
+	if h == nil || h.inner == nil || h.closed.Load() {
 		return nil, &Error{Kind: ErrInvalidHandle, Message: "filesystem handle already closed"}
 	}
 	raw, err := h.inner.Stat(ctx)
