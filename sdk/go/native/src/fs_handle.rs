@@ -1,0 +1,425 @@
+//! Registry and entry points for owned guest filesystem handles.
+//!
+//! Opening a guest file or directory produces a Rust `FsHandle` owned by a
+//! dedicated registry behind a `u64` id, in a namespace separate from
+//! sandbox, exec, and stream handles. The Rust handle is not cloneable, so
+//! each slot wraps it in `Mutex<Option<..>>`: operations borrow it through
+//! `with_fs_handle` while close takes it out and removes the slot.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    os::raw::{c_char, c_uchar},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use microsandbox::sandbox::fs::{FsHandle, FsOpenOptions};
+
+use crate::{
+    FfiError, Handle, cancel_unregister, cstr, err_ptr, fs_metadata::fs_metadata_json, get,
+    lookup_cancel_token, rt, run, run_c, run_cancellable, write_output,
+};
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Next id in the fs-handle namespace. Ids start at 1 because the Go side
+/// treats a zero handle as "unset".
+static NEXT_FS_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+//--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// One registry slot. The `Option` empties when a close takes the handle out;
+/// `FsHandle` is not cloneable, so the slot owns the only copy.
+type FsHandleEntry = Arc<Mutex<Option<FsHandle>>>;
+
+/// File-open options decoded from `msb_fs_open_file`'s `opts_json` payload.
+///
+/// Mirrors the protocol `FsOpenOptions` with snake_case keys. Unknown keys are
+/// rejected so a newer Go SDK fails loudly instead of silently dropping a
+/// requested option here.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoFsOpenOptions {
+    /// Open for reading.
+    #[serde(default)]
+    read: bool,
+
+    /// Open for writing.
+    #[serde(default)]
+    write: bool,
+
+    /// Position writes at the end of the file.
+    #[serde(default)]
+    append: bool,
+
+    /// Create the file when it is missing.
+    #[serde(default)]
+    create: bool,
+
+    /// Truncate the file after opening.
+    #[serde(default)]
+    truncate: bool,
+
+    /// Create a new file; fail when it already exists.
+    #[serde(default)]
+    create_new: bool,
+
+    /// Permission bits to apply when the file is created.
+    mode: Option<u32>,
+
+    /// Guest `user[:group]` to open as; `None` uses root.
+    user: Option<String>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl From<GoFsOpenOptions> for FsOpenOptions {
+    fn from(opts: GoFsOpenOptions) -> Self {
+        Self {
+            read: opts.read,
+            write: opts.write,
+            append: opts.append,
+            create: opts.create,
+            truncate: opts.truncate,
+            create_new: opts.create_new,
+            mode: opts.mode,
+            user: opts.user,
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// The registry mapping fs-handle ids to their slots.
+fn fs_handle_registry() -> &'static RwLock<HashMap<Handle, FsHandleEntry>> {
+    static REG: OnceLock<RwLock<HashMap<Handle, FsHandleEntry>>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Store an opened handle and return its new registry id.
+fn register_fs_handle(handle: FsHandle) -> Result<Handle, FfiError> {
+    let h = NEXT_FS_HANDLE.fetch_add(1, Ordering::Relaxed);
+    fs_handle_registry()
+        .write()
+        .map_err(|_| FfiError::internal("fs_handle registry lock poisoned"))?
+        .insert(h, Arc::new(Mutex::new(Some(handle))));
+    Ok(h)
+}
+
+/// Clone the registry entry for `handle`, or report an invalid handle.
+///
+/// The slot itself may already be empty (closed concurrently); callers that
+/// need a live handle must check it through [`with_fs_handle`].
+fn get_fs_handle(handle: Handle) -> Result<FsHandleEntry, FfiError> {
+    fs_handle_registry()
+        .read()
+        .map_err(|_| FfiError::internal("fs_handle registry lock poisoned"))?
+        .get(&handle)
+        .cloned()
+        .ok_or_else(|| FfiError::invalid_handle(handle))
+}
+
+/// Remove a handle's registry entry and take the handle out of its slot.
+///
+/// Returns `Ok(None)` for an already-emptied slot (a concurrent close won the
+/// race) and an invalid-handle error for an unregistered id.
+fn take_fs_handle(handle: Handle) -> Result<Option<FsHandle>, FfiError> {
+    let entry = get_fs_handle(handle)?;
+    let taken = {
+        let mut slot = lock_fs_slot(&entry)?;
+        slot.take()
+    };
+    fs_handle_registry()
+        .write()
+        .map_err(|_| FfiError::internal("fs_handle registry lock poisoned"))?
+        .remove(&handle);
+    Ok(taken)
+}
+
+/// Lock a registry slot without waiting.
+///
+/// A lock held by another FFI call maps to an internal "busy" error so one
+/// handle can never block an unrelated thread indefinitely.
+fn lock_fs_slot(entry: &FsHandleEntry) -> Result<MutexGuard<'_, Option<FsHandle>>, FfiError> {
+    entry
+        .try_lock()
+        .map_err(|_| FfiError::internal("fs handle busy"))
+}
+
+/// Run one cancellable operation against a borrowed registry handle.
+///
+/// `run_c` needs owned, `Send` futures, which a borrowed handle cannot
+/// provide: its future borrows the slot's guard. This helper is the borrowed
+/// path instead: look up the cancel token, fetch and lock the slot (busy ->
+/// internal error), reject an emptied slot as an invalid handle, then block on
+/// the caller's future. The caller owns `cancel_unregister` for the allocated
+/// cancel id, matching the other manual blocking-call entry points.
+fn with_fs_handle<T>(
+    cancel_id: u64,
+    id: Handle,
+    f: impl FnOnce(&FsHandle) -> Pin<Box<dyn Future<Output = Result<T, FfiError>> + '_>>,
+) -> Result<T, FfiError> {
+    let token = lookup_cancel_token(cancel_id)?;
+    let entry = get_fs_handle(id)?;
+    let slot = lock_fs_slot(&entry)?;
+    let handle = slot.as_ref().ok_or_else(|| FfiError::invalid_handle(id))?;
+    rt().block_on(run_cancellable(token, f(handle)))
+}
+
+/// Decode `msb_fs_open_file`'s options payload.
+///
+/// A null pointer means the all-unset default; malformed JSON and unknown keys
+/// are invalid-argument errors rather than silently dropped options.
+fn decode_open_options(opts_json: *const c_char) -> Result<GoFsOpenOptions, FfiError> {
+    if opts_json.is_null() {
+        return Ok(GoFsOpenOptions::default());
+    }
+    let raw = unsafe { cstr(opts_json) }?;
+    serde_json::from_str(&raw)
+        .map_err(|e| FfiError::invalid_argument(format!("invalid fs open options JSON: {e}")))
+}
+
+/// Open a guest file and register an owned handle for it.
+///
+/// `opts_json` decodes the open options; a null pointer takes the all-unset
+/// default. Success writes `{"handle":<u64>}`. The caller must eventually
+/// release the returned id with `msb_fs_handle_close`. Local-owned sandboxes
+/// only: the core rejects other backends with an unsupported-operation error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_open_file(
+    cancel_id: u64,
+    handle: Handle,
+    path: *const c_char,
+    opts_json: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    run_c(cancel_id, buf, buf_len, || {
+        let sb = get(handle)?;
+        let path = unsafe { cstr(path) }?;
+        let opts = decode_open_options(opts_json)?;
+        Ok(Box::pin(async move {
+            let opened = sb
+                .fs()
+                .open_file(&path, opts.into())
+                .await
+                .map_err(FfiError::from)?;
+            let registered = register_fs_handle(opened)?;
+            Ok(format!(r#"{{"handle":{registered}}}"#))
+        }))
+    })
+}
+
+/// Open a guest directory and register an owned handle for it.
+///
+/// Success writes `{"handle":<u64>}`. The caller must eventually release the
+/// returned id with `msb_fs_handle_close`. Local-owned sandboxes only: the
+/// core rejects other backends with an unsupported-operation error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_open_dir(
+    cancel_id: u64,
+    handle: Handle,
+    path: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    run_c(cancel_id, buf, buf_len, || {
+        let sb = get(handle)?;
+        let path = unsafe { cstr(path) }?;
+        Ok(Box::pin(async move {
+            let opened = sb.fs().open_dir(&path).await.map_err(FfiError::from)?;
+            let registered = register_fs_handle(opened)?;
+            Ok(format!(r#"{{"handle":{registered}}}"#))
+        }))
+    })
+}
+
+/// Close an owned filesystem handle. Synchronous, not cancellable.
+///
+/// The registry entry is removed even when the guest close fails, so the id
+/// is invalid afterwards either way. An emptied slot (a concurrent close took
+/// the handle first) reports success without contacting the guest. Success
+/// writes `{"ok":true}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_handle_close(
+    fs_handle: Handle,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    run(buf, buf_len, || {
+        if let Some(handle) = take_fs_handle(fs_handle)? {
+            rt().block_on(handle.close()).map_err(FfiError::from)?;
+        }
+        Ok(r#"{"ok":true}"#.into())
+    })
+}
+
+/// Stat the open entry of an owned filesystem handle.
+///
+/// Success writes the same metadata JSON as `msb_fs_stat`. The handle stays
+/// registered.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_fs_handle_stat(
+    cancel_id: u64,
+    fs_handle: Handle,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    let result: Result<(), FfiError> = (|| {
+        let json = with_fs_handle(cancel_id, fs_handle, |handle| {
+            Box::pin(async move {
+                let meta = handle.stat().await.map_err(FfiError::from)?;
+                Ok(fs_metadata_json(&meta).to_string())
+            })
+        })?;
+        write_output(buf, buf_len, &json)
+    })();
+    cancel_unregister(cancel_id);
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => err_ptr(e),
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use crate::error_kind;
+
+    use super::*;
+
+    /// `Result::unwrap` needs `FfiError: Debug`, which the FFI error does not
+    /// implement. Unwrap the success while printing only its message.
+    fn expect_ok<T>(result: Result<T, FfiError>) -> T {
+        result.unwrap_or_else(|error| panic!("{}", error.message))
+    }
+
+    /// `Result::unwrap_err` needs `T: Debug`, which cannot hold for registry
+    /// entries or slot guards holding a non-`Debug` `FsHandle`. Unwrap the
+    /// error without formatting the success value.
+    fn expect_error<T>(result: Result<T, FfiError>) -> FfiError {
+        let Err(error) = result else {
+            panic!("expected an error, found success");
+        };
+        error
+    }
+
+    #[test]
+    fn open_options_decode_every_flag_and_optional_field() {
+        let opts: GoFsOpenOptions = serde_json::from_str(
+            r#"{"read":true,"write":true,"append":true,"create":true,"truncate":true,"create_new":true,"mode":420,"user":"1000:1000"}"#,
+        )
+        .unwrap();
+        let core: FsOpenOptions = opts.into();
+        assert!(
+            core.read
+                && core.write
+                && core.append
+                && core.create
+                && core.truncate
+                && core.create_new
+        );
+        assert_eq!(core.mode, Some(420));
+        assert_eq!(core.user.as_deref(), Some("1000:1000"));
+    }
+
+    #[test]
+    fn open_options_default_and_unknown_field_behavior() {
+        let opts: GoFsOpenOptions = serde_json::from_str("{}").unwrap();
+        let core: FsOpenOptions = opts.into();
+        assert!(!core.read && !core.write && core.mode.is_none() && core.user.is_none());
+        assert!(serde_json::from_str::<GoFsOpenOptions>(r#"{"nope":true}"#).is_err());
+    }
+
+    #[test]
+    fn open_options_null_pointer_decodes_to_the_all_unset_default() {
+        let opts = expect_ok(decode_open_options(std::ptr::null()));
+        let core: FsOpenOptions = opts.into();
+        assert!(
+            !core.read
+                && !core.write
+                && !core.append
+                && !core.create
+                && !core.truncate
+                && !core.create_new
+        );
+        assert!(core.mode.is_none());
+        assert!(core.user.is_none());
+    }
+
+    #[test]
+    fn open_options_invalid_json_is_an_invalid_argument_error() {
+        let bad = std::ffi::CString::new("not json").unwrap();
+        assert_eq!(
+            expect_error(decode_open_options(bad.as_ptr())).kind,
+            error_kind::INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
+    fn stale_and_closed_registry_slots_are_invalid_handles() {
+        assert_eq!(
+            expect_error(get_fs_handle(9_999_999)).kind,
+            error_kind::INVALID_HANDLE
+        );
+        fs_handle_registry()
+            .write()
+            .unwrap()
+            .insert(4242, Arc::new(Mutex::new(None)));
+        let entry = expect_ok(get_fs_handle(4242));
+        assert!(entry.try_lock().unwrap().is_none());
+        assert!(expect_ok(take_fs_handle(4242)).is_none());
+        assert!(get_fs_handle(4242).is_err());
+    }
+
+    #[test]
+    fn taking_an_unknown_handle_is_an_invalid_handle_error() {
+        assert_eq!(
+            expect_error(take_fs_handle(9_999_998)).kind,
+            error_kind::INVALID_HANDLE
+        );
+    }
+
+    #[test]
+    fn operations_on_an_emptied_slot_report_invalid_handle() {
+        fs_handle_registry()
+            .write()
+            .unwrap()
+            .insert(4243, Arc::new(Mutex::new(None)));
+        let cancel = unsafe { crate::msb_cancel_alloc() };
+        let error = expect_error(with_fs_handle::<()>(cancel, 4243, |handle| {
+            Box::pin(async move {
+                let _ = handle;
+                Ok(())
+            })
+        }));
+        crate::cancel_unregister(cancel);
+        assert_eq!(error.kind, error_kind::INVALID_HANDLE);
+        assert!(expect_ok(take_fs_handle(4243)).is_none());
+    }
+
+    #[test]
+    fn a_held_slot_reports_busy_instead_of_waiting() {
+        let entry = Arc::new(Mutex::new(None));
+        let _held = entry.lock().unwrap();
+        assert_eq!(
+            expect_error(lock_fs_slot(&entry)).kind,
+            error_kind::INTERNAL
+        );
+    }
+}
