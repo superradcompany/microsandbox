@@ -51,6 +51,12 @@ pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
     true
 }
 
+/// Capability marker for owned filesystem handles in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_handles() -> bool {
+    true
+}
+
 /// Advertise enforcement of the snapshot import byte limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_snapshot_import_budget() {}

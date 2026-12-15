@@ -1095,6 +1095,11 @@ bool msb_supports_exec_rlimits(void);
 bool msb_supports_sandbox_rlimits(void);
 
 /**
+ * Capability marker for owned filesystem handles in the Go bindings.
+ */
+bool msb_supports_fs_handles(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
@@ -1150,6 +1155,55 @@ char *msb_execution_result(uint64_t cancel_id,
                            const char *options,
                            unsigned char **out_ptr,
                            uintptr_t *out_len);
+
+/**
+ * Open a guest file and register an owned handle for it.
+ *
+ * `opts_json` decodes the open options; a null pointer takes the all-unset
+ * default. Success writes `{"handle":<u64>}`. The caller must eventually
+ * release the returned id with `msb_fs_handle_close`. Local-owned sandboxes
+ * only: the core rejects other backends with an unsupported-operation error.
+ */
+char *msb_fs_open_file(uint64_t cancel_id,
+                       Handle handle,
+                       const char *path,
+                       const char *opts_json,
+                       unsigned char *buf,
+                       uintptr_t buf_len);
+
+/**
+ * Open a guest directory and register an owned handle for it.
+ *
+ * Success writes `{"handle":<u64>}`. The caller must eventually release the
+ * returned id with `msb_fs_handle_close`. Local-owned sandboxes only: the
+ * core rejects other backends with an unsupported-operation error.
+ */
+char *msb_fs_open_dir(uint64_t cancel_id,
+                      Handle handle,
+                      const char *path,
+                      unsigned char *buf,
+                      uintptr_t buf_len);
+
+/**
+ * Close an owned filesystem handle. Synchronous, not cancellable.
+ *
+ * The registry entry is removed even when the guest close fails, so the id
+ * is invalid afterwards either way. An emptied slot (a concurrent close took
+ * the handle first) reports success without contacting the guest. Success
+ * writes `{"ok":true}`.
+ */
+char *msb_fs_handle_close(Handle fs_handle, unsigned char *buf, uintptr_t buf_len);
+
+/**
+ * Stat the open entry of an owned filesystem handle.
+ *
+ * Success writes the same metadata JSON as `msb_fs_stat`. The handle stays
+ * registered.
+ */
+char *msb_fs_handle_stat(uint64_t cancel_id,
+                         Handle fs_handle,
+                         unsigned char *buf,
+                         uintptr_t buf_len);
 
 /**
  * List a guest directory and transfer an exact-size JSON response.
