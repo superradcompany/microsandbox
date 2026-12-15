@@ -19,7 +19,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--old-binary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--image", default="mirror.gcr.io/library/alpine:3.20")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/alpine:3.20")
     parser.add_argument("--disk-only", action="store_true", help="Exercise cold restores on hosts whose firmware cannot capture execution")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)

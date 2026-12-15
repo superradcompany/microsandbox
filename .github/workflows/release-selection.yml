@@ -43,6 +43,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./scripts/ci/test-install-selection.ps1
+      - name: Install ACL test tools
+        if: runner.os == 'Linux'
+        run: scripts/ci/install-apt-packages.sh acl
       - name: Test Unix installer and release selection
         if: runner.os != 'Windows'
         run: |
@@ -82,7 +85,7 @@ jobs:
         shell: bash
         run: >-
           python scripts/ci/test-live-release-install.py
-          --shell ${{ matrix.shell }} ${{ matrix.packages }}
+          --shell ${{ matrix.shell }} ${{ matrix.packages }} --skip-npm-latest
           --report "$RUNNER_TEMP/live-install/pr.json"
       # This audit intentionally does not gate PR code: deployment can lag it.
       # Keep failures visible in the step and report instead of treating the

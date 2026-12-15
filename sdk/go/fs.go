@@ -16,19 +16,60 @@ type SandboxFSOps struct {
 
 // FsEntry is a single directory listing entry.
 type FsEntry struct {
-	Path string
-	Kind FsEntryKind
-	Size int64
-	Mode uint32
+	Path       string
+	Kind       FsEntryKind
+	Size       int64
+	Mode       uint32
+	UID        uint32
+	GID        uint32
+	AccessTime time.Time // zero-valued if the guest did not report a timestamp
+	ModTime    time.Time // zero-valued if the guest did not report a timestamp
 }
 
 // FsStat is file metadata.
 type FsStat struct {
-	Path    string
-	Size    int64
-	Mode    uint32
-	ModTime time.Time // zero-valued if the guest did not report a timestamp
-	IsDir   bool
+	Path       string
+	Kind       FsEntryKind
+	Size       int64
+	Mode       uint32
+	UID        uint32
+	GID        uint32
+	Readonly   bool
+	AccessTime time.Time // zero-valued if the guest did not report a timestamp
+	ModTime    time.Time // zero-valued if the guest did not report a timestamp
+	CreateTime time.Time // zero-valued if the guest did not report a timestamp
+	IsDir      bool
+}
+
+// fsEntryFromFFI maps one raw listing entry into the public FsEntry type.
+func fsEntryFromFFI(raw ffi.FsEntry) FsEntry {
+	return FsEntry{
+		Path:       raw.Path,
+		Kind:       FsEntryKind(raw.Kind),
+		Size:       raw.Size,
+		Mode:       raw.Mode,
+		UID:        raw.UID,
+		GID:        raw.GID,
+		AccessTime: raw.AccessTime(),
+		ModTime:    raw.ModTime(),
+	}
+}
+
+// fsStatFromFFI maps raw stat metadata into the public FsStat type for path.
+func fsStatFromFFI(path string, raw *ffi.FsStat) *FsStat {
+	return &FsStat{
+		Path:       path,
+		Kind:       FsEntryKind(raw.Kind),
+		Size:       raw.Size,
+		Mode:       raw.Mode,
+		UID:        raw.UID,
+		GID:        raw.GID,
+		Readonly:   raw.Readonly,
+		AccessTime: raw.AccessTime(),
+		ModTime:    raw.ModTime(),
+		CreateTime: raw.CreatedTime(),
+		IsDir:      raw.Kind == string(FsEntryKindDirectory),
+	}
 }
 
 // Read reads the contents of a file from the sandbox.
@@ -91,7 +132,7 @@ func (fs *SandboxFSOps) List(ctx context.Context, path string) ([]FsEntry, error
 	}
 	entries := make([]FsEntry, len(raw))
 	for i, e := range raw {
-		entries[i] = FsEntry{Path: e.Path, Kind: FsEntryKind(e.Kind), Size: e.Size, Mode: e.Mode}
+		entries[i] = fsEntryFromFFI(e)
 	}
 	return entries, nil
 }
@@ -102,13 +143,7 @@ func (fs *SandboxFSOps) Stat(ctx context.Context, path string) (*FsStat, error) 
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
-	return &FsStat{
-		Path:    path,
-		Size:    raw.Size,
-		Mode:    raw.Mode,
-		ModTime: raw.ModTime(),
-		IsDir:   raw.IsDir(),
-	}, nil
+	return fsStatFromFFI(path, raw), nil
 }
 
 // CopyFromHost copies a host file into the sandbox.

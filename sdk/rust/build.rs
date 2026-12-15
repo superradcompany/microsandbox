@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(all(feature = "download-binaries", unix))]
 use microsandbox_utils::LIBKRUNFW_ABI;
 #[cfg(feature = "download-binaries")]
-use microsandbox_utils::{PREBUILT_VERSION, bundle_download_url, http_client, resolve_home};
+use microsandbox_utils::{PREBUILT_VERSION, bundle_download_url, resolve_home};
 #[cfg(any(feature = "download-binaries", feature = "embed-binaries"))]
 use microsandbox_utils::{libkrunfw_filename, msb_binary_filename};
 
@@ -14,12 +14,25 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MSB_HOME");
     println!("cargo:rerun-if-env-changed=MSB_EMBED_ARTIFACTS_DIR");
     println!("cargo:rerun-if-env-changed=MSB_EMBED_RUNTIME_BUNDLE_PATH");
+    println!("cargo:rerun-if-env-changed=MSB_SKIP_BUILD_TIME_RUNTIME_INSTALL");
 
     #[cfg(feature = "download-binaries")]
-    install_runtime_at_build_time();
+    if !skip_build_time_runtime_install() {
+        install_runtime_at_build_time();
+    }
 
     #[cfg(feature = "embed-binaries")]
     stage_embedded_runtime();
+}
+
+#[cfg(feature = "download-binaries")]
+fn skip_build_time_runtime_install() -> bool {
+    matches!(
+        std::env::var("MSB_SKIP_BUILD_TIME_RUNTIME_INSTALL")
+            .ok()
+            .as_deref(),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
 }
 
 #[cfg(feature = "download-binaries")]
@@ -183,6 +196,18 @@ fn pair_exists(directory: &Path) -> bool {
 }
 
 #[cfg(feature = "download-binaries")]
+fn build_http_client() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .new_agent()
+}
+
+#[cfg(feature = "download-binaries")]
 fn download_release_archive() -> Vec<u8> {
     use std::io::Read as _;
 
@@ -196,7 +221,7 @@ fn download_release_archive() -> Vec<u8> {
     // are the source of truth for selecting the distributable runtime bundle.
     let url = bundle_download_url(PREBUILT_VERSION, &target_arch(), &target_os());
     println!("cargo:warning=downloading microsandbox runtime v{PREBUILT_VERSION} from {url}");
-    let response = http_client()
+    let response = build_http_client()
         .get(&url)
         .call()
         .unwrap_or_else(|error| panic!("failed to download {url}: {error}"));

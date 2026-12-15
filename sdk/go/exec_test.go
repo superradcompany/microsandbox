@@ -1,6 +1,10 @@
 package microsandbox
 
-import "testing"
+import (
+	"context"
+	"math"
+	"testing"
+)
 
 func newOutput(stdout, stderr string, code int) *ExecOutput {
 	return &ExecOutput{
@@ -106,5 +110,76 @@ func TestExecEventFields(t *testing.T) {
 	done := ExecEvent{Kind: ExecEventDone}
 	if done.Kind != ExecEventDone {
 		t.Errorf("Kind: got %d, want ExecEventDone", done.Kind)
+	}
+}
+
+func TestCollectedExecutionRejectsStdinBeforeDispatch(t *testing.T) {
+	sb := &Sandbox{}
+	ctx := context.Background()
+	for name, run := range map[string]func() (*ExecOutput, error){
+		"exec":    func() (*ExecOutput, error) { return sb.Exec(ctx, "cat", nil, WithExecStdinPipe()) },
+		"shell":   func() (*ExecOutput, error) { return sb.Shell(ctx, "cat", WithExecStdinPipe()) },
+		"default": func() (*ExecOutput, error) { return sb.ExecDefault(ctx, WithExecStdinPipe()) },
+	} {
+		if _, err := run(); !IsKind(err, ErrInvalidConfig) {
+			t.Errorf("%s: expected invalid config, got %v", name, err)
+		}
+	}
+}
+
+func TestMaxExecTimeoutRoundsUpWithoutOverflow(t *testing.T) {
+	if got := timeoutSecsCeil(math.MaxInt64); got != 9223372037 {
+		t.Fatalf("maximum duration rounded to %d seconds", got)
+	}
+}
+
+func TestCollectedExecRejectsPipeAndBytes(t *testing.T) {
+	_, err := execOptionsToFFI(ExecConfig{StdinPipe: true, StdinBytes: []byte("x")})
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestExecStdinOptionsLastWins(t *testing.T) {
+	var config ExecConfig
+	WithExecStdinBytes([]byte("first"))(&config)
+	WithExecStdinPipe()(&config)
+	if config.StdinBytes != nil || !config.StdinPipe {
+		t.Fatalf("pipe did not win: %#v", config)
+	}
+
+	WithExecStdinBytes([]byte("last"))(&config)
+	opts, err := execOptionsToFFI(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.StdinB64 == nil || *opts.StdinB64 != "bGFzdA==" || opts.StdinPipe {
+		t.Fatalf("bytes did not win: %#v", opts)
+	}
+}
+
+func TestExecOptionsToFFIValidatesAndNormalizesRlimits(t *testing.T) {
+	opts, err := execOptionsToFFI(ExecConfig{
+		Rlimits: []Rlimit{{Resource: "Nofile", Soft: 64, Hard: 128}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opts.Rlimits) != 1 || opts.Rlimits[0].Resource != "nofile" {
+		t.Fatalf("rlimits = %#v", opts.Rlimits)
+	}
+
+	_, err = execOptionsToFFI(ExecConfig{
+		Rlimits: []Rlimit{{Resource: "bogus", Soft: 1, Hard: 2}},
+	})
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("unknown resource err = %v, want ErrInvalidConfig", err)
+	}
+
+	_, err = execOptionsToFFI(ExecConfig{
+		Rlimits: []Rlimit{{Resource: RlimitNofile, Soft: 2, Hard: 1}},
+	})
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("inverted range err = %v, want ErrInvalidConfig", err)
 	}
 }

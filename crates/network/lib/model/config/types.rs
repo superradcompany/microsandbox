@@ -12,7 +12,7 @@ use microsandbox_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::dns::Nameserver;
+use crate::dns::{Nameserver, ParseNameserverError};
 use crate::policy::NetworkPolicy;
 use crate::proxy::{OutboundProxy, ResolvedOutboundProxy};
 use crate::secrets::config::SecretsConfig;
@@ -108,6 +108,12 @@ pub struct NetworkConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_accept_queue_size: Option<TcpAcceptQueueSize>,
 
+    /// Enable Nagle batching on guest-facing TCP relays.
+    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    // Omitted when unset so launches that do not ask for it stay byte-identical for older runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_nagle: Option<bool>,
+
     /// Egress and ingress rate limits. `None` means unlimited in both directions.
     #[serde(default)]
     pub rate_limiter: Option<NetworkRateLimiterConfig>,
@@ -135,6 +141,14 @@ pub struct NetworkConfig {
     /// relays non-DNS UDP; SOCKS4 and HTTP CONNECT block it.
     #[serde(default)]
     pub outbound_proxy: Option<OutboundProxy>,
+}
+
+/// Operator-owned settings enforced for multi-tenant sandboxes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiTenantConfig {
+    /// Upstream resolver IPs queried on port 53. Omission uses the public defaults.
+    pub nameservers: Option<Vec<IpAddr>>,
 }
 
 /// Network configuration whose runtime-only values have been resolved.
@@ -236,6 +250,22 @@ pub enum PortProtocol {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl DnsConfig {
+    /// Validate user-configured nameservers.
+    ///
+    /// Rejects port `0` even when a nameserver was constructed directly from a
+    /// `SocketAddr`, enum variant, or deserialized from a spec patch rather
+    /// than parsed via [`str::parse`].
+    pub fn validate(&self) -> Result<(), ParseNameserverError> {
+        for ns in &self.nameservers {
+            if ns.port() == 0 {
+                return Err(ParseNameserverError(ns.to_string()));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ConnectionLimit {
     /// Return the effective cap used by the network stack.
     pub const fn cap(self) -> Option<NonZeroUsize> {
@@ -260,6 +290,13 @@ impl TcpAcceptQueueSize {
     /// Return the requested size.
     pub const fn get(self) -> u32 {
         self.0.get()
+    }
+}
+
+impl MultiTenantConfig {
+    /// Whether every operator setting uses its built-in default.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
     }
 }
 
@@ -333,6 +370,7 @@ impl Default for NetworkConfig {
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
+            tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,
             nat64_prefixes: default_nat64_prefixes(),
@@ -978,6 +1016,29 @@ mod connection_limit_tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn tcp_nagle_is_omitted_when_unset_and_round_trips_when_set() {
+        let default = NetworkConfig::default();
+        assert_eq!(default.tcp_nagle, None);
+        assert!(
+            serde_json::to_value(&default)
+                .unwrap()
+                .get("tcp_nagle")
+                .is_none()
+        );
+
+        for value in [false, true] {
+            let config = NetworkConfig {
+                tcp_nagle: Some(value),
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(&config).unwrap();
+            assert_eq!(wire["tcp_nagle"], serde_json::json!(value));
+            let decoded: NetworkConfig = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded.tcp_nagle, Some(value));
         }
     }
 }

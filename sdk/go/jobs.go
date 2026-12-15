@@ -8,9 +8,40 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"strings"
 	"sync/atomic"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
+)
+
+// JobEventType identifies the discriminator of a job attachment event.
+type JobEventType string
+
+const (
+	JobEventOutput    JobEventType = "output"
+	JobEventGap       JobEventType = "gap"
+	JobEventCompleted JobEventType = "completed"
+)
+
+// JobOutputSource identifies the origin of job output, including merged PTY and stdin error records.
+type JobOutputSource string
+
+const (
+	JobOutputStdout     JobOutputSource = "stdout"
+	JobOutputStderr     JobOutputSource = "stderr"
+	JobOutputPTY        JobOutputSource = "output"
+	JobOutputStdinError JobOutputSource = "stdin_error"
+)
+
+// JobState identifies the current lifecycle state of a managed job.
+type JobState string
+
+const (
+	JobStateStarting JobState = "starting"
+	JobStateRunning  JobState = "running"
+	JobStateExited   JobState = "exited"
+	JobStateFailed   JobState = "failed"
+	JobStateLost     JobState = "lost"
 )
 
 // JobError identifies managed-job failures across runtimes and SDKs.
@@ -28,7 +59,7 @@ type JobInfo struct {
 	ID            string       `json:"id"`
 	RuntimeBootID string       `json:"runtime_boot_id"`
 	Command       []string     `json:"command"`
-	State         string       `json:"state"`
+	State         JobState     `json:"state"`
 	TTY           bool         `json:"tty"`
 	StdinClosed   bool         `json:"stdin_closed"`
 	PID           *uint32      `json:"pid"`
@@ -56,25 +87,25 @@ type JobExit struct {
 
 // JobLogEntry preserves original output bytes and a job-specific replay cursor.
 type JobLogEntry struct {
-	Timestamp int64  `json:"timestamp"`
-	Source    string `json:"source"`
-	Data      []byte `json:"data_base64"`
-	Cursor    string `json:"cursor"`
+	Timestamp int64           `json:"timestamp"`
+	Source    JobOutputSource `json:"source"`
+	Data      []byte          `json:"data_base64"`
+	Cursor    string          `json:"cursor"`
 }
 
 // JobLogOptions selects retained output. Follow continues after that snapshot.
 type JobLogOptions struct {
-	Tail       *uint    `json:"tail,omitempty"`
-	Since      *int64   `json:"since,omitempty"`
-	Until      *int64   `json:"until,omitempty"`
-	Sources    []string `json:"sources,omitempty"`
-	FromCursor string   `json:"from_cursor,omitempty"`
-	Follow     bool     `json:"follow"`
+	Tail       *uint             `json:"tail,omitempty"`
+	Since      *int64            `json:"since,omitempty"`
+	Until      *int64            `json:"until,omitempty"`
+	Sources    []JobOutputSource `json:"sources,omitempty"`
+	FromCursor string            `json:"from_cursor,omitempty"`
+	Follow     bool              `json:"follow"`
 }
 
 // JobEvent contains one attachment observation. Only the field matching Type is populated.
 type JobEvent struct {
-	Type      string
+	Type      JobEventType
 	Output    *JobLogEntry
 	GapCursor string
 	Completed *JobInfo
@@ -85,7 +116,7 @@ type JobExecOption interface{ applyJob(*jobExecConfig) }
 type jobExecConfig struct {
 	ExecConfig
 	input  *[]byte
-	limits []JobRlimit
+	limits []Rlimit
 }
 
 func (o ExecOption) applyJob(c *jobExecConfig) { o(&c.ExecConfig) }
@@ -94,11 +125,52 @@ type jobExecOption func(*jobExecConfig)
 
 func (o jobExecOption) applyJob(c *jobExecConfig) { o(c) }
 
+// jobRlimitJSON is the historical core job wire spelling, whose resource names
+// are PascalCase. Older native libraries deserialize this shape directly.
+type jobRlimitJSON struct {
+	Resource string `json:"resource"`
+	Soft     uint64 `json:"soft"`
+	Hard     uint64 `json:"hard"`
+}
+
+// jobRlimitsJSON encodes limits with the core-compatible PascalCase resource
+// spelling while keeping the public Go API lowercase.
+func jobRlimitsJSON(limits []Rlimit) []jobRlimitJSON {
+	if limits == nil {
+		return nil
+	}
+	wire := make([]jobRlimitJSON, 0, len(limits))
+	for _, limit := range limits {
+		lower := strings.ToLower(string(limit.Resource))
+		resource := lower
+		if lower != "" {
+			resource = strings.ToUpper(lower[:1]) + lower[1:]
+		}
+		wire = append(wire, jobRlimitJSON{
+			Resource: resource,
+			Soft:     limit.Soft,
+			Hard:     limit.Hard,
+		})
+	}
+	return wire
+}
+
 // JobRlimit is a Linux resource limit, for example resource "nofile".
+//
+// Deprecated: use Rlimit.
 type JobRlimit struct {
 	Resource string `json:"resource"`
 	Soft     uint64 `json:"soft"`
 	Hard     uint64 `json:"hard"`
+}
+
+// ToRlimit converts a legacy JobRlimit into the canonical typed limit.
+func (r JobRlimit) ToRlimit() Rlimit {
+	resource, ok := normalizeRlimitResource(r.Resource)
+	if !ok {
+		resource = RlimitResource(strings.ToLower(r.Resource))
+	}
+	return Rlimit{Resource: resource, Soft: r.Soft, Hard: r.Hard}
 }
 
 // WithJobInput provides at most 64 KiB of finite input, then EOF. Larger input uses attachment writes.
@@ -107,14 +179,51 @@ func WithJobInput(data []byte) JobExecOption {
 	return jobExecOption(func(c *jobExecConfig) { c.input = &bytes; c.StdinPipe = true })
 }
 
-// WithJobRlimits sets per-command resource limits.
-func WithJobRlimits(limits ...JobRlimit) JobExecOption {
-	copy := append([]JobRlimit(nil), limits...)
+// WithJobResourceLimits sets per-command resource limits.
+func WithJobResourceLimits(limits ...Rlimit) JobExecOption {
+	copy := append([]Rlimit(nil), limits...)
 	return jobExecOption(func(c *jobExecConfig) { c.limits = copy })
 }
 
+// WithJobRlimits sets per-command resource limits.
+//
+// Deprecated: use WithJobResourceLimits.
+func WithJobRlimits(limits ...JobRlimit) JobExecOption {
+	converted := make([]Rlimit, 0, len(limits))
+	for _, limit := range limits {
+		converted = append(converted, limit.ToRlimit())
+	}
+	return WithJobResourceLimits(converted...)
+}
+
 // WithExecStdinNull closes detached pipe input after startup.
-func WithExecStdinNull() ExecOption { return func(c *ExecConfig) { c.StdinPipe = false } }
+func WithExecStdinNull() ExecOption {
+	return func(c *ExecConfig) {
+		c.StdinPipe = false
+		c.StdinBytes = nil
+	}
+}
+
+// applyJobStdinBytes maps fixed stdin bytes onto the detached job input path.
+// The core job contract accepts at most 64 KiB and no TTY.
+func applyJobStdinBytes(cfg *jobExecConfig) error {
+	if cfg.StdinBytes == nil {
+		return nil
+	}
+	if cfg.input != nil {
+		return &Error{Kind: ErrInvalidConfig, Message: "job input and fixed stdin bytes are mutually exclusive"}
+	}
+	if cfg.TTY || len(cfg.StdinBytes) > 64*1024 {
+		return &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "finite detached input requires pipes and is limited to 64 KiB; use an attachment for larger input",
+		}
+	}
+	bytes := append([]byte{}, cfg.StdinBytes...)
+	cfg.input = &bytes
+	cfg.StdinPipe = false
+	return nil
+}
 
 type jobListConfig struct {
 	all    bool
@@ -148,20 +257,30 @@ func WithJobReplayAfter(cursor string) JobAttachOption {
 
 // Job is a native reference to a runtime-owned command. Close never terminates it.
 type Job struct {
-	id     string
-	handle atomic.Uint64
+	library *ffi.Library
+	id      string
+	handle  atomic.Uint64
 }
 
 func (j *Job) ID() string { return j.id }
 
 // JobAttachment supports one concurrent receiver plus writes, resize and detach.
-type JobAttachment struct{ handle atomic.Uint64 }
+type JobAttachment struct {
+	handle  atomic.Uint64
+	library *ffi.Library
+}
 
 // JobLogStream is a bounded pull stream. Close cancels pending Next calls.
-type JobLogStream struct{ handle atomic.Uint64 }
+type JobLogStream struct {
+	handle  atomic.Uint64
+	library *ffi.Library
+}
 
-func jobRequest(ctx context.Context, sandbox uint64, request map[string]any, result any) error {
-	raw, err := ffi.Jobs(ctx, sandbox, request)
+func jobRequest(ctx context.Context, library *ffi.Library, sandbox uint64, request map[string]any, result any) error {
+	if library == nil {
+		return &Error{Kind: ErrInvalidHandle, Message: "job has no owning provider"}
+	}
+	raw, err := library.Jobs(ctx, sandbox, request)
 	if err != nil {
 		var native *ffi.Error
 		if errors.As(err, &native) {
@@ -182,35 +301,48 @@ func jobRequest(ctx context.Context, sandbox uint64, request map[string]any, res
 	}
 	return json.Unmarshal(raw, result)
 }
-func newJob(ctx context.Context, sandbox uint64, request map[string]any) (*Job, error) {
+func newJob(ctx context.Context, library *ffi.Library, sandbox uint64, request map[string]any) (*Job, error) {
 	var raw struct {
 		ID     string `json:"id"`
 		Handle uint64 `json:"handle"`
 	}
-	if err := jobRequest(ctx, sandbox, request, &raw); err != nil {
+	if err := jobRequest(ctx, library, sandbox, request, &raw); err != nil {
 		return nil, err
 	}
-	j := &Job{id: raw.ID}
+	j := &Job{id: raw.ID, library: library}
 	j.handle.Store(raw.Handle)
 	runtime.SetFinalizer(j, func(j *Job) { _ = j.Close() })
 	return j, nil
 }
 
-// ExecDetached confirms guest startup, then returns a durable job ID. The sandbox must be running.
-// SDK input defaults to retained pipes; timeout remains enforced after this call returns.
-func (s *Sandbox) ExecDetached(ctx context.Context, cmd string, args []string, opts ...JobExecOption) (*Job, error) {
-	cfg := jobExecConfig{ExecConfig: ExecConfig{StdinPipe: true}}
-	for _, opt := range opts {
-		opt.applyJob(&cfg)
-	}
+// buildJobStartOptions validates the detached configuration and builds the
+// start-request options. The caller applies all JobExecOptions first so the
+// two rlimit sources can be compared independently of option order.
+func buildJobStartOptions(cmd string, args []string, cfg *jobExecConfig) (map[string]any, error) {
 	if cfg.Timeout < 0 {
 		return nil, fmt.Errorf("job timeout must be positive")
 	}
-	options := map[string]any{"cmd": cmd, "args": args, "tty": cfg.TTY, "no_stdin": !cfg.StdinPipe, "rlimits": cfg.limits}
+	if err := applyJobStdinBytes(cfg); err != nil {
+		return nil, err
+	}
+	if cfg.ExecConfig.Rlimits != nil && cfg.limits != nil {
+		return nil, &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "exec rlimits and job resource limits are mutually exclusive",
+		}
+	}
+	limits := cfg.limits
+	if limits == nil {
+		limits = cfg.ExecConfig.Rlimits
+	}
+	if err := validateRlimits(limits); err != nil {
+		return nil, err
+	}
+	options := map[string]any{"cmd": cmd, "args": args, "tty": cfg.TTY, "no_stdin": !cfg.StdinPipe, "rlimits": jobRlimitsJSON(limits)}
 	if args == nil {
 		options["args"] = []string{}
 	}
-	if cfg.limits == nil {
+	if limits == nil {
 		delete(options, "rlimits")
 	}
 	if cfg.Cwd != "" {
@@ -228,15 +360,27 @@ func (s *Sandbox) ExecDetached(ctx context.Context, cmd string, args []string, o
 	if cfg.input != nil {
 		options["input_base64"] = base64.StdEncoding.EncodeToString(*cfg.input)
 	}
-	return newJob(ctx, s.inner.Handle(), map[string]any{"op": "start", "options": options})
+	return options, nil
+}
+
+// ExecDetached confirms guest startup, then returns a durable job ID. The sandbox must be running.
+// SDK input defaults to retained pipes; timeout remains enforced after this call returns.
+func (s *Sandbox) ExecDetached(ctx context.Context, cmd string, args []string, opts ...JobExecOption) (*Job, error) {
+	cfg := jobExecConfig{ExecConfig: ExecConfig{StdinPipe: true}}
+	for _, opt := range opts {
+		opt.applyJob(&cfg)
+	}
+	options, err := buildJobStartOptions(cmd, args, &cfg)
+	if err != nil {
+		return nil, err
+	}
+	return newJob(ctx, s.inner.Library(), s.inner.Handle(), map[string]any{"op": "start", "options": options})
 }
 func (s *Sandbox) GetJob(ctx context.Context, id string) (*Job, error) {
-	return newJob(ctx, s.inner.Handle(), map[string]any{"op": "get", "id": id})
+	return newJob(ctx, s.inner.Library(), s.inner.Handle(), map[string]any{"op": "get", "id": id})
 }
-func (h *SandboxHandle) GetJob(ctx context.Context, id string) (*Job, error) {
-	return newJob(ctx, 0, map[string]any{"op": "get", "name": h.name, "sandbox_id": h.id, "id": id})
-}
-func listJobs(ctx context.Context, sandbox uint64, request map[string]any, opts []JobListOption) (*JobPage, error) {
+
+func listJobs(ctx context.Context, library *ffi.Library, sandbox uint64, request map[string]any, opts []JobListOption) (*JobPage, error) {
 	cfg := jobListConfig{limit: 50}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -248,14 +392,11 @@ func listJobs(ctx context.Context, sandbox uint64, request map[string]any, opts 
 		request["cursor"] = cfg.cursor
 	}
 	var page JobPage
-	err := jobRequest(ctx, sandbox, request, &page)
+	err := jobRequest(ctx, library, sandbox, request, &page)
 	return &page, err
 }
 func (s *Sandbox) ListJobs(ctx context.Context, opts ...JobListOption) (*JobPage, error) {
-	return listJobs(ctx, s.inner.Handle(), map[string]any{}, opts)
-}
-func (h *SandboxHandle) ListJobs(ctx context.Context, opts ...JobListOption) (*JobPage, error) {
-	return listJobs(ctx, 0, map[string]any{"name": h.name, "sandbox_id": h.id}, opts)
+	return listJobs(ctx, s.inner.Library(), s.inner.Handle(), map[string]any{}, opts)
 }
 
 func (j *Job) request(ctx context.Context, op string, args map[string]any, result any) error {
@@ -264,7 +405,7 @@ func (j *Job) request(ctx context.Context, op string, args map[string]any, resul
 	}
 	args["op"] = op
 	args["handle"] = j.handle.Load()
-	err := jobRequest(ctx, 0, args, result)
+	err := jobRequest(ctx, j.library, 0, args, result)
 	runtime.KeepAlive(j)
 	return err
 }
@@ -297,7 +438,7 @@ func (j *Job) LogStream(ctx context.Context, options JobLogOptions) (*JobLogStre
 	if err := j.request(ctx, "log_stream", map[string]any{"options": options}, &raw); err != nil {
 		return nil, err
 	}
-	stream := &JobLogStream{}
+	stream := &JobLogStream{library: j.library}
 	stream.handle.Store(raw.Handle)
 	runtime.SetFinalizer(stream, func(s *JobLogStream) { _ = s.Close() })
 	return stream, nil
@@ -324,34 +465,43 @@ func (j *Job) Attach(ctx context.Context, opts ...JobAttachOption) (*JobAttachme
 	if err := j.request(ctx, "attach", args, &raw); err != nil {
 		return nil, err
 	}
-	a := &JobAttachment{}
+	a := &JobAttachment{library: j.library}
 	a.handle.Store(raw.Handle)
 	runtime.SetFinalizer(a, func(a *JobAttachment) { _ = a.Close() })
 	return a, nil
 }
-func closeJobObject(handle *atomic.Uint64) error {
+func closeJobObject(library *ffi.Library, handle *atomic.Uint64) error {
 	id := handle.Swap(0)
 	if id == 0 {
 		return nil
 	}
-	return jobRequest(context.Background(), 0, map[string]any{"op": "close", "handle": id}, nil)
+	return jobRequest(context.Background(), library, 0, map[string]any{"op": "close", "handle": id}, nil)
 }
-func (j *Job) Close() error           { runtime.SetFinalizer(j, nil); return closeJobObject(&j.handle) }
-func (a *JobAttachment) Close() error { runtime.SetFinalizer(a, nil); return closeJobObject(&a.handle) }
-func (s *JobLogStream) Close() error  { runtime.SetFinalizer(s, nil); return closeJobObject(&s.handle) }
+func (j *Job) Close() error {
+	runtime.SetFinalizer(j, nil)
+	return closeJobObject(j.library, &j.handle)
+}
+func (a *JobAttachment) Close() error {
+	runtime.SetFinalizer(a, nil)
+	return closeJobObject(a.library, &a.handle)
+}
+func (s *JobLogStream) Close() error {
+	runtime.SetFinalizer(s, nil)
+	return closeJobObject(s.library, &s.handle)
+}
 func (a *JobAttachment) request(ctx context.Context, op string, args map[string]any, result any) error {
 	if args == nil {
 		args = map[string]any{}
 	}
 	args["op"] = op
 	args["handle"] = a.handle.Load()
-	err := jobRequest(ctx, 0, args, result)
+	err := jobRequest(ctx, a.library, 0, args, result)
 	runtime.KeepAlive(a)
 	return err
 }
 func (a *JobAttachment) Recv(ctx context.Context) (*JobEvent, error) {
 	var raw *struct {
-		Type  string          `json:"type"`
+		Type  JobEventType    `json:"type"`
 		Value json.RawMessage `json:"value"`
 	}
 	if err := a.request(ctx, "recv", nil, &raw); err != nil {
@@ -362,17 +512,17 @@ func (a *JobAttachment) Recv(ctx context.Context) (*JobEvent, error) {
 	}
 	event := &JobEvent{Type: raw.Type}
 	switch raw.Type {
-	case "output":
+	case JobEventOutput:
 		event.Output = &JobLogEntry{}
 		if err := json.Unmarshal(raw.Value, event.Output); err != nil {
 			return nil, err
 		}
-	case "completed":
+	case JobEventCompleted:
 		event.Completed = &JobInfo{}
 		if err := json.Unmarshal(raw.Value, event.Completed); err != nil {
 			return nil, err
 		}
-	case "gap":
+	case JobEventGap:
 		var value struct {
 			Cursor string `json:"cursor"`
 		}
@@ -394,7 +544,7 @@ func (a *JobAttachment) Resize(ctx context.Context, rows, cols uint16) error {
 func (a *JobAttachment) Detach(ctx context.Context) error { return a.request(ctx, "detach", nil, nil) }
 func (s *JobLogStream) Next(ctx context.Context) (*JobLogEntry, error) {
 	var entry *JobLogEntry
-	err := jobRequest(ctx, 0, map[string]any{"op": "next", "handle": s.handle.Load()}, &entry)
+	err := jobRequest(ctx, s.library, 0, map[string]any{"op": "next", "handle": s.handle.Load()}, &entry)
 	runtime.KeepAlive(s)
 	if err != nil {
 		return nil, err

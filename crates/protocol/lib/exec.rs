@@ -60,6 +60,36 @@ pub struct ExecRequest {
     pub rlimits: Vec<ExecRlimit>,
 }
 
+/// Request payload for `core.exec.defaults.update` in generation 13.
+///
+/// Updates the guest agent's default environment variables and working
+/// directory for subsequent [`ExecRequest`] invocations without affecting
+/// already-running processes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecDefaultsUpdateRequest {
+    /// Environment variables to set or overwrite (`KEY=VALUE` entries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_set: Vec<String>,
+
+    /// Environment variable keys to remove from subsequent execs' inherited defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
+
+    /// Optional new default working directory used when an [`ExecRequest`] omits `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Clear the sandbox's working directory default, using the agent's inherited directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_cwd: bool,
+    /// Check the delta and guest readiness without making it live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub validate_only: bool,
+}
+
+/// Confirmation payload for `core.exec.defaults.updated` in generation 13.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecDefaultsUpdated {}
+
 /// A POSIX resource limit to apply to a spawned process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRlimit {
@@ -265,6 +295,22 @@ fn default_cols() -> u16 {
     80
 }
 
+impl Default for ExecRequest {
+    fn default() -> Self {
+        Self {
+            cmd: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            user: None,
+            tty: false,
+            rows: default_rows(),
+            cols: default_cols(),
+            rlimits: Vec::new(),
+        }
+    }
+}
+
 impl FromStr for ExecRlimit {
     type Err = String;
 
@@ -310,7 +356,57 @@ pub use microsandbox_types::RlimitResource;
 
 #[cfg(test)]
 mod tests {
-    use super::ExecRlimit;
+    use super::{
+        ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecRequest, ExecRlimit, default_cols,
+        default_rows,
+    };
+
+    #[test]
+    fn exec_request_default_matches_deserialized_defaults() {
+        let constructed = ExecRequest::default();
+        let decoded: ExecRequest = serde_json::from_str(r#"{"cmd":""}"#).unwrap();
+
+        assert_eq!(constructed.cmd, decoded.cmd);
+        assert_eq!(constructed.args, decoded.args);
+        assert_eq!(constructed.env, decoded.env);
+        assert_eq!(constructed.cwd, decoded.cwd);
+        assert_eq!(constructed.user, decoded.user);
+        assert_eq!(constructed.tty, decoded.tty);
+        assert_eq!(constructed.rows, default_rows());
+        assert_eq!(constructed.cols, default_cols());
+        assert_eq!(constructed.rows, decoded.rows);
+        assert_eq!(constructed.cols, decoded.cols);
+        assert_eq!(constructed.rlimits, decoded.rlimits);
+    }
+
+    #[test]
+    fn exec_defaults_update_round_trips_and_omits_empty_fields() {
+        let request = ExecDefaultsUpdateRequest {
+            env_set: vec!["MODE=prod".into()],
+            env_remove: vec!["LEGACY".into()],
+            cwd: Some("/app".into()),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&request, &mut bytes).unwrap();
+        let decoded: ExecDefaultsUpdateRequest = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, request);
+
+        let empty = ExecDefaultsUpdateRequest::default();
+        let json = serde_json::to_value(&empty).unwrap();
+        assert_eq!(json, serde_json::json!({}));
+
+        let mut empty_bytes = Vec::new();
+        ciborium::into_writer(&empty, &mut empty_bytes).unwrap();
+        let decoded_empty: ExecDefaultsUpdateRequest =
+            ciborium::from_reader(empty_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_empty, empty);
+
+        let mut ack_bytes = Vec::new();
+        ciborium::into_writer(&ExecDefaultsUpdated {}, &mut ack_bytes).unwrap();
+        let decoded_ack: ExecDefaultsUpdated = ciborium::from_reader(ack_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_ack, ExecDefaultsUpdated {});
+    }
 
     #[test]
     fn test_exec_rlimit_from_str_uses_soft_for_hard_when_omitted() {

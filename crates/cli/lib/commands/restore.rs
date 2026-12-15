@@ -1,10 +1,15 @@
 //! Restore a snapshot into a detached sandbox with explicit host resource bindings.
 
+use std::io::IsTerminal;
+
 use clap::Args;
+#[cfg(test)]
+use microsandbox::Sandbox;
 use microsandbox::{
     MicrosandboxError, RestoreKind,
     sandbox::{
-        ForkBuilder, ForkManyBuilder, GuestClockPolicy, RestoreBuilder, Sandbox, SecurityProfile,
+        ExecOptionsBuilder, ForkBuilder, ForkManyBuilder, GuestClockPolicy, RestoreBuilder,
+        SecurityProfile,
     },
 };
 
@@ -52,6 +57,16 @@ pub struct RestoreArgs {
     /// Suppress progress output, but not unavailable-resource warnings.
     #[arg(short, long)]
     pub quiet: bool,
+    /// Stream stdin/stdout bidirectionally for a command run after restore
+    /// without a PTY (no echo/CRLF translation — safe for JSON lines).
+    #[arg(long, requires = "command")]
+    pub stream: bool,
+    /// Leave host stdin untouched and give the streamed command EOF.
+    #[arg(long, requires = "stream")]
+    pub no_stdin: bool,
+    /// Command to stream inside the restored sandbox (after --; requires --stream).
+    #[arg(last = true, requires = "stream")]
+    pub command: Vec<String>,
 }
 
 /// Resource choices shared by restore and branch, separate from fresh-boot configuration.
@@ -163,10 +178,14 @@ impl RestoreControlArgs {
             builder = builder.guest_clock(policy);
         }
         if let Some(duration) = &self.max_duration {
-            builder = builder.max_duration(super::common::parse_duration_secs(duration)?);
+            builder = builder.max_duration(std::time::Duration::from_secs(
+                super::common::parse_duration_secs(duration)?,
+            ));
         }
         if let Some(duration) = &self.idle_timeout {
-            builder = builder.idle_timeout(super::common::parse_duration_secs(duration)?);
+            builder = builder.idle_timeout(std::time::Duration::from_secs(
+                super::common::parse_duration_secs(duration)?,
+            ));
         }
         #[cfg(feature = "net")]
         {
@@ -208,12 +227,23 @@ impl RestoreControlArgs {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Restore captured state; use exec separately to start a new command.
+/// Restore captured state; optionally stream a command with `--stream -- COMMAND`.
 pub async fn run(
     args: RestoreArgs,
     log_level: Option<microsandbox::LogLevel>,
 ) -> anyhow::Result<()> {
-    let mut builder = Sandbox::restore(&args.snapshot).name(&args.name);
+    // Fail fast before restoring anything: `--stream` targets a piped host driver.
+    let stdin_is_terminal = std::io::stdin().is_terminal();
+    if args.stream && stdin_is_terminal && !args.no_stdin {
+        anyhow::bail!(
+            "`--stream` requires piped stdin or `--no-stdin`; use `msb exec --tty` for an interactive terminal session"
+        );
+    }
+
+    let mut builder = crate::commands::common::selected_context()?
+        .sandboxes()
+        .restore(&args.snapshot)
+        .name(&args.name);
     if let Some(level) = log_level {
         builder = builder.log_level(level);
     }
@@ -258,7 +288,32 @@ pub async fn run(
         }
     };
     display_restore_warnings(&sandbox).await;
-    sandbox.detach().await;
+
+    if args.stream {
+        let mut parts = args.command.into_iter();
+        let cmd = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("`--stream` requires a command after `--`"))?;
+        let options = ExecOptionsBuilder::default()
+            .with_inherited_command(false)
+            .args(parts.collect::<Vec<_>>());
+        let result = if args.no_stdin {
+            super::exec::run_stream_no_stdin(&sandbox, cmd, options, None, true).await
+        } else {
+            super::exec::run_piped(&sandbox, cmd, options, None, true, false).await
+        };
+        // Leave the restored sandbox running after the streamed command finishes.
+        if let Err(error) = sandbox.detach().await {
+            ui::warn(&format!("failed to detach restored sandbox: {error}"));
+        }
+        let exit_code = result?;
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
+
+    sandbox.detach().await?;
     Ok(())
 }
 
@@ -709,6 +764,47 @@ mod tests {
                 "allow"
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn stream_requires_command_and_command_requires_stream() {
+        let parsed = TestCli::try_parse_from([
+            "restore", "ready", "--name", "worker", "--stream", "--", "omp", "acp",
+        ])
+        .unwrap();
+        assert!(parsed.args.stream);
+        assert!(!parsed.args.no_stdin);
+        assert_eq!(
+            parsed.args.command,
+            vec!["omp".to_string(), "acp".to_string()]
+        );
+
+        let no_stdin = TestCli::try_parse_from([
+            "restore",
+            "ready",
+            "--name",
+            "worker",
+            "--stream",
+            "--no-stdin",
+            "--",
+            "echo",
+            "ok",
+        ])
+        .unwrap();
+        assert!(no_stdin.args.stream);
+        assert!(no_stdin.args.no_stdin);
+
+        assert!(
+            TestCli::try_parse_from(["restore", "ready", "--name", "worker", "--stream"]).is_err()
+        );
+        assert!(
+            TestCli::try_parse_from(["restore", "ready", "--name", "worker", "--", "echo", "ok"])
+                .is_err()
+        );
+        assert!(
+            TestCli::try_parse_from(["restore", "ready", "--name", "worker", "--no-stdin"])
+                .is_err()
         );
     }
 }

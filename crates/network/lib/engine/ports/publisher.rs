@@ -29,6 +29,7 @@ use crate::config::{ConnectionLimit, PortProtocol, PublishedPort, TcpAcceptQueue
 use crate::netstack::shared::SharedState;
 use crate::policy::{NetworkPolicy, Protocol};
 use crate::tcp::deferred_close::DeferredClose;
+use crate::tcp::socket::new_guest_socket;
 use crate::udp::relay::{construct_udp_response, extract_udp_payload};
 
 //--------------------------------------------------------------------------------------------------
@@ -84,6 +85,7 @@ const UDP_EPHEMERAL_PORT_COUNT: usize =
 #[derive(Debug, Default)]
 pub struct BoundPublishedPorts {
     ports: Vec<BoundPublishedPort>,
+    tcp_accept_queue_size: TcpAcceptQueueSize,
 }
 
 /// One published port and its host socket.
@@ -318,7 +320,72 @@ impl BoundPublishedPorts {
             });
         }
 
-        Ok(Self { ports: bound })
+        Ok(Self {
+            ports: bound,
+            tcp_accept_queue_size,
+        })
+    }
+
+    /// Reopen the reserved sockets to discard their queues before forwarding.
+    ///
+    /// Returns the failed endpoint and releases the entire set if any bind fails.
+    pub(crate) fn replace(
+        &mut self,
+        tokio_handle: &tokio::runtime::Handle,
+    ) -> Result<(), PublishedPortBindError> {
+        let _runtime = tokio_handle.enter();
+        self.ports = std::mem::take(&mut self.ports)
+            .into_iter()
+            .map(|port| port.reopen(self.tcp_accept_queue_size))
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+}
+
+impl BoundPublishedPort {
+    fn reopen(mut self, backlog: TcpAcceptQueueSize) -> Result<Self, PublishedPortBindError> {
+        let protocol = match &self.socket {
+            BoundPortSocket::Tcp(_) => "TCP",
+            BoundPortSocket::Udp { .. } => "UDP",
+        };
+        let address = match &self.socket {
+            BoundPortSocket::Tcp(listener) => listener.local_addr(),
+            BoundPortSocket::Udp { socket, .. } => socket.local_addr(),
+        }
+        .map_err(|source| PublishedPortBindError {
+            bind_addr: self.bind_addr,
+            protocol,
+            source,
+        })?;
+
+        // Use the actual address so a port originally set to zero keeps its assigned number.
+        let socket = match self.socket {
+            BoundPortSocket::Tcp(listener) => {
+                drop(listener);
+                bind_listener(address, backlog).map(BoundPortSocket::Tcp)
+            }
+            BoundPortSocket::Udp {
+                socket,
+                guest_ip,
+                gateway_ip,
+            } => {
+                drop(socket);
+                bind_udp_socket(address).map(|socket| BoundPortSocket::Udp {
+                    socket,
+                    guest_ip,
+                    gateway_ip,
+                })
+            }
+        }
+        .map_err(|source| PublishedPortBindError {
+            bind_addr: address,
+            protocol,
+            source,
+        })?;
+
+        self.bind_addr = address;
+        self.socket = socket;
+        Ok(self)
     }
 }
 
@@ -453,10 +520,7 @@ impl PortPublisher {
                 break;
             }
 
-            // Create smoltcp TCP socket.
-            let rx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]);
-            let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]);
-            let mut socket = tcp::Socket::new(rx_buf, tx_buf);
+            let mut socket = new_guest_socket(TCP_RX_BUF_SIZE, TCP_TX_BUF_SIZE, shared.tcp_nagle);
 
             // Connect to the guest.
             let remote = IpEndpoint::new(guest_ip.into(), conn.guest_port);
@@ -1396,6 +1460,10 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
+            Self::with_tcp_nagle(false)
+        }
+
+        fn with_tcp_nagle(tcp_nagle: bool) -> Self {
             let mut device = Loopback::new(Medium::Ethernet);
             let config = Config::new(EthernetAddress([0x02, 0, 0, 0, 0, 1]).into());
             let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
@@ -1440,7 +1508,7 @@ mod tests {
                 sockets,
                 publisher,
                 guest,
-                shared: Arc::new(SharedState::new(4)),
+                shared: Arc::new(SharedState::builder(4).tcp_nagle(tcp_nagle).build()),
                 now: SmolInstant::from_millis(0),
                 periodic_cleanup: true,
                 step_millis: STEP_MILLIS,
@@ -2356,6 +2424,40 @@ mod tests {
                 attempts.saturating_sub(cap.unwrap_or(attempts))
             );
             assert_eq!(h.shared.inbound_tcp_rejected(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn published_tcp_relay_honors_nagle_override() {
+        for nagle in [false, true] {
+            let mut h = Harness::with_tcp_nagle(nagle);
+            // Freeze the stack clock so the guest's delayed ACK never fires.
+            h.step_millis = 0;
+            let mut client = h.connect_host().await;
+            client.set_nodelay(true).unwrap();
+            h.wait_for_guest_accept().await;
+
+            client.write_all(b"first").await.unwrap();
+            h.run_until("guest to receive the first write", PROMPT_STEPS, |h| {
+                h.guest().recv_queue() == 5
+            })
+            .await;
+
+            client.write_all(b"second").await.unwrap();
+            if nagle {
+                let handle = h.publisher.connections[0].handle;
+                h.run_until("relay to queue the second write", PROMPT_STEPS, |h| {
+                    h.sockets.get::<tcp::Socket>(handle).send_queue() == 11
+                })
+                .await;
+                assert_eq!(h.guest().recv_queue(), 5);
+                h.step_millis = STEP_MILLIS;
+            }
+
+            h.run_until("guest to receive the second write", PROMPT_STEPS, |h| {
+                h.guest().recv_queue() == 11
+            })
+            .await;
         }
     }
 

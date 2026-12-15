@@ -1,5 +1,8 @@
 //! Tests for the cloud wire contract.
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
 use super::*;
 use crate::compat;
 use crate::domain::{
@@ -7,6 +10,16 @@ use crate::domain::{
     RootfsSource, SecretSubstitution, SecretsConfig,
 };
 use crate::snapshot::cloud_manifest::Manifest as SnapshotManifest;
+
+fn assert_fixture_round_trips<T>(fixture: &str)
+where
+    T: DeserializeOwned + Serialize,
+{
+    let expected: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    let decoded: T = serde_json::from_value(expected.clone()).unwrap();
+
+    assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+}
 
 fn spec(name: &str) -> CloudSandboxSpec {
     CloudSandboxSpec {
@@ -31,9 +44,89 @@ fn restore_request(name: &str) -> CloudCreateSandboxRequest {
         disk_snapshot_ref: CloudSnapshotLocation::Managed {
             id: "00000000-0000-0000-0000-000000000003".into(),
         },
-        resources: CloudSandboxComputeResources::default(),
+        resources: CloudSandboxResources::default(),
         pull_policy: CloudPullPolicy::default(),
     }
+}
+
+#[test]
+fn service_wire_fixtures_round_trip() {
+    assert_fixture_round_trips::<CloudService>(include_str!("fixtures/service.json"));
+    assert_fixture_round_trips::<CloudServiceTarget>(include_str!("fixtures/service-target.json"));
+    assert_fixture_round_trips::<CloudCreateServiceRequest>(include_str!(
+        "fixtures/create-service-request.json"
+    ));
+    assert_fixture_round_trips::<CloudUpdateServiceRequest>(include_str!(
+        "fixtures/update-service-request.json"
+    ));
+}
+
+#[test]
+fn service_update_with_target_refuses_unknown_fields() {
+    let request = include_str!("fixtures/update-service-request-unknown-with-target.json");
+
+    assert!(serde_json::from_str::<CloudUpdateServiceRequest>(request).is_err());
+}
+
+#[test]
+fn service_update_refuses_only_unknown_fields() {
+    let request = include_str!("fixtures/update-service-request-unknown-only.json");
+
+    assert!(serde_json::from_str::<CloudUpdateServiceRequest>(request).is_err());
+}
+
+#[test]
+fn unknown_service_status_decodes_as_unknown() {
+    let mut service: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/service.json")).unwrap();
+    service["status"] = serde_json::json!("future_status");
+
+    let service: CloudService = serde_json::from_value(service).unwrap();
+
+    assert_eq!(service.status, CloudServiceStatus::Unknown);
+}
+
+#[test]
+fn service_response_target_ignores_unknown_fields() {
+    let mut service: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/service.json")).unwrap();
+    service["target"]["future_option"] = serde_json::json!(true);
+
+    let service: CloudService = serde_json::from_value(service).unwrap();
+
+    assert_eq!(
+        service.target,
+        Some(CloudServiceTarget {
+            sandbox: "web-1".into(),
+            port: 8080,
+        })
+    );
+}
+
+#[test]
+fn service_page_fixtures_decode_and_reencode() {
+    for fixture in [
+        include_str!("fixtures/service-page.json"),
+        include_str!("fixtures/empty-service-page.json"),
+    ] {
+        let mut expected: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        expected.as_object_mut().unwrap().remove("has_more");
+        let page: CloudPaginated<CloudService> = serde_json::from_str(fixture).unwrap();
+
+        assert_eq!(serde_json::to_value(page).unwrap(), expected);
+    }
+}
+
+#[test]
+fn service_error_fixture_decodes_and_reencodes() {
+    let fixture = include_str!("fixtures/service-error.json");
+    let mut expected: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    expected["code"] = serde_json::Value::Null;
+    expected["message"] = serde_json::Value::Null;
+    expected["error"].as_object_mut().unwrap().remove("details");
+    let error: CloudErrorBody = serde_json::from_str(fixture).unwrap();
+
+    assert_eq!(serde_json::to_value(error).unwrap(), expected);
 }
 
 #[test]
@@ -250,6 +343,41 @@ fn cloud_secrets_config_round_trips_through_domain() {
 }
 
 #[test]
+fn cloud_create_request_debug_redacts_secret_values() {
+    const MATERIAL: &str = "distinctive-cloud-secret-material";
+
+    let mut request = image_request("agent-1");
+    let CloudCreateSandboxRequest::Oci { sandbox, .. } = &mut request else {
+        panic!("expected OCI create request");
+    };
+    let entry = CloudSecretEntry {
+        env_var: "API_KEY".into(),
+        value: MATERIAL.into(),
+        source: None,
+        placeholder: "$MSB_API_KEY".into(),
+        allowed_hosts: vec![CloudHostPattern::Exact {
+            value: "api.example.com".into(),
+        }],
+        substitution: SecretSubstitution::default(),
+        passthrough_hosts: Vec::new(),
+        violation_action: None,
+        require_tls_identity: true,
+    };
+    let serialized = serde_json::to_value(&entry).unwrap();
+    sandbox.network.secrets = Some(CloudSecretsConfig {
+        entries: vec![entry],
+        ..Default::default()
+    });
+
+    for rendered in [format!("{request:?}"), format!("{request:#?}")] {
+        assert!(!rendered.contains(MATERIAL), "value leaked: {rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(rendered.contains("API_KEY"), "{rendered}");
+    }
+    assert_eq!(serialized["value"], MATERIAL);
+}
+
+#[test]
 fn create_request_converts_disk_size_to_oci_rootfs() {
     let mut req = image_request("agent-1");
     assert!(req.set_oci_disk_size_mib(8192));
@@ -391,6 +519,48 @@ fn sandbox_response_accepts_omitted_spec() {
 }
 
 #[test]
+fn sandbox_response_decodes_new_and_unknown_statuses() {
+    let mut body = serde_json::json!({
+        "id": "00000000-0000-0000-0000-000000000002",
+        "org_id": "00000000-0000-0000-0000-000000000001",
+        "name": "agent-1",
+        "slug": "brave-otter",
+        "status": "running",
+        "status_reason": null,
+        "spec": null,
+        "ephemeral": false,
+        "created_at": "2026-05-17T12:00:00Z",
+        "started_at": "2026-05-17T12:00:01Z",
+        "stopped_at": null,
+        "last_failure_message": null
+    });
+
+    for (wire_status, expected) in [
+        ("saving_state", CloudSandboxStatus::SavingState),
+        (
+            "temporarily_unavailable",
+            CloudSandboxStatus::TemporarilyUnavailable,
+        ),
+        (
+            "recovery_decision_required",
+            CloudSandboxStatus::RecoveryDecisionRequired,
+        ),
+        ("not_a_real_status", CloudSandboxStatus::Unknown),
+    ] {
+        body["status"] = serde_json::json!(wire_status);
+
+        let response: CloudCreateSandboxResponse = serde_json::from_value(body.clone()).unwrap();
+
+        assert_eq!(response.status, expected);
+    }
+
+    assert_eq!(
+        serde_json::to_value(CloudSandboxStatus::Unknown).unwrap(),
+        serde_json::json!("unknown")
+    );
+}
+
+#[test]
 fn snapshot_location_uses_internal_tagging() {
     assert_eq!(
         serde_json::to_value(CloudSnapshotLocation::Managed {
@@ -509,7 +679,7 @@ fn create_request_wire_body_with_image_and_snapshot_fails_validation() {
 }
 
 #[test]
-fn create_request_rejects_disk_size_for_snapshot_restore() {
+fn create_request_accepts_disk_size_for_snapshot_restore() {
     let restore = serde_json::from_value::<CloudCreateSandboxRequest>(serde_json::json!({
         "name": "agent-1",
         "disk_snapshot_ref": {
@@ -521,9 +691,12 @@ fn create_request_rejects_disk_size_for_snapshot_restore() {
             "memory_mib": 1024,
             "disk_size_mib": 8192,
         },
-    }));
+    }))
+    .unwrap();
 
-    assert!(restore.is_err());
+    assert_eq!(restore.snapshot_disk_size_mib(), Some(Some(8192)));
+    let serialized = serde_json::to_value(&restore).unwrap();
+    assert_eq!(serialized["resources"]["disk_size_mib"], 8192);
 }
 
 #[test]
@@ -595,6 +768,7 @@ fn cloud_snapshot_serializes_approved_shape_and_round_trips() {
                 id: "snap-00000000-0000-0000-0000-000000000003".into(),
             },
             sandbox_id: Some("00000000-0000-0000-0000-000000000002".into()),
+            group: None,
             digest: digest.clone(),
             size_bytes: 4_294_967_296,
             manifest,
@@ -663,6 +837,7 @@ fn snapshot_operation_serializes_approved_shape() {
         kind: CloudSnapshotKind::Disk,
         status: CloudSnapshotOperationStatus::Failed,
         result: None,
+        head_update: None,
         error: Some(CloudErrorDetails {
             code: Some("snapshot_failed".into()),
             message: Some("sandbox stopped during capture".into()),
@@ -736,8 +911,9 @@ fn in_flight_snapshot_operation_defaults_result_fields() {
 fn create_snapshot_request_serializes_approved_shape() {
     let request = CloudCreateSnapshotRequest::Disk {
         snapshot: CloudSnapshotSpec {
-            sandbox_id: "00000000-0000-0000-0000-000000000002".into(),
+            sandbox_id: Some("00000000-0000-0000-0000-000000000002".into()),
             name: "post-setup".into(),
+            group: None,
             dest_dir: Some("/mnt/snapshots".into()),
             labels: BTreeMap::from([("owner".into(), "alice".into())]),
             force: true,
@@ -770,7 +946,10 @@ fn create_snapshot_request_requires_sandbox_and_name_and_defaults_the_rest() {
 
     assert_eq!(request.kind(), CloudSnapshotKind::Disk);
     let request = request.snapshot_spec();
-    assert_eq!(request.sandbox_id, "00000000-0000-0000-0000-000000000002");
+    assert_eq!(
+        request.sandbox_id.as_deref(),
+        Some("00000000-0000-0000-0000-000000000002")
+    );
     assert_eq!(request.name, "post-setup");
     assert!(request.dest_dir.is_none());
     assert!(request.labels.is_empty());
@@ -790,17 +969,29 @@ fn create_snapshot_request_requires_sandbox_and_name_and_defaults_the_rest() {
         })
     );
 
-    let missing_sandbox = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
+    let omitted_sandbox = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
         "kind": "disk",
         "name": "post-setup",
-    }));
-    assert!(missing_sandbox.is_err());
+        "group": { "mode": "append", "group_id": "00000000-0000-0000-0000-000000000020" },
+    }))
+    .unwrap();
+    assert!(omitted_sandbox.snapshot_spec().sandbox_id.is_none());
+    assert!(
+        serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
+            "kind": "disk",
+            "name": "post-setup",
+            "group": { "mode": "append", "name": "app" },
+        }))
+        .is_err()
+    );
 
-    let missing_name = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
+    let omitted_name = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
         "kind": "disk",
         "sandbox_id": "00000000-0000-0000-0000-000000000002",
-    }));
-    assert!(missing_name.is_err());
+        "group": { "name": "app", "mode": "create" },
+    }))
+    .unwrap();
+    assert!(omitted_name.snapshot_spec().name.is_empty());
 
     let missing_kind = serde_json::from_value::<CloudCreateSnapshotRequest>(serde_json::json!({
         "sandbox_id": "00000000-0000-0000-0000-000000000002",
@@ -820,8 +1011,9 @@ fn create_snapshot_request_requires_sandbox_and_name_and_defaults_the_rest() {
         "kind": "disk",
         "source_sandbox": "00000000-0000-0000-0000-000000000002",
         "name": "post-setup",
-    }));
-    assert!(legacy_source.is_err());
+    }))
+    .unwrap();
+    assert!(legacy_source.snapshot_spec().sandbox_id.is_none());
 }
 
 #[test]
@@ -1061,4 +1253,182 @@ fn typed_cloud_create_ignores_fields_from_inactive_sources_without_falling_back(
             serde_json::json!({"source": source, "image": {"type":"oci","reference":"alpine"}});
         assert!(serde_json::from_value::<CloudCreateSandboxRequest>(raw).is_err());
     }
+}
+
+#[test]
+fn cloud_snapshot_group_wire_types_round_trip() {
+    let create = CloudCreateSnapshotRequest::Disk {
+        snapshot: CloudSnapshotSpec {
+            sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+            name: "v1".into(),
+            group: Some(CloudSnapshotGroupTarget::Create {
+                name: "app-history".into(),
+            }),
+            dest_dir: None,
+            labels: BTreeMap::from([("env".into(), "staging".into())]),
+            force: false,
+            record_integrity: false,
+        },
+    };
+    let round_tripped: CloudCreateSnapshotRequest =
+        serde_json::from_value(serde_json::to_value(&create).unwrap()).unwrap();
+    let spec = round_tripped.snapshot_spec();
+    assert_eq!(spec.name, "v1");
+    assert_eq!(
+        spec.group,
+        Some(CloudSnapshotGroupTarget::Create {
+            name: "app-history".into(),
+        })
+    );
+
+    let head = CloudHeadUpdate {
+        group_id: "00000000-0000-0000-0000-000000000020".into(),
+        group: "app-history".into(),
+        previous_snapshot_id: None,
+        head_snapshot_id: Some("00000000-0000-0000-0000-000000000030".into()),
+        head_name: Some("initial".into()),
+        reason: CloudHeadUpdateReason::Initialized,
+        changed: true,
+    };
+    let head_rt: CloudHeadUpdate =
+        serde_json::from_value(serde_json::to_value(&head).unwrap()).unwrap();
+    assert_eq!(head_rt, head);
+
+    let info = CloudSnapshotGroupInfo {
+        id: "00000000-0000-0000-0000-000000000020".into(),
+        name: "app-history".into(),
+        head_snapshot_id: head.head_snapshot_id,
+        head_name: Some("initial".into()),
+        head_digest: Some(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        ),
+        checkpoint_count: 1,
+        storage_bytes: Some(1_048_576),
+        source: Some(CloudSnapshotSourceBinding {
+            sandbox_id: Some("00000000-0000-0000-0000-000000000010".into()),
+            recorded_name: "web-1".into(),
+            current_name: Some("web-1".into()),
+            status: CloudSnapshotSourceStatus::Available,
+        }),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let info_rt: CloudSnapshotGroupInfo =
+        serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
+    assert_eq!(info_rt.name, "app-history");
+    assert_eq!(info_rt.head_name.as_deref(), Some("initial"));
+    assert_eq!(info_rt.head_snapshot_id, info.head_snapshot_id);
+    assert_eq!(info_rt.head_digest, info.head_digest);
+    assert_eq!(info_rt.storage_bytes, Some(1_048_576));
+    assert_eq!(info_rt.source, info.source);
+
+    let missing_source = CloudSnapshotSourceBinding {
+        sandbox_id: None,
+        recorded_name: "web-1".into(),
+        current_name: None,
+        status: CloudSnapshotSourceStatus::MissingSandbox,
+    };
+    let missing_json = serde_json::to_value(&missing_source).unwrap();
+    assert!(missing_json["sandbox_id"].is_null());
+    assert_eq!(
+        serde_json::from_value::<CloudSnapshotSourceBinding>(missing_json).unwrap(),
+        missing_source
+    );
+
+    let append = CloudCreateSnapshotRequest::Disk {
+        snapshot: CloudSnapshotSpec {
+            sandbox_id: None,
+            name: "after-migrate".into(),
+            group: Some(CloudSnapshotGroupTarget::Append {
+                group_id: "00000000-0000-0000-0000-000000000020".into(),
+            }),
+            dest_dir: None,
+            labels: Default::default(),
+            force: false,
+            record_integrity: false,
+        },
+    };
+    let append_json = serde_json::to_value(&append).unwrap();
+    assert_eq!(append_json["name"], "after-migrate");
+    assert_eq!(
+        append_json["group"]["group_id"],
+        "00000000-0000-0000-0000-000000000020"
+    );
+    assert_eq!(append_json["group"]["mode"], "append");
+    assert!(append_json.get("sandbox_id").is_none());
+    assert!(
+        serde_json::from_str::<CloudSnapshotGroupTarget>(
+            r#"{"mode":"append","group_id":"00000000-0000-0000-0000-000000000020","name":"extra"}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CloudSnapshotGroupTarget>(
+            r#"{"mode":"create","name":"app","group_id":"00000000-0000-0000-0000-000000000020"}"#
+        )
+        .is_err()
+    );
+
+    let patch_head = CloudUpdateSnapshotGroupRequest {
+        head_snapshot_id: Some("00000000-0000-0000-0000-000000000031".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&patch_head).unwrap(),
+        serde_json::json!({ "head_snapshot_id": "00000000-0000-0000-0000-000000000031" })
+    );
+    assert_eq!(
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(
+            r#"{"head_snapshot_id":"00000000-0000-0000-0000-000000000031"}"#
+        )
+        .unwrap(),
+        patch_head
+    );
+    let clear_head = CloudUpdateSnapshotGroupRequest {
+        head_snapshot_id: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&clear_head).unwrap(),
+        serde_json::json!({ "head_snapshot_id": null })
+    );
+    assert_eq!(
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head_snapshot_id":null}"#)
+            .unwrap(),
+        clear_head
+    );
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{}"#).is_err());
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"foo":1}"#).is_err());
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"{"head":"v1"}"#).is_err());
+    assert!(serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(r#"[]"#).is_err());
+    assert!(
+        serde_json::from_str::<CloudUpdateSnapshotGroupRequest>(
+            r#"{"head_snapshot_id":"v1","head_snapshot_id":"v2"}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn cloud_compute_type_uses_performance_and_accepts_legacy_standard_alias() {
+    let shared: CloudCompute = serde_json::from_str(r#"{"type":"shared"}"#).unwrap();
+    assert_eq!(shared.compute_type, CloudComputeType::Shared);
+    assert_eq!(
+        serde_json::to_value(shared).unwrap(),
+        serde_json::json!({"type": "shared"})
+    );
+
+    for raw in [r#"{"type":"performance"}"#, r#"{"type":"standard"}"#] {
+        let compute: CloudCompute = serde_json::from_str(raw).unwrap();
+        assert_eq!(compute.compute_type, CloudComputeType::Performance);
+        assert_eq!(
+            serde_json::to_value(compute).unwrap(),
+            serde_json::json!({"type": "performance"})
+        );
+    }
+
+    #[allow(deprecated)]
+    let legacy = CloudComputeType::Standard;
+    assert_eq!(legacy, CloudComputeType::Performance);
+
+    assert!(serde_json::from_str::<CloudCompute>("{}").is_err());
+    assert!(serde_json::from_str::<CloudCompute>(r#"{"type":"turbo"}"#).is_err());
 }

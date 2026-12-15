@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 MSB_BIN="${MSB_BIN:-${ROOT_DIR}/build/msb}"
 OLD_VERSION="${MSB_PRE05_COMPAT_VERSION:-v0.4.6}"
-IMAGE="${MSB_PRE05_COMPAT_IMAGE:-mirror.gcr.io/library/alpine}"
+IMAGE="${MSB_PRE05_COMPAT_IMAGE:-ghcr.io/superradcompany/ci/alpine}"
 SANDBOX_NAME="${MSB_PRE05_COMPAT_NAME:-msb05compat}"
 REPO="${MSB_PRE05_COMPAT_REPO:-superradcompany/microsandbox}"
 

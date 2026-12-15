@@ -215,15 +215,12 @@ impl CreateRequest {
                 disk_snapshot_ref,
                 resources,
                 pull_policy,
-            } => {
-                reject_disk_size(&resources)?;
-                CloudCreateSandboxRequest::DiskSnapshot {
-                    sandbox,
-                    disk_snapshot_ref,
-                    resources: resources.into(),
-                    pull_policy,
-                }
-            }
+            } => CloudCreateSandboxRequest::DiskSnapshot {
+                sandbox,
+                disk_snapshot_ref,
+                resources,
+                pull_policy,
+            },
         })
     }
 }
@@ -318,7 +315,9 @@ fn secret_error<E: serde::de::Error>(_: impl std::fmt::Display) -> E {
 
 fn reject_disk_size(resources: &CloudSandboxResources) -> Result<(), String> {
     if resources.disk_size_mib.is_some() {
-        return Err("resources.disk_size_mib is only valid for OCI source".into());
+        return Err(
+            "resources.disk_size_mib is only valid for OCI and disk_snapshot sources".into(),
+        );
     }
     Ok(())
 }

@@ -468,6 +468,20 @@ func TestHTTPConnectProxyCredentials(t *testing.T) {
 	}
 }
 
+func TestHTTPConnectProxyStoreCredentials(t *testing.T) {
+	proxy := HTTPConnectProxy("127.0.0.1:3128").Credentials("sandbox", SecretSourceStore("proxy/http"))
+	if proxy.protocol != "http_connect" || proxy.password.kind != "store" || proxy.password.reference != "proxy/http" || !proxy.hasCredentials {
+		t.Fatalf("HTTPConnectProxy store credentials: got %+v", proxy)
+	}
+}
+
+func TestSOCKS5ProxyStoreCredentials(t *testing.T) {
+	proxy := SOCKS5Proxy("127.0.0.1:1080").Credentials("sandbox", SecretSourceStore("proxy/production"))
+	if proxy.password.kind != "store" || proxy.password.reference != "proxy/production" || !proxy.hasCredentials {
+		t.Fatalf("SOCKS5Proxy store credentials: got %+v", proxy)
+	}
+}
+
 func TestNetworkPolicyFactory(t *testing.T) {
 	if got := NetworkPolicy.None(); got.DefaultEgress != PolicyActionDeny || got.DefaultIngress != PolicyActionDeny {
 		t.Fatalf("None defaults = %q/%q", got.DefaultEgress, got.DefaultIngress)
@@ -1150,7 +1164,7 @@ func TestForkOptionsKeepBranchAliases(t *testing.T) {
 	}
 	// Deprecated option aliases remain assignable to the fork method types.
 	var _ func(*Sandbox, context.Context, string, ...BranchOption) (*Sandbox, error) = (*Sandbox).Fork
-	var _ func(*SandboxHandle, context.Context, []string, ...BranchOption) ([]BranchOutcome, error) = (*SandboxHandle).ForkMany
+	var _ func(*Sandbox, context.Context, []string, ...BranchOption) ([]BranchOutcome, error) = (*Sandbox).ForkMany
 	if _, ok := reflect.TypeOf(RestoreConfig{}).FieldByName("Forked"); !ok {
 		t.Fatal("restore lost the deprecated Forked field")
 	}
@@ -1181,5 +1195,111 @@ func TestWithInterceptTLSPreservesNetworkWithoutMutatingInput(t *testing.T) {
 	WithNetwork(&NetworkConfig{})(&config)
 	if buildFFINetwork(config.Network).TLS != nil {
 		t.Fatal("later network configuration did not replace TLS settings")
+	}
+}
+
+func TestNamedVolumeOptionsAtFFIBoundary(t *testing.T) {
+	for _, opts := range []NamedVolumeOptions{
+		{}, {Mode: NamedVolumeExisting}, {Mode: NamedVolumeCreate, Kind: VolumeKindDir},
+		{Mode: NamedVolumeEnsureExists, Kind: VolumeKindDisk, SizeMiB: 128},
+	} {
+		mount := Mount.NamedWith("cache", MountOptions{}, opts)
+		wire := buildFFICreateOptions(SandboxConfig{Volumes: map[string]MountConfig{"/data": mount}}).Volumes["/data"]
+		if wire.NamedMode != string(opts.Mode) || wire.NamedKind != string(opts.Kind) || wire.SizeMiB != opts.SizeMiB {
+			t.Fatalf("wrong named mount wire options for %+v: %+v", opts, wire)
+		}
+	}
+}
+
+func TestWithExecStdinBytesCopiesAndClearsPipe(t *testing.T) {
+	input := []byte("hello")
+	config := ExecConfig{StdinPipe: true}
+	WithExecStdinBytes(input)(&config)
+	if config.StdinPipe || string(config.StdinBytes) != "hello" {
+		t.Fatalf("config = %#v", config)
+	}
+	input[0] = 'x'
+	if config.StdinBytes[0] != 'h' {
+		t.Fatal("input was not copied")
+	}
+}
+
+func TestWithExecStdinBytesNilMeansExplicitEmpty(t *testing.T) {
+	var config ExecConfig
+	WithExecStdinBytes(nil)(&config)
+	if config.StdinBytes == nil || len(config.StdinBytes) != 0 {
+		t.Fatalf("StdinBytes = %#v", config.StdinBytes)
+	}
+}
+
+func TestWithAttachRlimitsCopiesAndValidates(t *testing.T) {
+	limits := []Rlimit{{Resource: RlimitNofile, Soft: 64, Hard: 128}}
+	config := AttachConfig{}
+	WithAttachRlimits(limits...)(&config)
+	limits[0].Soft = 1
+	if config.Rlimits[0].Soft != 64 {
+		t.Fatal("limits were not copied")
+	}
+	bad := AttachConfig{Rlimits: []Rlimit{{Resource: RlimitNofile, Soft: 2, Hard: 1}}}
+	if err := validateAttachConfig(bad); !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestWithExecRlimitsCopiesReplacesAndClears(t *testing.T) {
+	input := []Rlimit{{Resource: RlimitNofile, Soft: 64, Hard: 128}}
+	config := ExecConfig{}
+	WithExecRlimits(input...)(&config)
+
+	input[0].Soft = 1
+	if len(config.Rlimits) != 1 || config.Rlimits[0].Soft != 64 {
+		t.Fatalf("input was not copied: %#v", config.Rlimits)
+	}
+
+	WithExecRlimits(Rlimit{Resource: RlimitNproc, Soft: 8, Hard: 16})(&config)
+	if len(config.Rlimits) != 1 || config.Rlimits[0].Resource != RlimitNproc {
+		t.Fatalf("limits were not replaced: %#v", config.Rlimits)
+	}
+
+	WithExecRlimits()(&config)
+	if config.Rlimits != nil {
+		t.Fatalf("empty option did not clear: %#v", config.Rlimits)
+	}
+}
+
+func TestFFIRlimitsNormalizesMixedCase(t *testing.T) {
+	got := ffiRlimits([]Rlimit{{Resource: "Nofile", Soft: 1, Hard: 2}})
+	if len(got) != 1 || got[0].Resource != "nofile" {
+		t.Fatalf("ffiRlimits = %#v, want lowercase nofile", got)
+	}
+}
+
+func TestAttachRlimitsMixedCaseNormalizeInWire(t *testing.T) {
+	config := AttachConfig{}
+	WithAttachRlimits(Rlimit{Resource: "Nofile", Soft: 64, Hard: 128})(&config)
+	wire := ffiRlimits(config.Rlimits)
+	if len(wire) != 1 || wire[0].Resource != "nofile" || wire[0].Soft != 64 {
+		t.Fatalf("attach wire = %#v", wire)
+	}
+}
+
+func TestWithSandboxRlimitsCopiesReplacesAndClears(t *testing.T) {
+	input := []Rlimit{{Resource: RlimitCore, Soft: 0, Hard: 0}}
+	config := SandboxConfig{}
+	WithSandboxRlimits(input...)(&config)
+
+	input[0].Hard = 1
+	if len(config.Rlimits) != 1 || config.Rlimits[0].Hard != 0 {
+		t.Fatalf("input was not copied: %#v", config.Rlimits)
+	}
+
+	WithSandboxRlimits(Rlimit{Resource: RlimitNofile, Soft: 4096, Hard: 4096})(&config)
+	if len(config.Rlimits) != 1 || config.Rlimits[0].Resource != RlimitNofile {
+		t.Fatalf("limits were not replaced: %#v", config.Rlimits)
+	}
+
+	WithSandboxRlimits()(&config)
+	if config.Rlimits != nil {
+		t.Fatalf("empty option did not clear: %#v", config.Rlimits)
 	}
 }

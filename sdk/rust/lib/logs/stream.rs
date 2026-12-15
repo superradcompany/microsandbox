@@ -14,6 +14,7 @@ use futures::Stream;
 use futures::stream;
 use notify::Watcher;
 
+use crate::host_file::HostFilePolicy;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 use super::cursor::{FilePosition, LogCursor};
@@ -68,6 +69,7 @@ pub(crate) struct LogFileConfig {
 /// Per-reader rotation policy. `max_index == 0` denotes a
 /// non-rotating file. `max_index > 0` enables the chain walker.
 struct RotationConfig {
+    host_file_policy: HostFilePolicy,
     log_dir: PathBuf,
     filename: String,
     max_index: usize,
@@ -102,17 +104,16 @@ impl RotationConfig {
         None
     }
 
-    /// Append every existing rotated file (`.max_index` → `.1`) to
-    /// `backfill` in oldest-first order so the reader drains
-    /// chronologically before reaching the live file.
-    async fn queue_all_rotated(
+    /// Queue rotated slots oldest first. A missing slot breaks the text
+    /// stream, so an unfinished line cannot be joined across the gap.
+    async fn queue_rotated(
         &self,
-        backfill: &mut VecDeque<FileHandle>,
+        max_index: usize,
+        backfill: &mut VecDeque<Option<FileHandle>>,
     ) -> MicrosandboxResult<()> {
-        for index in (1..=self.max_index).rev() {
-            if let Some(src) = FileHandle::open(&self.path(index)).await? {
-                backfill.push_back(src);
-            }
+        for index in (1..=max_index).rev() {
+            let src = FileHandle::open(&self.path(index), &self.host_file_policy).await?;
+            backfill.push_back(src);
         }
         Ok(())
     }
@@ -225,13 +226,23 @@ impl LogEngine {
         start: &LogStreamStart,
         until: Option<DateTime<Utc>>,
         follow: bool,
+        host_file_policy: HostFilePolicy,
     ) -> MicrosandboxResult<Self> {
         let mode = if follow {
             FollowMode::standalone(&log_dir)?
         } else {
             FollowMode::Off
         };
-        Self::assemble(log_dir, log_files, sources, start, until, mode).await
+        Self::assemble(
+            log_dir,
+            log_files,
+            sources,
+            start,
+            until,
+            mode,
+            host_file_policy,
+        )
+        .await
     }
 
     /// Like [`new`](Self::new) with `follow = true`, but wake from a
@@ -244,6 +255,7 @@ impl LogEngine {
         start: &LogStreamStart,
         until: Option<DateTime<Utc>>,
         subscription: LogSubscription,
+        host_file_policy: HostFilePolicy,
     ) -> MicrosandboxResult<Self> {
         Self::assemble(
             log_dir,
@@ -252,6 +264,7 @@ impl LogEngine {
             start,
             until,
             FollowMode::Registry(subscription),
+            host_file_policy,
         )
         .await
     }
@@ -265,6 +278,7 @@ impl LogEngine {
         start: &LogStreamStart,
         until: Option<DateTime<Utc>>,
         follow: FollowMode,
+        host_file_policy: HostFilePolicy,
     ) -> MicrosandboxResult<Self> {
         let since = match start {
             LogStreamStart::Since(t) => Some(*t),
@@ -283,7 +297,15 @@ impl LogEngine {
                 LogStreamStart::From(c) => c.positions.get(idx).copied().unwrap_or_default(),
                 _ => FilePosition::default(),
             };
-            let reader = Reader::open(config, &log_dir, &sources, start, initial_position).await?;
+            let reader = Reader::open(
+                config,
+                &log_dir,
+                &sources,
+                start,
+                initial_position,
+                host_file_policy.clone(),
+            )
+            .await?;
             initial_positions.push(initial_position);
             readers.push(ReaderState {
                 reader,
@@ -356,7 +378,7 @@ impl LogEngine {
                 Ok(p) => p,
                 Err(e) => return StepResult::Error(e),
             };
-            if parsed.position.is_some() || !parsed.entries.is_empty() {
+            if parsed.made_progress {
                 any_progress = true;
             }
             for (mut entry, position) in parsed.entries {
@@ -501,7 +523,7 @@ struct Reader {
     primary_path: PathBuf,
     parser: ParserKind,
     rotation: RotationConfig,
-    backfill: VecDeque<FileHandle>,
+    backfill: VecDeque<Option<FileHandle>>,
     live: Option<FileHandle>,
     initial_live_offset: u64,
 }
@@ -517,8 +539,10 @@ impl Reader {
         sources: &[LogSource],
         start: &LogStreamStart,
         initial_position: FilePosition,
+        host_file_policy: HostFilePolicy,
     ) -> MicrosandboxResult<Self> {
         let rotation = RotationConfig {
+            host_file_policy,
             log_dir: log_dir.to_path_buf(),
             filename: config.filename.to_string(),
             max_index: config.max_rotation_index,
@@ -528,11 +552,18 @@ impl Reader {
             LogFileFormat::Jsonl => ParserKind::Jsonl {
                 sources: sources.to_vec(),
             },
-            LogFileFormat::Text => ParserKind::Text,
+            LogFileFormat::Text => ParserKind::text(rotation.rotates()),
         };
+
+        if initial_position.rotated_runtime && !parser.joins_rotated_text() {
+            return Err(MicrosandboxError::InvalidCursor(
+                "this log cursor requires access to rotated runtime logs".into(),
+            ));
+        }
 
         let mut backfill = VecDeque::new();
         let mut initial_live_offset = 0u64;
+        let mut live = None;
 
         if rotation.rotates() {
             let resuming_from_cursor = matches!(start, LogStreamStart::From(_))
@@ -544,21 +575,26 @@ impl Reader {
                         config.filename, initial_position.generation
                     )));
                 };
+                let path = rotation.path(index);
+                let src = FileHandle::open(&path, &rotation.host_file_policy).await?;
+                let Some(mut src) = src.filter(|src| src.inode == initial_position.generation)
+                else {
+                    return Err(MicrosandboxError::InvalidCursor(format!(
+                        "{} rotated while opening the cursor. Retry with the same cursor",
+                        config.filename,
+                    )));
+                };
+                src.offset = initial_position.offset;
                 if index == 0 {
-                    initial_live_offset = initial_position.offset;
+                    live = Some(src);
                 } else {
-                    if let Some(mut src) = FileHandle::open(&rotation.path(index)).await? {
-                        src.offset = initial_position.offset;
-                        backfill.push_back(src);
-                    }
-                    for i in (1..index).rev() {
-                        if let Some(src) = FileHandle::open(&rotation.path(i)).await? {
-                            backfill.push_back(src);
-                        }
-                    }
+                    backfill.push_back(Some(src));
+                    rotation.queue_rotated(index - 1, &mut backfill).await?;
                 }
             } else {
-                rotation.queue_all_rotated(&mut backfill).await?;
+                rotation
+                    .queue_rotated(rotation.max_index, &mut backfill)
+                    .await?;
             }
         } else {
             initial_live_offset = initial_position.offset;
@@ -569,105 +605,108 @@ impl Reader {
             parser,
             rotation,
             backfill,
-            live: None,
+            live,
             initial_live_offset,
         })
     }
 
-    /// Read whatever's available now: drain any queued rotated
-    /// files first, then read from the live file, then check for
-    /// rotation and reseat the live FD if the inode changed.
-    /// Returns an empty `Vec` when nothing new is on disk yet.
+    /// Read rotated files first, then the live file. A live file can
+    /// become a backfill file while the reader still has it open.
     async fn read_chunk(
         &mut self,
         since: Option<DateTime<Utc>>,
     ) -> MicrosandboxResult<ParsedChunk> {
-        while let Some(src) = self.backfill.front_mut() {
-            let chunk = self
-                .parser
-                .parse_from(src, &self.primary_path, since)
-                .await?;
-            if chunk.position.is_some() || !chunk.entries.is_empty() {
-                return Ok(chunk);
+        while let Some(slot) = self.backfill.front_mut() {
+            if let Some(src) = slot {
+                let mut chunk = self.parser.parse_from(src, since).await?;
+                if chunk.made_progress {
+                    if self.parser.joins_rotated_text() {
+                        for (_, position) in &mut chunk.entries {
+                            position.rotated_runtime = true;
+                        }
+                        if let Some(position) = &mut chunk.position {
+                            position.rotated_runtime = true;
+                        }
+                    }
+                    return Ok(chunk);
+                }
+            } else {
+                self.parser.reset_text_continuation();
             }
             self.backfill.pop_front();
         }
 
         if self.live.is_none() {
-            let Some(mut src) = FileHandle::open(&self.primary_path).await? else {
-                return Ok(ParsedChunk {
-                    entries: Vec::new(),
-                    position: None,
-                });
+            let Some(mut src) =
+                FileHandle::open(&self.primary_path, &self.rotation.host_file_policy).await?
+            else {
+                return Ok(ParsedChunk::default());
             };
             src.offset = self.initial_live_offset;
             self.live = Some(src);
         }
 
         let live = self.live.as_mut().unwrap();
-        let chunk = self
-            .parser
-            .parse_from(live, &self.primary_path, since)
-            .await?;
-        if chunk.position.is_some() || !chunk.entries.is_empty() {
+        let chunk = self.parser.parse_from(live, since).await?;
+        if chunk.made_progress {
             return Ok(chunk);
         }
 
-        let current_inode = match FileHandle::generation_of_path(&self.primary_path).await {
-            Some(g) => g,
-            None => {
-                return Ok(ParsedChunk {
-                    entries: Vec::new(),
-                    position: None,
-                });
-            }
-        };
-        if current_inode == live.inode {
-            return Ok(ParsedChunk {
-                entries: Vec::new(),
-                position: None,
-            });
+        let current_inode = FileHandle::generation_of_path(&self.primary_path).await;
+        if current_inode.is_none() || current_inode == Some(live.inode) {
+            return Ok(chunk);
         }
 
-        if self.rotation.rotates() {
-            self.handle_rotation().await
-        } else {
-            self.replace_live().await
+        if !self.rotation.rotates() {
+            return self.replace_live().await;
         }
+
+        let Some(rotation_index) = self.rotation.find_index(live.inode).await else {
+            return Err(MicrosandboxError::MissedRotation {
+                dropped_from_offset: live.offset,
+            });
+        };
+        self.handle_rotation(rotation_index).await
     }
 
-    /// Live inode changed: locate where the formerly-live file
-    /// rotated to, queue any intermediate files that appeared
-    /// (rotated past in between reads), and open the new live FD.
-    /// Returns [`MicrosandboxError::MissedRotation`] when the file
-    /// has rotated past the retention window.
-    async fn handle_rotation(&mut self) -> MicrosandboxResult<ParsedChunk> {
-        let live = self
+    /// Open the files that follow the previous live file, then check
+    /// that another rotation didn't shift the slots while we opened them.
+    async fn handle_rotation(&mut self, rotation_index: usize) -> MicrosandboxResult<ParsedChunk> {
+        let mut backfill = VecDeque::new();
+        self.rotation
+            .queue_rotated(rotation_index.saturating_sub(1), &mut backfill)
+            .await?;
+        let Some(new_live) =
+            FileHandle::open(&self.primary_path, &self.rotation.host_file_policy).await?
+        else {
+            return Ok(ParsedChunk::default());
+        };
+
+        let previous_live_inode = self
             .live
             .as_ref()
-            .expect("handle_rotation called with no live");
-        let live_inode = live.inode;
-        let live_offset = live.offset;
-        let Some(rotation_index) = self.rotation.find_index(live_inode).await else {
-            return Err(MicrosandboxError::MissedRotation {
-                dropped_from_offset: live_offset,
+            .expect("rotation needs a live file")
+            .inode;
+        let previous_slot = self.rotation.path(rotation_index);
+        if FileHandle::generation_of_path(&previous_slot).await != Some(previous_live_inode) {
+            // Keep the old reader and retry from its inode. The writer shifts
+            // this slot before the newer ones we just opened.
+            return Ok(ParsedChunk {
+                made_progress: true,
+                ..Default::default()
             });
-        };
-        let mut newly_queued: Vec<FileHandle> = Vec::new();
-        for i in (1..rotation_index).rev() {
-            if let Some(src) = FileHandle::open(&self.rotation.path(i)).await? {
-                newly_queued.push(src);
-            }
         }
-        for src in newly_queued {
-            self.backfill.push_back(src);
+
+        let previous_live = self.live.replace(new_live);
+        if self.parser.joins_rotated_text() {
+            // The writer can append between our EOF read and the rename.
+            backfill.push_front(previous_live);
         }
-        if let Some(new_live) = FileHandle::open(&self.primary_path).await? {
-            self.live = Some(new_live);
-        }
+        self.backfill = backfill;
+
         Ok(ParsedChunk {
-            entries: Vec::new(),
-            position: None,
+            made_progress: true,
+            ..Default::default()
         })
     }
 
@@ -676,13 +715,12 @@ impl Reader {
     /// previous inode that wasn't read is lost by design — this
     /// case is reserved for files that don't promise retention.
     async fn replace_live(&mut self) -> MicrosandboxResult<ParsedChunk> {
-        if let Some(src) = FileHandle::open(&self.primary_path).await? {
+        if let Some(src) =
+            FileHandle::open(&self.primary_path, &self.rotation.host_file_policy).await?
+        {
             self.live = Some(src);
         }
-        Ok(ParsedChunk {
-            entries: Vec::new(),
-            position: None,
-        })
+        Ok(ParsedChunk::default())
     }
 }
 
@@ -711,7 +749,7 @@ mod tests {
         LogFileConfig {
             filename: "runtime.log",
             format: LogFileFormat::Text,
-            max_rotation_index: 0,
+            max_rotation_index: if cfg!(unix) { 4 } else { 0 },
             produces: &[LogSource::System],
         },
         LogFileConfig {
@@ -756,6 +794,7 @@ mod tests {
             &opts.start,
             opts.until,
             opts.follow,
+            HostFilePolicy::Standard,
         )
         .await
     }
@@ -861,6 +900,68 @@ mod tests {
         assert_eq!(second.data, Bytes::from("second".as_bytes()));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn catches_up_when_rotation_shifts_the_slots_before_open() {
+        for config in &LOG_FILES[..2] {
+            let dir = tempfile::tempdir().unwrap();
+            let live_path = dir.path().join(config.filename);
+            let write_entry = |body: &str| {
+                let line = match config.format {
+                    LogFileFormat::Jsonl => {
+                        make_jsonl_line("2026-04-30T20:33:00.000Z", "stdout", body, Some(1))
+                    }
+                    LogFileFormat::Text => format!("2026-04-30T20:33:00.000Z {body}"),
+                };
+                write_lines(&live_path, &[line]);
+            };
+            write_entry("first");
+
+            let mut reader = Reader::open(
+                config,
+                dir.path(),
+                config.produces,
+                &LogStreamStart::Beginning,
+                FilePosition::default(),
+                HostFilePolicy::Standard,
+            )
+            .await
+            .unwrap();
+            let first = reader.read_chunk(None).await.unwrap();
+            assert_eq!(first.entries.len(), 1);
+
+            let rotate = |new_body: &str| {
+                for generation in (0..3).rev() {
+                    let from = reader.rotation.path(generation);
+                    let to = reader.rotation.path(generation + 1);
+                    if from.exists() {
+                        std::fs::rename(from, to).unwrap();
+                    }
+                }
+                write_entry(new_body);
+            };
+            rotate("second");
+            rotate("third");
+            let previous_inode = reader.live.as_ref().unwrap().inode;
+            let stale_slot = reader.rotation.find_index(previous_inode).await.unwrap();
+            rotate("fourth");
+            reader.handle_rotation(stale_slot).await.unwrap();
+
+            let mut bodies = Vec::new();
+            loop {
+                let chunk = reader.read_chunk(None).await.unwrap();
+                if !chunk.made_progress {
+                    break;
+                }
+                for (entry, _) in chunk.entries {
+                    bodies.push(String::from_utf8_lossy(&entry.data).trim_end().to_owned());
+                }
+            }
+
+            assert_eq!(bodies, ["second", "third", "fourth"], "{}", config.filename);
+        }
+    }
+
     #[tokio::test]
     async fn resume_from_cursor_starts_after_that_entry() {
         let lines = vec![
@@ -903,10 +1004,7 @@ mod tests {
             Some(1),
         )]);
         let bogus = LogCursor {
-            positions: vec![FilePosition {
-                generation: 0xffff_ffff_ffff_ffff,
-                offset: 0,
-            }],
+            positions: vec![FilePosition::new(u64::MAX, 0)],
         };
         let result = make_state(
             dir.path().to_path_buf(),

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+#[cfg(test)]
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -317,6 +318,9 @@ impl RuntimeOwnedRootDisk {
         let stage = tempfile::Builder::new()
             .prefix(".compact-")
             .tempdir_in(parent)
+            .map_err(RootDiskRolloverError::pre_rebind)?;
+        #[cfg(unix)]
+        microsandbox_utils::private_file::harden_existing_directory(stage.path())
             .map_err(RootDiskRolloverError::pre_rebind)?;
         let prefix = &self.state.layers[plan.prefix()];
         let boundary = prefix.last().expect("nonempty compact prefix");
@@ -662,7 +666,8 @@ impl RootDiskCompaction {
 impl RetiredRootDisk {
     pub(super) fn cleanup(self) {
         // Moving the journal to the sandbox root must not broaden retirement to original
-        // host-configured disks. Only private compaction/growth staging owns removable links.
+        // host-configured disks. Only private compaction/growth staging and managed qcow2
+        // layers directly in the sandbox directory own removable links.
         for path in self.paths {
             let private_stage = path
                 .strip_prefix(&self.parent)
@@ -670,7 +675,12 @@ impl RetiredRootDisk {
                 .and_then(|relative| relative.components().next())
                 .and_then(|component| component.as_os_str().to_str())
                 .is_some_and(|name| name.starts_with(".compact-") || name.starts_with(".grow-"));
-            if private_stage {
+            let managed_layer = path.parent() == Some(self.parent.as_path())
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_managed_layer_name);
+            if private_stage || managed_layer {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -976,6 +986,9 @@ pub fn grow_stopped_root(runtime_dir: &Path, target: u64) -> Result<bool, String
         .prefix(".grow-")
         .tempdir_in(super::layout::host_root(runtime_dir)?)
         .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    microsandbox_utils::private_file::harden_existing_directory(stage.path())
+        .map_err(|error| error.to_string())?;
     let mut next = state.clone();
     if next.launch_base.is_none() {
         next.launch_base = state.layers.first().map(|layer| layer.path.clone());
@@ -987,6 +1000,9 @@ pub fn grow_stopped_root(runtime_dir: &Path, target: u64) -> Result<bool, String
             .join(layer.path.file_name().ok_or("invalid root layer name")?);
         if index == last {
             microsandbox_utils::copy::fast_copy(&layer.path, &path).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            microsandbox_utils::private_file::harden_existing_file(&path)
+                .map_err(|error| error.to_string())?;
             layer.layer_id = new_id("layer");
             layer.integrity_root = None;
         } else {
@@ -1011,6 +1027,11 @@ pub fn grow_stopped_root(runtime_dir: &Path, target: u64) -> Result<bool, String
     // whichever durable journal won, without ever opening a partially rewritten filesystem.
     let _published = stage.keep();
     write_state(&state_path, &next)?;
+    RetiredRootDisk {
+        parent: super::layout::host_root(runtime_dir)?.to_path_buf(),
+        paths: state.layers.into_iter().map(|layer| layer.path).collect(),
+    }
+    .cleanup();
     Ok(true)
 }
 
@@ -1153,7 +1174,8 @@ fn publish_local_layer_closure(
     use super::local_disk::{LocalDiskAdmissions, link_exact};
 
     let directory = root.join("layers");
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    microsandbox_utils::private_file::create_private_dir_all(&directory)
+        .map_err(|e| e.to_string())?;
     let targets = layers
         .iter()
         .map(|layer| directory.join(format!("{}.{}", layer.layer_id, layer.format.as_str())))
@@ -1183,11 +1205,17 @@ fn publish_local_layer_closure(
                 // Relocate just that physical layer, never a linked source inode. This is the
                 // existing conversion path, not permission to change a captured predecessor.
                 let staging = tempfile::tempdir_in(&directory).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                microsandbox_utils::private_file::harden_existing_directory(staging.path())
+                    .map_err(|error| error.to_string())?;
                 let staged = staging.path().join("layer.qcow2");
                 microsandbox_utils::copy::fast_copy(&layer.path, &staged)
                     .map_err(|e| e.to_string())?;
                 microsandbox_image::checkpoint::relocate_qcow2_backing(&staged, previous)
                     .map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                microsandbox_utils::private_file::harden_existing_file(&staged)
+                    .map_err(|error| error.to_string())?;
                 if integrity.is_some() {
                     integrity = Some(
                         sparse_file_integrity(&staged)
@@ -1210,7 +1238,8 @@ fn publish_layer_closure(
     layers: &[RootDiskLayer],
 ) -> Result<Vec<Option<String>>, String> {
     let directory = root.join("layers");
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    microsandbox_utils::private_file::create_private_dir_all(&directory)
+        .map_err(|error| error.to_string())?;
     let mut integrities = Vec::with_capacity(layers.len());
     for (index, layer) in layers.iter().enumerate() {
         let target = directory.join(format!("{}.{}", layer.layer_id, layer.format.as_str()));
@@ -1218,6 +1247,9 @@ fn publish_layer_closure(
             // Published names differ from the active journal. Reflink/copy before rewriting:
             // the running VM and earlier checkpoints may still reference the source inode.
             let staging = tempfile::tempdir_in(&directory).map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            microsandbox_utils::private_file::harden_existing_directory(staging.path())
+                .map_err(|error| error.to_string())?;
             let staged = staging.path().join("layer.qcow2");
             microsandbox_utils::copy::fast_copy(&layer.path, &staged)
                 .map_err(|error| error.to_string())?;
@@ -1228,6 +1260,9 @@ fn publish_layer_closure(
                 previous.format.as_str()
             ));
             microsandbox_image::checkpoint::relocate_qcow2_backing(&staged, &backing)
+                .map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            microsandbox_utils::private_file::harden_existing_file(&staged)
                 .map_err(|error| error.to_string())?;
             let expected = layer
                 .integrity_root
@@ -1351,16 +1386,14 @@ fn write_state_with_sync(
     let parent = path
         .parent()
         .ok_or_else(|| RootDiskRolloverError::pre_rebind("root-disk state path has no parent"))?;
-    std::fs::create_dir_all(parent).map_err(RootDiskRolloverError::pre_rebind)?;
+    microsandbox_utils::private_file::create_private_dir_all(parent)
+        .map_err(RootDiskRolloverError::pre_rebind)?;
     let temporary = parent.join(format!(
         ".{ROOT_DISK_STATE_FILE}.{}.tmp",
         rand::random::<u64>()
     ));
     let bytes = serde_json::to_vec(state).map_err(RootDiskRolloverError::pre_rebind)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
+    let mut file = microsandbox_utils::private_file::create_new(&temporary)
         .map_err(RootDiskRolloverError::pre_rebind)?;
     file.write_all(&bytes)
         .map_err(RootDiskRolloverError::pre_rebind)?;
@@ -1383,6 +1416,12 @@ fn next_overlay_path(previous: &Path, layout: RootDiskLayout) -> PathBuf {
         RootDiskLayout::FlatRoot => "root",
     };
     parent.join(format!("{prefix}-{}.qcow2", &new_id("head")[5..]))
+}
+
+/// Managed qcow2 layers are named `<upper|root>-*.qcow2`; the base `upper.ext4` and
+/// `rootfs.raw` never match.
+fn is_managed_layer_name(name: &str) -> bool {
+    (name.starts_with("upper-") || name.starts_with("root-")) && name.ends_with(".qcow2")
 }
 
 fn new_id(prefix: &str) -> String {
@@ -1788,6 +1827,14 @@ mod tests {
         };
         let path = directory.path().join(ROOT_DISK_STATE_FILE);
         write_state(&path, &state).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let successor = directory.path().join("successor.qcow2");
         microsandbox_image::checkpoint::create_qcow2_overlay(&successor, 4096, &base, "raw")
             .await
@@ -1969,6 +2016,8 @@ mod tests {
             network: Default::default(),
             #[cfg(feature = "net")]
             deployment_profile: Default::default(),
+            #[cfg(feature = "net")]
+            multi_tenant: Default::default(),
             #[cfg(feature = "net")]
             sandbox_slot: 1,
             checkpoint_restore: None,
@@ -2266,6 +2315,83 @@ mod tests {
     }
 
     #[test]
+    fn stopped_growth_retires_the_previous_staged_chain() {
+        use super::*;
+        use microsandbox_image::ext4::{Ext4FormatOptions, format_ext4};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtime");
+        std::fs::create_dir(&root).unwrap();
+        let mib = 1024 * 1024;
+        let base = dir.path().join("upper.ext4");
+        format_ext4(
+            &base,
+            &Ext4FormatOptions {
+                size_bytes: 256 * mib,
+                journal_blocks: 4096,
+            },
+        )
+        .unwrap();
+        let stage = dir.path().join(".compact-previous");
+        std::fs::create_dir(&stage).unwrap();
+        let ancestor = stage.join("upper-a.qcow2");
+        let head = stage.join("upper-b.qcow2");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            microsandbox_image::checkpoint::create_qcow2_overlay(
+                &ancestor,
+                256 * mib,
+                &base,
+                "raw",
+            )
+            .await
+            .unwrap();
+            microsandbox_image::checkpoint::create_qcow2_overlay(
+                &head,
+                256 * mib,
+                &ancestor,
+                "qcow2",
+            )
+            .await
+            .unwrap();
+        });
+        let snapshot = dir.path().join("snapshot-ancestor.qcow2");
+        std::fs::hard_link(&ancestor, &snapshot).unwrap();
+        let layer = |path: &Path, format| RootDiskLayer {
+            layer_id: new_id("layer"),
+            path: path.to_path_buf(),
+            format,
+            integrity_root: None,
+        };
+        let state = RootDiskState {
+            schema: ROOT_DISK_STATE_SCHEMA.into(),
+            volume_id: new_id("vol"),
+            device_id: RootDiskLayout::ManagedUpper.device_id().into(),
+            layout: RootDiskLayout::ManagedUpper,
+            published_generation: 1,
+            launch_base: None,
+            growth_target: None,
+            layers: vec![
+                layer(&base, RootDiskFormat::Raw),
+                layer(&ancestor, RootDiskFormat::Qcow2),
+                layer(&head, RootDiskFormat::Qcow2),
+            ],
+        };
+        let journal = dir.path().join(ROOT_DISK_STATE_FILE);
+        write_state(&journal, &state).unwrap();
+
+        assert!(grow_stopped_root(&root, 512 * mib).unwrap());
+
+        let grown = read_state(&journal).unwrap();
+        assert_eq!(grown.launch_base.as_deref(), Some(base.as_path()));
+        assert!(grown.layers.iter().skip(1).all(|layer| layer.path.exists()));
+        assert!(!ancestor.exists() && !head.exists());
+        assert!(base.exists() && snapshot.exists());
+    }
+
+    #[test]
     fn stopped_growth_preserves_ancestors_and_recovers_pending_target() {
         use super::*;
         use microsandbox_image::ext4::{Ext4FormatOptions, format_ext4};
@@ -2453,6 +2579,78 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn compaction_removes_runtime_named_layers_but_keeps_base_and_snapshots() {
+        use super::*;
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("runtime");
+        std::fs::create_dir(&root).unwrap();
+        let base = sandbox.path().join("upper.ext4");
+        std::fs::write(&base, vec![71u8; 131072]).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut layers = vec![RootDiskLayer {
+            layer_id: new_id("layer"),
+            path: base.clone(),
+            format: RootDiskFormat::Raw,
+            integrity_root: Some(sparse_file_integrity(&base).unwrap().root),
+        }];
+        let names = [
+            "upper-sealed-000.qcow2".to_string(),
+            "upper-sealed-001.qcow2".to_string(),
+            format!("upper-restore-{:016x}.qcow2", 7u64),
+            format!("root-{}.qcow2", "b".repeat(32)),
+            format!("upper-{}.qcow2", "a".repeat(32)),
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let path = sandbox.path().join(name);
+            let prior = layers.last().unwrap();
+            rt.block_on(microsandbox_image::checkpoint::create_qcow2_overlay(
+                &path,
+                131072,
+                &prior.path,
+                prior.format.as_str(),
+            ))
+            .unwrap();
+            layers.push(RootDiskLayer {
+                layer_id: new_id("layer"),
+                format: RootDiskFormat::Qcow2,
+                integrity_root: (i + 1 < names.len())
+                    .then(|| sparse_file_integrity(&path).unwrap().root),
+                path,
+            });
+        }
+        let retained = sandbox.path().join("published-layer.qcow2");
+        std::fs::hard_link(&layers[1].path, &retained).unwrap();
+        let retained_bytes = std::fs::read(&retained).unwrap();
+        let journal = sandbox.path().join(ROOT_DISK_STATE_FILE);
+        write_state(
+            &journal,
+            &RootDiskState {
+                schema: ROOT_DISK_STATE_SCHEMA.into(),
+                volume_id: new_id("vol"),
+                device_id: RootDiskLayout::ManagedUpper.device_id().into(),
+                layout: RootDiskLayout::ManagedUpper,
+                published_generation: 4,
+                launch_base: None,
+                growth_target: None,
+                layers,
+            },
+        )
+        .unwrap();
+        compact_stopped_root(&root, None, false).unwrap();
+        for name in &names {
+            assert!(!sandbox.path().join(name).exists(), "{name} not removed");
+        }
+        for layer in read_state(&journal).unwrap().layers {
+            assert!(layer.path.exists());
+        }
+        assert!(base.exists());
+        assert_eq!(std::fs::read(&retained).unwrap(), retained_bytes);
     }
 
     use super::*;

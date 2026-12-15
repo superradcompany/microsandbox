@@ -47,6 +47,8 @@ impl DbPools {
         connect_timeout: Duration,
         busy_timeout: Duration,
     ) -> Result<Self, sqlx::Error> {
+        validate_max_connections(max_read_connections)?;
+
         let write = DbWriteConnection::open(db_path, connect_timeout, busy_timeout).await?;
         let read =
             DbReadConnection::open(db_path, max_read_connections, connect_timeout, busy_timeout)
@@ -64,6 +66,10 @@ impl DbPools {
         &self.write
     }
 }
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
 
 /// Open a sqlx-backed SQLite pool wrapped as a sea-orm `DatabaseConnection`.
 ///
@@ -85,6 +91,8 @@ pub(crate) async fn build_pool(
     busy_timeout: Duration,
     create_if_missing: bool,
 ) -> Result<DatabaseConnection, sqlx::Error> {
+    validate_max_connections(max_connections)?;
+
     let db_path = crate::private_storage::prepare_database_file(db_path, create_if_missing)
         .map_err(sqlx::Error::Io)?;
 
@@ -115,6 +123,15 @@ pub(crate) async fn build_pool(
     Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
 }
 
+fn validate_max_connections(max_connections: u32) -> Result<(), sqlx::Error> {
+    if max_connections == 0 {
+        return Err(sqlx::Error::Configuration(
+            "database.max_connections must be at least 1".into(),
+        ));
+    }
+    Ok(())
+}
+
 //--------------------------------------------------------------------------------------------------
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
@@ -133,6 +150,32 @@ mod tests {
     use sqlx::{ConnectOptions, Executor};
 
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_open_validates_database_max_connections() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("msb.db");
+        let unopened = root.path().join("unopened.db");
+        let timeout = Duration::from_secs(5);
+
+        DbPools::open(&path, 1, timeout, timeout).await.unwrap();
+
+        for error in [
+            DbReadConnection::open(&path, 0, timeout, timeout)
+                .await
+                .unwrap_err(),
+            DbPools::open(&unopened, 0, timeout, timeout)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, sqlx::Error::Configuration(message)
+                    if message.to_string() == "database.max_connections must be at least 1"),
+                "{error}"
+            );
+        }
+        assert!(!unopened.exists());
+    }
 
     #[tokio::test]
     async fn catalog_open_retries_busy_setup_within_connect_timeout() {

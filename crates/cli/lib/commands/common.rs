@@ -1,17 +1,19 @@
 //! Common sandbox configuration flags shared between commands.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "net")]
+use clap::ArgGroup;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
 #[cfg(feature = "net")]
 use microsandbox::OutboundProxy;
 use microsandbox::VolumeKind;
-use microsandbox::backend::{Backend, LocalBackend};
+use microsandbox::context::{Context, LocalContext};
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, DiskImageFormat, FlatClone, GuestClockPolicy, MountBuilder,
-    Patch, RootDiskBuilder, Sandbox, SandboxBuilder, SandboxHandle, SecurityProfile,
+    Patch, RootDiskBuilder, Sandbox, SandboxBuilder, SandboxRecord, SecurityProfile,
     TransparentHugePagePolicy, VolumeMount, VsockSocketType,
 };
 #[cfg(feature = "net")]
@@ -25,19 +27,46 @@ use microsandbox_types::SecretSubstitution;
 use crate::ui;
 
 //--------------------------------------------------------------------------------------------------
-// Functions: Backend resolution
+// Constants
 //--------------------------------------------------------------------------------------------------
+
+static CLI_CONTEXT: OnceLock<Arc<dyn Context>> = OnceLock::new();
+
+//--------------------------------------------------------------------------------------------------
+// Functions: Context resolution
+//--------------------------------------------------------------------------------------------------
+
+/// Install the command destination once, after fallible profile resolution in main.
+pub fn set_cli_context(context: Arc<dyn Context>) -> microsandbox::MicrosandboxResult<()> {
+    CLI_CONTEXT.set(context).map_err(|_| {
+        microsandbox::MicrosandboxError::InvalidConfig("CLI context was already initialized".into())
+    })
+}
+
+/// Borrow the command's captured destination. Direct library callers resolve explicitly.
+pub fn selected_context() -> microsandbox::MicrosandboxResult<Arc<dyn Context>> {
+    match CLI_CONTEXT.get() {
+        Some(context) => Ok(context.clone()),
+        None => microsandbox::resolve_default_backend(),
+    }
+}
+
+/// Read a provider observation for CLI inspection and explicit lifecycle commands.
+pub(crate) async fn sandbox_record(name: &str) -> microsandbox::MicrosandboxResult<SandboxRecord> {
+    let context = crate::commands::common::selected_context()?;
+    context.sandbox_ops().get(context.clone(), name).await
+}
 
 /// Resolve the process-wide local backend exactly once at the CLI entry point.
 ///
 /// CLI commands always operate against the active default backend. Returns
-/// an `Arc<dyn Backend>` plus a borrow of the `LocalBackend` inside it so
+/// an `Arc<dyn Context>` plus a borrow of the `LocalContext` inside it so
 /// callers can dispatch through either the trait or the local-only APIs.
 /// Errors when the resolved default backend isn't a local one (e.g. when
 /// the user has installed a cloud profile but is running a local-only
 /// command).
-pub fn resolve_local_backend() -> anyhow::Result<Arc<dyn Backend>> {
-    let backend = microsandbox::backend::default_backend();
+pub fn resolve_local_backend() -> anyhow::Result<Arc<dyn Context>> {
+    let backend = crate::commands::common::selected_context()?;
     if backend.as_local().is_none() {
         anyhow::bail!(
             "this command requires a local backend, but the active default is a cloud backend"
@@ -48,7 +77,10 @@ pub fn resolve_local_backend() -> anyhow::Result<Arc<dyn Backend>> {
 
 /// Display relaxed-restore diagnostics even when ordinary progress is quiet.
 pub(crate) async fn display_restore_warnings(sandbox: &Sandbox) {
-    if !sandbox.config().resumed_from_full_snapshot() {
+    if !sandbox
+        .launch_info()
+        .is_some_and(|info| info.resumed_from_full_snapshot)
+    {
         return;
     }
     match sandbox.restore_warnings().await {
@@ -66,8 +98,8 @@ pub(crate) async fn display_restore_warnings(sandbox: &Sandbox) {
     }
 }
 
-/// Borrow the `LocalBackend` inside the resolved default backend, or error.
-pub fn local_backend_ref(backend: &Arc<dyn Backend>) -> anyhow::Result<&LocalBackend> {
+/// Borrow the `LocalContext` inside the resolved default backend, or error.
+pub fn local_backend_ref(backend: &Arc<dyn Context>) -> anyhow::Result<&LocalContext> {
     backend
         .as_local()
         .ok_or_else(|| anyhow::anyhow!("this command requires a local backend"))
@@ -114,6 +146,21 @@ pub struct SandboxConfigSources {
 
 /// Common sandbox configuration flags shared between `msb run` and `msb create`.
 #[derive(Debug, Default, Args)]
+#[cfg_attr(
+    feature = "net",
+    command(
+        group(
+            ArgGroup::new("socks5_password_source")
+                .args(["socks5_password_env", "socks5_password_store"])
+                .multiple(false)
+        ),
+        group(
+            ArgGroup::new("http_connect_password_source")
+                .args(["http_connect_password_env", "http_connect_password_store"])
+                .multiple(false)
+        )
+    )
+)]
 pub struct SandboxOpts {
     /// Sparse root and scoped configuration inputs.
     #[command(flatten)]
@@ -151,7 +198,7 @@ pub struct SandboxOpts {
     #[arg(long, value_name = "POLICY", value_parser = ["always", "madvise", "never"])]
     pub thp: Option<String>,
 
-    /// Enable or disable nested virtualization. Omission uses the runtime default.
+    /// Enable nested virtualization, or pass `--nested-virt false` to disable it. Omission uses the runtime default.
     #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub nested_virt: Option<bool>,
 
@@ -326,6 +373,7 @@ pub struct SandboxOpts {
 
     /// Root disk for OCI images (e.g. 8G, tmpfs:2G, flat:8G,
     /// ./scratch.img, ./scratch.qcow2:format=qcow2,fstype=ext4).
+    /// Snapshot launches accept a size only, growing the child disk and filesystem.
     #[arg(long = "root-disk", value_name = "SPEC")]
     pub root_disk: Option<String>,
 
@@ -556,7 +604,7 @@ pub struct SandboxOpts {
     #[arg(long)]
     pub max_udp_connections: Option<usize>,
 
-    /// Require inspectable request authority for hostname allows (default: true).
+    /// Require inspectable request authority for hostname allows (default: true). Use `--net-strict false` to disable.
     #[cfg(feature = "net")]
     #[arg(long = "net-strict", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub net_strict: Option<bool>,
@@ -585,7 +633,7 @@ pub struct SandboxOpts {
     #[arg(
         long,
         value_name = "USERNAME",
-        requires_all = ["proxy", "socks5_password_env"]
+        requires_all = ["proxy", "socks5_password_source"]
     )]
     pub socks5_username: Option<String>,
 
@@ -594,16 +642,27 @@ pub struct SandboxOpts {
     #[arg(
         long,
         value_name = "ENV_VAR",
-        requires_all = ["proxy", "socks5_username"]
+        requires_all = ["proxy", "socks5_username"],
+        conflicts_with = "socks5_password_store"
     )]
     pub socks5_password_env: Option<String>,
+
+    /// Host secret-store reference containing the SOCKS5 password.
+    #[cfg(feature = "net")]
+    #[arg(
+        long,
+        value_name = "REFERENCE",
+        requires_all = ["proxy", "socks5_username"],
+        conflicts_with = "socks5_password_env"
+    )]
+    pub socks5_password_store: Option<String>,
 
     /// Username for HTTP CONNECT proxy authentication.
     #[cfg(feature = "net")]
     #[arg(
         long,
         value_name = "USERNAME",
-        requires_all = ["proxy", "http_connect_password_env"]
+        requires_all = ["proxy", "http_connect_password_source"]
     )]
     pub http_connect_username: Option<String>,
 
@@ -612,9 +671,20 @@ pub struct SandboxOpts {
     #[arg(
         long,
         value_name = "ENV_VAR",
-        requires_all = ["proxy", "http_connect_username"]
+        requires_all = ["proxy", "http_connect_username"],
+        conflicts_with = "http_connect_password_store"
     )]
     pub http_connect_password_env: Option<String>,
+
+    /// Host secret-store reference containing the HTTP CONNECT proxy password.
+    #[cfg(feature = "net")]
+    #[arg(
+        long,
+        value_name = "REFERENCE",
+        requires_all = ["proxy", "http_connect_username"],
+        conflicts_with = "http_connect_password_env"
+    )]
+    pub http_connect_password_store: Option<String>,
 
     // --- TLS interception ---
     /// Intercept and inspect HTTPS traffic via a built-in TLS proxy.
@@ -622,9 +692,9 @@ pub struct SandboxOpts {
     #[arg(long)]
     pub tls_intercept: bool,
 
-    /// TCP port to apply TLS interception on (default: 443).
+    /// TCP port to apply TLS interception on (default: 443). Can be specified multiple times.
     #[cfg(feature = "net")]
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub tls_intercept_port: Vec<u16>,
 
     /// Skip TLS interception for this domain (e.g. *.internal.com).
@@ -757,15 +827,17 @@ enum CopyKind {
 //--------------------------------------------------------------------------------------------------
 
 impl SandboxOpts {
-    /// Builds the protocol-specific proxy selected by the CLI flags.
+    /// Builds the protocol-specific proxy selected by flags or an atomic file input.
     #[cfg(feature = "net")]
-    fn build_outbound_proxy(&self) -> anyhow::Result<Option<OutboundProxy>> {
+    pub(crate) fn build_outbound_proxy(&self) -> anyhow::Result<Option<OutboundProxy>> {
         let Some(raw) = self.proxy.as_deref() else {
             if self.socks4_user_id.is_some()
                 || self.socks5_username.is_some()
                 || self.socks5_password_env.is_some()
+                || self.socks5_password_store.is_some()
                 || self.http_connect_username.is_some()
                 || self.http_connect_password_env.is_some()
+                || self.http_connect_password_store.is_some()
             {
                 anyhow::bail!("proxy authentication flags require --proxy");
             }
@@ -777,6 +849,7 @@ impl SandboxOpts {
                 if self.socks4_user_id.is_some()
                     || self.socks5_username.is_some()
                     || self.socks5_password_env.is_some()
+                    || self.socks5_password_store.is_some()
                 {
                     anyhow::bail!(
                         "SOCKS authentication flags cannot be used with an http:// proxy"
@@ -787,35 +860,48 @@ impl SandboxOpts {
                 let proxy = match (
                     self.http_connect_username.as_deref(),
                     self.http_connect_password_env.as_deref(),
+                    self.http_connect_password_store.as_deref(),
                 ) {
-                    (Some(username), Some(password_env)) => {
+                    (Some(username), Some(password_env), None) => {
                         proxy.credentials(username, microsandbox::SecretSource::env(password_env))
                     }
-                    (Some(_), None) => {
+                    (Some(username), None, Some(reference)) => {
+                        proxy.credentials(username, microsandbox::SecretSource::store(reference))
+                    }
+                    (Some(_), None, None) => {
                         anyhow::bail!(
-                            "--http-connect-username requires --http-connect-password-env"
+                            "--http-connect-username requires --http-connect-password-env or --http-connect-password-store"
                         )
                     }
-                    (None, Some(_)) => {
+                    (None, Some(_), None) => {
                         anyhow::bail!(
                             "--http-connect-password-env requires --http-connect-username"
                         )
                     }
-                    (None, None) => proxy,
+                    (None, None, Some(_)) => {
+                        anyhow::bail!(
+                            "--http-connect-password-store requires --http-connect-username"
+                        )
+                    }
+                    (None, None, None) => proxy,
+                    (_, Some(_), Some(_)) => anyhow::bail!(
+                        "--http-connect-password-env and --http-connect-password-store are mutually exclusive"
+                    ),
                 };
                 Ok(Some(proxy.build()?))
             }
             OutboundProxy::Socks4 { address, .. } => {
-                if self.socks5_username.is_some() || self.socks5_password_env.is_some() {
-                    anyhow::bail!(
-                        "--socks5-username and --socks5-password-env require a socks5:// proxy"
-                    );
-                }
-                if self.http_connect_username.is_some() || self.http_connect_password_env.is_some()
+                if self.socks5_username.is_some()
+                    || self.socks5_password_env.is_some()
+                    || self.socks5_password_store.is_some()
                 {
-                    anyhow::bail!(
-                        "--http-connect-username and --http-connect-password-env require an http:// proxy"
-                    );
+                    anyhow::bail!("SOCKS5 authentication flags require a socks5:// proxy");
+                }
+                if self.http_connect_username.is_some()
+                    || self.http_connect_password_env.is_some()
+                    || self.http_connect_password_store.is_some()
+                {
+                    anyhow::bail!("HTTP CONNECT authentication flags require an http:// proxy");
                 }
 
                 let proxy = OutboundProxyBuilder::new().socks4(address.to_string());
@@ -829,28 +915,40 @@ impl SandboxOpts {
                 if self.socks4_user_id.is_some() {
                     anyhow::bail!("--socks4-user-id requires a socks4:// proxy");
                 }
-                if self.http_connect_username.is_some() || self.http_connect_password_env.is_some()
+                if self.http_connect_username.is_some()
+                    || self.http_connect_password_env.is_some()
+                    || self.http_connect_password_store.is_some()
                 {
-                    anyhow::bail!(
-                        "--http-connect-username and --http-connect-password-env require an http:// proxy"
-                    );
+                    anyhow::bail!("HTTP CONNECT authentication flags require an http:// proxy");
                 }
 
                 let proxy = OutboundProxyBuilder::new().socks5(address.to_string());
                 let proxy = match (
                     self.socks5_username.as_deref(),
                     self.socks5_password_env.as_deref(),
+                    self.socks5_password_store.as_deref(),
                 ) {
-                    (Some(username), Some(password_env)) => {
+                    (Some(username), Some(password_env), None) => {
                         proxy.credentials(username, microsandbox::SecretSource::env(password_env))
                     }
-                    (Some(_), None) => {
-                        anyhow::bail!("--socks5-username requires --socks5-password-env")
+                    (Some(username), None, Some(reference)) => {
+                        proxy.credentials(username, microsandbox::SecretSource::store(reference))
                     }
-                    (None, Some(_)) => {
+                    (Some(_), None, None) => {
+                        anyhow::bail!(
+                            "--socks5-username requires --socks5-password-env or --socks5-password-store"
+                        )
+                    }
+                    (None, Some(_), None) => {
                         anyhow::bail!("--socks5-password-env requires --socks5-username")
                     }
-                    (None, None) => proxy,
+                    (None, None, Some(_)) => {
+                        anyhow::bail!("--socks5-password-store requires --socks5-username")
+                    }
+                    (None, None, None) => proxy,
+                    (_, Some(_), Some(_)) => anyhow::bail!(
+                        "--socks5-password-env and --socks5-password-store are mutually exclusive"
+                    ),
                 };
                 Ok(Some(proxy.build()?))
             }
@@ -1192,8 +1290,10 @@ impl SandboxOpts {
             || self.socks4_user_id.is_some()
             || self.socks5_username.is_some()
             || self.socks5_password_env.is_some()
+            || self.socks5_password_store.is_some()
             || self.http_connect_username.is_some()
             || self.http_connect_password_env.is_some()
+            || self.http_connect_password_store.is_some()
             || self.tls_intercept
             || !self.tls_intercept_port.is_empty()
             || !self.tls_bypass.is_empty()
@@ -1224,8 +1324,7 @@ impl SandboxConfigSources {
         self.sources.iter()
     }
 
-    #[cfg(test)]
-    /// Append a source while constructing resolver fixtures.
+    /// Append an explicit configuration source.
     pub(crate) fn source(mut self, kind: SandboxConfigKind, path: impl Into<PathBuf>) -> Self {
         self.sources.push(SandboxConfigSource {
             kind,
@@ -1263,7 +1362,7 @@ impl SandboxConfigKind {
     /// The long option spelling, without its leading dashes.
     const fn long(self) -> &'static str {
         match self {
-            Self::Root => "conf",
+            Self::Root => "file",
             Self::Network => "net-conf",
             Self::Resources => "resource-conf",
             Self::Runtime => "runtime-conf",
@@ -1275,13 +1374,19 @@ impl SandboxConfigKind {
 
     /// The long option spelling used when persisting an installed alias.
     pub(crate) fn flag(self) -> String {
-        format!("--{}", self.long())
+        // Installed commands can outlive the CLI that generated them.
+        match self {
+            Self::Root => "--conf".to_owned(),
+            _ => format!("--{}", self.long()),
+        }
     }
 
     /// User-facing help for this configuration source.
     const fn help(self) -> &'static str {
         match self {
-            Self::Root => "Load a sparse single-sandbox configuration",
+            Self::Root => {
+                "Load a Sandboxfile or another sandbox YAML file. Repeat to layer files in order"
+            }
             Self::Network => "Load an unwrapped network configuration",
             Self::Resources => "Load an unwrapped resource and lifecycle configuration",
             Self::Runtime => "Load an unwrapped runtime configuration",
@@ -1304,6 +1409,7 @@ impl Args for SandboxConfigSources {
                 command.arg(
                     Arg::new(kind.id())
                         .long(kind.long())
+                        .visible_aliases((kind == SandboxConfigKind::Root).then_some("conf"))
                         .value_name("PATH")
                         .help(kind.help())
                         .action(ArgAction::Append)
@@ -1435,7 +1541,11 @@ fn apply_sandbox_opts_inner(
     // --- Environment ---
     for env_str in &opts.env {
         let (k, v) = ui::parse_env(env_str).map_err(anyhow::Error::msg)?;
-        builder = builder.env(k, v);
+        builder = if env_str.contains('=') {
+            builder.env(k, v)
+        } else {
+            builder.host_env(k, v)
+        };
     }
 
     // --- Labels ---
@@ -1537,10 +1647,20 @@ fn apply_sandbox_opts_inner(
             let mut init_envs = Vec::with_capacity(opts.init_env.len());
             for entry in &opts.init_env {
                 let (k, v) = ui::parse_env(entry).map_err(anyhow::Error::msg)?;
-                init_envs.push((k, v));
+                init_envs.push((k, v, !entry.contains('=')));
             }
             let init_args = opts.init_arg.clone();
-            builder = builder.init_with(init_path, |i| i.args(init_args).envs(init_envs));
+            builder = builder.init_with(init_path, |i| {
+                init_envs
+                    .into_iter()
+                    .fold(i.args(init_args), |i, (key, value, host)| {
+                        if host {
+                            i.host_env(key, value)
+                        } else {
+                            i.env(key, value)
+                        }
+                    })
+            });
         }
     }
 
@@ -1551,10 +1671,10 @@ fn apply_sandbox_opts_inner(
 
     // --- Lifecycle ---
     if let Some(ref dur) = opts.max_duration {
-        builder = builder.max_duration(parse_duration_secs(dur)?);
+        builder = builder.max_duration(std::time::Duration::from_secs(parse_duration_secs(dur)?));
     }
     if let Some(ref dur) = opts.idle_timeout {
-        builder = builder.idle_timeout(parse_duration_secs(dur)?);
+        builder = builder.idle_timeout(std::time::Duration::from_secs(parse_duration_secs(dur)?));
     }
 
     // --- Host communication ---
@@ -1940,27 +2060,22 @@ fn validate_guest_path(context: &str, path: &str) -> anyhow::Result<()> {
 ///
 /// Accepts: `SRC:DST[:ro|rw][,noexec][,nosuid][,nodev][,follow-root-symlinks][,stat-virt=...][,host-perms=...][,uid=...,gid=...]`.
 pub fn apply_volume(builder: SandboxBuilder, spec: &str) -> anyhow::Result<SandboxBuilder> {
-    let parsed = parse_volume_mount_spec(spec)?;
-    let is_path = microsandbox_utils::looks_like_local_path_text(parsed.source);
-    let source = parsed.source.to_string();
-    let guest = parsed.guest.to_string();
-    let options = parsed.options;
+    if builder.is_snapshot_launch() {
+        let (guest, mount) = parse_restore_volume(spec)?;
+        return Ok(builder.snapshot_volume(guest, |_| mount));
+    }
+    let (guest, mount) = volume_mount(spec)?;
 
     // Keep SDK validation at the existing SandboxBuilder boundary. YAML uses
     // the same configurator below but builds the individual mount immediately.
-    Ok(builder.volume(guest, move |mount| {
-        configure_volume_mount(mount, &source, is_path, options)
-    }))
+    Ok(builder.volume(guest, move |_| mount))
 }
 
-/// Restore-only guest-path shorthand; explicit mappings retain the existing path grammar.
-pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
-    if spec.starts_with('/') && !spec.contains(':') {
-        return Ok((spec.into(), MountBuilder::new(spec).captured()));
-    }
+/// Parse a `-v/--volume` spec into its guest path and mount builder.
+pub(crate) fn volume_mount(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
     let parsed = parse_volume_mount_spec(spec)?;
-    let guest = parsed.guest.to_string();
     let is_path = microsandbox_utils::looks_like_local_path_text(parsed.source);
+    let guest = parsed.guest.to_string();
     let mount = configure_volume_mount(
         MountBuilder::new(&guest),
         parsed.source,
@@ -1968,6 +2083,14 @@ pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountB
         parsed.options,
     );
     Ok((guest, mount))
+}
+
+/// Restore-only guest-path shorthand; explicit mappings retain the existing path grammar.
+pub(crate) fn parse_restore_volume(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
+    if spec.starts_with('/') && !spec.contains(':') {
+        return Ok((spec.into(), MountBuilder::new(spec).captured()));
+    }
+    volume_mount(spec)
 }
 
 /// Parse and materialize a bind mount with the shared `-v/--volume` options.
@@ -3587,17 +3710,17 @@ pub(crate) fn use_interactive_tty(stdin_is_terminal: bool, no_tty: bool) -> bool
 /// Resolution order when the user supplies no explicit command:
 /// 1. Image entrypoint [+ cmd]
 /// 2. Image cmd alone
-/// 3. `config.spec.runtime.shell` (interactive only)
+/// 3. `runtime.shell` (interactive only)
 /// 4. `/bin/sh` (interactive only)
 pub fn resolve_command(
-    config: &microsandbox::sandbox::SandboxConfig,
+    runtime: &microsandbox_types::SandboxRuntimeOptions,
     user_command: Vec<String>,
     interactive: bool,
 ) -> anyhow::Result<(Option<String>, Vec<String>)> {
     let cmd_override = (!user_command.is_empty()).then_some(user_command.as_slice());
     match microsandbox_types::resolve_default_command(
-        config.spec.runtime.entrypoint.as_deref(),
-        config.spec.runtime.cmd.as_deref(),
+        runtime.entrypoint.as_deref(),
+        runtime.cmd.as_deref(),
         cmd_override,
     ) {
         Ok(command) => return Ok((Some(command.program), command.args)),
@@ -3607,7 +3730,7 @@ pub fn resolve_command(
 
     // Fall back to configured shell (or /bin/sh) in interactive mode.
     if interactive {
-        let shell = config.spec.runtime.shell.as_deref().unwrap_or("/bin/sh");
+        let shell = runtime.shell.as_deref().unwrap_or("/bin/sh");
         return Ok((Some(shell.to_string()), vec![]));
     }
 
@@ -3623,7 +3746,7 @@ pub fn resolve_command(
 /// workload start shape; reapplying it here would turn ordinary maintenance
 /// commands like `msb exec app -- date` into `entrypoint date`.
 pub fn resolve_exec_command(
-    config: &microsandbox::sandbox::SandboxConfig,
+    runtime: &microsandbox_types::SandboxRuntimeOptions,
     user_command: Vec<String>,
     interactive: bool,
 ) -> anyhow::Result<(Option<String>, Vec<String>)> {
@@ -3633,7 +3756,7 @@ pub fn resolve_exec_command(
         return Ok((Some(cmd), parts));
     }
 
-    resolve_command(config, user_command, interactive)
+    resolve_command(runtime, user_command, interactive)
 }
 
 /// Parse an rlimit spec: `RESOURCE=LIMIT` or `RESOURCE=SOFT:HARD`.
@@ -3657,20 +3780,21 @@ pub fn parse_label_selectors(labels: &[String]) -> Vec<(String, String)> {
 }
 
 /// List every page of sandboxes matching repeatable `--label KEY[=VALUE]` selectors.
-pub async fn list_sandboxes(labels: &[String]) -> anyhow::Result<Vec<SandboxHandle>> {
+pub async fn list_sandboxes(labels: &[String]) -> anyhow::Result<Vec<SandboxRecord>> {
     let labels = parse_label_selectors(labels);
     let mut cursor: Option<String> = None;
     let mut sandboxes = Vec::new();
 
     loop {
-        let page = Sandbox::list_with(|list| {
-            let list = list.limit(100).labels(labels.clone());
-            match cursor.as_ref() {
-                Some(cursor) => list.cursor(cursor.clone()),
-                None => list,
-            }
-        })
-        .await?;
+        let context = crate::commands::common::selected_context()?;
+        let query = microsandbox::SandboxListBuilder::default()
+            .limit(100)
+            .labels(labels.clone());
+        let query = match cursor.as_ref() {
+            Some(cursor) => query.cursor(cursor.clone()),
+            None => query,
+        };
+        let page = context.sandbox_ops().list(context.clone(), query).await?;
         sandboxes.extend(page.sandboxes);
 
         match page.next_cursor {
@@ -3728,6 +3852,51 @@ pub async fn resolve_bulk_targets(
     Ok(resolved)
 }
 
+/// Compute a CLI `--replace` hint when local sandbox creation fails with
+/// `SandboxAlreadyExists`, or `None` when replacement does not apply (remote
+/// context, `--replace` already passed, or a non-directory leftover entry).
+pub(crate) fn sandbox_already_exists_replace_hint(
+    is_local: bool,
+    error: &microsandbox::MicrosandboxError,
+    name: &str,
+    is_named: bool,
+    opts: &SandboxOpts,
+) -> Option<String> {
+    let microsandbox::MicrosandboxError::SandboxAlreadyExists(message) = error else {
+        return None;
+    };
+    if !is_local
+        || opts.replace
+        || opts.replace_with_timeout.is_some()
+        || !message.contains(".replace()")
+    {
+        return None;
+    }
+    if is_named {
+        Some(format!("rerun with --replace to recreate '{name}'"))
+    } else {
+        Some(format!(
+            "rerun with --name '{name}' --replace to recreate '{name}'"
+        ))
+    }
+}
+
+/// Render a sandbox-creation error, adding a local `--replace` CLI hint when applicable.
+pub(crate) fn render_create_sandbox_error(
+    is_local: bool,
+    error: microsandbox::MicrosandboxError,
+    name: &str,
+    is_named: bool,
+    opts: &SandboxOpts,
+) -> anyhow::Error {
+    if let Some(hint) = sandbox_already_exists_replace_hint(is_local, &error, name, is_named, opts)
+    {
+        ui::error_with_lines(&error.to_string(), &[ui::ErrorLine::Hint(&hint)]);
+        return ui::AlreadyRenderedError.into();
+    }
+    error.into()
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -3739,8 +3908,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use microsandbox::sandbox::{
-        HostPermissions, MountOptions, Patch, RootfsSource, SandboxConfig, StatVirtualization,
-        VolumeMount,
+        HostPermissions, MountOptions, NamedVolumeMode, Patch, RootfsSource, SandboxConfig,
+        StatVirtualization, VolumeMount,
     };
 
     use super::*;
@@ -3775,6 +3944,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn tls_intercept_port_accepts_repeated_ports_and_rejects_zero() {
+        let matches = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from([
+                "test",
+                "--tls-intercept-port",
+                "443",
+                "--tls-intercept-port",
+                "8442",
+            ])
+            .unwrap();
+        let opts = SandboxOpts::from_arg_matches(&matches).unwrap();
+        assert_eq!(opts.tls_intercept_port, vec![443, 8442]);
+
+        let err = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--tls-intercept-port", "0"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]
@@ -4244,6 +4434,45 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[test]
+    fn outbound_proxy_builds_http_connect_store_credentials() {
+        let opts = SandboxOpts {
+            proxy: Some("http://127.0.0.1:3128".into()),
+            http_connect_username: Some("sandbox".into()),
+            http_connect_password_store: Some("proxy/http".into()),
+            ..Default::default()
+        };
+
+        let proxy = opts.build_outbound_proxy().unwrap().unwrap();
+        let json = serde_json::to_value(proxy).unwrap();
+        assert_eq!(json["protocol"], "http_connect");
+        assert_eq!(json["address"], "127.0.0.1:3128");
+        assert_eq!(json["credentials"]["username"], "sandbox");
+        assert_eq!(json["credentials"]["password"]["kind"], "store");
+        assert_eq!(json["credentials"]["password"]["reference"], "proxy/http");
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn outbound_proxy_builds_socks5_store_credentials() {
+        let opts = SandboxOpts {
+            proxy: Some("socks5://127.0.0.1:1080".into()),
+            socks5_username: Some("sandbox".into()),
+            socks5_password_store: Some("proxy/production".into()),
+            ..Default::default()
+        };
+
+        let proxy = opts.build_outbound_proxy().unwrap().unwrap();
+        let json = serde_json::to_value(proxy).unwrap();
+        assert_eq!(json["credentials"]["username"], "sandbox");
+        assert_eq!(json["credentials"]["password"]["kind"], "store");
+        assert_eq!(
+            json["credentials"]["password"]["reference"],
+            "proxy/production"
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
     fn outbound_proxy_without_credentials_omits_the_wire_field() {
         let opts = SandboxOpts {
             proxy: Some("http://127.0.0.1:3128".into()),
@@ -4258,6 +4487,16 @@ mod tests {
     #[cfg(feature = "net")]
     #[test]
     fn outbound_proxy_rejects_protocol_specific_auth_on_the_wrong_protocol() {
+        for protocol in ["http", "socks4"] {
+            let options = SandboxOpts {
+                proxy: Some(format!("{protocol}://127.0.0.1:1080")),
+                socks5_username: Some("sandbox".into()),
+                socks5_password_store: Some("proxy/production".into()),
+                ..Default::default()
+            };
+            assert!(options.build_outbound_proxy().is_err());
+        }
+
         let socks4 = SandboxOpts {
             proxy: Some("socks4://127.0.0.1:1080".into()),
             socks5_username: Some("sandbox".into()),
@@ -5360,8 +5599,8 @@ mod tests {
     #[test]
     fn resolve_command_prepends_entrypoint_to_explicit_run_command() {
         let config = command_config(Some(&["start"]), None);
-        let (cmd, args) =
-            resolve_command(&config, vec!["date".to_string()], false).expect("resolve command");
+        let (cmd, args) = resolve_command(&config.spec.runtime, vec!["date".to_string()], false)
+            .expect("resolve command");
 
         assert_eq!(cmd.as_deref(), Some("start"));
         assert_eq!(args, vec!["date".to_string()]);
@@ -5371,7 +5610,7 @@ mod tests {
     fn resolve_command_replaces_stored_cmd_with_run_override() {
         let config = command_config(Some(&["start", "--verbose"]), Some(&["serve", "--http"]));
         let (cmd, args) = resolve_command(
-            &config,
+            &config.spec.runtime,
             vec!["worker".to_string(), "--once".to_string()],
             false,
         )
@@ -5391,8 +5630,9 @@ mod tests {
     #[test]
     fn resolve_exec_command_runs_explicit_command_directly() {
         let config = command_config(Some(&["start"]), None);
-        let (cmd, args) = resolve_exec_command(&config, vec!["date".to_string()], false)
-            .expect("resolve exec command");
+        let (cmd, args) =
+            resolve_exec_command(&config.spec.runtime, vec!["date".to_string()], false)
+                .expect("resolve exec command");
 
         assert_eq!(cmd.as_deref(), Some("date"));
         assert!(args.is_empty());
@@ -5402,7 +5642,7 @@ mod tests {
     fn resolve_exec_command_keeps_explicit_command_args() {
         let config = command_config(Some(&["start"]), None);
         let (cmd, args) = resolve_exec_command(
-            &config,
+            &config.spec.runtime,
             vec!["sh".to_string(), "-lc".to_string(), "echo ok".to_string()],
             false,
         )
@@ -5415,8 +5655,8 @@ mod tests {
     #[test]
     fn resolve_exec_command_without_explicit_command_uses_image_defaults() {
         let config = command_config(Some(&["start"]), Some(&["default"]));
-        let (cmd, args) =
-            resolve_exec_command(&config, Vec::new(), false).expect("resolve exec command");
+        let (cmd, args) = resolve_exec_command(&config.spec.runtime, Vec::new(), false)
+            .expect("resolve exec command");
 
         assert_eq!(cmd.as_deref(), Some("start"));
         assert_eq!(args, vec!["default".to_string()]);
@@ -5455,6 +5695,24 @@ mod tests {
             }
             other => panic!("expected named mount, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn volume_mount_named_source_carries_only_the_default_creation_intent() {
+        let (_, plain) = volume_mount("data:/vol").unwrap();
+        let (_, with_quota) = volume_mount("data:/vol:quota=64").unwrap();
+
+        let plain = plain.build().unwrap();
+        let with_quota = with_quota.build().unwrap();
+        let plain_create = plain.named_create().unwrap();
+        let quota_create = with_quota.named_create().unwrap();
+
+        assert_eq!(plain_create.mode, NamedVolumeMode::EnsureExists);
+        assert_eq!(plain_create.kind, VolumeKind::Directory);
+        assert_eq!(plain_create.quota_mib, None);
+        assert_eq!(plain_create.capacity_mib, None);
+        assert!(plain_create.labels.is_empty());
+        assert_eq!(quota_create.quota_mib, Some(64));
     }
 
     #[tokio::test]
@@ -6136,5 +6394,46 @@ mod tests {
         .build_network_policy()
         .unwrap_err();
         assert_eq!(err.to_string(), "--net `all` may only be specified once");
+    }
+
+    #[test]
+    fn sandbox_already_exists_replace_hint_guards_local_and_flags() {
+        let mut opts = SandboxOpts::default();
+        let replaceable = microsandbox::MicrosandboxError::SandboxAlreadyExists(
+            "sandbox 'dev' already exists; recreate with .replace()".into(),
+        );
+        let non_dir = microsandbox::MicrosandboxError::SandboxAlreadyExists(
+            "sandbox 'dev' has no catalog record, but /tmp/dev already exists as a non-directory entry".into(),
+        );
+
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts).as_deref(),
+            Some("rerun with --replace to recreate 'dev'")
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", false, &opts).as_deref(),
+            Some("rerun with --name 'dev' --replace to recreate 'dev'")
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(false, &replaceable, "dev", true, &opts),
+            None
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &non_dir, "dev", true, &opts),
+            None
+        );
+
+        opts.replace = true;
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
+            None
+        );
+
+        opts.replace = false;
+        opts.replace_with_timeout = Some("5s".into());
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
+            None
+        );
     }
 }

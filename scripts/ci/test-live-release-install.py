@@ -44,7 +44,10 @@ def read_json(url):
 
 
 def snippet(section, label):
-    body = DOCS.read_text().split("## " + section + "\n", 1)[1].split("\n## ", 1)[0]
+    _, heading, rest = DOCS.read_text().partition(f"## {section}\n")
+    if not heading:
+        raise ValueError(f"Missing section {section!r} in {DOCS.name}")
+    body = rest.split("\n## ", 1)[0]
     matches = re.findall(r"```\w+ " + re.escape(label) + r"\n(.*?)```", body, re.S)
     if len(matches) != 1:
         raise ValueError(f"Expected one {label} example in {section}")
@@ -133,6 +136,8 @@ def main():
     parser.add_argument("--shell", choices=["sh", "pwsh", "powershell"], required=True)
     parser.add_argument("--source", choices=["pr", "deployed"], default="pr")
     parser.add_argument("--packages", action="store_true")
+    parser.add_argument("--skip-npm-latest", action="store_true",
+                        help="The separate published npm check covers the stable dist-tag.")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     results = []
@@ -211,15 +216,16 @@ def main():
                 raise RuntimeError("Release list exceeds smoke-test pagination bound")
             candidates = active_candidates(releases)
             record("exact version from docs", lambda: install("Install an exact version", "0.7.13"))
+            rc_section = "Release candidates"
             if candidates:
-                record("published RC", lambda: install("Install a release candidate", max(candidates)[1]))
+                record("published RC", lambda: install(rc_section, max(candidates)[1]))
             else:
                 blocked("published RC installation", "No active RC is published; cannot validate successful RC installation.")
 
                 def no_candidate():
                     before = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.exists() else None
                     try:
-                        run_example("Install a release candidate")
+                        run_example(rc_section)
                     except RuntimeError as error:
                         if "No active RC" not in str(error):
                             raise
@@ -261,7 +267,8 @@ def main():
                 record("npm RC package and bundled runtime", lambda: npm_install("rc", npm_tags["rc"]))
             else:
                 blocked("npm RC installation", "The npm rc dist-tag is not published")
-            record("npm stable package and bundled runtime", lambda: npm_install("latest", npm_tags["latest"]))
+            if not args.skip_npm_latest:
+                record("npm stable package and bundled runtime", lambda: npm_install("latest", npm_tags["latest"]))
 
             # Docker images are Linux artifacts. Verify both their downloads and
             # binary startup without privileged mode or host filesystem mounts.

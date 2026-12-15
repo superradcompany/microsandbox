@@ -18,22 +18,27 @@
 //! row. That keeps filesystem failures retryable: if directory removal fails,
 //! the row remains for a later self-clean or maintenance sweep.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use microsandbox_db::DbWriteConnection;
-use microsandbox_db::entity::sandbox::SandboxStatus;
-use microsandbox_db::entity::{
-    maintenance_lease as lease_entity, run as run_entity, sandbox as sandbox_entity,
+use microsandbox_db::{
+    DbWriteConnection,
+    catalog::has_column,
+    entity::{
+        maintenance_lease as lease_entity, run as run_entity,
+        sandbox::{self as sandbox_entity, SandboxStatus},
+    },
 };
+use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter,
-    QueryOrder, QuerySelect, Select, Set, UpdateMany,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, Statement, UpdateMany,
 };
-
-#[cfg(test)]
-use sea_orm::{DbBackend, Statement};
+use serde_json::Value;
+use tokio::task;
 
 use crate::ipc::SandboxSocketPaths;
 #[cfg(unix)]
@@ -43,6 +48,13 @@ use crate::{RuntimeError, RuntimeResult};
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
+
+/// Reserved prefix for SDK-managed secret store references.
+const MANAGED_SECRET_PREFIX: &str = "msb-managed/";
+
+/// Optional process-wide hook installed by the SDK/CLI to delete SDK-managed secret entries when
+/// the runtime clears `active_config` or deletes an ephemeral sandbox row.
+static MANAGED_SECRET_CLEANER: OnceLock<fn(&Path, Vec<String>)> = OnceLock::new();
 
 /// How long an acquired lifecycle-maintenance lease is held before another
 /// runtime may reclaim it, even if the holder died mid-sweep.
@@ -454,6 +466,8 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
         return Ok(CleanupOutcome::DirRemoveFailed);
     }
 
+    let managed_refs = load_all_managed_refs(db, sandbox.id).await;
+
     // Delete only while still ephemeral + terminal. Deleting the sandbox row
     // cascades to its run rows (FK ON DELETE CASCADE).
     let rows = sandbox_entity::Entity::delete_many()
@@ -469,6 +483,8 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
     if rows == 0 {
         return Ok(CleanupOutcome::AlreadyClaimed);
     }
+
+    cleanup_managed_secrets(run_dir, managed_refs).await;
 
     Ok(CleanupOutcome::Removed)
 }
@@ -825,6 +841,7 @@ async fn reconcile_stale_active(
             remove_bootstrap_trampoline(&sandboxes_dir.join(&sandbox.name))?;
             let now = chrono::Utc::now().naive_utc();
             let (terminal_status, _) = stale_runtime_terminal_state(sandbox.status);
+            let superseded_refs = load_superseded_active_managed_refs(db, sandbox.id).await;
             let result = terminal_sandbox_update(db)
                 .await?
                 .col_expr(sandbox_entity::Column::Status, Expr::value(terminal_status))
@@ -833,20 +850,43 @@ async fn reconcile_stale_active(
                 .filter(sandbox_entity::Column::Status.eq(sandbox.status))
                 .exec(db)
                 .await?;
+            if result.rows_affected > 0 {
+                cleanup_managed_secrets(run_dir, superseded_refs).await;
+            }
             return Ok(result.rows_affected > 0);
         }
 
         return Ok(false);
     };
 
-    // NOTE: `pid_is_alive` treats zombies as dead, but still cannot
-    // distinguish a genuinely live runtime from an unrelated process that
-    // reused the PID after a reboot. A post-reboot stale row whose PID was
-    // reused therefore stays Running until that PID exits. Addressing this
-    // needs a boot-id or process-start-time check stored alongside the PID;
-    // left as a known, pre-existing limitation.
+    // Both transition and lifecycle guards are held above, so no current runtime
+    // can own this sandbox. On Unix, older v0.6.x runtimes predate the lifecycle
+    // lock but bind their deterministic socket before inserting the run row, so
+    // endpoint liveness fences legacy runtimes without letting a reused numeric
+    // PID wedge stale-active reconciliation.
+    #[cfg(unix)]
+    if socket_paths.may_be_live().await? {
+        return Ok(false);
+    }
+    #[cfg(not(unix))]
     if run.pid.is_some_and(pid_is_alive) {
         return Ok(false);
+    }
+
+    // A killed runtime cannot run its exit observer. Preserve matching active evidence before
+    // clearing the catalog, under both transition and lifecycle ownership. Missing journals
+    // on older runtimes remain unknown and do not change their cleanup behavior.
+    if let Err(error) = crate::retention::seal_terminal(
+        db,
+        &sandboxes_dir.join(&sandbox.name),
+        sandbox.id,
+        run.id,
+        None,
+        crate::retention::RetentionTerminalOrigin::ReconciledDeath,
+    )
+    .await
+    {
+        tracing::warn!(%error, "reconciled configuration evidence unavailable");
     }
 
     // Runtime artifacts are part of reaping this specific dead process. Do
@@ -874,6 +914,7 @@ async fn reconcile_stale_active(
 
     // Reconcile only while still active so a concurrent lifecycle transition
     // is not clobbered.
+    let superseded_refs = load_superseded_active_managed_refs(db, sandbox.id).await;
     let result = terminal_sandbox_update(db)
         .await?
         .col_expr(sandbox_entity::Column::Status, Expr::value(terminal_status))
@@ -886,8 +927,151 @@ async fn reconcile_stale_active(
         ]))
         .exec(db)
         .await?;
+    if result.rows_affected > 0 {
+        cleanup_managed_secrets(run_dir, superseded_refs).await;
+    }
 
     Ok(result.rows_affected > 0)
+}
+
+/// Register the host secret-store cleaner invoked when runtime maintenance clears `active_config`
+/// or deletes an ephemeral sandbox row.
+pub fn register_managed_secret_cleaner(cleaner: fn(&Path, Vec<String>)) {
+    let _ = MANAGED_SECRET_CLEANER.set(cleaner);
+}
+
+/// Load `msb-managed/` references present in `active_config` that are no longer referenced by the
+/// sandbox's desired `config` or `caller_config_overrides`.
+pub(crate) async fn load_superseded_active_managed_refs(
+    db: &impl ConnectionTrait,
+    sandbox_id: i32,
+) -> Vec<String> {
+    let Some((config, active_config, overrides)) = load_sandbox_secret_jsons(db, sandbox_id).await
+    else {
+        return Vec::new();
+    };
+    let Some(active_json) = active_config.as_deref() else {
+        return Vec::new();
+    };
+    let active_refs = collect_managed_refs_from_json(active_json);
+    if active_refs.is_empty() {
+        return Vec::new();
+    }
+    let mut retained = collect_managed_refs_from_json(&config);
+    if let Some(overrides_json) = overrides.as_deref() {
+        retained.extend(collect_managed_refs_from_json(overrides_json));
+    }
+    active_refs.difference(&retained).cloned().collect()
+}
+
+/// Load every `msb-managed/` reference across `config`, `active_config`, and
+/// `caller_config_overrides` for a sandbox about to be deleted.
+pub(crate) async fn load_all_managed_refs(
+    db: &impl ConnectionTrait,
+    sandbox_id: i32,
+) -> Vec<String> {
+    let Some((config, active_config, overrides)) = load_sandbox_secret_jsons(db, sandbox_id).await
+    else {
+        return Vec::new();
+    };
+    let mut refs = collect_managed_refs_from_json(&config);
+    if let Some(active_json) = active_config.as_deref() {
+        refs.extend(collect_managed_refs_from_json(active_json));
+    }
+    if let Some(overrides_json) = overrides.as_deref() {
+        refs.extend(collect_managed_refs_from_json(overrides_json));
+    }
+    refs.into_iter().collect()
+}
+
+/// Best-effort delete SDK-managed secret references using the registered host cleaner.
+pub(crate) async fn cleanup_managed_secrets(run_dir: &Path, refs: Vec<String>) {
+    if refs.is_empty() {
+        return;
+    }
+    let Some(&cleaner) = MANAGED_SECRET_CLEANER.get() else {
+        return;
+    };
+
+    let secrets_dir = run_dir
+        .parent()
+        .map(|home| home.join(SECRETS_SUBDIR))
+        .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
+
+    let _ = task::spawn_blocking(move || cleaner(&secrets_dir, refs)).await;
+}
+
+async fn load_sandbox_secret_jsons(
+    db: &impl ConnectionTrait,
+    sandbox_id: i32,
+) -> Option<(String, Option<String>, Option<String>)> {
+    let has_active = has_column(db, "sandbox", "active_config").await.ok()?;
+    let has_overrides = has_column(db, "sandbox", "caller_config_overrides")
+        .await
+        .ok()?;
+    let sql = match (has_active, has_overrides) {
+        (true, true) => {
+            "SELECT config, active_config, caller_config_overrides FROM sandbox WHERE id = ?"
+        }
+        (true, false) => {
+            "SELECT config, active_config, NULL AS caller_config_overrides FROM sandbox WHERE id = ?"
+        }
+        (false, true) => {
+            "SELECT config, NULL AS active_config, caller_config_overrides FROM sandbox WHERE id = ?"
+        }
+        (false, false) => {
+            "SELECT config, NULL AS active_config, NULL AS caller_config_overrides FROM sandbox WHERE id = ?"
+        }
+    };
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            [sandbox_id.into()],
+        ))
+        .await
+        .ok()??;
+    let config = row.try_get::<String>("", "config").ok()?;
+    let active_config = row
+        .try_get::<Option<String>>("", "active_config")
+        .ok()
+        .flatten();
+    let overrides = row
+        .try_get::<Option<String>>("", "caller_config_overrides")
+        .ok()
+        .flatten();
+    Some((config, active_config, overrides))
+}
+
+fn collect_managed_refs_from_json(raw: &str) -> BTreeSet<String> {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return BTreeSet::new();
+    };
+    let mut refs = BTreeSet::new();
+    collect_managed_refs_from_value(&value, &mut refs);
+    refs
+}
+
+fn collect_managed_refs_from_value(value: &Value, refs: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if map.get("kind").and_then(Value::as_str) == Some("store")
+                && let Some(reference) = map.get("reference").and_then(Value::as_str)
+                && reference.starts_with(MANAGED_SECRET_PREFIX)
+            {
+                refs.insert(reference.to_owned());
+            }
+            for child in map.values() {
+                collect_managed_refs_from_value(child, refs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_managed_refs_from_value(item, refs);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn stale_runtime_terminal_state(
@@ -1413,6 +1597,10 @@ mod tests {
         #[cfg(unix)]
         let live = insert_sandbox(&db, "live", SandboxStatus::Running, false).await;
         #[cfg(unix)]
+        let _live_guard = crate::ipc::try_acquire_lifecycle_guard(&run_dir, "live")
+            .unwrap()
+            .expect("live sandbox lifecycle guard should be acquired");
+        #[cfg(unix)]
         insert_run(
             &db,
             live,
@@ -1563,7 +1751,7 @@ mod tests {
             eprintln!("skipping permission-denial test as root");
             return;
         }
-        for deny_metadata in [true, false] {
+        for deny_directory in [true, false] {
             let (dir, db) = test_db().await;
             let run_dir = dir.path().join("run");
             let sandbox_dir = dir.path().join("uncertain");
@@ -1581,7 +1769,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let restricted = if deny_metadata {
+            let restricted = if deny_directory {
                 fallback_dir
             } else {
                 &paths.fallback_agent
@@ -1600,12 +1788,12 @@ mod tests {
             };
             assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
             let message = error.to_string();
-            let operation = if deny_metadata {
-                "inspect runtime endpoint"
-            } else {
-                "connect to runtime endpoint"
-            };
-            assert!(message.contains(operation), "missing operation: {message}");
+            // Direct connect reports both parent traversal and socket-access
+            // denials; either must preserve the row and every runtime artifact.
+            assert!(
+                message.contains("connect to runtime endpoint"),
+                "missing operation: {message}"
+            );
             assert!(
                 message.contains(&paths.fallback_agent.display().to_string()),
                 "missing endpoint: {message}"
@@ -1676,5 +1864,54 @@ mod tests {
             #[cfg(unix)]
             assert!(!agent_socket.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_stale_active_reaps_reused_pid_when_guard_and_sockets_are_free() {
+        let (dir, db) = test_db().await;
+        let run_dir = dir.path().join("run");
+        let id = insert_sandbox(&db, "reused-pid", SandboxStatus::Running, false).await;
+        insert_run(
+            &db,
+            id,
+            Some(std::process::id() as i32),
+            run_entity::RunStatus::Running,
+        )
+        .await;
+        let model = lifecycle_sandboxes()
+            .filter(sandbox_entity::Column::Id.eq(id))
+            .into_model::<LifecycleSandbox>()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A live legacy Unix runtime without a lifecycle guard still answers on its endpoint.
+        let legacy_socket =
+            SandboxSocketPaths::in_sandboxes_dir(&run_dir, dir.path(), "reused-pid")
+                .runtime
+                .legacy_agent;
+        std::fs::create_dir_all(legacy_socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&legacy_socket).unwrap();
+        assert!(
+            !reconcile_stale_active(&db, dir.path(), &run_dir, &model)
+                .await
+                .unwrap(),
+            "live legacy runtime endpoint must preserve the Running row"
+        );
+        assert_eq!(status_of(&db, id).await, Some(SandboxStatus::Running));
+        drop(listener);
+        std::fs::remove_file(&legacy_socket).unwrap();
+
+        // With both lifecycle_guard free and no answering endpoint, a reused numeric PID
+        // belonging to an unrelated process must not block stale-active reconciliation.
+        assert!(
+            reconcile_stale_active(&db, dir.path(), &run_dir, &model)
+                .await
+                .unwrap(),
+            "reused unrelated PID must not block stale-active reconciliation"
+        );
+        assert_eq!(status_of(&db, id).await, Some(SandboxStatus::Crashed));
     }
 }

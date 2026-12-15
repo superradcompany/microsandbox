@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use napi_derive::napi;
 
+use crate::mount_builder::JsBuiltVolumeMount;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -17,21 +19,21 @@ pub struct SandboxStopResult {
     pub source: Option<String>,
 }
 
-/// Result returned by `Sandbox.ping()` / `SandboxHandle.ping()`.
+/// Result returned by `Sandbox.ping()`.
 #[napi(object)]
 pub struct SandboxPingResult {
     pub name: String,
     pub latency_ms: f64,
 }
 
-/// Result returned by `Sandbox.touch()` / `SandboxHandle.touch()`.
+/// Result returned by `Sandbox.touch()`.
 #[napi(object)]
 pub struct SandboxTouchResult {
     pub name: String,
     pub activity_seq: f64,
 }
 
-/// Options accepted by `Sandbox.modify()` / `SandboxHandle.modify()`.
+/// Options accepted by `Sandbox.modify()`.
 ///
 /// `memoryMib` / `maxMemoryMib` / `rootDiskSizeMib` are in MiB. `policy` is `"no_restart"`
 /// (default), `"next_start"`, or `"restart"`. With `dryRun: true` the plan
@@ -51,6 +53,10 @@ pub struct SandboxModifyOptions {
     pub workdir: Option<String>,
     pub secrets: Option<HashMap<String, SecretModifySpec>>,
     pub secrets_remove: Option<Vec<String>>,
+    /// Mounts to add; each replaces any mount already at its guest path.
+    pub mounts: Option<Vec<JsBuiltVolumeMount>>,
+    /// Guest paths of the mounts to remove.
+    pub mounts_remove: Option<Vec<String>>,
     pub ports: Option<Vec<ModifyPort>>,
     pub ports_remove: Option<Vec<ModifyPortEndpoint>>,
     pub policy: Option<String>,
@@ -296,21 +302,6 @@ pub struct ExecEvent {
     pub data: Option<napi::bindgen_prelude::Buffer>,
     /// Exit code (only for "exited" events).
     pub code: Option<i32>,
-}
-
-/// Volume handle info from the database.
-#[napi(object)]
-pub struct VolumeInfo {
-    pub name: String,
-    pub is_default: bool,
-    pub kind: String,
-    pub quota_mib: Option<u32>,
-    pub used_bytes: f64,
-    pub capacity_bytes: Option<f64>,
-    pub disk_format: Option<String>,
-    pub disk_fstype: Option<String>,
-    pub labels: HashMap<String, String>,
-    pub created_at: Option<f64>,
 }
 
 //--------------------------------------------------------------------------------------------------

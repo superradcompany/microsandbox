@@ -135,6 +135,12 @@ pub enum RuleParseError {
     )]
     IngressDoesNotSupportIcmp,
 
+    /// ICMP rule carried a port filter. ICMP has no ports, and policy
+    /// evaluation skips port-filtered rules for ICMP traffic, so such a
+    /// rule can never match anything.
+    #[error("ICMP rules do not support ports; omit the port or use `any`")]
+    IcmpDoesNotSupportPorts,
+
     /// Token has trailing fields after `<ports>` (more than 2 colons
     /// on the right of `@`). For IPv6 addresses, the canonical form is
     /// to wrap in `[...]`.
@@ -243,6 +249,14 @@ pub fn parse_rule_token(token: &str) -> Result<Rule, RuleParseError> {
             .any(|p| matches!(p, Protocol::Icmpv4 | Protocol::Icmpv6))
     {
         return Err(RuleParseError::IngressDoesNotSupportIcmp);
+    }
+
+    if !ports.is_empty()
+        && protocols
+            .iter()
+            .any(|p| matches!(p, Protocol::Icmpv4 | Protocol::Icmpv6))
+    {
+        return Err(RuleParseError::IcmpDoesNotSupportPorts);
     }
 
     Ok(Rule {
@@ -922,6 +936,28 @@ mod tests {
     fn icmp_in_egress_is_allowed() {
         let r = parse_rule_token("allow:egress@public:icmpv4").unwrap();
         assert_eq!(r.protocols, vec![Protocol::Icmpv4]);
+    }
+
+    #[test]
+    fn icmp_in_egress_with_ports_is_rejected() {
+        for token in [
+            "deny@any:icmpv4:80",
+            "deny@public:icmpv6:1000-2000",
+            "deny@domain=example.com:icmpv4:443",
+            "deny@suffix=example.com:icmpv4:443",
+        ] {
+            let err = parse_rule_token(token).unwrap_err();
+            assert!(
+                matches!(err, RuleParseError::IcmpDoesNotSupportPorts),
+                "{token}: {err}"
+            );
+        }
+        for token in [
+            "allow:egress@public:icmpv4:any",
+            "allow:egress@public:icmpv6:any",
+        ] {
+            assert!(parse_rule_token(token).is_ok(), "{token}");
+        }
     }
 
     #[test]

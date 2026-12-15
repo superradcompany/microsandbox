@@ -96,12 +96,12 @@ let sandbox = Sandbox::builder("worker")
     .await?;
 
 println!("{}: {}", sandbox.name(), sandbox.id());
-let running = Sandbox::get("worker").await?.connect_or_start().await?;
+let running = Sandbox::get_running("worker").await?;
 running.request_stop().await?;
-let stopped = running
+running
     .wait_for_status(microsandbox::sandbox::SandboxStatus::Stopped)
     .await?;
-let restarted = stopped.restart().await?;
+let restarted = running.restart().await?;
 restarted.destroy().await?;
 ```
 
@@ -118,7 +118,7 @@ let child = sandbox.fork("experiment").fork().await?;
 child.stop().await?;
 ```
 
-Use `fork_many(["alice", "bob"]).fork().await?` to capture once for several children. Inspect every returned outcome: one child's startup failure does not remove successful siblings. See the [fork API reference](https://docs.microsandbox.dev/sdk/rust/sandbox#forking).
+Use `fork_many(["alice", "bob"]).fork().await?` to capture once for several children. Inspect every returned outcome: one child's startup failure does not remove successful siblings. See the [fork API reference](https://docs.microsandbox.dev/sdk/rust/snapshots#forking).
 
 Restoring starts from a saved snapshot instead. Use `.cow_memory()` to request copy-on-write memory for a full-snapshot restore. A generation describes snapshot-history progression; a branch describes a distinct path through that history. The former live branch APIs and old CoW restore names remain deprecated aliases. See [restore migration notes](https://docs.microsandbox.dev/sandboxes/snapshots#migrating-restore-options) for the old-to-new names and language-specific deprecation notices.
 
@@ -270,11 +270,10 @@ let sandbox = Sandbox::builder("readme-background")
     .create()
     .await?;
 
-sandbox.detach().await;
+sandbox.detach().await?;
 
-let handle = Sandbox::get("readme-background").await?;
-let reconnected = handle.connect().await?;
-let output = reconnected.shell("echo reconnected").await?;
+let existing = Sandbox::get("readme-background").await?;
+let output = existing.shell("echo reconnected").await?;
 println!("{}", output.stdout()?.trim());
 ```
 

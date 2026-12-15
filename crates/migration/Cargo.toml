@@ -10,6 +10,7 @@ edition.workspace = true
 [lib]
 name = "microsandbox_migration"
 path = "lib/lib.rs"
+doctest = false
 
 [dependencies]
 microsandbox-db.workspace = true

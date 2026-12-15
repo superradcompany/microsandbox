@@ -49,7 +49,10 @@ There are two related values to preserve:
 | Known-operation availability gate | Minimum of host generation and ready-frame generation | Minimum of generation 1 and ready-frame generation |
 | Generation emitted in native/encoded envelopes | Host's existing `PROTOCOL_VERSION` | Generation 1 |
 
-The current path historically emits the host generation even when its availability gate is lower. The extraction preserves that behavior. Do not rewrite every outgoing agent `v` to the negotiated minimum under the assumption that this would be a neutral cleanup. The Rust agent constant is 10 (execution acknowledgements) and the standalone TypeScript client retains its existing generation 5; adding framed host control does not bump either value or imply that both client packages expose every agent operation.
+The current path historically emits the host generation even when its availability gate is lower. The extraction preserves that behavior. Do not rewrite every outgoing agent `v` to the negotiated minimum under the assumption that this would be a neutral cleanup. The Rust agent constant is 13 (live exec-default updates via `core.exec.defaults.update` and `core.exec.defaults.updated`; inline file reads and writes remain generation 12, resource observation remains generation 11, and execution acknowledgements remain generation 10) and the standalone TypeScript client retains its existing generation 5; adding framed host control does not bump either value or imply that both client packages expose every agent operation.
+
+For live exec-default changes, generation 13 is necessary and the runtime also requires the guest's private `private_exec_defaults` Ready capability. The runtime sends validation and application requests on its reserved guest channel. The optional `guest_exec_defaults` host discovery field reports support for both catalog commit and guest publication. Older peers keep their existing exec and host metadata contracts.
+
 
 Known message types have an introduction generation in `MessageType::min_protocol_version()`. `AgentProtocol::prepare` checks availability before admitting native or encoded sends. An unsupported known operation returns the shared client's unsupported-operation category without sending it or closing unrelated streams. Dynamic names and raw bytes remain available to callers who deliberately own their protocol interpretation.
 
@@ -117,7 +120,7 @@ Retiring JSON operations requires a separate supported-version decision. Even af
 
 1. **One version number** (the generation), agreed once at the handshake.
 2. **The binary frame header never changes shape.** A negotiated generation may add a body format selected by an exclusive flag, but old peers are never sent that format.
-3. **New fields on an existing message are optional**, so old and new can ignore or default what they don't know. A message introduced in a new generation may define its own required fields.
+3. **Prefer additive, generation-bumped message types over modifying existing payload shapes.** Do not remove, rename, retype, or repurpose fields on shipped payloads — including any field that has appeared in a `v*` or `v*-rc.*` release-candidate tag. Adding even an optional field (`#[serde(default)]`) to an existing core payload (`ExecRequest`, `Ready`, `GuestBootstrap`, control, or supervisor payloads) requires explicit human approval and must never piggyback cross-cutting state onto a per-operation message. A message introduced in a new generation may define its own required fields.
 4. **New kinds of message and body format are only ever added, never removed or redefined**, and each records the generation it arrived in.
 5. **The host checks the agreed version before sending** anything new, so unsupported features
    fail cleanly and alone.
@@ -157,6 +160,10 @@ The stable wire header and ordinary control body are:
 body = CBOR { v, t, p }            <- ordinary control envelope
               p = CBOR { ... }     <- payload for that message type
 ```
+
+Generation 11 adds `core.resources.observe` and terminal `core.resources.observed`. The request carries a fixed 16-byte query identity. Agentd samples the optional kernel CPU/memory readiness attributes for that query and echoes the identity; it does not cache a prior response, resize resources, or refresh sandbox activity. Each resource independently reports available evidence or unsupported/busy/invalid/ambiguous/I/O unavailability. New clients refuse the request before sending to a generation-10 or older peer. Older hosts/SDKs can continue existing operations against a generation-11 guest using the unchanged handshake, frame and previous payloads. Missing kernel attributes do not disable existing resize. The control protocol generation and shared-memory versions are unchanged.
+
+A successful resource observation is not an operation-completion assertion. Callers must validate the reply type/generation, terminal flag, query identity and scalar invariants, then combine it with host runtime identity, per-resource operation generation, expected device/target and monotonic age. An old cached observation with the same target is insufficient, especially after target ABA. Timeout stops only this read. The host remains responsible for enforcing resources; the guest report is not an attestation.
 
 Generation 9 adds attempt-scoped workload freeze/thaw for full checkpoint capture and activation. Hosts reject those operations against generation-8 agents before sending. Generation 8's released bulk-transfer contract remains unchanged; the discarded, unreleased freeze/thaw assignment to generation 8 has no compatibility shim.
 
@@ -226,4 +233,8 @@ sandbox echoed in its ready frame)`. Every typed send checks `min_protocol_versi
   decode under current code) and an append-only gate (a new `gen-N.json` may only add message types
   versus `gen-(N-1).json`) once a second generation exists to compare against.
 
+Resource observation admission requires both guest generation 11 and the host-owned `relay_resource_observation: 1` Ready extension. Discovery only reads the original connection handshake; it sends no capability probe. Missing, malformed or unsupported relay metadata refuses the observation with `UnsupportedOperation` and `Delivery::NotSent`, including through the ordinary typed request API. Existing start, exec and resize routing is unchanged. The relay adds this extension after decoding guest Ready into its known shape, so the guest cannot supply it through an unknown field. Released Ready readers ignore the additive field. New relays route well-formed unknown reply names without typed-enum decoding, preserving bulk ordering and transport validation; malformed transport remains an error.
+
 Full-memory restores preserve the captured guest execution policy and advertise it through the captured `core.ready`. Workload thaw messages do not carry execution settings. Disk-only restores resolve settings at guest startup.
+
+Generation 12 adds `core.fs.read_file` and `core.fs.write_file` with `FLAG_SESSION_START`. Both reply with `core.fs.response` carrying `FsResponseData::Data` or `FsResponseData::TooLarge`, and generation-2 `FsOp` does not change. Guests advertise their 256 KiB byte cap in the optional `Ready.fs_inline_max_bytes` field. Clients send inline operations only when the negotiated generation is at least 12 and `fs_inline_max_bytes` is nonzero. Otherwise clients fall back to handle-based `OpenFile`, `Read` or `Write`, and `CloseHandle`, including when a relay omits the cap or an inline read returns `FsResponseData::TooLarge`. `core.fs.write_file` charges workload bulk credit instead of control credit so queued inline writes cannot block control-lane commands. Oversized inline writes return an error without touching the target file. Full-memory restores keep or omit `fs_inline_max_bytes` from the captured `core.ready`.

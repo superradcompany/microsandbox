@@ -1048,7 +1048,7 @@ def main():
                         help="Finite input for opt-in inline TCP backpressure cases")
     parser.add_argument("--gate-delay", type=BASE.positive_seconds, default=20,
                         help="Guest-autonomous regression gate delay; actual opening must follow checkpoint completion")
-    parser.add_argument("--image", default="mirror.gcr.io/library/python:3.13-alpine")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/python:3.13-alpine")
     parser.add_argument("--timeout", type=BASE.positive_seconds, default=45)
     parser.add_argument("--suite-timeout", type=BASE.positive_seconds, default=900)
     args = parser.parse_args()

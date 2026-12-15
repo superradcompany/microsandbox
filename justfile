@@ -265,7 +265,7 @@ _check-windows-target-unix:
 # Run snapshot/archive/group and checkpoint logic tests without starting VMs.
 test-snapshot:
     cargo test -p microsandbox --lib snapshot::
-    cargo test -p microsandbox --test snapshot_artifact
+    cargo test -p microsandbox --test unit snapshot_artifact::
     cargo test -p microsandbox-runtime --lib checkpoint::
     cargo test -p microsandbox-cli --lib commands::snapshot::tests
     {{ if os_family() == "windows" { "python" } else { "python3" } }} -m unittest discover -s scripts/smoke/cli -p test_snapshot_branch.py

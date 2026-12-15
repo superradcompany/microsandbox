@@ -532,7 +532,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BASE.REPOSITORY / "build" / "msb")
     parser.add_argument("--output", type=Path, help="New private output directory")
-    parser.add_argument("--image", default="mirror.gcr.io/library/python:3.13-alpine3.22")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/python:3.13-alpine3.22")
     parser.add_argument("--timeout", type=BASE.positive_seconds, default=90)
     parser.add_argument("--suite-timeout", type=BASE.positive_seconds, default=480)
     parser.add_argument("--require-inherited-baseline", action="store_true",

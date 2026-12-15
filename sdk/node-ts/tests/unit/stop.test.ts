@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../../dist/internal/napi.js", () => ({ napi: {} }));
 import { Sandbox } from "../../dist/sandbox.js";
-import { SandboxHandle } from "../../dist/sandbox-handle.js";
 import { StopTimeoutError } from "../../dist/errors.js";
 
 describe("graceful stop wrappers", () => {
@@ -18,7 +17,7 @@ describe("graceful stop wrappers", () => {
         kill: vi.fn(async () => {}),
       };
       const wrapper = kind === "sandbox"
-        ? new Sandbox(native as never, "fixture") : new SandboxHandle(native as never);
+        ? new Sandbox(native as never, "fixture") : new Sandbox(native as never);
       return { native, wrapper };
     }
 
@@ -77,7 +76,7 @@ describe("kill timeout wrappers", () => {
         killWithTimeout: vi.fn(async (_ms: number) => {}),
       };
       const wrapper = kind === "sandbox"
-        ? new Sandbox(native as never, "fixture") : new SandboxHandle(native as never);
+        ? new Sandbox(native as never, "fixture") : new Sandbox(native as never);
       return { native, wrapper };
     }
 
@@ -103,38 +102,85 @@ describe("kill timeout wrappers", () => {
   }
 });
 
-describe("connect timeout wrapper", () => {
+describe("restart and destroy timeout options", () => {
   function fixture() {
-    const connected = {
-      id: "same-run", name: "fixture", backendKind: "local", ownsLifecycle: false,
-    };
     const native = {
-      ...connected, status: "running", configJson: "{}",
-      connectWithTimeout: vi.fn(async (_ms: number) => connected),
+      id: "same-run", name: "fixture", backendKind: "local", ownsLifecycle: false,
+      status: "running", configJson: "{}",
+      restart: vi.fn(async (_options?: unknown) => ({
+        id: "next-run", name: "fixture", backendKind: "local", ownsLifecycle: false,
+        status: "running", configJson: "{}",
+      })),
+      destroy: vi.fn(async (_options?: unknown) => {}),
     };
-    return { native, wrapper: new SandboxHandle(native as never) };
+    return { native, wrapper: new Sandbox(native as never, "fixture") };
   }
 
-  it.each([-1, NaN, Infinity, 0.5, 4294967296])("handle rejects %s before dispatch", async (ms) => {
+  it.each([-1, NaN, Infinity, 0.5, 4294967296, null as unknown as number])(
+    "restart rejects %s before dispatch",
+    async (ms) => {
     const { native, wrapper } = fixture();
 
-    const result = wrapper.connectWithTimeout(ms);
+    const result = wrapper.restart({ timeoutMs: ms });
     await expect(result).rejects.toBeInstanceOf(RangeError);
     await expect(result).rejects.toThrow(
-      "connect timeout must be an integer from 0 to 4294967295 milliseconds",
+      "restart timeout must be an integer from 0 to 4294967295 milliseconds",
     );
 
-    expect(native.connectWithTimeout).not.toHaveBeenCalled();
+    expect(native.restart).not.toHaveBeenCalled();
   });
 
-  it.each([0, 4294967295])("handle forwards %s unchanged", async (ms) => {
+  it.each([-1, NaN, Infinity, 0.5, 4294967296, null as unknown as number])(
+    "destroy rejects %s before dispatch",
+    async (ms) => {
     const { native, wrapper } = fixture();
 
-    const connected = await wrapper.connectWithTimeout(ms);
+    const result = wrapper.destroy({ force: true, timeoutMs: ms });
+    await expect(result).rejects.toBeInstanceOf(RangeError);
+    await expect(result).rejects.toThrow(
+      "destroy timeout must be an integer from 0 to 4294967295 milliseconds",
+    );
 
-    expect(native.connectWithTimeout).toHaveBeenCalledExactlyOnceWith(ms);
-    expect(connected).toBeInstanceOf(Sandbox);
-    expect(connected.id).toBe(native.id);
-    expect(connected.ownsLifecycle).toBe(false);
+    expect(native.destroy).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 4294967295])("forwards %s unchanged", async (ms) => {
+    const { native, wrapper } = fixture();
+
+    await wrapper.restart({ timeoutMs: ms, detached: true });
+    await wrapper.destroy({ timeoutMs: ms });
+
+    expect(native.restart).toHaveBeenCalledExactlyOnceWith({ timeoutMs: ms, detached: true });
+    expect(native.destroy).toHaveBeenCalledExactlyOnceWith({ timeoutMs: ms });
+  });
+
+  it("forwards options without a timeout unchanged", async () => {
+    const { native, wrapper } = fixture();
+
+    await wrapper.restart();
+    await wrapper.destroy({ force: true });
+
+    expect(native.restart).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(native.destroy).toHaveBeenCalledExactlyOnceWith({ force: true });
+  });
+});
+
+describe("live unified resource inspection", () => {
+  it("returns independent observations and propagates lookup failure", async () => {
+    const native = {
+      id: "original", name: "task", backendKind: "cloud",
+      infoJson: vi.fn()
+        .mockResolvedValueOnce(JSON.stringify({ id: "original", name: "task", status: "stopped", last_failure_message: null, created_at: "2026-11-16T00:00:00.123456789Z", updated_at: null }))
+        .mockResolvedValueOnce(JSON.stringify({ id: "original", name: "task", status: "running", last_failure_message: null, created_at: null, updated_at: null }))
+        .mockRejectedValueOnce(new Error("provider unavailable")),
+      ensureRunning: vi.fn(),
+    };
+    const sb = new Sandbox(native as never, "task");
+    const first = await sb.info();
+    expect(first.createdAt).toBe("2026-11-16T00:00:00.123456789Z");
+    expect(await sb.status()).toBe("running");
+    expect(first.status).toBe("stopped");
+    await expect(sb.info()).rejects.toThrow("provider unavailable");
+    expect(native.ensureRunning).not.toHaveBeenCalled();
   });
 });

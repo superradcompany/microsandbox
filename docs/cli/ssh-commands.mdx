@@ -17,6 +17,7 @@ Start a native SSH client session into a sandbox. With no remote command, this o
 msb ssh devbox
 msb ssh devbox -- uname -a
 msb ssh --name serve -- uptime
+msb ssh devbox --user nonroot -- id
 ```
 </CodeGroup>
 
@@ -24,6 +25,7 @@ msb ssh --name serve -- uptime
 |----------|-------------|
 | `sandbox` | Sandbox name, up to 128 UTF-8 bytes |
 | `-n`, `--name NAME` | Explicit sandbox name, up to 128 UTF-8 bytes; useful when the name collides with `serve`, `authorize`, or `help` |
+| `-u`, `--user USER` | Run SSH sessions as this guest user |
 | `--inactivity-timeout DURATION` | Disconnect after this much SSH inactivity; accepts values such as `30s`, `10m`, or `1h`. Use `0` to disable |
 | `--no-inactivity-timeout` | Disable the SSH inactivity timeout |
 | `-- COMMAND...` | Remote command to run through the sandbox shell |
@@ -50,7 +52,7 @@ The default authorization file is `<MSB_HOME>/ssh/authorized_keys`, or `~/.micro
 
 ## msb ssh serve
 
-<Tooltip tip="Not available on microsandbox cloud; use msb ssh native sessions instead."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Not available on our managed cloud; use msb ssh native sessions instead."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 Serve a sandbox over SSH for external OpenSSH, SFTP, local TCP forwarding, dynamic TCP forwarding, or `ProxyCommand` clients.
 
@@ -67,6 +69,7 @@ msb ssh serve devbox --stdio
 | `--host HOST` | Listener host. Defaults to `127.0.0.1` |
 | `-p`, `--port PORT` | Listener port. Defaults to `2222` |
 | `--stdio` | Serve one SSH transport over stdin/stdout for OpenSSH `ProxyCommand` |
+| `-u`, `--user USER` | Run SSH sessions as this guest user, regardless of the client's login name |
 | `--inactivity-timeout DURATION` | Disconnect each connection after this much SSH inactivity. Use `0` to disable |
 | `--no-inactivity-timeout` | Disable the SSH inactivity timeout |
 
@@ -80,6 +83,8 @@ ssh -p 2222 -L 8080:127.0.0.1:80 root@127.0.0.1
 ssh -p 2222 -D 1080 root@127.0.0.1
 ```
 </CodeGroup>
+
+SFTP resolves relative paths against the session user's home directory from the guest's `/etc/passwd`, as OpenSSH does. If the guest has no usable home directory for that user, relative paths resolve against the sandbox working directory, or `/` when none is set.
 
 Forwarded TCP connections originate inside the guest through microsandbox's agent. Sandbox network policy still applies, and guest loopback addresses refer to the sandbox, not the host. Reverse forwarding (`-R`) and stream-local forwarding are not supported.
 

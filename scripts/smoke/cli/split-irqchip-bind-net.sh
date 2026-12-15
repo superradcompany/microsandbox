@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 MSB_BIN="${MSB_BIN:-${ROOT_DIR}/build/msb}"
-IMAGE="${MSB_CLI_SMOKE_IMAGE:-mirror.gcr.io/library/alpine}"
+IMAGE="${MSB_CLI_SMOKE_IMAGE:-ghcr.io/superradcompany/ci/alpine}"
 SANDBOX_NAME="${MSB_CLI_SMOKE_NAME:-ci-splitirq-bind-net}"
 TIMEOUT="${MSB_CLI_SMOKE_TIMEOUT:-60s}"
 

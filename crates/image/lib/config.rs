@@ -54,6 +54,18 @@ impl ImageConfig {
 
         let config = oci_config.config();
 
+        let mut exposed_ports = config
+            .as_ref()
+            .and_then(|c| c.exposed_ports().clone())
+            .unwrap_or_default();
+        exposed_ports.sort();
+
+        let mut volumes = config
+            .as_ref()
+            .and_then(|c| c.volumes().clone())
+            .unwrap_or_default();
+        volumes.sort();
+
         let image_config = Self {
             env: config
                 .as_ref()
@@ -63,14 +75,8 @@ impl ImageConfig {
             entrypoint: config.as_ref().and_then(|c| c.entrypoint().clone()),
             working_dir: config.as_ref().and_then(|c| c.working_dir().clone()),
             user: config.as_ref().and_then(|c| c.user().clone()),
-            exposed_ports: config
-                .as_ref()
-                .and_then(|c| c.exposed_ports().clone())
-                .unwrap_or_default(),
-            volumes: config
-                .as_ref()
-                .and_then(|c| c.volumes().clone())
-                .unwrap_or_default(),
+            exposed_ports,
+            volumes,
             labels: config
                 .as_ref()
                 .and_then(|c| c.labels().as_ref())
@@ -82,5 +88,49 @@ impl ImageConfig {
         let diff_ids = oci_config.rootfs().diff_ids().to_vec();
 
         Ok((image_config, diff_ids))
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_canonicalizes_unordered_exposed_ports_and_volumes() {
+        let raw = br#"{
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {
+                "ExposedPorts": {
+                    "9090/tcp": {},
+                    "80/tcp": {},
+                    "443/tcp": {},
+                    "3000/tcp": {}
+                },
+                "Volumes": {
+                    "/var/log": {},
+                    "/data": {},
+                    "/cache": {},
+                    "/app/tmp": {}
+                }
+            },
+            "rootfs": {
+                "type": "layers",
+                "diff_ids": []
+            }
+        }"#;
+
+        let expected_ports = vec!["3000/tcp", "443/tcp", "80/tcp", "9090/tcp"];
+        let expected_volumes = vec!["/app/tmp", "/cache", "/data", "/var/log"];
+
+        for _ in 0..16 {
+            let (parsed, _) = ImageConfig::parse(raw).unwrap();
+            assert_eq!(parsed.exposed_ports, expected_ports);
+            assert_eq!(parsed.volumes, expected_volumes);
+        }
     }
 }

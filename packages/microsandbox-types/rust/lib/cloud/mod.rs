@@ -29,6 +29,7 @@ use crate::{TypesError, TypesResult};
 mod modify;
 mod modify_plan;
 mod secrets;
+mod services;
 mod snapshots;
 mod specs;
 
@@ -47,9 +48,17 @@ pub use modify_plan::{
 pub use secrets::{
     CloudHostPattern, CloudSecretEntry, CloudSecretSource, CloudSecretsConfig, CloudViolationAction,
 };
+pub use services::{
+    CloudCreateServiceRequest, CloudService, CloudServiceStatus, CloudServiceTarget,
+    CloudUpdateServiceRequest,
+};
 pub use snapshots::{
-    CloudCreateSnapshotRequest, CloudSnapshot, CloudSnapshotDetails, CloudSnapshotKind,
-    CloudSnapshotLocation, CloudSnapshotOperation, CloudSnapshotOperationStatus, CloudSnapshotSpec,
+    CloudCheckpointRemoveResult, CloudCreateSnapshotRequest, CloudHeadUpdate,
+    CloudHeadUpdateReason, CloudRemovedCheckpoint, CloudSnapshot, CloudSnapshotDetails,
+    CloudSnapshotGroupInfo, CloudSnapshotGroupRemoveResult, CloudSnapshotGroupTarget,
+    CloudSnapshotKind, CloudSnapshotLocation, CloudSnapshotOperation, CloudSnapshotOperationStatus,
+    CloudSnapshotSourceBinding, CloudSnapshotSourceStatus, CloudSnapshotSpec,
+    CloudUpdateSnapshotGroupRequest,
 };
 pub use specs::{
     CloudDiskImageFormat, CloudNetworkSpec, CloudPatch, CloudPullPolicy, CloudRlimit,
@@ -130,9 +139,9 @@ pub enum CloudCreateSandboxRequest {
         sandbox: CloudSandboxSpec,
         /// Disk snapshot to restore.
         disk_snapshot_ref: CloudSnapshotLocation,
-        /// CPU and memory resources.
+        /// CPU, memory, and optional writable disk size resources.
         #[serde(default)]
-        resources: CloudSandboxComputeResources,
+        resources: CloudSandboxResources,
         /// Pull policy used if the snapshot's pinned base image must be fetched.
         #[serde(default)]
         pull_policy: CloudPullPolicy,
@@ -202,9 +211,40 @@ pub struct CloudSandboxResources {
     /// Guest memory in MiB.
     pub memory_mib: u32,
 
-    /// Writable disk size in MiB. Applies only to OCI root filesystems.
+    /// Writable disk size in MiB. Applies to OCI and disk-snapshot root filesystems.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_size_mib: Option<u32>,
+}
+
+/// Compute options chosen when a sandbox is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CloudCompute {
+    /// The kind of machine the sandbox runs on.
+    #[serde(rename = "type")]
+    pub compute_type: CloudComputeType,
+}
+
+/// The kind of machine a sandbox runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudComputeType {
+    /// CPU capacity shared with other sandboxes.
+    Shared,
+    /// Dedicated CPU capacity.
+    #[serde(alias = "standard")]
+    Performance,
+}
+
+impl CloudComputeType {
+    #[doc(hidden)]
+    #[deprecated(note = "use Performance instead")]
+    #[allow(non_upper_case_globals)]
+    pub const Standard: Self = Self::Performance;
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -224,13 +264,14 @@ pub struct CloudCreateSandboxResponse {
     pub name: String,
     /// Canonical, resolved SSH username token.
     pub slug: String,
-    /// Current lifecycle status.
+    /// Current lifecycle status. A status this SDK does not recognize arrives as its own string.
+    #[cfg_attr(feature = "ts", ts(type = "CloudSandboxStatus | (string & {})"))]
     pub status: CloudSandboxStatus,
     /// Why the sandbox is not running yet, when known. Only present while
     /// `status` is `starting`.
     #[serde(default)]
     pub status_reason: Option<CloudSandboxStatusReason>,
-    /// Curated resolved-spec projection returned by the control plane, when
+    /// Curated resolved-spec projection returned by the cloud API, when
     /// available. Lifecycle and agent operations intentionally do not depend
     /// on reconstructing the create request from this server-owned view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,11 +295,12 @@ pub struct CloudCreateSandboxResponse {
     pub last_failure_message: Option<String>,
 }
 
-/// Sandbox lifecycle status returned by the cloud control plane.
+/// Sandbox lifecycle status returned by the cloud API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CloudSandboxStatus {
     /// Created in the database but not yet started.
     Created,
@@ -268,10 +310,19 @@ pub enum CloudSandboxStatus {
     Running,
     /// Stop request has been submitted.
     Stopping,
+    /// The sandbox has stopped; its state is still being saved and it cannot start yet.
+    SavingState,
+    /// The sandbox is unreachable for now and may come back on its own.
+    TemporarilyUnavailable,
+    /// The sandbox cannot run again until a recovery decision is made.
+    RecoveryDecisionRequired,
     /// Sandbox is stopped.
     Stopped,
     /// Sandbox failed.
     Failed,
+    /// The cloud API returned a status this SDK does not recognize.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Reason a sandbox start is still in progress. Only meaningful while
@@ -443,13 +494,21 @@ impl CloudCreateSandboxRequest {
     /// Return the requested CPU and memory resources.
     pub const fn compute_resources(&self) -> CloudSandboxComputeResources {
         match self {
-            Self::Oci { resources, .. } => CloudSandboxComputeResources {
-                vcpus: resources.vcpus,
-                memory_mib: resources.memory_mib,
-            },
-            Self::Bind { resources, .. }
-            | Self::DiskImage { resources, .. }
-            | Self::DiskSnapshot { resources, .. } => *resources,
+            Self::Oci { resources, .. } | Self::DiskSnapshot { resources, .. } => {
+                CloudSandboxComputeResources {
+                    vcpus: resources.vcpus,
+                    memory_mib: resources.memory_mib,
+                }
+            }
+            Self::Bind { resources, .. } | Self::DiskImage { resources, .. } => *resources,
+        }
+    }
+
+    /// Return the requested disk-snapshot writable-disk size, if this is a disk-snapshot source.
+    pub const fn snapshot_disk_size_mib(&self) -> Option<Option<u32>> {
+        match self {
+            Self::DiskSnapshot { resources, .. } => Some(resources.disk_size_mib),
+            Self::Oci { .. } | Self::Bind { .. } | Self::DiskImage { .. } => None,
         }
     }
 
@@ -512,6 +571,7 @@ impl CloudSandboxSpec {
             max_udp_connections: self.network.max_udp_connections,
             // Tunes published-port listeners, and the cloud spec publishes no ports.
             tcp_accept_queue_size: None,
+            tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,
             nat64_prefixes: NetworkSpec::default().nat64_prefixes,

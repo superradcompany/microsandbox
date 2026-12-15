@@ -2,6 +2,7 @@ package microsandbox
 
 import (
 	"context"
+	"encoding/base64"
 	"time"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -15,7 +16,7 @@ func timeoutSecsCeil(d time.Duration) uint64 {
 	if d <= 0 {
 		return 0
 	}
-	return uint64((d + time.Second - 1) / time.Second)
+	return uint64((d-1)/time.Second) + 1
 }
 
 // ExecOutput is the collected result of a command execution.
@@ -48,16 +49,62 @@ func (e *ExecOutput) ExitCode() int { return e.exitCode }
 // Success reports whether the command exited with code 0.
 func (e *ExecOutput) Success() bool { return e.exitCode == 0 }
 
+// Validate collected options before shell lookup or guest execution. Only
+// streaming sessions expose a handle from which the caller can take stdin.
+func collectedExecOptions(opts []ExecOption) (ffi.ExecOptions, error) {
+	var config ExecConfig
+	for _, opt := range opts {
+		opt(&config)
+	}
+	if config.StdinPipe {
+		return ffi.ExecOptions{}, &Error{Kind: ErrInvalidConfig, Message: "collected execution cannot expose a stdin pipe; use a streaming execution method"}
+	}
+	return execOptionsToFFI(config)
+}
+
+// execOptionsToFFI translates public exec options into the FFI wire shape.
+func execOptionsToFFI(config ExecConfig) (ffi.ExecOptions, error) {
+	if config.StdinPipe && config.StdinBytes != nil {
+		return ffi.ExecOptions{}, &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "stdin pipe and fixed stdin bytes are mutually exclusive",
+		}
+	}
+	if err := validateRlimits(config.Rlimits); err != nil {
+		return ffi.ExecOptions{}, err
+	}
+	opts := ffi.ExecOptions{
+		Cwd:       config.Cwd,
+		StdinPipe: config.StdinPipe,
+		TTY:       config.TTY,
+		User:      config.User,
+		Env:       config.Env,
+		Rlimits:   ffiRlimits(config.Rlimits),
+	}
+	if config.Timeout > 0 {
+		opts.TimeoutSecs = timeoutSecsCeil(config.Timeout)
+	}
+	if config.StdinBytes != nil {
+		encoded := base64.StdEncoding.EncodeToString(config.StdinBytes)
+		opts.StdinB64 = &encoded
+	}
+	return opts, nil
+}
+
+func streamExecOptions(opts []ExecOption) (ffi.ExecOptions, error) {
+	var config ExecConfig
+	for _, opt := range opts {
+		opt(&config)
+	}
+	return execOptionsToFFI(config)
+}
+
 // ExecDefault runs the sandbox's effective OCI entrypoint and CMD.
 // A missing executable default is returned as ErrNoDefaultCommand.
 func (s *Sandbox) ExecDefault(ctx context.Context, opts ...ExecOption) (*ExecOutput, error) {
-	o := ExecConfig{}
-	for _, opt := range opts {
-		opt(&o)
-	}
-	ffiOpts := ffi.ExecOptions{Cwd: o.Cwd, TTY: o.TTY, User: o.User, Env: o.Env}
-	if o.Timeout > 0 {
-		ffiOpts.TimeoutSecs = timeoutSecsCeil(o.Timeout)
+	ffiOpts, err := collectedExecOptions(opts)
+	if err != nil {
+		return nil, err
 	}
 	res, err := s.inner.ExecDefault(ctx, ffiOpts)
 	if err != nil {
@@ -71,20 +118,19 @@ func (s *Sandbox) ExecDefault(ctx context.Context, opts ...ExecOption) (*ExecOut
 }
 
 // Exec runs a command in the sandbox and returns its collected output.
-// The returned error is non-nil only on transport/runtime failures; a
-// non-zero exit code is reported via ExecOutput.ExitCode, not as an error.
+// Invalid options and transport/runtime failures return an error. A non-zero
+// command exit is reported through ExecOutput.ExitCode.
 // This call blocks until the command exits.
 func (s *Sandbox) Exec(ctx context.Context, cmd string, args []string, opts ...ExecOption) (*ExecOutput, error) {
-	o := ExecConfig{}
-	for _, opt := range opts {
-		opt(&o)
+	ffiOpts, err := collectedExecOptions(opts)
+	if err != nil {
+		return nil, err
 	}
+	return s.execCollected(ctx, cmd, args, ffiOpts)
+}
 
-	ffiOpts := ffi.ExecOptions{Args: args, Cwd: o.Cwd, TTY: o.TTY, User: o.User, Env: o.Env}
-	if o.Timeout > 0 {
-		ffiOpts.TimeoutSecs = timeoutSecsCeil(o.Timeout)
-	}
-
+func (s *Sandbox) execCollected(ctx context.Context, cmd string, args []string, ffiOpts ffi.ExecOptions) (*ExecOutput, error) {
+	ffiOpts.Args = args
 	res, err := s.inner.Exec(ctx, cmd, ffiOpts)
 	if err != nil {
 		return nil, wrapFFI(err)
@@ -98,11 +144,25 @@ func (s *Sandbox) Exec(ctx context.Context, cmd string, args []string, opts ...E
 
 // Shell runs command with the configured shell (default /bin/sh) and waits for exit.
 func (s *Sandbox) Shell(ctx context.Context, command string, opts ...ExecOption) (*ExecOutput, error) {
+	ffiOpts, err := collectedExecOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	if ffiOpts.StdinB64 != nil {
+		if err := s.inner.RequireExecStdinBytes(); err != nil {
+			return nil, wrapFFI(err)
+		}
+	}
+	if len(ffiOpts.Rlimits) > 0 {
+		if err := s.inner.RequireExecRlimits(); err != nil {
+			return nil, wrapFFI(err)
+		}
+	}
 	shell, err := s.inner.ShellPath(ctx)
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
-	return s.Exec(ctx, shell, []string{"-c", command}, opts...)
+	return s.execCollected(ctx, shell, []string{"-c", command}, ffiOpts)
 }
 
 // ExecEventKind identifies what an ExecEvent carries.
@@ -194,9 +254,9 @@ func (h *ExecHandle) TakeStdin() *ExecSink {
 // Recv blocks until the next event arrives or the stream ends. Returns an
 // event with Kind==ExecEventDone when all events have been consumed.
 //
-// ctx controls the wait; cancellation causes Recv to return ctx.Err()
-// immediately. The underlying Rust call may continue to completion in the
-// background (same semantics as all blocking FFI calls).
+// ctx controls the wait. Cancellation signals the native call and returns
+// ctx.Err() after that call releases its borrowed FFI buffers. This is not
+// necessarily immediate and does not establish that the guest process exited.
 func (h *ExecHandle) Recv(ctx context.Context) (*ExecEvent, error) {
 	ev, err := h.inner.Recv(ctx)
 	if err != nil {
@@ -213,7 +273,8 @@ func (h *ExecHandle) Recv(ctx context.Context) (*ExecEvent, error) {
 
 // Collect drains the stream, accumulates all output, and returns it as
 // ExecOutput. Equivalent to calling Recv in a loop and assembling the result.
-// The handle should be closed after Collect returns.
+// Completion remains available to Wait afterward; output is not replayed.
+// Close the handle when finished using it.
 func (h *ExecHandle) Collect(ctx context.Context) (*ExecOutput, error) {
 	res, err := h.inner.Collect(ctx)
 	if err != nil {
@@ -227,8 +288,10 @@ func (h *ExecHandle) Collect(ctx context.Context) (*ExecOutput, error) {
 }
 
 // Wait blocks until the process exits and returns its exit code. Unlike
-// Collect, stdout and stderr are discarded. The handle should be closed after
-// Wait returns.
+// Collect, stdout and stderr are discarded. A terminal outcome observed by
+// Wait, Collect, or Recv is retained for subsequent waits while the handle is open.
+// Cancelling a wait does not establish that the command finished.
+// Close the handle when finished using it.
 func (h *ExecHandle) Wait(ctx context.Context) (int, error) {
 	code, err := h.inner.Wait(ctx)
 	return code, wrapFFI(err)
@@ -265,14 +328,11 @@ func (h *ExecHandle) Close() error {
 // This call is nonblocking, the handle returns immediately and the stream starts
 // in the background.
 func (s *Sandbox) ExecStream(ctx context.Context, cmd string, args []string, opts ...ExecOption) (*ExecHandle, error) {
-	o := ExecConfig{}
-	for _, opt := range opts {
-		opt(&o)
+	ffiOpts, err := streamExecOptions(opts)
+	if err != nil {
+		return nil, err
 	}
-	ffiOpts := ffi.ExecOptions{Args: args, Cwd: o.Cwd, StdinPipe: o.StdinPipe, TTY: o.TTY, User: o.User, Env: o.Env}
-	if o.Timeout > 0 {
-		ffiOpts.TimeoutSecs = timeoutSecsCeil(o.Timeout)
-	}
+	ffiOpts.Args = args
 	h, err := s.inner.ExecStream(ctx, cmd, ffiOpts)
 	if err != nil {
 		return nil, wrapFFI(err)
@@ -282,13 +342,9 @@ func (s *Sandbox) ExecStream(ctx context.Context, cmd string, args []string, opt
 
 // ExecDefaultStream starts a streaming exec of the effective OCI entrypoint and CMD.
 func (s *Sandbox) ExecDefaultStream(ctx context.Context, opts ...ExecOption) (*ExecHandle, error) {
-	o := ExecConfig{}
-	for _, opt := range opts {
-		opt(&o)
-	}
-	ffiOpts := ffi.ExecOptions{Cwd: o.Cwd, StdinPipe: o.StdinPipe, TTY: o.TTY, User: o.User, Env: o.Env}
-	if o.Timeout > 0 {
-		ffiOpts.TimeoutSecs = timeoutSecsCeil(o.Timeout)
+	ffiOpts, err := streamExecOptions(opts)
+	if err != nil {
+		return nil, err
 	}
 	handle, err := s.inner.ExecDefaultStream(ctx, ffiOpts)
 	if err != nil {
@@ -302,9 +358,28 @@ func (s *Sandbox) ExecDefaultStream(ctx context.Context, opts ...ExecOption) (*E
 // This call is nonblocking, the handle returns immediately and the stream starts
 // in the background.
 func (s *Sandbox) ShellStream(ctx context.Context, command string, opts ...ExecOption) (*ExecHandle, error) {
+	ffiOpts, err := streamExecOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	if ffiOpts.StdinB64 != nil {
+		if err := s.inner.RequireExecStdinBytes(); err != nil {
+			return nil, wrapFFI(err)
+		}
+	}
+	if len(ffiOpts.Rlimits) > 0 {
+		if err := s.inner.RequireExecRlimits(); err != nil {
+			return nil, wrapFFI(err)
+		}
+	}
 	shell, err := s.inner.ShellPath(ctx)
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
-	return s.ExecStream(ctx, shell, []string{"-c", command}, opts...)
+	ffiOpts.Args = []string{"-c", command}
+	h, err := s.inner.ExecStream(ctx, shell, ffiOpts)
+	if err != nil {
+		return nil, wrapFFI(err)
+	}
+	return &ExecHandle{inner: h}, nil
 }

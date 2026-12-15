@@ -11,13 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 )
 
-var goIntegrationImage = getenv("MICROSANDBOX_GO_INTEGRATION_IMAGE", "mirror.gcr.io/library/alpine")
+var goIntegrationImage = getenv("MICROSANDBOX_GO_INTEGRATION_IMAGE", "ghcr.io/superradcompany/ci/alpine")
 
 const (
 	// The self-hosted Linux runner can occasionally boot a guest that never
@@ -39,6 +40,13 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	code := m.Run()
+	if sharedSandboxInst != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = sharedSandboxInst.Stop(stopCtx)
+		_ = sharedSandboxInst.Close()
+		_ = microsandbox.RemoveSandbox(stopCtx, sharedSandboxInst.Name())
+		stopCancel()
+	}
 	if code != 0 {
 		logIntegrationRuntimeFailures()
 	}
@@ -127,7 +135,7 @@ func cleanupFailedCreate(t *testing.T, name string) {
 
 	if h, err := microsandbox.GetSandbox(cleanupCtx, name); err == nil {
 		_ = h.Kill(cleanupCtx, microsandbox.WithKillTimeout(10*time.Second))
-		_ = h.Remove(cleanupCtx)
+		_ = h.Destroy(cleanupCtx)
 		return
 	}
 
@@ -151,6 +159,34 @@ func getenv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+var (
+	sharedSandboxOnce sync.Once
+	sharedSandboxInst *microsandbox.Sandbox
+	sharedSandboxErr  error
+)
+
+// sharedTestSandbox returns a package-wide default sandbox lazily booted once
+// and torn down at the end of TestMain. Use this for tests that only exercise
+// exec/fs/metrics/logs/dry-run against a running default sandbox without
+// stopping, closing, or mutating sandbox lifecycle state.
+func sharedTestSandbox(t *testing.T) *microsandbox.Sandbox {
+	t.Helper()
+	sharedSandboxOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), integrationTestTimeout)
+		defer cancel()
+		sharedSandboxInst, sharedSandboxErr = createSandbox(
+			t,
+			ctx,
+			"go-sdk-shared",
+			microsandbox.WithImage(goIntegrationImage),
+		)
+	})
+	if sharedSandboxErr != nil {
+		t.Fatalf("sharedTestSandbox: %v", sharedSandboxErr)
+	}
+	return sharedSandboxInst
 }
 
 // newTestSandbox creates a sandbox named after the test and registers cleanup.
@@ -244,7 +280,7 @@ func TestGetSandboxNotFound(t *testing.T) {
 
 // TestExecSuccess runs a command that exits 0 and checks stdout.
 func TestExecSuccess(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	out, err := sb.Exec(ctx, "echo", []string{"hello"})
@@ -261,7 +297,7 @@ func TestExecSuccess(t *testing.T) {
 
 // TestExecNonZeroExitNotAnError verifies that a non-zero exit is not a Go error.
 func TestExecNonZeroExitNotAnError(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	out, err := sb.Exec(ctx, "/bin/sh", []string{"-c", "exit 42"})
@@ -278,7 +314,7 @@ func TestExecNonZeroExitNotAnError(t *testing.T) {
 
 // TestShell runs a shell command and verifies the output.
 func TestShell(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	out, err := sb.Shell(ctx, "echo go-sdk-ok")
@@ -293,10 +329,10 @@ func TestShell(t *testing.T) {
 // TestExecTimeout verifies that a long-running command returns ErrExecTimeout
 // when a per-command timeout is set.
 func TestExecTimeout(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
-	_, err := sb.Shell(ctx, "sleep 60", microsandbox.WithExecTimeout(2*time.Second))
+	_, err := sb.Shell(ctx, "sleep 60", microsandbox.WithExecTimeout(250*time.Millisecond))
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -307,7 +343,7 @@ func TestExecTimeout(t *testing.T) {
 
 // TestFsWriteAndRead writes a file into the sandbox and reads it back.
 func TestFsWriteAndRead(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -326,7 +362,7 @@ func TestFsWriteAndRead(t *testing.T) {
 
 // TestFsList verifies that a known path appears in the directory listing.
 func TestFsList(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -351,7 +387,7 @@ func TestFsList(t *testing.T) {
 
 // TestFsStat verifies that stat returns non-zero size for a written file.
 func TestFsStat(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -372,23 +408,27 @@ func TestFsStat(t *testing.T) {
 }
 
 // TestMetrics verifies that Metrics returns a non-zero uptime after exec.
-// The runtime metrics sampler persists its initial sample at boot (wall
-// time 0) and subsequent samples every 1s, so we wait past the first
-// resample before asserting a positive uptime.
+// Poll briefly in case the shared sandbox booted less than 1s ago.
 func TestMetrics(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	if _, err := sb.Shell(ctx, "true"); err != nil {
 		t.Fatalf("Shell: %v", err)
 	}
-	time.Sleep(1200 * time.Millisecond)
-	m, err := sb.Metrics(ctx)
-	if err != nil {
-		t.Fatalf("Metrics: %v", err)
-	}
-	if m.Uptime <= 0 {
-		t.Errorf("expected positive Uptime, got %v", m.Uptime)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		m, err := sb.Metrics(ctx)
+		if err != nil {
+			t.Fatalf("Metrics: %v", err)
+		}
+		if m.Uptime > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected positive Uptime, got %v", m.Uptime)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -420,7 +460,7 @@ func TestVolumeLifecycle(t *testing.T) {
 		t.Errorf("volume %q not found in ListVolumes", name)
 	}
 
-	if err := vol.Remove(ctx); err != nil {
+	if err := vol.Destroy(ctx); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	t.Cleanup(func() {
@@ -439,7 +479,7 @@ func TestVolumeAlreadyExists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first CreateVolume: %v", err)
 	}
-	t.Cleanup(func() { _ = vol.Remove(context.Background()) })
+	t.Cleanup(func() { _ = vol.Destroy(context.Background()) })
 
 	_, err = microsandbox.CreateVolume(ctx, name)
 	if err == nil {
@@ -455,7 +495,7 @@ func TestVolumeAlreadyExists(t *testing.T) {
 // is that the Rust side continues to completion in the background; we only
 // assert on the Go-visible outcome.
 func TestExecCtxCancel(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
@@ -498,10 +538,14 @@ func TestDetachedSandboxOutlivesHandle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSandbox detached: %v", err)
 	}
-	// Detach the handle — sandbox should keep running. (Close would fire
-	// the SIGTERM safety net and stop the VM.)
+	// Detached creation already relinquishes cleanup. Detach is harmless and
+	// Close releases the still-valid native handle without stopping the VM.
 	if err := sb.Detach(ctx); err != nil {
 		t.Fatalf("Detach: %v", err)
+	}
+
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close after detach: %v", err)
 	}
 
 	// Look up metadata, then connect to run commands.
@@ -509,7 +553,8 @@ func TestDetachedSandboxOutlivesHandle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSandbox after detach: %v", err)
 	}
-	sb2, err := handle.Connect(ctx)
+	sb2 := handle
+	err = handle.EnsureRunning(ctx)
 	if err != nil {
 		t.Fatalf("Connect after GetSandbox: %v", err)
 	}
@@ -900,7 +945,7 @@ func TestPatchSymlink(t *testing.T) {
 // TestExecStreamCollect starts a streaming exec session and collects all events
 // into stdout/stderr, verifying the exit code and content.
 func TestExecStreamCollect(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	handle, err := sb.ShellStream(ctx, "echo stream-out; echo stream-err >&2; exit 7")
@@ -941,7 +986,7 @@ done:
 
 // TestExecStreamStartedEvent verifies the Started event carries a non-zero PID.
 func TestExecStreamStartedEvent(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	handle, err := sb.ExecStream(ctx, "echo", []string{"hi"})
@@ -974,7 +1019,7 @@ func TestExecStreamStartedEvent(t *testing.T) {
 // TestExecStreamSignal verifies that sending SIGTERM to a running process
 // causes it to exit and the stream to end.
 func TestExecStreamSignal(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	handle, err := sb.ShellStream(ctx, "sleep 60")
@@ -1027,14 +1072,17 @@ func TestExecStreamSignal(t *testing.T) {
 // TestExecStreamCtxCancel verifies that cancelling the ctx on Recv returns
 // ctx.Err() promptly.
 func TestExecStreamCtxCancel(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	outerCtx := integrationCtx(t)
 
 	handle, err := sb.ShellStream(outerCtx, "sleep 60")
 	if err != nil {
 		t.Fatalf("ShellStream: %v", err)
 	}
-	defer handle.Close()
+	defer func() {
+		_ = handle.Kill(outerCtx)
+		_ = handle.Close()
+	}()
 
 	// Wait for Started so the process is alive.
 	for {
@@ -1116,41 +1164,6 @@ func TestSecretPlaceholderSubstitution(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// TestRemoveSandbox
-// ---------------------------------------------------------------------------
-
-// TestRemoveSandbox verifies that a stopped sandbox can be removed and no
-// longer appears in ListSandboxes.
-func TestRemoveSandbox(t *testing.T) {
-	ctx := integrationCtx(t)
-	name := "go-sdk-remove-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name, microsandbox.WithImage(goIntegrationImage))
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	if err := sb.Stop(ctx); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	if err := sb.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if err := microsandbox.RemoveSandbox(ctx, name); err != nil {
-		t.Fatalf("RemoveSandbox: %v", err)
-	}
-
-	page, err := microsandbox.ListSandboxes(ctx)
-	if err != nil {
-		t.Fatalf("ListSandboxes: %v", err)
-	}
-	for _, h := range page.Sandboxes {
-		if h.Name() == name {
-			t.Errorf("sandbox %q still present after RemoveSandbox", name)
-		}
-	}
-}
-
-// ---------------------------------------------------------------------------
 // TestListSandboxesWithLabels
 // ---------------------------------------------------------------------------
 
@@ -1212,5 +1225,315 @@ func TestListSandboxesWithLabels(t *testing.T) {
 	}
 	if byOwnerWeb[mineJob] || byOwnerWeb[other] {
 		t.Errorf("owner+tier filter matched too broadly: %v", byOwnerWeb)
+	}
+}
+
+// TestMetricsSamplingOptionsPersist verifies both sampling controls survive a
+// create round-trip into the persisted configuration inspection.
+func TestMetricsSamplingOptionsPersist(t *testing.T) {
+	ctx := integrationCtx(t)
+
+	t.Run("interval", func(t *testing.T) {
+		name := "go-sdk-metrics-interval-" + strings.ReplaceAll(t.Name(), "/", "-")
+		sb, err := createSandbox(t, ctx, name,
+			microsandbox.WithImage(goIntegrationImage),
+			microsandbox.WithMetricsSampleInterval(2*time.Second),
+			microsandbox.WithPullPolicy(microsandbox.PullPolicyIfMissing),
+		)
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = sb.Stop(stopCtx)
+			_ = sb.Close()
+		})
+
+		cfg := liveConfigJSON(t, ctx, sb)
+		if !strings.Contains(cfg, `"metrics_sample_interval_ms":2000`) {
+			t.Errorf("expected metrics_sample_interval_ms:2000, got: %s", cfg)
+		}
+	})
+
+	t.Run("disable", func(t *testing.T) {
+		name := "go-sdk-metrics-disable-" + strings.ReplaceAll(t.Name(), "/", "-")
+		sb, err := createSandbox(t, ctx, name,
+			microsandbox.WithImage(goIntegrationImage),
+			microsandbox.WithDisableMetricsSample(),
+			microsandbox.WithPullPolicy(microsandbox.PullPolicyIfMissing),
+		)
+		if err != nil {
+			t.Fatalf("CreateSandbox: %v", err)
+		}
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = sb.Stop(stopCtx)
+			_ = sb.Close()
+		})
+
+		cfg := liveConfigJSON(t, ctx, sb)
+		if !strings.Contains(cfg, `"disable_metrics_sample":true`) {
+			t.Errorf("expected disable_metrics_sample:true, got: %s", cfg)
+		}
+	})
+}
+
+func TestSandboxRlimitsReachGuestAndInspection(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-sandbox-rlimit-" + strings.ReplaceAll(t.Name(), "/", "-")
+
+	sb, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithSandboxRlimits(
+			microsandbox.Rlimit{Resource: microsandbox.RlimitCore, Soft: 0, Hard: 0},
+			microsandbox.Rlimit{Resource: microsandbox.RlimitNofile, Soft: 4096, Hard: 4096},
+		),
+	)
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	out, err := sb.Exec(ctx, "sh", []string{"-c", "ulimit -c"})
+	if err != nil {
+		t.Fatalf("Exec ulimit -c: %v", err)
+	}
+	if strings.TrimSpace(out.Stdout()) != "0" {
+		t.Fatalf("ulimit -c = %q, want 0", strings.TrimSpace(out.Stdout()))
+	}
+
+	config, err := sb.Config(ctx)
+	if err != nil {
+		t.Fatalf("Config: %v", err)
+	}
+	limits, err := config.Spec.RlimitValues()
+	if err != nil {
+		t.Fatalf("RlimitValues: %v", err)
+	}
+	if len(limits) != 2 {
+		t.Fatalf("persisted rlimits = %#v, want 2", limits)
+	}
+
+	override, err := sb.Exec(ctx, "sh", []string{"-c", "ulimit -n"},
+		microsandbox.WithExecRlimits(microsandbox.Rlimit{
+			Resource: microsandbox.RlimitNofile, Soft: 1024, Hard: 1024,
+		}))
+	if err != nil {
+		t.Fatalf("Exec override: %v", err)
+	}
+	if strings.TrimSpace(override.Stdout()) != "1024" {
+		t.Fatalf("override ulimit -n = %q, want 1024", strings.TrimSpace(override.Stdout()))
+	}
+}
+
+func TestSandboxRlimitsProgressAndReplace(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-sandbox-rlimit-progress-" + strings.ReplaceAll(t.Name(), "/", "-")
+	limits := microsandbox.WithSandboxRlimits(
+		microsandbox.Rlimit{Resource: microsandbox.RlimitCore, Soft: 0, Hard: 0},
+	)
+
+	events, results := microsandbox.CreateSandboxWithProgress(ctx, name,
+		microsandbox.WithImage(goIntegrationImage), limits)
+	for range events {
+	}
+	result := <-results
+	if result.Err != nil {
+		t.Fatalf("CreateSandboxWithProgress: %v", result.Err)
+	}
+	sb := result.Sandbox
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	config, err := sb.Config(ctx)
+	if err != nil {
+		t.Fatalf("Config: %v", err)
+	}
+	persistedLimits, err := config.Spec.RlimitValues()
+	if err != nil {
+		t.Fatalf("RlimitValues: %v", err)
+	}
+	if len(persistedLimits) != 1 || persistedLimits[0].Resource != microsandbox.RlimitCore ||
+		persistedLimits[0].Soft != 0 || persistedLimits[0].Hard != 0 {
+		t.Fatalf("progress-created limits = %#v, want core 0/0", persistedLimits)
+	}
+
+	replacement, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithReplace(),
+		microsandbox.WithSandboxRlimits(
+			microsandbox.Rlimit{Resource: microsandbox.RlimitNofile, Soft: 4096, Hard: 4096},
+		),
+	)
+	if err != nil {
+		t.Fatalf("replace CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = replacement.Stop(stopCtx)
+		_ = replacement.Close()
+	})
+
+	replacementConfig, err := replacement.Config(ctx)
+	if err != nil {
+		t.Fatalf("replacement Config: %v", err)
+	}
+	replacementLimits, err := replacementConfig.Spec.RlimitValues()
+	if err != nil {
+		t.Fatalf("replacement RlimitValues: %v", err)
+	}
+	if len(replacementLimits) != 1 || replacementLimits[0].Resource != microsandbox.RlimitNofile {
+		t.Fatalf("replacement limits = %#v", replacementLimits)
+	}
+}
+
+func TestSandboxesCreateWithProgressRlimits(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-sandbox-rlimit-retained-progress-" + strings.ReplaceAll(t.Name(), "/", "-")
+	selected, err := microsandbox.ConfiguredContext()
+	if err != nil {
+		t.Fatalf("ConfiguredContext: %v", err)
+	}
+
+	events, results := selected.Sandboxes().CreateWithProgress(ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithSandboxRlimits(
+			microsandbox.Rlimit{Resource: microsandbox.RlimitCore, Soft: 0, Hard: 0},
+		))
+	for range events {
+	}
+	result := <-results
+	if result.Err != nil {
+		t.Fatalf("Sandboxes.CreateWithProgress: %v", result.Err)
+	}
+	sb := result.Sandbox
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	config, err := sb.Config(ctx)
+	if err != nil {
+		t.Fatalf("Config: %v", err)
+	}
+	limits, err := config.Spec.RlimitValues()
+	if err != nil {
+		t.Fatalf("RlimitValues: %v", err)
+	}
+	if len(limits) != 1 || limits[0].Resource != microsandbox.RlimitCore ||
+		limits[0].Soft != 0 || limits[0].Hard != 0 {
+		t.Fatalf("retained progress limits = %#v, want core 0/0", limits)
+	}
+
+	out, err := sb.Exec(ctx, "sh", []string{"-c", "ulimit -c"})
+	if err != nil {
+		t.Fatalf("Exec ulimit -c: %v", err)
+	}
+	if strings.TrimSpace(out.Stdout()) != "0" {
+		t.Fatalf("ulimit -c = %q, want 0", strings.TrimSpace(out.Stdout()))
+	}
+}
+
+func TestSandboxRlimitsConnectOrCreateRejected(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-sandbox-rlimit-connect-" + strings.ReplaceAll(t.Name(), "/", "-")
+	limits := microsandbox.WithSandboxRlimits(
+		microsandbox.Rlimit{Resource: microsandbox.RlimitCore, Soft: 0, Hard: 0},
+	)
+	selected, err := microsandbox.ConfiguredContext()
+	if err != nil {
+		t.Fatalf("ConfiguredContext: %v", err)
+	}
+
+	connect := map[string]func(context.Context, string, ...microsandbox.SandboxOption) (*microsandbox.Sandbox, error){
+		"package": microsandbox.ConnectOrCreateSandbox,
+		"retained": func(ctx context.Context, name string, options ...microsandbox.SandboxOption) (*microsandbox.Sandbox, error) {
+			return selected.Sandboxes().ConnectOrCreate(ctx, name, options...)
+		},
+	}
+	for entryName, entry := range connect {
+		t.Run(entryName+"/absent", func(t *testing.T) {
+			_, err := entry(ctx, name, microsandbox.WithImage(goIntegrationImage), limits)
+			if !microsandbox.IsKind(err, microsandbox.ErrInvalidConfig) {
+				t.Fatalf("absent ConnectOrCreate err = %v, want ErrInvalidConfig", err)
+			}
+		})
+		t.Run(entryName+"/concurrent", func(t *testing.T) {
+			errs := make(chan error, 2)
+			for range 2 {
+				go func() {
+					_, err := entry(ctx, name, microsandbox.WithImage(goIntegrationImage), limits)
+					errs <- err
+				}()
+			}
+			for range 2 {
+				if err := <-errs; !microsandbox.IsKind(err, microsandbox.ErrInvalidConfig) {
+					t.Fatalf("concurrent ConnectOrCreate err = %v, want ErrInvalidConfig", err)
+				}
+			}
+		})
+	}
+
+	existing, err := createSandbox(t, ctx, name, microsandbox.WithImage(goIntegrationImage))
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = existing.Stop(stopCtx)
+		_ = existing.Close()
+	})
+
+	for entryName, entry := range connect {
+		t.Run(entryName+"/present", func(t *testing.T) {
+			if _, err := entry(ctx, name, microsandbox.WithImage(goIntegrationImage), limits); !microsandbox.IsKind(err, microsandbox.ErrInvalidConfig) {
+				t.Fatalf("present ConnectOrCreate err = %v, want ErrInvalidConfig", err)
+			}
+		})
+	}
+}
+
+func TestSandboxRlimitsRejectDuplicateResources(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-sandbox-rlimit-duplicate-" + strings.ReplaceAll(t.Name(), "/", "-")
+
+	sb, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithSandboxRlimits(
+			microsandbox.Rlimit{Resource: microsandbox.RlimitNofile, Soft: 4096, Hard: 4096},
+			microsandbox.Rlimit{Resource: microsandbox.RlimitNofile, Soft: 2048, Hard: 2048},
+		),
+	)
+	if err == nil {
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = sb.Stop(stopCtx)
+			_ = sb.Close()
+		})
+		t.Fatal("duplicate sandbox rlimits unexpectedly created a sandbox")
+	}
+
+	if handle, getErr := microsandbox.GetSandbox(ctx, name); getErr == nil {
+		status, statusErr := handle.Status(ctx)
+		_ = handle.Close()
+		if statusErr == nil && status == microsandbox.SandboxStatusRunning {
+			t.Fatal("duplicate rlimit failure left a running sandbox")
+		}
 	}
 }

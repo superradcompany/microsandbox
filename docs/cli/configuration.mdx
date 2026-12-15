@@ -1,53 +1,58 @@
 ---
-title: Configuration
-"og:title": Microsandbox CLI YAML configuration reference
+title: Sandboxfile
+"og:title": Microsandbox CLI Sandboxfile reference
 description: Configure sandbox resources, networking, and storage with reusable microsandbox CLI YAML files.
 icon: "file-code"
 ---
 
-Load reusable sandbox settings with `--conf`. See [configuration precedence](/operations/configuration#precedence) for global defaults.
+Save reusable settings in a YAML file and load it with `--file Sandboxfile`. You can use another filename and include only the fields you need. Explicit CLI arguments override the file. See [configuration precedence](/operations/configuration#precedence) for global defaults.
 
 <Note>
-Common image, resource, lifecycle, environment, policy, secret, script, and patch fields work everywhere. Host-integrated networking, local rootfs forms, snapshots, replace behavior, and several runtime fields are unavailable on microsandbox cloud.
+Common image, resource, lifecycle, environment, policy, secret, script, and patch fields work everywhere. Published ports, custom networking, flat OCI roots, full snapshots, replace behavior, and several runtime fields are unavailable on our managed cloud.
 </Note>
 
-Files may have any name and contain only the fields you need. Explicit CLI arguments override their values.
-
 <CodeGroup>
-```yaml YAML
-# sandbox.yaml
+```yaml Sandboxfile
 image: "python:3.12"
 cpus: 2
 memory: "1G"
-workdir: "/app"
-mounts:
-  - "./src:/app"
-network:
-  allow: ["api.openai.com"]
-  ports: ["8000:8000"]
-secret_violation_action: block-and-log
-secrets:
-  OPENAI_API_KEY:
-    allow: ["api.openai.com"]
-    substitution:
-      headers: true
-      query: false
-      body: false
-    passthrough: ["telemetry.example.com"]
-scripts:
-  start: "python app.py"
+cmd: ["python", "--version"]
 ```
 </CodeGroup>
 
 <CodeGroup>
 ```bash Shell
-msb run --conf sandbox.yaml -- start
-msb create --conf sandbox.yaml --name agent
-msb install --conf sandbox.yaml --name agent
+msb run --file Sandboxfile
 ```
 </CodeGroup>
 
-Files are never auto-discovered; pass each file explicitly.
+This runs `python --version` in the sandbox. Use the same file with `msb create --file Sandboxfile --name agent` to create a named sandbox, or with `msb install --file Sandboxfile --name agent` to install it as a command.
+
+<Note>
+Common image, resource, lifecycle, environment, policy, secret, script, and patch fields work everywhere. Host-integrated networking, local rootfs forms, snapshots, replace behavior, and several runtime fields are unavailable on microsandbox cloud.
+</Note>
+
+## Combining files
+
+Start with `--file Sandboxfile` and add overrides in command-line order using `--file` or its alias `--conf`. An override file only needs the fields you want to change.
+
+<CodeGroup>
+```yaml local.yaml
+memory: "2G"
+```
+</CodeGroup>
+
+<CodeGroup>
+```bash Shell
+msb run --file Sandboxfile --conf local.yaml
+```
+</CodeGroup>
+
+The example keeps the image, CPUs, and command from `Sandboxfile` and uses 2 GiB of memory from `local.yaml`. An explicit flag such as `--memory 3G` overrides the value from both files. You can interleave [scoped config files](#scoped-config-files) in the same stack. See [configuration precedence](/operations/configuration#precedence) for global and managed settings.
+
+Relative host paths are resolved against the file that contains them. Paths inside a file listed by `patch_files` are resolved against that patch file. See [merge precedence](/operations/configuration#merge-precedence) for rules by value type.
+
+For sparse configuration without YAML, see [typed patches in the Rust reference](/sdk/rust/configuration#sandbox-configuration-patches), including merge behavior and migration from earlier patch types.
 
 ## Sparse configuration
 
@@ -67,7 +72,7 @@ network:
 
 <CodeGroup>
 ```bash Shell
-msb run python --conf net-policy.yaml
+msb run python --file net-policy.yaml
 ```
 </CodeGroup>
 
@@ -79,8 +84,8 @@ Scoped files contain one group of settings without its wrapper key. Unrelated fi
 
 | Flag | Accepted fields |
 | --- | --- |
-| `--conf PATH` | Any sandbox configuration field |
-| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size` |
+| `--file PATH`, `--conf PATH` | Any sandbox configuration field |
+| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `proxy`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size` |
 | `--resource-conf PATH` | `cpus`, `memory`, `max_duration`, `idle_timeout`, `rlimits` |
 | `--runtime-conf PATH` | `workdir`, `shell`, `user`, `hostname`, `security`, `entrypoint`, `cmd`, `env`, `labels`, `init` |
 | `--fs-conf PATH` | `mounts`, `patch_files`, `patches` |
@@ -105,34 +110,9 @@ msb run python --net-conf net-policy.yaml
 ```
 </CodeGroup>
 
-Passing `network: {...}` to `--net-conf` is an error; use `--conf` for a
-root-shaped document.
+Pass a file containing the `network:` wrapper with `--file`. Use `--net-conf` for the fields inside that wrapper.
 
-## Combining files
-
-Root and scoped configuration flags are repeatable and may be interleaved. The
-CLI applies each file from left to right, then applies explicit flags and
-positional arguments. See [Precedence](/operations/configuration#precedence)
-and [Merge precedence](/operations/configuration#merge-precedence) for the
-complete resolution rules.
-
-`--net-conf` cannot be combined with `--net`, `--no-net`, `--net-rule`, or `--net-default*`. When network policy is loaded through a root `--conf` file instead, a policy CLI flag replaces it, while `--net-rule` remains additive and is evaluated before rules loaded from the file.
-
-<CodeGroup>
-```bash Shell
-# Files overlay left to right; --memory wins unless managed policy overrides it.
-msb run python \
-  --conf base.yaml \
-  --resource-conf standard.yaml \
-  --conf project.yaml \
-  --resource-conf large.yaml \
-  --memory 12G
-```
-</CodeGroup>
-
-Relative host paths are resolved against the file that contains them. Paths inside a file listed by `patch_files` are resolved against that patch file.
-
-For sparse configuration without YAML, see [typed patches in the Rust reference](/sdk/rust/configuration#sandbox-configuration-patches), including merge behavior and migration from earlier patch types.
+`--net-conf` conflicts with `--net`, `--no-net`, `--net-rule`, and the `--net-default*` flags. When a root file supplies network policy, a policy flag can replace it. Rules passed with `--net-rule` are additive and evaluated before rules from the file.
 
 ## Schema
 
@@ -243,6 +223,22 @@ mounts:
 
 All mount kinds accept `readonly`, `noexec`, `nosuid`, and `nodev`. `stat_virtualization`, `host_permissions`, and paired `uid`/`gid` apply only to bind and directory-backed named mounts. Ownership changes only the guest fallback for files without a per-file stat override; it does not change host inode ownership. Duplicate guest targets are rejected.
 
+Every `target` must be an absolute guest path, such as `/root/project`. microsandbox does not expand `~`.
+
+Named mounts in a Sandboxfile do not accept `kind`, `size`, or `quota`. To mount a disk-backed named volume, create it first with [`msb volume create`](/cli/volume-commands#msb-volume-create), then reference it by name:
+
+<CodeGroup>
+```bash Shell
+msb volume create docker-data --kind disk --size 20G
+```
+
+```yaml YAML
+mounts:
+  - named: docker-data
+    target: "/var/lib/docker"
+```
+</CodeGroup>
+
 ### Rootfs patches
 
 Patch files run first in listed order, followed by inline patches:
@@ -292,6 +288,7 @@ network:
     query_timeout: "5s"
   tls:
     enabled: true
+    intercepted_ports: [443, 8442]
     bypass: ["*.internal.example"]
     verify_upstream: true
     block_quic: true
@@ -301,7 +298,27 @@ network:
 ```
 </CodeGroup>
 
-A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires hostname-based allow rules to use an inspectable request authority. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule. Set `strict: false` to opt out. Top-level `ports` is shorthand for `network.ports`; when both are present, the lists are combined and duplicate host ports are rejected.
+A non-empty `allow` list implies deny-by-default egress. `strict` defaults to `true` and requires microsandbox to inspect the request authority when the policy allows a request by hostname. Plain HTTP exposes it in the `Host` header. Strict mode denies HTTPS in this case if TLS interception is disabled on the destination port or bypassed for the hostname. Set `strict: false` to opt out.
+
+When TLS interception is enabled, `network.tls.intercepted_ports` defaults to `[443]`. A custom list replaces the default. Include `443` if you also need to intercept standard HTTPS. On the CLI, pass `--tls-intercept-port` once per port.
+
+Top-level `ports` is shorthand for `network.ports`. When both are present, microsandbox combines the lists and rejects duplicate host ports.
+
+Set `proxy` to an `http://IP:PORT`, `socks4://IP:PORT`, or `socks5://IP:PORT` URL. Authenticated proxies use an object:
+
+<CodeGroup>
+```yaml YAML
+network:
+  proxy:
+    url: socks5://127.0.0.1:1080
+    username: sandbox
+    password_env: SANDBOX_PROXY_PASSWORD
+```
+</CodeGroup>
+
+SOCKS4 accepts `user_id`. HTTP CONNECT (`http://`) and SOCKS5 (`socks5://`) accept `username` paired with either `password_env` (a host environment variable name) or `password_store` (a user-owned host secret-store reference created with `msb secret set`). `password_env` and `password_store` are mutually exclusive, and literal password fields are rejected. References resolve on the host when the sandbox starts, and `password_store` rejects the reserved `msb-managed/` prefix. The same protocol and authentication checks apply to CLI flags and config files.
+
+A higher-priority file replaces the complete `proxy` value, including authentication; it cannot change the endpoint while inheriting credentials for the previous endpoint. The object therefore always requires `url`. A plain URL selects an unauthenticated proxy. An omitted or null `proxy` leaves lower-priority settings in place. Explicit `--proxy` and its authentication flags replace the file's complete proxy setting. These settings work for image-backed and snapshot-backed create/run. Older CLIs without this additive file field reject the configuration; existing files that omit it retain their behavior.
 
 Both `ports` lists accept inclusive, equal-length host and guest ranges, including bind addresses and `/tcp` or `/udp`:
 
@@ -319,15 +336,30 @@ Ranges pair ports in ascending order and expand into individual mappings before 
 
 ### Secrets
 
-Every secret requires a non-empty destination allowlist. When `value` is omitted, the host environment variable with the same name is used. An exact `${NAME}` value records `NAME` as the host-side source instead of copying its plaintext into durable config.
+Every secret requires a non-empty destination allowlist. Supply its value in one of three ways:
+
+- Omit `value` to read the host environment variable with the same name.
+- Set `value` to a single-key object:
+  - `store`: a user-owned host secret-store reference created with `msb secret set <ref>` (local sandboxes only; rejects the reserved `msb-managed/` prefix; verbatim, no `${...}` interpolation).
+  - `env`: a host environment variable name (verbatim, no `${...}` interpolation).
+  - `literal`: a hardcoded secret value kept verbatim without `${...}` interpolation.
+  - `template`: a secret string with `${NAME}` placeholders interpolated from the host environment at parse time.
+- **Deprecated shorthand:** a bare string `value` (`"${NAME}"` for a deferred env reference, or any other string interpolated as a literal) remains supported for backward compatibility; prefer the explicit `value` object forms above in new files.
+
+In layered configs (`--file` or `--secret-conf`), setting `value` in a higher-priority file replaces the secret's source while preserving `allow` and substitution rules from lower layers.
 
 <CodeGroup>
 ```yaml YAML
 secrets:
   OPENAI_API_KEY:
+    value:
+      store: "openai-key"
     allow: ["api.openai.com"]
+  GITHUB_TOKEN:
+    allow: ["api.github.com"]
   DATABASE_URL:
-    value: "${DB_DSN}"
+    value:
+      env: "DB_DSN"
     allow: ["db.internal"]
     substitution:
       headers: false
@@ -358,15 +390,39 @@ Run a script like any other guest command:
 
 <CodeGroup>
 ```bash Shell
-msb run --conf sandbox.yaml -- migrate
+msb run --file Sandboxfile -- migrate
 ```
 </CodeGroup>
+
+## Check a Sandboxfile
+
+Validate a complete Sandboxfile without creating a sandbox:
+
+<CodeGroup>
+```bash Shell
+msb check sandboxfile Sandboxfile
+```
+</CodeGroup>
+
+The command takes one path. Success is silent and exits with code **0**. Validation errors go to stderr and exit with code **1**. Invalid command-line arguments exit with code **2**. The check uses the same YAML, interpolation, size, duration, image syntax, mount, runtime field, and secret policy rules as creation.
+
+The check also rejects duplicate resource limits, empty or NUL-containing `user` and disk `fstype` values, and invalid snapshot patch destinations or symlink targets. These checks reuse guest validation rules without booting a guest.
+
+The check uses built-in defaults. It does not select a backend, load global or managed settings, contact a registry, pull an image, create a sandbox, or write runtime state. An offline pass does not guarantee that the effective configuration can be created on a particular destination.
+
+<Accordion title="External checks and environment references">
+
+Image and snapshot availability, inherited image/snapshot settings, backend policy, runtime capabilities, host mount availability and disk identity, copy-source existence/type, and guest filesystem checks are skipped. Snapshot selector syntax is checked without opening the snapshot. Explicit `patch_files` are read and validated; patch copy sources are not read or inspected.
+
+Ordinary `${NAME}` references (including `secrets.<NAME>.value.template`) must be set in the checking process, as for `create`. Deferred secret references (`value.store`, `value.env`, deprecated exact `value: "${NAME}"`, and omitted `value`) and `value.literal` remain unresolved; reference syntax and secret policy are checked offline, while secret availability in the host environment or credential store is not. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references (`password_env` and `password_store`) remain deferred, with store reference syntax validated offline. No credential values are printed on success.
+
+</Accordion>
 
 ## Validation
 
 Sandbox configuration is data, not a templating language. The loader rejects unknown fields, duplicate keys, multiple YAML documents, anchors, aliases, merge keys, and custom tags. Bare YAML 1.1 booleans such as `yes`, `no`, `on`, and `off` are rejected. Quote modes, sizes, durations, ports, domains, image references, and other typed strings.
 
-Only `${NAME}` environment substitution is supported. Substituted variables must exist when the config is loaded; an exact secret `value: "${NAME}"` is the exception because it records a host-side source that is resolved when the sandbox starts. Shell-style operators such as `${NAME:-fallback}`, includes, templates, loops, and expressions are not supported.
+Only `${NAME}` environment substitution is supported. Substituted variables must exist when the config is loaded, including inside `secrets.<NAME>.value.template`. `secrets.<NAME>.value.store`, `secrets.<NAME>.value.env`, `secrets.<NAME>.value.literal`, and `network.proxy.password_store` are kept verbatim without `${...}` expansion; deprecated exact `value: "${NAME}"` also stays deferred until sandbox start. Shell-style operators such as `${NAME:-fallback}`, includes, templates, loops, and expressions are not supported.
 
 Project envelope fields such as `sandboxes`, `volumes`, and `layers`, plus per-project fields such as `depends_on`, are rejected in single-sandbox configuration.
 

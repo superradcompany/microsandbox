@@ -18,7 +18,7 @@ Do not apply them to other repositories or to general agent behavior outside thi
 - `crates/testing` contains shared test initialization, macros, and utilities.
 - `packages/agent-client` and `packages/control-client` provide agent and host-control clients; `packages/protocol-client` supplies shared framing/transport primitives, and `packages/microsandbox-types` supplies shared types and contracts. These packages have Rust and TypeScript implementations. `packages/protocol-fixtures` contains cross-language protocol fixtures and checks.
 - `crates/agentd` is the in-guest agent. It is a workspace member; the musl guest binary that ships in releases is built separately.
-- `docs/` contains the documentation site, including usage guides in `docs/how-to/`, migration guides in `docs/migrations/`, and CLI/SDK references. Keep docs in sync with user-facing behavior.
+- `docs/` contains the documentation site, including usage guides in `docs/how-to/`, version migration guides in `docs/migrations/`, repair guides in `docs/repairs/`, and CLI/SDK references. Keep docs in sync with user-facing behavior.
 - `examples/` contains runnable examples. Add new example projects only when requested or clearly required by the contribution.
 - `.agents/skills/` contains repository-specific agent skills. `.github/`, `scripts/ci/`, and `scripts/smoke/` contain CI workflows, automation, and validation tooling.
 - `packaging/` contains Docker and Windows package assets.
@@ -38,6 +38,7 @@ High-level repository layout (not exhaustive). Confirm paths against the checked
 |-- COMPATIBILITY.md
 |-- DEVELOPMENT.md
 |-- Dockerfile.agentd
+|-- GUIDELINES.md
 |-- justfile
 |-- msb-entitlements.plist
 |-- assets/
@@ -72,6 +73,7 @@ High-level repository layout (not exhaustive). Confirm paths against the checked
 |   |-- networking/
 |   |-- observability/
 |   |-- operations/
+|   |-- repairs/
 |   |-- sandboxes/
 |   |-- sdk/
 |   |-- security/
@@ -128,6 +130,16 @@ Keep legacy migration gates off new and already-ready storage paths. Never infer
 - Preserve existing persisted relative paths and their legacy startup/resource-inheritance behavior. They have no reliable original base unless it was saved: do not reject, migrate, prompt about, or rewrite them during restart. Capture absolute host inputs only for new sandboxes, including new restore/branch children, without modifying their source sandbox.
 - Path changes need regression coverage with different creation and consumption directories, plus missing targets and symlinks where applicable. Change process cwd only inside an isolated test subprocess. Review sandbox mounts, rootfs paths, TLS files, backend storage roots, snapshots, transfers, and generated commands when adding a new path input.
 
+## Protocol Shape Freeze (Hard Rule)
+
+The wire protocols — **guest `agentd`**, **host `control`**, and **local `supervisor`** — are high-risk cross-version boundaries. Treat any edit to their framing, message types, flags, or payload struct shapes as a red-alert change:
+
+- **Stop before editing protocol shapes.** Do not add, remove, rename, retype, or repurpose fields on existing wire structs (`crates/protocol/`, `packages/*-client/`, `crates/agentd/`, `crates/runtime/lib/runner/control/`, or supervisor IPC/protocol types) without explicit human approval first.
+- **Evolution must be additive and generation-bumped.** Add new capabilities as new message types (or explicitly generation-gated additive contracts) with a bumped protocol generation and send-side capability check. Do not piggyback sandbox-wide or workaround flags onto per-operation messages (such as `ExecRequest`, `Ready`, or `GuestBootstrap`) just because `#[serde(default)]` makes them parseable.
+- **Release candidates (`v*-rc.*`) are shipped contracts.** Never assume a protocol field is "unreleased" based only on stable tags on `main`. Check `git tag --contains <commit>` across all tags, including `v*-rc.*` tags on release branches. Never delete or reshape a field that has appeared in any `v*` or `v*-rc.*` tag without explicit human sign-off.
+- **Review agents must flag protocol mutations early.** Any PR that removes, renames, or retypes a protocol field, mutates a core payload shape without a generation bump, or deletes a field present in any `v*` or `v*-rc.*` tag is a blocking `[P1]` finding — never rubber-stamp it as safe.
+- **Keep payload snapshots in sync.** `crates/protocol/tests/schema_snapshot.rs` freezes message types and generations, and `crates/protocol/tests/payload_schema_snapshot.rs` freezes core payload field shapes; never silently re-bless either snapshot without calling out the exact wire change for human review.
+
 ## Backward Compatibility Review
 
 Backward-compatibility detection is a required part of working on this project. Surface potential compatibility breaks before making or continuing the affected change.
@@ -141,6 +153,17 @@ SDK-to-`msb` compatibility is required in both directions for future changes:
 - Apply this requirement to every language SDK and the complete SDK/runtime interaction, including binary resolution, launch arguments and JSON, inherited descriptors, startup responses, control and agent protocols, and shared persisted state. Compatibility with an already-running agent alone does not establish launch compatibility.
 - A new feature unavailable in an older peer must be detected and produce a clear unsupported-feature or upgrade-required error, or use an explicitly approved fallback. It must not silently lose requested behavior or break unrelated existing functionality.
 - Do not assume matching package versions or bundled binaries satisfy this requirement. Review independently installed runtimes, including those resolved from `MSB_HOME`, and use cross-version tests or historical fixtures for affected boundaries; same-version tests alone are insufficient evidence.
+
+### Launch compatibility must survive version bumps
+
+Package versions identify releases; they are not launch-protocol versions. Do not require SDK/runtime package-version equality, or reject a peer solely because its patch or minor version differs. For example, a v0.8.x SDK must retain supported workflows with v0.7.x runtimes. The historical v0.6.x test matrix is a minimum coverage floor, not permission to leave intervening release lines unsupported.
+
+- Select a mutually supported launch protocol and check the capabilities required by the requested operation. Do not equate a `modern` or `machine` entry point with support for every feature in the current build.
+- Reject a genuinely unsupported feature specifically, before mutation, without blocking unrelated supported operations. Never silently discard security settings, required backing, resource limits, or caller intent to make a peer appear compatible.
+- Where older peers cannot advertise capabilities, use only documented, validated historical contracts. Do not remove a version guard without auditing the encoding and feature assumptions it protected, and do not spoof a runtime's version to bypass a released client's guard.
+- Treat version bumps, including patch bumps with no protocol edits, as compatibility changes requiring checks. Before merging a bump or publishing a release, test the candidate SDK against actual released runtimes and actual released SDKs against the candidate runtime. Include the immediately preceding supported release line and representatives at protocol/capability boundaries; record exact versions and results.
+- Cross-version tests must cover launch, execution, stop/restart, cleanup, and retained data, plus explicit unsupported-feature cases. Same-version tests, mocked version strings, a successful capability probe, or attachment to an already-running sandbox do not establish launch compatibility.
+- A version-only refusal of a supported workflow is a compatibility regression, not a successful safety test. Do not make CI green by excluding that pairing, changing the assertion to accept refusal, or narrowing the support matrix without explicit human approval. If the rejecting check is already shipped in an older client, report that direction separately and keep it visible as unresolved; fixing the candidate SDK does not repair installed old clients.
 
 Bidirectional SDK/runtime compatibility does not mean freezing the shared catalog at the oldest installed or running version. Newer SDKs and CLIs may apply validated catalog upgrades while older VM runtimes remain running. Do not add a blanket "stop all sandboxes before upgrading" gate or preserve an old catalog solely because an older runtime is present. Distinguish an older VM process continuing its database writes from an older SDK/CLI reopening the catalog and running its own schema-admission checks; test and report these separately rather than treating one as evidence for the other.
 
@@ -203,6 +226,8 @@ For changes affecting persisted data or cross-version communication, read [COMPA
 For path-related changes, test creation in directory A followed by use from directory B, plus relevant symlink, `..`, missing-path, and platform-specific cases. Assert the exact file or directory accessed—not just whether the operation succeeded.
 
 ## Rust Layout And Style
+
+Follow [GUIDELINES.md](GUIDELINES.md) for the full repository coding guidelines (type-owned APIs over loose free functions, early returns, standard traits, naming, comments, structured logging, and cross-language conventions). The layout summary below highlights the structural conventions enforced across Rust crates:
 
 - Most Rust crates use `lib/lib.rs` for library code and `bin/main.rs` for binaries. Keep using those paths for new crate entries unless the surrounding crate already does something different.
 - When adding a new library or binary target, declare the path explicitly in `Cargo.toml`:
@@ -398,8 +423,10 @@ git diff origin/main..HEAD --name-status
 
 - For changes under `docs/`, read [the Microsandbox docs skill](.agents/skills/microsandbox-docs/SKILL.md) for page structure, examples, version labels, and validation.
 - Update docs when behavior, configuration, CLI flags, SDK APIs, or examples change.
-- For persisted-format or cross-version changes, update `COMPATIBILITY.md`. For user-visible upgrade, recovery, or downgrade changes, update the applicable existing `docs/migrations/` guide with affected versions, safe actions, and data-preservation limits.
-- Document command and API additions in their owning references and link to the migration guide instead of repeating it. Keep additions minimal and use maintained release-note sources; do not hand-edit generated changelogs.
+- For persisted-format or cross-version changes, update `COMPATIBILITY.md`.
+- Before documenting migration behavior, read the relevant version-to-version guide in `docs/migrations/` and use its structure and style as the reference. Keep upgrade, downgrade, migration-related diagnosis, repair, and recovery steps together as sections in that guide. Extend the existing version guide rather than creating separate pages for migration topics. Include affected versions, availability, safe actions, and data-preservation limits, and preserve old URLs with redirects when moving content.
+- Keep release pages focused on shipped features and fixes, with a link to the relevant migration guide for upgrade instructions.
+- Document command and API additions in their owning references and link to the applicable migration or repair guide instead of repeating it. Keep additions minimal and use maintained release-note sources; do not hand-edit generated changelogs.
 - Keep SDK reference introductions to a short purpose statement and a link to the relevant usage guide, then go straight into API entries. Follow the concise structure of the execution and networking reference pages across all SDK languages.
 - Start reference type sections directly with their members when the type heading is sufficient. Avoid redundant “Built by” / “Used by” rows and introductory text that repeats the member descriptions.
 - Do not prepend feature walkthroughs, lifecycle summaries, implementation details, or long examples to reference pages or type sections. Put API-specific details beside the relevant member and broader explanations in the usage guides; avoid duplicating those guides in the reference.

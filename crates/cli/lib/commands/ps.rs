@@ -1,7 +1,7 @@
 //! `msb status` command — show sandbox status.
 
 use clap::Args;
-use microsandbox::sandbox::{Sandbox, SandboxConfig, SandboxHandle, SandboxStatus};
+use microsandbox::sandbox::{SandboxConfig, SandboxRecord, SandboxStatus};
 
 use crate::ui::{self, OutputFormat};
 
@@ -52,8 +52,8 @@ struct StatusRow {
 /// Execute the `msb status` command.
 pub async fn run(args: PsArgs) -> anyhow::Result<()> {
     let single = args.name.is_some();
-    let handles: Vec<SandboxHandle> = if let Some(name) = args.name.as_deref() {
-        vec![Sandbox::get(name).await?]
+    let handles: Vec<SandboxRecord> = if let Some(name) = args.name.as_deref() {
+        vec![crate::commands::common::sandbox_record(name).await?]
     } else {
         let mut sandboxes = common::list_sandboxes(&args.label).await?;
         if !args.all {
@@ -104,7 +104,7 @@ pub async fn run(args: PsArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_json(handles: &[SandboxHandle], single: bool) -> anyhow::Result<()> {
+fn print_json(handles: &[SandboxRecord], single: bool) -> anyhow::Result<()> {
     if single {
         let row = handles
             .first()
@@ -119,13 +119,14 @@ fn print_json(handles: &[SandboxHandle], single: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn status_row(handle: &SandboxHandle) -> StatusRow {
+fn status_row(handle: &SandboxRecord) -> StatusRow {
     let config = serde_json::from_str::<SandboxConfig>(handle.config_json()).ok();
+    let active_or_desired = resource_config(handle, config.as_ref());
     let image = config
         .as_ref()
         .map(extract_image)
         .unwrap_or_else(|| "-".to_string());
-    let command = config
+    let command = active_or_desired
         .as_ref()
         .map(format_command)
         .unwrap_or_else(|| "-".to_string());
@@ -134,8 +135,7 @@ fn status_row(handle: &SandboxHandle) -> StatusRow {
         .map(format_ports)
         .unwrap_or_else(|| "-".to_string());
     let status = format!("{:?}", handle.status_snapshot());
-    let resources = resource_config(handle, config.as_ref());
-    let (cpus, mem) = resources
+    let (cpus, mem) = active_or_desired
         .as_ref()
         .map(format_resources)
         .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
@@ -151,17 +151,17 @@ fn status_row(handle: &SandboxHandle) -> StatusRow {
     }
 }
 
-fn status_json(handle: &SandboxHandle) -> serde_json::Value {
+fn status_json(handle: &SandboxRecord) -> serde_json::Value {
     let config = serde_json::from_str::<SandboxConfig>(handle.config_json()).ok();
     let status = format!("{:?}", handle.status_snapshot());
-    let resources = resource_config(handle, config.as_ref());
-    let resources = resources.as_ref().map(|c| &c.spec.resources);
+    let active_or_desired = resource_config(handle, config.as_ref());
+    let resources = active_or_desired.as_ref().map(|c| &c.spec.resources);
 
     serde_json::json!({
         "name": handle.name(),
         "status": status,
         "image": config.as_ref().map(extract_image_raw).unwrap_or_else(|| "-".to_string()),
-        "command": config.as_ref().map(format_command_raw).unwrap_or_else(|| "-".to_string()),
+        "command": active_or_desired.as_ref().map(format_command_raw).unwrap_or_else(|| "-".to_string()),
         "cpus": resources.map(|r| r.cpus),
         "max_cpus": resources.map(|r| r.max_cpus.max(r.cpus)),
         "memory_mib": resources.map(|r| r.memory_mib),
@@ -175,7 +175,7 @@ fn status_json(handle: &SandboxHandle) -> serde_json::Value {
 /// the active-config snapshot for running sandboxes (tracks live resizes),
 /// falling back to the desired config.
 fn resource_config(
-    handle: &SandboxHandle,
+    handle: &SandboxRecord,
     desired: Option<&SandboxConfig>,
 ) -> Option<SandboxConfig> {
     handle
@@ -241,7 +241,10 @@ fn format_command_raw(config: &SandboxConfig) -> String {
     if let Some(entrypoint) = &config.spec.runtime.entrypoint {
         parts.extend(entrypoint.iter().cloned());
     }
-    if let Some(cmd) = &config.spec.runtime.cmd {
+    if let Some(cmd) = config
+        .active_foreground_command()
+        .or(config.spec.runtime.cmd.as_deref())
+    {
         parts.extend(cmd.iter().cloned());
     }
 
@@ -295,4 +298,36 @@ fn truncate(value: &str, max_chars: usize) -> String {
 
     let truncated: String = value.chars().take(max_chars - 3).collect();
     format!("{truncated}...")
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_command_raw_prefers_active_foreground_command_over_saved_cmd() {
+        let mut base = SandboxConfig::default();
+        base.spec.runtime.entrypoint = Some(vec!["omp".into()]);
+        base.spec.runtime.cmd = Some(vec![
+            "--config".into(),
+            "/home/nonroot/omp/.ro/overlay.yml".into(),
+        ]);
+        assert_eq!(
+            format_command_raw(&base),
+            "\"omp --config /home/nonroot/omp/.ro/overlay.yml\""
+        );
+
+        let mut active_json = serde_json::to_value(&base).unwrap();
+        active_json["active_foreground_command"] =
+            serde_json::json!(["acp", "--config", "/home/nonroot/omp/.ro/overlay.yml"]);
+        let active: SandboxConfig = serde_json::from_value(active_json).unwrap();
+        assert_eq!(
+            format_command_raw(&active),
+            "\"omp acp --config /home/nonroot/omp/.ro/overlay.yml\""
+        );
+    }
 }

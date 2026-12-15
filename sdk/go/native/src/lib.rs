@@ -2,9 +2,11 @@
 //!
 //! # Calling convention
 //!
-//! Every exported `msb_*` function takes a caller-provided output buffer
+//! Most exported `msb_*` functions take a caller-provided output buffer
 //! (`*mut u8`, `size_t`) into which a null-terminated UTF-8 JSON document is
-//! written on success. The return value is:
+//! written on success. Owned-response entry points such as `msb_fs_list_owned`
+//! instead write an exact-size Rust-owned allocation through output slots; Go
+//! copies it and releases it with `msb_agent_free_bytes`. The return value is:
 //!
 //!   - `NULL` on success.
 //!   - A heap-allocated, null-terminated C string containing a JSON-encoded
@@ -30,16 +32,31 @@
 //! goroutines are safe.
 
 // Every `pub unsafe extern "C"` boundary function carries the same implicit
-// contract (caller-provided buffer, valid C strings, owned handles) covered
-// once in the module-level docs above; per-function `# Safety` blocks would
-// be repetitive without adding signal.
+// contract (caller-provided buffer or owned output slots, valid C strings,
+// owned handles) covered once in the module-level docs above; per-function
+// `# Safety` blocks would be repetitive without adding signal.
 #![allow(clippy::missing_safety_doc)]
 
+mod capabilities;
+mod context;
 mod creation_progress;
 mod exec_adapter;
+mod exec_options;
+mod execution_result;
+mod ffi_error;
+mod fs_metadata;
 mod jobs;
+mod owned_response;
+mod persistent_resource;
+mod provider;
+mod resize;
+mod resize_operations;
+mod resource;
 mod restore;
+mod rlimit;
+mod service;
 mod setup;
+mod snapshot_objects;
 mod storage;
 mod volume_fs;
 
@@ -58,24 +75,32 @@ use std::{
 };
 
 use base64::Engine;
+#[cfg(feature = "local")]
+use microsandbox::sandbox::all_sandbox_metrics_local;
 use microsandbox::{
-    AgentBridge, LogLevel, MicrosandboxError, RegistryAuth, Sandbox, Snapshot, SnapshotReference,
-    UpperVerifyStatus, default_backend,
+    AgentBridge, Checkpoint as Snapshot, LogLevel, MicrosandboxError, RegistryAuth, Sandbox,
+    SnapshotReference, UnsupportedReason, UpperVerifyStatus, configured_context,
     logs::{LogOptions, LogSource},
     sandbox::{
-        DeploymentProfile, FsEntryKind, PullPolicy, SecurityProfile, all_sandbox_metrics_local,
-        exec::{ExecControl, ExecEvent, ExecHandle, ExecSink},
+        DeploymentProfile, PullPolicy, SecurityProfile,
+        exec::{ExecControl, ExecEvent, ExecHandle, ExecSink, Rlimit},
         fs::{FsReadStream, FsWriteSink},
         ssh::{SftpClient, SshClient, SshServer, SshStdioStream},
     },
     snapshot::{SaveOpts, SnapshotFormat, SnapshotScope},
-    volume::{Volume, VolumeBuilder, VolumeHandle, VolumeKind},
+    volume::{Volume, VolumeBuilder, VolumeKind},
 };
 use microsandbox_network::secrets::config::SecretViolationAction;
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Runtime;
 use tokio_stream::StreamExt as _;
 use tokio_util::sync::CancellationToken;
+
+use crate::{
+    exec_options::{ExecOpts, configure_exec_options, decode_exec_stdin},
+    fs_metadata::{fs_entry_json, fs_metadata_json},
+    rlimit::decode_go_rlimits,
+};
 
 // ---------------------------------------------------------------------------
 // Runtime singleton
@@ -84,10 +109,25 @@ use tokio_util::sync::CancellationToken;
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("failed to build tokio runtime")
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.enable_all();
+        // A cdylib loaded into a Go program inherits Go's SIGPIPE
+        // disposition; a vectored write on a Rust worker (e.g. from
+        // third-party TCP/TLS clients) would otherwise kill the host
+        // process. Block SIGPIPE on the runtime's threads so closed-peer
+        // writes surface as EPIPE. Child spawns unblock SIGPIPE in pre_exec.
+        #[cfg(unix)]
+        {
+            builder.on_thread_start(|| unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut set) == 0 && libc::sigaddset(&mut set, libc::SIGPIPE) == 0
+                {
+                    let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    debug_assert_eq!(rc, 0);
+                }
+            });
+        }
+        builder.build().expect("failed to build tokio runtime")
     })
 }
 
@@ -464,6 +504,7 @@ mod error_kind {
     pub const VOLUME_ALREADY_EXISTS: &str = "volume_already_exists";
     pub const EXEC_TIMEOUT: &str = "exec_timeout";
     pub const STOP_TIMEOUT: &str = "stop_timeout";
+    pub const RESIZE_TIMEOUT: &str = "resize_timeout";
     pub const NO_DEFAULT_COMMAND: &str = "no_default_command";
     pub const INVALID_CONFIG: &str = "invalid_config";
     pub const INVALID_ARGUMENT: &str = "invalid_argument";
@@ -481,18 +522,38 @@ mod error_kind {
     pub const SNAPSHOT_INTEGRITY: &str = "snapshot_integrity";
     pub const SNAPSHOT_MIGRATION: &str = "snapshot_migration";
     pub const SNAPSHOT_SOURCE_RECOVERY: &str = "snapshot_source_recovery";
+    pub const SNAPSHOT_IMPORT: &str = "snapshot_import";
+    pub const SNAPSHOT_GROUP_REMOVAL_RECOVERY: &str = "snapshot_group_removal_recovery";
+    pub const SNAPSHOT_REMOVAL_RECOVERY: &str = "snapshot_removal_recovery";
+    pub const SNAPSHOT_VERIFICATION: &str = "snapshot_verification";
     pub const PATCH_FAILED: &str = "patch_failed";
     pub const METRICS_DISABLED: &str = "metrics_disabled";
     pub const METRICS_UNAVAILABLE: &str = "metrics_unavailable";
     pub const UNSUPPORTED_OPERATION: &str = "unsupported_operation";
+    pub const CLOUD_ONLY: &str = "cloud_only";
     pub const MODIFICATION_NOT_CONFIRMED: &str = "modification_not_confirmed";
     pub const IO: &str = "io";
+    pub const SERVICE_NOT_FOUND: &str = "service_not_found";
+    pub const SERVICE_ALREADY_EXISTS: &str = "service_already_exists";
+    pub const SERVICE: &str = "service";
 }
 
 struct FfiError {
     kind: &'static str,
     message: String,
+    changed: Option<microsandbox::ChangeState>,
     recovery: Option<Box<microsandbox::SnapshotSourceRecoveryError>>,
+    import: Option<Box<microsandbox::SnapshotImportError>>,
+    verification: Option<Box<microsandbox::snapshot::SnapshotGroupVerifyReport>>,
+    removal: Option<Box<(microsandbox::CheckpointRemoveResult, String)>>,
+    group_removal: Option<Box<(microsandbox::SnapshotRemoveResult, String)>>,
+    #[expect(
+        clippy::box_collection,
+        reason = "a single pointer keeps the common FFI error small; only resize timeouts allocate"
+    )]
+    resize_status: Option<Box<Vec<microsandbox::sandbox::ResourceResizeStatus>>>,
+    resize_wait: Option<Box<microsandbox::ResizeWaitError>>,
+    service: Option<Box<service::ServiceErrorDetails>>,
     os_error: Option<i32>,
 }
 
@@ -504,103 +565,6 @@ struct BranchManyRequest {
     guest_flush: microsandbox::snapshot::GuestFlush,
     #[serde(default)]
     volumes: HashMap<String, MountSpec>,
-}
-
-impl FfiError {
-    fn new(kind: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-            recovery: None,
-            os_error: None,
-        }
-    }
-
-    fn invalid_argument(message: impl Into<String>) -> Self {
-        Self::new(error_kind::INVALID_ARGUMENT, message)
-    }
-
-    fn invalid_handle(handle: Handle) -> Self {
-        Self::new(
-            error_kind::INVALID_HANDLE,
-            format!("unknown sandbox handle: {handle}"),
-        )
-    }
-
-    fn internal(message: impl Into<String>) -> Self {
-        Self::new(error_kind::INTERNAL, message)
-    }
-
-    /// Serialize to the JSON payload returned by the error C string.
-    fn to_json(&self) -> String {
-        // Message is escaped via serde_json so it's safe to embed arbitrary text.
-        let msg = serde_json::to_string(&self.message).unwrap_or_else(|_| "\"\"".into());
-        if let Some(os_error) = self.os_error {
-            return format!(
-                r#"{{"kind":"{}","message":{},"os_error":{}}}"#,
-                self.kind, msg, os_error
-            );
-        }
-        if let Some(recovery) = &self.recovery
-            && let Ok(recovery) = serde_json::to_string(recovery)
-        {
-            return format!(
-                r#"{{"kind":"{}","message":{},"recovery":{}}}"#,
-                self.kind, msg, recovery
-            );
-        }
-        format!(r#"{{"kind":"{}","message":{}}}"#, self.kind, msg)
-    }
-}
-
-impl From<MicrosandboxError> for FfiError {
-    fn from(e: MicrosandboxError) -> Self {
-        let kind = match &e {
-            MicrosandboxError::SandboxNotFound(_) => error_kind::SANDBOX_NOT_FOUND,
-            MicrosandboxError::SandboxStillRunning(_) => error_kind::SANDBOX_STILL_RUNNING,
-            MicrosandboxError::SandboxNotRunning(_) => error_kind::SANDBOX_NOT_RUNNING,
-            MicrosandboxError::SandboxAlreadyExists(_) => error_kind::SANDBOX_ALREADY_EXISTS,
-            MicrosandboxError::SandboxReplaced { .. } => error_kind::SANDBOX_REPLACED,
-            MicrosandboxError::SandboxStopTimedOut { .. } => error_kind::SANDBOX_STOP_TIMED_OUT,
-            MicrosandboxError::VolumeNotFound(_) => error_kind::VOLUME_NOT_FOUND,
-            MicrosandboxError::VolumeAlreadyExists(_) => error_kind::VOLUME_ALREADY_EXISTS,
-            MicrosandboxError::ExecTimeout(_) => error_kind::EXEC_TIMEOUT,
-            MicrosandboxError::StopTimeout { .. } => error_kind::STOP_TIMEOUT,
-            MicrosandboxError::NoDefaultCommand => error_kind::NO_DEFAULT_COMMAND,
-            MicrosandboxError::InvalidConfig(_)
-            | MicrosandboxError::MissingRestoreBindings { .. } => error_kind::INVALID_CONFIG,
-            MicrosandboxError::SandboxFsOps(_) => error_kind::FILESYSTEM,
-            MicrosandboxError::ImageNotFound(_) => error_kind::IMAGE_NOT_FOUND,
-            MicrosandboxError::ImageInUse(_) => error_kind::IMAGE_IN_USE,
-            MicrosandboxError::SnapshotNotFound(_) => error_kind::SNAPSHOT_NOT_FOUND,
-            MicrosandboxError::SnapshotAlreadyExists(_) => error_kind::SNAPSHOT_ALREADY_EXISTS,
-            MicrosandboxError::SnapshotSandboxRunning(_) => error_kind::SNAPSHOT_SANDBOX_RUNNING,
-            MicrosandboxError::SnapshotImageMissing(_) => error_kind::SNAPSHOT_IMAGE_MISSING,
-            MicrosandboxError::SnapshotIntegrity(_) => error_kind::SNAPSHOT_INTEGRITY,
-            MicrosandboxError::SnapshotMigration { .. } => error_kind::SNAPSHOT_MIGRATION,
-            MicrosandboxError::SnapshotSourceRecovery(_) => error_kind::SNAPSHOT_SOURCE_RECOVERY,
-            MicrosandboxError::PatchFailed(_) => error_kind::PATCH_FAILED,
-            MicrosandboxError::MetricsDisabled(_) => error_kind::METRICS_DISABLED,
-            MicrosandboxError::MetricsUnavailable(_) => error_kind::METRICS_UNAVAILABLE,
-            MicrosandboxError::Unsupported { .. } => error_kind::UNSUPPORTED_OPERATION,
-            MicrosandboxError::ModificationNotConfirmed { .. } => {
-                error_kind::MODIFICATION_NOT_CONFIRMED
-            }
-            MicrosandboxError::RuntimeNotInstalled(_) => "runtime_not_installed",
-            MicrosandboxError::RuntimeIncomplete(_) => "runtime_incomplete",
-            MicrosandboxError::Io(_) => error_kind::IO,
-            _ => error_kind::INTERNAL,
-        };
-        Self {
-            kind,
-            message: e.to_string(),
-            os_error: None,
-            recovery: match e {
-                MicrosandboxError::SnapshotSourceRecovery(recovery) => Some(recovery),
-                _ => None,
-            },
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +697,18 @@ fn run_c(
     let result = (|| -> Result<(), FfiError> {
         let token = lookup_cancel_token(cancel_id)?;
         let fut = f()?;
+        // Windows CGO threads can have only a 1 MiB native stack. Polling nested, unoptimized Rust
+        // creation futures there can overflow before validation returns. Use the existing
+        // Rust worker pool; only owned operation state crosses this boundary, and the FFI
+        // call still waits before writing its caller-owned output buffer. Cancellation stays
+        // inside the worker future, so returning a cancelled result also drops that work.
+        #[cfg(windows)]
+        let json = rt()
+            .block_on(rt().spawn(run_cancellable(token, fut)))
+            .map_err(|error| {
+                FfiError::internal(format!("native operation task failed: {error}"))
+            })??;
+        #[cfg(not(windows))]
         let json = rt().block_on(run_cancellable(token, fut))?;
         write_output(buf, buf_len, &json)
     })();
@@ -998,7 +974,7 @@ struct NetworkOpts {
     http: Option<microsandbox_network::config::HttpConfig>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct OutboundProxyOpts {
     protocol: String,
     address: String,
@@ -1010,11 +986,13 @@ struct OutboundProxyOpts {
     password_source: Option<SecretSourceOpts>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct SecretSourceOpts {
     kind: String,
     #[serde(default)]
     var: Option<String>,
+    #[serde(default)]
+    reference: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1093,6 +1071,7 @@ struct RootDiskOpts {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SandboxCreateOpts {
+    context_handle: Option<u64>,
     creation_progress: Option<u64>,
     image: Option<String>,
     image_fstype: Option<String>,
@@ -1151,6 +1130,13 @@ struct SandboxCreateOpts {
     max_duration_secs: Option<u64>,
     /// Idle timeout in seconds (0 = unlimited).
     idle_timeout_secs: Option<u64>,
+    /// Per-sandbox metrics sampling interval in milliseconds; zero disables.
+    metrics_sample_interval_ms: Option<u64>,
+    /// Force-disable per-sandbox metrics sampling.
+    disable_metrics_sample: Option<bool>,
+    /// Sandbox-wide resource limits applied during agentd PID 1 startup.
+    #[serde(default)]
+    rlimits: Vec<crate::rlimit::GoRlimit>,
     /// Registry credentials for pulling private images.
     registry_auth: Option<RegistryAuthOpts>,
     /// Pull without credentials, skipping the OS keyring, the registry config
@@ -1255,6 +1241,8 @@ struct SnapshotCreateOpts {
 
 #[derive(serde::Deserialize, Default)]
 struct SnapshotSaveOptsJson {
+    #[serde(default)]
+    compatibility: microsandbox::ArchiveCompatibility,
     since: Option<String>,
     last_layers: Option<usize>,
     #[serde(default)]
@@ -1267,11 +1255,14 @@ struct SnapshotSaveOptsJson {
 
 #[derive(serde::Deserialize, Default)]
 struct SnapshotLoadOptsJson {
+    caller_directory: Option<PathBuf>,
     dest: Option<PathBuf>,
     base: Option<String>,
     group: Option<String>,
     #[serde(default)]
     set_head: bool,
+    #[serde(default)]
+    maximum_disk_bytes: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1422,22 +1413,35 @@ fn proxy_credentials(
             "proxy username and password source must be provided together",
         ));
     };
-    if source.kind != "env" {
-        return Err(FfiError::invalid_argument(format!(
-            "unsupported proxy password source {:?}; only env is supported",
-            source.kind
-        )));
-    }
-    let Some(var) = source.var.as_deref().filter(|var| !var.is_empty()) else {
-        return Err(FfiError::invalid_argument(
-            "proxy password source requires a non-empty host environment variable name",
-        ));
+    let password = match source.kind.as_str() {
+        "env" => {
+            let Some(var) = source.var.as_deref().filter(|var| !var.is_empty()) else {
+                return Err(FfiError::invalid_argument(
+                    "proxy password source requires a non-empty host environment variable name",
+                ));
+            };
+            microsandbox::sandbox::SecretSource::env(var)
+        }
+        "store" => {
+            let Some(reference) = source
+                .reference
+                .as_deref()
+                .filter(|reference| !reference.is_empty())
+            else {
+                return Err(FfiError::invalid_argument(
+                    "proxy password source requires a non-empty host secret store reference",
+                ));
+            };
+            microsandbox::sandbox::SecretSource::store(reference)
+        }
+        kind => {
+            return Err(FfiError::invalid_argument(format!(
+                "unsupported proxy password source {kind:?}; expected env or store"
+            )));
+        }
     };
 
-    Ok(Some((
-        username.clone(),
-        microsandbox::sandbox::SecretSource::env(var),
-    )))
+    Ok(Some((username.clone(), password)))
 }
 
 /// Apply the single outbound proxy carried by the create payload.
@@ -2487,8 +2491,14 @@ pub unsafe extern "C" fn msb_sandbox_create(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         let opts_raw = unsafe { cstr(opts_json) }?;
-        let opts: SandboxCreateOpts = serde_json::from_str(&opts_raw)
+        let mut opts: SandboxCreateOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid opts JSON: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+
+        let context = match opts.context_handle {
+            Some(handle) => context::get(handle)?,
+            None => microsandbox::context::configured_context(),
+        };
 
         // Pre-parse pull policy / log level / violation action so any error
         // surfaces from the synchronous prologue, not inside the async block.
@@ -2510,7 +2520,7 @@ pub unsafe extern "C" fn msb_sandbox_create(
         };
 
         Ok(Box::pin(async move {
-            let mut builder = Sandbox::builder(&name);
+            let mut builder = Sandbox::ctx(context.as_ref()).builder(&name);
 
             if opts.root_disk.is_some() && opts.oci_upper_size_mib.is_some() {
                 return Err(FfiError::invalid_argument(
@@ -2625,13 +2635,20 @@ pub unsafe extern "C" fn msb_sandbox_create(
             if let Some(secs) = opts.max_duration_secs
                 && secs > 0
             {
-                builder = builder.max_duration(secs);
+                builder = builder.max_duration(std::time::Duration::from_secs(secs));
             }
             if let Some(secs) = opts.idle_timeout_secs
                 && secs > 0
             {
-                builder = builder.idle_timeout(secs);
+                builder = builder.idle_timeout(std::time::Duration::from_secs(secs));
             }
+            if let Some(ms) = opts.metrics_sample_interval_ms {
+                builder = builder.metrics_sample_interval(std::time::Duration::from_millis(ms));
+            }
+            if opts.disable_metrics_sample.unwrap_or(false) {
+                builder = builder.disable_metrics_sample();
+            }
+            builder = builder.rlimits(rlimits);
             // `registry` overwrites insecure and ca_certs wholesale, so all
             // three overrides have to be applied in one call.
             let registry_auth =
@@ -2652,12 +2669,10 @@ pub unsafe extern "C" fn msb_sandbox_create(
                     r
                 });
             }
-            for (k, v) in opts.env.unwrap_or_default() {
-                builder = builder.env(k, v);
+            if let Some(env) = opts.env {
+                builder = builder.envs(env);
             }
-            for (k, v) in opts.labels {
-                builder = builder.label(k, v);
-            }
+            builder = builder.labels(opts.labels);
             // Top-level ports.
             for (host, guest) in &opts.ports {
                 builder = builder.port(*host, *guest);
@@ -2709,7 +2724,7 @@ pub unsafe extern "C" fn msb_sandbox_create(
             } else {
                 builder.create().await?
             };
-            let backend_kind = sandbox.backend_kind().as_str();
+            let backend_kind = sandbox.context_kind().as_str();
             let id = sandbox.id().to_string();
             let handle = register(sandbox)?;
             Ok(serde_json::json!({
@@ -2723,7 +2738,7 @@ pub unsafe extern "C" fn msb_sandbox_create(
 }
 
 // ---------------------------------------------------------------------------
-// Sandbox — lookup (name-addressed SandboxHandle metadata)
+// Sandbox — lookup (name-addressed SandboxRecord metadata)
 //
 // Returns the persisted DB record for a sandbox without connecting. If you want a
 // live `Sandbox`, call `msb_sandbox_connect(name)` instead.
@@ -2804,15 +2819,10 @@ struct SandboxModifyOpts {
     dry_run: bool,
 }
 
-/// Capability marker for published-port modification in the Go bindings.
+/// Capability marker: this library's modify patch understands `mounts` and
+/// `mounts_remove`. Older libraries lack the symbol and would ignore the fields.
 #[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_port_modification() -> bool {
-    true
-}
-
-/// Capability marker for secret policy modification in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_secret_policy_modification() -> bool {
+pub extern "C" fn msb_sandbox_modify_mounts_supported() -> bool {
     true
 }
 
@@ -2873,7 +2883,7 @@ pub unsafe extern "C" fn msb_sandbox_lookup(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             Ok(serde_json::json!({
                 "id": h.id().to_string(),
                 "name": h.name(),
@@ -2881,7 +2891,7 @@ pub unsafe extern "C" fn msb_sandbox_lookup(
                 "config_json": h.config_json(),
                 "created_at_unix": h.created_at().map(|t| t.timestamp()),
                 "updated_at_unix": h.updated_at().map(|t| t.timestamp()),
-                "backend_kind": h.backend_kind().as_str(),
+                "backend_kind": h.context_kind().as_str(),
             })
             .to_string())
         }))
@@ -2906,8 +2916,8 @@ pub unsafe extern "C" fn msb_sandbox_connect(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let sb = Sandbox::get(&name).await?.connect().await?;
-            let backend_kind = sb.backend_kind().as_str();
+            let sb = sandbox_record(&name).await?.connect().await?;
+            let backend_kind = sb.context_kind().as_str();
             let id = sb.id().to_string();
             let handle = register(sb)?;
             Ok(serde_json::json!({
@@ -2940,13 +2950,13 @@ pub unsafe extern "C" fn msb_sandbox_start(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             let sb = if detached {
                 h.start_detached().await.map_err(FfiError::from)?
             } else {
                 h.start().await.map_err(FfiError::from)?
             };
-            let backend_kind = sb.backend_kind().as_str();
+            let backend_kind = sb.context_kind().as_str();
             let id = sb.id().to_string();
             let handle = register(sb)?;
             Ok(serde_json::json!({
@@ -2969,19 +2979,20 @@ struct SandboxHandleLifecycleOpts {
     status: Option<String>,
 }
 
+// Provider observations serve the existing metadata FFI while resource wrappers migrate.
+async fn sandbox_record(
+    name: &str,
+) -> microsandbox::MicrosandboxResult<microsandbox::sandbox::SandboxRecord> {
+    let context = microsandbox::context::configured_context();
+    context.sandbox_ops().get(context.clone(), name).await
+}
+
 async fn identified_sandbox_handle(
     name: &str,
     expected_id: &str,
-) -> Result<microsandbox::sandbox::SandboxHandle, FfiError> {
-    let handle = Sandbox::get(name).await.map_err(FfiError::from)?;
-    let actual_id = handle.id().to_string();
-    if actual_id != expected_id {
-        return Err(FfiError::from(MicrosandboxError::SandboxReplaced {
-            name: name.to_string(),
-            expected: expected_id.to_string(),
-            actual: actual_id,
-        }));
-    }
+) -> Result<microsandbox::sandbox::SandboxRecord, FfiError> {
+    let handle = sandbox_record(name).await.map_err(FfiError::from)?;
+    resize::ensure_expected_identity(name, expected_id, handle.id().to_string())?;
     Ok(handle)
 }
 
@@ -2994,7 +3005,7 @@ async fn stop_identified_with_timeout<L>(
     lookup: L,
 ) -> Result<(), FfiError>
 where
-    L: Future<Output = Result<microsandbox::sandbox::SandboxHandle, FfiError>>,
+    L: Future<Output = Result<microsandbox::sandbox::SandboxRecord, FfiError>>,
 {
     let expired = || {
         FfiError::from(MicrosandboxError::StopTimeout {
@@ -3016,7 +3027,7 @@ where
 }
 
 fn registered_sandbox_json(sandbox: Sandbox) -> Result<String, FfiError> {
-    let backend_kind = sandbox.backend_kind().as_str();
+    let backend_kind = sandbox.context_kind().as_str();
     let id = sandbox.id().to_string();
     let handle = register(sandbox)?;
     Ok(serde_json::json!({
@@ -3027,7 +3038,7 @@ fn registered_sandbox_json(sandbox: Sandbox) -> Result<String, FfiError> {
     .to_string())
 }
 
-/// Identity-safe lifecycle dispatch for Go `SandboxHandle` receivers.
+/// Identity-safe lifecycle dispatch for Go `SandboxRecord` receivers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_sandbox_handle_lifecycle(
     cancel_id: u64,
@@ -3038,7 +3049,11 @@ pub unsafe extern "C" fn msb_sandbox_handle_lifecycle(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
+    // A successful allocation is not transferred until write_output succeeds.
+    // Keep a rollback token for cancellation/output errors on the new named lookup path.
+    let published = std::sync::Arc::new(AtomicU64::new(0));
+    let publication = published.clone();
+    let result = run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         let expected_id = unsafe { cstr(expected_id) }?;
         let operation = unsafe { cstr(operation) }?;
@@ -3048,7 +3063,31 @@ pub unsafe extern "C" fn msb_sandbox_handle_lifecycle(
                 FfiError::invalid_argument(format!("invalid lifecycle opts: {error}"))
             })?;
 
+        let running_lookup = matches!(operation.as_str(), "get" | "get_running").then(|| {
+            let context = microsandbox::context::configured_context();
+            Sandbox::ctx(context.as_ref())
+        });
         Ok(Box::pin(async move {
+            if let Some(sandboxes) = running_lookup {
+                if !expected_id.is_empty() || opts.detached {
+                    return Err(FfiError::invalid_argument(
+                        "get/get_running select by name and do not accept detached mode",
+                    ));
+                }
+                let sandbox = if operation == "get" {
+                    sandboxes.get(&name).await?
+                } else {
+                    sandboxes.get_running(&name).await?
+                };
+                let backend_kind = sandbox.context_kind().as_str();
+                let id = sandbox.id().to_string();
+                let handle = register(sandbox)?;
+                publication.store(handle, Ordering::Release);
+                return Ok(serde_json::json!({
+                    "handle": handle, "backend_kind": backend_kind, "id": id,
+                })
+                .to_string());
+            }
             if operation == "stop_with_timeout" {
                 let timeout = opts.timeout_ms.ok_or_else(|| {
                     FfiError::invalid_argument("stop_with_timeout requires timeout_ms")
@@ -3156,7 +3195,14 @@ pub unsafe extern "C" fn msb_sandbox_handle_lifecycle(
                 ))),
             }
         }))
-    })
+    });
+    if !result.is_null() {
+        let handle = published.load(Ordering::Acquire);
+        if handle != 0 {
+            let _ = remove(handle);
+        }
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -3178,7 +3224,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_stop(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             h.stop_with_timeout(Duration::from_millis(timeout_ms))
                 .await
                 .map_err(FfiError::from)?;
@@ -3235,7 +3281,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_request_stop(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             h.request_stop().await.map_err(FfiError::from)?;
             Ok(r#"{"ok":true}"#.into())
         }))
@@ -3253,7 +3299,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_kill(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             h.kill_with_timeout(Duration::from_millis(timeout_ms))
                 .await
                 .map_err(FfiError::from)?;
@@ -3272,7 +3318,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_request_kill(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             h.request_kill().await.map_err(FfiError::from)?;
             Ok(r#"{"ok":true}"#.into())
         }))
@@ -3289,7 +3335,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_request_drain(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             h.request_drain().await.map_err(FfiError::from)?;
             Ok(r#"{"ok":true}"#.into())
         }))
@@ -3306,7 +3352,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_wait_until_stopped(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             let result = h.wait_until_stopped().await.map_err(FfiError::from)?;
             Ok(sandbox_stop_result_json(result))
         }))
@@ -3323,7 +3369,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_ping(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             let result = h.ping().await.map_err(FfiError::from)?;
             Ok(sandbox_ping_result_json(result))
         }))
@@ -3340,7 +3386,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_touch(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             let result = h.touch().await.map_err(FfiError::from)?;
             Ok(sandbox_touch_result_json(result))
         }))
@@ -3363,7 +3409,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_modify(
         let opts = parse_sandbox_modify_opts(&unsafe { cstr(opts_json) }?)?;
         let policy = parse_modify_policy(opts.policy.as_deref())?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let h = sandbox_record(&name).await.map_err(FfiError::from)?;
             let builder = configure_modify(h.modify(), opts.patch, policy);
             run_modify(builder, opts.dry_run).await
         }))
@@ -3405,7 +3451,10 @@ pub unsafe extern "C" fn msb_sandbox_compact(
             let mut builder = if let Some(sandbox) = sandbox {
                 sandbox.compact()
             } else {
-                Sandbox::get(&name).await.map_err(FfiError::from)?.compact()
+                sandbox_record(&name)
+                    .await
+                    .map_err(FfiError::from)?
+                    .compact()
             };
             if let Some(layers) = opts.layers {
                 builder = builder.layers(layers);
@@ -3456,10 +3505,8 @@ pub unsafe extern "C" fn msb_sandbox_close(
 // ---------------------------------------------------------------------------
 // Sandbox — detach
 //
-// Disarm the SIGTERM safety net so the sandbox keeps running after the
-// handle is released. This is the counterpart to `close` for sandboxes
-// created with `detached: true`: the caller calls `detach` before dropping
-// the handle so the VM survives. After this call the handle is invalid.
+// Disarm automatic cleanup without consuming the registered resource. Admitted
+// operations and future calls keep using the same sandbox and ownership group.
 // Output: {"ok":true}
 // ---------------------------------------------------------------------------
 
@@ -3471,19 +3518,9 @@ pub unsafe extern "C" fn msb_sandbox_detach(
     buf_len: usize,
 ) -> *mut c_char {
     run_c(cancel_id, buf, buf_len, || {
-        let arc = remove(handle)?.ok_or_else(|| FfiError::invalid_handle(handle))?;
-        // Unwrap the Arc so we can call `detach(self)`. This fails only if
-        // another caller is still holding a clone (e.g. a concurrent FFI
-        // call that cloned the Arc out of the registry). Detaching while
-        // another op is in flight is a misuse — the SIGTERM safety net
-        // would still fire when the last clone drops.
+        let sb = get(handle)?;
         Ok(Box::pin(async move {
-            let sb = std::sync::Arc::try_unwrap(arc).map_err(|_| {
-                FfiError::internal(
-                    "detach while another sandbox operation is in flight on the same handle",
-                )
-            })?;
-            sb.detach().await;
+            sb.detach().await.map_err(FfiError::from)?;
             Ok(r#"{"ok":true}"#.into())
         }))
     })
@@ -3656,7 +3693,7 @@ pub unsafe extern "C" fn msb_sandbox_branch_many(
             let mut builder = if let Some(live) = live {
                 live.fork_many(request.names)
             } else {
-                let source = Sandbox::get(&source).await.map_err(FfiError::from)?;
+                let source = sandbox_record(&source).await.map_err(FfiError::from)?;
                 if let Some(expected) = request.source_identity.filter(|id| !id.is_empty())
                     && source.id().as_str() != expected
                 {
@@ -3681,7 +3718,7 @@ pub unsafe extern "C" fn msb_sandbox_branch_many(
             for outcome in outcomes {
                 let row = match outcome.result {
                     Ok(child) => {
-                        let kind = child.backend_kind().as_str();
+                        let kind = child.context_kind().as_str();
                         let id = child.id().to_string();
                         match register(child) {
                             Ok(handle) => {
@@ -3727,7 +3764,7 @@ pub unsafe extern "C" fn msb_sandbox_branch_with_options(
             let mut builder = if let Some(live) = live {
                 live.fork(child)
             } else {
-                Sandbox::get(&source)
+                sandbox_record(&source)
                     .await
                     .map_err(FfiError::from)?
                     .fork(child)
@@ -3736,7 +3773,7 @@ pub unsafe extern "C" fn msb_sandbox_branch_with_options(
                 builder = builder.record_integrity();
             }
             let sb = builder.fork().await.map_err(FfiError::from)?;
-            let backend_kind = sb.backend_kind().as_str();
+            let backend_kind = sb.context_kind().as_str();
             let handle = register(sb)?;
             Ok(serde_json::json!({ "handle": handle, "backend_kind": backend_kind }).to_string())
         }))
@@ -4004,18 +4041,9 @@ pub unsafe extern "C" fn msb_sandbox_list(
             .map_err(|e| FfiError::invalid_argument(format!("invalid list filter JSON: {e}")))?;
 
         Ok(Box::pin(async move {
-            let page = Sandbox::list_with(|list| {
-                let mut list = list;
-                if let Some(limit) = opts.limit {
-                    list = list.limit(limit);
-                }
-                if let Some(cursor) = opts.cursor {
-                    list = list.cursor(cursor);
-                }
-                list.labels(opts.labels)
-            })
-            .await
-            .map_err(FfiError::from)?;
+            let context = microsandbox::context::configured_context();
+            let query = resource::list_query(opts)?;
+            let page = context.sandbox_ops().list(context.clone(), query).await?;
             let mut out = String::from("{\"sandboxes\":[");
             for (i, h) in page.sandboxes.iter().enumerate() {
                 if i > 0 {
@@ -4034,9 +4062,9 @@ pub unsafe extern "C" fn msb_sandbox_list(
     })
 }
 
-/// Serialise a `SandboxHandle` into the public JSON shape, matching what
+/// Serialise a `SandboxRecord` into the public JSON shape, matching what
 /// `msb_sandbox_lookup` returns for a single handle.
-fn sandbox_handle_json(h: &microsandbox::sandbox::SandboxHandle) -> String {
+fn sandbox_handle_json(h: &microsandbox::sandbox::SandboxRecord) -> String {
     let name_json = serde_json::to_string(h.name()).unwrap_or_else(|_| "\"\"".into());
     let cfg_json = serde_json::to_string(h.config_json()).unwrap_or_else(|_| "\"\"".into());
     let created = match h.created_at() {
@@ -4053,7 +4081,7 @@ fn sandbox_handle_json(h: &microsandbox::sandbox::SandboxHandle) -> String {
         name = name_json,
         status = sandbox_status_str(h.status_snapshot()),
         config = cfg_json,
-        backend_kind = h.backend_kind().as_str(),
+        backend_kind = h.context_kind().as_str(),
     )
 }
 
@@ -4211,7 +4239,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_logs(
         let name = unsafe { cstr(name) }?.to_owned();
         let opts = parse_log_options(opts_json)?;
         Ok(Box::pin(async move {
-            let handle = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let handle = sandbox_record(&name).await.map_err(FfiError::from)?;
             let entries = handle.logs(&opts).await.map_err(FfiError::from)?;
             log_entries_json(entries)
         }))
@@ -4807,18 +4835,6 @@ pub unsafe extern "C" fn msb_sftp_close(
 // Output: {"stdout":"...","stderr":"...","exit_code":<int|null>}
 // ---------------------------------------------------------------------------
 
-#[derive(serde::Deserialize)]
-struct ExecOpts {
-    args: Option<Vec<String>>,
-    cwd: Option<String>,
-    timeout_secs: Option<u64>,
-    stdin_pipe: Option<bool>,
-    tty: Option<bool>,
-    user: Option<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_sandbox_exec(
     cancel_id: u64,
@@ -4832,30 +4848,14 @@ pub unsafe extern "C" fn msb_sandbox_exec(
         let sb = get(handle)?;
         let cmd = unsafe { cstr(cmd) }?;
         let opts_raw = unsafe { cstr(exec_opts_json) }?;
-        let opts: ExecOpts = serde_json::from_str(&opts_raw)
+        let mut opts: ExecOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid exec opts: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+        let stdin_bytes = decode_exec_stdin(&opts)?;
         Ok(Box::pin(async move {
             let output = sb
-                .exec_with(&cmd, |mut b| {
-                    if let Some(args) = opts.args {
-                        b = b.args(args);
-                    }
-                    if let Some(cwd) = opts.cwd {
-                        b = b.cwd(cwd);
-                    }
-                    if let Some(tty) = opts.tty {
-                        b = b.tty(tty);
-                    }
-                    if let Some(secs) = opts.timeout_secs {
-                        b = b.timeout(Duration::from_secs(secs));
-                    }
-                    if let Some(u) = opts.user {
-                        b = b.user(u);
-                    }
-                    for (k, v) in opts.env {
-                        b = b.env(k, v);
-                    }
-                    b
+                .exec_with(&cmd, |builder| {
+                    configure_exec_options(builder, opts, stdin_bytes, rlimits)
                 })
                 .await
                 .map_err(FfiError::from)?;
@@ -4877,30 +4877,14 @@ pub unsafe extern "C" fn msb_sandbox_exec_default(
     run_c(cancel_id, buf, buf_len, || {
         let sb = get(handle)?;
         let opts_raw = unsafe { cstr(exec_opts_json) }?;
-        let opts: ExecOpts = serde_json::from_str(&opts_raw)
+        let mut opts: ExecOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid exec opts: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+        let stdin_bytes = decode_exec_stdin(&opts)?;
         Ok(Box::pin(async move {
             let output = sb
-                .exec_default_with(|mut b| {
-                    if let Some(args) = opts.args {
-                        b = b.args(args);
-                    }
-                    if let Some(cwd) = opts.cwd {
-                        b = b.cwd(cwd);
-                    }
-                    if let Some(tty) = opts.tty {
-                        b = b.tty(tty);
-                    }
-                    if let Some(secs) = opts.timeout_secs {
-                        b = b.timeout(Duration::from_secs(secs));
-                    }
-                    if let Some(user) = opts.user {
-                        b = b.user(user);
-                    }
-                    for (key, value) in opts.env {
-                        b = b.env(key, value);
-                    }
-                    b
+                .exec_default_with(|builder| {
+                    configure_exec_options(builder, opts, stdin_bytes, rlimits)
                 })
                 .await
                 .map_err(FfiError::from)?;
@@ -4931,6 +4915,7 @@ fn metrics_json(m: &microsandbox::sandbox::SandboxMetrics) -> serde_json::Value 
         "upper_free_bytes": m.upper_free_bytes,
         "upper_host_allocated_bytes": m.upper_host_allocated_bytes,
         "uptime_secs": m.uptime.as_secs(),
+        "timestamp_unix_ms": m.timestamp.timestamp_millis(),
     })
 }
 
@@ -5009,17 +4994,7 @@ pub unsafe extern "C" fn msb_fs_list(
         let path = unsafe { cstr(path) }?;
         Ok(Box::pin(async move {
             let entries = sb.fs().list(&path).await.map_err(FfiError::from)?;
-            let out: Vec<_> = entries
-                .iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "path": e.path,
-                        "kind": kind_str(e.kind),
-                        "size": e.size,
-                        "mode": e.mode,
-                    })
-                })
-                .collect();
+            let out: Vec<_> = entries.iter().map(fs_entry_json).collect();
             Ok(serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()))
         }))
     })
@@ -5038,14 +5013,7 @@ pub unsafe extern "C" fn msb_fs_stat(
         let path = unsafe { cstr(path) }?;
         Ok(Box::pin(async move {
             let m = sb.fs().stat(&path).await.map_err(FfiError::from)?;
-            Ok(serde_json::json!({
-                "kind": kind_str(m.kind),
-                "size": m.size,
-                "mode": m.mode,
-                "readonly": m.readonly,
-                "modified_unix": m.modified.map(|t| t.timestamp()),
-            })
-            .to_string())
+            Ok(fs_metadata_json(&m).to_string())
         }))
     })
 }
@@ -5266,38 +5234,38 @@ pub unsafe extern "C" fn msb_volume_create(
             for (k, v) in &opts.labels {
                 b = b.label(k, v);
             }
-            b.create().await.map_err(FfiError::from)?;
-            Ok(volume_handle_json(
-                &Volume::get(&name).await.map_err(FfiError::from)?,
-            ))
+            // Creation now supplies the full resource; a name lookup could observe a replacement.
+            let volume = b.create().await.map_err(FfiError::from)?;
+            Ok(volume_handle_json(&volume))
         }))
     })
 }
 
-/// Serialise a `VolumeHandle` into the public JSON shape.
-fn volume_handle_json(vh: &VolumeHandle) -> String {
+/// Serialise a `Volume` into the public JSON shape.
+fn volume_handle_json(vh: &Volume) -> String {
+    let observation = vh.observation();
     // Use serde_json for the labels object so escaping is correct.
-    let labels_map: HashMap<&str, &str> = vh
-        .labels()
+    let labels_map: HashMap<&str, &str> = observation
+        .labels
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     // Best-effort: local handles carry their exact backend path; cloud
     // volumes don't expose a host-side directory.
     let path = vh
-        .local()
+        .local_state()
         .map(|local| local.path.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let id = vh.cloud().map(|cloud| cloud.id.as_str());
+    let id = vh.remote_state().map(|cloud| cloud.id.as_str());
     serde_json::json!({
         "id": id,
         "name": vh.name(),
         "is_default": vh.is_default(),
         "path": path,
         "kind": vh.kind().as_str(),
-        "quota_mib": vh.quota_mib(),
-        "used_bytes": vh.used_bytes(),
-        "capacity_bytes": vh.capacity_bytes(),
+        "quota_mib": observation.quota_mib,
+        "used_bytes": observation.used_bytes.unwrap_or(0),
+        "capacity_bytes": observation.capacity_bytes,
         "disk_format": vh.disk_format(),
         "disk_fstype": vh.disk_fstype(),
         "labels": labels_map,
@@ -5574,7 +5542,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_log_stream(
         let name = unsafe { cstr(name) }?.to_owned();
         let opts = parse_log_stream_options(opts_json)?;
         Ok(Box::pin(async move {
-            let handle = Sandbox::get(&name).await.map_err(FfiError::from)?;
+            let handle = sandbox_record(&name).await.map_err(FfiError::from)?;
             let stream = handle.log_stream(&opts).await.map_err(FfiError::from)?;
             let sh = start_log_stream_from_stream(stream).await?;
             Ok(format!(r#"{{"stream_handle":{sh}}}"#))
@@ -5667,34 +5635,15 @@ pub unsafe extern "C" fn msb_sandbox_exec_stream(
         let sb = get(handle)?;
         let cmd = unsafe { cstr(cmd) }?;
         let opts_raw = unsafe { cstr(exec_opts_json) }?;
-        let opts: ExecOpts = serde_json::from_str(&opts_raw)
+        let mut opts: ExecOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid exec opts: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+        let stdin_bytes = decode_exec_stdin(&opts)?;
         Ok(Box::pin(async move {
             let stdin_pipe = opts.stdin_pipe.unwrap_or(false);
             let exec_handle = sb
-                .exec_stream_with(&cmd, |mut b| {
-                    if let Some(args) = opts.args {
-                        b = b.args(args);
-                    }
-                    if stdin_pipe {
-                        b = b.stdin_pipe();
-                    }
-                    if let Some(tty) = opts.tty {
-                        b = b.tty(tty);
-                    }
-                    if let Some(cwd) = opts.cwd {
-                        b = b.cwd(cwd);
-                    }
-                    if let Some(secs) = opts.timeout_secs {
-                        b = b.timeout(Duration::from_secs(secs));
-                    }
-                    if let Some(u) = opts.user {
-                        b = b.user(u);
-                    }
-                    for (k, v) in opts.env {
-                        b = b.env(k, v);
-                    }
-                    b
+                .exec_stream_with(&cmd, |builder| {
+                    configure_exec_options(builder, opts, stdin_bytes, rlimits)
                 })
                 .await
                 .map_err(FfiError::from)?;
@@ -5723,34 +5672,15 @@ pub unsafe extern "C" fn msb_sandbox_exec_default_stream(
     run_c(cancel_id, buf, buf_len, || {
         let sb = get(handle)?;
         let opts_raw = unsafe { cstr(exec_opts_json) }?;
-        let opts: ExecOpts = serde_json::from_str(&opts_raw)
+        let mut opts: ExecOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid exec opts: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+        let stdin_bytes = decode_exec_stdin(&opts)?;
         Ok(Box::pin(async move {
             let stdin_pipe = opts.stdin_pipe.unwrap_or(false);
             let exec_handle = sb
-                .exec_default_stream_with(|mut b| {
-                    if let Some(args) = opts.args {
-                        b = b.args(args);
-                    }
-                    if stdin_pipe {
-                        b = b.stdin_pipe();
-                    }
-                    if let Some(tty) = opts.tty {
-                        b = b.tty(tty);
-                    }
-                    if let Some(cwd) = opts.cwd {
-                        b = b.cwd(cwd);
-                    }
-                    if let Some(secs) = opts.timeout_secs {
-                        b = b.timeout(Duration::from_secs(secs));
-                    }
-                    if let Some(user) = opts.user {
-                        b = b.user(user);
-                    }
-                    for (key, value) in opts.env {
-                        b = b.env(key, value);
-                    }
-                    b
+                .exec_default_stream_with(|builder| {
+                    configure_exec_options(builder, opts, stdin_bytes, rlimits)
                 })
                 .await
                 .map_err(FfiError::from)?;
@@ -6107,26 +6037,37 @@ pub unsafe extern "C" fn msb_all_sandbox_metrics(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        Ok(Box::pin(async move {
-            let backend = microsandbox::backend::default_backend();
-            let local = backend
-                .as_local()
-                .ok_or_else(|| FfiError::invalid_argument("metrics require a local backend"))?;
-            let map = all_sandbox_metrics_local(local)
-                .await
-                .map_err(FfiError::from)?;
-            let mut sandboxes = serde_json::Map::with_capacity(map.len());
-            for (name, metrics) in &map {
-                sandboxes.insert(name.clone(), metrics_json(metrics));
-            }
-            Ok(serde_json::json!({ "sandboxes": sandboxes }).to_string())
-        }))
-    })
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::AllSandboxMetrics,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend
+                    .as_local()
+                    .ok_or_else(|| FfiError::invalid_argument("metrics require a local backend"))?;
+                let map = all_sandbox_metrics_local(local)
+                    .await
+                    .map_err(FfiError::from)?;
+                let mut sandboxes = serde_json::Map::with_capacity(map.len());
+                for (name, metrics) in &map {
+                    sandboxes.insert(name.clone(), metrics_json(metrics));
+                }
+                Ok(serde_json::json!({ "sandboxes": sandboxes }).to_string())
+            }))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
-// SandboxHandle metrics (by name, no live sandbox handle required)
+// SandboxRecord metrics (by name, no live sandbox handle required)
 // ---------------------------------------------------------------------------
 
 /// Return metrics for a specific sandbox by name.
@@ -6141,7 +6082,7 @@ pub unsafe extern "C" fn msb_sandbox_handle_metrics(
     run_c(cancel_id, buf, buf_len, || {
         let name_str = unsafe { cstr(name) }?.to_owned();
         Ok(Box::pin(async move {
-            let handle = Sandbox::get(&name_str).await.map_err(FfiError::from)?;
+            let handle = sandbox_record(&name_str).await.map_err(FfiError::from)?;
             let m = handle.metrics().await.map_err(FfiError::from)?;
             Ok(format!(
                 r#"{{"cpu_percent":{cpu},"memory_bytes":{mem},"memory_limit_bytes":{lim},"disk_read_bytes":{dr},"disk_write_bytes":{dw},"net_rx_bytes":{rx},"net_tx_bytes":{tx},"uptime_secs":{up}}}"#,
@@ -6262,7 +6203,7 @@ pub unsafe extern "C" fn msb_default_backend_info(
     buf_len: usize,
 ) -> *mut c_char {
     run(buf, buf_len, || {
-        serde_json::to_string(&microsandbox::default_backend_info()?)
+        serde_json::to_string(&microsandbox::configured_context().info()?)
             .map_err(|error| FfiError::internal(format!("serialize backend info: {error}")))
     })
 }
@@ -6272,6 +6213,7 @@ pub unsafe extern "C" fn msb_default_backend_info(
 // ---------------------------------------------------------------------------
 
 /// Serialise an `ImageHandle` to the public JSON shape used by the Go SDK.
+#[cfg(feature = "local")]
 fn image_handle_json(h: &microsandbox::image::ImageHandle) -> serde_json::Value {
     serde_json::json!({
         "reference": h.reference(),
@@ -6292,19 +6234,30 @@ pub unsafe extern "C" fn msb_image_get(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        let reference = unsafe { cstr(reference) }?;
-        Ok(Box::pin(async move {
-            let backend = microsandbox::backend::default_backend();
-            let local = backend
-                .as_local()
-                .ok_or_else(|| FfiError::invalid_argument("image ops require a local backend"))?;
-            let h = microsandbox::image::Image::get_local(local, &reference)
-                .await
-                .map_err(FfiError::from)?;
-            Ok(image_handle_json(&h).to_string())
-        }))
-    })
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageGet,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            let reference = unsafe { cstr(reference) }?;
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                let h = microsandbox::image::Image::get_local(local, &reference)
+                    .await
+                    .map_err(FfiError::from)?;
+                Ok(image_handle_json(&h).to_string())
+            }))
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -6313,19 +6266,30 @@ pub unsafe extern "C" fn msb_image_list(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        Ok(Box::pin(async move {
-            let backend = microsandbox::backend::default_backend();
-            let local = backend
-                .as_local()
-                .ok_or_else(|| FfiError::invalid_argument("image ops require a local backend"))?;
-            let handles = microsandbox::image::Image::list_local(local)
-                .await
-                .map_err(FfiError::from)?;
-            let arr: Vec<serde_json::Value> = handles.iter().map(image_handle_json).collect();
-            Ok(serde_json::Value::Array(arr).to_string())
-        }))
-    })
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageList,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                let handles = microsandbox::image::Image::list_local(local)
+                    .await
+                    .map_err(FfiError::from)?;
+                let arr: Vec<serde_json::Value> = handles.iter().map(image_handle_json).collect();
+                Ok(serde_json::Value::Array(arr).to_string())
+            }))
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -6335,53 +6299,64 @@ pub unsafe extern "C" fn msb_image_inspect(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        let reference = unsafe { cstr(reference) }?;
-        Ok(Box::pin(async move {
-            let backend = microsandbox::backend::default_backend();
-            let local = backend
-                .as_local()
-                .ok_or_else(|| FfiError::invalid_argument("image ops require a local backend"))?;
-            let detail = microsandbox::image::Image::inspect_local(local, &reference)
-                .await
-                .map_err(FfiError::from)?;
-            let config = detail.config.as_ref().map(|c| {
-                serde_json::json!({
-                    "digest": c.digest,
-                    "env": c.env,
-                    "cmd": c.cmd,
-                    "entrypoint": c.entrypoint,
-                    "working_dir": c.working_dir,
-                    "user": c.user,
-                    "labels": c.labels,
-                    "stop_signal": c.stop_signal,
-                })
-            });
-            let layers: Vec<serde_json::Value> = detail
-                .layers
-                .iter()
-                .map(|l| {
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageInspect,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            let reference = unsafe { cstr(reference) }?;
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                let detail = microsandbox::image::Image::inspect_local(local, &reference)
+                    .await
+                    .map_err(FfiError::from)?;
+                let config = detail.config.as_ref().map(|c| {
                     serde_json::json!({
-                        "diff_id": l.diff_id,
-                        "blob_digest": l.blob_digest,
-                        "media_type": l.media_type,
-                        "compressed_size_bytes": l.compressed_size_bytes,
-                        "erofs_size_bytes": l.erofs_size_bytes,
-                        "position": l.position,
+                        "digest": c.digest,
+                        "env": c.env,
+                        "cmd": c.cmd,
+                        "entrypoint": c.entrypoint,
+                        "working_dir": c.working_dir,
+                        "user": c.user,
+                        "labels": c.labels,
+                        "stop_signal": c.stop_signal,
                     })
-                })
-                .collect();
-            let mut obj = image_handle_json(&detail.handle);
-            if let serde_json::Value::Object(ref mut map) = obj {
-                map.insert(
-                    "config".to_string(),
-                    config.unwrap_or(serde_json::Value::Null),
-                );
-                map.insert("layers".to_string(), serde_json::Value::Array(layers));
-            }
-            Ok(obj.to_string())
-        }))
-    })
+                });
+                let layers: Vec<serde_json::Value> = detail
+                    .layers
+                    .iter()
+                    .map(|l| {
+                        serde_json::json!({
+                            "diff_id": l.diff_id,
+                            "blob_digest": l.blob_digest,
+                            "media_type": l.media_type,
+                            "compressed_size_bytes": l.compressed_size_bytes,
+                            "erofs_size_bytes": l.erofs_size_bytes,
+                            "position": l.position,
+                        })
+                    })
+                    .collect();
+                let mut obj = image_handle_json(&detail.handle);
+                if let serde_json::Value::Object(ref mut map) = obj {
+                    map.insert(
+                        "config".to_string(),
+                        config.unwrap_or(serde_json::Value::Null),
+                    );
+                    map.insert("layers".to_string(), serde_json::Value::Array(layers));
+                }
+                Ok(obj.to_string())
+            }))
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -6392,19 +6367,30 @@ pub unsafe extern "C" fn msb_image_remove(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        let reference = unsafe { cstr(reference) }?;
-        Ok(Box::pin(async move {
-            let backend = microsandbox::backend::default_backend();
-            let local = backend
-                .as_local()
-                .ok_or_else(|| FfiError::invalid_argument("image ops require a local backend"))?;
-            microsandbox::image::Image::remove_local(local, &reference, force)
-                .await
-                .map_err(FfiError::from)?;
-            Ok(r#"{"ok":true}"#.into())
-        }))
-    })
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageRemove,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            let reference = unsafe { cstr(reference) }?;
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                microsandbox::image::Image::remove_local(local, &reference, force)
+                    .await
+                    .map_err(FfiError::from)?;
+                Ok(r#"{"ok":true}"#.into())
+            }))
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -6413,27 +6399,38 @@ pub unsafe extern "C" fn msb_image_prune(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        Ok(Box::pin(async move {
-            let backend = microsandbox::backend::default_backend();
-            let local = backend
-                .as_local()
-                .ok_or_else(|| FfiError::invalid_argument("image ops require a local backend"))?;
-            let report = microsandbox::image::Image::prune_local(local)
-                .await
-                .map_err(FfiError::from)?;
-            Ok(serde_json::json!({
-                "image_refs_removed": report.image_refs_removed,
-                "manifests_removed": report.manifests_removed,
-                "layers_removed": report.layers_removed,
-                "fsmeta_removed": report.fsmeta_removed,
-                "vmdk_removed": report.vmdk_removed,
-                "skipped_in_use": report.skipped_in_use,
-                "bytes_reclaimed": report.bytes_reclaimed,
-            })
-            .to_string())
-        }))
-    })
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImagePrune,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                let report = microsandbox::image::Image::prune_local(local)
+                    .await
+                    .map_err(FfiError::from)?;
+                Ok(serde_json::json!({
+                    "image_refs_removed": report.image_refs_removed,
+                    "manifests_removed": report.manifests_removed,
+                    "layers_removed": report.layers_removed,
+                    "fsmeta_removed": report.fsmeta_removed,
+                    "vmdk_removed": report.vmdk_removed,
+                    "skipped_in_use": report.skipped_in_use,
+                    "bytes_reclaimed": report.bytes_reclaimed,
+                })
+                .to_string())
+            }))
+        })
+    }
 }
 
 /// Load images from a local archive (`docker save` tarball or OCI Image
@@ -6448,27 +6445,38 @@ pub unsafe extern "C" fn msb_image_load(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        let input_path = unsafe { cstr(input_path) }?;
-        let raw_tags = unsafe { cstr(tags_json) }?;
-        let tags: Vec<String> = serde_json::from_str(&raw_tags)
-            .map_err(|e| FfiError::invalid_argument(format!("invalid tags payload: {e}")))?;
-        Ok(Box::pin(async move {
-            let backend = microsandbox::backend::default_backend();
-            let local = backend
-                .as_local()
-                .ok_or_else(|| FfiError::invalid_argument("image ops require a local backend"))?;
-            let handles = microsandbox::image::Image::load_local(
-                local,
-                std::path::Path::new(&input_path),
-                tags,
-            )
-            .await
-            .map_err(FfiError::from)?;
-            let arr: Vec<serde_json::Value> = handles.iter().map(image_handle_json).collect();
-            Ok(serde_json::Value::Array(arr).to_string())
-        }))
-    })
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageLoad,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            let input_path = unsafe { cstr(input_path) }?;
+            let raw_tags = unsafe { cstr(tags_json) }?;
+            let tags: Vec<String> = serde_json::from_str(&raw_tags)
+                .map_err(|e| FfiError::invalid_argument(format!("invalid tags payload: {e}")))?;
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                let handles = microsandbox::image::Image::load_local(
+                    local,
+                    std::path::Path::new(&input_path),
+                    tags,
+                )
+                .await
+                .map_err(FfiError::from)?;
+                let arr: Vec<serde_json::Value> = handles.iter().map(image_handle_json).collect();
+                Ok(serde_json::Value::Array(arr).to_string())
+            }))
+        })
+    }
 }
 
 /// Save cached images to an archive file. `references_json` is a JSON array
@@ -6483,41 +6491,53 @@ pub unsafe extern "C" fn msb_image_save(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        let raw_references = unsafe { cstr(references_json) }?;
-        let references: Vec<String> = serde_json::from_str(&raw_references)
-            .map_err(|e| FfiError::invalid_argument(format!("invalid references payload: {e}")))?;
-        if references.is_empty() {
-            return Err(FfiError::invalid_argument(
-                "at least one image reference is required",
-            ));
-        }
-        let output_path = unsafe { cstr(output_path) }?;
-        let format = match unsafe { cstr(format) }?.as_str() {
-            "" | "docker" => microsandbox::ImageArchiveFormat::Docker,
-            "oci" => microsandbox::ImageArchiveFormat::Oci,
-            other => {
-                return Err(FfiError::invalid_argument(format!(
-                    "invalid archive format '{other}': expected 'docker' or 'oci'"
-                )));
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageSave,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            let raw_references = unsafe { cstr(references_json) }?;
+            let references: Vec<String> = serde_json::from_str(&raw_references).map_err(|e| {
+                FfiError::invalid_argument(format!("invalid references payload: {e}"))
+            })?;
+            if references.is_empty() {
+                return Err(FfiError::invalid_argument(
+                    "at least one image reference is required",
+                ));
             }
-        };
-        Ok(Box::pin(async move {
-            let backend = microsandbox::backend::default_backend();
-            let local = backend
-                .as_local()
-                .ok_or_else(|| FfiError::invalid_argument("image ops require a local backend"))?;
-            microsandbox::image::Image::save_local(
-                local,
-                &references,
-                std::path::Path::new(&output_path),
-                format,
-            )
-            .await
-            .map_err(FfiError::from)?;
-            Ok(r#"{"ok":true}"#.into())
-        }))
-    })
+            let output_path = unsafe { cstr(output_path) }?;
+            let format = match unsafe { cstr(format) }?.as_str() {
+                "" | "docker" => microsandbox::ImageArchiveFormat::Docker,
+                "oci" => microsandbox::ImageArchiveFormat::Oci,
+                other => {
+                    return Err(FfiError::invalid_argument(format!(
+                        "invalid archive format '{other}': expected 'docker' or 'oci'"
+                    )));
+                }
+            };
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                microsandbox::image::Image::save_local(
+                    local,
+                    &references,
+                    std::path::Path::new(&output_path),
+                    format,
+                )
+                .await
+                .map_err(FfiError::from)?;
+                Ok(r#"{"ok":true}"#.into())
+            }))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6538,9 +6558,9 @@ fn snapshot_scope_str(scope: SnapshotScope) -> &'static str {
     }
 }
 
-fn snapshot_json(s: &Snapshot) -> serde_json::Value {
-    let manifest = s.manifest();
-    let labels = s.labels();
+async fn snapshot_json(s: &Snapshot) -> Result<serde_json::Value, FfiError> {
+    let manifest = s.manifest().await.map_err(FfiError::from)?;
+    let labels = s.labels().await.map_err(FfiError::from)?;
     let (
         state_kind,
         format,
@@ -6593,9 +6613,9 @@ fn snapshot_json(s: &Snapshot) -> serde_json::Value {
             Some(state.checkpoint_root.as_str()),
         ),
     };
-    serde_json::json!({
+    Ok(serde_json::json!({
         "head_update": s.head_update(),
-        "id": s.id().as_str(),
+        "id": s.id(),
         "path": s.path().ok().map(|path| path.to_string_lossy().into_owned()),
         "reference": s.reference().value(),
         "reference_kind": s.reference().kind(),
@@ -6619,10 +6639,10 @@ fn snapshot_json(s: &Snapshot) -> serde_json::Value {
         "created_at": manifest.capture.created_at,
         "labels": labels,
         "source_sandbox": manifest.capture.source_lineage,
-    })
+    }))
 }
 
-fn snapshot_handle_json(h: &microsandbox::SnapshotHandle) -> serde_json::Value {
+fn snapshot_handle_json(h: &microsandbox::Checkpoint) -> serde_json::Value {
     serde_json::json!({
         "id": h.id(),
         "digest": h.digest(),
@@ -6632,7 +6652,7 @@ fn snapshot_handle_json(h: &microsandbox::SnapshotHandle) -> serde_json::Value {
         "parent_digest": h.parent_digest(),
         "image_ref": h.image_ref(),
         "scope": snapshot_scope_str(h.scope()),
-        "state_kind": h.state_kind(),
+        "state_kind": h.state_kind().as_str(),
         "format": h.format().map(snapshot_format_str),
         "fstype": h.fstype(),
         "checkpoint_manifest_digest": h.checkpoint_manifest_digest(),
@@ -6663,6 +6683,7 @@ fn verify_report_json(report: microsandbox::snapshot::SnapshotVerifyReport) -> s
         "path": report.path.display().to_string(),
         "upper": upper,
         "checkpoint": checkpoint,
+        "coverage": report.coverage,
     })
 }
 
@@ -6684,7 +6705,21 @@ fn snapshot_builder_from_opts(
     source_sandbox: String,
     opts: SnapshotCreateOpts,
 ) -> Result<microsandbox::SnapshotBuilder, FfiError> {
-    let mut builder = Snapshot::builder(opts.name.unwrap_or_default())
+    snapshot_builder_in(
+        microsandbox::context::configured_context(),
+        source_sandbox,
+        opts,
+    )
+}
+
+fn snapshot_builder_in(
+    context: std::sync::Arc<dyn microsandbox::Context>,
+    source_sandbox: String,
+    opts: SnapshotCreateOpts,
+) -> Result<microsandbox::SnapshotBuilder, FfiError> {
+    let mut builder = context
+        .checkpoints()
+        .builder(opts.name.unwrap_or_default())
         .from_sandbox(source_sandbox)
         .guest_flush(opts.guest_flush);
     if let Some(group) = opts.group {
@@ -6720,9 +6755,21 @@ pub unsafe extern "C" fn msb_sandbox_handle_snapshot(
         let sandbox_name = unsafe { cstr(sandbox_name) }?;
         let snapshot_name = unsafe { cstr(snapshot_name) }?;
         Ok(Box::pin(async move {
-            let h = Sandbox::get(&sandbox_name).await.map_err(FfiError::from)?;
-            let snap = h.snapshot(&snapshot_name).await.map_err(FfiError::from)?;
-            Ok(snapshot_json(&snap).to_string())
+            let context = microsandbox::configured_context();
+            let h = context
+                .sandbox_ops()
+                .get(context.clone(), &sandbox_name)
+                .await?;
+            let config = context
+                .checkpoints()
+                .builder(snapshot_name)
+                .from_sandbox(&sandbox_name)
+                .build()?;
+            let snap = context
+                .snapshot_ops()
+                .create_from(context.clone(), config, &h.id())
+                .await?;
+            Ok(snapshot_json(&snap).await?.to_string())
         }))
     })
 }
@@ -6743,7 +6790,7 @@ pub unsafe extern "C" fn msb_snapshot_create(
         let builder = snapshot_builder_from_opts(source_sandbox, opts)?;
         Ok(Box::pin(async move {
             let snap = builder.create().await.map_err(FfiError::from)?;
-            Ok(snapshot_json(&snap).to_string())
+            Ok(snapshot_json(&snap).await?.to_string())
         }))
     })
 }
@@ -6796,7 +6843,7 @@ pub unsafe extern "C" fn msb_snapshot_open(
             let snap = Snapshot::open_ref(reference)
                 .await
                 .map_err(FfiError::from)?;
-            Ok(snapshot_json(&snap).to_string())
+            Ok(snapshot_json(&snap).await?.to_string())
         }))
     })
 }
@@ -6869,7 +6916,10 @@ pub unsafe extern "C" fn msb_snapshot_list_dir(
             let snaps = Snapshot::list_dir(PathBuf::from(dir))
                 .await
                 .map_err(FfiError::from)?;
-            let arr: Vec<serde_json::Value> = snaps.iter().map(snapshot_json).collect();
+            let mut arr = Vec::with_capacity(snaps.len());
+            for snapshot in &snaps {
+                arr.push(snapshot_json(snapshot).await?);
+            }
             Ok(serde_json::Value::Array(arr).to_string())
         }))
     })
@@ -6937,13 +6987,14 @@ pub unsafe extern "C" fn msb_snapshot_export(
         let opts: SnapshotSaveOptsJson = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid opts JSON: {e}")))?;
         Ok(Box::pin(async move {
-            let backend = default_backend();
+            let backend = configured_context();
             backend
-                .snapshots()
+                .snapshot_ops()
                 .save(
                     reference,
                     &PathBuf::from(out),
                     SaveOpts {
+                        compatibility: opts.compatibility,
                         with_parents: opts.with_parents,
                         with_image: opts.with_image,
                         plain_tar: opts.plain_tar,
@@ -7067,6 +7118,7 @@ pub unsafe extern "C" fn msb_snapshot_import_with_options(
                     base: opts.base,
                     group: opts.group,
                     set_head: opts.set_head,
+                    maximum_disk_bytes: opts.maximum_disk_bytes,
                 },
             )
             .await
@@ -7100,6 +7152,7 @@ pub unsafe extern "C" fn msb_snapshot_import_many(
                     base: opts.base,
                     group: opts.group,
                     set_head: opts.set_head,
+                    maximum_disk_bytes: opts.maximum_disk_bytes,
                 },
             )
             .await
@@ -7121,7 +7174,9 @@ pub unsafe extern "C" fn msb_snapshot_group_head(
     run_c(cancel_id, buf, buf_len, || {
         let selector = unsafe { cstr(selector) }?;
         Ok(Box::pin(async move {
-            let update = Snapshot::group_head(&selector)
+            let update = microsandbox::context::configured_context()
+                .snapshot_ops()
+                .group_head_selector(&selector)
                 .await
                 .map_err(FfiError::from)?;
             serde_json::to_string(&update)
@@ -7374,9 +7429,20 @@ async fn connect_agent_sandbox(
     name: &str,
     timeout_ms: u64,
 ) -> microsandbox::AgentClientResult<AgentBridge> {
-    match agent_timeout(timeout_ms) {
-        Some(timeout) => AgentBridge::connect_sandbox_with_timeout(name, timeout).await,
-        None => AgentBridge::connect_sandbox(name).await,
+    #[cfg(not(feature = "local"))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "local agent socket discovery is unavailable in the remote provider",
+        )
+        .into())
+    }
+    #[cfg(feature = "local")]
+    {
+        match agent_timeout(timeout_ms) {
+            Some(timeout) => AgentBridge::connect_sandbox_with_timeout(name, timeout).await,
+            None => AgentBridge::connect_sandbox(name).await,
+        }
     }
 }
 
@@ -7400,14 +7466,25 @@ pub unsafe extern "C" fn msb_agent_socket_path(
     buf: *mut c_uchar,
     buf_len: usize,
 ) -> *mut c_char {
-    run(buf, buf_len, || {
-        let name = unsafe { cstr(name) }?;
-        let path = microsandbox::AgentClient::socket_path(&name)
-            .map_err(FfiError::from)?
-            .to_string_lossy()
-            .into_owned();
-        Ok(serde_json::json!({ "path": path }).to_string())
-    })
+    #[cfg(not(feature = "local"))]
+    {
+        run(buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::AgentConnect,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run(buf, buf_len, || {
+            let name = unsafe { cstr(name) }?;
+            let path = microsandbox::AgentClient::socket_path(&name)
+                .map_err(FfiError::from)?
+                .to_string_lossy()
+                .into_owned();
+            Ok(serde_json::json!({ "path": path }).to_string())
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -7703,6 +7780,7 @@ pub unsafe extern "C" fn msb_agent_free_bytes(ptr: *mut c_uchar, len: usize) {
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct AttachOpts {
     #[serde(default)]
     args: Vec<String>,
@@ -7711,6 +7789,8 @@ struct AttachOpts {
     #[serde(default)]
     env: HashMap<String, String>,
     detach_keys: Option<String>,
+    #[serde(default)]
+    rlimits: Vec<crate::rlimit::GoRlimit>,
 }
 
 /// Attach to a sandbox with an interactive PTY session.
@@ -7735,19 +7815,23 @@ pub unsafe extern "C" fn msb_sandbox_attach(
             serde_json::from_str(&s)
                 .map_err(|e| FfiError::invalid_argument(format!("attach opts: {e}")))?
         };
+        let rlimits = opts
+            .rlimits
+            .into_iter()
+            .map(Rlimit::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         let exit_code = rt().block_on(async {
             tokio::select! {
                 r = sb.attach_with(&cmd_str, |mut b| {
                     b = b.args(opts.args);
+                    b = b.rlimits(rlimits);
                     if let Some(cwd) = opts.cwd {
                         b = b.cwd(cwd);
                     }
                     if let Some(user) = opts.user {
                         b = b.user(user);
                     }
-                    for (k, v) in opts.env {
-                        b = b.env(k, v);
-                    }
+                    b = b.envs(opts.env);
                     if let Some(keys) = opts.detach_keys {
                         b = b.detach_keys(keys);
                     }
@@ -7785,19 +7869,23 @@ pub unsafe extern "C" fn msb_sandbox_attach_default(
             serde_json::from_str(&value)
                 .map_err(|e| FfiError::invalid_argument(format!("attach opts: {e}")))?
         };
+        let rlimits = opts
+            .rlimits
+            .into_iter()
+            .map(Rlimit::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         let exit_code = rt().block_on(async {
             tokio::select! {
                 result = sb.attach_default_with(|mut builder| {
                     builder = builder.args(opts.args);
+                    builder = builder.rlimits(rlimits);
                     if let Some(cwd) = opts.cwd {
                         builder = builder.cwd(cwd);
                     }
                     if let Some(user) = opts.user {
                         builder = builder.user(user);
                     }
-                    for (key, value) in opts.env {
-                        builder = builder.env(key, value);
-                    }
+                    builder = builder.envs(opts.env);
                     if let Some(keys) = opts.detach_keys {
                         builder = builder.detach_keys(keys);
                     }
@@ -7847,15 +7935,6 @@ pub unsafe extern "C" fn msb_sandbox_attach_shell(
 // Private helpers
 // ---------------------------------------------------------------------------
 
-fn kind_str(kind: FsEntryKind) -> &'static str {
-    match kind {
-        FsEntryKind::File => "file",
-        FsEntryKind::Directory => "directory",
-        FsEntryKind::Symlink => "symlink",
-        FsEntryKind::Other => "other",
-    }
-}
-
 fn agent_error(err: microsandbox::AgentClientError) -> FfiError {
     FfiError::from(MicrosandboxError::AgentClient(err))
 }
@@ -7869,6 +7948,128 @@ mod tests {
     use microsandbox::{MicrosandboxError, RestoreKind};
 
     use super::FfiError;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_write_to_closed_socket_survives_sigpipe() {
+        // Rust executables already ignore SIGPIPE, so an EPIPE write alone
+        // proves nothing about the on_thread_start hook. Assert both that
+        // the runtime's workers block SIGPIPE (the contract a Go host needs)
+        // and that the failing write surfaces as EPIPE. Without the hook the
+        // Go host would die with exit status 141 instead.
+        let blocked = super::rt()
+            .spawn(async {
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    assert_eq!(libc::sigemptyset(&mut set), 0);
+                    assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut set), 0);
+                    libc::sigismember(&set, libc::SIGPIPE) == 1
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            blocked,
+            "runtime workers must block SIGPIPE for the Go host's disposition"
+        );
+
+        let (written, error) = super::rt()
+            .spawn(async {
+                unsafe {
+                    let mut fds = [0i32; 2];
+                    assert_eq!(
+                        libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()),
+                        0
+                    );
+                    assert_eq!(libc::close(fds[1]), 0);
+                    let payload = b"x";
+                    let iov = libc::iovec {
+                        iov_base: payload.as_ptr() as *mut std::ffi::c_void,
+                        iov_len: payload.len(),
+                    };
+                    let written = libc::writev(fds[0], &iov, 1);
+                    let error = std::io::Error::last_os_error();
+                    assert_eq!(libc::close(fds[0]), 0);
+                    (written, error)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(written, -1);
+        assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
+    }
+
+    #[cfg(all(windows, feature = "local"))]
+    #[test]
+    fn creation_validation_fits_windows_caller_stack() {
+        // An invalid image reaches the real creation path without launching a VM or pulling
+        // an image. Match the CGO thread's stack, rather than Rust's larger test-thread stack.
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let mut output = [0u8; 4096];
+                let error = unsafe {
+                    super::msb_sandbox_create(
+                        super::msb_cancel_alloc(),
+                        c"small-stack-validation".as_ptr(),
+                        c"{\"image\":\"not a valid image reference\"}".as_ptr(),
+                        false,
+                        output.as_mut_ptr(),
+                        output.len(),
+                    )
+                };
+                assert!(!error.is_null());
+                // This pointer is allocated by the FFI and released after copying its payload.
+                let message = unsafe { std::ffi::CStr::from_ptr(error) }
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                unsafe { super::msb_free_string(error) };
+                let result: serde_json::Value = serde_json::from_str(&message).unwrap();
+                assert_eq!(result["kind"], super::error_kind::INVALID_CONFIG);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_worker_drops_operation_before_ffi_returns() {
+        struct OperationGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for OperationGuard {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = OperationGuard(dropped.clone());
+        let id = unsafe { super::msb_cancel_alloc() };
+        let token =
+            super::lookup_cancel_token(id).unwrap_or_else(|error| panic!("{}", error.message));
+        let mut output = [0u8; 4096];
+        let error = super::run_c(id, output.as_mut_ptr(), output.len(), || {
+            Ok(Box::pin(async move {
+                let _guard = guard;
+                // Cancel only after polling has begun. run_c must join the cancelled task,
+                // not return while a detached worker still holds operation resources.
+                token.cancel();
+                std::future::pending::<Result<String, FfiError>>().await
+            }))
+        });
+
+        assert!(!error.is_null());
+        let message = unsafe { std::ffi::CStr::from_ptr(error) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { super::msb_free_string(error) };
+        let result: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(result["kind"], super::error_kind::CANCELLED);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(super::lookup_cancel_token(id).is_err());
+    }
 
     #[test]
     fn missing_restore_bindings_keep_the_invalid_config_kind() {
@@ -8201,6 +8402,60 @@ mod tests {
     }
 
     #[test]
+    fn resize_timeout_maps_to_stable_kind_and_max_is_unbounded() {
+        let error = FfiError::from(MicrosandboxError::ResizeTimeout {
+            name: "worker".into(),
+            timeout: Duration::from_secs(5),
+            status: Vec::new(),
+        });
+        assert_eq!(error.kind, error_kind::RESIZE_TIMEOUT);
+        assert!(error.message.contains("worker"));
+        let payload: serde_json::Value = serde_json::from_str(&error.to_json()).unwrap();
+        assert_eq!(payload["resize_status"], serde_json::json!([]));
+        assert_eq!(resize::resize_wait_timeout(u64::MAX), None);
+        assert_eq!(resize::resize_wait_timeout(0), Some(Duration::ZERO));
+        assert_eq!(
+            resize::resize_wait_timeout(1500),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            resize::resize_status_json(Vec::new()).ok().as_deref(),
+            Some("[]")
+        );
+    }
+
+    #[test]
+    fn resize_timeout_error_carries_last_status() {
+        let status = microsandbox::sandbox::ResourceResizeStatus {
+            resource: microsandbox::sandbox::ResourceKind::Cpus,
+            requested: "4".into(),
+            actual: "2".into(),
+            enforced: "4".into(),
+            state: microsandbox::sandbox::ResourceConvergenceState::Converging,
+        };
+        let error = FfiError::from(MicrosandboxError::ResizeTimeout {
+            name: "worker".into(),
+            timeout: Duration::from_secs(5),
+            status: vec![status],
+        });
+        let payload: serde_json::Value = serde_json::from_str(&error.to_json()).unwrap();
+        assert_eq!(payload["kind"], "resize_timeout");
+        assert_eq!(payload["resize_status"][0]["resource"], "cpus");
+        assert_eq!(payload["resize_status"][0]["actual"], "2");
+        assert_eq!(payload["resize_status"][0]["state"], "converging");
+        assert!(payload.get("recovery").is_none());
+    }
+
+    #[test]
+    fn handle_identity_mismatch_reports_replacement() {
+        assert!(resize::ensure_expected_identity("worker", "local:42", "local:42".into()).is_ok());
+        let error =
+            resize::ensure_expected_identity("worker", "local:42", "local:43".into()).unwrap_err();
+        assert_eq!(error.kind, error_kind::SANDBOX_REPLACED);
+        assert!(error.message.contains("worker"));
+    }
+
+    #[test]
     fn source_recovery_error_preserves_ffi_payload() {
         let error = MicrosandboxError::SnapshotSourceRecovery(Box::new(
             microsandbox::SnapshotSourceRecoveryError {
@@ -8213,6 +8468,7 @@ mod tests {
                     path: "/saved.msb".into(),
                     snapshot_id: "snap_1".into(),
                     digest: "sha256:descriptor".into(),
+                    head_update: None,
                 }),
                 detail: "thaw acknowledgement lost".into(),
                 publication_error: None,
@@ -8262,13 +8518,6 @@ mod tests {
         )
         .unwrap();
         assert!(requested_registry_auth(opts.registry_auth, opts.registry_anonymous).is_err());
-    }
-
-    #[test]
-    fn exec_opts_parses_tty() {
-        let opts: ExecOpts = serde_json::from_str(r#"{"tty":true}"#).unwrap();
-
-        assert_eq!(opts.tty, Some(true));
     }
 
     #[test]
@@ -8521,5 +8770,76 @@ mod tests {
         // Debug output of the patch must redact the raw secret material.
         let debug = format!("{:?}", opts.patch);
         assert!(!debug.contains("sk_test_123"), "debug output leaks value");
+    }
+
+    #[test]
+    fn metrics_json_includes_timestamp() {
+        let sample = microsandbox::sandbox::SandboxMetrics {
+            cpu_percent: 0.0,
+            vcpu_time_ns: 0,
+            memory_bytes: 0,
+            memory_available_bytes: None,
+            memory_host_resident_bytes: None,
+            memory_limit_bytes: 0,
+            disk_read_bytes: 0,
+            disk_write_bytes: 0,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            upper_used_bytes: None,
+            upper_free_bytes: None,
+            upper_host_allocated_bytes: None,
+            uptime: std::time::Duration::ZERO,
+            timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap(),
+        };
+
+        let json = metrics_json(&sample);
+        assert_eq!(json["timestamp_unix_ms"], 1_700_000_000_123i64);
+    }
+
+    #[test]
+    fn sandbox_create_opts_parses_metrics_sampling() {
+        let opts: SandboxCreateOpts = serde_json::from_str(
+            r#"{"metrics_sample_interval_ms":2000,"disable_metrics_sample":true}"#,
+        )
+        .expect("decode create opts");
+        assert_eq!(opts.metrics_sample_interval_ms, Some(2000));
+        assert_eq!(opts.disable_metrics_sample, Some(true));
+    }
+
+    #[test]
+    fn attach_opts_decodes_lowercase_rlimits() {
+        let opts: AttachOpts =
+            serde_json::from_str(r#"{"rlimits":[{"resource":"nofile","soft":64,"hard":128}]}"#)
+                .expect("decode attach opts");
+        assert_eq!(opts.rlimits.len(), 1);
+        assert_eq!(opts.rlimits[0].resource, "nofile");
+        assert_eq!(opts.rlimits[0].soft, 64);
+    }
+
+    #[test]
+    fn attach_opts_rejects_unknown_fields() {
+        assert!(serde_json::from_str::<AttachOpts>(r#"{"unknown_option":true}"#).is_err());
+    }
+
+    #[test]
+    fn sandbox_create_opts_decodes_lowercase_rlimits() {
+        let mut opts: SandboxCreateOpts = serde_json::from_str(
+            r#"{"image":"alpine","rlimits":[{"resource":"nofile","soft":4096,"hard":4096}]}"#,
+        )
+        .expect("decode create opts");
+        assert_eq!(opts.rlimits.len(), 1);
+        assert_eq!(opts.rlimits[0].resource, "nofile");
+        let limits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].soft, 4096);
+    }
+
+    #[test]
+    fn sandbox_create_opts_rejects_unknown_rlimit_resource() {
+        let opts: SandboxCreateOpts =
+            serde_json::from_str(r#"{"rlimits":[{"resource":"bogus","soft":1,"hard":2}]}"#)
+                .expect("decode create opts");
+        assert!(decode_go_rlimits(opts.rlimits).is_err());
     }
 }

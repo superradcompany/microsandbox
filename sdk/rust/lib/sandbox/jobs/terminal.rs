@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::{JobAttachment, JobError, JobEvent, JobResult};
+use super::{JobAttachment, JobError, JobEvent, JobOutputSource, JobResult};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -185,9 +185,10 @@ impl JobAttachment {
         #[cfg(unix)]
         {
             use crate::sandbox::{
-                open_nonblocking_terminal_input, read_from_fd, terminal_path_for_fd,
+                open_nonblocking_terminal_input, read_from_fd, terminal::TerminalResize,
+                terminal_path_for_fd,
             };
-            use std::os::fd::AsRawFd;
+            use std::os::fd::{AsFd, AsRawFd};
             use tokio::io::unix::AsyncFd;
 
             let input = open_nonblocking_terminal_input(&terminal_path_for_fd(
@@ -199,12 +200,14 @@ impl JobAttachment {
             let _raw_guard = scopeguard::guard((), |_| {
                 let _ = crossterm::terminal::disable_raw_mode();
             });
-            let mut resize =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
-            if tty && !self.read_only {
-                let (cols, rows) = usable_size(crossterm::terminal::size().unwrap_or((80, 24)));
+            let resize_enabled = tty && !self.read_only;
+            let mut initial_size = (80, 24);
+            if resize_enabled {
+                initial_size = crossterm::terminal::size().unwrap_or(initial_size);
+                let (cols, rows) = usable_size(initial_size);
                 self.resize(rows, cols).await?;
             }
+            let mut resize = TerminalResize::new(input.get_ref().as_fd(), initial_size);
             loop {
                 tokio::select! {
                     result = &mut writer => return input_state.writer_result(result),
@@ -220,8 +223,8 @@ impl JobAttachment {
                             Err(_) => {},
                         }
                     }
-                    _ = resize.recv(), if tty && !self.read_only => {
-                        let (cols, rows) = usable_size(crossterm::terminal::size().unwrap_or((80, 24)));
+                    size = resize.changed(), if resize_enabled => {
+                        let (cols, rows) = usable_size(size);
                         self.resize(rows, cols).await?;
                     }
                     event = self.recv() => {
@@ -310,7 +313,7 @@ fn input_not_flushed(reason: impl std::fmt::Display) -> JobError {
 fn render(event: Option<JobEvent>) -> JobResult<Option<Option<i32>>> {
     match event {
         Some(JobEvent::Output(entry)) => {
-            if entry.source == "stderr" {
+            if entry.source == JobOutputSource::Stderr {
                 let mut output = std::io::stderr().lock();
                 output.write_all(&entry.data)?;
                 output.flush()?;

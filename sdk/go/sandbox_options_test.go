@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,13 +12,27 @@ import (
 	"time"
 )
 
-func TestLifecycleConvergenceOptions(t *testing.T) {
-	connect := connectOrStartOptions{}
-	WithConnectOrStartDetached()(&connect)
-	if !connect.detached {
-		t.Fatal("WithConnectOrStartDetached did not enable detached mode")
+// The largest whole-second duration fits on the wire even though adding a second would overflow.
+func TestLifecycleLimitWirePrecision(t *testing.T) {
+	limit := time.Duration(math.MaxInt64).Truncate(time.Second)
+	want := uint64(limit / time.Second)
+	create := SandboxConfig{MaxDuration: limit}
+	if err := prepareSandboxCreateConfig(&create); err != nil {
+		t.Fatal(err)
 	}
+	if got := buildFFICreateOptions(create).MaxDurationSecs; got != want {
+		t.Fatalf("create max duration = %d, want %d", got, want)
+	}
+	restore := RestoreConfig{IdleTimeout: &limit}
+	if err := validateRestoreConfig(restore); err != nil {
+		t.Fatal(err)
+	}
+	if got := buildFFIRestoreOptions("snapshot", restore).IdleTimeoutSecs; got == nil || *got != want {
+		t.Fatalf("restore idle timeout %v did not encode %d seconds", got, want)
+	}
+}
 
+func TestLifecycleConvergenceOptions(t *testing.T) {
 	restart := restartOptions{}
 	WithRestartForce()(&restart)
 	WithRestartTimeout(3 * time.Second)(&restart)
@@ -74,7 +89,7 @@ func marshalRestoreOptions[T SnapshotSeed](t *testing.T, snapshot T) map[string]
 }
 
 func TestRestorePreservesTypedReference(t *testing.T) {
-	snapshot := &SnapshotArtifact{
+	snapshot := &Checkpoint{
 		reference:     "baseline",
 		referenceKind: "path",
 	}
@@ -1092,6 +1107,30 @@ func TestFFIWireShape_HTTPConnectCredentials(t *testing.T) {
 	}
 }
 
+func TestFFIWireShape_HTTPConnectStoreCredentials(t *testing.T) {
+	got := marshalCreateOptions(t,
+		WithImage("alpine"),
+		WithProxy(HTTPConnectProxy("127.0.0.1:3128").Credentials("sandbox", SecretSourceStore("proxy/http"))),
+	)
+	proxy := mustField(t, got, "proxy").(map[string]any)
+	passwordSource, ok := proxy["password_source"].(map[string]any)
+	if proxy["protocol"] != "http_connect" || !ok || passwordSource["kind"] != "store" || passwordSource["reference"] != "proxy/http" {
+		t.Fatalf("HTTP CONNECT proxy store credentials = %#v", proxy)
+	}
+}
+
+func TestFFIWireShape_SOCKS5StoreCredentials(t *testing.T) {
+	got := marshalCreateOptions(t,
+		WithImage("alpine"),
+		WithProxy(SOCKS5Proxy("127.0.0.1:1080").Credentials("sandbox", SecretSourceStore("proxy/production"))),
+	)
+	proxy := mustField(t, got, "proxy").(map[string]any)
+	passwordSource, ok := proxy["password_source"].(map[string]any)
+	if !ok || passwordSource["kind"] != "store" || passwordSource["reference"] != "proxy/production" {
+		t.Fatalf("proxy store credentials = %#v", proxy)
+	}
+}
+
 // The Rust side relies on serde(default), so zero-valued Go scalar fields must
 // not reach the wire. Explicit optional values use pointers when zero is valid
 // on the wire for validation.
@@ -1255,5 +1294,145 @@ func TestInvalidConfigRejectedBeforeCreate(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestBuildFFICreateOptionsMapsMetricsSampling(t *testing.T) {
+	interval := 2500 * time.Millisecond
+	got := buildFFICreateOptions(SandboxConfig{MetricsSampleInterval: &interval})
+	if got.MetricsSampleIntervalMs == nil || *got.MetricsSampleIntervalMs != 2500 {
+		t.Fatalf("interval = %v", got.MetricsSampleIntervalMs)
+	}
+	disabled := buildFFICreateOptions(SandboxConfig{DisableMetricsSample: true})
+	if !disabled.DisableMetricsSample {
+		t.Fatal("disable not mapped")
+	}
+}
+
+func TestMetricsSamplingRejectsFractionalMilliseconds(t *testing.T) {
+	interval := 1500 * time.Microsecond
+	err := validateMetricsSampleOptions(SandboxConfig{MetricsSampleInterval: &interval})
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestMetricsSamplingRejectsIntervalAndDisable(t *testing.T) {
+	interval := 2 * time.Second
+	err := validateMetricsSampleOptions(SandboxConfig{
+		MetricsSampleInterval: &interval,
+		DisableMetricsSample:  true,
+	})
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestMetricsSamplingRejectsNegativeInterval(t *testing.T) {
+	interval := -time.Second
+	err := validateMetricsSampleOptions(SandboxConfig{MetricsSampleInterval: &interval})
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestMetricsSamplingZeroDisablesAndMaps(t *testing.T) {
+	interval := time.Duration(0)
+	got := buildFFICreateOptions(SandboxConfig{MetricsSampleInterval: &interval})
+	if got.MetricsSampleIntervalMs == nil || *got.MetricsSampleIntervalMs != 0 {
+		t.Fatalf("interval = %v", got.MetricsSampleIntervalMs)
+	}
+}
+
+func TestMetricsSamplingOptionsLastWins(t *testing.T) {
+	interval := 2 * time.Second
+
+	disabledLast := SandboxConfig{}
+	WithMetricsSampleInterval(interval)(&disabledLast)
+	WithDisableMetricsSample()(&disabledLast)
+	if disabledLast.MetricsSampleInterval != nil || !disabledLast.DisableMetricsSample {
+		t.Fatalf("disable did not win: %#v", disabledLast)
+	}
+	if err := validateMetricsSampleOptions(disabledLast); err != nil {
+		t.Fatalf("disable-last config invalid: %v", err)
+	}
+
+	intervalLast := SandboxConfig{}
+	WithDisableMetricsSample()(&intervalLast)
+	WithMetricsSampleInterval(interval)(&intervalLast)
+	if intervalLast.DisableMetricsSample || intervalLast.MetricsSampleInterval == nil {
+		t.Fatalf("interval did not win: %#v", intervalLast)
+	}
+	if err := validateMetricsSampleOptions(intervalLast); err != nil {
+		t.Fatalf("interval-last config invalid: %v", err)
+	}
+}
+
+func TestBuildFFICreateOptionsMapsSandboxRlimits(t *testing.T) {
+	got := marshalCreateOptions(t,
+		WithImage("alpine"),
+		WithSandboxRlimits(Rlimit{Resource: "Nofile", Soft: 4096, Hard: 4096}),
+	)
+	limits := mustField(t, got, "rlimits").([]any)
+	if len(limits) != 1 {
+		t.Fatalf("rlimits = %#v", limits)
+	}
+	entry := limits[0].(map[string]any)
+	if entry["resource"] != "nofile" || entry["soft"] != float64(4096) || entry["hard"] != float64(4096) {
+		t.Fatalf("entry = %#v", entry)
+	}
+}
+
+func TestPrepareSandboxCreateConfigRejectsInvalidRlimits(t *testing.T) {
+	config := SandboxConfig{Rlimits: []Rlimit{{Resource: RlimitNofile, Soft: 2, Hard: 1}}}
+	if err := prepareSandboxCreateConfig(&config); !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestSandboxConfigUnmarshalPersistedRlimits(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "persisted-sandbox-v0.6.0.json"))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+
+	var cfg SandboxConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(cfg.Rlimits) != 2 {
+		t.Fatalf("rlimits = %#v", cfg.Rlimits)
+	}
+	if cfg.Rlimits[0].Resource != RlimitNofile || cfg.Rlimits[0].Soft != 4096 {
+		t.Fatalf("known limit = %#v", cfg.Rlimits[0])
+	}
+	if cfg.Rlimits[1].Resource != RlimitResource("FutureLimit") {
+		t.Fatalf("unknown limit was not preserved: %#v", cfg.Rlimits[1])
+	}
+
+	createOptions := buildFFICreateOptions(cfg)
+	if len(createOptions.Rlimits) != 2 || createOptions.Rlimits[0].Resource != "nofile" {
+		t.Fatalf("decoded limits did not round-trip into creation: %#v", createOptions.Rlimits)
+	}
+
+	if err := prepareSandboxCreateConfig(&cfg); !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("future resource err = %v, want ErrInvalidConfig at creation validation", err)
+	}
+}
+
+func TestConnectOrCreateRlimitsRejectedBeforeDispatch(t *testing.T) {
+	_, err := ConnectOrCreateSandbox(context.Background(), "rlimits",
+		WithSandboxRlimits(Rlimit{Resource: RlimitCore, Soft: 0, Hard: 0}))
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("ConnectOrCreateSandbox err = %v, want ErrInvalidConfig", err)
+	}
+
+	_, err = SandboxCtx(&LocalContext{}).ConnectOrCreate(context.Background(), "rlimits",
+		WithSandboxRlimits(Rlimit{Resource: RlimitCore, Soft: 0, Hard: 0}))
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("Sandboxes.ConnectOrCreate err = %v, want ErrInvalidConfig", err)
+	}
+	if !strings.Contains(err.Error(), "rlimits") {
+		t.Fatalf("Sandboxes.ConnectOrCreate error did not come from the rlimit guard: %v", err)
 	}
 }

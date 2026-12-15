@@ -135,7 +135,7 @@ pub(super) fn capture(fs: &PassthroughFs) -> io::Result<Vec<u8>> {
         next_handle: fs.next_handle.load(Ordering::Acquire),
         writeback: false,
         quota: fs.quota.as_ref().map(|quota| quota.capture_state()),
-        inodes: capture_inodes(fs, &detached_ids)?,
+        inodes: capture_inodes(fs, &detached_ids, None)?,
         files: fs
             .handles
             .read()

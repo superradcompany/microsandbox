@@ -1,15 +1,14 @@
-//! Filesystem operations on a running sandbox.
+//! Filesystem operations prepare a resource and retain the selected runtime.
 //!
-//! [`SandboxFsOps`] provides methods to read, write, list, and manipulate files
-//! inside a running sandbox. Path-style helpers dispatch through the
-//! [`SandboxBackend`](crate::backend::SandboxBackend) trait and work on both
-//! backends: each call dials the sandbox's agent (the relay socket locally,
-//! the agent WebSocket route on cloud). Low-level handle helpers use the live
-//! local agent client because agentd scopes handles to a relay client.
+//! Idle facades retain identity/context through a weak receiver binding. Local
+//! operations use the selected run's existing client; remote operations preserve
+//! provider dispatch. Open files and streams retain their run until completion,
+//! explicit close, or bounded best-effort cleanup.
 
 use std::{path::Path, sync::Arc};
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use microsandbox_agent_client::AgentFrame;
 use microsandbox_protocol::{
     bulk::{
@@ -23,9 +22,15 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     MicrosandboxError, MicrosandboxResult,
-    agent::AgentClient,
-    backend::Backend,
+    agent::{AGENT_CONNECT_TIMEOUT, AgentConnection},
+    context::Context,
     error::{Operation, UnsupportedReason},
+};
+
+use super::{
+    Sandbox,
+    agent_lease::PreparedAgent,
+    state::{RuntimeSession, WeakSandbox},
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -42,21 +47,31 @@ const FS_INLINE_WRITE_MAX: u64 = 16 * 1024;
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Filesystem operations handle for a running sandbox.
-///
-/// Borrows the parent [`Sandbox`](super::Sandbox)'s `Arc<dyn Backend>` + name
-/// and dispatches path-style ops through the
-/// [`SandboxBackend`](crate::backend::SandboxBackend) trait. Low-level handle
-/// ops use the live local agent client so file and directory handles stay in
-/// the same relay-client range.
-pub struct SandboxFsOps<'a> {
-    backend: Arc<dyn Backend>,
-    client: Option<Arc<AgentClient>>,
-    name: &'a str,
+/// Lightweight filesystem facade. Construction performs no I/O and retains no run.
+#[derive(Clone)]
+pub struct SandboxFsOps {
+    backend: Arc<dyn Context>,
+    name: String,
+    resource: Option<WeakSandbox>,
 }
 
-/// Agentd-side filesystem handle.
-pub type FsHandle = u64;
+/// Internal agent handles never cross the public SDK boundary.
+pub(crate) type AgentFsHandle = u64;
+
+/// Agent selection shared by existing backend dispatch and receiver-bound I/O.
+pub(crate) trait FsAgentSource: Send + Sync {
+    fn retained_runtime(&self) -> Option<Arc<RuntimeSession>> {
+        None
+    }
+
+    fn fs_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, MicrosandboxResult<AgentConnection>>;
+}
+
+struct FsOperation {
+    backend: Arc<dyn Context>,
+    runtime: Option<Arc<RuntimeSession>>,
+    connection: std::sync::Mutex<Option<AgentConnection>>,
+}
 
 /// A filesystem entry returned from listing or stat operations.
 #[derive(Debug, Clone)]
@@ -137,25 +152,34 @@ pub struct FsMetadata {
 pub struct FsReadStream {
     id: u32,
     rx: mpsc::Receiver<AgentFrame>,
-    // Holds the per-call agent client alive for the duration of the stream.
+    // Holds the per-call agent connection alive for the duration of the stream.
     // Without this the AgentClient's reader task would be dropped after
     // `fs_read_stream` returns and `rx` would receive nothing.
-    client: Option<Arc<AgentClient>>,
-    close_handle: Option<FsHandle>,
+    client: Option<Arc<AgentConnection>>,
+    close_handle: Option<AgentFsHandle>,
     /// Set only after a terminal `FsResponse`; channel closure alone is an error.
     finished: bool,
     bulk: Option<BulkReceiveState>,
     bulk_finish_seen: bool,
+    runtime: Option<Arc<RuntimeSession>>,
+    pub(super) file: Option<Arc<super::fs_handle::FsHandleState>>,
 }
 
 /// A streaming writer for file data to the sandbox.
 pub struct FsWriteSink {
     id: u32,
-    client: Arc<AgentClient>,
+    client: Arc<AgentConnection>,
     protocol: Mutex<Option<FsWriteProtocol>>,
-    close_handle: Option<FsHandle>,
+    close_handle: Option<AgentFsHandle>,
     finished: bool,
     bulk_active: bool,
+    retention: std::sync::Mutex<FsRetention>,
+    cleanup_started: std::sync::atomic::AtomicBool,
+}
+
+struct FsRetention {
+    runtime: Option<Arc<RuntimeSession>>,
+    file: Option<Arc<super::fs_handle::FsHandleState>>,
 }
 
 enum FsWriteProtocol {
@@ -172,29 +196,86 @@ enum FsWriteProtocol {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
-impl<'a> SandboxFsOps<'a> {
-    /// Create a new filesystem handle bound to the supplied backend + sandbox name.
-    pub(crate) fn new(
-        backend: Arc<dyn Backend>,
-        name: &'a str,
-        client: Option<Arc<AgentClient>>,
-    ) -> Self {
+impl SandboxFsOps {
+    /// Creation validates the ready guest before publishing Running. Using the
+    /// public facade here would wait for that very publication. Only the startup
+    /// owner may call this path, with its already established run-bound session.
+    pub(crate) async fn stat_prepared(
+        sandbox: &Sandbox,
+        path: &str,
+    ) -> MicrosandboxResult<Result<FsMetadata, String>> {
+        let operation = match sandbox.open_prepared_agent().await? {
+            PreparedAgent::Direct(lease) => FsOperation {
+                backend: sandbox.backend.clone(),
+                runtime: Some(lease.session),
+                connection: std::sync::Mutex::new(Some(lease.connection)),
+            },
+            PreparedAgent::Fallback(session) => FsOperation {
+                backend: sandbox.backend.clone(),
+                runtime: Some(session),
+                connection: std::sync::Mutex::new(None),
+            },
+        };
+        agent::stat_answer(&operation, sandbox.name(), path).await
+    }
+
+    pub(crate) fn new(sandbox: &Sandbox) -> Self {
         Self {
-            backend,
-            client,
-            name,
+            backend: sandbox.backend.clone(),
+            name: sandbox.name().to_owned(),
+            resource: Some(WeakSandbox::new(sandbox)),
         }
     }
 
-    /// Public constructor for FFI shims that re-assemble a `SandboxFsOps` per
-    /// FFI call. Most callers should use [`Sandbox::fs`](super::Sandbox::fs);
-    /// low-level handle methods require that live sandbox-backed constructor.
-    pub fn with_backend(backend: Arc<dyn Backend>, name: &'a str) -> Self {
+    /// Provider-oriented path dispatch without a resource owner. SDK resource
+    /// wrappers must use Sandbox::fs so preparation and identity are retained.
+    #[doc(hidden)]
+    pub fn with_backend(backend: Arc<dyn Context>, name: &str) -> Self {
         Self {
             backend,
-            client: None,
-            name,
+            name: name.to_owned(),
+            resource: None,
         }
+    }
+
+    async fn prepare(&self) -> MicrosandboxResult<FsOperation> {
+        match &self.resource {
+            Some(resource) => {
+                let sandbox = resource.upgrade()?;
+                match sandbox.open_agent().await? {
+                    PreparedAgent::Direct(lease) => Ok(FsOperation {
+                        backend: self.backend.clone(),
+                        runtime: Some(lease.session),
+                        connection: std::sync::Mutex::new(Some(lease.connection)),
+                    }),
+                    PreparedAgent::Fallback(session) => Ok(FsOperation {
+                        backend: self.backend.clone(),
+                        runtime: Some(session),
+                        connection: std::sync::Mutex::new(None),
+                    }),
+                }
+            }
+            None => Ok(FsOperation {
+                backend: self.backend.clone(),
+                runtime: None,
+                connection: std::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    fn require_owned_handle_support(&self, operation: Operation) -> MicrosandboxResult<()> {
+        #[cfg(feature = "local")]
+        if self.backend.as_local().is_some() {
+            return if self.resource.is_some() {
+                Ok(())
+            } else {
+                Err(MicrosandboxError::unsupported(
+                    operation,
+                    UnsupportedReason::UseInstead(Operation::SandboxFs),
+                ))
+            };
+        }
+        Err(MicrosandboxError::local_only(operation))
     }
 
     //----------------------------------------------------------------------------------------------
@@ -203,9 +284,13 @@ impl<'a> SandboxFsOps<'a> {
 
     /// Read an entire file from the guest filesystem into memory.
     pub async fn read(&self, path: &str) -> MicrosandboxResult<Bytes> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::read(&operation, &self.name, path).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_read(self.backend.clone(), self.name, path)
+            .sandbox_ops()
+            .fs_read(self.backend.clone(), &self.name, path)
             .await
     }
 
@@ -220,32 +305,37 @@ impl<'a> SandboxFsOps<'a> {
     ///
     /// Returns an [`FsReadStream`] that yields chunks of data as they arrive.
     pub async fn read_stream(&self, path: &str) -> MicrosandboxResult<FsReadStream> {
-        self.backend
-            .sandboxes()
-            .fs_read_stream(self.backend.clone(), self.name, path)
-            .await
+        let operation = self.prepare().await?;
+        let mut stream = if operation.uses_direct_agent() {
+            agent::read_stream(&operation, &self.name, path).await?
+        } else {
+            self.backend
+                .sandbox_ops()
+                .fs_read_stream(self.backend.clone(), &self.name, path)
+                .await?
+        };
+        stream.runtime = operation.runtime;
+        Ok(stream)
     }
 
     /// Read an entire open file handle into memory.
     pub async fn read_handle(
         &self,
-        handle: FsHandle,
+        handle: &FsHandle,
         offset: u64,
         len: Option<u64>,
     ) -> MicrosandboxResult<Bytes> {
-        let client = self.agent_client(Operation::SandboxFsReadHandle)?;
-        agent::read_handle(client, handle, offset, len).await
+        handle.read(offset, len).await
     }
 
     /// Read an open file handle with streaming.
     pub async fn read_handle_stream(
         &self,
-        handle: FsHandle,
+        handle: &FsHandle,
         offset: u64,
         len: Option<u64>,
     ) -> MicrosandboxResult<FsReadStream> {
-        let client = self.agent_client(Operation::SandboxFsReadHandleStream)?;
-        agent::read_handle_stream(client, handle, offset, len, None).await
+        handle.read_stream(offset, len).await
     }
 
     //----------------------------------------------------------------------------------------------
@@ -254,11 +344,15 @@ impl<'a> SandboxFsOps<'a> {
 
     /// Write data to a file in the guest, creating it if it doesn't exist.
     pub async fn write(&self, path: &str, data: impl AsRef<[u8]>) -> MicrosandboxResult<()> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::write(&operation, &self.name, path, data.as_ref().to_vec()).await;
+        }
         self.backend
-            .sandboxes()
+            .sandbox_ops()
             .fs_write(
                 self.backend.clone(),
-                self.name,
+                &self.name,
                 path,
                 data.as_ref().to_vec(),
             )
@@ -270,58 +364,70 @@ impl<'a> SandboxFsOps<'a> {
     /// Returns an [`FsWriteSink`] for writing data in chunks. Call
     /// [`FsWriteSink::close`] when done writing.
     pub async fn write_stream(&self, path: &str) -> MicrosandboxResult<FsWriteSink> {
-        self.backend
-            .sandboxes()
-            .fs_write_stream(self.backend.clone(), self.name, path)
-            .await
+        let operation = self.prepare().await?;
+        let mut stream = if operation.uses_direct_agent() {
+            agent::write_stream(&operation, &self.name, path).await?
+        } else {
+            self.backend
+                .sandbox_ops()
+                .fs_write_stream(self.backend.clone(), &self.name, path)
+                .await?
+        };
+        stream
+            .retention
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .runtime = operation.runtime;
+        Ok(stream)
     }
 
     /// Write data to an open file handle.
     pub async fn write_handle(
         &self,
-        handle: FsHandle,
+        handle: &FsHandle,
         offset: u64,
         data: impl AsRef<[u8]>,
     ) -> MicrosandboxResult<()> {
-        let client = self.agent_client(Operation::SandboxFsWriteHandle)?;
-        agent::write_handle(client, handle, offset, data.as_ref()).await
+        handle.write(offset, data).await
     }
 
     /// Write to an open file handle with streaming.
     pub async fn write_handle_stream(
         &self,
-        handle: FsHandle,
+        handle: &FsHandle,
         offset: u64,
         len: Option<u64>,
     ) -> MicrosandboxResult<FsWriteSink> {
-        let client = self.agent_client(Operation::SandboxFsWriteHandleStream)?;
-        agent::write_handle_stream(client, handle, offset, len, None, false).await
+        handle.write_stream(offset, len).await
     }
 
     //----------------------------------------------------------------------------------------------
     // Handle Operations
     //----------------------------------------------------------------------------------------------
 
-    /// Open a file and return an agentd-side handle.
+    /// Open a file and return an owned, run-bound handle.
     pub async fn open_file(
         &self,
         path: &str,
         options: FsOpenOptions,
     ) -> MicrosandboxResult<FsHandle> {
-        let client = self.agent_client(Operation::SandboxFsOpenFile)?;
-        agent::open_file(&client, path, options).await
+        self.require_owned_handle_support(Operation::SandboxFsOpenFile)?;
+        let operation = self.prepare().await?;
+        let client = Arc::new(operation.fs_agent(&self.name).await?);
+        FsHandle::open(client, path.to_owned(), Some(options), operation.runtime).await
     }
 
-    /// Open a directory and return an agentd-side handle.
+    /// Open a directory and return an owned, run-bound handle.
     pub async fn open_dir(&self, path: &str) -> MicrosandboxResult<FsHandle> {
-        let client = self.agent_client(Operation::SandboxFsOpenDir)?;
-        agent::open_dir(&client, path).await
+        self.require_owned_handle_support(Operation::SandboxFsOpenDir)?;
+        let operation = self.prepare().await?;
+        let client = Arc::new(operation.fs_agent(&self.name).await?);
+        FsHandle::open(client, path.to_owned(), None, operation.runtime).await
     }
 
     /// Close an open file or directory handle.
     pub async fn close_handle(&self, handle: FsHandle) -> MicrosandboxResult<()> {
-        let client = self.agent_client(Operation::SandboxFsCloseHandle)?;
-        agent::close_handle(&client, handle).await
+        handle.close().await
     }
 
     //----------------------------------------------------------------------------------------------
@@ -330,20 +436,23 @@ impl<'a> SandboxFsOps<'a> {
 
     /// List the immediate children of a directory in the guest (non-recursive).
     pub async fn list(&self, path: &str) -> MicrosandboxResult<Vec<FsEntry>> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::list(&operation, &self.name, path).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_list(self.backend.clone(), self.name, path)
+            .sandbox_ops()
+            .fs_list(self.backend.clone(), &self.name, path)
             .await
     }
 
     /// Read the next batch from an open directory handle.
     pub async fn read_dir_handle(
         &self,
-        handle: FsHandle,
+        handle: &FsHandle,
         limit: Option<u32>,
     ) -> MicrosandboxResult<Vec<FsEntry>> {
-        let client = self.agent_client(Operation::SandboxFsReadDirHandle)?;
-        agent::read_dir_handle(&client, handle, limit).await
+        handle.read_dir(limit).await
     }
 
     /// Read the next batch from an open directory handle.
@@ -351,7 +460,7 @@ impl<'a> SandboxFsOps<'a> {
     /// Compatibility alias for [`read_dir_handle`](Self::read_dir_handle).
     pub async fn read_dir(
         &self,
-        handle: FsHandle,
+        handle: &FsHandle,
         limit: Option<u32>,
     ) -> MicrosandboxResult<Vec<FsEntry>> {
         self.read_dir_handle(handle, limit).await
@@ -359,23 +468,32 @@ impl<'a> SandboxFsOps<'a> {
 
     /// Create a directory (and parents).
     pub async fn mkdir(&self, path: &str) -> MicrosandboxResult<()> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::mkdir(&operation, &self.name, path).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_mkdir(self.backend.clone(), self.name, path)
+            .sandbox_ops()
+            .fs_mkdir(self.backend.clone(), &self.name, path)
             .await
     }
 
     /// Remove a directory recursively.
     pub async fn remove_dir(&self, path: &str) -> MicrosandboxResult<()> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::remove(&operation, &self.name, path, true).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_remove(self.backend.clone(), self.name, path, true)
+            .sandbox_ops()
+            .fs_remove(self.backend.clone(), &self.name, path, true)
             .await
     }
 
     /// Remove an empty directory.
     pub async fn remove_empty_dir(&self, path: &str) -> MicrosandboxResult<()> {
-        agent::remove_dir(self.dialer(), self.name, path, false).await
+        let operation = self.prepare().await?;
+        agent::remove_dir(&operation, &self.name, path, false).await
     }
 
     //----------------------------------------------------------------------------------------------
@@ -384,41 +502,56 @@ impl<'a> SandboxFsOps<'a> {
 
     /// Delete a single file. Use [`remove_dir`](Self::remove_dir) for directories.
     pub async fn remove(&self, path: &str) -> MicrosandboxResult<()> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::remove(&operation, &self.name, path, false).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_remove(self.backend.clone(), self.name, path, false)
+            .sandbox_ops()
+            .fs_remove(self.backend.clone(), &self.name, path, false)
             .await
     }
 
     /// Copy a file within the sandbox.
     pub async fn copy(&self, from: &str, to: &str) -> MicrosandboxResult<()> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::copy(&operation, &self.name, from, to).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_copy(self.backend.clone(), self.name, from, to)
+            .sandbox_ops()
+            .fs_copy(self.backend.clone(), &self.name, from, to)
             .await
     }
 
     /// Rename/move a file or directory.
     pub async fn rename(&self, from: &str, to: &str) -> MicrosandboxResult<()> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::rename(&operation, &self.name, from, to).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_rename(self.backend.clone(), self.name, from, to)
+            .sandbox_ops()
+            .fs_rename(self.backend.clone(), &self.name, from, to)
             .await
     }
 
     /// Read the target of a symbolic link.
     pub async fn read_link(&self, path: &str) -> MicrosandboxResult<String> {
-        agent::read_link(self.dialer(), self.name, path).await
+        let operation = self.prepare().await?;
+        agent::read_link(&operation, &self.name, path).await
     }
 
     /// Create a symbolic link.
     pub async fn symlink(&self, target: &str, link_path: &str) -> MicrosandboxResult<()> {
-        agent::symlink(self.dialer(), self.name, target, link_path).await
+        let operation = self.prepare().await?;
+        agent::symlink(&operation, &self.name, target, link_path).await
     }
 
     /// Resolve a path to its canonical absolute form.
     pub async fn real_path(&self, path: &str) -> MicrosandboxResult<String> {
-        agent::real_path(self.dialer(), self.name, path).await
+        let operation = self.prepare().await?;
+        agent::real_path(&operation, &self.name, path).await
     }
 
     //----------------------------------------------------------------------------------------------
@@ -427,9 +560,13 @@ impl<'a> SandboxFsOps<'a> {
 
     /// Get file/directory metadata.
     pub async fn stat(&self, path: &str) -> MicrosandboxResult<FsMetadata> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::stat(&operation, &self.name, path).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_stat(self.backend.clone(), self.name, path)
+            .sandbox_ops()
+            .fs_stat(self.backend.clone(), &self.name, path)
             .await
     }
 
@@ -439,7 +576,8 @@ impl<'a> SandboxFsOps<'a> {
         path: &str,
         follow_symlink: bool,
     ) -> MicrosandboxResult<FsMetadata> {
-        agent::stat_with_follow(self.dialer(), self.name, path, follow_symlink).await
+        let operation = self.prepare().await?;
+        agent::stat_with_follow(&operation, &self.name, path, follow_symlink).await
     }
 
     /// Update file/directory metadata.
@@ -449,44 +587,47 @@ impl<'a> SandboxFsOps<'a> {
         follow_symlink: bool,
         attrs: FsSetAttrs,
     ) -> MicrosandboxResult<()> {
-        agent::set_stat(self.dialer(), self.name, path, follow_symlink, attrs).await
+        let operation = self.prepare().await?;
+        agent::set_stat(&operation, &self.name, path, follow_symlink, attrs).await
     }
 
     /// Get metadata for an open file or directory handle.
-    pub async fn stat_handle(&self, handle: FsHandle) -> MicrosandboxResult<FsMetadata> {
-        let client = self.agent_client(Operation::SandboxFsStatHandle)?;
-        agent::stat_handle(&client, handle).await
+    pub async fn stat_handle(&self, handle: &FsHandle) -> MicrosandboxResult<FsMetadata> {
+        handle.stat().await
     }
 
     /// Get metadata for an open file or directory handle.
     ///
     /// Compatibility alias for [`stat_handle`](Self::stat_handle).
-    pub async fn fstat(&self, handle: FsHandle) -> MicrosandboxResult<FsMetadata> {
+    pub async fn fstat(&self, handle: &FsHandle) -> MicrosandboxResult<FsMetadata> {
         self.stat_handle(handle).await
     }
 
     /// Update metadata for an open file handle.
     pub async fn set_stat_handle(
         &self,
-        handle: FsHandle,
+        handle: &FsHandle,
         attrs: FsSetAttrs,
     ) -> MicrosandboxResult<()> {
-        let client = self.agent_client(Operation::SandboxFsSetStatHandle)?;
-        agent::set_stat_handle(&client, handle, attrs).await
+        handle.set_stat(attrs).await
     }
 
     /// Update metadata for an open file handle.
     ///
     /// Compatibility alias for [`set_stat_handle`](Self::set_stat_handle).
-    pub async fn fset_stat(&self, handle: FsHandle, attrs: FsSetAttrs) -> MicrosandboxResult<()> {
+    pub async fn fset_stat(&self, handle: &FsHandle, attrs: FsSetAttrs) -> MicrosandboxResult<()> {
         self.set_stat_handle(handle, attrs).await
     }
 
     /// Check whether a file or directory exists at the given path in the guest.
     pub async fn exists(&self, path: &str) -> MicrosandboxResult<bool> {
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::exists(&operation, &self.name, path).await;
+        }
         self.backend
-            .sandboxes()
-            .fs_exists(self.backend.clone(), self.name, path)
+            .sandbox_ops()
+            .fs_exists(self.backend.clone(), &self.name, path)
             .await
     }
 
@@ -500,12 +641,19 @@ impl<'a> SandboxFsOps<'a> {
         host_path: impl AsRef<Path>,
         guest_path: &str,
     ) -> MicrosandboxResult<()> {
+        // Host paths belong to this SDK process; anchor once before preparation yields.
+        let host_path = std::path::absolute(host_path.as_ref())?;
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::copy_from_host(&operation, &self.name, host_path.as_path(), guest_path)
+                .await;
+        }
         self.backend
-            .sandboxes()
+            .sandbox_ops()
             .fs_copy_from_host(
                 self.backend.clone(),
-                self.name,
-                host_path.as_ref(),
+                &self.name,
+                host_path.as_path(),
                 guest_path,
             )
             .await
@@ -521,39 +669,22 @@ impl<'a> SandboxFsOps<'a> {
         guest_path: &str,
         host_path: impl AsRef<Path>,
     ) -> MicrosandboxResult<()> {
+        // Host paths belong to this SDK process; anchor once before preparation yields.
+        let host_path = std::path::absolute(host_path.as_ref())?;
+        let operation = self.prepare().await?;
+        if operation.uses_direct_agent() {
+            return agent::copy_to_host(&operation, &self.name, guest_path, host_path.as_path())
+                .await;
+        }
         self.backend
-            .sandboxes()
+            .sandbox_ops()
             .fs_copy_to_host(
                 self.backend.clone(),
-                self.name,
+                &self.name,
                 guest_path,
-                host_path.as_ref(),
+                host_path.as_path(),
             )
             .await
-    }
-
-    /// The backend as an agent dialer: the relay socket locally, the agent
-    /// WebSocket route on cloud.
-    fn dialer(&self) -> &dyn Backend {
-        self.backend.as_ref()
-    }
-
-    fn agent_client(&self, op: Operation) -> MicrosandboxResult<Arc<AgentClient>> {
-        self.client
-            .as_ref()
-            .map(Arc::clone)
-            .ok_or_else(|| MicrosandboxError::unsupported(op, self.unsupported_reason()))
-    }
-
-    /// Why handle-based fs operations are unavailable without a live agent
-    /// connection: local callers should go through `Sandbox::fs` on a live
-    /// sandbox; cloud backends do not expose them at all.
-    fn unsupported_reason(&self) -> UnsupportedReason {
-        #[cfg(feature = "local")]
-        if self.backend.as_local().is_some() {
-            return UnsupportedReason::UseInstead(Operation::SandboxFs);
-        }
-        UnsupportedReason::LocalOnly
     }
 }
 
@@ -563,11 +694,11 @@ impl<'a> SandboxFsOps<'a> {
 
 impl FsReadStream {
     /// Construct a read stream that closes an owned handle at EOF.
-    pub(crate) fn with_client_and_close(
+    pub(crate) fn with_connection_and_close(
         id: u32,
         rx: mpsc::Receiver<AgentFrame>,
-        client: Arc<AgentClient>,
-        close_handle: Option<FsHandle>,
+        client: Arc<AgentConnection>,
+        close_handle: Option<AgentFsHandle>,
         bulk: Option<BulkReceiveState>,
     ) -> Self {
         Self {
@@ -578,6 +709,8 @@ impl FsReadStream {
             finished: false,
             bulk,
             bulk_finish_seen: false,
+            runtime: None,
+            file: None,
         }
     }
 
@@ -586,6 +719,19 @@ impl FsReadStream {
     /// Returns `None` when the stream is complete (after `FsResponse`).
     /// Returns an error if the guest reported a failure.
     pub async fn recv(&mut self) -> MicrosandboxResult<Option<Bytes>> {
+        let result = self.recv_inner().await;
+        if result.is_err() {
+            self.schedule_cleanup();
+            self.finished = true;
+        } else if matches!(result, Ok(None)) {
+            self.runtime.take();
+            self.file.take();
+            self.client.take();
+        }
+        result
+    }
+
+    async fn recv_inner(&mut self) -> MicrosandboxResult<Option<Bytes>> {
         if self.finished {
             return Ok(None);
         }
@@ -655,8 +801,12 @@ impl FsReadStream {
                     }
                     MessageType::FsResponse | MessageType::CoreError => {
                         let response = filesystem_response(msg);
-                        let close_result = self.close_owned_handle().await;
                         self.finished = true;
+                        // Terminal observation releases ownership even if the caller
+                        // cancels while the close acknowledgement is pending.
+                        let _retained = (self.runtime.take(), self.file.take());
+                        let owned_handle = self.close_handle.is_some();
+                        let close_result = self.close_owned_handle().await;
                         let resp = response?;
                         if !resp.ok {
                             return Err(MicrosandboxError::SandboxFsOps(
@@ -670,16 +820,43 @@ impl FsReadStream {
                             ));
                         }
                         close_result?;
+                        if owned_handle && let Some(client) = &self.client {
+                            client.finish();
+                        }
                         return Ok(None);
                     }
                     _ => {}
                 },
             }
         }
+        self.finished = true;
+        let _retained = (self.runtime.take(), self.file.take());
         self.close_owned_handle().await?;
         Err(MicrosandboxError::SandboxFsOps(
             "filesystem read stream closed before terminal response".into(),
         ))
+    }
+
+    fn schedule_cleanup(&mut self) {
+        if self.close_handle.is_none() && self.bulk.is_none() {
+            self.runtime.take();
+            self.file.take();
+            self.client.take();
+            return;
+        }
+        if let Some(client) = self.client.take() {
+            spawn_fs_cleanup(
+                self.id,
+                client,
+                self.close_handle.take(),
+                self.bulk.is_some(),
+                self.runtime.take(),
+                self.file.take(),
+            );
+        } else {
+            self.runtime.take();
+            self.file.take();
+        }
     }
 
     /// Collect all remaining data into bytes.
@@ -699,8 +876,9 @@ impl FsReadStream {
     }
 
     async fn fail(&mut self, message: &str) -> MicrosandboxResult<Option<Bytes>> {
-        let _ = self.close_owned_handle().await;
         self.finished = true;
+        let _retained = (self.runtime.take(), self.file.take());
+        let _ = self.close_owned_handle().await;
         Err(MicrosandboxError::SandboxFsOps(message.into()))
     }
 }
@@ -710,12 +888,12 @@ impl FsReadStream {
 //--------------------------------------------------------------------------------------------------
 
 impl FsWriteSink {
-    /// Construct a write sink from raw protocol state. **Local impl only.**
+    /// Construct a write sink from raw protocol state.
     pub(crate) fn new(
         id: u32,
-        client: Arc<AgentClient>,
+        client: Arc<AgentConnection>,
         rx: mpsc::Receiver<AgentFrame>,
-        close_handle: Option<FsHandle>,
+        close_handle: Option<AgentFsHandle>,
         bulk: Option<BulkSendState>,
     ) -> Self {
         let bulk_active = bulk.is_some();
@@ -730,17 +908,70 @@ impl FsWriteSink {
             close_handle,
             finished: false,
             bulk_active,
+            retention: std::sync::Mutex::new(FsRetention {
+                runtime: None,
+                file: None,
+            }),
+            cleanup_started: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Write a chunk of data.
     pub async fn write(&self, data: impl AsRef<[u8]>) -> MicrosandboxResult<()> {
-        self.write_owned(data.as_ref().to_vec()).await
+        let result = self.write_owned(data.as_ref().to_vec()).await;
+        if result.is_err() {
+            self.schedule_cleanup();
+        }
+        result
+    }
+
+    pub(super) fn retain_file(&mut self, file: Arc<super::fs_handle::FsHandleState>) {
+        self.retention
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .file = Some(file);
+    }
+
+    fn schedule_cleanup(&self) {
+        if self
+            .cleanup_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let mut retention = self
+            .retention
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        spawn_fs_cleanup(
+            self.id,
+            self.client.clone(),
+            self.close_handle,
+            self.bulk_active,
+            retention.runtime.take(),
+            retention.file.take(),
+        );
     }
 
     /// Write an already-owned chunk without cloning it at the SDK stream boundary.
     async fn write_owned(&self, data: Vec<u8>) -> MicrosandboxResult<()> {
+        if self
+            .cleanup_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(MicrosandboxError::SandboxFsOps(
+                "filesystem write stream failed or closed".into(),
+            ));
+        }
         let mut protocol = self.protocol.lock().await;
+        if self
+            .cleanup_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(MicrosandboxError::SandboxFsOps(
+                "filesystem write stream failed or closed".into(),
+            ));
+        }
         let protocol = protocol.as_mut().ok_or_else(|| {
             MicrosandboxError::SandboxFsOps("filesystem write stream is already closed".into())
         })?;
@@ -795,6 +1026,16 @@ impl FsWriteSink {
     /// This must be called to finalize the write operation. Returns an
     /// error if the guest reports a write failure.
     pub async fn close(mut self) -> MicrosandboxResult<()> {
+        // Failure already handed this stream's handle to cleanup. Sending EOF
+        // or closing it again could act on a numeric ID reused by the agent.
+        if self
+            .cleanup_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(MicrosandboxError::SandboxFsOps(
+                "filesystem write stream failed or closed".into(),
+            ));
+        }
         let protocol = self.protocol.get_mut().take().ok_or_else(|| {
             MicrosandboxError::SandboxFsOps("filesystem write stream is already closed".into())
         })?;
@@ -816,6 +1057,7 @@ impl FsWriteSink {
                 wait_for_ok_frame_response(&mut rx).await
             }
         };
+        let owned_handle = self.close_handle.is_some();
         let close_result = if let Some(handle) = self.close_handle.take() {
             agent::close_handle(&self.client, handle).await
         } else {
@@ -824,7 +1066,11 @@ impl FsWriteSink {
         self.finished = true;
         self.bulk_active = false;
         result?;
-        close_result
+        close_result?;
+        if owned_handle {
+            self.client.finish();
+        }
+        Ok(())
     }
 }
 
@@ -832,24 +1078,58 @@ impl FsWriteSink {
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
+impl<T: Context + ?Sized> FsAgentSource for T {
+    fn fs_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, MicrosandboxResult<AgentConnection>> {
+        Box::pin(async move {
+            self.dial_agent(name, AGENT_CONNECT_TIMEOUT)
+                .await
+                .map(AgentConnection::fresh)
+        })
+    }
+}
+
+impl FsOperation {
+    fn uses_direct_agent(&self) -> bool {
+        self.connection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+impl FsAgentSource for FsOperation {
+    fn retained_runtime(&self) -> Option<Arc<RuntimeSession>> {
+        self.runtime.clone()
+    }
+
+    fn fs_agent<'a>(&'a self, name: &'a str) -> BoxFuture<'a, MicrosandboxResult<AgentConnection>> {
+        Box::pin(async move {
+            if let Some(connection) = self
+                .connection
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                return Ok(connection);
+            }
+            self.backend.as_ref().fs_agent(name).await
+        })
+    }
+}
+
 impl Drop for FsReadStream {
     fn drop(&mut self) {
-        if self.finished || self.bulk.is_none() {
-            return;
+        if !self.finished {
+            self.schedule_cleanup();
         }
-        let Some(client) = self.client.take() else {
-            return;
-        };
-        spawn_fs_bulk_cancel(self.id, client, self.close_handle.take());
     }
 }
 
 impl Drop for FsWriteSink {
     fn drop(&mut self) {
-        if self.finished || !self.bulk_active {
-            return;
+        if !self.finished {
+            self.schedule_cleanup();
         }
-        spawn_fs_bulk_cancel(self.id, Arc::clone(&self.client), self.close_handle.take());
     }
 }
 
@@ -857,21 +1137,35 @@ impl Drop for FsWriteSink {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Best-effort cancellation keeps a dropped SDK stream from draining or retaining guest work.
-fn spawn_fs_bulk_cancel(id: u32, client: Arc<AgentClient>, close_handle: Option<FsHandle>) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+fn spawn_fs_cleanup(
+    id: u32,
+    client: Arc<AgentConnection>,
+    close_handle: Option<AgentFsHandle>,
+    bulk: bool,
+    runtime: Option<Arc<RuntimeSession>>,
+    file: Option<Arc<super::fs_handle::FsHandleState>>,
+) {
+    let Ok(executor) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    runtime.spawn(async move {
-        let cancel = BulkCancel {
-            kind: BulkKind::Filesystem,
-            reason: BulkCancelReason::CallerCancelled,
-            message: "host filesystem stream was dropped".into(),
-        };
-        let _ = client.cancel_bulk(id, &cancel).await;
-        if let Some(handle) = close_handle {
-            let _ = agent::close_handle(&client, handle).await;
-        }
+    executor.spawn(async move {
+        let _retained = (runtime, file);
+        // Destructor/error cleanup is bounded; it must not pin a run forever
+        // after the consumer has gone away or the transport has failed.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            if bulk {
+                let cancel = BulkCancel {
+                    kind: BulkKind::Filesystem,
+                    reason: BulkCancelReason::CallerCancelled,
+                    message: "host filesystem stream ended before completion".into(),
+                };
+                let _ = client.cancel_bulk(id, &cancel).await;
+            }
+            if let Some(handle) = close_handle {
+                let _ = agent::close_handle(&client, handle).await;
+            }
+        })
+        .await;
     });
 }
 
@@ -1100,6 +1394,11 @@ pub(crate) mod agent {
     //! [`DialAgent`] impl (a relay socket locally, the agent WebSocket route
     //! on cloud). The per-call overhead is small relative to the cross-VM
     //! I/O these calls drive and keeps the trait dispatch path stateless.
+    //!
+    //! A request answered by a single response goes through [`request_once`]
+    //! instead. On cloud it still has a connection to itself, but the context
+    //! may hand it one kept open after an earlier call and keep it again
+    //! afterwards.
 
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1110,29 +1409,36 @@ pub(crate) mod agent {
             BULK_FLOW_MASK_GUEST_TO_HOST, BULK_FLOW_MASK_HOST_TO_GUEST, BulkFlow, BulkKind,
             BulkOffer, BulkReceiveState, BulkSendState,
         },
-        fs::{FS_CHUNK_SIZE, FsOp, FsOpenOptions, FsRequest, FsResponseData, FsSetAttrs},
+        fs::{
+            FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsOp, FsOpenOptions, FsReadFileRequest, FsRequest,
+            FsResponseData, FsSetAttrs, FsWriteFileRequest,
+        },
         message::MessageType,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use crate::{MicrosandboxError, MicrosandboxResult, agent::AgentClient, backend::Backend};
+    use crate::{
+        MicrosandboxError, MicrosandboxResult,
+        agent::{AGENT_CONNECT_TIMEOUT, AgentClient, AgentConnection},
+        context::Context,
+    };
 
     use super::{
-        FsEntry, FsHandle, FsMetadata, FsReadStream, FsWriteSink, check_response,
-        entry_info_to_fs_entry, entry_info_to_metadata, filesystem_response,
+        AgentFsHandle, FsAgentSource, FsEntry, FsMetadata, FsReadStream, FsWriteSink,
+        check_response, entry_info_to_fs_entry, entry_info_to_metadata, filesystem_response,
         receive_fs_bulk_acceptance, should_offer_fs_write_bulk,
     };
 
     /// Open a fresh agent connection for the named sandbox.
     pub(crate) async fn connect_agent(
-        backend: &dyn Backend,
+        backend: &dyn Context,
         name: &str,
     ) -> MicrosandboxResult<AgentClient> {
-        connect_agent_with_timeout(backend, name, std::time::Duration::from_secs(10)).await
+        connect_agent_with_timeout(backend, name, AGENT_CONNECT_TIMEOUT).await
     }
 
     pub(crate) async fn connect_agent_with_timeout(
-        backend: &dyn Backend,
+        backend: &dyn Context,
         name: &str,
         timeout: std::time::Duration,
     ) -> MicrosandboxResult<AgentClient> {
@@ -1143,7 +1449,7 @@ pub(crate) mod agent {
         client: &AgentClient,
         path: &str,
         options: FsOpenOptions,
-    ) -> MicrosandboxResult<FsHandle> {
+    ) -> MicrosandboxResult<AgentFsHandle> {
         let req = FsRequest {
             op: FsOp::OpenFile {
                 path: path.to_string(),
@@ -1166,7 +1472,10 @@ pub(crate) mod agent {
         }
     }
 
-    pub(crate) async fn open_dir(client: &AgentClient, path: &str) -> MicrosandboxResult<FsHandle> {
+    pub(crate) async fn open_dir(
+        client: &AgentClient,
+        path: &str,
+    ) -> MicrosandboxResult<AgentFsHandle> {
         let req = FsRequest {
             op: FsOp::OpenDir {
                 path: path.to_string(),
@@ -1190,7 +1499,7 @@ pub(crate) mod agent {
 
     pub(crate) async fn close_handle(
         client: &AgentClient,
-        handle: FsHandle,
+        handle: AgentFsHandle,
     ) -> MicrosandboxResult<()> {
         let req = FsRequest {
             op: FsOp::CloseHandle { handle },
@@ -1200,24 +1509,42 @@ pub(crate) mod agent {
         check_response(resp_msg)
     }
 
-    pub(crate) async fn read_handle(
-        client: Arc<AgentClient>,
-        handle: FsHandle,
+    pub(crate) async fn read_handle_on(
+        client: Arc<AgentConnection>,
+        handle: AgentFsHandle,
         offset: u64,
         len: Option<u64>,
     ) -> MicrosandboxResult<Bytes> {
-        read_handle_stream(client, handle, offset, len, None)
+        read_handle_stream_on(client, handle, offset, len, None)
             .await?
             .collect()
             .await
     }
 
+    #[cfg(feature = "ssh")]
     pub(crate) async fn read_handle_stream(
         client: Arc<AgentClient>,
-        handle: FsHandle,
+        handle: AgentFsHandle,
         offset: u64,
         len: Option<u64>,
-        close_handle: Option<FsHandle>,
+        close_handle: Option<AgentFsHandle>,
+    ) -> MicrosandboxResult<FsReadStream> {
+        read_handle_stream_on(
+            Arc::new(AgentConnection::shared(client)),
+            handle,
+            offset,
+            len,
+            close_handle,
+        )
+        .await
+    }
+
+    pub(crate) async fn read_handle_stream_on(
+        client: Arc<AgentConnection>,
+        handle: AgentFsHandle,
+        offset: u64,
+        len: Option<u64>,
+        close_handle: Option<AgentFsHandle>,
     ) -> MicrosandboxResult<FsReadStream> {
         let req = FsRequest {
             op: FsOp::Read {
@@ -1255,7 +1582,7 @@ pub(crate) mod agent {
 
         // The stream must retain the same relay client while the handle is in
         // use; agentd rejects handle operations from a different client range.
-        Ok(FsReadStream::with_client_and_close(
+        Ok(FsReadStream::with_connection_and_close(
             id,
             rx,
             client,
@@ -1264,26 +1591,47 @@ pub(crate) mod agent {
         ))
     }
 
-    pub(crate) async fn write_handle(
-        client: Arc<AgentClient>,
-        handle: FsHandle,
+    pub(crate) async fn write_handle_on(
+        client: Arc<AgentConnection>,
+        handle: AgentFsHandle,
         offset: u64,
         data: &[u8],
     ) -> MicrosandboxResult<()> {
-        let sink = write_handle_stream(client, handle, offset, Some(data.len() as u64), None, true)
-            .await?;
+        let sink =
+            write_handle_stream_on(client, handle, offset, Some(data.len() as u64), None, true)
+                .await?;
         for chunk in data.chunks(FS_CHUNK_SIZE) {
             sink.write(chunk).await?;
         }
         sink.close().await
     }
 
+    #[cfg(feature = "ssh")]
     pub(crate) async fn write_handle_stream(
         client: Arc<AgentClient>,
-        handle: FsHandle,
+        handle: AgentFsHandle,
         offset: u64,
         len: Option<u64>,
-        close_handle: Option<FsHandle>,
+        close_handle: Option<AgentFsHandle>,
+        exact_owned_payload: bool,
+    ) -> MicrosandboxResult<FsWriteSink> {
+        write_handle_stream_on(
+            Arc::new(AgentConnection::shared(client)),
+            handle,
+            offset,
+            len,
+            close_handle,
+            exact_owned_payload,
+        )
+        .await
+    }
+
+    pub(crate) async fn write_handle_stream_on(
+        client: Arc<AgentConnection>,
+        handle: AgentFsHandle,
+        offset: u64,
+        len: Option<u64>,
+        close_handle: Option<AgentFsHandle>,
         exact_owned_payload: bool,
     ) -> MicrosandboxResult<FsWriteSink> {
         let req = FsRequest {
@@ -1326,7 +1674,7 @@ pub(crate) mod agent {
 
     pub(crate) async fn read_dir_handle(
         client: &AgentClient,
-        handle: FsHandle,
+        handle: AgentFsHandle,
         limit: Option<u32>,
     ) -> MicrosandboxResult<Vec<FsEntry>> {
         let req = FsRequest {
@@ -1352,7 +1700,7 @@ pub(crate) mod agent {
 
     pub(crate) async fn stat_handle(
         client: &AgentClient,
-        handle: FsHandle,
+        handle: AgentFsHandle,
     ) -> MicrosandboxResult<FsMetadata> {
         let req = FsRequest {
             op: FsOp::FStat { handle },
@@ -1377,7 +1725,7 @@ pub(crate) mod agent {
 
     pub(crate) async fn set_stat_handle(
         client: &AgentClient,
-        handle: FsHandle,
+        handle: AgentFsHandle,
         attrs: FsSetAttrs,
     ) -> MicrosandboxResult<()> {
         let req = FsRequest {
@@ -1388,47 +1736,122 @@ pub(crate) mod agent {
         check_response(resp_msg)
     }
 
+    fn inline_fs_max_bytes(client: &AgentClient, message_type: MessageType) -> Option<usize> {
+        if !client.supports(message_type) {
+            return None;
+        }
+        let advertised = client.ready().ok()?.fs_inline_max_bytes?;
+        let capped = (advertised as usize).min(FS_INLINE_MAX_BYTES);
+        (capped > 0).then_some(capped)
+    }
+
     pub(crate) async fn read(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<Bytes> {
-        let client = Arc::new(connect_agent(backend, name).await?);
-        let handle = open_file(&client, path, super::read_only_open_options()).await?;
-        let mut stream = read_handle_stream(client, handle, 0, None, Some(handle)).await?;
-        let mut data = Vec::new();
-        while let Some(chunk) = stream.recv().await? {
-            data.extend_from_slice(&chunk);
+        let client = Arc::new(backend.fs_agent(name).await?);
+        if let Some(max_bytes) = inline_fs_max_bytes(&client, MessageType::FsReadFile) {
+            let req = FsReadFileRequest {
+                path: path.to_owned(),
+                max_bytes: max_bytes as u64,
+            };
+            let resp_msg = client.request(MessageType::FsReadFile, &req).await?;
+            let resp = filesystem_response(resp_msg)?;
+            if !resp.ok {
+                client.finish();
+                return Err(MicrosandboxError::SandboxFsOps(
+                    resp.error.unwrap_or_else(|| "unknown error".into()),
+                ));
+            }
+            match resp.data {
+                Some(FsResponseData::Data(data)) if data.len() <= max_bytes => {
+                    client.finish();
+                    return Ok(Bytes::from(data));
+                }
+                Some(FsResponseData::Data(_)) => {
+                    return Err(MicrosandboxError::SandboxFsOps(
+                        "inline read response exceeded requested max_bytes".into(),
+                    ));
+                }
+                Some(FsResponseData::TooLarge { .. }) => {}
+                _ => {
+                    return Err(MicrosandboxError::SandboxFsOps(
+                        "unexpected response data for read_file".into(),
+                    ));
+                }
+            }
         }
-        Ok(Bytes::from(data))
+        read_stream_on(client, path, backend.retained_runtime())
+            .await?
+            .collect()
+            .await
     }
 
     pub(crate) async fn read_stream(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<FsReadStream> {
-        let client = Arc::new(connect_agent(backend, name).await?);
-        let handle = open_file(&client, path, super::read_only_open_options()).await?;
+        let client = Arc::new(backend.fs_agent(name).await?);
+        read_stream_on(client, path, backend.retained_runtime()).await
+    }
 
-        read_handle_stream(client, handle, 0, None, Some(handle)).await
+    async fn read_stream_on(
+        client: Arc<AgentConnection>,
+        path: &str,
+        runtime: Option<Arc<super::RuntimeSession>>,
+    ) -> MicrosandboxResult<FsReadStream> {
+        let guard = super::FsHandle::open(
+            client.clone(),
+            path.to_owned(),
+            Some(super::read_only_open_options()),
+            runtime.clone(),
+        )
+        .await?;
+        let handle = guard.raw();
+        let mut stream = read_handle_stream_on(client, handle, 0, None, Some(handle)).await?;
+        stream.runtime = runtime;
+        guard.transfer_close();
+        Ok(stream)
     }
 
     pub(crate) async fn write(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
         data: Vec<u8>,
     ) -> MicrosandboxResult<()> {
-        let client = Arc::new(connect_agent(backend, name).await?);
-        let handle = open_file(&client, path, super::write_open_options()).await?;
-        let sink = write_handle_stream(
+        let client = Arc::new(backend.fs_agent(name).await?);
+        if let Some(max_bytes) = inline_fs_max_bytes(&client, MessageType::FsWriteFile)
+            && data.len() <= max_bytes
+        {
+            let req = FsWriteFileRequest {
+                path: path.to_owned(),
+                data,
+            };
+            let resp_msg = client.request(MessageType::FsWriteFile, &req).await?;
+            let resp = filesystem_response(resp_msg)?;
+            if !resp.ok {
+                client.finish();
+                return Err(MicrosandboxError::SandboxFsOps(
+                    resp.error.unwrap_or_else(|| "unknown error".into()),
+                ));
+            }
+            if resp.data.is_some() {
+                return Err(MicrosandboxError::SandboxFsOps(
+                    "unexpected response data for write_file".into(),
+                ));
+            }
+            client.finish();
+            return Ok(());
+        }
+        let sink = open_write_stream_on(
             client,
-            handle,
-            0,
+            path,
             Some(data.len() as u64),
-            Some(handle),
             true,
+            backend.retained_runtime(),
         )
         .await?;
         for chunk in data.chunks(FS_CHUNK_SIZE) {
@@ -1438,29 +1861,52 @@ pub(crate) mod agent {
     }
 
     pub(crate) async fn write_stream(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<FsWriteSink> {
-        let client = Arc::new(connect_agent(backend, name).await?);
-        let handle = open_file(&client, path, super::write_open_options()).await?;
+        let client = Arc::new(backend.fs_agent(name).await?);
+        open_write_stream_on(client, path, None, false, backend.retained_runtime()).await
+    }
 
-        write_handle_stream(client, handle, 0, None, Some(handle), false).await
+    async fn open_write_stream_on(
+        client: Arc<AgentConnection>,
+        path: &str,
+        len: Option<u64>,
+        prefer_inline: bool,
+        runtime: Option<Arc<super::RuntimeSession>>,
+    ) -> MicrosandboxResult<FsWriteSink> {
+        let guard = super::FsHandle::open(
+            client.clone(),
+            path.to_owned(),
+            Some(super::write_open_options()),
+            runtime.clone(),
+        )
+        .await?;
+        let handle = guard.raw();
+        let mut sink =
+            write_handle_stream_on(client, handle, 0, len, Some(handle), prefer_inline).await?;
+        sink.retention
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .runtime = runtime;
+        guard.transfer_close();
+        Ok(sink)
     }
 
     pub(crate) async fn list(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<Vec<FsEntry>> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::List {
                 path: path.to_string(),
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         let resp = filesystem_response(resp_msg)?;
 
         if !resp.ok {
@@ -1478,11 +1924,10 @@ pub(crate) mod agent {
     }
 
     pub(crate) async fn mkdir(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<()> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::Mkdir {
                 path: path.to_string(),
@@ -1491,12 +1936,13 @@ pub(crate) mod agent {
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         check_response(resp_msg)
     }
 
     pub(crate) async fn remove(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
         recursive: bool,
@@ -1505,24 +1951,23 @@ pub(crate) mod agent {
             return remove_dir(backend, name, path, true).await;
         }
 
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::Remove {
                 path: path.to_string(),
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         check_response(resp_msg)
     }
 
     pub(crate) async fn remove_dir(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
         recursive: bool,
     ) -> MicrosandboxResult<()> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::RemoveDir {
                 path: path.to_string(),
@@ -1530,17 +1975,17 @@ pub(crate) mod agent {
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         check_response(resp_msg)
     }
 
     pub(crate) async fn copy(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         from: &str,
         to: &str,
     ) -> MicrosandboxResult<()> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::Copy {
                 src: from.to_string(),
@@ -1548,17 +1993,17 @@ pub(crate) mod agent {
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         check_response(resp_msg)
     }
 
     pub(crate) async fn rename(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         from: &str,
         to: &str,
     ) -> MicrosandboxResult<()> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::Rename {
                 src: from.to_string(),
@@ -1566,25 +2011,45 @@ pub(crate) mod agent {
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         check_response(resp_msg)
     }
 
     pub(crate) async fn stat(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<FsMetadata> {
         stat_with_follow(backend, name, path, true).await
     }
 
+    pub(crate) async fn stat_answer(
+        backend: &(impl FsAgentSource + ?Sized),
+        name: &str,
+        path: &str,
+    ) -> MicrosandboxResult<Result<FsMetadata, String>> {
+        stat_with_follow_answer(backend, name, path, true).await
+    }
+
     pub(crate) async fn stat_with_follow(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
         follow_symlink: bool,
     ) -> MicrosandboxResult<FsMetadata> {
-        let client = connect_agent(backend, name).await?;
+        match stat_with_follow_answer(backend, name, path, follow_symlink).await? {
+            Ok(metadata) => Ok(metadata),
+            Err(message) => Err(MicrosandboxError::SandboxFsOps(message)),
+        }
+    }
+
+    async fn stat_with_follow_answer(
+        backend: &(impl FsAgentSource + ?Sized),
+        name: &str,
+        path: &str,
+        follow_symlink: bool,
+    ) -> MicrosandboxResult<Result<FsMetadata, String>> {
         let req = FsRequest {
             op: FsOp::Stat {
                 path: path.to_string(),
@@ -1592,17 +2057,16 @@ pub(crate) mod agent {
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         let resp = filesystem_response(resp_msg)?;
 
         if !resp.ok {
-            return Err(MicrosandboxError::SandboxFsOps(
-                resp.error.unwrap_or_else(|| "unknown error".into()),
-            ));
+            return Ok(Err(resp.error.unwrap_or_else(|| "unknown error".into())));
         }
 
         match resp.data {
-            Some(FsResponseData::Stat(info)) => Ok(entry_info_to_metadata(&info)),
+            Some(FsResponseData::Stat(info)) => Ok(Ok(entry_info_to_metadata(&info))),
             _ => Err(MicrosandboxError::SandboxFsOps(
                 "unexpected response data for stat".into(),
             )),
@@ -1610,13 +2074,12 @@ pub(crate) mod agent {
     }
 
     pub(crate) async fn set_stat(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
         follow_symlink: bool,
         attrs: FsSetAttrs,
     ) -> MicrosandboxResult<()> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::SetStat {
                 path: path.to_string(),
@@ -1625,23 +2088,24 @@ pub(crate) mod agent {
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         check_response(resp_msg)
     }
 
     pub(crate) async fn read_link(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<String> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::ReadLink {
                 path: path.to_string(),
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         let resp = filesystem_response(resp_msg)?;
 
         if !resp.ok {
@@ -1659,12 +2123,11 @@ pub(crate) mod agent {
     }
 
     pub(crate) async fn symlink(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         target: &str,
         link_path: &str,
     ) -> MicrosandboxResult<()> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::Symlink {
                 target: target.to_string(),
@@ -1673,23 +2136,24 @@ pub(crate) mod agent {
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         check_response(resp_msg)
     }
 
     pub(crate) async fn real_path(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<String> {
-        let client = connect_agent(backend, name).await?;
         let req = FsRequest {
             op: FsOp::RealPath {
                 path: path.to_string(),
             },
             bulk: None,
         };
-        let resp_msg = client.request(MessageType::FsRequest, &req).await?;
+        let client = backend.fs_agent(name).await?;
+        let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         let resp = filesystem_response(resp_msg)?;
 
         if !resp.ok {
@@ -1707,7 +2171,7 @@ pub(crate) mod agent {
     }
 
     pub(crate) async fn exists(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         path: &str,
     ) -> MicrosandboxResult<bool> {
@@ -1719,7 +2183,7 @@ pub(crate) mod agent {
     }
 
     pub(crate) async fn copy_from_host(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         host_path: &Path,
         guest_path: &str,
@@ -1771,7 +2235,7 @@ pub(crate) mod agent {
     }
 
     pub(crate) async fn copy_to_host(
-        backend: &dyn Backend,
+        backend: &(impl FsAgentSource + ?Sized),
         name: &str,
         guest_path: &str,
         host_path: &Path,
@@ -2099,6 +2563,83 @@ pub(crate) mod agent {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "local", unix))]
+    #[tokio::test]
+    async fn failed_write_releases_run_and_cannot_close_a_reused_handle() {
+        use microsandbox_protocol::{
+            codec,
+            fs::{FsOp, FsRequest},
+        };
+
+        let (sb, mut peer, _stdin, _home) = crate::sandbox::lifetime::tests::fixture(None).await;
+        let runtime = sb.prepared_runtime().unwrap();
+        let generation = Arc::downgrade(&runtime);
+        let client = sb.local_state().unwrap().client.clone();
+        let offer = BulkOffer::filesystem_write();
+        let mut bulk = BulkSendState::new(
+            BulkKind::Filesystem,
+            BulkFlow::HostToGuest,
+            offer.max_record_payload,
+            offer.max_record_payload as u64,
+        )
+        .unwrap();
+        bulk.admit(offer.max_record_payload as usize).unwrap();
+        // A peer ending the credit stream is a terminal write failure.
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let mut sink = FsWriteSink::new(
+            900,
+            Arc::new(AgentConnection::shared(client)),
+            rx,
+            Some(73),
+            Some(bulk),
+        );
+        sink.retention.get_mut().unwrap().runtime = Some(runtime);
+        drop(sb);
+        assert!(sink.write(b"hello").await.is_err());
+        assert!(generation.upgrade().is_some());
+        let cancel = codec::read_message(&mut peer).await.unwrap();
+        assert_eq!(cancel.t, MessageType::BulkCancel);
+        let close = codec::read_message(&mut peer).await.unwrap();
+        assert!(matches!(
+            close.payload::<FsRequest>().unwrap().op,
+            FsOp::CloseHandle { handle: 73 }
+        ));
+        codec::write_message(
+            &mut peer,
+            &Message::with_payload(
+                MessageType::FsResponse,
+                close.id,
+                &FsResponse {
+                    ok: true,
+                    error: None,
+                    data: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while generation.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed sink must release its run even while retained");
+        assert!(sink.write(b"later").await.is_err());
+        assert!(sink.close().await.is_err());
+        // Cleanup has already closed ID 73. No second close or EOF may be sent.
+        if let Ok(message) = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            codec::read_message(&mut peer),
+        )
+        .await
+        {
+            assert!(message.is_err(), "failed sink sent another request");
+        }
+    }
+
     #[test]
     fn only_exact_owned_small_filesystem_writes_stay_inline() {
         assert!(!should_offer_fs_write_bulk(false, true, None));
@@ -2133,6 +2674,8 @@ mod tests {
             finished: false,
             bulk: None,
             bulk_finish_seen: false,
+            runtime: None,
+            file: None,
         };
 
         let error = stream.recv().await.unwrap_err();
@@ -2176,6 +2719,8 @@ mod tests {
                     .unwrap()
                 }),
                 bulk_finish_seen: false,
+                runtime: None,
+                file: None,
             };
 
             if bulk {
@@ -2261,6 +2806,8 @@ mod pause_tests {
             finished: false,
             bulk: None,
             bulk_finish_seen: false,
+            runtime: None,
+            file: None,
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(1), stream.recv())
             .await
@@ -2352,4 +2899,5 @@ mod pause_tests {
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 
+pub use super::fs_handle::FsHandle;
 pub use microsandbox_protocol::fs::{FsOpenOptions, FsSetAttrs};

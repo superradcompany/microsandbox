@@ -61,14 +61,10 @@ char *msb_sandbox_create(uint64_t cancel_id,
                          uintptr_t buf_len);
 
 /**
- * Capability marker for published-port modification in the Go bindings.
+ * Capability marker: this library's modify patch understands `mounts` and
+ * `mounts_remove`. Older libraries lack the symbol and would ignore the fields.
  */
-bool msb_supports_port_modification(void);
-
-/**
- * Capability marker for secret policy modification in the Go bindings.
- */
-bool msb_supports_secret_policy_modification(void);
+bool msb_sandbox_modify_mounts_supported(void);
 
 char *msb_sandbox_lookup(uint64_t cancel_id,
                          const char *name,
@@ -87,7 +83,7 @@ char *msb_sandbox_start(uint64_t cancel_id,
                         uintptr_t buf_len);
 
 /**
- * Identity-safe lifecycle dispatch for Go `SandboxHandle` receivers.
+ * Identity-safe lifecycle dispatch for Go `SandboxRecord` receivers.
  */
 char *msb_sandbox_handle_lifecycle(uint64_t cancel_id,
                                    const char *name,
@@ -1063,6 +1059,65 @@ char *msb_sandbox_attach_shell(uint64_t cancel_id,
                                unsigned char *buf,
                                uintptr_t buf_len);
 
+/**
+ * Capability marker for published-port modification in the Go bindings.
+ */
+bool msb_supports_port_modification(void);
+
+/**
+ * Capability marker for secret policy modification in the Go bindings.
+ */
+bool msb_supports_secret_policy_modification(void);
+
+/**
+ * Capability marker for fixed stdin bytes in the Go bindings.
+ */
+bool msb_supports_exec_stdin_bytes(void);
+
+/**
+ * Capability marker for metrics sampling create options in the Go bindings.
+ */
+bool msb_supports_metrics_sample_options(void);
+
+/**
+ * Capability marker for attach resource limits in the Go bindings.
+ */
+bool msb_supports_attach_rlimits(void);
+
+/**
+ * Capability marker for per-exec resource limits in the Go bindings.
+ */
+bool msb_supports_exec_rlimits(void);
+
+/**
+ * Capability marker for sandbox-wide resource limits in the Go bindings.
+ */
+bool msb_supports_sandbox_rlimits(void);
+
+/**
+ * Advertise enforcement of the snapshot import byte limit.
+ */
+void msb_supports_snapshot_import_budget(void);
+
+/**
+ * Creation is local configuration capture, not a remote lookup or runtime launch.
+ */
+char *msb_context_create(uint64_t cancel_id,
+                         const char *options,
+                         unsigned char *buf,
+                         uintptr_t len);
+
+/**
+ * Release the registry reference. Existing collections and native resources retain their Arcs.
+ */
+void msb_context_release(Handle handle);
+
+char *msb_context_operation(uint64_t cancel_id,
+                            Handle handle,
+                            const char *request,
+                            unsigned char *buf,
+                            uintptr_t len);
+
 char *msb_creation_progress_open(unsigned char *buf, uintptr_t len);
 
 char *msb_creation_progress_recv(uint64_t cancel_id,
@@ -1081,6 +1136,40 @@ char *msb_sandbox_shell_path(uint64_t cancel_id,
                              uintptr_t buf_len);
 
 /**
+ * Return JSON in an owned byte allocation, released by this library's
+ * msb_agent_free_bytes. Existing fixed-buffer entry points remain ABI-compatible.
+ *
+ * # Safety
+ * Strings must be valid C strings. Output slots must be writable and must not
+ * alias each other or any input; the caller must release a successful allocation.
+ */
+char *msb_execution_result(uint64_t cancel_id,
+                           Handle handle,
+                           const char *operation,
+                           const char *command,
+                           const char *options,
+                           unsigned char **out_ptr,
+                           uintptr_t *out_len);
+
+/**
+ * List a guest directory and transfer an exact-size JSON response.
+ *
+ * Older native bundles do not export this symbol. Go selects the compact
+ * fixed-buffer `msb_fs_list` path instead, so this owned response can include
+ * metadata without shrinking the legacy entry's 1 MiB reach.
+ *
+ * # Safety
+ * `path` must point to a readable NUL-terminated string. `out_ptr` and
+ * `out_len` must point to writable slots that do not alias each other or any
+ * input. Free successful output with `msb_agent_free_bytes`.
+ */
+char *msb_fs_list_owned(uint64_t cancel_id,
+                        uint64_t handle,
+                        const char *path,
+                        unsigned char **out_ptr,
+                        uintptr_t *out_len);
+
+/**
  * Run a cancellable managed-job operation. Cancellation never terminates a job.
  * The caller supplies borrowed request text and a writable output buffer.
  */
@@ -1090,6 +1179,97 @@ char *msb_jobs(uint64_t cancel_id,
                unsigned char *buf,
                uintptr_t buf_len);
 
+void msb_resource_release(Handle handle);
+
+char *msb_resource_operation(uint64_t cancel_id,
+                             Handle handle,
+                             const char *request,
+                             unsigned char *buf,
+                             uintptr_t len);
+
+/**
+ * Provider metadata is owned by this library and freed through msb_free_string.
+ */
+char *msb_provider_info(void);
+
+/**
+ * Read live resize status for the sandbox `expected_id` names.
+ * Output: a `ResourceResizeStatus` JSON array.
+ */
+char *msb_sandbox_handle_resize_status(uint64_t cancel_id,
+                                       const char *name,
+                                       const char *expected_id,
+                                       unsigned char *buf,
+                                       uintptr_t buf_len);
+
+/**
+ * Wait for live resizes on the sandbox `expected_id` names to settle.
+ * `u64::MAX` waits without a deadline; 0 checks once.
+ */
+char *msb_sandbox_handle_wait_until_resized(uint64_t cancel_id,
+                                            const char *name,
+                                            const char *expected_id,
+                                            uint64_t timeout_ms,
+                                            unsigned char *buf,
+                                            uintptr_t buf_len);
+
+/**
+ * Read live resize status. Output: a `ResourceResizeStatus` JSON array.
+ */
+char *msb_sandbox_resize_status(uint64_t cancel_id,
+                                Handle handle,
+                                unsigned char *buf,
+                                uintptr_t buf_len);
+
+/**
+ * Wait for live resizes to settle. `u64::MAX` waits without a deadline; 0 checks once.
+ */
+char *msb_sandbox_wait_until_resized(uint64_t cancel_id,
+                                     Handle handle,
+                                     uint64_t timeout_ms,
+                                     unsigned char *buf,
+                                     uintptr_t buf_len);
+
+/**
+ * Apply with tracking, read current operations, or wait on supplied identities.
+ * A nonzero handle retains its backend; zero uses the supplied name. Reads and waits require
+ * the expected sandbox identity. Modify preserves the existing fresh-by-name planning contract.
+ * The optional symbol itself advertises support; no mutation is replayed through an older ABI.
+ */
+char *msb_sandbox_resize_operations(uint64_t cancel_id,
+                                    Handle handle,
+                                    const char *name,
+                                    const char *expected_id,
+                                    const char *request_json,
+                                    unsigned char *buf,
+                                    uintptr_t buf_len);
+
+/**
+ * Wait against the registered receiver, retaining destination and ownership.
+ */
+char *msb_sandbox_resource_wait_for_status(uint64_t cancel_id,
+                                           Handle handle,
+                                           const char *status,
+                                           unsigned char *buf,
+                                           uintptr_t buf_len);
+
+/**
+ * Receiver-based operations never resolve the current ambient destination.
+ */
+char *msb_sandbox_resource_operation(uint64_t cancel_id,
+                                     Handle handle,
+                                     const char *operation,
+                                     unsigned char *buf,
+                                     uintptr_t buf_len);
+
+/**
+ * Resource listing has a distinct symbol so older metadata consumers keep their ABI.
+ */
+char *msb_sandbox_resource_list(uint64_t cancel_id,
+                                const char *filter_json,
+                                unsigned char *buf,
+                                uintptr_t buf_len);
+
 /**
  * Restore a detached sandbox through a dedicated C entry point.
  */
@@ -1098,6 +1278,73 @@ char *msb_sandbox_restore(uint64_t cancel_id,
                           const char *opts_json,
                           unsigned char *buf,
                           uintptr_t buf_len);
+
+/**
+ * Create a Service from `{"slug", "target"}` JSON and return it once committed.
+ */
+char *msb_service_create(uint64_t cancel_id,
+                         const char *request_json,
+                         unsigned char *buf,
+                         uintptr_t buf_len);
+
+/**
+ * Get a Service by slug.
+ */
+char *msb_service_get(uint64_t cancel_id, const char *slug, unsigned char *buf, uintptr_t buf_len);
+
+/**
+ * List one page of Services from `{"sandbox", "cursor", "limit"}` JSON.
+ */
+char *msb_service_list(uint64_t cancel_id,
+                       const char *options_json,
+                       unsigned char *buf,
+                       uintptr_t buf_len);
+
+/**
+ * Send one target change and return the Service once committed.
+ */
+char *msb_service_update(uint64_t cancel_id,
+                         uint64_t handle,
+                         const char *request_json,
+                         unsigned char *buf,
+                         uintptr_t buf_len);
+
+/**
+ * Enable a Service and return it once committed.
+ */
+char *msb_service_enable(uint64_t cancel_id,
+                         uint64_t handle,
+                         unsigned char *buf,
+                         uintptr_t buf_len);
+
+/**
+ * Disable a Service and return it once committed.
+ */
+char *msb_service_disable(uint64_t cancel_id,
+                          uint64_t handle,
+                          unsigned char *buf,
+                          uintptr_t buf_len);
+
+/**
+ * Remove a Service and release the slug.
+ */
+char *msb_service_remove(uint64_t cancel_id,
+                         uint64_t handle,
+                         unsigned char *buf,
+                         uintptr_t buf_len);
+
+/**
+ * Get a Service through the backend retained by its handle.
+ */
+char *msb_service_refresh(uint64_t cancel_id,
+                          uint64_t handle,
+                          unsigned char *buf,
+                          uintptr_t buf_len);
+
+/**
+ * Release a Service handle. The Service itself is not changed.
+ */
+char *msb_service_close(uint64_t cancel_id, uint64_t handle, unsigned char *buf, uintptr_t buf_len);
 
 /**
  * Resolve, install, or ensure a runtime pair, returning its JSON description.
@@ -1111,6 +1358,51 @@ char *msb_runtime_setup(uint64_t cancel_id,
                         const char *options_json,
                         unsigned char *buf,
                         uintptr_t buf_len);
+
+/**
+ * Advertise retained receivers from the `create_artifact` and `list_dir` producers.
+ *
+ * The symbol is optional for older Go clients. Receiver dispatch alone does not
+ * imply these operations exist, and clients must select capture before mutation.
+ */
+void msb_supports_snapshot_artifact_receivers(void);
+
+/**
+ * A provider-aware caller must select its receiver ABI before dispatching a mutation.
+ */
+void msb_supports_context_snapshot_objects(void);
+
+/**
+ * Advertise explicit group-directory lookup separately from older group receivers.
+ */
+void msb_supports_snapshot_group_paths(void);
+
+/**
+ * Execute only the explicitly tagged operation against a retained receiver.
+ */
+char *msb_snapshot_object(uint64_t cancel_id,
+                          uint64_t handle,
+                          const char *request,
+                          unsigned char *buf,
+                          uintptr_t buf_len);
+
+/**
+ * Execute once and transfer an allocated JSON response, without a fixed buffer limit.
+ *
+ * # Safety
+ * `request` must point to a readable NUL-terminated string. `out_ptr` and `out_len`
+ * must point to writable slots. Free successful output with `msb_agent_free_bytes`.
+ */
+char *msb_snapshot_object_owned(uint64_t cancel_id,
+                                uint64_t handle,
+                                const char *request,
+                                unsigned char **out_ptr,
+                                uintptr_t *out_len);
+
+/**
+ * Release a receiver, without deleting its persistent artifact or group.
+ */
+void msb_snapshot_object_close(uint64_t handle);
 
 /**
  * Observe one live sandbox through its retained native backend and stable identity.

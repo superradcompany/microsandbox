@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +19,7 @@ import (
 
 // TestFsMkdirCreatesParents verifies Mkdir creates intermediate directories.
 func TestFsMkdirCreatesParents(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -38,7 +37,7 @@ func TestFsMkdirCreatesParents(t *testing.T) {
 
 // TestFsCopy verifies a guest-side copy.
 func TestFsCopy(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -59,7 +58,7 @@ func TestFsCopy(t *testing.T) {
 
 // TestFsRename verifies a guest-side rename.
 func TestFsRename(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -84,7 +83,7 @@ func TestFsRename(t *testing.T) {
 // TestFsRemoveSingleFileAndRemoveDirRecursive covers both deletion
 // helpers in one go.
 func TestFsRemoveSingleFileAndRemoveDirRecursive(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -114,7 +113,7 @@ func TestFsRemoveSingleFileAndRemoveDirRecursive(t *testing.T) {
 
 // TestFsExistsTrueAndFalse verifies both branches of Exists.
 func TestFsExistsTrueAndFalse(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -136,7 +135,7 @@ func TestFsExistsTrueAndFalse(t *testing.T) {
 
 // TestFsCopyFromHostAndCopyToHost verifies a roundtrip via host-side files.
 func TestFsCopyFromHostAndCopyToHost(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -175,7 +174,7 @@ func TestFsCopyFromHostAndCopyToHost(t *testing.T) {
 // 1-MiB-buffer ceiling. We seed a ~3 MiB file inside the guest and rely on
 // SandboxFSOps.Read to silently fall back to streaming.
 func TestFsReadAutoFallbackOnLargeFile(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -212,7 +211,7 @@ func TestFsReadAutoFallbackOnLargeFile(t *testing.T) {
 
 // TestFsReadStreamCollect drains a guest file via the streaming API.
 func TestFsReadStreamCollect(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -246,7 +245,7 @@ func TestFsReadStreamCollect(t *testing.T) {
 // io.WriterTo behaviour change: WriteTo must not close the receiver, so a
 // subsequent Close() succeeds.
 func TestFsReadStreamWriteToDoesNotAutoClose(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -279,11 +278,12 @@ func TestFsReadStreamWriteToDoesNotAutoClose(t *testing.T) {
 // TestFsReadStreamCopyToContextCancellation verifies CopyTo honours ctx
 // cancellation and returns ctx.Err() promptly.
 func TestFsReadStreamCopyToContextCancellation(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	outerCtx := integrationCtx(t)
 	fs := sb.FS()
 
-	// Big enough that draining won't finish before we cancel.
+	// Use multiple chunks and cancel from the first write, before EOF.
+	// A timed sleep races fast hosts that finish copying before cancellation.
 	if _, err := sb.Shell(outerCtx,
 		"dd if=/dev/urandom of=/tmp/cancel.bin bs=1M count=8 status=none",
 		microsandbox.WithExecTimeout(30*time.Second)); err != nil {
@@ -296,28 +296,19 @@ func TestFsReadStreamCopyToContextCancellation(t *testing.T) {
 	defer stream.Close()
 
 	cancelCtx, cancel := context.WithCancel(context.Background())
-	errc := make(chan error, 1)
-	go func() {
-		_, err := stream.CopyTo(cancelCtx, io.Discard)
-		errc <- err
-	}()
-	time.Sleep(50 * time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-errc:
-		if err == nil {
-			t.Fatal("CopyTo: expected error after ctx cancel")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("CopyTo did not return after ctx cancel within 5s")
+	copied, err := stream.CopyTo(cancelCtx, cancelOnWrite{cancel: cancel})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CopyTo: expected context cancellation, got %v", err)
+	}
+	if copied <= 0 || copied >= 8*1024*1024 {
+		t.Fatalf("cancellation must occur after data but before EOF, copied %d", copied)
 	}
 }
 
 // TestFsWriteStreamRoundtrip writes a multi-chunk file via FsWriteStream
 // and verifies the guest sees all bytes.
 func TestFsWriteStreamRoundtrip(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -348,7 +339,7 @@ func TestFsWriteStreamRoundtrip(t *testing.T) {
 // TestFsStatModTime verifies that Stat populates ModTime to a real
 // timestamp (within a sane window).
 func TestFsStatModTime(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -371,7 +362,7 @@ func TestFsStatModTime(t *testing.T) {
 // TestFsListEntryFields verifies that List entries carry path, kind and
 // size for files vs directories.
 func TestFsListEntryFields(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -406,7 +397,7 @@ func TestFsListEntryFields(t *testing.T) {
 // missing file returns a typed *Error with kind=Filesystem (the runtime
 // surfaces guest fs failures under that umbrella).
 func TestFsReadOnNonexistentReturnsTypedError(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 	fs := sb.FS()
 
@@ -427,3 +418,142 @@ func TestFsReadOnNonexistentReturnsTypedError(t *testing.T) {
 		t.Error("Error.Message: empty")
 	}
 }
+
+// TestFsStatMetadataFields verifies the full stat metadata reaches Go.
+func TestFsStatMetadataFields(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	if err := fs.WriteString(ctx, "/tmp/meta-stat.txt", "metadata"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	stat, err := fs.Stat(ctx, "/tmp/meta-stat.txt")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if stat.Kind != microsandbox.FsEntryKindFile || stat.IsDir {
+		t.Fatalf("kind = %q isDir=%v", stat.Kind, stat.IsDir)
+	}
+	if stat.Size <= 0 {
+		t.Fatalf("Size = %d", stat.Size)
+	}
+	if stat.Readonly {
+		t.Fatal("Readonly = true for a freshly written file")
+	}
+	if stat.ModTime.IsZero() || stat.AccessTime.IsZero() {
+		t.Fatalf("times = %v / %v", stat.ModTime, stat.AccessTime)
+	}
+	if stat.ModTime.Before(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("ModTime out of range: %v", stat.ModTime)
+	}
+	if !stat.CreateTime.IsZero() {
+		t.Fatalf("sandbox guest should not report CreateTime: %v", stat.CreateTime)
+	}
+	// Root-owned files report 0; the value must still decode without error.
+	_ = stat.UID
+	_ = stat.GID
+}
+
+// TestFsStatReadonly verifies Readonly is passed through from the backend.
+func TestFsStatReadonly(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	if err := fs.WriteString(ctx, "/tmp/meta-readonly.txt", "x"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if _, err := sb.Exec(ctx, "chmod", []string{"0444", "/tmp/meta-readonly.txt"}); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = sb.Exec(ctx, "chmod", []string{"0644", "/tmp/meta-readonly.txt"})
+	})
+
+	stat, err := fs.Stat(ctx, "/tmp/meta-readonly.txt")
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if !stat.Readonly {
+		t.Fatal("Readonly = false for mode 0444")
+	}
+}
+
+func TestFsListAlreadyCanceled(t *testing.T) {
+	ctx := integrationCtx(t)
+	sb := newTestSandbox(t)
+	t.Cleanup(func() { _ = microsandbox.RemoveSandbox(ctx, sb.Name()) })
+	if err := sb.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	if _, err := sb.FS().List(canceled, "/tmp"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("List: got %v, want context.Canceled", err)
+	}
+}
+
+// TestFsListMetadataFields verifies list entries carry metadata and that a
+// symlink is reported as a symlink by List, not by the follow-on Stat.
+func TestFsListMetadataFields(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	if err := fs.Mkdir(ctx, "/tmp/meta-list"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	t.Cleanup(func() { _ = fs.RemoveDir(ctx, "/tmp/meta-list") })
+	if err := fs.WriteString(ctx, "/tmp/meta-list/file.txt", "list metadata"); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if _, err := sb.Exec(ctx, "ln", []string{"-s", "file.txt", "/tmp/meta-list/link"}); err != nil {
+		t.Fatalf("ln: %v", err)
+	}
+
+	entries, err := fs.List(ctx, "/tmp/meta-list")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var fileEntry, linkEntry *microsandbox.FsEntry
+	for i := range entries {
+		switch {
+		case strings.HasSuffix(entries[i].Path, "file.txt"):
+			fileEntry = &entries[i]
+		case strings.HasSuffix(entries[i].Path, "link"):
+			linkEntry = &entries[i]
+		}
+	}
+	if fileEntry == nil || linkEntry == nil {
+		t.Fatalf("entries missing: %#v", entries)
+	}
+	if fileEntry.Kind != microsandbox.FsEntryKindFile {
+		t.Fatalf("file kind = %q", fileEntry.Kind)
+	}
+	// Stat follows a final symlink, so it reports the target's kind.
+	linkStat, err := fs.Stat(ctx, "/tmp/meta-list/link")
+	if err != nil {
+		t.Fatalf("Stat(link): %v", err)
+	}
+	if linkStat.Kind != microsandbox.FsEntryKindFile || linkStat.IsDir {
+		t.Fatalf("link stat = %q isDir=%v", linkStat.Kind, linkStat.IsDir)
+	}
+	if fileEntry.Size <= 0 || fileEntry.ModTime.IsZero() || fileEntry.AccessTime.IsZero() {
+		t.Fatalf("file metadata = %#v", fileEntry)
+	}
+	if linkEntry.Kind != microsandbox.FsEntryKindSymlink {
+		t.Fatalf("link kind = %q", linkEntry.Kind)
+	}
+}
+
+// cancelOnWrite makes the cancellation boundary independent of host throughput.
+type cancelOnWrite struct{ cancel context.CancelFunc }
+
+func (w cancelOnWrite) Write(data []byte) (int, error) { w.cancel(); return len(data), nil }

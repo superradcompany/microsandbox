@@ -15,7 +15,7 @@ import (
 // few snapshots. Each must carry a non-decreasing uptime and a
 // sandbox-attached memory limit.
 func TestMetricsStreamRecv(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	stream, err := sb.MetricsStream(ctx, 100*time.Millisecond)
@@ -44,7 +44,7 @@ func TestMetricsStreamRecv(t *testing.T) {
 // resources and a subsequent Recv on the closed stream returns an error
 // promptly rather than hanging.
 func TestMetricsStreamCloseStopsBackgroundTask(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	stream, err := sb.MetricsStream(ctx, 200*time.Millisecond)
@@ -58,19 +58,56 @@ func TestMetricsStreamCloseStopsBackgroundTask(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// After Close, Recv must not hang. We allow either an error or a nil
-	// snapshot (some runtimes signal end-of-stream rather than an error).
+	// After Close, the handle is gone, so Recv returns an error promptly
+	// rather than hanging.
 	recvCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	done := make(chan struct{}, 1)
+	result := make(chan error, 1)
 	go func() {
-		_, _ = stream.Recv(recvCtx)
-		done <- struct{}{}
+		_, err := stream.Recv(recvCtx)
+		result <- err
 	}()
 	select {
-	case <-done:
+	case err := <-result:
+		if err == nil {
+			t.Fatal("Recv after Close: got nil error, want an error")
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Recv after Close did not return within 5s")
+	}
+}
+
+// TestMetricsStreamEndsWhenSandboxStops verifies that stopping the sandbox ends
+// the metrics stream: Recv drains any buffered snapshot, then returns (nil, nil)
+// rather than a per-tick error.
+func TestMetricsStreamEndsWhenSandboxStops(t *testing.T) {
+	sb := newTestSandbox(t)
+	ctx := integrationCtx(t)
+
+	stream, err := sb.MetricsStream(ctx, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("MetricsStream: %v", err)
+	}
+	defer stream.Close()
+
+	if m := recvMetricsEventually(t, ctx, stream, 0); m == nil {
+		t.Fatal("Recv while running: got nil, want a snapshot")
+	}
+
+	if err := sb.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	recvCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		m, err := stream.Recv(recvCtx)
+		if err != nil {
+			t.Fatalf("Recv after Stop: %v", err)
+		}
+		if m == nil {
+			return
+		}
 	}
 }
 
@@ -90,7 +127,7 @@ func recvMetricsEventually(
 		if err == nil {
 			return m
 		}
-		if !strings.Contains(err.Error(), "no live metrics slot") {
+		if !strings.Contains(err.Error(), "no live metrics slot") && !strings.Contains(err.Error(), "no verified live metrics slot") {
 			t.Fatalf("Recv #%d: %v", index, err)
 		}
 		lastErr = err
@@ -149,4 +186,49 @@ func TestAllSandboxMetricsCoversMultipleSandboxes(t *testing.T) {
 	if _, ok := all[b]; !ok {
 		t.Errorf("missing entry for %q in AllSandboxMetrics", b)
 	}
+}
+
+// TestMetricsTimestamps verifies that point-in-time, streamed, and all-sandbox
+// samples carry a timestamp near the host clock.
+func TestMetricsTimestamps(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+
+	check := func(label string, m *microsandbox.Metrics) {
+		t.Helper()
+		if m == nil {
+			t.Fatalf("%s: nil sample", label)
+		}
+		if m.Timestamp.IsZero() {
+			t.Fatalf("%s: zero timestamp", label)
+		}
+		delta := time.Since(m.Timestamp)
+		if delta < -time.Minute || delta > time.Minute {
+			t.Fatalf("%s: timestamp %v is %v from host clock", label, m.Timestamp, delta)
+		}
+	}
+
+	m, err := sb.Metrics(ctx)
+	if err != nil {
+		t.Fatalf("Metrics: %v", err)
+	}
+	check("point-in-time", m)
+
+	stream, err := sb.MetricsStream(ctx, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("MetricsStream: %v", err)
+	}
+	defer stream.Close()
+	streamed := recvMetricsEventually(t, ctx, stream, 0)
+	check("streamed", streamed)
+
+	all, err := microsandbox.AllSandboxMetrics(ctx)
+	if err != nil {
+		t.Fatalf("AllSandboxMetrics: %v", err)
+	}
+	sample, ok := all[sb.Name()]
+	if !ok {
+		t.Fatalf("AllSandboxMetrics: missing %q", sb.Name())
+	}
+	check("all-sandbox", sample)
 }

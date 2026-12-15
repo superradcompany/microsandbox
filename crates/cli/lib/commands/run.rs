@@ -41,6 +41,11 @@ pub struct RunArgs {
     #[arg(long, conflicts_with = "tty")]
     pub no_stdin: bool,
 
+    /// Stream stdin/stdout bidirectionally without a PTY
+    /// (no echo/CRLF translation — safe for JSON lines).
+    #[arg(long, conflicts_with_all = ["tty", "detach"])]
+    pub stream: bool,
+
     /// Kill the command after this duration (e.g. 30s, 5m, 1h).
     #[arg(long)]
     pub timeout: Option<String>,
@@ -59,6 +64,10 @@ pub struct RunArgs {
     #[arg(last = true)]
     pub command: Vec<String>,
 
+    /// Snapshot source and restore-mode selection.
+    #[command(flatten)]
+    pub snapshot: crate::snapshot_source::SnapshotSourceArgs,
+
     /// Sandbox configuration options.
     #[command(flatten)]
     pub sandbox: SandboxOpts,
@@ -66,8 +75,10 @@ pub struct RunArgs {
 
 /// Parsed per-command execution options for `msb run`.
 struct ExecOpts {
+    inherited_command: bool,
     tty: bool,
     no_stdin: bool,
+    stream: bool,
     timeout: Option<Duration>,
     rlimits: Vec<(RlimitResource, u64, u64)>,
     detach_keys: Option<String>,
@@ -87,8 +98,11 @@ impl ExecOpts {
         };
 
         Ok(Self {
+            // OCI run may prepend a saved entrypoint even with a positional command.
+            inherited_command: args.command.is_empty() || args.sandbox.entrypoint.is_none(),
             tty: args.tty,
             no_stdin: args.no_stdin,
+            stream: args.stream,
             timeout,
             rlimits,
             detach_keys: args.detach_keys.clone(),
@@ -102,6 +116,15 @@ impl ExecOpts {
 
 /// Execute the `msb run` command.
 pub async fn run(args: RunArgs, log_level: Option<microsandbox::LogLevel>) -> anyhow::Result<()> {
+    // Fail fast before creating or starting anything: `--stream` targets a piped
+    // host driver (matching `msb exec --stream`).
+    let stdin_is_terminal = io::stdin().is_terminal();
+    if args.stream && stdin_is_terminal && !args.no_stdin {
+        anyhow::bail!(
+            "`--stream` requires piped stdin or `--no-stdin`; use `--tty` for an interactive terminal session"
+        );
+    }
+
     let is_named = args.sandbox.name.is_some();
     let name = args.sandbox.name.clone().unwrap_or_else(ui::generate_name);
 
@@ -109,7 +132,24 @@ pub async fn run(args: RunArgs, log_level: Option<microsandbox::LogLevel>) -> an
     // or --replace-with-timeout). --replace-with-timeout implies --replace,
     // so either flag opts out of the reuse path.
     let replace_requested = args.sandbox.replace || args.sandbox.replace_with_timeout.is_some();
-    if is_named && !replace_requested && Sandbox::get(&name).await.is_ok() {
+    if is_named && !replace_requested && common::sandbox_record(&name).await.is_ok() {
+        // Preserve image-run reuse (including ignored configuration), but never
+        // discard a canonical snapshot source in favor of an existing sandbox.
+        let configured = sandbox_config::resolve(&args.sandbox.config).ok();
+        if args
+            .snapshot
+            .resolve(
+                configured
+                    .as_ref()
+                    .and_then(|config| config.snapshot_source()),
+                args.image.is_some(),
+            )?
+            .is_some()
+        {
+            anyhow::bail!(
+                "sandbox '{name}' already exists; use --replace to launch from a snapshot"
+            );
+        }
         return run_existing(name, args).await;
     }
 
@@ -129,17 +169,21 @@ async fn run_existing(name: String, args: RunArgs) -> anyhow::Result<()> {
     // Detach mode: ensure running and exit.
     if args.detach {
         warn_detached_command_ignored(&name, &args);
-        sandbox.detach().await;
+        sandbox.detach().await?;
         println!("{name}");
         return Ok(());
     }
 
-    let exec_opts = ExecOpts::parse(&args)?;
-    let interactive =
-        common::use_interactive_tty(io::stdin().is_terminal(), args.no_tty || args.no_stdin);
+    let mut exec_opts = ExecOpts::parse(&args)?;
+    exec_opts.inherited_command = true;
+    let interactive = common::use_interactive_tty(
+        io::stdin().is_terminal(),
+        args.no_tty || args.no_stdin || args.stream,
+    );
 
     let result: anyhow::Result<i32> = async {
-        let (cmd, cmd_args) = common::resolve_command(sandbox.config(), args.command, interactive)?;
+        let (cmd, cmd_args) =
+            common::resolve_command(sandbox.config().await?.runtime(), args.command, interactive)?;
         match cmd {
             Some(cmd) => exec_in_sandbox(&sandbox, &cmd, cmd_args, interactive, &exec_opts).await,
             None => Ok(0),
@@ -161,14 +205,18 @@ async fn run_new(
     mut args: RunArgs,
     log_level: Option<microsandbox::LogLevel>,
 ) -> anyhow::Result<()> {
+    // Parse command-only controls before source preparation or replacement can
+    // stop a destination. An invalid duration/rlimit must not create a guest.
+    let exec_opts = ExecOpts::parse(&args)?;
     let launch_started_at = chrono::Utc::now();
     let resolved = sandbox_config::resolve(&args.sandbox.config)?;
-    let image = resolved.image(args.image.as_deref(), None)?;
-    if matches!(image, sandbox_config::ResolvedImage::Snapshot(_)) {
-        anyhow::bail!("snapshot sources require `msb snap restore SNAPSHOT --name NAME`");
-    }
-    let builder = resolved.apply(Sandbox::builder(&name))?;
-    let builder = image.apply(builder)?;
+    let context = common::selected_context()?;
+    let is_local = context.as_local().is_some();
+    let builder = resolved.apply(context.sandboxes().builder(&name))?;
+    let (builder, display_label) = args
+        .snapshot
+        .apply(&resolved, args.image.as_deref(), builder)
+        .await?;
     if args.sandbox.log_level.is_none()
         && let Some(log_level) = log_level
     {
@@ -200,7 +248,6 @@ async fn run_new(
         builder.create_with_progress()?
     };
 
-    let display_label = image.display();
     let mut display = if args.sandbox.quiet {
         ui::PullProgressDisplay::quiet(&display_label)
     } else {
@@ -212,40 +259,47 @@ async fn run_new(
     }
 
     display.finish();
-    let sandbox = task
-        .await
-        .map_err(|e| anyhow::anyhow!("create task panicked: {e}"))??;
+    let sandbox = match task.await {
+        Ok(Ok(sandbox)) => sandbox,
+        Ok(Err(e)) => {
+            return Err(common::render_create_sandbox_error(
+                is_local,
+                e,
+                &name,
+                is_named,
+                &args.sandbox,
+            ));
+        }
+        Err(e) => return Err(anyhow::anyhow!("create task panicked: {e}")),
+    };
 
     common::display_restore_warnings(&sandbox).await;
 
-    if sandbox.config().resumed_from_full_snapshot() {
-        if !args.command.is_empty() {
-            ui::warn(&format!(
-                "command ignored because snapshot restore resumed its captured workload (use `msb exec {name} -- ...` after restore)"
-            ));
-        }
-        if !args.detach {
-            ui::warn(
-                "full snapshot restore resumes in the background because it has no new foreground command to attach",
-            );
-        }
-        sandbox.detach().await;
-        println!("{name}");
-        return Ok(());
-    }
-
     // Detach mode: just print the name and exit.
     if args.detach {
-        sandbox.detach().await;
+        sandbox.detach().await?;
         println!("{name}");
         return Ok(());
     }
 
-    let exec_opts = ExecOpts::parse(&args)?;
-    let interactive =
-        common::use_interactive_tty(io::stdin().is_terminal(), args.no_tty || args.no_stdin);
+    let interactive = common::use_interactive_tty(
+        io::stdin().is_terminal(),
+        args.no_tty || args.no_stdin || args.stream,
+    );
 
-    if sandbox.config().init_owns_boot_workload() {
+    if sandbox
+        .launch_info()
+        .is_some_and(|info| info.init_owns_boot_workload)
+    {
+        if exec_opts.stream {
+            if let Err(error) = sandbox.stop().await {
+                ui::warn(&format!("failed to stop sandbox: {error}"));
+            }
+            super::finish_stopped_memory_cleanup().await;
+            anyhow::bail!(
+                "`--stream` is not supported for init-owned workloads; start the sandbox and run the command with `msb exec --stream`"
+            );
+        }
         let observe = observe_init_owned_workload(&sandbox, launch_started_at);
         let result = match exec_opts.timeout {
             Some(duration) => match tokio::time::timeout(duration, observe).await {
@@ -264,7 +318,8 @@ async fn run_new(
         return handle_exit(result?);
     }
 
-    let (cmd, cmd_args) = common::resolve_command(sandbox.config(), args.command, interactive)?;
+    let (cmd, cmd_args) =
+        common::resolve_command(sandbox.config().await?.runtime(), args.command, interactive)?;
     let (cmd, cmd_args) = match (cmd, cmd_args) {
         (Some(cmd), args) => (cmd, args),
         (None, _) => {
@@ -351,13 +406,15 @@ async fn exec_in_sandbox(
         let rlimits = opts.rlimits.clone();
         let detach_keys = opts.detach_keys.clone();
         let timeout = opts.timeout;
-        let has_opts = !rlimits.is_empty() || detach_keys.is_some();
+        let has_opts = opts.inherited_command || !rlimits.is_empty() || detach_keys.is_some();
 
         let attach_fut = async {
             if has_opts {
                 Ok(sandbox
                     .attach_with(cmd, |a| {
-                        let mut a = a.args(cmd_args);
+                        let mut a = a
+                            .with_inherited_command(opts.inherited_command)
+                            .args(cmd_args);
                         for (resource, soft, hard) in rlimits {
                             a = a.rlimit_range(resource, soft, hard);
                         }
@@ -385,20 +442,46 @@ async fn exec_in_sandbox(
         let tty = opts.tty;
 
         // `--no-tty` from a terminal keeps ignoring terminal input.
-        if !opts.no_stdin && !io::stdin().is_terminal() {
-            let mut options = ExecOptionsBuilder::default().args(cmd_args).tty(tty);
+        if opts.stream || (!opts.no_stdin && !io::stdin().is_terminal()) {
+            let mut options = ExecOptionsBuilder::default()
+                .with_inherited_command(opts.inherited_command)
+                .args(cmd_args)
+                .tty(tty);
             for (resource, soft, hard) in rlimits {
                 options = options.rlimit_range(resource, soft, hard);
             }
-            return super::exec::run_piped(sandbox, cmd.to_string(), options, timeout, false, tty)
+            if opts.no_stdin {
+                return super::exec::run_stream_no_stdin(
+                    sandbox,
+                    cmd.to_string(),
+                    options,
+                    timeout,
+                    opts.stream,
+                )
                 .await;
+            }
+            return super::exec::run_piped(
+                sandbox,
+                cmd.to_string(),
+                options,
+                timeout,
+                opts.stream,
+                tty,
+            )
+            .await;
         }
 
-        let has_opts = tty || opts.no_stdin || timeout.is_some() || !rlimits.is_empty();
+        let has_opts = opts.inherited_command
+            || tty
+            || opts.no_stdin
+            || timeout.is_some()
+            || !rlimits.is_empty();
         let output: ExecOutput = if has_opts {
             sandbox
                 .exec_with(cmd, |e| {
-                    let mut e = e.args(cmd_args);
+                    let mut e = e
+                        .with_inherited_command(opts.inherited_command)
+                        .args(cmd_args);
                     if opts.no_stdin {
                         e = e.stdin_bytes(Vec::new());
                     }
@@ -662,6 +745,8 @@ mod tests {
             "base.yaml",
             "--resource-conf",
             "second.yaml",
+            "--file",
+            "Sandboxfile",
             "--net-conf",
             "network.yaml",
         ]);
@@ -676,6 +761,7 @@ mod tests {
                 (SandboxConfigKind::Resources, PathBuf::from("first.yaml")),
                 (SandboxConfigKind::Root, PathBuf::from("base.yaml")),
                 (SandboxConfigKind::Resources, PathBuf::from("second.yaml")),
+                (SandboxConfigKind::Root, PathBuf::from("Sandboxfile")),
                 (SandboxConfigKind::Network, PathBuf::from("network.yaml")),
             ]
         );
@@ -689,18 +775,10 @@ mod tests {
     }
 
     #[test]
-    fn existing_reuse_cannot_silently_ignore_a_snapshot_source() {
-        assert!(
-            TestCli::try_parse_from([
-                "msb",
-                "--name",
-                "box",
-                "--detach",
-                "--from-snapshot",
-                "clean"
-            ])
-            .is_err()
-        );
+    fn snapshot_selection_survives_named_detached_parsing() {
+        let args = parse_run_args(&["--name", "box", "--detach", "--from-snapshot", "clean"]);
+        assert!(args.snapshot.resolve(None, false).unwrap().is_some());
+        assert!(args.detach);
     }
 
     #[cfg(feature = "net")]
@@ -761,6 +839,34 @@ mod tests {
             http.sandbox.http_connect_password_env.as_deref(),
             Some("HTTP_CONNECT_PASSWORD")
         );
+
+        let http_stored = parse_run_args(&[
+            "--proxy",
+            "http://127.0.0.1:3128",
+            "--http-connect-username",
+            "sandbox",
+            "--http-connect-password-store",
+            "proxy/http",
+            "alpine",
+        ]);
+        assert_eq!(
+            http_stored.sandbox.http_connect_password_store.as_deref(),
+            Some("proxy/http")
+        );
+
+        let stored = parse_run_args(&[
+            "--proxy",
+            "socks5://127.0.0.1:1080",
+            "--socks5-username",
+            "sandbox",
+            "--socks5-password-store",
+            "proxy/production",
+            "alpine",
+        ]);
+        assert_eq!(
+            stored.sandbox.socks5_password_store.as_deref(),
+            Some("proxy/production")
+        );
     }
 
     #[cfg(feature = "net")]
@@ -769,6 +875,7 @@ mod tests {
         for auth in [
             &["--http-connect-username", "sandbox"][..],
             &["--http-connect-password-env", "HTTP_CONNECT_PASSWORD"][..],
+            &["--http-connect-password-store", "proxy/http"][..],
         ] {
             let argv = ["msb", "--proxy", "http://127.0.0.1:3128"]
                 .into_iter()
@@ -785,6 +892,7 @@ mod tests {
         for auth in [
             &["--socks5-username", "sandbox"][..],
             &["--socks5-password-env", "SOCKS5_PASSWORD"][..],
+            &["--socks5-password-store", "proxy/production"][..],
         ] {
             let argv = ["msb", "--proxy", "socks5://127.0.0.1:1080"]
                 .into_iter()
@@ -796,9 +904,10 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_source_and_discarded_alias_are_rejected() {
+    fn snapshot_source_and_legacy_alias_select_the_same_group() {
         for flag in ["--from-snapshot", "--from-snap"] {
-            assert!(TestCli::try_parse_from(["msb", "--name", "box", flag, "clean"]).is_err());
+            let args = parse_run_args(&["--name", "box", flag, "clean"]);
+            assert_eq!(args.snapshot.sources, ["clean"]);
         }
     }
 
@@ -810,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn external_mount_policy_is_explicit_and_requires_full_restore() {
+    fn external_mount_policy_is_validated_and_requires_a_snapshot_source() {
         for args in [
             vec!["msb", "alpine", "--external-mount-policy", "relaxed"],
             vec![
@@ -820,29 +929,33 @@ mod tests {
                 "--external-mount-policy",
                 "unknown",
             ],
-            vec![
-                "msb",
-                "--from-snapshot",
-                "saved",
-                "--external-mount-policy",
-                "relaxed",
-                "--disk-only",
-            ],
         ] {
             assert!(TestCli::try_parse_from(&args).is_err(), "accepted {args:?}");
         }
+        let args = parse_run_args(&[
+            "--from-snapshot",
+            "saved",
+            "--external-mount-policy",
+            "relaxed",
+            "--disk-only",
+        ]);
+        assert_eq!(
+            args.snapshot.external_mount_policy.as_deref(),
+            Some("relaxed")
+        );
+        assert!(args.snapshot.disk_only);
     }
 
     #[test]
-    fn from_snap_alias_is_hidden_from_help() {
+    fn snapshot_launch_is_visible_in_help() {
         let mut help = Vec::new();
         <TestCli as clap::CommandFactory>::command()
             .write_long_help(&mut help)
             .unwrap();
         let help = String::from_utf8(help).unwrap();
 
-        assert!(!help.contains("--from-snapshot"));
-        assert!(!help.contains("--from-snap "));
+        assert!(help.contains("--from-snapshot"));
+        assert!(help.contains("--from-snap"));
     }
 
     #[test]
@@ -850,5 +963,20 @@ mod tests {
         let args = parse_run_args(&["--name", "box", "--memory", "1G"]);
 
         assert_eq!(ignored_existing_inputs(&args), Some("creation flags"));
+    }
+
+    #[test]
+    fn stream_flag_parses_and_conflicts_with_tty_and_detach() {
+        let args = parse_run_args(&["alpine", "--stream", "--", "omp", "acp"]);
+        assert!(args.stream);
+        assert_eq!(args.command, vec!["omp".to_string(), "acp".to_string()]);
+
+        let no_stdin = parse_run_args(&["alpine", "--stream", "--no-stdin", "--", "echo", "hi"]);
+        assert!(no_stdin.stream);
+        assert!(no_stdin.no_stdin);
+
+        assert!(TestCli::try_parse_from(["msb", "alpine", "--stream", "--tty"]).is_err());
+        assert!(TestCli::try_parse_from(["msb", "alpine", "--stream", "--detach"]).is_err());
+        assert!(TestCli::try_parse_from(["msb", "alpine", "--stream", "-d"]).is_err());
     }
 }

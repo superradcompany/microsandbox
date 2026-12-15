@@ -111,7 +111,7 @@ async def main():
                 )
             sandbox = await Sandbox.create(
                 name,
-                image="mirror.gcr.io/library/alpine:3.21",
+                image="ghcr.io/superradcompany/ci/alpine:3.21",
                 memory=256,
                 max_duration=120,
                 network=network,

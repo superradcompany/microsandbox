@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::domain::{
-    EnvVar, PortProtocol, PublishedPortSpec, SecretSubstitution, SecretViolationAction,
+    EnvVar, PortProtocol, PublishedPortSpec, SecretSubstitution, SecretViolationAction, VolumeMount,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -87,6 +87,18 @@ pub struct SandboxModificationPatch {
     /// `secrets` never means removal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets_remove: Vec<String>,
+
+    /// Volume mounts to add. A mount at a guest path that already has one
+    /// replaces it. Mounts are fixed when the VM boots, so a change needs a
+    /// restart or the next start. Sandbox-owned volumes are created with the
+    /// sandbox and are rejected here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<VolumeMount>,
+
+    /// Guest paths whose mounts are removed. A path with no mount, or with a
+    /// sandbox-owned volume, is a conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts_remove: Vec<String>,
 }
 
 /// Host endpoint identifying a published port independently of its guest destination.
@@ -198,6 +210,13 @@ impl SecretSource {
     /// Creates a host environment-variable source.
     pub fn env(var: impl Into<String>) -> Self {
         Self::Env { var: var.into() }
+    }
+
+    /// Creates a host secret-store source.
+    pub fn store(reference: impl Into<String>) -> Self {
+        Self::Store {
+            reference: reference.into(),
+        }
     }
 }
 
@@ -423,7 +442,8 @@ pub enum ResourceConvergenceState {
     /// The guest and VMM are still converging on the requested state.
     Converging,
 
-    /// Desired, actual, and enforced state match.
+    /// Desired, actual, and enforced state match; for a shrink, the guest has
+    /// released the capacity.
     Applied,
 
     /// The guest refused or failed to cooperate.
@@ -455,6 +475,17 @@ pub struct ResourceResizeStatus {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl ResourceConvergenceState {
+    /// Whether the state can no longer change without a new request.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Applied | Self::GuestRefused | Self::Failed)
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
@@ -467,5 +498,23 @@ impl std::fmt::Debug for SecretModificationPatch {
             .field("placeholder", &self.placeholder)
             .field("allowed_hosts", &self.allowed_hosts)
             .finish()
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convergence_terminality() {
+        assert!(!ResourceConvergenceState::Accepted.is_terminal());
+        assert!(!ResourceConvergenceState::Converging.is_terminal());
+        assert!(ResourceConvergenceState::Applied.is_terminal());
+        assert!(ResourceConvergenceState::GuestRefused.is_terminal());
+        assert!(ResourceConvergenceState::Failed.is_terminal());
     }
 }

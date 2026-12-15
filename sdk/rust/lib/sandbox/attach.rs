@@ -37,6 +37,7 @@ const MAX_TERMINAL_INPUT_BACKLOG: usize = 64 * 1024 * 1024;
 /// editing, Ctrl+C → SIGINT).
 #[derive(Debug, Clone, Default)]
 pub struct AttachOptions {
+    inherited_argv: bool,
     /// Arguments.
     pub(crate) args: Vec<String>,
 
@@ -112,6 +113,12 @@ struct TerminalInput {
 //--------------------------------------------------------------------------------------------------
 
 impl AttachOptionsBuilder {
+    /// Mark a program or arguments resolved from sandbox defaults by a higher-level client.
+    pub fn with_inherited_command(mut self, inherited: bool) -> Self {
+        self.options.inherited_argv = inherited;
+        self
+    }
+
     /// Prepend arguments resolved by a higher-level execution helper.
     pub(crate) fn prepend_args(mut self, args: impl IntoIterator<Item = String>) -> Self {
         self.options.args.splice(0..0, args);
@@ -193,11 +200,29 @@ impl AttachOptionsBuilder {
         self
     }
 
+    /// Append multiple resource limits. An empty iterator leaves the existing
+    /// limits unchanged. See [`rlimit`](Self::rlimit).
+    pub fn rlimits(mut self, limits: impl IntoIterator<Item = Rlimit>) -> Self {
+        self.options.rlimits.extend(limits);
+        self
+    }
+
+    /// Validate accumulated options without consuming the builder.
+    pub(crate) fn validate(&self) -> MicrosandboxResult<()> {
+        super::exec::validate_rlimits(&self.options.rlimits)?;
+        for var in &self.options.env {
+            crate::sandbox::init::validate_env_pair("attach env", &var.key, &var.value)?;
+        }
+        Ok(())
+    }
+
     /// Finalize the options. Called automatically when using the closure form.
     ///
-    /// Returns an error if any rlimit entry has `soft > hard`.
+    /// Returns an error if any rlimit entry has `soft > hard`, or if any env
+    /// entry has an empty key, a key containing `=` or NUL, or a value
+    /// containing NUL. Empty values and values containing `=` are accepted.
     pub fn build(self) -> MicrosandboxResult<AttachOptions> {
-        super::exec::validate_rlimits(&self.options.rlimits)?;
+        self.validate()?;
         Ok(self.options)
     }
 }
@@ -512,7 +537,7 @@ pub(crate) mod agent {
     //! Local attach impl: bridges the host TTY to a PTY exec session in the
     //! named sandbox. Owns the host terminal's raw mode for the duration.
 
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::sync::Arc;
 
     use microsandbox_protocol::{
@@ -525,7 +550,8 @@ pub(crate) mod agent {
         MicrosandboxError, MicrosandboxResult,
         sandbox::{
             AttachOptionsBuilder, SandboxConfig, build_exec_request,
-            open_nonblocking_terminal_input, read_from_fd, terminal_path_for_fd,
+            open_nonblocking_terminal_input, read_from_fd, terminal::TerminalResize,
+            terminal_path_for_fd,
         },
     };
 
@@ -534,15 +560,23 @@ pub(crate) mod agent {
     };
 
     pub(crate) async fn attach(
-        backend: &dyn crate::backend::Backend,
+        backend: &dyn crate::context::Context,
         name: &str,
         config: &SandboxConfig,
         cmd: String,
         opts_builder: AttachOptionsBuilder,
     ) -> MicrosandboxResult<i32> {
-        let opts = opts_builder.build()?;
-
         let client = Arc::new(super::super::fs::agent::connect_agent(backend, name).await?);
+        attach_on_client(client, config, cmd, opts_builder).await
+    }
+
+    pub(crate) async fn attach_on_client(
+        client: Arc<crate::agent::AgentClient>,
+        config: &SandboxConfig,
+        cmd: String,
+        opts_builder: AttachOptionsBuilder,
+    ) -> MicrosandboxResult<i32> {
+        let opts = opts_builder.build()?;
 
         let detach_keys = match &opts.detach_keys {
             Some(spec) => DetachKeys::parse(spec)?,
@@ -565,7 +599,9 @@ pub(crate) mod agent {
         );
 
         let mut protocol = AttachProtocol::new(&client)?;
-        let (id, mut rx) = client.stream(MessageType::ExecRequest, &req).await?;
+        let (id, mut rx) = client
+            .stream_exec(&req, &opts.env, !opts.inherited_argv)
+            .await?;
 
         crossterm::terminal::enable_raw_mode()
             .map_err(|e| crate::MicrosandboxError::Terminal(e.to_string()))?;
@@ -583,9 +619,7 @@ pub(crate) mod agent {
 
         let mut input_buf = vec![0u8; protocol.terminal_read_size()];
         let mut stdout = tokio::io::stdout();
-        let mut sigwinch =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
-                .map_err(|e| crate::MicrosandboxError::Runtime(format!("sigwinch: {e}")))?;
+        let mut resize = TerminalResize::new(stdin_async.get_ref().as_fd(), (cols, rows));
 
         let mut exit_code: i32 = -1;
         let mut match_pos = 0usize;
@@ -680,11 +714,9 @@ pub(crate) mod agent {
                     }
                 }
 
-                _ = sigwinch.recv() => {
-                    if let Ok((new_cols, new_rows)) = crossterm::terminal::size() {
-                        let payload = ExecResize { rows: new_rows, cols: new_cols };
-                        let _ = client.send(id, MessageType::ExecResize, &payload).await;
-                    }
+                (cols, rows) = resize.changed() => {
+                    let payload = ExecResize { rows, cols };
+                    let _ = client.send(id, MessageType::ExecResize, &payload).await;
                 }
             }
         }
@@ -704,8 +736,9 @@ pub(crate) mod agent {
     use std::sync::Arc;
 
     use microsandbox_protocol::{exec::ExecResize, message::MessageType};
+    use tokio::io::{AsyncWriteExt, Stdout};
 
-    use crate::backend::Backend;
+    use crate::context::Context;
     use crate::{
         MicrosandboxError, MicrosandboxResult,
         sandbox::{
@@ -722,15 +755,23 @@ pub(crate) mod agent {
     };
 
     pub(crate) async fn attach(
-        backend: &dyn Backend,
+        backend: &dyn Context,
         name: &str,
         config: &SandboxConfig,
         cmd: String,
         opts_builder: AttachOptionsBuilder,
     ) -> MicrosandboxResult<i32> {
-        let opts = opts_builder.build()?;
-
         let client = Arc::new(super::super::fs::agent::connect_agent(backend, name).await?);
+        attach_on_client(client, config, cmd, opts_builder).await
+    }
+
+    pub(crate) async fn attach_on_client(
+        client: Arc<crate::agent::AgentClient>,
+        config: &SandboxConfig,
+        cmd: String,
+        opts_builder: AttachOptionsBuilder,
+    ) -> MicrosandboxResult<i32> {
+        let opts = opts_builder.build()?;
 
         let detach_keys = match &opts.detach_keys {
             Some(spec) => DetachKeys::parse(spec)?,
@@ -752,10 +793,14 @@ pub(crate) mod agent {
             cols,
         );
         let mut protocol = AttachProtocol::new(&client)?;
-        let (id, mut rx) = client.stream(MessageType::ExecRequest, &req).await?;
+        let (id, mut rx) = client
+            .stream_exec(&req, &opts.env, !opts.inherited_argv)
+            .await?;
 
         let mut terminal_guard = WindowsTerminalGuard::enter()?;
         let mut terminal_events = WindowsTerminalEventPump::spawn_for_guard(&terminal_guard)?;
+        // The console still supplies input and window size when stdout is redirected.
+        let mut redirected_stdout = WindowsTerminalGuard::redirected_stdout();
         let mut exit_code: i32 = -1;
         let mut spawn_failure: Option<microsandbox_protocol::exec::ExecFailed> = None;
         let detach_seq = detach_keys.sequence();
@@ -803,12 +848,13 @@ pub(crate) mod agent {
                         match protocol.handle_message(msg)? {
                             AttachMessage::Ignored => {}
                             AttachMessage::Output(data) => {
-                                terminal_guard.write_output(&data)?;
+                                write_output(&mut terminal_guard, &mut redirected_stdout, &data).await?;
                                 output_written |= protocol.output_written(data.len())?;
                             }
                             AttachMessage::StdinError(message) => {
                                 if terminal_input.close() {
-                                    terminal_guard.write_output(format!("\r\nGuest stdin closed: {message}\r\n").as_bytes())?;
+                                    let notice = format!("\r\nGuest stdin closed: {message}\r\n");
+                                    write_output(&mut terminal_guard, &mut redirected_stdout, notice.as_bytes()).await?;
                                 }
                             }
                             AttachMessage::Exited(code) => {
@@ -832,6 +878,9 @@ pub(crate) mod agent {
                         };
                     }
 
+                    if let Some(stdout) = &mut redirected_stdout {
+                        stdout.flush().await?;
+                    }
                     if output_written && !should_break {
                         protocol.acknowledge_output(&client, id).await?;
                     }
@@ -848,9 +897,24 @@ pub(crate) mod agent {
             return Err(MicrosandboxError::ExecFailed(failure));
         }
 
-        terminal_guard.finish_output()?;
+        if redirected_stdout.is_none() {
+            terminal_guard.finish_output()?;
+        }
 
         Ok(exit_code)
+    }
+
+    async fn write_output(
+        terminal: &mut WindowsTerminalGuard,
+        redirected_stdout: &mut Option<Stdout>,
+        data: &[u8],
+    ) -> MicrosandboxResult<()> {
+        if let Some(stdout) = redirected_stdout {
+            stdout.write_all(data).await?;
+        } else {
+            terminal.write_output(data)?;
+        }
+        Ok(())
     }
 }
 
@@ -866,6 +930,41 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::sandbox::exec::RlimitResource;
+
+    #[test]
+    fn rlimits_appends_in_order_and_build_rejects_inverted_range() {
+        let options = AttachOptionsBuilder::default()
+            .rlimits([
+                Rlimit {
+                    resource: RlimitResource::Nofile,
+                    soft: 64,
+                    hard: 128,
+                },
+                Rlimit {
+                    resource: RlimitResource::Core,
+                    soft: 0,
+                    hard: 0,
+                },
+            ])
+            .build()
+            .unwrap();
+
+        assert_eq!(options.rlimits.len(), 2);
+        assert_eq!(options.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(options.rlimits[0].soft, 64);
+        assert_eq!(options.rlimits[0].hard, 128);
+        assert_eq!(options.rlimits[1].resource, RlimitResource::Core);
+
+        let inverted = AttachOptionsBuilder::default()
+            .rlimits([Rlimit {
+                resource: RlimitResource::Nofile,
+                soft: 9,
+                hard: 8,
+            }])
+            .build();
+        assert!(inverted.is_err());
+    }
 
     #[test]
     fn stderr_output_consumes_guest_credit() {
@@ -1000,6 +1099,48 @@ mod tests {
             keys.sequence(),
             &mut match_pos
         ));
+    }
+
+    #[test]
+    fn test_attach_build_rejects_invalid_env_pairs() {
+        use crate::sandbox::AttachOptionsBuilder;
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("A=B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("A\0B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("K", "a\0b")
+                .build()
+                .is_err()
+        );
+        assert!(
+            AttachOptionsBuilder::default()
+                .envs([("OK", "1"), ("BAD=KEY", "2")])
+                .build()
+                .is_err()
+        );
+        assert!(AttachOptionsBuilder::default().env("K", "").build().is_ok());
+        assert!(
+            AttachOptionsBuilder::default()
+                .env("K", "v=x")
+                .build()
+                .is_ok()
+        );
     }
 
     #[test]

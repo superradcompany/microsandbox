@@ -1,20 +1,25 @@
-use microsandbox::sandbox::{
-    CpuPlacement, DeploymentProfile, NetworkPolicy, Patch, PullPolicy, SandboxBuilder,
-    SecretSource, SecurityProfile, TransparentHugePagePolicy,
-};
-use microsandbox::{LogLevel, RegistryAuth, SnapshotReference};
-use microsandbox_network::dns::Nameserver;
-use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyModule};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
-use crate::snapshot::{PySnapshot, PySnapshotHandle};
+use microsandbox::sandbox::{
+    CpuPlacement, DeploymentProfile, MountBuilder, NetworkPolicy, Patch, PullPolicy,
+    SandboxBuilder, SecretSource, SecurityProfile, TransparentHugePagePolicy, VolumeMount,
+};
+use microsandbox::{LogLevel, MicrosandboxError, RegistryAuth, SnapshotReference};
+use microsandbox_network::dns::Nameserver;
+use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
+use pyo3::prelude::*;
+use pyo3::types::{PyByteArray, PyBytes, PyDelta, PyDict, PyInt, PyList, PyModule};
+
+use crate::snapshot::PySnapshot;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
 
 /// Kwargs accepted by `Sandbox.create` / `Sandbox.create_with_progress`.
-/// `detached` is consumed by the callers in `sandbox.rs`, not here.
+/// Lifecycle mode is retained on the builder for every creation terminal.
 const KNOWN_CREATE_KWARGS: &[&str] = &[
     "image",
     "memory",
@@ -63,20 +68,30 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Shared parsing vocabulary; restore applies its own resource authorization rules.
-pub(crate) trait ResourceBuilder: Sized {
+/// Anything `apply_mount` can add a volume to.
+pub(crate) trait VolumeBuilder: Sized {
     fn volume(
         self,
         guest: impl Into<String>,
-        configure: impl FnOnce(
-            microsandbox::sandbox::MountBuilder,
-        ) -> microsandbox::sandbox::MountBuilder,
+        configure: impl FnOnce(MountBuilder) -> MountBuilder,
     ) -> Self;
+}
+
+/// Shared parsing vocabulary; restore applies its own resource authorization rules.
+pub(crate) trait ResourceBuilder: VolumeBuilder {
     fn port(self, host: u16, guest: u16) -> Self;
     fn port_bind(self, bind: std::net::IpAddr, host: u16, guest: u16) -> Self;
     fn port_udp_bind(self, bind: std::net::IpAddr, host: u16, guest: u16) -> Self;
     fn vsock(self, path: impl AsRef<std::path::Path>, port: u32) -> Self;
     fn vsock_dgram(self, path: impl AsRef<std::path::Path>, port: u32) -> Self;
+}
+
+/// Keep proxy authentication parsing identical for ordinary creation and snapshot spawning.
+trait ProxyDestination: Sized {
+    fn proxy<P: OutboundProxyConfig>(
+        self,
+        configure: impl FnOnce(OutboundProxyBuilder) -> P,
+    ) -> Self;
 }
 
 /// Tuple returned by [`parse_init_kwarg`]: `(cmd, args, env)`.
@@ -94,6 +109,13 @@ struct RootDiskSpec {
     format: Option<microsandbox::sandbox::DiskImageFormat>,
     fstype: Option<String>,
     clone: Option<microsandbox::sandbox::FlatClone>,
+}
+
+/// Collects built mounts for a modification patch.
+#[derive(Default)]
+struct MountPatchBuilder {
+    mounts: Vec<VolumeMount>,
+    error: Option<MicrosandboxError>,
 }
 
 /// Identifies whether port entries came directly from the public kwarg or
@@ -141,6 +163,45 @@ impl RootDiskSpec {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl ProxyDestination for SandboxBuilder {
+    fn proxy<P: OutboundProxyConfig>(
+        self,
+        configure: impl FnOnce(OutboundProxyBuilder) -> P,
+    ) -> Self {
+        SandboxBuilder::proxy(self, configure)
+    }
+}
+
+impl ProxyDestination for microsandbox::sandbox::RestoreBuilder {
+    fn proxy<P: OutboundProxyConfig>(
+        self,
+        configure: impl FnOnce(OutboundProxyBuilder) -> P,
+    ) -> Self {
+        microsandbox::sandbox::RestoreBuilder::proxy(self, configure)
+    }
+}
+
+impl VolumeBuilder for MountPatchBuilder {
+    fn volume(
+        mut self,
+        guest: impl Into<String>,
+        configure: impl FnOnce(MountBuilder) -> MountBuilder,
+    ) -> Self {
+        match configure(MountBuilder::new(guest)).build() {
+            Ok(mount) => self.mounts.push(mount),
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
+
+        self
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions: Python Enums
 //--------------------------------------------------------------------------------------------------
 
@@ -150,7 +211,9 @@ impl RootDiskSpec {
 /// members are also strings, so ordinary string extraction would silently
 /// preserve the legacy raw-string API.
 pub(crate) fn extract_str_enum(value: &Bound<'_, PyAny>, enum_name: &str) -> PyResult<String> {
-    let enum_class = PyModule::import(value.py(), "microsandbox.types")?.getattr(enum_name)?;
+    let enum_class =
+        PyModule::import(value.py(), crate::provider::public_module("types").as_str())?
+            .getattr(enum_name)?;
     if !value.is_instance(&enum_class)? {
         return Err(pyo3::exceptions::PyTypeError::new_err(format!(
             "expected {enum_name}, got {}",
@@ -162,7 +225,8 @@ pub(crate) fn extract_str_enum(value: &Bound<'_, PyAny>, enum_name: &str) -> PyR
 
 /// Construct a public Python `StrEnum` member from a trusted wire value.
 pub(crate) fn str_enum_member(py: Python<'_>, enum_name: &str, value: &str) -> PyResult<Py<PyAny>> {
-    let enum_class = PyModule::import(py, "microsandbox.types")?.getattr(enum_name)?;
+    let enum_class = PyModule::import(py, crate::provider::public_module("types").as_str())?
+        .getattr(enum_name)?;
     Ok(enum_class.call1((value,))?.unbind())
 }
 
@@ -176,9 +240,22 @@ pub(crate) fn restore_builder_from_args(
     name: String,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<microsandbox::sandbox::RestoreBuilder> {
+    restore_builder_with_context(
+        microsandbox::context::configured_context(),
+        snapshot,
+        name,
+        kwargs,
+    )
+}
+
+/// Bind restore before parsing options so deferred progress work cannot change destination.
+pub(crate) fn restore_builder_with_context(
+    context: std::sync::Arc<dyn microsandbox::Context>,
+    snapshot: &Bound<'_, PyAny>,
+    name: String,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<microsandbox::sandbox::RestoreBuilder> {
     let snapshot = if let Ok(value) = snapshot.extract::<PyRef<'_, PySnapshot>>() {
-        value.rust_reference()
-    } else if let Ok(value) = snapshot.extract::<PyRef<'_, PySnapshotHandle>>() {
         value.rust_reference()
     } else if let Ok(value) = snapshot.extract::<String>() {
         SnapshotReference::auto(value)
@@ -188,12 +265,84 @@ pub(crate) fn restore_builder_from_args(
             .and_then(|path| path.extract::<String>())
             .map_err(|_| {
                 pyo3::exceptions::PyTypeError::new_err(
-                    "snapshot must be Snapshot, SnapshotHandle, str, or os.PathLike[str]",
+                    "snapshot must be Snapshot, str, or os.PathLike[str]",
                 )
             })?;
         SnapshotReference::path(path)
     };
-    let mut builder = microsandbox::Sandbox::restore_ref(snapshot).name(name);
+    restore_builder_from_reference(context, snapshot, name, kwargs)
+}
+
+fn parse_pull_policy(value: &Bound<'_, PyAny>) -> PyResult<PullPolicy> {
+    let pp = extract_str_enum(value, "PullPolicy")?;
+    let policy = match pp.as_str() {
+        "always" => PullPolicy::Always,
+        "if-missing" => PullPolicy::IfMissing,
+        "never" => PullPolicy::Never,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "invalid pull_policy: {pp}. Expected: always, if-missing, never"
+            )));
+        }
+    };
+    Ok(policy)
+}
+
+fn apply_outbound_proxy<B: ProxyDestination>(
+    mut builder: B,
+    proxy: &Bound<'_, PyAny>,
+) -> PyResult<B> {
+    let proxy = config_dict(proxy, "OutboundProxy")?;
+    let protocol = extract_required::<String>(&proxy, "protocol")?;
+    let address = extract_required::<String>(&proxy, "address")?;
+    let credentials = parse_proxy_credentials(&proxy)?;
+    builder = match protocol.as_str() {
+        "http_connect" => builder.proxy(move |p| {
+            let proxy = p.http_connect(address);
+            match credentials {
+                Some((username, password)) => proxy.credentials(username, password),
+                None => proxy,
+            }
+        }),
+        "socks4" => {
+            if credentials.is_some() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "credentials are only supported for SOCKS5 and HTTP CONNECT proxies",
+                ));
+            }
+            let user_id = extract_opt::<String>(&proxy, "user_id")?;
+            builder.proxy(move |p| {
+                let proxy = p.socks4(address);
+                match user_id {
+                    Some(user_id) => proxy.user_id(user_id),
+                    None => proxy,
+                }
+            })
+        }
+        "socks5" => builder.proxy(move |p| {
+            let proxy = p.socks5(address);
+            match credentials {
+                Some((username, password)) => proxy.credentials(username, password),
+                None => proxy,
+            }
+        }),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported outbound proxy protocol {protocol:?}"
+            )));
+        }
+    };
+    Ok(builder)
+}
+
+/// Apply destination options without allowing them to replace a receiver-selected source.
+pub(crate) fn restore_builder_from_reference(
+    context: std::sync::Arc<dyn microsandbox::Context>,
+    snapshot: SnapshotReference,
+    name: String,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<microsandbox::sandbox::RestoreBuilder> {
+    let mut builder = context.sandboxes().restore_ref(snapshot).name(name);
     let Some(kwargs) = kwargs else {
         return Ok(builder);
     };
@@ -202,7 +351,18 @@ pub(crate) fn restore_builder_from_args(
         if ![
             "cpus",
             "memory",
+            "max_cpus",
+            "max_memory",
+            "labels",
+            "workdir",
+            "shell",
+            "entrypoint",
+            "cmd",
+            "env",
             "network_policy",
+            "network",
+            "pull_policy",
+            "proxy",
             "max_connections",
             "max_tcp_connections",
             "max_udp_connections",
@@ -210,10 +370,13 @@ pub(crate) fn restore_builder_from_args(
             "security",
             "max_duration",
             "idle_timeout",
+            "guest_clock",
             "cow_memory",
             "forked",
             "disk_only",
             "snapshot_base",
+            "init",
+            "hostname",
             "log_level",
             "user",
             "volumes",
@@ -236,9 +399,72 @@ pub(crate) fn restore_builder_from_args(
     if let Some(cpus) = extract_opt::<u8>(kwargs, "cpus")? {
         builder = builder.cpus(cpus);
     }
-    if let Some(memory) = extract_opt::<u32>(kwargs, "memory")? {
+    if let Some(memory) = extract_memory_mib(kwargs, "memory")? {
         builder = builder.memory(memory);
     }
+    if let Some(max_cpus) = extract_opt::<u8>(kwargs, "max_cpus")? {
+        builder = builder.max_cpus(max_cpus);
+    }
+    if let Some(max_memory) = extract_opt::<u32>(kwargs, "max_memory")? {
+        builder = builder.max_memory(max_memory);
+    }
+    if let Some(value) = extract_opt::<HashMap<String, String>>(kwargs, "labels")? {
+        builder = builder.labels(value);
+    }
+    if let Some(value) = extract_opt::<String>(kwargs, "workdir")? {
+        builder = builder.workdir(value);
+    }
+    if let Some(value) = extract_opt::<String>(kwargs, "shell")? {
+        builder = builder.shell(value);
+    }
+    if let Some(value) = extract_opt::<Vec<String>>(kwargs, "entrypoint")? {
+        builder = builder.entrypoint(value);
+    }
+    if let Some(value) = extract_opt::<Vec<String>>(kwargs, "cmd")? {
+        builder = builder.cmd(value);
+    }
+    if let Some(value) = extract_opt::<HashMap<String, String>>(kwargs, "env")? {
+        builder = builder.envs(value);
+    }
+    if let Some(value) = kwargs.get_item("init")?.filter(|v| !v.is_none()) {
+        let (cmd, args, env) = parse_init_kwarg(&value)?;
+        builder = builder.init_with(cmd, |init| init.args(args).envs(env));
+    }
+    if let Some(hostname) = extract_opt::<String>(kwargs, "hostname")? {
+        builder = builder.hostname(hostname);
+    }
+
+    let network_options = match kwargs.get_item("network")?.filter(|v| !v.is_none()) {
+        Some(value) => config_dict(&value, "RestoreNetwork")?,
+        None => PyDict::new(kwargs.py()),
+    };
+
+    // A setting supplied in both places would have ambiguous precedence.
+    for (flat, scoped, key) in [
+        ("network_policy", "network.policy", "custom_policy"),
+        (
+            "max_connections",
+            "network.max_tcp_connections",
+            "max_tcp_connections",
+        ),
+        (
+            "max_tcp_connections",
+            "network.max_tcp_connections",
+            "max_tcp_connections",
+        ),
+        (
+            "max_udp_connections",
+            "network.max_udp_connections",
+            "max_udp_connections",
+        ),
+    ] {
+        if network_options.contains(key)? && kwargs.get_item(flat)?.is_some_and(|v| !v.is_none()) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{flat} and {scoped} are mutually exclusive"
+            )));
+        }
+    }
+
     if let Some(value) = kwargs.get_item("network_policy")?.filter(|v| !v.is_none()) {
         // Accept only the existing policy value, not a Network config that could alter bootstrap.
         let policy = config_dict(&value, "NetworkPolicy")?;
@@ -247,6 +473,12 @@ pub(crate) fn restore_builder_from_args(
         if let Some(policy) = parse_network_policy(&net)? {
             builder = builder.network_policy(policy);
         }
+    }
+    if let Some(proxy) = kwargs.get_item("proxy")?.filter(|v| !v.is_none()) {
+        builder = apply_outbound_proxy(builder, &proxy)?;
+    }
+    if let Some(value) = kwargs.get_item("pull_policy")?.filter(|v| !v.is_none()) {
+        builder = builder.pull_policy(parse_pull_policy(&value)?);
     }
     let legacy = extract_opt::<usize>(kwargs, "max_connections")?;
     let tcp = extract_opt::<usize>(kwargs, "max_tcp_connections")?;
@@ -274,6 +506,30 @@ pub(crate) fn restore_builder_from_args(
     if let Some(count) = extract_opt::<usize>(kwargs, "max_udp_connections")? {
         builder = builder.max_udp_connections(count);
     }
+
+    if !network_options.is_empty() {
+        let policy = parse_network_policy(&network_options)?;
+        let max_tcp_connections = extract_opt::<usize>(&network_options, "max_tcp_connections")?;
+        let max_udp_connections = extract_opt::<usize>(&network_options, "max_udp_connections")?;
+        let dns_rebind_protection = extract_opt::<bool>(&network_options, "dns_rebind_protection")?;
+
+        builder = builder.network(|mut network| {
+            if let Some(policy) = policy {
+                network = network.policy(policy);
+            }
+            if let Some(count) = max_tcp_connections {
+                network = network.max_tcp_connections(count);
+            }
+            if let Some(count) = max_udp_connections {
+                network = network.max_udp_connections(count);
+            }
+            if let Some(enabled) = dns_rebind_protection {
+                network = network.dns_rebind_protection(enabled);
+            }
+            network
+        });
+    }
+
     if extract_opt::<bool>(kwargs, "disable_network")?.unwrap_or(false) {
         builder = builder.disable_network();
     }
@@ -289,11 +545,22 @@ pub(crate) fn restore_builder_from_args(
             }
         });
     }
-    if let Some(seconds) = lifetime_duration(kwargs, "max_duration")? {
-        builder = builder.max_duration(seconds);
+    if let Some(duration) = lifetime_duration(kwargs, "max_duration")? {
+        builder = builder.max_duration(duration);
     }
-    if let Some(seconds) = lifetime_duration(kwargs, "idle_timeout")? {
-        builder = builder.idle_timeout(seconds);
+    if let Some(duration) = lifetime_duration(kwargs, "idle_timeout")? {
+        builder = builder.idle_timeout(duration);
+    }
+    if let Some(policy) = extract_opt::<String>(kwargs, "guest_clock")? {
+        builder = builder.guest_clock(match policy.as_str() {
+            "sync" => microsandbox::sandbox::GuestClockPolicy::Sync,
+            "off" => microsandbox::sandbox::GuestClockPolicy::Off,
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "guest_clock must be sync or off",
+                ));
+            }
+        });
     }
     let legacy_cow = extract_opt::<bool>(kwargs, "forked")?;
     if legacy_cow.is_some() {
@@ -376,17 +643,57 @@ pub(crate) fn restore_builder_from_args(
 }
 
 /// Keep explicit zero, and reject non-finite or negative durations before native conversion.
-fn lifetime_duration(kwargs: &Bound<'_, PyDict>, name: &str) -> PyResult<Option<u64>> {
-    extract_opt::<f64>(kwargs, name)?
-        .map(|seconds| {
-            if !seconds.is_finite() || seconds < 0.0 || seconds >= u64::MAX as f64 {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "{name} must be finite, non-negative, and fit in seconds"
-                )));
+/// Parse timedelta without converting through floating point, including for multi-day values.
+pub(crate) fn duration_input(
+    value: &Bound<'_, PyAny>,
+    name: &str,
+    whole_seconds: bool,
+) -> PyResult<Duration> {
+    let invalid = || {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "{name} must be finite, non-negative, and fit in {}",
+            if whole_seconds {
+                "seconds"
+            } else {
+                "a duration"
             }
-            // Do not truncate a positive sub-second limit into immediate expiry.
-            Ok(seconds.ceil() as u64)
-        })
+        ))
+    };
+    let fractional = || {
+        pyo3::exceptions::PyValueError::new_err(format!("{name} must be a whole number of seconds"))
+    };
+    let duration = if value.is_instance_of::<PyDelta>() {
+        value.extract::<Duration>().map_err(|_| invalid())?
+    } else if value.is_instance_of::<PyInt>() {
+        Duration::from_secs(value.extract::<u64>().map_err(|_| invalid())?)
+    } else {
+        let seconds = value.extract::<f64>()?;
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(invalid());
+        }
+        // Check before converting: a positive fraction below nanosecond resolution rounds to zero.
+        if whole_seconds && seconds.fract() != 0.0 {
+            return Err(fractional());
+        }
+        Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?
+    };
+    if whole_seconds && duration.subsec_nanos() != 0 {
+        return Err(fractional());
+    }
+    Ok(duration)
+}
+
+pub(crate) fn timeout_input(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Duration>> {
+    value
+        .map(|value| duration_input(value, "timeout", false))
+        .transpose()
+}
+
+fn lifetime_duration(kwargs: &Bound<'_, PyDict>, name: &str) -> PyResult<Option<Duration>> {
+    kwargs
+        .get_item(name)?
+        .filter(|value| !value.is_none())
+        .map(|value| duration_input(&value, name, true))
         .transpose()
 }
 
@@ -400,6 +707,14 @@ fn lifetime_duration(kwargs: &Bound<'_, PyDict>, name: &str) -> PyResult<Option<
 /// (PyO3 dict access needs the GIL), but the config materialization step
 /// is async because of snapshot manifest I/O.
 pub fn sandbox_builder_from_args(
+    name: String,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<SandboxBuilder> {
+    sandbox_builder_with_context(microsandbox::context::configured_context(), name, kwargs)
+}
+
+pub(crate) fn sandbox_builder_with_context(
+    context: std::sync::Arc<dyn microsandbox::Context>,
     name: String,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<SandboxBuilder> {
@@ -419,7 +734,10 @@ pub fn sandbox_builder_from_args(
             "image= is required; use Sandbox.restore() for snapshots",
         ));
     }
-    let mut builder = microsandbox::Sandbox::builder(name);
+    let mut builder = microsandbox::Sandbox::ctx(context.as_ref()).builder(name);
+    if let Some(detached) = kwargs.get_item("detached")? {
+        builder = builder.detached(detached.extract::<bool>()?);
+    }
 
     {
         let image_obj = kwargs.get_item("image")?.unwrap();
@@ -484,13 +802,13 @@ pub fn sandbox_builder_from_args(
         };
     }
 
-    if let Some(memory) = extract_opt::<u32>(kwargs, "memory")? {
+    if let Some(memory) = extract_memory_mib(kwargs, "memory")? {
         builder = builder.memory(memory);
     }
     if let Some(cpus) = extract_opt::<u8>(kwargs, "cpus")? {
         builder = builder.cpus(cpus);
     }
-    if let Some(max_memory) = extract_opt::<u32>(kwargs, "max_memory")? {
+    if let Some(max_memory) = extract_memory_mib(kwargs, "max_memory")? {
         builder = builder.max_memory(max_memory);
     }
     if let Some(max_cpus) = extract_opt::<u8>(kwargs, "max_cpus")? {
@@ -576,19 +894,18 @@ pub fn sandbox_builder_from_args(
     {
         builder = builder.replace();
     }
-    if let Some(timeout) = extract_opt::<f64>(kwargs, "replace_with_timeout")? {
-        let duration = std::time::Duration::try_from_secs_f64(timeout).map_err(|_| {
-            pyo3::exceptions::PyValueError::new_err(
-                "replace_with_timeout must be finite, non-negative, and fit in a duration",
-            )
-        })?;
-        builder = builder.replace_with_timeout(duration);
+    if let Some(value) = kwargs
+        .get_item("replace_with_timeout")?
+        .filter(|value| !value.is_none())
+    {
+        builder =
+            builder.replace_with_timeout(duration_input(&value, "replace_with_timeout", false)?);
     }
-    if let Some(seconds) = lifetime_duration(kwargs, "max_duration")? {
-        builder = builder.max_duration(seconds);
+    if let Some(duration) = lifetime_duration(kwargs, "max_duration")? {
+        builder = builder.max_duration(duration);
     }
-    if let Some(seconds) = lifetime_duration(kwargs, "idle_timeout")? {
-        builder = builder.idle_timeout(seconds);
+    if let Some(duration) = lifetime_duration(kwargs, "idle_timeout")? {
+        builder = builder.idle_timeout(duration);
     }
     if let Some(ephemeral) = extract_opt::<bool>(kwargs, "ephemeral")? {
         builder = builder.ephemeral(ephemeral);
@@ -624,20 +941,8 @@ pub fn sandbox_builder_from_args(
         }
     }
 
-    // Pull policy.
-    if let Some(pp_obj) = kwargs.get_item("pull_policy")?.filter(|v| !v.is_none()) {
-        let pp = extract_str_enum(&pp_obj, "PullPolicy")?;
-        let policy = match pp.as_str() {
-            "always" => PullPolicy::Always,
-            "if-missing" => PullPolicy::IfMissing,
-            "never" => PullPolicy::Never,
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "invalid pull_policy: {pp}. Expected: always, if-missing, never"
-                )));
-            }
-        };
-        builder = builder.pull_policy(policy);
+    if let Some(value) = kwargs.get_item("pull_policy")?.filter(|v| !v.is_none()) {
+        builder = builder.pull_policy(parse_pull_policy(&value)?);
     }
 
     // Log level.
@@ -732,50 +1037,8 @@ pub fn sandbox_builder_from_args(
         builder = builder.intercept_tls();
     }
 
-    // Outbound proxy.
-    if let Some(proxy) = kwargs.get_item("proxy")?
-        && !proxy.is_none()
-    {
-        let proxy = config_dict(&proxy, "OutboundProxy")?;
-        let protocol = extract_required::<String>(&proxy, "protocol")?;
-        let address = extract_required::<String>(&proxy, "address")?;
-        let credentials = parse_proxy_credentials(&proxy)?;
-        builder = match protocol.as_str() {
-            "http_connect" => builder.proxy(move |p| {
-                let proxy = p.http_connect(address);
-                match credentials {
-                    Some((username, password)) => proxy.credentials(username, password),
-                    None => proxy,
-                }
-            }),
-            "socks4" => {
-                if credentials.is_some() {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "credentials are only supported for SOCKS5 and HTTP CONNECT proxies",
-                    ));
-                }
-                let user_id = extract_opt::<String>(&proxy, "user_id")?;
-                builder.proxy(move |p| {
-                    let proxy = p.socks4(address);
-                    match user_id {
-                        Some(user_id) => proxy.user_id(user_id),
-                        None => proxy,
-                    }
-                })
-            }
-            "socks5" => builder.proxy(move |p| {
-                let proxy = p.socks5(address);
-                match credentials {
-                    Some((username, password)) => proxy.credentials(username, password),
-                    None => proxy,
-                }
-            }),
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unsupported outbound proxy protocol {protocol:?}"
-                )));
-            }
-        };
+    if let Some(proxy) = kwargs.get_item("proxy")?.filter(|v| !v.is_none()) {
+        builder = apply_outbound_proxy(builder, &proxy)?;
     }
 
     // Secrets.
@@ -997,6 +1260,90 @@ fn extract_root_disk(image_obj: &Bound<'_, PyAny>) -> PyResult<Option<RootDiskSp
 // Functions: Mount
 //--------------------------------------------------------------------------------------------------
 
+/// Convert the `mounts=` kwarg of `modify()` into mounts, sorted by guest
+/// path for deterministic patch (and plan) ordering. A local backend anchors
+/// relative `bind` and `disk` paths here, before the modification runs in the
+/// background, so a later working-directory change does not retarget them.
+pub(crate) fn parse_mount_patches(
+    mounts: Option<&Bound<'_, PyAny>>,
+    local: bool,
+) -> PyResult<Vec<VolumeMount>> {
+    let Some(mounts) = mounts.filter(|mounts| !mounts.is_none()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut entries = Vec::new();
+    for (guest, config) in require_mapping_dict(mounts, "mounts")?.iter() {
+        let mount = config_dict(&config, "MountConfig")?;
+        let guest = guest.extract::<String>()?;
+        reject_omitted_mount_settings(&guest, &config, &mount)?;
+        if local {
+            anchor_local_host_paths(&mount)?;
+        }
+        entries.push((guest, mount));
+    }
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut builder = MountPatchBuilder::default();
+    for (guest, mount) in entries {
+        reject_named_volume_settings(&guest, &mount)?;
+        builder = apply_mount(builder, guest, &mount)?;
+    }
+
+    match builder.error {
+        Some(error) => Err(crate::error::to_py_err(error)),
+        None => Ok(builder.mounts),
+    }
+}
+
+/// Refuse source and backing settings the serializer skips for the selected mount kind.
+fn reject_omitted_mount_settings(
+    guest: &str,
+    config: &Bound<'_, PyAny>,
+    mount: &Bound<'_, PyDict>,
+) -> PyResult<()> {
+    for field in [
+        "bind",
+        "named",
+        "named_mode",
+        "named_kind",
+        "quota_mib",
+        "size_mib",
+        "disk",
+        "format",
+        "fstype",
+    ] {
+        if !mount.contains(field)? && !config.getattr(field)?.is_none() {
+            let kind = config.getattr("kind")?.extract::<String>()?;
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "mount {guest:?}: {field} is not valid for {kind} mounts"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse named-volume creation settings in `modify()`. Modify never provisions volumes,
+/// and the shared builder drops these settings for existing volumes, so they would be lost.
+fn reject_named_volume_settings(guest: &str, mount: &Bound<'_, PyDict>) -> PyResult<()> {
+    if extract_opt::<String>(mount, "named")?.is_none() {
+        return Ok(());
+    }
+
+    let mode = extract_opt::<String>(mount, "named_mode")?;
+    let kind = extract_opt::<String>(mount, "named_kind")?;
+    let configures = mode.as_deref() == Some("create")
+        || kind.as_deref() == Some("disk")
+        || extract_opt::<u32>(mount, "size_mib")?.is_some()
+        || extract_opt::<u32>(mount, "quota_mib")?.is_some();
+    if configures {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "mount {guest:?}: modify does not create or configure named volumes; create the volume first"
+        )));
+    }
+    Ok(())
+}
+
 /// Copy a fork's `Mapping[str, MountConfig]` into one owned dict per guest path.
 /// A local backend anchors relative `bind` and `disk` paths here, so later changes
 /// to the mapping or the working directory do not affect the fork.
@@ -1012,21 +1359,28 @@ pub(crate) fn prepare_fork_volumes(
         .map(|(guest, mount)| {
             let mount = config_dict(&mount, "MountConfig")?;
             if local {
-                for key in ["bind", "disk"] {
-                    if let Some(path) = extract_opt::<String>(&mount, key)? {
-                        let path = std::path::absolute(path)?;
-                        let path = path.to_str().ok_or_else(|| {
-                            pyo3::exceptions::PyValueError::new_err(format!(
-                                "cannot encode {key} host path as UTF-8"
-                            ))
-                        })?;
-                        mount.set_item(key, path)?;
-                    }
-                }
+                anchor_local_host_paths(&mount)?;
             }
             Ok((guest.extract()?, mount.unbind()))
         })
         .collect()
+}
+
+/// Make a mount config's relative `bind` and `disk` host paths absolute against
+/// the current working directory.
+fn anchor_local_host_paths(mount: &Bound<'_, PyDict>) -> PyResult<()> {
+    for key in ["bind", "disk"] {
+        if let Some(path) = extract_opt::<String>(mount, key)? {
+            let path = std::path::absolute(path)?;
+            let path = path.to_str().ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot encode {key} host path as UTF-8"
+                ))
+            })?;
+            mount.set_item(key, path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Apply the mounts from [`prepare_fork_volumes`] to a fork builder.
@@ -1042,7 +1396,7 @@ pub(crate) fn apply_fork_volumes<B: ResourceBuilder>(
     })
 }
 
-fn apply_mount<B: ResourceBuilder>(
+fn apply_mount<B: VolumeBuilder>(
     builder: B,
     guest_path: String,
     mount: &Bound<'_, PyDict>,
@@ -2115,7 +2469,8 @@ fn reject_unknown_kwargs(kwargs: &Bound<'_, PyDict>) -> PyResult<()> {
 
 /// Return whether `obj` has exactly the named public SDK type.
 pub(crate) fn is_exact_sdk_type(obj: &Bound<'_, PyAny>, type_name: &str) -> PyResult<bool> {
-    let class = PyModule::import(obj.py(), "microsandbox.types")?.getattr(type_name)?;
+    let class = PyModule::import(obj.py(), crate::provider::public_module("types").as_str())?
+        .getattr(type_name)?;
     Ok(obj.get_type().as_any().is(&class))
 }
 
@@ -2160,15 +2515,17 @@ fn parse_proxy_credentials(proxy: &Bound<'_, PyDict>) -> PyResult<Option<(String
 
     let source = require_mapping_dict(&password, "proxy password source")?;
     let kind = extract_required::<String>(&source, "kind")?;
-    if kind != "env" {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unsupported proxy password source {kind:?}; only env is supported"
-        )));
-    }
+    let password = match kind.as_str() {
+        "env" => SecretSource::env(extract_required::<String>(&source, "var")?),
+        "store" => SecretSource::store(extract_required::<String>(&source, "reference")?),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported proxy password source {kind:?}; expected env or store"
+            )));
+        }
+    };
 
-    let var = extract_required::<String>(&source, "var")?;
-
-    Ok(Some((username, SecretSource::env(var))))
+    Ok(Some((username, password)))
 }
 
 /// Serialize one concrete public SDK configuration object.
@@ -2231,7 +2588,7 @@ fn parse_registry_ca_certs(kwargs: &Bound<'_, PyDict>) -> PyResult<Vec<Vec<u8>>>
             certs.push(data.as_bytes().to_vec());
         } else if let Ok(data) = entry.cast::<PyByteArray>() {
             certs.push(data.to_vec());
-        } else if let Ok(path) = entry.extract::<std::path::PathBuf>() {
+        } else if let Ok(path) = entry.extract::<PathBuf>() {
             let data = std::fs::read(&path).map_err(|e| {
                 pyo3::exceptions::PyOSError::new_err(format!(
                     "failed to read registry_ca_certs entry `{}`: {e}",
@@ -2441,6 +2798,49 @@ fn parse_serialized_violation_action(
     parse_violation_action(&s)
 }
 
+/// Integer memory inputs remain MiB. Size values must be exactly representable;
+/// reject fractional MiB and overflow instead of silently rounding or truncating.
+pub(crate) fn memory_mib(value: &Bound<'_, PyAny>) -> PyResult<u32> {
+    if value.is_instance_of::<pyo3::types::PyInt>() {
+        return value.extract();
+    }
+    let size = value
+        .py()
+        .import(crate::provider::public_module("types"))?
+        .getattr("Size")?;
+    if value.is_instance(&size)? {
+        let bytes = value.getattr("bytes")?;
+        if bytes.is_instance_of::<pyo3::types::PyBool>() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "Size.bytes must be an integer",
+            ));
+        }
+        let bytes: u64 = bytes.extract()?;
+        const MIB: u64 = 1024 * 1024;
+        if !bytes.is_multiple_of(MIB) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "memory Size must be a whole number of MiB",
+            ));
+        }
+        u32::try_from(bytes / MIB).map_err(|_| {
+            pyo3::exceptions::PyOverflowError::new_err(
+                "memory Size exceeds the supported MiB range",
+            )
+        })
+    } else {
+        value.extract()
+    }
+}
+
+fn extract_memory_mib(kwargs: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<u32>> {
+    kwargs
+        .get_item(key)?
+        .filter(|value| !value.is_none())
+        .as_ref()
+        .map(memory_mib)
+        .transpose()
+}
+
 fn extract_opt<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
     dict: &Bound<'py, PyDict>,
     key: &str,
@@ -2466,7 +2866,7 @@ fn extract_required<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
 
 macro_rules! resource_builder {
     ($builder:ty) => {
-        impl ResourceBuilder for $builder {
+        impl VolumeBuilder for $builder {
             fn volume(
                 self,
                 guest: impl Into<String>,
@@ -2476,6 +2876,8 @@ macro_rules! resource_builder {
             ) -> Self {
                 self.volume(guest, configure)
             }
+        }
+        impl ResourceBuilder for $builder {
             fn port(self, host: u16, guest: u16) -> Self {
                 self.port(host, guest)
             }
@@ -2514,6 +2916,15 @@ pub(crate) mod tests {
 
     /// Load `microsandbox.types` without importing the native extension.
     fn volumes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+        mount_configs(
+            py,
+            "{'/data': MountConfig(kind=MountKind.DISK, disk='./seed.img')}",
+        )
+    }
+
+    /// Evaluate `mounts`, a Python mapping of guest paths to mount configs, with
+    /// `microsandbox.types` loaded without importing the native extension.
+    fn mount_configs<'py>(py: Python<'py>, mounts: &str) -> PyResult<Bound<'py, PyDict>> {
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/microsandbox");
         let code = format!(
             "import sys, types\n\
@@ -2521,11 +2932,49 @@ pub(crate) mod tests {
              package.__path__ = [{package:?}]\n\
              sys.modules['microsandbox'] = package\n\
              from microsandbox.types import MountConfig, MountKind\n\
-             volumes = {{'/data': MountConfig(kind=MountKind.DISK, disk='./seed.img')}}\n"
+             volumes = {mounts}\n"
         );
         let globals = PyDict::new(py);
         py.run(&CString::new(code)?, Some(&globals), None)?;
         Ok(globals.get_item("volumes")?.unwrap().cast_into()?)
+    }
+
+    /// Parse `mounts`, written as for [`mount_configs`], as the `mounts=` kwarg of `modify()`.
+    fn modify_mounts(mounts: &str, local: bool) -> PyResult<Vec<VolumeMount>> {
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let mounts = mount_configs(py, mounts)?;
+            parse_mount_patches(Some(mounts.as_any()), local)
+        })
+    }
+
+    #[test]
+    fn memory_size_conversion_is_exact_and_checked() {
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let _ = volumes(py).unwrap();
+            let size = py
+                .import("microsandbox.types")
+                .unwrap()
+                .getattr("Size")
+                .unwrap();
+            let gib = size.call_method1("gib", (1,)).unwrap();
+            assert_eq!(memory_mib(&gib).unwrap(), 1024);
+            for invalid in [
+                -1_i64,
+                1,
+                1024 * 1024 + 1,
+                (u32::MAX as i64 + 1) * 1024 * 1024,
+            ] {
+                assert!(memory_mib(&size.call1((invalid,)).unwrap()).is_err());
+            }
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("memory", 512).unwrap();
+            assert_eq!(extract_memory_mib(&kwargs, "memory").unwrap(), Some(512));
+            assert_eq!(extract_memory_mib(&kwargs, "max_memory").unwrap(), None);
+        });
     }
 
     fn disk_of(py: Python<'_>, prepared: &[(String, Py<PyDict>)]) -> String {
@@ -2554,6 +3003,118 @@ pub(crate) mod tests {
             assert_eq!(disk_of(py, &local), anchored.to_string_lossy());
             assert_eq!(disk_of(py, &remote), "./seed.img");
         });
+    }
+
+    #[test]
+    fn mount_configs_parse_into_modify_mounts() {
+        let mounts = modify_mounts(
+            "{\n\
+             '/scratch': MountConfig(kind=MountKind.TMPFS, size_mib=64, noexec=True),\n\
+             '/code': MountConfig(kind=MountKind.BIND, bind='/srv/code', readonly=True,\n\
+             override_uid=1000, override_gid=1000),\n\
+             '/data': MountConfig(kind=MountKind.NAMED, named='shared'),\n\
+             '/disk': MountConfig(kind=MountKind.DISK, disk='/srv/data.qcow2', fstype='ext4'),\n\
+             }",
+            true,
+        )
+        .unwrap();
+
+        let json = serde_json::to_value(&mounts).unwrap();
+        let guests: Vec<_> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["guest"])
+            .collect();
+
+        assert_eq!(guests, ["/code", "/data", "/disk", "/scratch"]);
+        assert_eq!(json[0]["type"], "Bind");
+        assert_eq!(json[0]["host"], "/srv/code");
+        assert_eq!(json[0]["options"]["readonly"], true);
+        assert_eq!(json[0]["options"]["override_uid"], 1000);
+        assert_eq!(json[1]["type"], "Named");
+        assert_eq!(json[1]["name"], "shared");
+        assert_eq!(json[2]["type"], "DiskImage");
+        assert_eq!(json[2]["format"], "Qcow2");
+        assert_eq!(json[2]["fstype"], "ext4");
+        assert_eq!(json[3]["type"], "Tmpfs");
+        assert_eq!(json[3]["size_mib"], 64);
+        assert_eq!(json[3]["options"]["noexec"], true);
+    }
+
+    #[test]
+    fn local_modify_mounts_anchor_relative_host_paths_when_parsed() {
+        let hosts = |local| -> Vec<PathBuf> {
+            let mounts = modify_mounts(
+                "{'/code': MountConfig(kind=MountKind.BIND, bind='code'),\n\
+                 '/disk': MountConfig(kind=MountKind.DISK, disk='data.raw')}",
+                local,
+            )
+            .unwrap();
+
+            mounts
+                .into_iter()
+                .map(|mount| match mount {
+                    VolumeMount::Bind { host, .. } | VolumeMount::DiskImage { host, .. } => host,
+                    _ => panic!("expected a bind or disk mount"),
+                })
+                .collect()
+        };
+        let cwd = std::env::current_dir().unwrap();
+
+        // The modification runs later on a background task; the paths must not depend
+        // on the working directory at that point.
+        assert_eq!(hosts(true), [cwd.join("code"), cwd.join("data.raw")]);
+        // Remote backends resolve host paths on their own side.
+        assert_eq!(
+            hosts(false),
+            [PathBuf::from("code"), PathBuf::from("data.raw")]
+        );
+    }
+
+    #[test]
+    fn modify_mounts_refuse_named_volume_settings() {
+        for setting in ["size_mib=64", "quota_mib=64"] {
+            let mounts =
+                format!("{{'/data': MountConfig(kind=MountKind.NAMED, named='data', {setting})}}");
+
+            let error = modify_mounts(&mounts, true).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("modify does not create or configure named volumes"),
+                "{setting}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn modify_mounts_refuse_options_omitted_by_the_selected_mount_kind() {
+        for (mount, field) in [
+            ("kind=MountKind.TMPFS, quota_mib=64", "quota_mib"),
+            ("kind=MountKind.BIND, bind='/host', size_mib=64", "size_mib"),
+            (
+                "kind=MountKind.DISK, disk='image.raw', bind='/host'",
+                "bind",
+            ),
+        ] {
+            let mounts = format!("{{'/data': MountConfig({mount})}}");
+
+            let error = modify_mounts(&mounts, true).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("mount \"/data\": {field} is not valid")),
+                "{mount}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_dicts_are_not_accepted_as_modify_mounts() {
+        assert!(modify_mounts("{'/scratch': {}}", true).is_err());
     }
 
     #[test]
@@ -2601,16 +3162,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn creation_and_restore_lifetime_validation_rounds_up() {
+    fn creation_and_restore_lifetime_validation_requires_whole_seconds() {
         Python::initialize();
         Python::attach(|py| {
             let kwargs = PyDict::new(py);
             for name in ["max_duration", "idle_timeout"] {
-                for (value, expected) in [(0.0, 0), (0.5, 1), (1.1, 2), (2.0, 2)] {
+                for (value, expected) in [(0.0, 0), (2.0, 2)] {
                     kwargs.set_item(name, value).unwrap();
-                    assert_eq!(lifetime_duration(&kwargs, name).unwrap(), Some(expected));
+                    assert_eq!(
+                        lifetime_duration(&kwargs, name).unwrap(),
+                        Some(Duration::from_secs(expected))
+                    );
                 }
                 for value in [
+                    0.5,
+                    1.1,
+                    f64::MIN_POSITIVE,
                     f64::NAN,
                     f64::INFINITY,
                     f64::NEG_INFINITY,

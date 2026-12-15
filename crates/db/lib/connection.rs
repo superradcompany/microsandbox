@@ -15,7 +15,7 @@ use std::{future::Future, path::Path, time::Duration};
 
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult,
-    QueryResult, Statement, TransactionTrait,
+    QueryResult, SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
 };
 
 use crate::{pool, retry, retry::IsSqliteBusy};
@@ -135,6 +135,10 @@ impl DbWriteConnection {
     /// Single-statement writes don't need this — auto-commit `.exec(db)`
     /// already retries via the `ConnectionTrait` impl below.
     ///
+    /// The transaction is deferred, so it only takes the write lock if it
+    /// issues a write. Use [`Self::transaction_immediate`] for short catalog
+    /// operations that read first and need to write under contention.
+    ///
     /// `f` is invoked once per attempt with a freshly opened transaction.
     /// Return `Ok((txn, value))` to commit, or any `Err` to roll back (the
     /// helper drops the transaction on failure, which sea-orm rolls back).
@@ -151,8 +155,44 @@ impl DbWriteConnection {
         T: Send,
         E: From<DbErr> + IsSqliteBusy,
     {
+        self.transaction_with_options(TransactionOptions::default(), f)
+            .await
+    }
+
+    /// Run an atomic write transaction that takes SQLite's write lock before
+    /// invoking `f`. SQLite honors `busy_timeout` when acquiring the lock at
+    /// `BEGIN IMMEDIATE`, while upgrading a stale read transaction fails
+    /// immediately. Keep filesystem and other external work outside this
+    /// transaction because it blocks all other catalog writers.
+    ///
+    /// The closure and retry contract is the same as [`Self::transaction`].
+    pub async fn transaction_immediate<F, Fut, T, E>(&self, f: F) -> Result<T, E>
+    where
+        F: Fn(DatabaseTransaction) -> Fut,
+        Fut: Future<Output = Result<(DatabaseTransaction, T), E>> + Send,
+        T: Send,
+        E: From<DbErr> + IsSqliteBusy,
+    {
+        let options = TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        };
+        self.transaction_with_options(options, f).await
+    }
+
+    async fn transaction_with_options<F, Fut, T, E>(
+        &self,
+        options: TransactionOptions,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: Fn(DatabaseTransaction) -> Fut,
+        Fut: Future<Output = Result<(DatabaseTransaction, T), E>> + Send,
+        T: Send,
+        E: From<DbErr> + IsSqliteBusy,
+    {
         retry::retry_on_busy(|| async {
-            let txn = self.0.begin().await?;
+            let txn = self.0.begin_with_options(options).await?;
             let (txn, value) = f(txn).await?;
             txn.commit().await?;
             Ok(value)
@@ -241,6 +281,11 @@ impl ConnectionTrait for DbWriteConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -370,5 +415,155 @@ mod tests {
                 crate::pool::PRIVATE_DATABASE_FILE_MODE
             );
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_transaction_that_only_reads_allows_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let deferred = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+        deferred
+            .execute_unprepared("CREATE TABLE contended (value INTEGER)")
+            .await
+            .unwrap();
+        let other = DbWriteConnection::open(&path, TIMEOUT, Duration::from_millis(1))
+            .await
+            .unwrap();
+
+        deferred
+            .transaction(|txn| {
+                let other = other.clone();
+                async move {
+                    txn.query_all_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        "SELECT value FROM contended",
+                    ))
+                    .await?;
+
+                    // Simulate a snapshot lookup that keeps a read transaction open
+                    // while another connection needs to write to the catalog.
+                    other
+                        .inner()
+                        .execute_unprepared("INSERT INTO contended VALUES (1)")
+                        .await
+                        .expect("a read-only transaction should leave the write lock free");
+
+                    Ok::<_, DbErr>((txn, ()))
+                }
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transaction_that_reads_first_can_still_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let writer = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+        writer
+            .execute_unprepared("CREATE TABLE contended (value INTEGER)")
+            .await
+            .unwrap();
+
+        // Another process's writer, which gives up at once instead of waiting.
+        let other = DbWriteConnection::open(&path, TIMEOUT, Duration::from_millis(1))
+            .await
+            .unwrap();
+
+        let attempts = AtomicUsize::new(0);
+        writer
+            .transaction_immediate(|txn| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let other = other.clone();
+
+                async move {
+                    txn.query_all_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        "SELECT value FROM contended",
+                    ))
+                    .await?;
+
+                    // A commit here would leave the transaction on a stale snapshot,
+                    // which SQLite refuses to write from. The lock is already held, so
+                    // the other writer must be refused instead.
+                    let refused = other
+                        .inner()
+                        .execute_unprepared("INSERT INTO contended VALUES (1)")
+                        .await;
+                    assert!(
+                        refused.is_err_and(|error| error.is_sqlite_busy()),
+                        "the other writer should find the write lock held"
+                    );
+
+                    txn.execute_unprepared("INSERT INTO contended VALUES (2)")
+                        .await?;
+
+                    Ok::<_, DbErr>((txn, ()))
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn transaction_that_reads_first_waits_for_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let holder = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+        holder
+            .execute_unprepared("CREATE TABLE contended (value INTEGER)")
+            .await
+            .unwrap();
+        let waiter = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
+            .await
+            .unwrap();
+
+        let held = holder.inner().begin().await.unwrap();
+        held.execute_unprepared("INSERT INTO contended VALUES (1)")
+            .await
+            .unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let waiting = tokio::spawn({
+            let attempts = Arc::clone(&attempts);
+
+            async move {
+                waiter
+                    .transaction_immediate(|txn| {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+
+                        async move {
+                            let rows = txn
+                                .query_all_raw(Statement::from_string(
+                                    DbBackend::Sqlite,
+                                    "SELECT value FROM contended",
+                                ))
+                                .await?;
+                            txn.execute_unprepared("INSERT INTO contended VALUES (2)")
+                                .await?;
+
+                            Ok::<_, DbErr>((txn, rows.len()))
+                        }
+                    })
+                    .await
+            }
+        });
+
+        // Longer than all retry delays together, so only a wait inside SQLite succeeds.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        held.commit().await.unwrap();
+
+        let seen = waiting.await.unwrap().unwrap();
+
+        assert_eq!(seen, 1, "the waiter should read the holder's commit");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

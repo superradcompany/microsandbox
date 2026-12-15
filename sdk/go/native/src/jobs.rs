@@ -9,6 +9,7 @@ use std::sync::{
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use microsandbox::sandbox::exec::Rlimit;
 use microsandbox::sandbox::jobs::{
     Job, JobAttachment, JobError, JobId, JobListBuilder, JobLogOptions, JobLogStream, JobReplay,
 };
@@ -51,7 +52,7 @@ struct Launch {
     #[serde(default)]
     tty: bool,
     #[serde(default)]
-    rlimits: Vec<microsandbox::sandbox::exec::Rlimit>,
+    rlimits: Vec<crate::rlimit::GoRlimit>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -137,6 +138,11 @@ async fn dispatch(sandbox_handle: u64, value: Value) -> Result<Value, FfiError> 
     if op == "start" {
         let sb = get(sandbox_handle)?;
         let launch: Launch = serde_json::from_value(value["options"].clone()).map_err(invalid)?;
+        let rlimits = launch
+            .rlimits
+            .into_iter()
+            .map(Rlimit::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         let input = launch
             .input_base64
             .map(|input| STANDARD.decode(input).map_err(invalid))
@@ -150,12 +156,8 @@ async fn dispatch(sandbox_handle: u64, value: Value) -> Result<Value, FfiError> 
                 if let Some(user) = launch.user {
                     b = b.user(user);
                 }
-                for (key, value) in launch.env {
-                    b = b.env(key, value);
-                }
-                for limit in launch.rlimits {
-                    b = b.rlimit_range(limit.resource, limit.soft, limit.hard);
-                }
+                b = b.envs(launch.env);
+                b = b.rlimits(rlimits);
                 if let Some(ms) = launch.timeout_ms {
                     b = b.timeout(Duration::from_millis(ms));
                 }
@@ -177,7 +179,7 @@ async fn dispatch(sandbox_handle: u64, value: Value) -> Result<Value, FfiError> 
             let live = get(sandbox_handle)?;
             let handle = live
                 .backend()
-                .sandboxes()
+                .sandbox_ops()
                 .get(live.backend().clone(), live.name())
                 .await
                 .map_err(FfiError::from)?;
@@ -189,7 +191,7 @@ async fn dispatch(sandbox_handle: u64, value: Value) -> Result<Value, FfiError> 
             }
             handle
         } else {
-            let sb = microsandbox::Sandbox::get(text(&value, "name")?)
+            let sb = super::sandbox_record(text(&value, "name")?)
                 .await
                 .map_err(FfiError::from)?;
             if sb.id().to_string() != text(&value, "sandbox_id")? {

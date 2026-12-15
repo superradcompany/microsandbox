@@ -20,11 +20,11 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 //--------------------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-pub(super) struct ManagedConfig {
+pub(crate) struct ManagedConfig {
     #[serde(default = "ManagedConfig::default_version")]
     version: u64,
     #[serde(default)]
-    pub(super) overrides: GlobalConfigPatch,
+    pub(crate) overrides: GlobalConfigPatch,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -39,7 +39,7 @@ impl GlobalConfigPatch {
     }
 
     /// Read saved user settings from a specific path, or return an empty patch if it is missing.
-    pub(super) fn load_from(path: &Path) -> MicrosandboxResult<Self> {
+    pub(crate) fn load_from(path: &Path) -> MicrosandboxResult<Self> {
         serde_json::from_value(Self::read_json(path)?).map_err(|error| {
             MicrosandboxError::InvalidConfig(format!(
                 "failed to parse config `{}`: {error}",
@@ -119,7 +119,7 @@ impl GlobalConfigPatch {
 
 impl ManagedConfig {
     /// Internal path injection for tests; production callers use the system path.
-    pub(super) fn load(path: Option<&Path>) -> MicrosandboxResult<Self> {
+    pub(crate) fn load(path: Option<&Path>) -> MicrosandboxResult<Self> {
         let owner_uid = 0;
         // Explicit test paths use the test user's ownership; the system path
         // still requires root. Both paths run the same permission checks.
@@ -209,7 +209,7 @@ impl ManagedConfig {
         Ok(())
     }
 
-    pub(super) fn path() -> MicrosandboxResult<PathBuf> {
+    pub(crate) fn path() -> MicrosandboxResult<PathBuf> {
         #[cfg(target_os = "macos")]
         {
             Ok(PathBuf::from(
@@ -456,7 +456,7 @@ mod tests {
         let saved = GlobalConfigPatch::read_json(&path).unwrap();
         assert!(saved.get("sandbox_defaults").is_none());
         assert!(saved.get("paths").is_none());
-        assert_eq!(saved["profiles"]["keep"]["backend"], "local");
+        assert_eq!(saved["profiles"]["keep"]["kind"], "local");
         assert!(saved["profiles"]["keep"].get("future").is_none());
         assert!(saved["profiles"].get("remove").is_none());
         assert_eq!(saved["registries"]["hosts"]["keep"]["insecure"], true);
@@ -688,7 +688,16 @@ mod tests {
             .unwrap(),
         );
         let value = GlobalConfigPatch::read_json(&path).unwrap();
-        let profiles = value["profiles"].clone();
+        // Legacy files remain readable; saving uses the accepted current spelling.
+        let mut profiles = value["profiles"].clone();
+        for profile in profiles.as_object_mut().unwrap().values_mut() {
+            let profile = profile.as_object_mut().unwrap();
+            let mut kind = profile.remove("backend").unwrap();
+            if kind == "cloud" {
+                kind = "remote".into();
+            }
+            profile.insert("kind".into(), kind);
+        }
         let mut config = GlobalConfigPatch::load_from(&path).unwrap();
         assert_eq!(config.sandbox_defaults.cpus, Some(2));
         config.save_to(&path).unwrap();
@@ -855,8 +864,8 @@ mod tests {
         assert_eq!(cfg.profiles["user"].url, None);
         assert_eq!(cfg.profiles["user"].api_key_ref, None);
         assert!(matches!(
-            cfg.profiles["user"].backend,
-            crate::backend::ProfileBackend::Local
+            cfg.profiles["user"].kind,
+            crate::context::ProfileKind::Local
         ));
     }
 }

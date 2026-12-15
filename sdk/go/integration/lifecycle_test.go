@@ -115,32 +115,21 @@ func TestSandboxPingTouch(t *testing.T) {
 		t.Fatal("SandboxHandle.Touch on stopped sandbox succeeded; want error")
 	}
 
-	refreshed, err := handle.Refresh(ctx)
+	refreshed, err := handle.Info(ctx)
 	if err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
-	if refreshed.Status() != microsandbox.SandboxStatusStopped {
-		t.Fatalf("status after stopped ping/touch = %q, want stopped", refreshed.Status())
+	if refreshed.Status != microsandbox.SandboxStatusStopped {
+		t.Fatalf("status after stopped ping/touch = %q, want stopped", refreshed.Status)
 	}
 }
 
 // TestSandboxModifyDryRun plans a modification against a live sandbox without
 // applying it, on both the live Sandbox and the name-addressed handle.
 func TestSandboxModifyDryRun(t *testing.T) {
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
-	name := "go-sdk-modify-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name, microsandbox.WithImage(goIntegrationImage))
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = sb.Stop(stopCtx)
-		_ = sb.Close()
-		_ = microsandbox.RemoveSandbox(context.Background(), name)
-	})
+	name := sb.Name()
 
 	plan, err := sb.Modify(ctx, microsandbox.ModifyOptions{
 		CPUs:            2,
@@ -273,11 +262,20 @@ func TestSandboxRemove(t *testing.T) {
 		t.Fatalf("RemoveSandbox: %v", err)
 	}
 
-	// Sandbox should no longer be discoverable.
+	// Sandbox should no longer be discoverable via GetSandbox or ListSandboxes.
 	if _, err := microsandbox.GetSandbox(ctx, name); err == nil {
 		t.Errorf("GetSandbox still succeeds after RemoveSandbox")
 	} else if !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
 		t.Errorf("expected ErrSandboxNotFound, got %v", err)
+	}
+	page, err := microsandbox.ListSandboxes(ctx)
+	if err != nil {
+		t.Fatalf("ListSandboxes: %v", err)
+	}
+	for _, h := range page.Sandboxes {
+		if h.Name() == name {
+			t.Errorf("sandbox %q still present in ListSandboxes after RemoveSandbox", name)
+		}
 	}
 }
 
@@ -285,7 +283,7 @@ func TestSandboxRemove(t *testing.T) {
 // this change set. For a sandbox created via CreateSandbox, ownership must
 // be true; the error must be nil.
 func TestOwnsLifecycleSignature(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 
 	owns, err := sb.OwnsLifecycle()
 	if err != nil {
@@ -300,17 +298,14 @@ func TestOwnsLifecycleSignature(t *testing.T) {
 	}
 }
 
-// TestOwnsLifecycleAfterDetach verifies that OwnsLifecycle drops to false
-// once the handle is detached, *if* the handle survives the call. After
-// Detach the sandbox handle is invalidated and the FFI returns false; we
-// only assert that no panic occurs and a value comes back.
+// Detach disarms the original owner without invalidating it; an independent
+// connection never acquires that owner's shutdown authority.
 func TestOwnsLifecycleAfterDetachOrConnect(t *testing.T) {
 	ctx := integrationCtx(t)
 	name := "go-sdk-ownsconn-" + t.Name()
 
 	sb, err := createSandbox(t, ctx, name,
 		microsandbox.WithImage(goIntegrationImage),
-		microsandbox.WithDetached(),
 	)
 	if err != nil {
 		t.Fatalf("CreateSandbox detached: %v", err)
@@ -319,12 +314,24 @@ func TestOwnsLifecycleAfterDetachOrConnect(t *testing.T) {
 		t.Fatalf("Detach: %v", err)
 	}
 
+	if owns, err := sb.OwnsLifecycle(); err != nil || owns {
+		t.Fatalf("ownership after detach: %v, %v", owns, err)
+	}
+	if err := sb.Detach(ctx); err != nil {
+		t.Fatalf("repeated Detach: %v", err)
+	}
+	if _, err := sb.Shell(ctx, "echo usable-after-detach"); err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+
 	// Reattach via Connect — the connect handle does NOT own the lifecycle.
 	h, err := microsandbox.GetSandbox(ctx, name)
 	if err != nil {
 		t.Fatalf("GetSandbox: %v", err)
 	}
-	sb2, err := h.Connect(ctx)
+	sb2 := h
+	err = h.EnsureRunning(ctx)
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -527,7 +534,7 @@ func TestSandboxHandleListsRichMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSandboxes: %v", err)
 	}
-	var found *microsandbox.SandboxHandle
+	var found *microsandbox.Sandbox
 	for _, h := range page.Sandboxes {
 		if h.Name() == name {
 			found = h
@@ -537,13 +544,13 @@ func TestSandboxHandleListsRichMetadata(t *testing.T) {
 	if found == nil {
 		t.Fatalf("sandbox %q missing from ListSandboxes", name)
 	}
-	if found.Status() == "" {
+	if liveSandboxInfo(t, ctx, found).Status == "" {
 		t.Error("Status: empty")
 	}
-	if found.ConfigJSON() == "" {
+	if liveConfigJSON(t, ctx, found) == "" {
 		t.Error("ConfigJSON: empty")
 	}
-	if found.CreatedAt().IsZero() {
+	if liveSandboxInfo(t, ctx, found).CreatedAt.IsZero() {
 		t.Error("CreatedAt: zero — listing should populate timestamps")
 	}
 }
@@ -570,7 +577,7 @@ func TestSandboxHandleStopKill(t *testing.T) {
 	// After stop, kill should be a no-op or error cleanly — just verify it
 	// doesn't panic.
 	_ = h.Kill(ctx)
-	if err := h.Remove(ctx); err != nil {
+	if err := h.Destroy(ctx); err != nil {
 		t.Errorf("SandboxHandle.Remove: %v", err)
 	}
 }
@@ -578,24 +585,29 @@ func TestSandboxHandleStopKill(t *testing.T) {
 // TestSandboxHandleMetricsByName verifies that SandboxHandle.Metrics returns
 // a snapshot for a running sandbox without needing a live handle.
 func TestSandboxHandleMetricsByName(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
-	// Give the metrics sampler a beat to take its first sample.
 	if _, err := sb.Shell(ctx, "true"); err != nil {
 		t.Fatalf("Shell: %v", err)
 	}
-	time.Sleep(1200 * time.Millisecond)
 
 	h, err := microsandbox.GetSandbox(ctx, sb.Name())
 	if err != nil {
 		t.Fatalf("GetSandbox: %v", err)
 	}
-	m, err := h.Metrics(ctx)
-	if err != nil {
-		t.Fatalf("Metrics: %v", err)
-	}
-	if m.Uptime <= 0 {
-		t.Errorf("Uptime: got %v", m.Uptime)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		m, err := h.Metrics(ctx)
+		if err != nil {
+			t.Fatalf("Metrics: %v", err)
+		}
+		if m.Uptime > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Uptime: got %v", m.Uptime)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

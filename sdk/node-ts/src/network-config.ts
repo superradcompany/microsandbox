@@ -74,16 +74,20 @@ export interface SecretSubstitution {
 }
 
 /** Host-side source for secret material. */
-export interface SecretSource {
-  readonly kind: "env";
-  readonly var: string;
-}
+export type SecretSource =
+  | { readonly kind: "env"; readonly var: string }
+  | { readonly kind: "store"; readonly reference: string };
 
 /** Constructors for host-side secret sources. */
 export const SecretSource = {
   /** Resolve the secret from this host environment variable at sandbox start. */
-  env(variable: string): SecretSource {
+  env(variable: string): Extract<SecretSource, { kind: "env" }> {
     return { kind: "env", var: variable };
+  },
+
+  /** Resolve the secret from this host secret-store reference. */
+  store(reference: string): Extract<SecretSource, { kind: "store" }> {
+    return { kind: "store", reference };
   },
 } as const;
 

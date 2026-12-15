@@ -120,11 +120,11 @@ Use an absolute path to keep a location elsewhere. Programmatic SDK paths and en
   "active_profile": "prod",
   "profiles": {
     "prod": {
-      "backend": "cloud",
+      "kind": "remote",
       "api_key_ref": "env:MSB_API_KEY"
     },
     "local": {
-      "backend": "local"
+      "kind": "local"
     }
   }
 }
@@ -157,17 +157,76 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `paths` | [reference](#paths) | Path overrides for binaries and directories |
 | `sandbox_defaults` | [reference](#sandbox_defaults) | Defaults applied to new sandboxes, subject to backend support |
 | `runtime` | [reference](#runtime) | Host runtime performance policy |
+| `supervisor` | [reference](#supervisor) | Local supervisor and Linux jailer settings in `v0.9.0-rc.2` |
 | `registries` | [reference](#registries) | Container registry authentication |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
 | `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
+| `dns` | [reference](#dns) | Host-owned multi-tenant DNS resolvers |
+| `network` | [reference](#network) | Host-owned network settings |
+| `secrets` | [reference](#secrets) | Host-owned secret-store settings |
 | `active_profile` | `null` | Default [backend profile](#profiles) name |
-| `allowed_backends` | `null` | Permitted backends: `["local"]`, `["cloud"]`, or both; `null` allows both and an empty list is invalid |
-| `profiles` | [reference](#profiles) | Named [backend profiles](/operations/backends#profiles) |
+| `allowed_backends` | `null` | Permitted backends: `["local"]`, `["remote"]`, or both; `null` allows both and an empty list is invalid |
+| `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/overview#profiles) |
+
+## `supervisor`
+
+These settings apply to the local backend in Microsandbox `v0.9.0-rc.2`. See [Supervisor](/operations/supervisor).
+
+<Tooltip tip="Configures the local home supervisor and optional Linux host jail; managed cloud uses its own control plane."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `true` | Enable or disable local supervision for newly constructed CLI/SDK backends |
+| `jailer` | `null` | Optional Linux host confinement policy (`linux-jail-v1`). See [`supervisor.jailer`](#supervisor-jailer) |
+
+Set `"supervisor": {"enabled": false}` to disable local supervision for newly constructed CLI/SDK backends. New local sandboxes already default to direct ownership, and disabling supervision causes explicit supervised requests to fail instead of overriding the host policy. The default is `true`.
+
+`MSB_SUPERVISOR_ENABLED=true|false` overrides the user file and programmatic backend defaults. Administrator-managed `supervisor.enabled` takes precedence over the environment. Invalid environment values fail configuration resolution unless a managed value shadows them. This setting does not affect cloud backends or retroactively stop existing supervisors.
+
+Existing supervised sandbox ownership is preserved, and its lifecycle operations require supervision to be re-enabled. Status and safe supervisor shutdown remain available. See [Disable supervision globally](/operations/supervisor#disable-supervision-globally) for the complete behavior and transition guidance.
+
+### `supervisor.jailer`
+
+Configures host prerequisites and resource guardrails for `--isolation-profile linux-jail-v1` on Linux. Omitting this object keeps ordinary supervised mode (`none`) working while refusing `linux-jail-v1` requests. For a complete walkthrough (including `fs-verity`, AppArmor, and `systemd --user`), see the [Jailer guide](/operations/jailer).
+
+<CodeGroup>
+```json JSON
+{
+  "supervisor": {
+    "enabled": true,
+    "jailer": {
+      "cgroup_parent": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/msb-supervisor.service/jails",
+      "bundle_directory": "/home/ubuntu/.microsandbox/verity-bundles",
+      "memory_overhead_mib": 768,
+      "limits": {
+        "runtime_scratch_mib": { "min": 16, "default": 96, "max": 256 },
+        "max_tasks": { "min": 32, "default": 256, "max": 512 },
+        "max_open_files": { "min": 1024, "default": 4096, "max": 8192 }
+      }
+    }
+  }
+}
+```
+</CodeGroup>
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `cgroup_parent` | Yes | Path to an owner-controlled, delegated cgroup v2 directory with `memory` and `pids` enabled in `cgroup.subtree_control` (plus `cpu` if CPU limits are configured, and `io` if disk read caps are configured) |
+| `bundle_directory` | No | Directory on an `fs-verity`-capable filesystem where immutable launcher bundles are stored. Defaults to `{home}/bundles/jailer` |
+| `executable` | No | Explicit path to the matching `msb-jailer` executable (`msb-jail-runtime` must live in the same directory). Defaults to the sibling of `paths.msb` |
+| `memory_overhead_mib` | Yes | Finite host memory allowance (MiB) added above each sandbox's `max_memory_mib` to compute its cgroup `memory.max` |
+| `limits.runtime_scratch_mib` | Yes | `{ min?, default, max }` capacity in MiB for each jailed runtime's private writable `/tmp` mount (floor `1`) |
+| `limits.max_tasks` | Yes | `{ min?, default, max }` limit on processes and threads inside each run's cgroup (`pids.max`, floor `1`) |
+| `limits.max_open_files` | Yes | `{ min?, default, max }` per-process `RLIMIT_NOFILE` limit (floor `1024`; `max` cannot exceed the supervisor process's inherited `RLIMIT_NOFILE`, so set `LimitNOFILE=65536` in systemd) |
+| `limits.cpu_quota_millicores` | No | Optional `{ min?, default, max }` host CPU quota in thousandths of a CPU (`1000` = 1 core). Requires `cpu` in `cgroup.subtree_control` |
+| `limits.cpu_weight` | No | Optional `{ min?, default, max }` relative cgroup v2 CPU weight (`1..=10000`). Requires `cpu` in `cgroup.subtree_control` |
+| `limits.disk_read_bytes_per_sec` | No | Optional `{ min?, default?, max }` cgroup v2 disk read bandwidth cap in bytes/sec. Requires `io` in `cgroup.subtree_control` |
+| `limits.disk_read_iops` | No | Optional `{ min?, default?, max }` cgroup v2 disk read IOPS cap. Requires `io` in `cgroup.subtree_control` |
 
 ## `deployment_profile`
 
-<Tooltip tip="Local runtime placement only; microsandbox cloud applies its platform deployment profile."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Local runtime placement only; managed cloud applies its platform deployment profile."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 Set `deployment_profile` when the local host must enforce one deployment policy for every sandbox:
 
@@ -179,24 +238,24 @@ Set `deployment_profile` when the local host must enforce one deployment policy 
 ```
 </CodeGroup>
 
-`single-tenant` preserves the network configuration requested by each sandbox. `multi-tenant` applies the host-runtime isolation floor for shared infrastructure. The configured value is authoritative on create and restart, so a per-sandbox CLI or SDK option cannot weaken or replace it. A [programmatic backend override](/sdk/rust/configuration#deployment_profile) takes precedence over the user file. When the field is absent or `null`, each sandbox selects its own profile and defaults to `single-tenant`.
+`single-tenant` preserves the network configuration requested by each sandbox. `multi-tenant` applies the host-runtime isolation floor for shared infrastructure. This setting applies on create and restart. Per-sandbox CLI or SDK options cannot weaken or replace it. A [programmatic backend override](/sdk/rust/configuration#deployment_profile) takes precedence over the user file. When the field is absent or `null`, each sandbox selects its own profile and defaults to `single-tenant`.
 
 The parser also accepts the internal wire spellings `single_tenant` and `multi_tenant` for compatibility, but the kebab-case values above are canonical in this human-edited file.
 
 ## `database`
 
-<Tooltip tip="Configures the local runtime database; microsandbox cloud stores state in the control plane."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Configures the local runtime database; managed cloud stores state in the control plane."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `url` | `null` | Database URL. Uses SQLite under `home` when null |
-| `max_connections` | `5` | Maximum connection pool size |
+| `max_connections` | `5` | Maximum size of the database read pool. Must be at least `1`. |
 | `connect_timeout_secs` | `30` | Timeout when acquiring a database connection from the pool |
-| `busy_timeout_secs` | `30` | SQLite busy timeout before a contended write surfaces as an error |
+| `busy_timeout_secs` | `5` | How long SQLite waits for a write lock before returning an error |
 
 ## `paths`
 
-<Tooltip tip="Configures files used by the local runtime; these paths do not apply to microsandbox cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Configures files used by the local runtime; these paths do not apply to managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 All path fields are optional. Runtime pairs resolve from environment overrides, SDK-provided paths, explicit configuration, then the install under `home`. Other unset paths resolve relative to `home`; runtime resolution does not search `PATH` or debug build directories.
 
@@ -230,7 +289,7 @@ The timeout applies to host-side SSH sessions created by `msb ssh`, `msb ssh ser
 
 <Accordion title="SSH precedence and configuration lifetime">
 
-Explicit CLI or SDK options override the user-configured value; a managed timeout takes precedence over both. The setting is resolved when a client or server endpoint is prepared using the backend's retained configuration, so file changes do not alter existing connections. Programmatic local backends can [override the persisted timeout](/sdk/rust/configuration#ssh_inactivity_timeout_secs).
+Explicit CLI or SDK options override the user-configured value; a managed timeout takes precedence over both. The setting is resolved when a client or server endpoint is prepared using the backend's saved settings, so file changes do not alter existing connections. Programmatic local backends can [override the persisted timeout](/sdk/rust/configuration#ssh_inactivity_timeout_secs).
 
 </Accordion>
 
@@ -319,16 +378,33 @@ User OCI defaults apply to local creation. Managed root-disk settings also apply
 
 `root_disk` and `upper_size_mib` are mutually exclusive. For a portable flat default, use `clone: "auto"`; it attempts a native reflink and safely falls back to a sparse copy. Use `clone: "reflink"` only when failure is preferable to copying on a host filesystem without reflink support.
 
-When the root-disk default is flat, plain `msb pull IMAGE` also prepares the reusable flat artifact. An explicit `msb pull IMAGE --materialize layered|flat|all` always wins.
+When the root-disk default is flat, both `msb pull IMAGE` and `msb load` prepare a reusable flat root. Pass `--materialize layered|flat|all` to either command to override the configured layout.
 
 ## `runtime`
 
-<Tooltip tip="Host runtime placement and block-device writeback settings do not apply to microsandbox cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Host runtime placement and block-device writeback settings do not apply to managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 | Field | Default | Description |
 |-------|---------|-------------|
+| `strict_host_files` | `false` | Reject symlinks when the SDK opens sandbox log files and disk-image locks. Enabled automatically on Unix when `deployment_profile` is `"multi-tenant"`. Paths beneath `home` are anchored at `home` so OS symlinks above `home` (such as `/var` on macOS) remain valid. Unix only. |
+| `patches` | `{ "stage": false, ... }` | Host-copy patch staging and resource-limit policy. Enabled automatically on Unix when `deployment_profile` is `"multi-tenant"`. When `stage` is `true`, host-copy patches are staged before applying the batch, rejecting special files and any symlink in a copy source path (including parent directories such as `/tmp`, `/var`, and `/etc` on macOS). Limits default to `max_bytes: 67108864` (64 MiB), `max_entries: 4096`, `max_depth: 32`, and `max_concurrent_batches: 2` per backend; set any limit to `null` to disable that cap independently. Unix only; Linux (kernel 5.6+ with `/proc`) pins inodes with `O_PATH` before opening, whereas macOS lacks `O_PATH` so a concurrent rename can briefly open a swapped special file with `O_NONBLOCK` before rejecting it. |
 | `block_writeback` | `{ "mode": "auto" }` | Buffered host writeback containment and live pressure sharing on Linux. Pool pressure never rejects sandbox creation; unconfigured `auto` is a no-op on other hosts. |
 | `placement_profiles` | `{}` | Host-owned named CPU and NUMA placement profiles selectable by sandboxes |
+
+### `runtime.strict_host_files`
+
+When enabled, the SDK refuses to follow a symlink anywhere in these host paths, and the paths cannot contain `..`. Existing symlinked paths keep working while it is off. Setting it on a non-Unix host fails backend construction.
+
+- Reads of a sandbox's `exec.log`, `runtime.log`, and `kernel.log`, including rotated `exec.log` and `runtime.log` files.
+- The lock opened at launch on each disk-image root filesystem, writable OCI root disk, disk-image mount, and disk volume.
+
+<Accordion title="Coverage limits and older releases">
+
+The setting applies only to those opens. The runtime opens each disk image again by path when the VM starts and follows symlinks, so a path changed after the lock is taken is not detected. Boot-error records, directory mounts, and other host files are read without it.
+
+Releases without this setting ignore it. They also drop unknown fields when they save `config.json`, for example while updating registry credentials, which turns the setting off for every release. A [managed](/enterprise/managed-configuration) value is never rewritten this way, though older releases still do not enforce it.
+
+</Accordion>
 
 ### `runtime.placement_profiles`
 
@@ -431,7 +507,7 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 | `username` | Yes | Registry username |
 | `store` | No | Credential store. Only `"keyring"` is supported (macOS Keychain, Windows Credential Manager, Linux Secret Service) |
 | `password_env` | No | Environment variable containing the password or token |
-| `secret_name` | No | Filename under `{home}/secrets/registries/` containing the password or token |
+| `secret_name` | No | Single owner-private filename (no path separators or symlinks, mode `0600` on Unix) under `{home}/secrets/registries/` containing the password or token |
 
 <Note>
   Exactly one of `store`, `password_env`, or `secret_name` must be set per entry. Setting none or more than one is an error.
@@ -455,7 +531,7 @@ For local pulls without managed `auth`, microsandbox resolves credentials in thi
 
 ## `metrics`
 
-<Tooltip tip="SDK metrics methods and msb metrics are local-only. On microsandbox cloud, use the dashboard or REST API."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="SDK metrics methods and msb metrics are local-only. On managed cloud, use the dashboard or REST API."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 | Field | Default | Description |
 |-------|---------|-------------|
@@ -466,6 +542,9 @@ For local pulls without managed `auth`, microsandbox resolves credentials in thi
 | Field | Default | Description |
 |-------|---------|-------------|
 | `max_filesystem_state_mib` | `4` | Largest virtio-fs backend state, in MiB, that one filesystem device can carry through a full snapshot. Valid values are `1` through `4095`. |
+| `copy_files` | `false` | Give files that new snapshots, restored sandboxes, and branched sandboxes keep their own inodes instead of hardlinks. Enabled automatically when `deployment_profile` is `"multi-tenant"`. Copies preserve sparse extents and may use reflinks. Files copied instead of hardlinked by this setting are owner-only on Linux and macOS. |
+
+With `copy_files` enabled, the files a new artifact or sandbox keeps do not share inodes with their source. This can increase storage use and copy time. Temporary handoff files for a live branch stay hardlinked to the source sandbox until the branch is created. The default keeps hardlink optimizations. It does not change snapshot formats or eager memory restore, and it does not remove hardlinks already present in existing artifacts.
 
 This limit applies per filesystem device during capture, verification, export, import, restore, and live forks.
 
@@ -475,19 +554,91 @@ When reading snapshots, allow enough space for each device's saved state. The re
 
 Before raising it, consider memory use, especially when restoring imported snapshots. Raise it only for snapshots you trust.
 
-## `profiles`
+## `dns`
 
-Named backend profiles keyed by profile name; `active_profile` selects the default. How profiles participate in local or cloud selection, including the full precedence order, is documented in [Local or cloud](/operations/backends).
+<Tooltip tip="Local runtime placement only; microsandbox cloud applies its own DNS settings."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+Multi-tenant sandboxes use the operator's `dns.nameservers` list. Set a nonempty list of resolver IP addresses, queried on port 53.
+
+```json
+{
+  "deployment_profile": "multi-tenant",
+  "dns": {
+    "nameservers": ["9.9.9.9", "149.112.112.112"]
+  }
+}
+```
+
+Choose resolvers that cannot answer private infrastructure names. An omitted or null list uses `1.1.1.1` and `1.0.0.1` on supporting runtimes. An explicit list requires runtime support. Older runtimes use host DNS when the list is omitted.
+
+Single-tenant sandboxes use their existing per-sandbox DNS configuration and overlay precedence. The operator's list applies only in multi-tenant mode.
+
+Restart multi-tenant sandboxes after changing the list.
+
+## `network`
+
+<Tooltip tip="Local runtime networking policy; microsandbox cloud applies its own host network settings."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+By default, guest-facing TCP relays send short segments without waiting for an ACK of earlier data when the TCP window permits, avoiding delayed-ACK stalls. To re-enable Nagle batching for new sandbox starts, set `network.tcp.nagle` in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+<CodeGroup>
+```json JSON
+{
+  "network": {
+    "tcp": {
+      "nagle": true
+    }
+  }
+}
+```
+</CodeGroup>
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `backend` | required | `local` or `cloud` |
-| `api_key_ref` | none | Credential reference; required for `cloud` profiles |
-| `url` | `https://api.microsandbox.dev` | Cloud endpoint override for development, self-hosted, or on-prem control planes |
+| `tcp.nagle` | `null` (`false`) | Enable Nagle batching on guest-facing TCP relays for outbound replies and locally published TCP ports. Requires a runtime that supports `tcp_nagle` when set to `true`. |
+
+Restart running sandboxes after changing this setting so new networks pick it up.
+
+## `secrets`
+
+<Tooltip tip="Applies to local host secret storage and CLI secret commands. Cloud sandbox secrets are managed by the cloud service."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+By default, microsandbox stores host secrets in the OS credential store (`keyring`). On headless Linux or CI hosts without a keyring daemon, configure the owner-private file backend in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+<CodeGroup>
+```json JSON
+{
+  "secrets": {
+    "store": "file"
+  }
+}
+```
+</CodeGroup>
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `store` | `null` (`"keyring"`) | Default host secret-store backend: `"keyring"` (OS credential store) or `"file"` (owner-private unencrypted files under `<home>/secrets/` with `0700` directories, `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal) |
+
+Precedence from highest to lowest: `managed.json` overrides, `MSB_SECRET_STORE` environment variable, programmatic backend overrides, `config.json`, and the built-in `keyring` default. Unknown values fail closed.
+
+Inspect the active store and where it came from with `msb secret status` or `msb doctor`. See [Secret commands](/cli/secret-commands) for managing and migrating stored secrets.
+
+## `profiles`
+
+Save local or remote connections by name. `active_profile` selects the CLI connection; SDK code loads profiles explicitly. See [remote connections](/cloud/overview) for examples and CLI precedence.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `kind` | required | `local` or `remote`; readers also accept legacy `backend` and `cloud` |
+| `api_key_ref` | none | Credential reference; required for `remote` profiles |
+| `url` | `https://api.microsandbox.dev` | URL of another compatible remote API |
 
 Supported credential references for `api_key_ref`:
 
 | Prefix | Description |
 |--------|-------------|
 | `env:<VAR_NAME>` | Read the API key from an environment variable |
+| `keyring:<service>:<name>` | Read the API key from the OS credential store. `msb secret set <name>` uses service `dev.microsandbox.secret` |
 | `inline:<API_KEY>` | Store the API key directly in `config.json`; use only for development or CI |
+
+Credential references are resolved when a context is constructed. After rotating a stored key, construct a new SDK context; each CLI invocation resolves the current value. See [secret commands](/cli/secret-commands) for setup.
