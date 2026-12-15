@@ -27,6 +27,14 @@ func TestFsHandleReadAtClosed(t *testing.T) {
 	}
 }
 
+func TestFsHandleWriteAtRejectsAppendHandle(t *testing.T) {
+	h := FsHandle{inner: new(ffi.FsHandleHandle), append: true}
+	err := h.WriteAt(context.Background(), 0, []byte("x"))
+	if !IsKind(err, ErrUnsupportedOperation) {
+		t.Fatalf("WriteAt on append handle = %v, want ErrUnsupportedOperation", err)
+	}
+}
+
 func TestFsHandleWriteAtClosed(t *testing.T) {
 	// Keep a live inner handle so the closed flag, not the nil check, is what
 	// rejects the operation.
