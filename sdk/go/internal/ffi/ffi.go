@@ -5036,19 +5036,17 @@ func (s *Sandbox) FsReadStream(ctx context.Context, path string) (*FsReadStreamH
 	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_fs_read_stream(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
-	})
+	}, abandonFsReadStreamOpen(s.lib(), "fs_read_stream"))
 	if err != nil {
 		return nil, err
 	}
-	var resp struct {
-		StreamHandle uint64 `json:"stream_handle"`
+	handle, err := decodeFsStreamHandle(out, "fs_read_stream")
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal([]byte(out), &resp); err != nil {
-		return nil, fmt.Errorf("parse fs_read_stream: %w", err)
-	}
-	return &FsReadStreamHandle{library: s.lib(), handle: C.uint64_t(resp.StreamHandle)}, nil
+	return &FsReadStreamHandle{library: s.lib(), handle: handle}, nil
 }
 
 // FsWriteStreamHandle is an open write stream to a guest file.
@@ -5090,19 +5088,17 @@ func (s *Sandbox) FsWriteStream(ctx context.Context, path string) (*FsWriteStrea
 	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+	out, err := s.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_fs_write_stream(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
-	})
+	}, abandonFsWriteStreamOpen(s.lib(), "fs_write_stream"))
 	if err != nil {
 		return nil, err
 	}
-	var resp struct {
-		StreamHandle uint64 `json:"stream_handle"`
+	handle, err := decodeFsStreamHandle(out, "fs_write_stream")
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal([]byte(out), &resp); err != nil {
-		return nil, fmt.Errorf("parse fs_write_stream: %w", err)
-	}
-	return &FsWriteStreamHandle{library: s.lib(), handle: C.uint64_t(resp.StreamHandle)}, nil
+	return &FsWriteStreamHandle{library: s.lib(), handle: handle}, nil
 }
 
 // =============================================================================
@@ -5229,6 +5225,47 @@ func cStringPath(op, path string) (*C.char, error) {
 		}
 	}
 	return C.CString(path), nil
+}
+
+// closeAbandonedFsStream releases a stream published by a stream open whose
+// result could not reach the caller after cancellation. The stream registry
+// keeps its guest file and sandbox run alive until the id is released.
+// Malformed output publishes nothing, so it is ignored.
+func closeAbandonedFsStream(out, op string, release func(uint64)) {
+	stream, err := decodeFsStreamHandle(out, op)
+	if err != nil {
+		return
+	}
+	release(uint64(stream))
+}
+
+// abandonedStreamCloseTimeout bounds finalising a write stream whose open
+// result was abandoned after cancellation. The native close removes the
+// registry entry before waiting, so this only bounds the guest confirmation.
+const abandonedStreamCloseTimeout = 10 * time.Second
+
+// abandonFsReadStreamOpen returns the cleanup callback for a cancelled read
+// stream open. Releasing the id closes the guest file and drops its retained
+// sandbox run.
+func abandonFsReadStreamOpen(library *Library, op string) func(string) {
+	return func(out string) {
+		closeAbandonedFsStream(out, op, func(stream uint64) {
+			_ = (&FsReadStreamHandle{library: library, handle: C.uint64_t(stream)}).Close()
+		})
+	}
+}
+
+// abandonFsWriteStreamOpen finalises a write stream published by an open whose
+// result could not reach the caller. The caller's context is already cancelled,
+// so a bounded fresh context finalises or releases the stream instead.
+func abandonFsWriteStreamOpen(library *Library, op string) func(string) {
+	return func(out string) {
+		closeAbandonedFsStream(out, op, func(stream uint64) {
+			ctx, cancel := context.WithTimeout(context.Background(), abandonedStreamCloseTimeout)
+			defer cancel()
+			_ = (&FsWriteStreamHandle{library: library, handle: C.uint64_t(stream)}).Close(ctx)
+		})
+	}
 }
 
 // abandonFsOpen returns the cleanup callback for a cancelled open. The Rust
@@ -5401,9 +5438,9 @@ func (h *FsHandleHandle) ReadStreamAt(ctx context.Context, offset uint64, length
 		return nil, err
 	}
 	hasLen, lenValue := lengthArgs(length)
-	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+	out, err := h.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_fs_handle_read_stream(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, buf, bufLen)
-	})
+	}, abandonFsReadStreamOpen(h.lib(), "fs_handle_read_stream"))
 	if err != nil {
 		return nil, err
 	}
@@ -5425,9 +5462,9 @@ func (h *FsHandleHandle) WriteStreamAt(ctx context.Context, offset uint64, lengt
 		return nil, err
 	}
 	hasLen, lenValue := lengthArgs(length)
-	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+	out, err := h.lib().callBufWithAbandonedResult(ctx, defaultBufSize, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_fs_handle_write_stream(h.lib().table, cancelID, h.handle, C.uint64_t(offset), lenValue, hasLen, buf, bufLen)
-	})
+	}, abandonFsWriteStreamOpen(h.lib(), "fs_handle_write_stream"))
 	if err != nil {
 		return nil, err
 	}

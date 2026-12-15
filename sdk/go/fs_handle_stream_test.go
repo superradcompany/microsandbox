@@ -2,6 +2,7 @@ package microsandbox
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -61,6 +62,47 @@ func TestFsWriteStreamZeroBoundRejectsAnyData(t *testing.T) {
 	}
 	if err := stream.WriteCtx(context.Background(), []byte("x")); !IsKind(err, ErrInvalidArgument) {
 		t.Fatalf("WriteCtx on zero-bound stream = %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestFsWriteStreamRefusesWritesAfterUncertainResult(t *testing.T) {
+	remaining := uint64(4)
+	stream := FsWriteStream{remaining: &remaining, writeUncertain: true}
+	if err := stream.WriteCtx(context.Background(), []byte("x")); !IsKind(err, ErrFilesystem) {
+		t.Fatalf("WriteCtx on uncertain stream = %v, want ErrFilesystem", err)
+	}
+	if remaining != 4 {
+		t.Fatalf("remaining = %d, want 4 untouched", remaining)
+	}
+}
+
+func TestFsWriteStreamMarksOnlyBoundedStreamsUncertain(t *testing.T) {
+	bounded := uint64(1)
+	boundedStream := FsWriteStream{remaining: &bounded}
+	boundedStream.markWriteUncertain()
+	if !boundedStream.writeUncertain {
+		t.Fatal("bounded stream did not become uncertain")
+	}
+
+	unbounded := FsWriteStream{}
+	unbounded.markWriteUncertain()
+	if unbounded.writeUncertain {
+		t.Fatal("unbounded stream became uncertain")
+	}
+}
+
+func TestFsWriteStreamRejectsCancelledContextBeforeDispatch(t *testing.T) {
+	remaining := uint64(1)
+	stream := FsWriteStream{remaining: &remaining}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := stream.WriteCtx(ctx, []byte("x"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteCtx with cancelled context = %v, want context.Canceled", err)
+	}
+	if remaining != 1 || stream.writeUncertain {
+		t.Fatalf("remaining = %d, uncertain = %v; a cancelled dispatch must not move the bound", remaining, stream.writeUncertain)
 	}
 }
 
