@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::context::{CloudCreateSandboxResponse, SandboxRemoteState};
 #[cfg(feature = "local")]
 use crate::db::entity::sandbox as sandbox_entity;
+use crate::logs::EventStreamScope;
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     context::{
@@ -488,7 +489,7 @@ impl SandboxRecord {
             .await
     }
 
-    /// Subscribe to structured network policy events recorded by this local sandbox.
+    /// Subscribe to structured events recorded by this sandbox.
     ///
     /// Enable recording when creating the sandbox. A stopped sandbox can replay
     /// retained events, and a following stream receives events as they are logged.
@@ -496,7 +497,16 @@ impl SandboxRecord {
         &self,
         opts: &crate::logs::EventStreamOptions,
     ) -> MicrosandboxResult<crate::logs::EventStream> {
-        self.open_event_stream(opts, None).await
+        self.backend
+            .sandbox_ops()
+            .event_stream(
+                EventStreamScope::Identified {
+                    name: &self.name,
+                    identity: &self.identity(),
+                },
+                opts,
+            )
+            .await
     }
 
     /// Open a network event stream that shares the registry's filesystem watcher.
@@ -506,22 +516,17 @@ impl SandboxRecord {
         opts: &crate::logs::EventStreamOptions,
         registry: &crate::logs::LogRegistry,
     ) -> MicrosandboxResult<crate::logs::EventStream> {
-        self.open_event_stream(opts, Some(registry)).await
-    }
-
-    async fn open_event_stream(
-        &self,
-        opts: &crate::logs::EventStreamOptions,
-        registry: Option<&crate::logs::LogRegistry>,
-    ) -> MicrosandboxResult<crate::logs::EventStream> {
-        let id = match &self.inner {
-            #[cfg(feature = "local")]
-            SandboxRecordInner::Local(state) => Some(state.db_id),
-            _ => None,
-        };
-        self.backend
-            .sandbox_event_stream(&self.name, id, opts, registry)
-            .await
+        #[cfg(all(unix, feature = "local"))]
+        if let (Some(local), SandboxRecordInner::Local(state)) =
+            (self.backend.as_local(), &self.inner)
+        {
+            return local
+                .event_stream(&self.name, Some(state.db_id), opts, Some(registry))
+                .await;
+        }
+        #[cfg(not(all(unix, feature = "local")))]
+        let _ = registry;
+        self.event_stream(opts).await
     }
 
     /// Replay a filtered log snapshot, then follow new entries.

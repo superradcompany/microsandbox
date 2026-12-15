@@ -2,7 +2,7 @@
 
 use super::{Sandbox, SandboxConfigInspection, SandboxId, SandboxStatus};
 use crate::MicrosandboxResult;
-use crate::logs::{EventStream, EventStreamOptions};
+use crate::logs::{EventStream, EventStreamOptions, EventStreamScope};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -42,17 +42,21 @@ pub struct SandboxInfo {
 //--------------------------------------------------------------------------------------------------
 
 impl Sandbox {
-    /// Subscribe to structured events recorded by this local sandbox.
+    /// Subscribe to structured events recorded by this sandbox.
     ///
     /// Enable recording when creating the sandbox. A stopped sandbox can replay
     /// retained events, and a following stream receives events as they are logged.
+    /// Backends without recorded events return [`crate::MicrosandboxError::Unsupported`].
     pub async fn event_stream(&self, opts: &EventStreamOptions) -> MicrosandboxResult<EventStream> {
-        let id = match self.identity {
-            crate::context::sandbox::SandboxIdentity::Local(id) => Some(id),
-            _ => None,
-        };
         self.backend
-            .sandbox_event_stream(&self.name, id, opts, None)
+            .sandbox_ops()
+            .event_stream(
+                EventStreamScope::Identified {
+                    name: &self.name,
+                    identity: &self.identity,
+                },
+                opts,
+            )
             .await
     }
 

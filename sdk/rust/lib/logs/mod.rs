@@ -60,6 +60,8 @@
 
 mod cursor;
 mod event;
+#[cfg(all(unix, feature = "local"))]
+mod event_all;
 mod event_cursor;
 #[cfg(all(unix, feature = "local"))]
 mod event_journal;
@@ -72,8 +74,8 @@ mod watch;
 
 pub use cursor::{LogCursor, LogCursorParseError};
 pub use event::{
-    EventCategory, EventStream, EventStreamOptions, EventStreamStart, NetworkDetails,
-    NetworkEventDetails, NetworkEventKind, NetworkEventOutcome, NetworkEventRecord,
+    EventCategory, EventStream, EventStreamOptions, EventStreamScope, EventStreamStart,
+    NetworkDetails, NetworkEventDetails, NetworkEventKind, NetworkEventOutcome, NetworkEventRecord,
     NetworkEventSecret, SandboxEvent, SandboxEventData,
 };
 pub use event_cursor::{EventCursor, EventCursorParseError};

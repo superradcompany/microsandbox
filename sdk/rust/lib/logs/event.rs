@@ -17,6 +17,8 @@ use microsandbox_db::entity::sandbox as sandbox_entity;
 use microsandbox_runtime::policy_journal::Journal;
 #[cfg(all(unix, feature = "local"))]
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+#[cfg(all(unix, feature = "local"))]
+use tokio::time::Instant;
 
 pub use microsandbox_types::network_event::{
     NetworkEventKind, NetworkEventOutcome, NetworkEventRecord, NetworkEventSecret,
@@ -25,6 +27,7 @@ pub use microsandbox_types::network_event::{
 #[cfg(all(unix, feature = "local"))]
 use microsandbox_types::network_event::{RECORD_PREFIX, VERSION};
 
+use super::EventCursor;
 #[cfg(all(unix, feature = "local"))]
 use super::LogStreamStart;
 #[cfg(all(unix, feature = "local"))]
@@ -33,12 +36,11 @@ use super::event_cursor::{CombinedEventAnchor, CombinedEventCursor};
 use super::event_journal::JournalReplay;
 #[cfg(all(unix, feature = "local"))]
 use super::stream::SourceItem;
-use super::{EventCursor, LogRegistry};
 #[cfg(all(unix, feature = "local"))]
-use super::{LogEngine, LogFileConfig, LogFileFormat, LogSource, SandboxLogger};
-use crate::context::Context;
+use super::{LogEngine, LogFileConfig, LogFileFormat, LogRegistry, LogSource, SandboxLogger};
 #[cfg(all(unix, feature = "local"))]
 use crate::context::LocalContext;
+use crate::context::SandboxIdentity;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -99,6 +101,23 @@ pub enum EventStreamStart {
     Since(DateTime<Utc>),
     /// Resume after a previously delivered event.
     From(EventCursor),
+}
+
+/// Sandbox selection for a backend event stream.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum EventStreamScope<'a> {
+    /// Read events by name, including retained events after deletion.
+    Named(&'a str),
+    /// Read events for the specific sandbox held by an SDK handle.
+    Identified {
+        /// Sandbox name.
+        name: &'a str,
+        /// Provider identity that survives name reuse.
+        identity: &'a SandboxIdentity,
+    },
+    /// Read events across sandboxes in the selected backend.
+    All,
 }
 
 /// A structured event and its capture position.
@@ -275,27 +294,6 @@ impl SandboxEvent {
     }
 }
 
-impl dyn Context {
-    pub(crate) async fn sandbox_event_stream(
-        &self,
-        name: &str,
-        sandbox_id: Option<i32>,
-        opts: &EventStreamOptions,
-        registry: Option<&LogRegistry>,
-    ) -> MicrosandboxResult<EventStream> {
-        #[cfg(all(unix, feature = "local"))]
-        if let Some(local) = self.as_local() {
-            return local.event_stream(name, sandbox_id, opts, registry).await;
-        }
-        #[cfg(not(all(unix, feature = "local")))]
-        let _ = (name, sandbox_id, opts, registry);
-
-        Err(MicrosandboxError::local_only(
-            crate::Operation::SandboxEventStream,
-        ))
-    }
-}
-
 #[cfg(all(unix, feature = "local"))]
 impl LocalContext {
     pub(crate) async fn event_stream(
@@ -343,33 +341,12 @@ impl LocalContext {
         combine_sources(journal, logger, opts, initial, registry).await
     }
 
-    /// Open event replay by retained name, or across all journals in this local home.
-    #[doc(hidden)]
-    pub async fn retained_event_stream(
-        &self,
-        name: Option<&str>,
-        opts: &EventStreamOptions,
-    ) -> MicrosandboxResult<EventStream> {
-        if let Some(name) = name {
-            return self.event_stream(name, None, opts, None).await;
-        }
-
-        let journal = JournalReplay::open(self.config().home(), None, None, opts).await?;
-        Ok(journal.into_stream())
-    }
-
     /// Replay each sandbox's retained journal and runtime logs together.
-    #[doc(hidden)]
-    pub async fn replay_all_events(
+    pub(super) async fn replay_all_events(
         &self,
         names: Vec<String>,
         opts: &EventStreamOptions,
     ) -> MicrosandboxResult<EventStream> {
-        if opts.follow || matches!(opts.start, EventStreamStart::From(_)) {
-            return Err(MicrosandboxError::InvalidConfig(
-                "all-sandbox replay requires a beginning or time-based start".into(),
-            ));
-        }
         let home = self.config().home();
         let journal_home = home.clone();
         let runs = tokio::task::spawn_blocking(move || match Journal::open(&journal_home)? {
@@ -413,19 +390,40 @@ impl LocalContext {
         ))
     }
 
-    /// Read older policy log records during node-wide CLI discovery.
-    #[doc(hidden)]
-    pub async fn runtime_event_stream(
+    /// Read older policy log records during node-wide event discovery.
+    pub(super) async fn runtime_event_stream(
         &self,
         name: &str,
         opts: &EventStreamOptions,
-        registry: Option<&LogRegistry>,
+        registry: &LogRegistry,
+        deadline: Option<Instant>,
     ) -> MicrosandboxResult<EventStream> {
         crate::sandbox::validate_sandbox_name(name)?;
 
         let source = SandboxLogger::for_local(self, name)
-            .policy_records(opts, registry, false)
+            .policy_records(opts, Some(registry), false)
             .await?;
+        if let Some(deadline) = deadline {
+            // Drain the backlog before applying the live-follow deadline.
+            return Ok(Box::pin(stream::unfold(
+                (source, false),
+                move |(mut source, mut caught_up)| async move {
+                    loop {
+                        let item = if caught_up {
+                            tokio::time::timeout_at(deadline, source.next())
+                                .await
+                                .ok()?
+                        } else {
+                            source.next().await
+                        };
+                        match item? {
+                            SourceItem::Entry(event) => return Some((event, (source, caught_up))),
+                            SourceItem::CaughtUp => caught_up = true,
+                        }
+                    }
+                },
+            )));
+        }
         Ok(Box::pin(
             source.filter_map(|item| std::future::ready(item.into_entry())),
         ))
