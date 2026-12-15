@@ -133,6 +133,22 @@ func TestSandboxRlimitsConnectOrCreateRejectedBeforeMarker(t *testing.T) {
 	}
 }
 
+func TestFsHandlesRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&Sandbox{}).FsOpenFile(context.Background(), "/tmp/x", FsOpenOptions{})
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := (&Sandbox{}).FsOpenDir(context.Background(), "/tmp/x")
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).Stat(context.Background())
+		return err
+	}())
+}
+
 // The positive side: a current native library exposes all three markers.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	path := os.Getenv("MSB_CURRENT_SURFACE_NATIVE")
@@ -162,6 +178,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireSandboxRlimits(); err != nil {
 		t.Errorf("sandbox rlimit marker missing: %v", err)
+	}
+	if err := library.requireFsHandles(); err != nil {
+		t.Errorf("fs handles marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")

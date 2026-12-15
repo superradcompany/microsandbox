@@ -199,6 +199,11 @@ typedef char *(*msb_fs_copy_fn)(uint64_t cancel_id, uint64_t handle, const char 
 typedef char *(*msb_fs_rename_fn)(uint64_t cancel_id, uint64_t handle, const char *src, const char *dst, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_exists_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 
+typedef char *(*msb_fs_open_file_fn)(uint64_t cancel_id, uint64_t handle, const char *path, const char *opts_json, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_open_dir_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_close_fn)(uint64_t fs_handle, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_handle_stat_fn)(uint64_t cancel_id, uint64_t fs_handle, uint8_t *buf, size_t buf_len);
+
 typedef char *(*msb_sandbox_metrics_stream_fn)(uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_metrics_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_metrics_close_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -412,6 +417,10 @@ struct msb_library {
     msb_fs_copy_fn ptr_msb_fs_copy;
     msb_fs_rename_fn ptr_msb_fs_rename;
     msb_fs_exists_fn ptr_msb_fs_exists;
+    msb_fs_open_file_fn ptr_msb_fs_open_file;
+    msb_fs_open_dir_fn ptr_msb_fs_open_dir;
+    msb_fs_handle_close_fn ptr_msb_fs_handle_close;
+    msb_fs_handle_stat_fn ptr_msb_fs_handle_stat;
     msb_sandbox_metrics_stream_fn ptr_msb_sandbox_metrics_stream;
     msb_metrics_recv_fn ptr_msb_metrics_recv;
     msb_metrics_close_fn ptr_msb_metrics_close;
@@ -712,6 +721,10 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_fs_copy);
 	RESOLVE(msb_fs_rename);
 	RESOLVE(msb_fs_exists);
+	RESOLVE_OPTIONAL(msb_fs_open_file);
+	RESOLVE_OPTIONAL(msb_fs_open_dir);
+	RESOLVE_OPTIONAL(msb_fs_handle_close);
+	RESOLVE_OPTIONAL(msb_fs_handle_stat);
 	RESOLVE(msb_sandbox_metrics_stream);
 	RESOLVE(msb_metrics_recv);
 	RESOLVE(msb_metrics_close);
@@ -1219,6 +1232,21 @@ char * provider_call_msb_fs_exists(msb_library *library, uint64_t cancel_id, uin
 	return library->ptr_msb_fs_exists ? library->ptr_msb_fs_exists(cancel_id, handle, path, buf, buf_len) : NULL;
 }
 char * call_msb_fs_exists(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) { return provider_call_msb_fs_exists(&default_library, cancel_id, handle, path, buf, buf_len); }
+bool provider_has_fs_handles(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_fs_handles") != NULL;
+}
+char * provider_call_msb_fs_open_file(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, const char *opts_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_open_file ? library->ptr_msb_fs_open_file(cancel_id, handle, path, opts_json, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_open_dir(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_open_dir ? library->ptr_msb_fs_open_dir(cancel_id, handle, path, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_close(msb_library *library, uint64_t fs_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_close ? library->ptr_msb_fs_handle_close(fs_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_fs_handle_stat(msb_library *library, uint64_t cancel_id, uint64_t fs_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_fs_handle_stat ? library->ptr_msb_fs_handle_stat(cancel_id, fs_handle, buf, buf_len) : NULL;
+}
 char * provider_call_msb_sandbox_metrics_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, uint64_t interval_ms, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_metrics_stream ? library->ptr_msb_sandbox_metrics_stream(cancel_id, handle, interval_ms, buf, buf_len) : NULL;
 }
@@ -4697,6 +4725,28 @@ func (library *Library) fsListOwned(ctx context.Context, handle uint64, path *C.
 	return library.takeRustBytes(ptr, size), nil
 }
 
+// callOwned runs one owned-response native call: Rust allocates an
+// exact-size buffer, and Go copies it and releases the allocation. callRaw
+// waits for the native call to finish on cancellation before the output
+// slots are freed. The invoke closure receives the cancel id and the two
+// output slots owned by this call.
+func (library *Library) callOwned(ctx context.Context, invoke func(cancelID C.uint64_t, out **C.uint8_t, length *C.size_t) *C.char) ([]byte, error) {
+	out, length, cleanup := library.allocRustBytesOut()
+	defer cleanup()
+	defer library.freeRustBytes(out, length)
+
+	if err := library.callRaw(ctx, func(cancelID C.uint64_t) *C.char {
+		return invoke(cancelID, out, length)
+	}); err != nil {
+		return nil, err
+	}
+
+	// Move ownership before copying, so a panicking copy cannot free the allocation twice.
+	ptr, size := *out, *length
+	*out, *length = nil, 0
+	return library.takeRustBytes(ptr, size), nil
+}
+
 // FsStat returns metadata for a file or directory.
 func (s *Sandbox) FsStat(ctx context.Context, path string) (*FsStat, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
@@ -4997,6 +5047,159 @@ func (s *Sandbox) FsWriteStream(ctx context.Context, path string) (*FsWriteStrea
 		return nil, fmt.Errorf("parse fs_write_stream: %w", err)
 	}
 	return &FsWriteStreamHandle{library: s.lib(), handle: C.uint64_t(resp.StreamHandle)}, nil
+}
+
+// =============================================================================
+// Filesystem handles — FsHandleHandle
+// =============================================================================
+
+// FsOpenOptions is the JSON payload accepted by msb_fs_open_file. The
+// snake_case keys match the protocol's FsOpenOptions; the public SDK maps its
+// PascalCase fields onto this shape before crossing the FFI boundary.
+type FsOpenOptions struct {
+	Read      bool    `json:"read"`
+	Write     bool    `json:"write"`
+	Append    bool    `json:"append"`
+	Create    bool    `json:"create"`
+	Truncate  bool    `json:"truncate"`
+	CreateNew bool    `json:"create_new"`
+	Mode      *uint32 `json:"mode,omitempty"`
+	User      *string `json:"user,omitempty"`
+}
+
+// FsHandleHandle is an opaque handle to a Rust-side open guest file or
+// directory. The Rust handle retains the run that opened it, so the handle
+// stays usable after Sandbox.Close. Release it with Close.
+type FsHandleHandle struct {
+	library *Library
+
+	handle C.uint64_t
+}
+
+// requireFsHandles refuses owned filesystem handles on a native library that
+// predates the capability marker, before any registry or guest access.
+func (library *Library) requireFsHandles() error {
+	if !bool(C.provider_has_fs_handles(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "owned filesystem handles require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// decodeFsHandle decodes an open response {"handle":u64}. The Rust registry
+// allocates ids from 1, so a zero handle is rejected as invalid.
+func decodeFsHandle(out, op string) (C.uint64_t, error) {
+	var resp struct {
+		Handle uint64 `json:"handle"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return 0, fmt.Errorf("parse %s: %w", op, err)
+	}
+	if resp.Handle == 0 {
+		return 0, fmt.Errorf("%s returned an invalid handle", op)
+	}
+	return C.uint64_t(resp.Handle), nil
+}
+
+// FsOpenFile opens a guest file and registers an owned Rust-side handle.
+// Local, SDK-owned sandboxes only: the core rejects other backends with an
+// unsupported-operation error.
+func (s *Sandbox) FsOpenFile(ctx context.Context, path string, opts FsOpenOptions) (*FsHandleHandle, error) {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := s.lib().requireFsHandles(); err != nil {
+		return nil, err
+	}
+	optsJSON, err := json.Marshal(opts)
+	if err != nil {
+		return nil, fmt.Errorf("marshal fs open options: %w", err)
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	cOpts := C.CString(string(optsJSON))
+	defer C.free(unsafe.Pointer(cOpts))
+
+	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_open_file(s.lib().table, cancelID, s.h(), cPath, cOpts, buf, bufLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsHandle(out, "fs_open_file")
+	if err != nil {
+		return nil, err
+	}
+	return &FsHandleHandle{library: s.lib(), handle: handle}, nil
+}
+
+// FsOpenDir opens a guest directory and registers an owned Rust-side handle.
+// Local, SDK-owned sandboxes only: the core rejects other backends with an
+// unsupported-operation error.
+func (s *Sandbox) FsOpenDir(ctx context.Context, path string) (*FsHandleHandle, error) {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := s.lib().requireFsHandles(); err != nil {
+		return nil, err
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+
+	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_open_dir(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	handle, err := decodeFsHandle(out, "fs_open_dir")
+	if err != nil {
+		return nil, err
+	}
+	return &FsHandleHandle{library: s.lib(), handle: handle}, nil
+}
+
+// Close releases the Rust-side handle. Synchronous and not cancellable: the
+// registry entry is removed even when the guest close fails, so the id is
+// invalid afterwards either way.
+func (h *FsHandleHandle) Close() error {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	buf := make([]byte, defaultBufSize)
+	return h.lib().errorFromPtr(C.provider_call_msb_fs_handle_close(
+		h.lib().table, h.handle, (*C.uint8_t)(unsafe.Pointer(&buf[0])), C.size_t(len(buf))))
+}
+
+// Stat returns metadata for the open entry, in the same shape as FsStat.
+// The handle stays registered.
+func (h *FsHandleHandle) Stat(ctx context.Context) (*FsStat, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := h.lib().requireFsHandles(); err != nil {
+		return nil, err
+	}
+	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		return C.provider_call_msb_fs_handle_stat(h.lib().table, cancelID, h.handle, buf, bufLen)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var stat FsStat
+	if err := json.Unmarshal([]byte(out), &stat); err != nil {
+		return nil, fmt.Errorf("parse fs_handle_stat: %w", err)
+	}
+	return &stat, nil
+}
+
+func (receiver *FsHandleHandle) lib() *Library {
+	if receiver.library != nil {
+		return receiver.library
+	}
+	return defaultLibrary()
 }
 
 // =============================================================================
