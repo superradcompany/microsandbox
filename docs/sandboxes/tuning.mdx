@@ -1,12 +1,12 @@
 ---
 title: Live Modify
-description: Resize a running sandbox and update its configuration without replacing it
+description: Update resources and configuration on an existing sandbox
 icon: "pen-to-square"
 ---
 
 <Tooltip tip="On our managed cloud, modify changes secrets only: a value, allowed hosts and removal can apply live; other secret changes need the next-start policy."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
-Use `modify` to resize a local sandbox, update its metadata, rotate secrets, or change defaults for future commands. On our managed cloud, `modify` changes secrets. Use the dashboard to [change cloud sandbox resources](#change-cloud-sandbox-resources).
+Use `modify` to resize a local sandbox, update its metadata and defaults for future commands, rotate secrets, and update network access rules and settings while it runs. For settings that need a restart, choose whether to apply them now or save them for the next start. On our managed cloud, `modify` changes secrets. Use the dashboard to [change cloud sandbox resources](#change-cloud-sandbox-resources).
 
 <span id="what-can-modify-change" />
 
@@ -22,10 +22,10 @@ When a change takes effect depends on the setting:
 | Labels | Live | Host-side metadata; guest processes do not change |
 | Existing secret material or removal | Live | Adding a secret or changing its placeholder needs a restart |
 | Environment and workdir | Live, for new commands | Running processes, PID 1 and its services, and the startup command keep their values |
+| Network policy, published ports, DNS, HTTP, TLS, limits, and proxy | Live (when supported) or restart / next start | Interface settings, rate limits, TCP accept queue size, and enabling or disabling networking require a restart |
 | `max_cpus` and `max_memory` | Restart or next start | These ceilings are fixed when the VM boots |
 | Mounts (directory or file bind, disk image, named volume, tmpfs) | Restart or next start | Adding at a guest path that already has a mount replaces it. Private volumes (`--mount-owned`) cannot be added or removed |
 | Root disk size | Live, restart or next start | Managed and flat ext4 roots grow only; tmpfs changes on boot |
-| Published TCP/UDP ports | Restart or next start | Add, update, or explicitly remove individual host endpoints |
 | Capacity of named volumes and disk images | Outside `modify` | Resize the backing storage separately |
 
 The CLI flag `-v` adds bind mounts and existing named volumes. The SDKs can also add tmpfs mounts and attach disk images directly. To remove or replace the last saved mount of a named directory volume the sandbox still uses, restart the sandbox or stop it before modifying. The same rule applies to named disk volumes on Windows. A running ephemeral sandbox accepts live changes only because stopping it removes its storage.
@@ -46,20 +46,20 @@ For a sandbox created from an OCI image, you can increase the root disk size bef
 
 <span id="modify-a-running-sandbox" />
 
+<span id="what-can-modify-change" />
+<span id="supported-changes" />
+<span id="cpu-and-memory" />
+<span id="resize-cpu-and-memory" />
+
 ## Apply changes
 
-This patch doubles the running sandbox's CPU and memory and updates a label in the same operation:
+Set a running sandbox to four CPUs and 2 GiB of memory. This example assumes its boot-time limits allow that size; expand **Reserve room for live resizing** below to set those limits.
 
 <CodeGroup>
-```bash CLI
-msb modify worker --cpus 4 --memory 2G --label tier=web
-```
-
 ```typescript TypeScript
 const plan = await sandbox.modify({
   cpus: 4,
   memory: 2048,
-  labels: { tier: "web" },
 });
 ```
 
@@ -67,7 +67,6 @@ const plan = await sandbox.modify({
 let plan = sb.modify()
     .cpus(4)
     .memory(2048)
-    .label("tier", "web")
     .apply()
     .await?;
 ```
@@ -76,7 +75,6 @@ let plan = sb.modify()
 plan = await sb.modify(
     cpus=4,
     memory=2048,
-    labels={"tier": "web"},
 )
 ```
 
@@ -84,18 +82,23 @@ plan = await sb.modify(
 plan, err := sb.Modify(ctx, m.ModifyOptions{
     CPUs:      4,
     MemoryMiB: 2048,
-    Labels:    map[string]string{"tier": "web"},
 })
+```
+
+```bash CLI
+msb modify worker --cpus 4 --memory 2G
 ```
 </CodeGroup>
 
-The result is a modification plan showing what changed and whether each change was applied. CPU and memory can take a moment to converge inside the guest. The new host limits and label take effect immediately, and the workload continues running.
+The result shows what changed and whether each change was applied. The workload keeps running, though CPU and memory can take a moment to settle inside the guest.
 
 <span id="reserve-resize-headroom" />
 
-## Set resize limits
+<span id="set-resize-limits" />
 
-Live growth needs capacity reserved when the VM boots. Set `max_cpus` and `max_memory` above the starting allocation when you create a sandbox that may need to scale:
+<Accordion title="Reserve room for live resizing">
+
+Live growth needs capacity reserved when the VM boots. Set the CPU and memory ceilings above the starting allocation when you create a sandbox that may need to scale:
 
 <CodeGroup>
 ```typescript TypeScript
@@ -161,18 +164,20 @@ msb create python --name worker \
 The sandbox starts with two vCPUs and 1 GiB of memory, but it can grow live to eight vCPUs and 4 GiB. The ceilings default to the starting size, so omitting them leaves no live growth headroom.
 
 Reserving headroom is cheap: spare vCPUs stay parked, and microsandbox backs spare memory only when the guest uses it. You can lower CPU or memory live without pre-planning, then grow back up to the booted ceiling later.
+</Accordion>
+
+<Accordion title="Check resource changes">
+Check the [sandbox status](/cli/sandbox-commands#msb-status--ps) for current and maximum allocations, and [metrics](/cli/sandbox-commands#msb-metrics) for real usage before resizing. The apply result reports `applied`, `converging`, `guest-refused`, or `failed` for each resource so automation can wait for the guest to settle.
+
+</Accordion>
 
 <span id="preview-before-applying" />
 
 ## Preview changes
 
-Use a dry run when a patch mixes settings or you are unsure whether a restart is needed:
+Before changing a boot-time limit, preview the request. This dry run asks whether the memory ceiling can be raised to 16 GiB:
 
 <CodeGroup>
-```bash CLI
-msb modify worker --max-memory 16G --dry-run
-```
-
 ```typescript TypeScript
 const plan = await sandbox.modify({
   maxMemory: 16_384,
@@ -197,282 +202,53 @@ plan, err := sb.Modify(ctx, m.ModifyOptions{
     DryRun:        true,
 })
 ```
-</CodeGroup>
 
-The planner classifies every requested field before it changes anything:
-
-| Disposition | Meaning |
-| --- | --- |
-| `live` | Applies without restarting the VM |
-| `next start` | Is saved and applies the next time the sandbox starts |
-| `requires restart` | Cannot affect the running VM under the default policy |
-| `unsupported` | Is invalid for this sandbox or backing type |
-
-<span id="live-paths-in-detail" />
-
-## Update settings
-
-<span id="cpu-and-memory" />
-
-### Resize CPU and memory
-
-<Frame>
-  <img src="/images/live-modify.svg" alt="A terminal changes CPU, memory, and a label while the sandbox remains running" />
-</Frame>
-
-Raise or lower CPU and memory while the workload runs:
-
-<CodeGroup>
 ```bash CLI
-msb modify worker --cpus 4 --memory 2G
-```
-
-```typescript TypeScript
-const plan = await sandbox.modify({ cpus: 4, memory: 2048 });
-```
-
-```rust Rust
-let plan = sb.modify()
-    .cpus(4)
-    .memory(2048)
-    .apply()
-    .await?;
-```
-
-```python Python
-plan = await sb.modify(cpus=4, memory=2048)
-```
-
-```go Go
-plan, err := sb.Modify(ctx, m.ModifyOptions{
-    CPUs:      4,
-    MemoryMiB: 2048,
-})
+msb modify worker --max-memory 16G --dry-run
 ```
 </CodeGroup>
 
-Use [`msb ps`](/cli/sandbox-commands#msb-status) to inspect allocation and [`msb metrics`](/cli/sandbox-commands#msb-metrics) to check usage before resizing. A successful modification returns `accepted` for each resized resource: the runtime accepted its target, but guest completion has not been confirmed. `plan.applied` describes applying the modification request; it does not establish usable guest capacity. Do not infer completion from equal reported quantities or from current memory exceeding a shrink target.
+A dry run changes neither the running sandbox nor its saved configuration. Raising the memory ceiling above its booted value is marked `requires restart`, so the next step is to choose when to apply it.
 
-<span id="labels" />
+Use [`msb ps`](/cli/sandbox-commands#msb-status) to inspect allocation and [`msb metrics`](/cli/sandbox-commands#msb-metrics) to check usage before resizing. A successful live resize returns `accepted` for each resized resource: the runtime accepted its target, but guest completion has not been confirmed. `plan.applied` describes applying the modification request; it does not establish usable guest capacity. Do not infer completion from equal reported quantities or from current memory exceeding a shrink target.
 
-### Update labels
+<Accordion title="Read the plan">
+For the sandbox created above, the preview describes this change (sizes shown in GiB):
 
-Labels are host-side metadata, so adding, changing, or removing one on a running sandbox is applied live by default:
+| Setting | Before | After | Effect |
+| --- | --- | --- | --- |
+| Memory ceiling | 4 GiB | 16 GiB | Requires restart |
 
-<CodeGroup>
-```bash CLI
-msb modify worker --label tier=web --label-rm stale
-```
+The requested ceiling has not been applied. Each changed field has a disposition:
 
-```typescript TypeScript
-const plan = await sandbox.modify({
-  labels: { tier: "web" },
-  labelsRemove: ["stale"],
-});
-```
+- `live`: can apply without restarting the VM.
+- `next start`: takes effect the next time the sandbox starts.
+- `requires restart`: needs a restart to affect the running VM.
+- `unsupported`: cannot be applied to this sandbox or backing type.
 
-```rust Rust
-let plan = sb.modify()
-    .label("tier", "web")
-    .remove_label("stale")
-    .apply()
-    .await?;
-```
-
-```python Python
-plan = await sb.modify(
-    labels={"tier": "web"},
-    labels_rm=["stale"],
-)
-```
-
-```go Go
-plan, err := sb.Modify(ctx, m.ModifyOptions{
-    Labels:       map[string]string{"tier": "web"},
-    LabelsRemove: []string{"stale"},
-})
-```
-</CodeGroup>
-
-Running guest processes do not change. Lists and label filters show the new labels immediately, and [`msb-metrics`](/observability/msb-metrics) tags usage with them from its next collection. With the `next_start` policy the labels are saved, but metrics and branches keep the old labels until the sandbox starts again.
-
-<Note>Sandboxes started by v0.6.3 or earlier can't apply label changes live; use `--restart` or `--next-start`.</Note>
-
-See [Labels](/sandboxes/labels) for naming and cardinality guidance.
-
-<span id="environment-and-workdir" />
-
-### Set command defaults
-
-On a running sandbox, environment and workdir changes apply live to commands started after the patch:
-
-<CodeGroup>
-```bash CLI
-msb modify worker --env MODE=prod --workdir /app
-msb exec worker -- printenv MODE
-```
-
-```typescript TypeScript
-await sandbox.modify({
-  env: { MODE: "prod" },
-  workdir: "/app",
-});
-
-const output = await sandbox.exec("printenv", ["MODE"]);
-```
-
-```rust Rust
-sb.modify()
-    .env("MODE", "prod")
-    .workdir("/app")
-    .apply()
-    .await?;
-
-let output = sb.exec("printenv", ["MODE"]).await?;
-```
-
-```python Python
-await sb.modify(env={"MODE": "prod"}, workdir="/app")
-output = await sb.exec("printenv", ["MODE"])
-```
-
-```go Go
-_, err := sb.Modify(ctx, m.ModifyOptions{
-    Env:     map[string]string{"MODE": "prod"},
-    Workdir: "/app",
-})
-out, err := sb.Exec(ctx, "printenv", []string{"MODE"})
-```
-</CodeGroup>
-
-New `msb exec` and `msb ssh` sessions and new SDK commands use the new values. Removing a variable with `--env-rm` works the same way.
-
-With the `next_start` policy the change is saved, and new commands keep the current values until the sandbox starts again. With `--restart` the sandbox restarts, so every process gets the new values, including PID 1 and the startup command.
-
-The workdir must be an absolute path. When the change reaches a running sandbox now (live or with `--restart`), modify also checks that the directory exists in the guest before it saves the change.
-
-<Note>Processes that are already running, PID 1 and the services it starts, and the startup command keep their old values until the sandbox restarts. A sandbox object that connected before another process changed the values, such as a running `msb ssh serve`, keeps using the old ones until it connects again. Sandboxes started by v0.6.3 or earlier can't apply these changes live, and sandboxes started by an older runtime can't remove a variable live; use `--restart` or `--next-start`.</Note>
-
-<span id="secrets" />
-
-### Rotate secrets
-
-Rotating the value of an existing secret is live because substitution happens at the host network boundary. Guest code keeps using the same placeholder while microsandbox begins injecting the new value:
-
-<CodeGroup>
-```bash CLI
-msb modify worker --secret GITHUB_TOKEN@api.github.com
-```
-
-```typescript TypeScript
-const plan = await sandbox.modify({
-  secrets: {
-    GITHUB_TOKEN: {
-      env: "GITHUB_TOKEN",
-      allowedHosts: ["api.github.com"],
-    },
-  },
-});
-```
-
-```rust Rust
-use microsandbox::sandbox::SecretSource;
-
-let plan = sb.modify()
-    .secret(|secret| secret
-        .env("GITHUB_TOKEN")
-        .source(SecretSource::Env { var: "GITHUB_TOKEN".into() })
-        .allow("api.github.com"))
-    .remove_secret("OLD_TOKEN")
-    .apply()
-    .await?;
-```
-
-```python Python
-plan = await sb.modify(
-    secrets={
-        "GITHUB_TOKEN": {
-            "env": "GITHUB_TOKEN",
-            "allowed_hosts": ["api.github.com"],
-        },
-    },
-)
-```
-
-```go Go
-plan, err := sb.Modify(ctx, m.ModifyOptions{
-    Secrets: map[string]m.SecretModifySpec{
-        "GITHUB_TOKEN": {
-            Env:          "GITHUB_TOKEN",
-            AllowedHosts: []string{"api.github.com"},
-        },
-    },
-})
-```
-</CodeGroup>
-
-Adding a new secret or changing its guest-visible placeholder requires a restart because existing processes cannot receive a new placeholder. If the new secret requires TLS identity while interception is off, the plan on a local sandbox also enables `tls`, which needs the same restart or next start. Existing secrets configured with `require_tls_identity(false)` continue to rotate live over plain HTTP without enabling interception. Removing a secret does not require recreating the sandbox, and on a local sandbox, removing every TLS-dependent secret leaves interception on. See [Secrets](/sandboxes/secrets) for sources, host allow lists, and storage behavior.
-
-<span id="root-disk-growth" />
-
-### Grow the root disk
-
-Grow an owned managed or flat ext4 root without restarting, including roots backed by checkpoint layers:
-
-<CodeGroup>
-```bash CLI
-msb modify worker --root-disk 8G
-```
-
-```typescript TypeScript
-await sandbox.modify({ rootDiskSize: 8192 });
-```
-
-```rust Rust
-sb.modify().root_disk_size(8192).apply().await?;
-```
-
-```python Python
-await sb.modify(root_disk_size=8192)
-```
-
-```go Go
-_, err := sb.Modify(ctx, m.ModifyOptions{RootDiskSizeMiB: 8192})
-```
-</CodeGroup>
-
-Microsandbox briefly pauses the VM to extend its writable disk, resumes it, then asks ext4 to make the space usable. Existing snapshots and sealed backing layers stay unchanged. A stopped sandbox grows before the new size is persisted.
-
-Growth is explicit and grow-only. The ext4 image must have enough reserved metadata headroom; older runtimes and filesystems without online-resize support return an error instead of silently restarting. User-supplied disks and cloud sandboxes remain unsupported. Use `--next-start` to defer growth or `--restart` to use stopped growth.
-
-If the disk grows but guest filesystem expansion fails, the error reports incomplete growth. Retry the same target, or stop and restart to finish recovery. Microsandbox never truncates the disk to roll back; snapshots and compaction stay blocked until recovery completes.
+The plan reflects the requested apply policy. Review it before applying a request that combines several settings.
+</Accordion>
 
 <span id="changes-that-need-a-boot-boundary" />
 
-## Restart required
+<span id="restart-required" />
 
-These changes take effect after a restart:
+## Choose when to apply
 
-| Change | Apply now | Defer safely |
-| --- | --- | --- |
-| Raise `max_cpus` or `max_memory` | `--restart` | `--next-start` |
-| Resize a tmpfs root disk | On restart | `--next-start` |
-| Add a new secret or change its placeholder | `--restart` | `--next-start` |
+By default, `modify` applies changes without restarting. If any part of a patch needs a restart, the whole patch is rejected before applying it. For example, applying the memory-ceiling change with the default policy returns `cannot apply modification: max_memory requires restart` from the SDK.
+
+For the memory-ceiling change previewed above, choose one of the two requests below: save it for the next start, or restart now. Next-start leaves the running VM unchanged. Restart stops and starts it only when needed, interrupting the workload and closing its connections.
 
 <CodeGroup>
-```bash CLI
-msb modify worker --max-memory 16G --next-start
-msb modify worker --root-disk 8G --restart
-```
-
 ```typescript TypeScript
 await sandbox.modify({
   maxMemory: 16_384,
   policy: "next_start",
 });
 
+// Or restart now instead:
 await sandbox.modify({
-  rootDiskSize: 8192,
+  maxMemory: 16_384,
   policy: "restart",
 });
 ```
@@ -484,8 +260,9 @@ sb.modify()
     .apply()
     .await?;
 
+// Or restart now instead:
 sb.modify()
-    .root_disk_size(8192)
+    .max_memory(16_384)
     .restart()
     .apply()
     .await?;
@@ -499,8 +276,9 @@ await sb.modify(
     policy=ModificationPolicy.NEXT_START,
 )
 
+# Or restart now instead:
 await sb.modify(
-    root_disk_size=8192,
+    max_memory=16_384,
     policy=ModificationPolicy.RESTART,
 )
 ```
@@ -510,74 +288,142 @@ _, err := sb.Modify(ctx, m.ModifyOptions{
     MaxMemoryMiB: 16_384,
     Policy:       m.ModificationPolicyNextStart,
 })
+if err != nil {
+    return err
+}
 
+// Or restart now instead:
 _, err = sb.Modify(ctx, m.ModifyOptions{
-    RootDiskSizeMiB: 8192,
-    Policy:          m.ModificationPolicyRestart,
+    MaxMemoryMiB: 16_384,
+    Policy:       m.ModificationPolicyRestart,
 })
+if err != nil {
+    return err
+}
+```
+
+```bash CLI
+msb modify worker --max-memory 16G --next-start
+# Or restart now instead:
+msb modify worker --max-memory 16G --restart
 ```
 </CodeGroup>
 
-`--next-start` saves the desired configuration without touching the running VM. `--restart` stops and starts the sandbox only when the patch needs it; if the sandbox cannot start with the changes, its previous configuration is restored and it is started again. The default policy does neither and rejects restart-required changes. On a running sandbox that has no recorded active configuration (one started by an older release), `--next-start` cannot stage removing the last reference to a named volume; use `--restart` or stop the sandbox first.
+`--next-start` saves the desired configuration without touching the running VM. `--restart` stops and starts the sandbox only when the patch needs it; if the sandbox cannot start with the changes, its previous configuration is restored and it is started again. The default policy does neither and rejects restart-required changes. On a running sandbox that has no recorded active configuration (one started by an older release), `--next-start` cannot stage removing the last reference to a named volume; use `--restart` or stop the sandbox first. A stopped sandbox is not started by `modify`; its saved configuration takes effect when you next start it.
 
-Root disk resizing remains conservative: managed and flat OCI disks grow only, tmpfs can grow or shrink at the next boot, and user-supplied disk images are never resized by microsandbox. Named volume and mount capacity is managed where that storage is defined. See [Volumes](/sandboxes/volumes) and [Images](/images/overview) for the storage model.
+These are alternative ways to apply the same change. The same choice applies to network settings, adding a secret, changing a secret's placeholder, or resizing a tmpfs root.
 
-## Change published ports
+<span id="preview-a-mixed-network-change" />
 
-Add or update one mapping without repeating the others. A mapping is identified by its
-host address, host port, and protocol. The default is loopback (`127.0.0.1`) and TCP.
-Removal is explicit; an empty list leaves existing mappings unchanged.
+<span id="combine-rules-and-settings" />
+
+## Combine changes
+
+Finally, block public HTTP on port 80 and increase the DNS timeout in one request. Prepending the deny rule puts it before the sandbox’s existing public-access rule. Preview the changes before applying them.
 
 <CodeGroup>
-
 ```typescript TypeScript
-await sandbox.modify({
-  ports: [{ hostPort: 8080, guestPort: 3000 }],
-  policy: "next_start",
+const plan = await sandbox.modify({
+  network: {
+    rulesPrepend: [{
+      action: "deny",
+      direction: "egress",
+      destination: { kind: "group", group: "public" },
+      protocols: ["tcp"],
+      ports: [{ start: 80, end: 80 }],
+    }],
+    dns: { queryTimeoutMs: 7000 },
+  },
+  dryRun: true,
 });
-await sandbox.modify({ portsRemove: [{ hostPort: 8080 }], policy: "restart" });
+console.log(plan.changes);
 ```
 
 ```rust Rust
-use microsandbox::sandbox::{PortProtocol, PublishedPortKey};
+use microsandbox::NetworkPolicy;
 
-sb.modify().port(8080, 3000).next_start().apply().await?;
-sb.modify().remove_port(PublishedPortKey {
-    host_bind: "127.0.0.1".into(),
-    host_port: 8080,
-    protocol: PortProtocol::Tcp,
-}).restart().apply().await?;
+let policy = NetworkPolicy::builder()
+    .egress(|e| e.tcp().port(80).deny_public())
+    .build()?;
+
+let update = sb.modify()
+    .network(|n| n.prepend_rule(policy.rules[0].clone())
+        .dns(|d| d.query_timeout_ms(7000)));
+let plan = update.clone().dry_run().await?;
+println!("{:?}", plan.changes);
+// After reviewing the plan:
+update.apply().await?;
 ```
 
 ```python Python
-from microsandbox import ModificationPolicy, PortEndpoint
+from microsandbox import Action, DestGroup, Destination, DnsModification, NetworkModification, Protocol, Rule
 
-await sb.modify(ports={8080: 3000}, policy=ModificationPolicy.NEXT_START)
-await sb.modify(ports_rm=[PortEndpoint(8080)], policy=ModificationPolicy.RESTART)
+plan = await sb.modify(
+    network=NetworkModification(
+        rules_prepend=(Rule(
+            action=Action.DENY,
+            destination=Destination.group(DestGroup.PUBLIC),
+            protocol=Protocol.TCP,
+            port=80,
+        ),),
+        dns=DnsModification(query_timeout_ms=7000),
+    ),
+    dry_run=True,
+)
+print(plan["changes"])
 ```
 
 ```go Go
-_, err := sb.Modify(ctx, m.ModifyOptions{
-    Ports: []m.PortBinding{{HostPort: 8080, GuestPort: 3000}},
-    Policy: m.ModificationPolicyNextStart,
-})
-_, err = sb.Modify(ctx, m.ModifyOptions{
-    PortsRemove: []m.PortEndpoint{{HostPort: 8080}},
-    Policy: m.ModificationPolicyRestart,
+timeout := uint64(7000)
+plan, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{
+        RulesPrepend: []m.PolicyRule{{
+            Action: m.PolicyActionDeny, Direction: m.PolicyDirectionEgress,
+            Destination: "public", Protocol: m.PolicyProtocolTCP, Port: "80",
+        }},
+        DNS: &m.DNSModification{QueryTimeoutMs: &timeout},
+    },
+    DryRun: true,
 })
 ```
+
 ```bash CLI
-msb modify worker -p 8080:3000 --next-start
-msb modify worker --port-rm 8080 --restart
-# Explicit address and UDP:
-msb modify worker -p 127.0.0.1:5353:53/udp --next-start
-msb modify worker --port-rm 127.0.0.1:5353/udp --next-start
+msb modify worker --net-rule-prepend deny@public:tcp:80 --dns-query-timeout-ms 7000 --dry-run
+# Apply the same patch after reviewing the plan.
+msb modify worker --net-rule-prepend deny@public:tcp:80 --dns-query-timeout-ms 7000
 ```
 </CodeGroup>
+On a runtime with live networking support, both changes apply to the running sandbox. New DNS queries use the updated timeout. Established TCP connections that the new rule denies are closed.
 
-For running sandboxes, use `--next-start` to defer changes or `--restart` to apply them immediately. Restart preserves disk contents but interrupts processes and connections. Stopped sandboxes save changes for their next start. Use `--dry-run` to preview changes.
+<span id="live-paths-in-detail" />
+<span id="labels" />
+<span id="environment-and-workdir" />
+<span id="secrets" />
+<span id="rotate-secrets" />
+<span id="root-disk-growth" />
+<span id="grow-the-root-disk" />
+<span id="update-network-rules" />
+<span id="add-and-remove-a-rule" />
+<span id="change-dns-and-interface-settings" />
+<span id="clear-overrides-and-port-mappings" />
+<span id="update-settings" />
+<span id="update-labels" />
+<span id="set-command-defaults" />
+<span id="update-secrets-and-storage" />
+<span id="update-network-settings" />
+<span id="publish-a-port" />
+<span id="change-other-network-settings" />
 
-Known port conflicts are rejected before changes are applied, but ports aren't reserved: binding can still fail at startup and will be logged. Port modification is supported only for local sandboxes.
+## What you can change
+
+Omitted settings stay unchanged. See examples for:
+
+- [Resources](#apply-changes): CPU and memory.
+- [Labels](/sandboxes/labels#update-labels): sandbox metadata.
+- [Command defaults](/sandboxes/commands#set-defaults): environment and working directory.
+- [Secrets](/sandboxes/secrets#rotate-secrets): values and placeholders.
+- [Storage](/images/overview#grow-disk): root disk size.
+- [Networking](/networking/overview#more-settings): rules, ports, DNS, TLS, proxies, and limits.
 
 ## Reference
 

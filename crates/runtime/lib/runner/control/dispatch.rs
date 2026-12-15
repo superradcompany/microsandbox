@@ -322,7 +322,11 @@ impl Dispatcher {
             }
         } else {
             match ControlOperation::from_envelope(&envelope, generation) {
-                Ok(request) => self.handler.handle(request, generation).framed,
+                Ok(request) => {
+                    self.handler
+                        .handle_with_reply_limit(request, generation, reply_limit)
+                        .framed
+                }
                 Err(_)
                     if control_message_min_generation(&envelope.t)
                         .is_some_and(|minimum| minimum > generation) =>
@@ -460,6 +464,7 @@ pub(crate) fn reply_bytes(frame: &RawFrame, generation: u8) -> io::Result<u32> {
         // The result contains one entry per selected disk and can legitimately approach the
         // negotiated frame ceiling. Reserving it here prevents mutation without reply capacity.
         "control.disk.checkpoint.create" | "control.disk.compact" => codec::MAX_FRAME_SIZE + 4,
+        "control.network.modify" => NETWORK_MODIFY_REPLY_BYTES,
         // Job metadata, list pages, and replay chunks are bounded below this ceiling.
         // Reserving a full frame here would close an 8 MiB session on two overlapping reads.
         "control.jobs" => microsandbox_protocol::jobs::JOB_REPLY_BYTES,

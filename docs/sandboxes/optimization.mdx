@@ -55,10 +55,6 @@ measured bottleneck.
 **Configure a flat root**
 
 <CodeGroup>
-```bash CLI
-msb create python:3.12 --name worker --root-disk flat:8G,clone=auto
-```
-
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -99,6 +95,10 @@ sb, err := m.CreateSandbox(ctx, "worker",
         Clone:   m.FlatCloneAuto,
     })),
 )
+```
+
+```bash CLI
+msb create python:3.12 --name worker --root-disk flat:8G,clone=auto
 ```
 </CodeGroup>
 
@@ -152,10 +152,6 @@ also place those threads according to a policy.
 **Configure placement**
 
 <CodeGroup>
-```bash CLI
-msb create python:3.12 --name worker --cpus 2 --cpu-placement spread
-```
-
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -195,6 +191,10 @@ sb, err := m.CreateSandbox(ctx, "worker",
     m.WithCPUPlacement(m.CPUPlacementSpread),
 )
 ```
+
+```bash CLI
+msb create python:3.12 --name worker --cpus 2 --cpu-placement spread
+```
 </CodeGroup>
 
 Set `sandbox_defaults.cpu_placement` in the
@@ -223,14 +223,6 @@ on one NUMA node. Define the profile in the [global config](/configuration):
 Then select it when creating the sandbox:
 
 <CodeGroup>
-```bash CLI
-msb create python:3.12 \
-  --name worker \
-  --cpus 2 \
-  --cpu-placement auto \
-  --placement-profile latency
-```
-
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -274,6 +266,14 @@ sb, err := m.CreateSandbox(ctx, "worker",
     m.WithPlacementProfile("latency"),
 )
 ```
+
+```bash CLI
+msb create python:3.12 \
+  --name worker \
+  --cpus 2 \
+  --cpu-placement auto \
+  --placement-profile latency
+```
 </CodeGroup>
 
 Use `prefer_single` as an optimization: it falls back to normal placement when
@@ -312,10 +312,6 @@ a clear gain.
 **Configure THP**
 
 <CodeGroup>
-```bash CLI
-msb create python:3.12 --name memory-worker --thp always
-```
-
 ```typescript TypeScript
 import { Sandbox } from "microsandbox";
 
@@ -351,6 +347,10 @@ sb, err := m.CreateSandbox(ctx, "memory-worker",
     m.WithTHP(m.THPAlways),
 )
 ```
+
+```bash CLI
+msb create python:3.12 --name memory-worker --thp always
+```
 </CodeGroup>
 
 Set `sandbox_defaults.thp` in the [global config](/configuration) to choose a
@@ -362,7 +362,7 @@ replace the sandbox to select another value.
 Run `msb inspect memory-worker` to see the resolved THP policy.
 
 See [Bootstrap](/sandboxes/bootstrap#transparent-huge-pages) for how THP is
-applied and [Live modify](/sandboxes/tuning) for memory sizing and resize
+applied and [Live Modify](/sandboxes/tuning) for memory sizing and resize
 headroom.
 
 ## Writeback

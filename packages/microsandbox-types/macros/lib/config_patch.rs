@@ -422,13 +422,22 @@ impl PatchField {
     }
 
     fn apply(&self) -> proc_macro2::TokenStream {
+        self.apply_from(false)
+    }
+
+    fn apply_from(&self, borrowed: bool) -> proc_macro2::TokenStream {
         let ident = &self.ident;
+        let supplied = if borrowed {
+            quote!(self.#ident.clone())
+        } else {
+            quote!(self.#ident)
+        };
         if self.nullable {
-            return quote! { if let Some(value) = self.#ident { target.#ident = value; } };
+            return quote! { if let Some(value) = #supplied { target.#ident = value; } };
         }
         if self.nested_map.is_some() {
             return quote! {
-                if let ::std::option::Option::Some((reset, values)) = self.#ident {
+                if let ::std::option::Option::Some((reset, values)) = #supplied {
                     if reset { target.#ident.clear(); }
                     for (key, patch) in values {
                         patch.apply_to(target.#ident.entry(key).or_default());
@@ -444,7 +453,7 @@ impl PatchField {
                 quote! { target.#ident = value; }
             };
             quote! {
-                if let ::std::option::Option::Some((reset, value)) = self.#ident {
+                if let ::std::option::Option::Some((reset, value)) = #supplied {
                     if reset {
                         #replace
                     } else {
@@ -454,7 +463,7 @@ impl PatchField {
             }
         } else if self.nested_optional {
             quote! {
-                if let ::std::option::Option::Some(patch) = self.#ident {
+                if let ::std::option::Option::Some(patch) = #supplied {
                     patch.apply_to(target.#ident.get_or_insert_with(::std::default::Default::default));
                 }
             }
@@ -462,13 +471,13 @@ impl PatchField {
             quote! { self.#ident.apply_to(&mut target.#ident); }
         } else if self.option_inner.is_some() {
             quote! {
-                if let ::std::option::Option::Some(value) = self.#ident {
+                if let ::std::option::Option::Some(value) = #supplied {
                     target.#ident = ::std::option::Option::Some(value);
                 }
             }
         } else {
             quote! {
-                if let ::std::option::Option::Some(value) = self.#ident {
+                if let ::std::option::Option::Some(value) = #supplied {
                     target.#ident = value;
                 }
             }
@@ -625,6 +634,7 @@ pub(crate) fn expand_config_patch(input: DeriveInput) -> syn::Result<proc_macro2
     let patch_ident = format_ident!("{}Patch", input.ident);
     let mut deserialize = false;
     let mut serde_lossless = false;
+    let mut target: Option<Type> = None;
     for attr in &input.attrs {
         if !attr.path().is_ident("config_patch") {
             continue;
@@ -633,6 +643,10 @@ pub(crate) fn expand_config_patch(input: DeriveInput) -> syn::Result<proc_macro2
             if meta.path.is_ident("serde_lossless") {
                 deserialize = true;
                 serde_lossless = true;
+                return Ok(());
+            }
+            if meta.path.is_ident("target") {
+                target = Some(meta.value()?.parse()?);
                 return Ok(());
             }
             if meta.path.is_ident("serde") {
@@ -655,6 +669,16 @@ pub(crate) fn expand_config_patch(input: DeriveInput) -> syn::Result<proc_macro2
             "ConfigPatch requires named fields",
         ));
     };
+
+    if let Some(target) = target {
+        if deserialize {
+            return Err(syn::Error::new(
+                input.ident.span(),
+                "target patches declare their own serde representation",
+            ));
+        }
+        return expand_existing_patch(input.ident, target, fields);
+    }
 
     let struct_ident = input.ident;
     let visibility = input.vis;
@@ -752,6 +776,58 @@ pub(crate) fn expand_config_patch(input: DeriveInput) -> syn::Result<proc_macro2
             fn from(value: #struct_ident) -> Self {
                 Self::from_present_fields(value)
             }
+        }
+    })
+}
+
+/// Reuse field generation for an existing sparse API without changing its wire shape.
+fn expand_existing_patch(
+    patch: Ident,
+    target: Type,
+    fields: syn::FieldsNamed,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let fields = fields
+        .named
+        .into_iter()
+        .map(|mut field| {
+            if field
+                .attrs
+                .iter()
+                .any(|attr| attr.path().is_ident("config_patch"))
+            {
+                return Err(syn::Error::new(
+                    field.span(),
+                    "target patches support atomic fields only",
+                ));
+            }
+            field.ty = option_inner(&field.ty).cloned().ok_or_else(|| {
+                syn::Error::new(field.ty.span(), "target patch fields must be Option<T>")
+            })?;
+            PatchField::parse(field, true, false)
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
+    let setters = fields.iter().map(PatchField::setter);
+    let checks = fields.iter().map(PatchField::is_empty);
+    let applies = fields.iter().map(|field| field.apply_from(true));
+    let clearers = fields.iter().filter(|field| field.nullable).map(|field| {
+        let ident = &field.ident;
+        mutating_method(
+            &field.visibility,
+            &format_ident!("clear_{ident}"),
+            &format!("Clear the saved `{ident}` value when this patch is applied."),
+            quote!(),
+            quote!(),
+            quote! { self.#ident = Some(None); },
+        )
+    });
+    Ok(quote! {
+        impl #patch {
+            /// Whether no fields were supplied. Explicit clears count as changes.
+            pub fn is_empty(&self) -> bool { true #(&& #checks)* }
+            #(#setters)*
+            #(#clearers)*
+            /// Apply supplied fields, preserving omitted values and explicit clears.
+            pub fn apply_to(&self, target: &mut #target) { #(#applies)* }
         }
     })
 }

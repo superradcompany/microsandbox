@@ -20,7 +20,7 @@ use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
 use crate::netstack::shared::SharedState;
-use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy};
+use crate::policy::{EgressEvaluation, NetworkPolicy};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::SecretViolationAction;
 use crate::secrets::handler::SecretsHandler;
@@ -175,6 +175,8 @@ impl TlsProxy {
         let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
         let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
 
+        let (network_policy, strict) = proxy_connect.current_enforcement(&network_policy, strict);
+
         if let Some(expected) = expected_sni.as_deref()
             && !sni_name.eq_ignore_ascii_case(expected.trim_end_matches('.'))
         {
@@ -191,14 +193,48 @@ impl TlsProxy {
 
         // Policy uses cached DNS evidence when the client supplied no hostname.
         // Certificate and secret identity remain bound to the destination IP.
-        let hostname_source = if has_sni {
-            HostnameSource::Sni(&sni_name)
-        } else {
-            HostnameSource::CacheOnly
+        // Defer recording the hostname on `proxy_connect` until admission finishes so
+        // `abort_denied` cannot terminate a valid flow while DNS revalidation is pending.
+        // Re-check the enforcement generation after awaiting DNS so a concurrent policy
+        // or strict-mode update cannot be bypassed by pre-await state.
+        const MAX_ENFORCEMENT_RETRIES: usize = 4;
+        let mut retries = 0usize;
+        let mut verified_sni: Option<&str> = None;
+        let (eval, allowed_by_hostname, strict, pre_eval_names) = loop {
+            let (current_policy, current_strict, eval_gen) =
+                proxy_connect.current_enforcement_snapshot(&network_policy, strict);
+            let pre_eval_names = shared.flow_hostnames(guest_dst.ip());
+            let hostname_source =
+                proxy_connect.policy_source(guest_dst, has_sni.then_some(sni_name.as_str()));
+            let (eval, allowed_by_hostname, revalidated) = current_policy
+                .evaluate_tcp_egress_revalidating(
+                    guest_dst,
+                    &shared,
+                    hostname_source,
+                    &dns_forwarder,
+                )
+                .await;
+            if !matches!(eval, EgressEvaluation::Allow) {
+                break (eval, allowed_by_hostname, current_strict, pre_eval_names);
+            }
+            if revalidated && has_sni {
+                verified_sni = Some(sni_name.as_str());
+            }
+            let (_, _, latest_gen) =
+                proxy_connect.current_enforcement_snapshot(&network_policy, strict);
+            if latest_gen == eval_gen {
+                break (eval, allowed_by_hostname, current_strict, pre_eval_names);
+            }
+            retries += 1;
+            if retries >= MAX_ENFORCEMENT_RETRIES {
+                break (
+                    EgressEvaluation::Deny,
+                    false,
+                    current_strict,
+                    pre_eval_names,
+                );
+            }
         };
-        let (eval, allowed_by_hostname) = network_policy
-            .evaluate_tcp_egress(guest_dst, &shared, hostname_source, &dns_forwarder)
-            .await;
         if !matches!(eval, EgressEvaluation::Allow) {
             tracing::debug!(
                 sni = %sni_name,
@@ -225,6 +261,17 @@ impl TlsProxy {
             shared.proxy_wake.wake();
             return Ok(());
         }
+
+        proxy_connect.retain_admission_dns_evidence(
+            guest_dst,
+            &shared,
+            &pre_eval_names,
+            verified_sni,
+        );
+        if has_sni {
+            proxy_connect.record_hostname(&sni_name);
+        }
+        proxy_connect.mark_admission_complete();
 
         let should_bypass = tls_state.should_bypass(&sni_name);
         let strict_hostname_only = strict && allowed_by_hostname;
@@ -516,10 +563,21 @@ pub(crate) async fn intercept_relay(
     )
     .await?;
 
-    // Connect to real server with TLS.
+    // Connect to real server with TLS. Re-check the current live policy right
+    // before dialing in case policy narrowed while the guest handshake ran.
     let server_stream = match upstream_stream {
         Some(s) => s,
         None => {
+            if proxy_connect.live_policy_denies(guest_dst, &shared, proxy_connect.hostname()) {
+                tracing::debug!(
+                    sni = %sni_name,
+                    dst = %guest_dst,
+                    "TLS egress denied after guest handshake by live policy update",
+                );
+                proxy_connect.mark_policy_denied();
+                shared.proxy_wake.wake();
+                return Ok(());
+            }
             connect_target
                 .connect(&proxy_connect, &shared, outbound_proxy.as_deref())
                 .await?
@@ -722,8 +780,7 @@ async fn forward_plaintext(
                     shared.trigger_termination();
                 } else if shared.secret_deny_response_enabled()
                     && !upstream_response_started
-                    && let Some(response) =
-                        secrets_handler.http1_violation_response(shared.secret_deny_message())
+                    && let Some(response) = shared.secret_denial_response(secrets_handler)
                 {
                     guest_tls.writer().write_all(&response)?;
                     guest_tls.send_close_notify();

@@ -21,17 +21,23 @@ use smoltcp::wire::{
     Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr, Ipv6Packet,
     Ipv6Repr, TcpPacket, UdpPacket,
 };
+use tokio::runtime::Handle;
+use tokio::sync::watch;
 
 use crate::config::{ConnectionLimit, DnsConfig};
 use crate::engine::dns::common::ports::DnsPortType;
 use crate::engine::dns::{
+    DnsConfigHandle,
     interceptor::DnsInterceptor,
     proxies::{dot::DotProxy, tcp::DnsTcpProxy},
 };
 use crate::engine::tls::{proxy::TlsProxy, state::TlsState};
 use crate::icmp::relay::IcmpRelay;
-use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
-use crate::ports::{BoundPublishedPorts, PortPublisher};
+use crate::network::NetworkSettings;
+use crate::policy::{
+    EgressEvaluation, HostnameSource, NetworkPolicy, NetworkPolicyHandle, Protocol,
+};
+use crate::ports::{BoundPublishedPorts, PortPublisher, PortPublisherHandle};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::handle::SecretsHandle;
 use crate::tcp::{
@@ -54,6 +60,10 @@ use super::{device::SmoltcpDevice, shared::SharedState};
 //--------------------------------------------------------------------------------------------------
 
 const CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Maximum number of guest ingress frames processed before re-checking for
+/// live policy/settings updates and enforcement barriers.
+const MAX_INGRESS_BATCH: usize = 64;
 
 #[cfg(windows)]
 const TX_WAKE_TOKEN: u64 = 1;
@@ -102,6 +112,17 @@ struct GatewayIcmpReply {
     dst: IpAddr,
     protocol: Protocol,
     frame: Vec<u8>,
+}
+
+/// RAII guard that registers the packet loop as servicing enforcement barriers.
+struct EnforcementLoopGuard<'a> {
+    shared: &'a SharedState,
+}
+
+impl Drop for EnforcementLoopGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.end_enforcement_loop();
+    }
 }
 
 /// Resolved network parameters for the poll loop. Created by
@@ -220,9 +241,12 @@ pub fn create_interface(device: &mut SmoltcpDevice, config: &PollLoopConfig) -> 
 /// * `shared` - Stack-wide shared state: `tx_ring` / `rx_ring` for the virtio-net boundary
 ///   and the wake eventfds.
 /// * `config` - Resolved per-sandbox parameters (gateway / guest MAC + IPv4 + IPv6, MTU).
-/// * `network_policy` - User-provided egress policy. Evaluated against the sandbox's
-///   gateway IPs (stored on [`SharedState`]) so `DestinationGroup::Host` rules match.
+/// * `network_policy` - Live view of the user-provided egress policy. Evaluated against the sandbox's
+///   gateway IPs (stored on [`SharedState`]) so `DestinationGroup::Host` rules match. Each
+///   admission point loads the current snapshot, so a policy update applies to flows admitted
+///   after it; a TCP connection keeps the snapshot it was admitted under.
 /// * `platform_policy` - Optional host-owned policy floor. Traffic must pass both policies.
+///   Unlike the tenant policy it is fixed for the lifetime of the sandbox.
 /// * `dns_config` - DNS interception settings (block lists, upstreams, timeout).
 /// * `tls_state` - Optional TLS MITM state; drives interception of intercepted ports and DoT
 ///   when present.
@@ -250,11 +274,55 @@ pub fn smoltcp_poll_loop(
     secrets: SecretsHandle,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
 ) {
+    let settings = NetworkSettings {
+        interception: tls_state,
+        proxy: outbound_proxy,
+        strict,
+        tcp: max_tcp_connections.map(ConnectionLimit::Limited),
+        udp: max_udp_connections,
+        inbound: max_inbound_tcp_connections,
+        ..Default::default()
+    };
+    let (_, updates) = watch::channel(Arc::new(settings));
+    let policy_handle = NetworkPolicyHandle::new(network_policy);
+    policy_handle.set_initial_strict(strict);
+    run_poll_loop(
+        shared,
+        config,
+        policy_handle,
+        Default::default(),
+        platform_policy,
+        dns_config,
+        Default::default(),
+        published_ports,
+        updates,
+        tokio_handle,
+        secrets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_poll_loop(
+    shared: Arc<SharedState>,
+    config: PollLoopConfig,
+    network_policy: NetworkPolicyHandle,
+    port_publisher_handle: PortPublisherHandle,
+    platform_policy: Option<NetworkPolicy>,
+    dns_config: DnsConfig,
+    dns_updates: DnsConfigHandle,
+    published_ports: BoundPublishedPorts,
+    mut updates: watch::Receiver<Arc<NetworkSettings>>,
+    tokio_handle: Handle,
+    secrets: SecretsHandle,
+) {
     let mut device = SmoltcpDevice::new(shared.clone(), config.mtu);
     let mut iface = create_interface(&mut device, &config);
     let mut sockets = SocketSet::new(vec![]);
-    let mut conn_tracker =
-        TcpConnectionTracker::with_tcp_nagle(max_tcp_connections, shared.tcp_nagle);
+    let mut settings = updates.borrow_and_update().clone();
+    let mut conn_tracker = TcpConnectionTracker::with_tcp_nagle(
+        settings.tcp.and_then(ConnectionLimit::cap),
+        shared.tcp_nagle,
+    );
 
     // The DNS forwarder needs to know which IPs count as "the gateway"
     // (so it routes guest queries to those addresses through the
@@ -273,12 +341,12 @@ pub fn smoltcp_poll_loop(
     // Gateway IPs must be on SharedState before any egress evaluation runs,
     // so `DestinationGroup::Host` rules can resolve to the right address.
     shared.set_gateway_ips(config.gateway.ipv4, config.gateway.ipv6);
-    let network_policy = Arc::new(network_policy);
     let platform_policy = platform_policy.map(Arc::new);
 
     let (mut dns_interceptor, dns_forwarder_handle) = DnsInterceptor::new(
         &mut sockets,
         dns_config,
+        dns_updates,
         shared.clone(),
         &tokio_handle,
         gateway_ips,
@@ -288,9 +356,10 @@ pub fn smoltcp_poll_loop(
         config.gateway_mac,
         config.guest_mac,
     );
-    let mut port_publisher = PortPublisher::new(
+    let mut port_publisher = PortPublisher::with_live_controls(
         published_ports,
-        max_inbound_tcp_connections,
+        port_publisher_handle,
+        settings.inbound,
         config.guest_ipv4,
         config.guest_ipv6,
         config.gateway_mac,
@@ -305,9 +374,9 @@ pub fn smoltcp_poll_loop(
         config.guest_mac,
         config.mtu,
         tokio_handle.clone(),
-        outbound_proxy.clone(),
+        settings.proxy.clone(),
     );
-    udp_relay.set_max_sessions(max_udp_connections.and_then(ConnectionLimit::cap));
+    udp_relay.set_max_sessions(settings.udp.and_then(ConnectionLimit::cap));
     udp_relay.attach_dns_forwarder(dns_forwarder_handle.clone());
     let mut udp_fragments = Ipv4UdpFragmentReassembler::new();
     let mut ipv6_udp_fragments = Ipv6UdpFragmentReassembler::new();
@@ -335,6 +404,8 @@ pub fn smoltcp_poll_loop(
             revents: 0,
         },
     ];
+    shared.mark_enforcement_loop_starting();
+    let _enforcement_guard = EnforcementLoopGuard { shared: &shared };
     #[cfg(windows)]
     let wait_context = match windows_stack_wait_context(&shared) {
         Ok(context) => context,
@@ -344,39 +415,128 @@ pub fn smoltcp_poll_loop(
         }
     };
 
+    shared.begin_enforcement_loop();
+    let mut last_policy = network_policy.load();
+    let mut last_applied_gen = 0u64;
     loop {
+        // Snapshot policy, settings, and enforcement generation together under the
+        // enforcement read lock so a combined update never tears across rules and settings.
+        let (current_policy, settings_changed, seen_gen) = {
+            let guard = network_policy.read_guard();
+            let changed = if updates.has_changed().unwrap_or(false) {
+                settings = updates.borrow_and_update().clone();
+                true
+            } else {
+                false
+            };
+            let seen_gen = shared.published_enforcement_gen();
+            (Arc::clone(&guard.policy), changed, seen_gen)
+        };
+        if settings_changed {
+            conn_tracker.set_limit(settings.tcp.and_then(ConnectionLimit::cap));
+            port_publisher.set_limit(settings.inbound.and_then(ConnectionLimit::cap));
+            udp_relay.set_max_sessions(settings.udp.and_then(ConnectionLimit::cap));
+            udp_relay.set_proxy(settings.proxy.clone());
+        }
+        let tls_state = &settings.interception;
+        let outbound_proxy = &settings.proxy;
+        let strict = settings.strict;
         let now = smoltcp_now();
 
-        // ── Phase 1: Drain all guest frames with pre-inspection ──────────
+        let policy_changed = !Arc::ptr_eq(&last_policy, &current_policy);
+        let identity_changed = conn_tracker.take_identity_dirty();
+        let mut aborted_any = false;
+        if policy_changed || identity_changed {
+            // Revisit active outbound flows only when the policy or a flow's discovered
+            // SNI/CONNECT identity changed since the previous pass.
+            let ended =
+                conn_tracker.abort_denied(&mut sockets, &current_policy, |destination, source| {
+                    matches!(
+                        current_policy.evaluate_egress_with_source(
+                            destination,
+                            Protocol::Tcp,
+                            &shared,
+                            source
+                        ),
+                        EgressEvaluation::Deny
+                    )
+                });
+            aborted_any |= ended > 0;
+        }
+        if policy_changed {
+            port_publisher.revoke_denied(&mut sockets, &current_policy, &shared);
+            udp_relay.revoke_denied(|destination, names| {
+                current_policy.evaluate_egress_with_source(
+                    destination,
+                    Protocol::Udp,
+                    &shared,
+                    HostnameSource::Established { names, sni: None },
+                ) == EgressEvaluation::Deny
+            });
+            port_publisher.revoke_udp_denied(&current_policy, &shared);
+            last_policy = Arc::clone(&current_policy);
+            aborted_any = true;
+        }
+        if aborted_any {
+            loop {
+                let result = iface.poll_egress(now, &mut device, &mut sockets);
+                if matches!(result, smoltcp::iface::PollResult::None) {
+                    break;
+                }
+            }
+            if device.frames_emitted.swap(false, Ordering::Relaxed) {
+                shared.rx_wake.wake();
+            }
+        }
+        if seen_gen > last_applied_gen {
+            shared.mark_enforcement_applied(seen_gen);
+            last_applied_gen = seen_gen;
+        }
+
+        // ── Phase 1: Drain a bounded batch of guest frames with pre-inspection ──
+        let mut drained = 0usize;
+        let mut more_frames = false;
         while let Some(frame) = device.stage_next_frame() {
             if handle_gateway_icmp_echo(
                 frame,
                 &config,
                 &shared,
-                &network_policy,
+                &current_policy,
                 platform_policy.as_deref(),
             ) {
                 device.drop_staged_frame();
+                drained += 1;
+                if drained >= MAX_INGRESS_BATCH {
+                    more_frames = true;
+                    break;
+                }
                 continue;
             }
 
             if icmp_relay.relay_outbound_if_echo(
                 frame,
                 &config,
-                &network_policy,
+                &current_policy,
                 platform_policy.as_deref(),
             ) {
                 device.drop_staged_frame();
+                drained += 1;
+                if drained >= MAX_INGRESS_BATCH {
+                    more_frames = true;
+                    break;
+                }
                 continue;
             }
 
             match classify_frame(frame) {
                 FrameAction::TcpSyn { src, dst } => {
+                    let network_policy = Arc::clone(&current_policy);
+
                     let accept_mode = match DnsPortType::from_tcp(dst.port()) {
                         // Plain DNS: the interceptor enforces policy at
                         // the application layer (block list + rebind
                         // protection); bypass the network egress check.
-                        DnsPortType::Dns => TcpAcceptMode::AcceptImmediately,
+                        DnsPortType::Dns => TcpAcceptMode::DnsProxy,
                         // DoT: intercept only when TLS MITM is
                         // configured. Without it, the block list can't
                         // apply (traffic is encrypted end-to-end), so
@@ -387,7 +547,7 @@ pub fn smoltcp_poll_loop(
                         // per query by the forwarder.
                         DnsPortType::EncryptedDns => {
                             if tls_state.is_some() {
-                                TcpAcceptMode::AcceptImmediately
+                                TcpAcceptMode::DnsProxy
                             } else {
                                 tracing::debug!(%dst, "DoT port refused (TLS interception not configured); stub should fall back to TCP/53");
                                 TcpAcceptMode::Reject
@@ -451,7 +611,14 @@ pub fn smoltcp_poll_loop(
                     // including when both packets arrive in the same batch.
                     conn_tracker.cleanup_closed(&mut sockets);
                     if !conn_tracker.has_socket_for(&src, &dst) {
-                        conn_tracker.create_tcp_socket(src, dst, &mut sockets, accept_mode);
+                        conn_tracker.create_socket(
+                            src,
+                            dst,
+                            network_policy,
+                            &mut sockets,
+                            accept_mode,
+                            Some(&shared),
+                        );
                         shared.set_outbound_tcp_rejected(conn_tracker.rejected_connections());
                     }
 
@@ -466,7 +633,7 @@ pub fn smoltcp_poll_loop(
                         src,
                         dst,
                         &config,
-                        &network_policy,
+                        &current_policy,
                         platform_policy.as_deref(),
                         &shared,
                         &mut port_publisher,
@@ -486,7 +653,7 @@ pub fn smoltcp_poll_loop(
                             now,
                             &mut sockets,
                             &config,
-                            &network_policy,
+                            &current_policy,
                             platform_policy.as_deref(),
                             &shared,
                             &mut port_publisher,
@@ -508,7 +675,7 @@ pub fn smoltcp_poll_loop(
                             now,
                             &mut sockets,
                             &config,
-                            &network_policy,
+                            &current_policy,
                             platform_policy.as_deref(),
                             &shared,
                             &mut port_publisher,
@@ -533,12 +700,17 @@ pub fn smoltcp_poll_loop(
                     iface.poll_ingress_single(now, &mut device, &mut sockets);
                 }
             }
+            drained += 1;
+            if drained >= MAX_INGRESS_BATCH {
+                more_frames = true;
+                break;
+            }
         }
 
         for (handle, dst) in conn_tracker.poll_connects(&mut sockets) {
             let target = resolve_tcp_host_target(dst, config.gateway);
             let proxy = ResolvedOutboundProxy::select_for_destination(
-                &outbound_proxy,
+                outbound_proxy,
                 dst,
                 target.primary(),
             );
@@ -577,6 +749,9 @@ pub fn smoltcp_poll_loop(
         // Detect newly-established connections and spawn proxy tasks.
         let new_conns = conn_tracker.take_new_connections(&mut sockets);
         for conn in new_conns {
+            conn.proxy_connect
+                .follow_policy(network_policy.clone(), platform_policy.clone());
+            let proxy_connect = conn.proxy_connect.clone();
             if conn.policy_denied {
                 // Accepted only to answer 403; never dials upstream.
                 tcp_deny::spawn_deny_responder(
@@ -588,36 +763,6 @@ pub fn smoltcp_poll_loop(
                     tls_state.clone(),
                     conn.proxy_connect,
                 );
-                continue;
-            }
-            if let Some(ref tls_state) = tls_state
-                && tls_state
-                    .config
-                    .intercepted_ports
-                    .contains(&conn.dst.port())
-            {
-                // TLS-intercepted port — spawn TLS MITM proxy.
-                let connect_target = resolve_tcp_host_target(conn.dst, config.gateway);
-                let connection_outbound_proxy = ResolvedOutboundProxy::select_for_destination(
-                    &outbound_proxy,
-                    conn.dst,
-                    connect_target.primary(),
-                );
-                let proxy = TlsProxy::new(
-                    conn.upstream,
-                    conn.dst,
-                    connect_target,
-                    conn.from_smoltcp,
-                    conn.to_smoltcp,
-                    shared.clone(),
-                    tls_state.clone(),
-                    network_policy.clone(),
-                    strict,
-                    conn.proxy_connect,
-                    connection_outbound_proxy,
-                    dns_forwarder_handle.clone(),
-                );
-                tokio_handle.spawn(proxy.run());
                 continue;
             }
             if conn.dst.port() == 53 {
@@ -645,12 +790,22 @@ pub fn smoltcp_poll_loop(
                     dns_forwarder_handle.clone(),
                     shared.clone(),
                 );
-                tokio_handle.spawn(proxy.run());
+                let wake = shared.clone();
+                proxy_connect.track_task(
+                    tokio_handle
+                        .spawn(async move {
+                            proxy.run().await;
+                            wake.proxy_wake.wake();
+                        })
+                        .abort_handle(),
+                );
                 continue;
             }
-            if conn.dst.port() == 853
-                && let Some(ref tls_state) = tls_state
-            {
+            if conn.dst.port() == 853 {
+                let Some(tls_state) = tls_state else {
+                    conn.proxy_connect.mark_policy_denied();
+                    continue;
+                };
                 // Same "always upstream-connected" reasoning as plain DNS over TCP.
                 conn.proxy_connect.mark_connected();
 
@@ -667,13 +822,51 @@ pub fn smoltcp_poll_loop(
                     tls_state.clone(),
                     shared.clone(),
                 );
-                tokio_handle.spawn(proxy.run());
+                let wake = shared.clone();
+                proxy_connect.track_task(
+                    tokio_handle
+                        .spawn(async move {
+                            proxy.run().await;
+                            wake.proxy_wake.wake();
+                        })
+                        .abort_handle(),
+                );
+                continue;
+            }
+            if let Some(tls_state) = tls_state
+                && tls_state
+                    .config
+                    .intercepted_ports
+                    .contains(&conn.dst.port())
+            {
+                // TLS-intercepted port — spawn TLS MITM proxy.
+                let connect_target = resolve_tcp_host_target(conn.dst, config.gateway);
+                let connection_outbound_proxy = ResolvedOutboundProxy::select_for_destination(
+                    outbound_proxy,
+                    conn.dst,
+                    connect_target.primary(),
+                );
+                let proxy = TlsProxy::new(
+                    conn.upstream,
+                    conn.dst,
+                    connect_target,
+                    conn.from_smoltcp,
+                    conn.to_smoltcp,
+                    shared.clone(),
+                    tls_state.clone(),
+                    Arc::clone(&current_policy),
+                    strict,
+                    conn.proxy_connect,
+                    connection_outbound_proxy,
+                    dns_forwarder_handle.clone(),
+                );
+                proxy_connect.track_task(tokio_handle.spawn(proxy.run()).abort_handle());
                 continue;
             }
             // Plain TCP proxy.
             let connect_target = resolve_tcp_host_target(conn.dst, config.gateway);
             let connection_outbound_proxy = ResolvedOutboundProxy::select_for_destination(
-                &outbound_proxy,
+                outbound_proxy,
                 conn.dst,
                 connect_target.primary(),
             );
@@ -684,7 +877,7 @@ pub fn smoltcp_poll_loop(
                 conn.from_smoltcp,
                 conn.to_smoltcp,
                 shared.clone(),
-                network_policy.clone(),
+                Arc::clone(&current_policy),
                 // Load the current snapshot per connection so live secret
                 // updates apply to traffic the guest starts afterwards.
                 secrets.load(),
@@ -694,7 +887,7 @@ pub fn smoltcp_poll_loop(
                 connection_outbound_proxy,
                 dns_forwarder_handle.clone(),
             );
-            tokio_handle.spawn(proxy.run());
+            proxy_connect.track_task(tokio_handle.spawn(proxy.run()).abort_handle());
         }
 
         // Periodic cleanup is the idle fallback. TCP creation also reclaims
@@ -730,12 +923,17 @@ pub fn smoltcp_poll_loop(
 
         // Packet/proxy events wake us immediately. Otherwise sleep to the next
         // actual deadline, including cleanup even when the stack timer is later.
-        let timeout_ms = poll_timeout_ms(
-            stack_delay,
-            conn_tracker.deferred_close_delay(),
-            port_publisher.next_deadline_delay(),
-            CLEANUP_INTERVAL.saturating_sub(last_cleanup.elapsed()),
-        );
+        let pending_enforcement = shared.published_enforcement_gen() > last_applied_gen;
+        let timeout_ms = if more_frames || pending_enforcement {
+            0
+        } else {
+            poll_timeout_ms(
+                stack_delay,
+                conn_tracker.deferred_close_delay(),
+                port_publisher.next_deadline_delay(),
+                CLEANUP_INTERVAL.saturating_sub(last_cleanup.elapsed()),
+            )
+        };
 
         #[cfg(unix)]
         sleep_until_stack_wake(&shared, timeout_ms, &mut poll_fds);
@@ -861,10 +1059,15 @@ fn relay_udp_frame(
         DnsPortType::Other => {}
     }
 
-    // Policy is applied after reassembly, when the UDP destination port is known.
-    if platform_policy
-        .is_some_and(|policy| policy.evaluate_egress(dst, Protocol::Udp, shared).is_deny())
-    {
+    // Policy is applied after reassembly, when the UDP destination port is
+    // known. Each outgoing datagram loads the current snapshot: UDP has no
+    // handshake to admit, so there is no flow to pin a policy to. Reply
+    // sessions are revoked when a policy update denies their destination.
+    if platform_policy.is_some_and(|platform| {
+        platform
+            .evaluate_egress(dst, Protocol::Udp, shared)
+            .is_deny()
+    }) {
         return;
     }
 
@@ -880,7 +1083,13 @@ fn relay_udp_frame(
     // Resolve the host-side destination for the dial. `dst` stays unchanged so
     // reply frames are stamped with the IP the guest expects.
     let host_dst = resolve_host_dst(dst, config.gateway);
-    udp_relay.relay_outbound(frame, src, dst, host_dst);
+    udp_relay.relay_allowed(frame, src, dst, host_dst, |names| {
+        let source = names.map_or(HostnameSource::CacheOnly, |names| {
+            HostnameSource::Established { names, sni: None }
+        });
+        network_policy.evaluate_egress_with_source(dst, Protocol::Udp, shared, source)
+            != EgressEvaluation::Deny
+    });
 }
 
 /// Dispatch a complete datagram produced by fragment reassembly.
@@ -1006,8 +1215,8 @@ fn handle_gateway_icmp_echo(
     let tenant_denied = network_policy
         .evaluate_egress_ip(reply.dst, reply.protocol, shared)
         .is_deny();
-    let platform_denied = platform_policy.is_some_and(|policy| {
-        policy
+    let platform_denied = platform_policy.is_some_and(|platform| {
+        platform
             .evaluate_egress_ip(reply.dst, reply.protocol, shared)
             .is_deny()
     });
@@ -1252,12 +1461,14 @@ mod tests {
     use tokio::runtime::Handle;
     use tokio::time::timeout;
 
+    use super::super::{device::SmoltcpDevice, shared::SharedState};
     use crate::HOST_ALIAS;
     use crate::dns::Nameserver;
     use crate::engine::network::test_support::ipv6_loopback_unavailable;
     use crate::engine::tls::ca::CertAuthority;
     use crate::netstack::shared::ResolvedHostnameFamily;
     use crate::policy::{Destination, DestinationGroup, NetworkProfile, Rule};
+    use crate::ports::{BoundPublishedPorts, PortPublisherHandle};
     use crate::secrets::config::SecretsConfig;
     use crate::tcp::connection::NewConnection;
     use crate::udp::relay::construct_udp_response;
@@ -1309,14 +1520,15 @@ mod tests {
             ));
 
             let handle = Handle::current();
-            let publisher = PortPublisher::new(
+            let publisher = PortPublisher::with_live_controls(
                 BoundPublishedPorts::default(),
+                PortPublisherHandle::default(),
                 None,
                 config.guest_ipv4,
                 config.guest_ipv6,
                 config.gateway_mac,
                 config.guest_mac,
-                Arc::new(NetworkPolicy::none()),
+                NetworkPolicyHandle::new(NetworkPolicy::none()),
                 shared.clone(),
                 &handle,
             );
@@ -2214,6 +2426,64 @@ mod tests {
         );
     }
 
+    /// ICMP has no admitted flow to pin a snapshot to, so each echo request
+    /// is answered — or dropped — according to the policy in force when it
+    /// arrives.
+    #[test]
+    fn gateway_icmp_echo_follows_a_live_policy_swap() {
+        let shared = SharedState::new(4);
+        let gateway = Ipv4Addr::new(100, 96, 0, 1);
+        let guest = Ipv4Addr::new(100, 96, 0, 2);
+        shared.set_gateway_ips(Some(gateway), None);
+        let poll_config = PollLoopConfig {
+            gateway_mac: [0x02, 0, 0, 0, 0, 1],
+            guest_mac: [0x02, 0, 0, 0, 0, 2],
+            gateway: GatewayIps {
+                ipv4: Some(gateway),
+                ipv6: None,
+            },
+            guest_ipv4: Some(guest),
+            guest_ipv6: None,
+            mtu: 1500,
+        };
+        let frame = build_icmpv4_echo_frame(
+            poll_config.guest_mac,
+            poll_config.gateway_mac,
+            guest.octets(),
+            gateway.octets(),
+            0x1234,
+            0xABCD,
+            b"ping",
+        );
+        let policy = NetworkPolicyHandle::new(NetworkPolicy::allow_all());
+
+        assert!(handle_gateway_icmp_echo(
+            &frame,
+            &poll_config,
+            &shared,
+            &policy.load(),
+            None
+        ));
+        assert!(
+            shared.rx_ring.pop().is_some(),
+            "allowed gateway ICMP should queue a reply"
+        );
+
+        policy.replace(NetworkPolicy::none());
+
+        assert!(handle_gateway_icmp_echo(
+            &frame,
+            &poll_config,
+            &shared,
+            &policy.load(),
+            None
+        ));
+        assert!(
+            shared.rx_ring.pop().is_none(),
+            "the next echo request must honor the updated policy"
+        );
+    }
+
     #[test]
     fn platform_public_floor_consumes_gateway_echo_without_replying() {
         let shared = SharedState::new(4);
@@ -2614,21 +2884,18 @@ mod tests {
         let loop_shared = shared.clone();
         let handle = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
-            smoltcp_poll_loop(
+            run_poll_loop(
                 loop_shared,
                 leak_poll_config(),
-                NetworkPolicy::allow_all(),
+                NetworkPolicyHandle::new(NetworkPolicy::allow_all()),
+                PortPublisherHandle::default(),
                 None,
                 DnsConfig::default(),
-                None,
+                Default::default(),
                 BoundPublishedPorts::default(),
-                false,
-                None,
-                None,
-                None,
+                tokio::sync::watch::channel(Arc::new(Default::default())).1,
                 handle,
                 SecretsHandle::new(Default::default()),
-                None,
             );
         });
         let send = |guest_port, control, seq, ack, payload: &[u8]| {
@@ -2770,21 +3037,18 @@ mod tests {
         let loop_shared = shared.clone();
         let handle = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
-            smoltcp_poll_loop(
+            run_poll_loop(
                 loop_shared,
                 leak_poll_config(),
-                NetworkPolicy::allow_all(),
+                NetworkPolicyHandle::new(NetworkPolicy::allow_all()),
+                PortPublisherHandle::default(),
                 None,
                 DnsConfig::default(),
-                None,
+                Default::default(),
                 BoundPublishedPorts::default(),
-                false,
-                None,
-                None,
-                None,
+                tokio::sync::watch::channel(Arc::new(Default::default())).1,
                 handle,
                 SecretsHandle::new(Default::default()),
-                None,
             );
         });
 
@@ -2907,6 +3171,13 @@ mod tests {
         None
     }
 
+    /// Policy snapshot these teardown and capacity tests admit SYNs under.
+    /// They assert socket lifecycle, not policy, so an allow-all snapshot
+    /// stands in for whatever the poll loop would have loaded.
+    fn admitting_policy() -> Arc<NetworkPolicy> {
+        Arc::new(NetworkPolicy::allow_all())
+    }
+
     /// Drive guest→server handshake to ESTABLISHED, returning (server_isn,
     /// guest_seq_after_handshake).
     fn handshake(
@@ -2938,7 +3209,14 @@ mod tests {
         // 1) Guest SYN — tracker creates the listening socket first (as the
         //    real poll loop does), then smoltcp completes the handshake.
         assert!(
-            tracker.create_tcp_socket(src, dst, sockets, TcpAcceptMode::AcceptImmediately),
+            tracker.create_socket(
+                src,
+                dst,
+                admitting_policy(),
+                sockets,
+                TcpAcceptMode::AcceptImmediately,
+                None,
+            ),
             "socket creation should succeed under the limit"
         );
         ingress(
@@ -3379,14 +3657,28 @@ mod tests {
         );
         let src = SocketAddr::new(Ipv4Addr::from(GUEST_IP).into(), 40001);
         let dst = SocketAddr::new(Ipv4Addr::from(SERVER_IP).into(), 443);
-        assert!(!tracker.create_tcp_socket(src, dst, &mut sockets, TcpAcceptMode::Reject));
+        assert!(!tracker.create_socket(
+            src,
+            dst,
+            Arc::new(NetworkPolicy::none()),
+            &mut sockets,
+            TcpAcceptMode::Reject,
+            None,
+        ));
         assert_eq!(
             tracker.rejected_connections(),
             0,
             "policy denials are not cap rejections"
         );
         assert!(
-            !tracker.create_tcp_socket(src, dst, &mut sockets, TcpAcceptMode::AcceptImmediately),
+            !tracker.create_socket(
+                src,
+                dst,
+                admitting_policy(),
+                &mut sockets,
+                TcpAcceptMode::AcceptImmediately,
+                None,
+            ),
             "the pending reset still owns its socket budget"
         );
         assert_eq!(tracker.rejected_connections(), 1);
@@ -3401,11 +3693,13 @@ mod tests {
         let (_, _, _, _, rst) = last_tcp_reply(&shared).expect("RST must reach guest");
         assert!(rst);
         // No periodic cleanup call: allocating the next SYN reclaims the slot.
-        assert!(tracker.create_tcp_socket(
+        assert!(tracker.create_socket(
             src,
             dst,
+            admitting_policy(),
             &mut sockets,
-            TcpAcceptMode::AcceptImmediately
+            TcpAcceptMode::AcceptImmediately,
+            None,
         ));
         assert_eq!(
             tracker.rejected_connections(),
@@ -3437,11 +3731,13 @@ mod tests {
         );
         let src = SocketAddr::new(Ipv4Addr::from(GUEST_IP).into(), 40000);
         let dst = SocketAddr::new(Ipv4Addr::from(SERVER_IP).into(), 443);
-        assert!(tracker.create_tcp_socket(
+        assert!(tracker.create_socket(
             src,
             dst,
+            admitting_policy(),
             &mut sockets,
-            TcpAcceptMode::AcceptImmediately
+            TcpAcceptMode::AcceptImmediately,
+            None,
         ));
         ingress(
             build_tcp_frame(40000, 443, TcpControl::Syn, 1000, None, &[]),
@@ -3464,11 +3760,13 @@ mod tests {
         );
         assert_eq!(only_tcp_state(&sockets), Some(tcp::State::Listen));
         let next_src = SocketAddr::new(Ipv4Addr::from(GUEST_IP).into(), 40001);
-        assert!(tracker.create_tcp_socket(
+        assert!(tracker.create_socket(
             next_src,
             dst,
+            admitting_policy(),
             &mut sockets,
-            TcpAcceptMode::AcceptImmediately
+            TcpAcceptMode::AcceptImmediately,
+            None,
         ));
         assert!(!tracker.has_socket_for(&src, &dst));
     }
@@ -3537,11 +3835,13 @@ mod tests {
         tracker.cleanup_closed(&mut sockets);
         let src = SocketAddr::new(Ipv4Addr::from(GUEST_IP).into(), 40001);
         let dst = SocketAddr::new(Ipv4Addr::from(SERVER_IP).into(), 443);
-        assert!(!tracker.create_tcp_socket(
+        assert!(!tracker.create_socket(
             src,
             dst,
+            admitting_policy(),
             &mut sockets,
-            TcpAcceptMode::AcceptImmediately
+            TcpAcceptMode::AcceptImmediately,
+            None,
         ));
         assert_eq!(only_tcp_state(&sockets), Some(tcp::State::TimeWait));
     }
@@ -3576,7 +3876,14 @@ mod tests {
         // sees egress as unreachable.
         let src = SocketAddr::new(Ipv4Addr::from(GUEST_IP).into(), 40004);
         assert!(
-            !tracker.create_tcp_socket(src, dst, &mut sockets, TcpAcceptMode::AcceptImmediately),
+            !tracker.create_socket(
+                src,
+                dst,
+                admitting_policy(),
+                &mut sockets,
+                TcpAcceptMode::AcceptImmediately,
+                None,
+            ),
             "creation at the limit must be refused",
         );
     }

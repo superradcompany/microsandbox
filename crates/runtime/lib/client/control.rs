@@ -386,9 +386,18 @@ pub struct ControlCapabilities {
     /// Same-epoch composite checkpoint capture is available.
     #[serde(default)]
     pub checkpoint_create: bool,
+
     /// Disk-only live capture is available without full-state admission.
     #[serde(default)]
     pub disk_checkpoint_create: bool,
+
+    /// Framed generation-three `control.network.modify` is served.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_modify: bool,
+
+    /// `control.network.modify` can also update what the guest trusts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_guest_trust: bool,
 }
 
 /// Host-confirmed resident suspension state.
@@ -586,6 +595,8 @@ mod tests {
                 pause_resume: true,
                 disk_compact: true,
                 disk_compact_owned: true,
+                network_modify: false,
+                network_guest_trust: false,
             }),
             ..Default::default()
         };

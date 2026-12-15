@@ -210,6 +210,7 @@ pub use handle::{
 pub use identity::SandboxId;
 pub use init::{HandoffInit, InitOptionsBuilder};
 pub use inspection::{SandboxInfo, SandboxLaunchInfo};
+pub use ipnetwork::{Ipv4Network, Ipv6Network};
 pub use metrics::SandboxMetrics;
 #[cfg(feature = "local")]
 pub use metrics::{
@@ -231,7 +232,15 @@ pub use microsandbox_network::{HttpConnectCredentials, OutboundProxy, Socks5Cred
 #[cfg(feature = "local")]
 pub use microsandbox_runtime::control::PauseControlState as SandboxPauseState;
 pub use microsandbox_types::SandboxLogLevel as LogLevel;
+pub use microsandbox_types::modify::network::{
+    CertCacheModification, DnsModification, HttpModification, InterceptCaModification,
+    NetworkInterfaceModification, NetworkModification, NetworkRateLimitModification,
+    RateLimitModification, TlsModification,
+};
 pub use microsandbox_types::pull_progress::{PullProgress, PullProgressHandle};
+pub use microsandbox_types::{
+    Action as NetworkAccessAction, NetworkPolicy as NetworkAccessPolicy, Rule as NetworkAccessRule,
+};
 pub use microsandbox_types::{CpuPlacement, PullPolicy};
 #[cfg(feature = "net")]
 pub use microsandbox_types::{
@@ -247,6 +256,10 @@ pub use microsandbox_types::{
     VsockSpec, VsockSpecPatch,
 };
 pub use microsandbox_types::{ExternalMountRestorePolicy, ExternalMountWarning};
+pub use microsandbox_types::{
+    OutboundProxy as OutboundProxySpec, ScopedUpstreamCaCert, ScopedVerifyUpstream,
+    TokenBucketConfig,
+};
 pub use restore_builder::RestoreBuilder;
 #[cfg(feature = "net")]
 pub use restore_builder::RestoreNetworkBuilder;
@@ -272,10 +285,11 @@ pub use modify::SandboxModificationResult;
 #[cfg(any(feature = "local", feature = "cloud"))]
 pub use modify::{
     ChangeKind, ConfigPlannedChange, ModificationConflict, ModificationDisposition,
-    ModificationPolicy, ModificationWarning, PlannedChange, PublishedPortKey,
-    ResourceConvergenceState, ResourceKind, ResourceResizeStatus, SandboxModificationBuilder,
-    SandboxModificationPatch, SandboxModificationPlan, SecretChangeKind, SecretModificationPatch,
-    SecretPatchBuilder, SecretPlannedChange, SecretSource,
+    ModificationPolicy, ModificationWarning, NetworkModificationBuilder, PlannedChange,
+    PublishedPortKey, ResourceConvergenceState, ResourceKind, ResourceResizeStatus,
+    SandboxModificationBuilder, SandboxModificationPatch, SandboxModificationPlan,
+    SecretChangeKind, SecretModificationPatch, SecretPatchBuilder, SecretPlannedChange,
+    SecretSource,
 };
 #[cfg(not(feature = "local"))]
 pub use remote_only::DEFAULT_RESIZE_READ_TIMEOUT;

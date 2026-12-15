@@ -521,6 +521,32 @@ impl CheckpointCoordinator {
         self.inherited_memory = memory;
     }
 
+    /// Update the cached interception CA fingerprint after a live TLS change so
+    /// subsequent full checkpoints validate restores against the active signer.
+    #[cfg(feature = "net")]
+    pub(crate) fn set_intercept_ca_sha256(&mut self, digest: Option<String>) {
+        let Some(binding) = self.network_resource_binding.as_mut() else {
+            return;
+        };
+
+        match digest {
+            Some(digest) => {
+                binding.insert("intercept_ca_sha256".into(), digest);
+            }
+            None => {
+                binding.remove("intercept_ca_sha256");
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "net"))]
+    pub(crate) fn intercept_ca_sha256(&self) -> Option<&str> {
+        self.network_resource_binding
+            .as_ref()
+            .and_then(|binding| binding.get("intercept_ca_sha256"))
+            .map(String::as_str)
+    }
+
     /// Seal the owned disk at a crash-consistent cut without capturing RAM or guest execution.
     pub(crate) fn capture_disk(
         &mut self,

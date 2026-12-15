@@ -503,6 +503,7 @@ fn project_secrets(
 ) -> Result<ProjectedPatch<'_>, CloudModificationRejection> {
     let unsupported = |field| Err(CloudModificationRejection::UnsupportedField { field });
     let SandboxModificationPatch {
+        network,
         cpus,
         max_cpus,
         memory_mib,
@@ -521,6 +522,9 @@ fn project_secrets(
         secrets_remove,
     } = patch;
 
+    if network.is_some() {
+        return unsupported("network");
+    }
     if cpus.is_some() {
         return unsupported("cpus");
     }

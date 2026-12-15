@@ -94,7 +94,9 @@ async fn protected_forwarder(upstream: SocketAddr) -> Arc<DnsForwarder> {
     let mut dot = crate::policy::Rule::allow_dns();
     dot.protocols = vec![crate::policy::Protocol::Tcp];
     dot.ports = vec![crate::policy::PortRange::single(853)];
-    Arc::make_mut(&mut mutable.network_policy).rules.push(dot);
+    let mut policy = (*mutable.network_policy.load()).clone();
+    policy.rules.push(dot);
+    mutable.network_policy.replace(policy);
     mutable
         .shared
         .set_nat64_prefixes(vec!["64:ff9b::/96".parse().unwrap()]);
@@ -163,10 +165,10 @@ async fn gateway_private_reverse_never_reaches_upstream() {
 #[tokio::test]
 async fn one_private_range_does_not_authorize_local_discovery() {
     let (upstream, hits) = resolver(public_answer).await;
-    let mut forwarder = protected_forwarder(upstream).await;
-    Arc::make_mut(&mut Arc::get_mut(&mut forwarder).unwrap().network_policy)
-        .rules
-        .push(egress_rule("10.0.0.0/8", Action::Allow));
+    let forwarder = protected_forwarder(upstream).await;
+    let mut policy = (*forwarder.network_policy.load()).clone();
+    policy.rules.push(egress_rule("10.0.0.0/8", Action::Allow));
+    forwarder.network_policy.replace(policy);
     for transport in [Transport::Udp, Transport::Tcp, Transport::Dot] {
         let result = query(&forwarder, "printer.local.", RecordType::A, transport).await;
         assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
@@ -177,10 +179,11 @@ async fn one_private_range_does_not_authorize_local_discovery() {
 #[tokio::test]
 async fn reverse_zone_checks_denied_interior_not_just_endpoints() {
     let (upstream, hits) = resolver(public_answer).await;
-    let mut forwarder = protected_forwarder(upstream).await;
-    let policy = Arc::make_mut(&mut Arc::get_mut(&mut forwarder).unwrap().network_policy);
+    let forwarder = protected_forwarder(upstream).await;
+    let mut policy = (*forwarder.network_policy.load()).clone();
     policy.rules.push(egress_rule("10.1.0.0/16", Action::Deny));
     policy.rules.push(egress_rule("10.0.0.0/8", Action::Allow));
+    forwarder.network_policy.replace(policy);
     for transport in [Transport::Udp, Transport::Tcp, Transport::Dot] {
         let result = query(&forwarder, "10.in-addr.arpa.", RecordType::PTR, transport).await;
         assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
@@ -333,9 +336,9 @@ async fn response_authorization_refreshes_bindings_changed_during_upstream_wait(
         .await;
         let mut forwarder = protected_forwarder(upstream).await;
         let mutable = Arc::get_mut(&mut forwarder).unwrap();
-        Arc::make_mut(&mut mutable.network_policy)
-            .rules
-            .push(egress_rule("10.0.0.0/8", Action::Allow));
+        let mut policy = (*mutable.network_policy.load()).clone();
+        policy.rules.push(egress_rule("10.0.0.0/8", Action::Allow));
+        mutable.network_policy.replace(policy);
         let mut floor = if remove_allow {
             NetworkPolicy::none()
         } else {

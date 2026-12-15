@@ -64,6 +64,7 @@ net = ["dep:microsandbox-network", "microsandbox-runtime?/encrypted-snapshot-ide
 
 [dependencies]
 age = { workspace = true, optional = true }
+ipnetwork.workspace = true
 microsandbox-filesystem = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 astral-tokio-tar = { workspace = true, optional = true }
@@ -134,7 +135,6 @@ h2 = "0.4"
 hex.workspace = true
 http = "1"
 microsandbox-db.workspace = true
-ipnetwork.workspace = true
 microsandbox-network.workspace = true
 rand.workspace = true
 rcgen.workspace = true

@@ -1065,6 +1065,11 @@ char *msb_sandbox_attach_shell(uint64_t cancel_id,
 bool msb_supports_port_modification(void);
 
 /**
+ * Capability marker for network modification in the Go bindings.
+ */
+bool msb_supports_network_modification(void);
+
+/**
  * Capability marker for secret policy modification in the Go bindings.
  */
 bool msb_supports_secret_policy_modification(void);

@@ -9,7 +9,7 @@ use crate::error::ProtocolResult;
 //--------------------------------------------------------------------------------------------------
 
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u8 = 13;
+pub const PROTOCOL_VERSION: u8 = 14;
 
 /// Frame flag: this is the last message for the given correlation ID.
 ///
@@ -177,6 +177,14 @@ pub enum MessageType {
     /// Guest reports the root filesystem and device capacities.
     #[strum(serialize = "core.root_disk.state")]
     RootDiskState,
+
+    /// Host replaces the certificates installed by Microsandbox.
+    #[strum(serialize = "core.tls.trust.update")]
+    TlsTrustUpdate,
+
+    /// Guest confirms the managed trust changes.
+    #[strum(serialize = "core.tls.trust.updated")]
+    TlsTrustUpdated,
 
     /// Peer reports a recoverable protocol-level error.
     #[strum(serialize = "core.error")]
@@ -384,6 +392,7 @@ impl MessageType {
             | Self::WorkloadThawed
             | Self::RootDiskState
             | Self::ObservedResources
+            | Self::TlsTrustUpdated
             | Self::CoreError
             | Self::ExecExited
             | Self::ExecFailed
@@ -442,6 +451,7 @@ impl MessageType {
             | Self::ExecSignal => 1,
             Self::ExecOutputAck | Self::ExecStdinAck => 10,
             Self::ExecDefaultsUpdate | Self::ExecDefaultsUpdated => 13,
+            Self::TlsTrustUpdate | Self::TlsTrustUpdated => 14,
             Self::FsRequest | Self::FsResponse | Self::FsData => 2,
             Self::FsReadFile | Self::FsWriteFile => 12,
             Self::CoreError => 5,
@@ -806,6 +816,11 @@ mod tests {
         assert!(MessageType::ExecDefaultsUpdate.is_available_at(13));
         assert!(!MessageType::ExecDefaultsUpdated.is_available_at(12));
         assert!(MessageType::ExecDefaultsUpdated.is_available_at(13));
+        // Managed guest trust updates are generation-14 only.
+        for message in [MessageType::TlsTrustUpdate, MessageType::TlsTrustUpdated] {
+            assert!(!message.is_available_at(13));
+            assert!(message.is_available_at(14));
+        }
     }
 
     #[test]

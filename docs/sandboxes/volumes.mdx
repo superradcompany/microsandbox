@@ -164,14 +164,6 @@ msb create alpine --name config-reader \
 Use an owned volume when the data belongs to one sandbox. No volume name or separate cleanup is needed. It starts empty, survives stop/start, and is removed with the sandbox. Mounting over an existing image directory hides its contents; it does not copy them into the volume.
 
 <CodeGroup>
-```bash CLI
-msb create alpine --name app --mount-owned /data
-
-# An ext4 disk, useful for Docker's data root
-msb create docker:dind --name docker-app \
-  --mount-owned /var/lib/docker:kind=disk,size=10G
-```
-
 ```typescript TypeScript
 const sb = await Sandbox.builder("app").image("alpine")
   .volume("/data", (v) => v.owned())
@@ -201,6 +193,14 @@ sb, err := m.CreateSandbox(ctx, "app", m.WithImage("alpine"),
         "/disk": m.Mount.Owned(m.OwnedVolumeOptions{Kind: m.VolumeKindDisk, SizeMiB: 1024}),
     }),
 )
+```
+
+```bash CLI
+msb create alpine --name app --mount-owned /data
+
+# An ext4 disk, useful for Docker's data root
+msb create docker:dind --name docker-app \
+  --mount-owned /var/lib/docker:kind=disk,size=10G
 ```
 </CodeGroup>
 

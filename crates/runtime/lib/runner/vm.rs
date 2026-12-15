@@ -472,6 +472,21 @@ type NetworkSecretsHandle = microsandbox_network::secrets::handle::SecretsHandle
 type NetworkSecretsHandle = ();
 
 #[cfg(feature = "net")]
+type NetworkPolicyHandle = microsandbox_network::policy::NetworkPolicyHandle;
+#[cfg(not(feature = "net"))]
+type NetworkPolicyHandle = ();
+
+#[cfg(feature = "net")]
+type NetworkPortsHandle = microsandbox_network::ports::PortPublisherHandle;
+#[cfg(not(feature = "net"))]
+type NetworkPortsHandle = ();
+
+#[cfg(feature = "net")]
+type NetworkSettingsHandle = microsandbox_network::network::NetworkSettingsHandle;
+#[cfg(not(feature = "net"))]
+type NetworkSettingsHandle = ();
+
+#[cfg(feature = "net")]
 type NetworkActivationHandle = microsandbox_network::network::NetworkActivationHandle;
 
 #[cfg(not(feature = "net"))]
@@ -482,6 +497,9 @@ type VmBuildOutput = (
     Option<NetworkTerminationHandle>,
     Option<NetworkMetricsHandle>,
     Option<NetworkSecretsHandle>,
+    Option<NetworkPolicyHandle>,
+    Option<NetworkPortsHandle>,
+    Option<NetworkSettingsHandle>,
     Option<NetworkActivationHandle>,
     Option<Vec<u8>>,
     GuestBootstrap,
@@ -1259,6 +1277,9 @@ fn run(
         _network_termination_handle,
         network_metrics_handle,
         _network_secrets_handle,
+        _network_policy_handle,
+        _network_ports_handle,
+        _network_settings_handle,
         network_activation_handle,
         bootstrap_frame,
         resolved_bootstrap,
@@ -1362,6 +1383,13 @@ fn run(
             retention,
             db.clone(),
         );
+        #[cfg(feature = "net")]
+        let executor = executor.map(|executor| {
+            executor
+                .with_network_policy(_network_policy_handle)
+                .with_network_ports(_network_ports_handle)
+                .with_network_settings(_network_settings_handle)
+        });
         let context = super::control::ControlContext {
             executor: match executor {
                 Ok(executor) => Arc::new(executor),
@@ -2776,6 +2804,15 @@ fn build_vm(
     let mut network_termination_handle = None;
     let mut network_metrics_handle = None;
     let mut network_secrets_handle = None;
+    let mut network_policy_handle = None;
+    #[cfg(feature = "net")]
+    let mut network_ports_handle = None;
+    #[cfg(not(feature = "net"))]
+    let network_ports_handle = None;
+    #[cfg(feature = "net")]
+    let mut network_settings_handle = None;
+    #[cfg(not(feature = "net"))]
+    let network_settings_handle = None;
     #[cfg(feature = "net")]
     let mut network_activation_handle = None;
     #[cfg(not(feature = "net"))]
@@ -2904,6 +2941,9 @@ fn build_vm(
         }
         network_termination_handle = Some(network.termination_handle());
         network_metrics_handle = Some(network.metrics_handle());
+        network_policy_handle = Some(network.network_policy_handle());
+        network_ports_handle = Some(network.port_publisher_handle());
+        network_settings_handle = Some(network.settings_handle());
         // Only sandboxes that booted with secrets can be live-reconfigured:
         // new placeholders cannot be introduced into a running guest, so a
         // secret-free boot never needs the secrets side of the control socket.
@@ -3092,6 +3132,9 @@ fn build_vm(
         network_termination_handle,
         network_metrics_handle,
         network_secrets_handle,
+        network_policy_handle,
+        network_ports_handle,
+        network_settings_handle,
         network_activation_handle,
         bootstrap_frame,
         bootstrap,

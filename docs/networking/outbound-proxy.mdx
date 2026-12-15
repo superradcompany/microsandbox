@@ -70,14 +70,78 @@ sb = Microsandbox::Sandbox.create(
 ```
 
 ```bash CLI
-# Choose one:
-msb create python --name proxied --proxy http://127.0.0.1:3128
-msb create python --name proxied --proxy socks4://127.0.0.1:1080
 msb create python --name proxied --proxy socks5://127.0.0.1:1080
 ```
 </CodeGroup>
 
 SDK addresses use `IP:port`. The `msb run` and `msb create` commands accept `--proxy http://IP:port`, `socks4://IP:port`, or `socks5://IP:port`. Proxy URIs reject user information, paths, query parameters, and fragments; SOCKS authentication uses separate CLI flags.
+
+<span id="change-an-existing-proxy" />
+
+### Change proxy
+
+For a local sandbox, switch to an HTTP CONNECT proxy listening on the host at `127.0.0.1:3128`. The proxy must already be running, and the runtime must support [HTTP CONNECT](#http-connect). New connections use this proxy. Established TCP connections keep their current route. Later, clear the proxy to return to direct connections, subject to the same access rules.
+
+<CodeGroup>
+```typescript TypeScript
+await sb.modify({
+  network: {
+    outboundProxy: {
+      protocol: "http_connect",
+      address: "127.0.0.1:3128",
+    },
+  },
+});
+
+// Later, remove the proxy.
+await sb.modify({ network: { outboundProxy: null } });
+```
+
+```rust Rust
+use microsandbox::OutboundProxySpec;
+
+sb.modify()
+    .network(|n| n.outbound_proxy(OutboundProxySpec::HttpConnect {
+        address: "127.0.0.1:3128".into(),
+        credentials: None,
+    }))
+    .apply().await?;
+
+// Later, remove the proxy.
+sb.modify().network(|n| n.clear_outbound_proxy()).apply().await?;
+```
+
+```python Python
+from microsandbox import NetworkModification, OutboundProxy
+
+await sb.modify(
+    network=NetworkModification(outbound_proxy=OutboundProxy.http_connect("127.0.0.1:3128")),
+)
+
+# Later, remove the proxy.
+await sb.modify(network=NetworkModification(outbound_proxy=None))
+```
+
+```go Go
+_, err := sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{OutboundProxy: m.HTTPConnectProxy("127.0.0.1:3128")},
+})
+if err != nil { return err }
+
+// Later, remove the proxy.
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    Network: &m.NetworkModification{ClearOutboundProxy: true},
+})
+```
+
+```bash CLI
+msb modify proxied --proxy http://127.0.0.1:3128
+
+# Later, remove the proxy.
+msb modify proxied --clear-proxy
+```
+</CodeGroup>
+A managed proxy configuration still takes precedence; clearing the sandbox override does not bypass it.
 
 ## HTTP CONNECT
 

@@ -10,6 +10,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::identity::{DatabaseIdentity, ProcessStart};
+use super::owner::SESSION_VERIFY_TIMEOUT;
 use super::session::ControlSession;
 
 //--------------------------------------------------------------------------------------------------
@@ -108,7 +109,7 @@ impl ControlSessions {
                 .map(|(key, entry)| (*key, entry.clone()))
                 .collect::<Vec<_>>()
         };
-        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let until = tokio::time::Instant::now() + SESSION_VERIFY_TIMEOUT;
         for (old, entry) in candidates {
             // A different key may come from a delayed lookup of a previous
             // run. Verify the cached owner before retiring its session so a
