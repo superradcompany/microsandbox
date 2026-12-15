@@ -8,7 +8,10 @@ import "context"
 // The returned stream is the same FsReadStream as SandboxFSOps.ReadStream and
 // must be closed with its Close method. Use it instead of ReadAt for large
 // ranges: data is delivered in chunks, and the stream keeps the open handle
-// (and the run it retains) alive until it is released.
+// (and the run it retains) from being released until the stream closes.
+//
+// Finish the stream before Close on the handle: Close releases the guest
+// handle and may interrupt the stream.
 //
 // After Close, ReadStreamAt returns ErrInvalidHandle. A nil or zero-value
 // handle is invalid in the same way.
@@ -28,6 +31,10 @@ func (h *FsHandle) ReadStreamAt(ctx context.Context, offset uint64, length *uint
 //
 // The returned stream is the same FsWriteStream as SandboxFSOps.WriteStream.
 // It must be closed with Close(ctx), which finalizes the write.
+//
+// Finish the stream before Close on the handle: Close releases the guest
+// handle and may interrupt the stream, so an unfinished write stream may not
+// finalize.
 //
 // After Close on the handle, WriteStreamAt returns ErrInvalidHandle. A nil or
 // zero-value handle is invalid in the same way.
