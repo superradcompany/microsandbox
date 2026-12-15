@@ -13,6 +13,7 @@ mod process_exit;
 mod process_exit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod signals;
+mod start;
 mod stop;
 
 #[cfg(test)]
@@ -45,7 +46,7 @@ use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
-use super::{LocalContext, creation, volume::lock_named_volume_mounts};
+use super::{LocalContext, creation};
 use crate::MicrosandboxResult;
 use crate::context::local::creation::CreationStorage;
 use crate::context::{
@@ -65,7 +66,6 @@ use crate::sandbox::{
     load_sandbox_record, validate_env, validate_hostname, validate_labels, validate_volume_mounts,
 };
 use crate::secret_store::{ManagedSecretRefs, ManagedSecretStore};
-use crate::volume::lock_volume_name;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -372,42 +372,6 @@ impl LocalContext {
                 Err(err)
             }
         }
-    }
-
-    /// Protect mount resolution until the committed Starting row blocks volume removal.
-    async fn claim_sandbox_start(
-        &self,
-        write_db: &DbWriteConnection,
-        model: &sandbox_entity::Model,
-        config: &SandboxConfig,
-        named_volume_locks: Option<&[Arc<File>]>,
-    ) -> MicrosandboxResult<bool> {
-        // Modify owns its locks across both the requested start and rollback.
-        let _owned_named_volume_locks = if named_volume_locks.is_none() {
-            lock_named_volume_mounts(
-                config,
-                |name| async move { lock_volume_name(self, &name).await },
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-        self.resolve_named_volumes(config).await?;
-        self.validate_start_state(config, &self.sandboxes_dir().join(&model.name))?;
-
-        // A stopped edit can save a new configuration until this claim succeeds.
-        Self::compare_and_set_sandbox_status_with_config(
-            write_db,
-            model.id,
-            &[
-                SandboxStatus::Created,
-                SandboxStatus::Stopped,
-                SandboxStatus::Crashed,
-            ],
-            SandboxStatus::Starting,
-            Some(&model.config),
-        )
-        .await
     }
 
     /// Local lifecycle: stop a sandbox by name.
