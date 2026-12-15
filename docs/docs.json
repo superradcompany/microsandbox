@@ -885,6 +885,22 @@
     {
       "source": "/sandboxes/networking/overview",
       "destination": "/networking/overview"
+    },
+    {
+      "source": "/sandboxes/networking",
+      "destination": "/networking/overview"
+    },
+    {
+      "source": "/references/cli",
+      "destination": "/cli/overview"
+    },
+    {
+      "source": "/cli/commands",
+      "destination": "/cli/overview"
+    },
+    {
+      "source": "/pricing",
+      "destination": "/cloud/pricing"
     }
   ],
   "integrations": {
