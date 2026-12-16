@@ -498,6 +498,7 @@ impl Image {
             ImageLoadOptions {
                 tags,
                 progress: None,
+                cancel: None,
             },
             |image| async move {
                 Self::persist(local, &image.reference, image.metadata)

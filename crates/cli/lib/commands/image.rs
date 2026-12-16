@@ -694,6 +694,46 @@ pub async fn run_inspect(args: ImageInspectArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// SIGINT/SIGTERM listeners for long-running image operations.
+struct TerminationSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl TerminationSignals {
+    /// Register synchronously so a signal arriving before the first await is not missed.
+    #[cfg(unix)]
+    fn register() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn register() -> io::Result<Self> {
+        Ok(Self {})
+    }
+
+    /// Wait for a signal and return the conventional `128 + signo` exit code.
+    #[cfg(unix)]
+    async fn recv(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.interrupt.recv() => 130,
+            _ = self.terminate.recv() => 143,
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn recv(&mut self) -> i32 {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
+}
+
 /// Execute `msb image load` / `msb load`.
 pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     let backend = crate::commands::common::resolve_local_backend()?;
@@ -742,12 +782,16 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     };
 
     let cache_operation = microsandbox_image::GlobalCache::new(&cache_dir)?;
-    let loaded = microsandbox_image::load_archive_with_materialization(
+    // Register before the first await so an early signal is not missed.
+    let mut signals = TerminationSignals::register()?;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut load = Box::pin(microsandbox_image::load_archive_with_materialization(
         &cache_operation,
         input_path,
         ImageLoadOptions {
             tags: args.tag.clone(),
             progress: Some(sender),
+            cancel: Some(cancel.clone()),
         },
         materialization.image_materialization(),
         |image| async move {
@@ -756,13 +800,34 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
                 .map(|_| ())
                 .map_err(|error| microsandbox_image::ImageError::Io(std::io::Error::other(error)))
         },
-    )
-    .await;
+    ));
+    let mut interrupted = None;
+    let loaded = tokio::select! {
+        result = &mut load => Some(result),
+        code = signals.recv() => { interrupted = Some(code); None }
+    };
+    let loaded = match loaded {
+        Some(result) => result,
+        None => {
+            // Stop staging at the next chunk so the worker unlinks its partial blob, then
+            // give it a moment to finish. Dropping `load` runs the async cleanup guards.
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut load).await;
+            Err(microsandbox_image::ImageError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "image load interrupted",
+            )))
+        }
+    };
+    drop(load);
 
     match display_thread.join() {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(error = %error, "failed to render load progress"),
         Err(_) => tracing::warn!("load progress thread panicked"),
+    }
+    if let Some(code) = interrupted {
+        std::process::exit(code);
     }
     let loaded = loaded?;
 

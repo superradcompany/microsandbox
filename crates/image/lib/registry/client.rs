@@ -1199,6 +1199,10 @@ impl Registry {
                         Compression::from_media_type(media_type.as_deref().unwrap_or(""));
                     let limits = ResourceLimits::default();
                     let spool_path = layer_work_path(&tmp_dir, &diff_id_digest, "spool");
+                    // Unlink on every exit (error or cancellation), not just success.
+                    let spool_guard = scopeguard::guard(spool_path.clone(), |path| {
+                        let _ = std::fs::remove_file(path);
+                    });
                     let ingest_started_at = Instant::now();
                     let ingest_result = tar::ingest_compressed_tar(
                         MaterializeProgressReader::new(
@@ -1250,6 +1254,9 @@ impl Registry {
                     // Write to a temp file, then atomic rename to the final path.
                     // This prevents partial files from being visible to concurrent readers.
                     let temp_path = layer_work_path(&tmp_dir, &diff_id_digest, "erofs.part");
+                    let part_guard = scopeguard::guard(temp_path.clone(), |path| {
+                        let _ = std::fs::remove_file(path);
+                    });
                     let erofs_final = erofs_path.clone();
                     let diff_id_for_join = diff_id.clone();
                     let write_started_at = Instant::now();
@@ -1292,6 +1299,10 @@ impl Registry {
                     // another task may still need the same blob. Tarballs are cleaned
                     // up after all layer tasks complete.
                     let _ = tokio::fs::remove_file(&spool_path).await;
+                    // Success: disarm the guards so they cannot race a later process that
+                    // reuses these per-layer work paths.
+                    scopeguard::ScopeGuard::into_inner(spool_guard);
+                    scopeguard::ScopeGuard::into_inner(part_guard);
 
                     if let Some(ref p) = progress {
                         p.send(PullProgress::LayerMaterializeComplete {

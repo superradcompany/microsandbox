@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,9 @@ pub struct ImageLoadOptions {
     pub tags: Vec<String>,
     /// Optional sink for materialization progress events. `None` stays silent.
     pub progress: Option<crate::progress::PullProgressSender>,
+    /// Optional cancellation flag. Once set, staging stops at the next chunk and removes
+    /// the partly written temporary blob before returning an `Interrupted` error.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Archive format to use when saving images.
@@ -898,7 +901,13 @@ fn prepare_docker_archive(
         }
 
         if required_layers.contains(&path) {
-            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter)?;
+            let mut info = extract_layer_blob(
+                &cache,
+                &path,
+                &mut entry,
+                temp_counter,
+                options.cancel.as_deref(),
+            )?;
             temp_counter += 1;
             info.path = staged_layers.track(info.digest.clone(), info.path);
             verify_docker_layer_path_digest(&path, &info.digest)?;
@@ -1156,7 +1165,13 @@ fn prepare_oci_archive(
         }
 
         if required_layers.contains(&path) {
-            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter)?;
+            let mut info = extract_layer_blob(
+                &cache,
+                &path,
+                &mut entry,
+                temp_counter,
+                options.cancel.as_deref(),
+            )?;
             temp_counter += 1;
             info.path = staged_layers.track(info.digest.clone(), info.path);
             layers.insert(path, info);
@@ -1576,7 +1591,8 @@ fn load_blob_owner_pid(name: &str) -> Option<i32> {
 }
 
 /// Remove `load-*.blob` staging files left behind by load processes that no longer exist
-/// (for example after SIGKILL). Files owned by live processes are left alone.
+/// (for example after SIGKILL). Files owned by live processes are left alone. Pid reuse can
+/// only make this keep a stale file, never delete one that a live process still owns.
 fn sweep_stale_load_blobs(tmp_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(tmp_dir) else {
         return;
@@ -1604,6 +1620,7 @@ fn extract_layer_blob(
     path: &str,
     entry: &mut tar::Entry<'_, File>,
     counter: u64,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<LayerBlobInfo> {
     let declared_size = entry.header().size().map_err(ImageError::Io)?;
     if declared_size > ARCHIVE_LAYER_MAX_BYTES {
@@ -1621,6 +1638,12 @@ fn extract_layer_blob(
         let mut buf = [0u8; 64 * 1024];
 
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(ImageError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "image load cancelled",
+                )));
+            }
             let read = entry.read(&mut buf).map_err(ImageError::Io)?;
             if read == 0 {
                 break;
@@ -2081,6 +2104,41 @@ mod tests {
         assert!(mine.exists());
         assert!(other.exists());
         assert!(odd.exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_load_leaves_no_staging_files() {
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("image.tar");
+        write_test_docker_archive(&input, "cancel:dev");
+        let directory = tempdir().unwrap();
+        let cache = GlobalCache::new(directory.path()).unwrap();
+
+        let result = load_archive_with_materialization(
+            &cache,
+            &input,
+            ImageLoadOptions {
+                cancel: Some(Arc::new(AtomicBool::new(true))),
+                ..Default::default()
+            },
+            RootfsMaterialization::Layered,
+            |_| async { Ok(()) },
+        )
+        .await;
+
+        match result {
+            Err(ImageError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            other => panic!("expected interrupted error, got {other:?}"),
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(cache.tmp_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging files: {leftovers:?}"
+        );
     }
 
     #[tokio::test]
