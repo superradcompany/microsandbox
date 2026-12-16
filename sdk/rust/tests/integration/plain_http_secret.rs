@@ -16,7 +16,7 @@ use std::{
 use futures::FutureExt;
 #[cfg(all(feature = "local", feature = "keyring"))]
 use keyring::{Entry as KeyringEntry, Error as KeyringError};
-use microsandbox::{NetworkPolicy, Sandbox};
+use microsandbox::{NetworkPolicy, Sandbox, SecretViolationAction};
 #[cfg(feature = "local")]
 use microsandbox::{
     SandboxConfig, SecretMigrationOptions, SecretSource, context::default_local_context,
@@ -24,9 +24,7 @@ use microsandbox::{
 #[cfg(feature = "local")]
 use microsandbox_db::entity::sandbox as sandbox_entity;
 #[cfg(feature = "local")]
-use microsandbox_types::{
-    HostPattern, SecretEntry, SecretSubstitution, SecretViolationAction, SecretsConfig,
-};
+use microsandbox_types::{HostPattern, SecretEntry, SecretSubstitution, SecretsConfig};
 #[cfg(feature = "local")]
 use microsandbox_utils::SECRETS_SUBDIR;
 #[cfg(feature = "local")]
@@ -794,6 +792,92 @@ async fn plain_http_forwards_placeholder_with_explicit_passthrough() {
     assert!(
         !auth.contains(REAL_SECRET),
         "passthrough permission must not substitute the real secret; got: {auth:?}"
+    );
+
+    teardown(sb, name).await;
+}
+
+#[msb_test]
+async fn plain_http_forwards_placeholder_with_network_passthrough() {
+    let mut server = HostHttp::start().await.expect("http fixture");
+    let port = server.port();
+    let name = "plain-http-secret-network-passthrough";
+
+    let sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value(REAL_SECRET)
+                .allow_any_host_dangerous(true)
+        })
+        .network(|n| {
+            n.policy(NetworkPolicy::allow_all())
+                .allow_secret_placeholders_for("host.microsandbox.internal")
+        })
+        .create()
+        .await
+        .expect("create sandbox");
+
+    sb.shell(format!(
+        r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{port}/ 2>/dev/null"#
+    ))
+    .await
+    .expect("wget");
+
+    let auth = server.received_auth().await.expect("read fixture auth");
+    assert!(
+        auth.contains(PLACEHOLDER),
+        "sandbox-wide placeholder permission must forward the placeholder unchanged; got: {auth:?}"
+    );
+    assert!(
+        !auth.contains(REAL_SECRET),
+        "sandbox-wide permission must not substitute the real secret; got: {auth:?}"
+    );
+
+    teardown(sb, name).await;
+}
+
+#[msb_test]
+async fn plain_http_per_secret_violation_action_overrides_network_passthrough() {
+    let mut server = HostHttp::start().await.expect("http fixture");
+    let port = server.port();
+    let name = "plain-http-secret-per-secret-override";
+
+    let sb = Sandbox::builder(name)
+        .image(ALPINE_IMAGE)
+        .cpus(1)
+        .memory(256)
+        .replace()
+        .secret(|s| {
+            s.env("API_KEY")
+                .value(REAL_SECRET)
+                .allow_any_host_dangerous(true)
+                .violation_action(SecretViolationAction::Block)
+        })
+        .network(|n| {
+            n.policy(NetworkPolicy::allow_all())
+                .allow_secret_placeholders_for("host.microsandbox.internal")
+        })
+        .create()
+        .await
+        .expect("create sandbox");
+
+    sb.shell(format!(
+        r#"wget -O - --header="Authorization: Bearer $API_KEY" http://host.microsandbox.internal:{port}/ 2>/dev/null"#
+    ))
+    .await
+    .expect("wget");
+
+    let auth = server
+        .try_received_auth(std::time::Duration::from_secs(5))
+        .await
+        .unwrap_or_default();
+    assert!(
+        !auth.contains(PLACEHOLDER) && !auth.contains(REAL_SECRET),
+        "a per-secret violation action must override the sandbox-wide host; got: {auth:?}"
     );
 
     teardown(sb, name).await;

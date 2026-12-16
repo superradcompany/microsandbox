@@ -1359,6 +1359,12 @@ impl SandboxBuilder {
         self
     }
 
+    /// Allow every secret's unchanged placeholder on `host`.
+    #[cfg(feature = "net")]
+    pub fn allow_secret_placeholders_for(self, host: impl AsRef<str>) -> Self {
+        self.network(move |n| n.allow_secret_placeholders_for(host))
+    }
+
     /// Shorthand: add a secret with env var, value, and allowed host.
     ///
     /// Placeholder is auto-generated as `$MSB_<env_var>`.
@@ -3798,6 +3804,29 @@ mod tests {
         assert_eq!(
             network.secrets.violation_action,
             microsandbox_types::SecretViolationAction::Block
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn sandbox_builder_sets_global_secret_placeholder_hosts_and_presence() {
+        let builder =
+            SandboxBuilder::new("secrets").allow_secret_placeholders_for("api.anthropic.com");
+
+        let network = builder.local_network_config().unwrap();
+        assert_eq!(
+            network.secrets.passthrough_hosts,
+            Some(vec![microsandbox_types::HostPattern::Exact(
+                "api.anthropic.com".into()
+            )])
+        );
+        assert!(
+            !builder
+                .config
+                .field_presence
+                .as_ref()
+                .expect("explicit placeholder hosts must declare secret policy")
+                .secret_policy_was_unrecorded()
         );
     }
 

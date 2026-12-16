@@ -419,6 +419,22 @@ impl NetworkBuilder {
         self
     }
 
+    /// Allow every secret's unchanged placeholder on `host`.
+    ///
+    /// Exact hosts, `*.example.com`, and `*` are accepted. Repeated calls are
+    /// additive. This is the sandbox-wide default: per-secret
+    /// [`SecretBuilder::allow_placeholder_for`] adds another host, while a
+    /// per-secret [`SecretBuilder::violation_action`] overrides this default.
+    pub fn allow_secret_placeholders_for(mut self, host: impl AsRef<str>) -> Self {
+        self.config
+            .secrets
+            .passthrough_hosts
+            .get_or_insert_with(Vec::new)
+            .push(HostPattern::parse(host.as_ref()));
+        self.secret_policy_override = true;
+        self
+    }
+
     /// Deprecated alias for [`Self::max_tcp_connections`].
     #[deprecated(note = "use max_tcp_connections instead")]
     pub fn max_connections(self, max: usize) -> Self {
@@ -1324,6 +1340,25 @@ mod tests {
         assert_eq!(
             cfg.secrets.violation_action,
             SecretViolationAction::BlockAndTerminate
+        );
+    }
+
+    #[test]
+    fn network_builder_sets_global_secret_placeholder_hosts() {
+        let cfg = NetworkBuilder::new()
+            .allow_secret_placeholders_for("api.anthropic.com")
+            .allow_secret_placeholders_for("*.anthropic.com")
+            .allow_secret_placeholders_for("*")
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            cfg.secrets.passthrough_hosts,
+            Some(vec![
+                HostPattern::Exact("api.anthropic.com".into()),
+                HostPattern::Wildcard("*.anthropic.com".into()),
+                HostPattern::Any,
+            ])
         );
     }
 
