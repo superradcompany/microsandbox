@@ -388,6 +388,7 @@ where
         .parent()
         .expect("cache layers have a parent")
         .to_path_buf();
+    sweep_stale_load_blobs(cache.tmp_dir());
     let input = input.to_path_buf();
     let progress = options.progress.clone();
     let worker_dir = cache_dir.clone();
@@ -1564,6 +1565,40 @@ fn create_unique_temp_file(dir: &Path, prefix: &str, suffix: &str) -> ImageResul
     })
 }
 
+/// Extract the owning pid from a `load-<n>-<pid>-<id>.blob` staging file name.
+fn load_blob_owner_pid(name: &str) -> Option<i32> {
+    let stem = name.strip_prefix("load-")?.strip_suffix(".blob")?;
+    let mut parts = stem.split('-');
+    let _counter: u64 = parts.next()?.parse().ok()?;
+    let pid: i32 = parts.next()?.parse().ok()?;
+    let _id: u64 = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some(pid)
+}
+
+/// Remove `load-*.blob` staging files left behind by load processes that no longer exist
+/// (for example after SIGKILL). Files owned by live processes are left alone.
+fn sweep_stale_load_blobs(tmp_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(tmp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(load_blob_owner_pid) else {
+            continue;
+        };
+        if microsandbox_utils::process::pid_is_alive(pid) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => tracing::debug!(path = %entry.path().display(), "removed stale load blob"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(path = %entry.path().display(), error = %e, "failed to remove stale load blob")
+            }
+        }
+    }
+}
+
 fn extract_layer_blob(
     cache: &GlobalCache,
     path: &str,
@@ -2026,6 +2061,27 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn sweep_removes_only_blobs_of_dead_processes() {
+        let dir = tempdir().unwrap();
+        let live = std::process::id();
+        let dead = i32::MAX; // far above any real pid_max
+        let stale = dir.path().join(format!("load-0-{dead}-0.blob"));
+        let mine = dir.path().join(format!("load-1-{live}-1.blob"));
+        let other = dir.path().join("save-1-2147483647-3.layer.tar");
+        let odd = dir.path().join("load-x-y.blob");
+        for p in [&stale, &mine, &other, &odd] {
+            std::fs::write(p, b"x").unwrap();
+        }
+
+        sweep_stale_load_blobs(dir.path());
+
+        assert!(!stale.exists());
+        assert!(mine.exists());
+        assert!(other.exists());
+        assert!(odd.exists());
+    }
 
     #[tokio::test]
     async fn archive_load_prepares_requested_roots_for_offline_use() {
