@@ -1,0 +1,290 @@
+---
+title: "Volumes"
+sidebarTitle: "Volumes"
+description: "Create and reuse a directory in your organization with the Rust SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Rust application. [Create the volume](/cloud/sandboxes/volumes) before mounting it. Specify any quota in whole GiB. Use the organization’s default volume for host paths.
+
+## Volume
+
+#### <span className="msb-recv">Volume::</span><span className="msb-hn">remote()</span>
+
+```rust
+fn remote() -> MicrosandboxResult<Volumes>
+```
+
+Capture remote environment credentials and endpoint without network I/O. Requires the cloud feature. Missing credentials fail; existing resources keep their destination. See selector examples.
+
+#### <span className="msb-recv">vol.</span><span className="msb-hn">id()</span>
+
+```rust
+fn id(&self) -> &VolumeId
+```
+
+Borrow the opaque identity without I/O. Removing and recreating a name creates a different resource identity. The identity belongs to the connection that created it.
+
+#### <span className="msb-recv">Volume::</span><span className="msb-hn">get_default()</span>
+
+```rust
+async fn get_default() -> MicrosandboxResult<Volume>
+```
+
+#### <span className="msb-recv">Volume::</span><span className="msb-hn">builder()</span>
+
+```rust
+fn builder(name: impl Into<String>) -> VolumeBuilder
+```
+
+Create a builder for configuring a new named volume. Directory-backed volumes are the default; call `.disk()` then `.size()` for a raw ext4 disk-image volume. Volume names must start with an alphanumeric character and contain only alphanumeric characters, dots, hyphens, and underscores. See `VolumeBuilder` for all options.
+
+#### <span className="msb-recv">Volume::</span><span className="msb-hn">create()</span>
+
+```rust
+async fn create(config: VolumeConfig) -> MicrosandboxResult<Volume>
+```
+
+#### <span className="msb-recv">Volume::</span><span className="msb-hn">get()</span>
+
+```rust
+async fn get(name: &str) -> MicrosandboxResult<Volume>
+```
+
+Get an existing named volume. Use the resource to access the volume's filesystem from the host, read its metadata, or delete it. Fails with `VolumeNotFound` if no volume by that name exists.
+
+#### <span className="msb-recv">Volume::</span><span className="msb-hn">list()</span>
+
+```rust
+async fn list() -> MicrosandboxResult<Vec<Volume>>
+```
+
+List all named volumes, newest first.
+
+#### <span className="msb-recv">Volume::</span><span className="msb-hn">remove()</span>
+
+```rust
+async fn remove(name: &str) -> MicrosandboxResult<()>
+```
+
+Delete a named volume and its contents from disk. Locally, files are deleted before the database record so interrupted removal can be retried. Fails with `VolumeNotFound` if the volume does not exist.
+
+#### <span className="msb-recv">vol.</span><span className="msb-hn">name()</span>
+
+```rust
+fn name(&self) -> &str
+```
+
+The unique name identifying this volume.
+
+#### <span className="msb-recv">vol.</span><span className="msb-hn">fs()</span>
+
+```rust
+fn fs(&self) -> VolumeFs<'_>
+```
+
+Get a filesystem handle for reading and writing the volume's files directly, without a running sandbox. Cloud volumes route through the authenticated volume API. See `VolumeFs` for the operations.
+
+#### <span className="msb-recv">vol.</span><span className="msb-hn">destroy()</span>
+
+```rust
+async fn destroy(&self) -> MicrosandboxResult<()>
+```
+
+Delete this volume and its contents using its captured identity and context. A replacement with the same name is left untouched.
+
+#### <span className="msb-recv">vol.</span><span className="msb-hn">info()</span>
+
+```rust
+let info = vol.info().await?;
+println!("{:?}: {:?} bytes", info.labels, info.used_bytes);
+```
+
+Fetch mutable metadata together for the captured identity. Each call reads the backend and returns lookup errors rather than captured data. Quota, usage, capacity, and label convenience methods are also asynchronous. Use `info()` to avoid observations from separate moments.
+
+#### <span className="msb-recv">vol.</span><span className="msb-hn">created_at()</span>
+
+```rust
+fn created_at(&self) -> Option<DateTime<Utc>>
+```
+
+When this volume was first created, if recorded.
+
+## VolumeFs
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span>
+
+```rust
+async fn read(&self, path: &str) -> MicrosandboxResult<Bytes>
+```
+
+Read an entire file into memory as raw bytes.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read_to_string()</span>
+
+```rust
+async fn read_to_string(&self, path: &str) -> MicrosandboxResult<String>
+```
+
+Read an entire file into memory as a UTF-8 string.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span>
+
+```rust
+async fn write(&self, path: &str, data: impl AsRef<[u8]>) -> MicrosandboxResult<()>
+```
+
+Write data to a file, creating parent directories as needed. Overwrites if the file already exists.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span>
+
+```rust
+async fn list(&self, path: &str) -> MicrosandboxResult<Vec<FsEntry>>
+```
+
+List the immediate children of a directory (non-recursive). Each entry includes the path, kind, size, permissions, and modification time.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span>
+
+```rust
+async fn mkdir(&self, path: &str) -> MicrosandboxResult<()>
+```
+
+Create a directory and any missing parents.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove()</span>
+
+```rust
+async fn remove(&self, path: &str) -> MicrosandboxResult<()>
+```
+
+Delete a single file. Use `remove_dir()` for directories.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">stat()</span>
+
+```rust
+async fn stat(&self, path: &str) -> MicrosandboxResult<FsMetadata>
+```
+
+Get metadata for a file or directory: kind, size, permission bits, read-only flag, and timestamps.
+
+## VolumeBuilder
+
+#### <span className="msb-recv">volume_builder.</span><span className="msb-hn">directory()</span>
+
+```rust
+fn directory(self) -> Self
+```
+
+Create a directory-backed named volume (mounted through virtiofs). This is the default.
+
+#### <span className="msb-recv">volume_builder.</span><span className="msb-hn">quota()</span>
+
+```rust
+fn quota(self, size: impl Into<Mebibytes>) -> Self
+```
+
+Limit a directory volume's storage. Accepts a bare `u32` (MiB) or a `SizeExt` helper such as `1.gib()`. Omit for unlimited growth (the default). Rejected for disk volumes, which size up front via `.size()`.
+
+#### <span className="msb-recv">volume_builder.</span><span className="msb-hn">label()</span>
+
+```rust
+fn label(self, key: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Attach a key-value label for organizing and filtering volumes. Can be called multiple times.
+
+#### <span className="msb-recv">volume_builder.</span><span className="msb-hn">build()</span>
+
+```rust
+fn build(self) -> VolumeConfig
+```
+
+Materialize the `VolumeConfig` without creating the volume. Pass the result to `Volume::create()` to provision it later.
+
+#### <span className="msb-recv">volume_builder.</span><span className="msb-hn">create()</span>
+
+```rust
+async fn create(self) -> MicrosandboxResult<Volume>
+```
+
+Create the volume on the active backend. Equivalent to `Volume::create(self.build())`.
+
+## MountBuilder
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">build()</span>
+
+```rust
+fn build(self) -> MicrosandboxResult<VolumeMount>
+```
+
+Validate and materialize the mount. Usually called internally by `SandboxBuilder::volume`; call it directly only when assembling a `VolumeMount` by hand. Errors when no mount kind is set, the guest path is not absolute or is `/`, or a kind-specific option was set on the wrong mount kind.
+
+## NamedVolumeBuilder
+
+#### <span className="msb-recv">named.</span><span className="msb-hn">create()</span>
+
+```rust
+fn create(self) -> Self
+```
+
+Create the named volume at sandbox launch and fail if it already exists.
+
+#### <span className="msb-recv">named.</span><span className="msb-hn">name()</span>
+
+```rust
+fn name(self, name: impl Into<String>) -> Self
+```
+
+Override the volume name passed to `named_with()`.
+
+#### <span className="msb-recv">named.</span><span className="msb-hn">directory()</span>
+
+```rust
+fn directory(self) -> Self
+```
+
+Use directory-backed storage for a created volume. This is the default. Clears any previously set disk capacity.
+
+#### <span className="msb-recv">named.</span><span className="msb-hn">quota()</span>
+
+```rust
+fn quota(self, size: impl Into<Mebibytes>) -> Self
+```
+
+Set a storage quota for a created directory volume. Accepts a bare `u32` (MiB) or a `SizeExt` helper.
+
+#### <span className="msb-recv">named.</span><span className="msb-hn">label()</span>
+
+```rust
+fn label(self, key: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Attach a label to a newly-created volume. For `ensure_exists`, requested labels must match the existing volume. Can be called multiple times.
+
+## VolumeFsWriteSink
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">write()</span>
+
+```rust
+write(data)
+```
+
+Append a chunk
+
+## OwnedVolumeBuilder
+
+#### <span className="msb-recv">owned.</span><span className="msb-hn">directory()</span>
+
+```rust
+fn directory(self) -> Self
+```
+
+Select directory storage (the default).
+
+#### <span className="msb-recv">owned.</span><span className="msb-hn">quota()</span>
+
+```rust
+fn quota(self, quota: impl Into<Mebibytes>) -> Self
+```
+
+Set a directory quota in MiB. Unset means no quota.

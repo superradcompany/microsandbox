@@ -1,0 +1,23 @@
+---
+title: "Disk snapshots"
+sidebarTitle: "Disk snapshots"
+description: "Look up a saved disk in your organization with the Go SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Go application. [Capture the disk](/cloud/snapshots) from a stopped persistent sandbox. Wait for the operation to succeed. Use the resulting ID for an exact lookup.
+
+## Snapshot functions
+
+#### <span className="msb-hn">GetSnapshot()</span>
+
+```go
+func GetSnapshot(ctx context.Context, nameOrDigest string) (*Checkpoint, error)
+```
+
+#### <span className="msb-hn">ListSnapshots()</span>
+
+```go
+func ListSnapshots(ctx context.Context) ([]*Checkpoint, error)
+```
+
+List the disk snapshots in your organization.

@@ -1,0 +1,278 @@
+---
+title: Overview
+description: What sandboxes are and how to configure them
+keywords: ["microVM sandboxes", "sandbox configuration", "sandbox lifecycle"]
+icon: "circle-info"
+---
+
+Each sandbox has its own Linux kernel, filesystem, and network stack. You can run a command, save its output to a file, and come back to the same sandbox later if you keep its disk.
+
+[Run your first command](/desktop/native/quickstart) before trying the examples below.
+
+## Create a sandbox
+
+The SDK examples use the configured backend and run locally when unset. Existing sandboxes and data stay where you created them.
+
+At minimum, a sandbox needs a name and an image. Everything else has defaults: 1 vCPU, 512 MiB memory, public-only networking, and `/bin/sh` as the default shell.
+
+<CodeGroup>
+```typescript TypeScript
+await using sb = await Sandbox.builder("worker")
+    .image("python")
+    .create();
+```
+
+```rust Rust
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .create()
+    .await?;
+```
+
+```python Python
+sb = await Sandbox.create("worker", image="python")
+```
+
+```go Go
+sb, err := m.CreateSandbox(ctx, "worker", m.WithImage("python"))
+```
+
+```ruby Ruby
+sb = Microsandbox::Sandbox.create("worker", image: "python")
+```
+
+```bash CLI
+msb create python --name worker
+```
+</CodeGroup>
+
+Sandbox names must be non-empty and no longer than 128 UTF-8 bytes.
+
+## Common configuration
+
+<CodeGroup>
+```typescript TypeScript
+await using sb = await Sandbox.builder("worker")
+    .image("python")
+    .memory(1024)
+    .cpus(2)
+    .env("DEBUG", "true")
+    .label("user.id", "alice")
+    .volume("/tmp/scratch", (m) => m.tmpfs().size(100))
+    .create();
+```
+
+```rust Rust
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .memory(1024)
+    .cpus(2)
+    .env("DEBUG", "true")
+    .label("user.id", "alice")
+    .volume("/tmp/scratch", |v| v.tmpfs().size(100))
+    .create()
+    .await?;
+```
+
+```python Python
+sb = await Sandbox.create(
+    "worker",
+    image="python",
+    memory=1024,
+    cpus=2,
+    env={"DEBUG": "true"},
+    labels={"user.id": "alice"},
+    volumes={"/tmp/scratch": Volume.tmpfs(size_mib=100)},
+)
+```
+
+```go Go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python"),
+    m.WithMemory(1024),
+    m.WithCPUs(2),
+    m.WithEnv(map[string]string{"DEBUG": "true"}),
+    m.WithLabels(map[string]string{"user.id": "alice"}),
+    m.WithMounts(map[string]m.MountConfig{
+        "/tmp/scratch": m.Mount.Tmpfs(m.TmpfsOptions{SizeMiB: 100}),
+    }),
+)
+```
+
+```ruby Ruby
+sb = Microsandbox::Sandbox.create(
+  "worker",
+  image: "python",
+  memory: 1024,
+  cpus: 2,
+  env: { "DEBUG" => "true" },
+  labels: { "user.id" => "alice" }
+)
+# Ruby does not expose the tmpfs mount option shown in the other tabs.
+```
+
+```bash CLI
+msb create python --name worker \
+  -c 2 \
+  -m 1G \
+  -e DEBUG=true \
+  --label user.id=alice \
+  --tmpfs /tmp/scratch:100
+```
+</CodeGroup>
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `image` | required | OCI image, local rootfs path, or disk image |
+| `cpus` | `1` | Virtual CPU limit |
+| `max_cpus` | same as `cpus` | Boot-time maximum possible virtual CPUs |
+| `memory` | `512` | Guest memory limit in MiB |
+| `max_memory` | same as `memory` | Boot-time maximum hotpluggable memory in MiB |
+| `thp` | `madvise` | Guest transparent huge-page policy selected at boot |
+| `guest_clock` | `sync` | Follow host time (`sync`) or stop host clock updates after boot (`off`). Local Rust SDK and CLI only |
+| `workdir` | image default | Default working directory for commands (an absolute path) |
+| `shell` | `/bin/sh` | Shell used by `shell()` calls |
+| `env` | empty | Environment variables |
+| `labels` | empty | Key/value metadata for metric attribution |
+| `volumes` | empty | Bind, named, tmpfs, or disk-image mounts |
+| `network` | public-only | Network policy and published ports |
+| `scripts` | empty | Named scripts mounted at `/.msb/scripts/` |
+
+`max_cpus` and `max_memory` reserve live resize headroom. They default to the
+starting `cpus` and `memory` values, so set them higher when a sandbox may need
+to grow later. See [Live Modify](/desktop/native/sandboxes/tuning) for the full change
+model.
+
+Labels are arbitrary `key=value` metadata attached to a sandbox. They can be set
+at create time or changed while the sandbox is running, and they also select
+sandboxes in bulk. See [Labels](/desktop/native/sandboxes/labels) for naming guidance, bulk
+actions, metric attribution, and OCI image labels.
+
+<Tip>
+  `cpus` and `memory` are limits, not reservations. Guest memory is allocated as the VM touches pages.
+</Tip>
+
+## Image sources
+
+Most sandboxes start from an OCI image. You can also use a host directory as the root filesystem, or boot from a disk image. Select one source:
+
+<CodeGroup>
+```typescript TypeScript
+const image = "python"; // Or "./my-rootfs" or "./alpine.qcow2".
+await using sb = await Sandbox.builder("worker").image(image).create();
+```
+
+```rust Rust
+use microsandbox::Sandbox;
+
+let image = "python"; // Or "./my-rootfs" or "./alpine.qcow2".
+let sb = Sandbox::builder("worker").image(image).create().await?;
+```
+
+```python Python
+from microsandbox import Sandbox
+
+image = "python"  # Or "./my-rootfs" or "./alpine.qcow2".
+sb = await Sandbox.create("worker", image=image)
+```
+
+```go Go
+image := "python" // Or "./my-rootfs" or "./alpine.qcow2".
+sb, err := m.CreateSandbox(ctx, "worker", m.WithImage(image))
+if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+image = "python" # Or "./my-rootfs" or "./alpine.qcow2".
+sb = Microsandbox::Sandbox.create("worker", image: image)
+```
+
+```bash CLI
+msb create python --name worker
+```
+</CodeGroup>
+
+<Accordion title="Local image sources in the CLI">
+
+Replace the example path with the directory or disk image on your machine.
+
+<CodeGroup>
+```bash Directory
+msb create ./my-rootfs --name worker
+```
+
+```bash Disk image
+msb create ./alpine.qcow2 --name worker
+```
+</CodeGroup>
+
+</Accordion>
+
+OCI images use a copy-on-write overlay so sandboxes can share cached base layers. Disk images are attached as block devices, so each sandbox should use its own disk image copy unless the image format handles its own snapshotting.
+
+See [Images](/desktop/native/images/overview) for the full OCI and disk image model.
+
+## Naming conflicts
+
+Creating a sandbox fails if another sandbox already has the same name. Use [`connect_or_create`](/desktop/native/sandboxes/lifecycle#reuse-or-create-a-named-sandbox) when you want to reuse the current persisted identity and its configuration. Use replace when you explicitly want a fresh sandbox with that name:
+
+<CodeGroup>
+```typescript TypeScript
+await using sb = await Sandbox.builder("worker")
+    .image("python")
+    .replace()
+    .create();
+```
+
+```rust Rust
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .replace()
+    .create()
+    .await?;
+```
+
+```python Python
+sb = await Sandbox.create("worker", image="python", replace=True)
+```
+
+```go Go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python"),
+    m.WithReplace(),
+)
+```
+
+```ruby Ruby
+sb = Microsandbox::Sandbox.create("worker", image: "python", replace: true)
+```
+
+```bash CLI
+msb create --replace python --name worker
+```
+</CodeGroup>
+
+When replacing a running sandbox, microsandbox attempts graceful shutdown before force-killing it. Use `replace_with_timeout` or `--replace-with-timeout` when the workload needs a longer grace period.
+
+## Reference
+
+For the complete sandbox API, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), or [Ruby](/desktop/native/sdk/ruby/sandbox).
+
+## Where to go next
+
+- [Lifecycle](/desktop/native/sandboxes/lifecycle): start, stop, detach, wait, and remove sandboxes
+- [Commands](/desktop/native/sandboxes/commands): run commands and stream output
+- [Filesystem](/desktop/native/sandboxes/filesystem): read, write, and transfer files
+- [Secrets](/desktop/native/sandboxes/secrets): inject credentials without exposing values
+- [Images](/desktop/native/images/overview): choose OCI, directory, or disk-image roots
+- [Volumes](/desktop/native/sandboxes/volumes): persist or share data
+- [SSH](/desktop/native/sandboxes/ssh): connect with SSH and SFTP clients
+- [Snapshots](/desktop/native/sandboxes/snapshots): capture and reuse writable sandbox state
+- [Live Modify](/desktop/native/sandboxes/tuning): change settings after create
+- [Labels](/desktop/native/sandboxes/labels): organize, select, and attribute sandboxes
+- [Logs](/desktop/native/sandboxes/logs): inspect workload and runtime output
+- [Metrics](/desktop/native/sandboxes/metrics): monitor sandbox resource usage
+- [Bootstrap](/desktop/native/sandboxes/bootstrap): prepare scripts, patches, and PID 1
+- [Networking](/desktop/native/networking/overview): control egress, ingress, DNS, and ports

@@ -1,0 +1,101 @@
+---
+title: "Error handling"
+sidebarTitle: "Error handling"
+description: "Distinguish a failed command from a failed request."
+---
+
+## Command errors
+
+Check the process exit status and read the standard error stream before you close the sandbox. A process that exits with an error can still produce useful files. [Read the files](/cloud/files) while the VM is running.
+
+## Timeouts
+
+A stop can complete on the server after the client stops waiting. Check the sandbox status before retrying. For a Service, [check the target](/cloud/sandboxes/services#when-a-change-fails). For a snapshot, [check the operation](/cloud/snapshots#check-the-result).
+
+## Cleanup
+
+Use a `finally` block or your language’s cleanup mechanism to stop a temporary sandbox when an exception interrupts the request. [Check the connection](/cloud/troubleshooting) if the API rejects your key.
+
+## Service changes
+
+Service create, update, enable, disable, and remove each send one request and never retry. Some invalid values fail before any request is sent.
+
+A missing Service, an unavailable slug, and a missing target sandbox have their own errors. Other refusals, and changes whose outcome is unknown, raise a Service error with one of these reasons: `service_quota_exceeded`, `sandbox_service_limit_exceeded`, `service_conflict`, `service_detached`, `target_unreachable`, `sandbox_not_running`, `service_changes_paused`, or `outcome_unknown`. `target_unreachable` and `service_changes_paused` carry a retry delay when the response sets `Retry-After`. Any other refusal uses the `other` reason and keeps the raw error code, HTTP status, and message. The [TypeScript](/cloud/sdk/typescript/services#serviceerror), [Rust](/cloud/sdk/rust/services#serviceerror), [Python](/cloud/sdk/python/services#serviceerror), [Go](/cloud/sdk/go/services#serviceerror), and [Ruby](/cloud/sdk/ruby/services#serviceerror) references give each reason's name and what to do.
+
+Every Microsandbox error from a Service change carries a change state. Errors where nothing could have changed, such as invalid values, refusals, missing resources, and unavailable slugs, report `unchanged`; other failures report `unknown`.
+
+If the change state is unknown, the change may have been applied. Get the Service and check it before trying again:
+
+<CodeGroup>
+```typescript TypeScript
+import { MicrosandboxError, Service } from "microsandbox";
+
+const svc = await Service.get("my-app");
+try {
+  await svc.update({ target: { sandbox: "new-sandbox", port: 8080 } });
+} catch (error) {
+  if (!(error instanceof MicrosandboxError) || error.changed !== "unknown") throw error;
+  const current = await Service.get("my-app");
+  console.log(current.target);
+}
+```
+
+```rust Rust
+use microsandbox::{ChangeState, Service};
+
+let svc = Service::get("my-app").await?;
+match svc.update(|u| u.target("new-sandbox", 8080)).await {
+    Err(error) if error.changed() == ChangeState::Unknown => {
+        let current = Service::get("my-app").await?;
+        println!("{:?}", current.target());
+    }
+    result => { result?; }
+}
+```
+
+```python Python
+from microsandbox import ChangeState, MicrosandboxError, Service, ServiceTarget
+
+svc = await Service.get("my-app")
+try:
+    await svc.update(target=ServiceTarget("new-sandbox", 8080))
+except MicrosandboxError as error:
+    if error.changed is not ChangeState.UNKNOWN:
+        raise
+    current = await Service.get("my-app")
+    print(current.target)
+```
+
+```go Go
+svc, err := m.GetService(ctx, "my-app")
+if err != nil {
+    return err
+}
+_, err = svc.Update(ctx, m.ServiceTarget{Sandbox: "new-sandbox", Port: 8080})
+var e *m.Error
+if errors.As(err, &e) && e.Changed == m.ChangeUnknown {
+    current, err := m.GetService(ctx, "my-app")
+    if err != nil {
+        return err
+    }
+    log.Println(current.Target())
+} else if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+svc = Microsandbox::Service.get("my-app")
+begin
+  target = Microsandbox::ServiceTarget.new("new-sandbox", 8080)
+  svc.update(target: target)
+rescue Microsandbox::Error => error
+  raise unless error.changed == "unknown"
+
+  current = Microsandbox::Service.get("my-app")
+  puts current.target
+end
+```
+</CodeGroup>
+
+Every reason except outcome unknown means nothing changed. A call cancelled after its request is sent can also leave the outcome unknown; get the Service to check.

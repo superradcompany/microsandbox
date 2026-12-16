@@ -484,7 +484,7 @@ This project is licensed under the [Apache License 2.0](./LICENSE).
 
 ## <a href="./#gh-dark-mode-only" target="_blank"><img height="18" src="https://octicons-col.vercel.app/heart/ffffff" alt="acknowledgements-dark"></a><a href="./#gh-light-mode-only" target="_blank"><img height="18" src="https://octicons-col.vercel.app/heart/000000" alt="acknowledgements"></a>&nbsp;&nbsp;Acknowledgements
 
-Special thanks to all our contributors, testers, and community members who help make microsandbox better every day! We'd like to thank the following projects and communities that made `microsandbox` possible: [libkrun](https://github.com/containers/libkrun) and [smoltcp](https://github.com/smoltcp-rs/smoltcp)
+Special thanks to all our contributors, testers, and community members who help make microsandbox better every day! We'd also like to thank the teams behind [libkrun](https://github.com/containers/libkrun), [smoltcp](https://github.com/smoltcp-rs/smoltcp), and [unkernel](https://github.com/pithings/unkernel) for making `microsandbox` possible.
 
 <br />
 

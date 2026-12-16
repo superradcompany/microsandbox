@@ -2390,7 +2390,7 @@ pub(crate) mod agent {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "local", feature = "cloud")))]
     mod tests {
         #[cfg(unix)]
         use std::os::unix::fs::{PermissionsExt, symlink};

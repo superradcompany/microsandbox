@@ -1,0 +1,1319 @@
+---
+title: Execution
+"og:title": TypeScript SDK Execution reference
+description: Run sandbox commands and stream their output with the TypeScript SDK.
+keywords: ["TypeScript SDK", "TypeScript execution", "microsandbox execution"]
+---
+
+See [Commands](/desktop/wasm/sandboxes/commands) for usage examples.
+
+## Sandbox
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">exec()</span>
+
+```typescript
+exec(cmd: string, args?: CommandArgs): Promise<ExecOutput>
+```
+
+Pass an array, set or generator of strings. For a single argument, pass `["hello"]`. A bare string raises `TypeError`.
+
+<Accordion title="Example">
+
+```typescript
+const result = await sandbox.exec("python3", ["-c", "print(1 + 1)"]);
+console.log(result.stdout().trimEnd());
+console.log(result.code);
+```
+
+The first line shows the sum, `2`. The second line shows the exit code, `0`.
+
+</Accordion>
+
+Run a command inside the sandbox and wait for it to complete. Collects all stdout and stderr into memory and returns them along with the exit code. For long-running processes or large output, use [`execStream()`](#sandbox-execstream) instead.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Command to execute (e.g. <code>"python3"</code>, <code>"/usr/bin/node"</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>args?</code><span className="msb-type">Iterable&lt;string&gt;</span></div>
+    <div className="msb-param-desc">Command arguments (e.g. <code>["-c", "print('hello')"]</code>).</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#execoutput">Promise&lt;ExecOutput&gt;</a></div>
+    <div className="msb-param-desc">Collected stdout, stderr, and exit status.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">execWith()</span>
+
+```typescript
+execWith(
+  cmd: string,
+  configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+): Promise<ExecOutput>
+```
+
+<Accordion title="Example">
+
+```typescript
+const out = await sandbox.execWith("python3", (e) =>
+  e.args(["script.py"])
+    .cwd("/app")
+    .env("PYTHONPATH", "/app/lib")
+    .timeoutMilliseconds(30_000),
+);
+```
+
+</Accordion>
+
+Run a command with per-execution overrides. Configure working directory, environment variables, timeout, stdin, TTY allocation, and rlimits via the builder callback. These overrides apply only to this execution and don't change the sandbox's defaults.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Command to execute.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>configure</code><a className="msb-type" href="#execoptionsbuilder">(b: ExecOptionsBuilder) =&gt; ExecOptionsBuilder</a></div>
+    <div className="msb-param-desc">Builder callback for per-call overrides.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#execoutput">Promise&lt;ExecOutput&gt;</a></div>
+    <div className="msb-param-desc">Collected stdout, stderr, and exit status.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">shell()</span>
+
+```typescript
+shell(script: string): Promise<ExecOutput>
+```
+
+<Accordion title="Example">
+
+```typescript
+const out = await sandbox.shell("ls -la /app && echo done");
+console.log(out.stdout());
+```
+
+</Accordion>
+
+Run a command through the sandbox's configured shell (defaults to `/bin/sh`). Shell syntax like pipes, redirects, and `&&` chains works.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>script</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Shell command string (e.g. <code>"ls -la /app &amp;&amp; echo done"</code>).</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#execoutput">Promise&lt;ExecOutput&gt;</a></div>
+    <div className="msb-param-desc">Collected stdout, stderr, and exit status.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">attachShell()</span>
+
+```typescript
+attachShell(): Promise<number>
+```
+
+<Accordion title="Example">
+
+```typescript
+const code = await sandbox.attachShell();
+```
+
+</Accordion>
+
+Bridge your terminal to the sandbox's default shell in a fully interactive PTY session.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">Promise&lt;number&gt;</span></div>
+    <div className="msb-param-desc">Exit code of the shell process.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Stream and attach</p>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">execStream()</span>
+
+```typescript
+execStream(cmd: string, args?: CommandArgs): Promise<ExecHandle>
+```
+
+<Accordion title="Example">
+
+```typescript
+const handle = await sandbox.execStream("tail", ["-f", "/var/log/app.log"]);
+for await (const event of handle) {
+  if (event.kind === "stdout") process.stdout.write(event.data);
+  if (event.kind === "exited") break;
+}
+```
+
+</Accordion>
+
+Run a command with streaming output. Returns a handle that emits stdout, stderr, and exit events as they happen, rather than buffering everything.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Command to execute.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>args?</code><span className="msb-type">Iterable&lt;string&gt;</span></div>
+    <div className="msb-param-desc">Command arguments.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#exechandle">Promise&lt;ExecHandle&gt;</a></div>
+    <div className="msb-param-desc">Streaming handle for receiving events and controlling the process.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">execStreamWith()</span>
+
+```typescript
+execStreamWith(
+  cmd: string,
+  configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+): Promise<ExecHandle>
+```
+
+<Accordion title="Example">
+
+```typescript
+const handle = await sandbox.execStreamWith("python3", (e) =>
+  e.args(["-u", "worker.py"]).env("LEVEL", "debug").stdinPipe(),
+);
+const stdin = await handle.takeStdin();
+await stdin?.write("task-1\n");
+```
+
+</Accordion>
+
+Streaming variant of [`execWith()`](#sandbox-execwith): same configuration via [`ExecOptionsBuilder`](#execoptionsbuilder), but returns an [`ExecHandle`](#exechandle) instead of buffering output. For sessions configured with `.tty(true)`, call [`resize(rows, cols)`](#exechandle) when the terminal dimensions change.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Command to execute.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>configure</code><a className="msb-type" href="#execoptionsbuilder">(b: ExecOptionsBuilder) =&gt; ExecOptionsBuilder</a></div>
+    <div className="msb-param-desc">Builder callback for per-call overrides.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#exechandle">Promise&lt;ExecHandle&gt;</a></div>
+    <div className="msb-param-desc">Streaming handle.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">shellStream()</span>
+
+```typescript
+shellStream(script: string): Promise<ExecHandle>
+```
+
+<Accordion title="Example">
+
+```typescript
+const handle = await sandbox.shellStream("for i in 1 2 3; do echo $i; sleep 1; done");
+for await (const event of handle) {
+  if (event.kind === "stdout") process.stdout.write(event.data);
+}
+```
+
+</Accordion>
+
+Run a shell command with streaming output.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>script</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Shell command string.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#exechandle">Promise&lt;ExecHandle&gt;</a></div>
+    <div className="msb-param-desc">Streaming handle.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">attach()</span>
+
+```typescript
+attach(cmd: string, args?: CommandArgs): Promise<number>
+```
+
+<Accordion title="Example">
+
+```typescript
+const code = await sandbox.attach("python3");
+```
+
+</Accordion>
+
+Bridge your terminal directly to a process inside the sandbox for a fully interactive PTY session. Press `Ctrl+]` (or configured detach keys) to disconnect without stopping the process.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Command to run.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>args?</code><span className="msb-type">Iterable&lt;string&gt;</span></div>
+    <div className="msb-param-desc">Command arguments.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">Promise&lt;number&gt;</span></div>
+    <div className="msb-param-desc">Exit code of the process.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">attachWith()</span>
+
+```typescript
+attachWith(
+  cmd: string,
+  configure: (b: AttachOptionsBuilder) => AttachOptionsBuilder,
+): Promise<number>
+```
+
+<Accordion title="Example">
+
+```typescript
+const code = await sandbox.attachWith("bash", (a) =>
+  a.cwd("/app")
+    .env("EDITOR", "vim")
+    .detachKeys("ctrl-]"),
+);
+```
+
+</Accordion>
+
+Interactive PTY attach with options for arguments, environment variables, working directory, user, custom detach keys, and rlimits. Configure via the builder callback.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Command to run.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>configure</code><a className="msb-type" href="#attachoptionsbuilder">(b: AttachOptionsBuilder) =&gt; AttachOptionsBuilder</a></div>
+    <div className="msb-param-desc">Builder callback for the attach session.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">Promise&lt;number&gt;</span></div>
+    <div className="msb-param-desc">Exit code of the process.</div>
+  </div>
+</div>
+
+## ExecOutput
+
+<p className="msb-backref">Returned by <a href="#sandbox-exec">exec()</a> · <a href="#sandbox-execwith">execWith()</a> · <a href="#sandbox-shell">shell()</a> · <a href="#exechandle">ExecHandle.collect()</a></p>
+
+Collected output and exit status.
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">code</span>
+
+`number`
+
+Getter. Process exit code
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">success</span>
+
+`boolean`
+
+Getter. `true` when `code === 0`
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">status</span>
+
+[`ExitStatus`](#exitstatus)
+
+Getter. Exit status object
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">stdout()</span>
+
+```typescript
+stdout()
+```
+
+Collected stdout decoded as UTF-8 (lossy on invalid sequences)
+
+<p className="msb-label">Returns</p>
+
+`string`
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">stderr()</span>
+
+```typescript
+stderr()
+```
+
+Collected stderr decoded as UTF-8 (lossy on invalid sequences)
+
+<p className="msb-label">Returns</p>
+
+`string`
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">stdoutBytes()</span>
+
+```typescript
+stdoutBytes()
+```
+
+Raw stdout bytes
+
+<p className="msb-label">Returns</p>
+
+`Uint8Array`
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">stderrBytes()</span>
+
+```typescript
+stderrBytes()
+```
+
+Raw stderr bytes
+
+<p className="msb-label">Returns</p>
+
+`Uint8Array`
+
+## ExecHandle
+
+<p className="msb-backref">Returned by <a href="#sandbox-execstream">execStream()</a> · <a href="#sandbox-execstreamwith">execStreamWith()</a> · <a href="#sandbox-shellstream">shellStream()</a></p>
+
+A handle to a running streaming execution and its events.
+
+A configured streaming timeout is enforced by the SDK even when the caller is not reading output. At expiry, the SDK waits for process startup before sending SIGKILL. Waiting or collecting reports `ExecTimeoutError` after the guest confirms exit; cancelling a pending wait does not cancel the deadline. Raw event readers receive the actual exit event. If termination cannot be delivered, the SDK reports a separate error without claiming the process exited. The SDK connection must remain open for this client-owned deadline to run.
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">recv()</span>
+
+```typescript
+recv()
+```
+
+Receive the next event, or `null` once the stream ends
+
+<p className="msb-label">Returns</p>
+
+`Promise<`[`ExecEvent`](#execevent)` \| null>`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">takeStdin()</span>
+
+```typescript
+takeStdin()
+```
+
+Take ownership of the stdin sink. Returns `null` after the first call
+
+<p className="msb-label">Returns</p>
+
+`Promise<`[`ExecSink`](#execsink)` \| null>`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">wait()</span>
+
+```typescript
+wait()
+```
+
+Wait for the process to exit, discarding remaining output. After `wait()`, `collect()`, `recv()`, or event iteration observes completion, later waits return the recorded status or reject with the recorded terminal execution error. The command is not rerun and output is not replayed. A nonzero exit remains an exit status. An interrupted observer or lost transport does not establish that the command finished.
+
+<p className="msb-label">Returns</p>
+
+`Promise<`[`ExitStatus`](#exitstatus)`>`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">collect()</span>
+
+```typescript
+collect()
+```
+
+Drain stdout/stderr and wait for exit. The terminal outcome remains available to `wait()` afterward; output is not retained for replay.
+
+<p className="msb-label">Returns</p>
+
+`Promise<`[`ExecOutput`](#execoutput)`>`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">signal()</span>
+
+```typescript
+signal(signal)
+```
+
+Send a POSIX signal (numeric) to the process
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">kill()</span>
+
+```typescript
+kill()
+```
+
+Force-terminate the process
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">resize()</span>
+
+```typescript
+resize(rows, cols)
+```
+
+Resize the PTY to the given unsigned 16-bit dimensions
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">[Symbol.asyncIterator]()</span>
+
+```typescript
+[Symbol.asyncIterator]()
+```
+
+Iterate events with `for await...of`
+
+<p className="msb-label">Returns</p>
+
+`AsyncIterator<`[`ExecEvent`](#execevent)`>`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">[Symbol.asyncDispose]()</span>
+
+```typescript
+[Symbol.asyncDispose]()
+```
+
+Best-effort kill on `await using` scope exit
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+## ExecSink
+
+<p className="msb-backref">Returned by <a href="#exechandle">ExecHandle.takeStdin()</a></p>
+
+Writer for sending data to a running process's stdin. Implements `AsyncDisposable`. Obtained from [`ExecHandle.takeStdin()`](#exechandle) when the execution was configured with [`.stdinPipe()`](#execoptionsbuilder).
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">write()</span>
+
+```typescript
+write(data)
+```
+
+Write bytes to the process's stdin. Strings are UTF-8 encoded. The write completes once the guest accepts the data, so it waits while the command is slow to read. For a command that also produces output, read output concurrently to avoid blocking each other. Writing empty data does nothing. Call [`close()`](#sink-close) when done writing; in pipe mode it sends EOF.
+
+<p className="msb-label">Returns</p>
+
+`(data: Uint8Array \| string) => Promise<void>`
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">close()</span>
+
+```typescript
+close()
+```
+
+Close the sink. Sends EOF in non-TTY pipe mode; the guest PTY remains open in TTY mode
+
+<p className="msb-label">Returns</p>
+
+`() => Promise<void>`
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">[Symbol.asyncDispose]()</span>
+
+```typescript
+[Symbol.asyncDispose]()
+```
+
+Calls `close()` on `await using` scope exit
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+## ExecOptionsBuilder
+
+<p className="msb-backref">Used by <a href="#sandbox-execwith">execWith()</a> · <a href="#sandbox-execstreamwith">execStreamWith()</a></p>
+
+Fluent builder passed to the callback in `execWith(cmd, b => ...)` and `execStreamWith(cmd, b => ...)`. Every setter mutates the builder and returns it, so calls chain.
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">arg()</span>
+
+```typescript
+arg(arg)
+```
+
+Append a single argument
+
+<p className="msb-label">Returns</p>
+
+`(arg: string) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">args()</span>
+
+```typescript
+args(args)
+```
+
+Append many arguments
+
+<p className="msb-label">Returns</p>
+
+`(args: string[]) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">cwd()</span>
+
+```typescript
+cwd(cwd)
+```
+
+Working directory
+
+<p className="msb-label">Returns</p>
+
+`(cwd: string) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">user()</span>
+
+```typescript
+user(user)
+```
+
+Guest user
+
+<p className="msb-label">Returns</p>
+
+`(user: string) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">env()</span>
+
+```typescript
+env(key, value)
+```
+
+Add a single env var
+
+<p className="msb-label">Returns</p>
+
+`(key: string, value: string) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">envs()</span>
+
+```typescript
+envs(vars)
+```
+
+Add many env vars
+
+<p className="msb-label">Returns</p>
+
+`(vars: Record<string, string>) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">timeoutMilliseconds()</span>
+
+```typescript
+timeoutMilliseconds(ms)
+```
+
+Kill the process after this many milliseconds
+
+<p className="msb-label">Returns</p>
+
+`(ms: number) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">stdinNull()</span>
+
+```typescript
+stdinNull()
+```
+
+Connect stdin to `/dev/null` (default)
+
+<p className="msb-label">Returns</p>
+
+`() => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">stdinPipe()</span>
+
+```typescript
+stdinPipe()
+```
+
+Open a writable stdin pipe; read it back with [`ExecHandle.takeStdin()`](#exechandle)
+
+<p className="msb-label">Returns</p>
+
+`() => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">stdinBytes()</span>
+
+```typescript
+stdinBytes(data)
+```
+
+Pre-supply stdin bytes and close it
+
+<p className="msb-label">Returns</p>
+
+`(data: Buffer) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">tty()</span>
+
+```typescript
+tty(enabled)
+```
+
+Allocate a pseudo-terminal
+
+<p className="msb-label">Returns</p>
+
+`(enabled: boolean) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">rlimit()</span>
+
+```typescript
+rlimit(resource, limit)
+```
+
+Set both soft and hard rlimit. Numeric limits must be non-negative safe integers (at most `Number.MAX_SAFE_INTEGER`). Values above 32 bits are preserved; negative, fractional, non-finite, and unsafe integers are rejected
+
+<p className="msb-label">Returns</p>
+
+`(resource: `[`RlimitResource`](#rlimitresource)`, limit: number) => this`
+
+#### <span className="msb-recv">execOptions.</span><span className="msb-hn">rlimitRange()</span>
+
+```typescript
+rlimitRange(resource, soft, hard)
+```
+
+Set distinct soft and hard rlimits
+
+<p className="msb-label">Returns</p>
+
+`(resource: `[`RlimitResource`](#rlimitresource)`, soft: number, hard: number) => this`
+
+## AttachOptionsBuilder
+
+<p className="msb-backref">Used by <a href="#sandbox-attachwith">attachWith()</a></p>
+
+Fluent builder passed to the callback in `attachWith(cmd, b => ...)`. Every setter mutates the builder and returns it, so calls chain.
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">arg()</span>
+
+```typescript
+arg(arg)
+```
+
+Append a single argument
+
+<p className="msb-label">Returns</p>
+
+`(arg: string) => this`
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">args()</span>
+
+```typescript
+args(args)
+```
+
+Append many arguments
+
+<p className="msb-label">Returns</p>
+
+`(args: string[]) => this`
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">cwd()</span>
+
+```typescript
+cwd(cwd)
+```
+
+Working directory
+
+<p className="msb-label">Returns</p>
+
+`(cwd: string) => this`
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">user()</span>
+
+```typescript
+user(user)
+```
+
+Guest user
+
+<p className="msb-label">Returns</p>
+
+`(user: string) => this`
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">env()</span>
+
+```typescript
+env(key, value)
+```
+
+Add a single env var
+
+<p className="msb-label">Returns</p>
+
+`(key: string, value: string) => this`
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">envs()</span>
+
+```typescript
+envs(vars)
+```
+
+Add many env vars
+
+<p className="msb-label">Returns</p>
+
+`(vars: Record<string, string>) => this`
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">detachKeys()</span>
+
+```typescript
+detachKeys(spec)
+```
+
+Detach key sequence (e.g. `"ctrl-]"` or `"ctrl-p,ctrl-q"`)
+
+<p className="msb-label">Returns</p>
+
+`(spec: string) => this`
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">rlimit()</span>
+
+```typescript
+rlimit(resource, limit)
+```
+
+Set both soft and hard rlimit. Numeric limits must be non-negative safe integers (at most `Number.MAX_SAFE_INTEGER`). Values above 32 bits are preserved; negative, fractional, non-finite, and unsafe integers are rejected
+
+<p className="msb-label">Returns</p>
+
+`(resource: `[`RlimitResource`](#rlimitresource)`, limit: number) => this`
+
+#### <span className="msb-recv">attachOptions.</span><span className="msb-hn">rlimitRange()</span>
+
+```typescript
+rlimitRange(resource, soft, hard)
+```
+
+Set distinct soft and hard rlimits
+
+<p className="msb-label">Returns</p>
+
+`(resource: `[`RlimitResource`](#rlimitresource)`, soft: number, hard: number) => this`
+
+## Stdin
+
+<p className="msb-backref">Produces <a href="#stdinmode">StdinMode</a></p>
+
+Helper factory for constructing a [`StdinMode`](#stdinmode). Equivalent to the `stdinNull` / `stdinPipe` / `stdinBytes` setters on [`ExecOptionsBuilder`](#execoptionsbuilder).
+
+#### <span className="msb-recv">Stdin.</span><span className="msb-hn">null()</span>
+
+```typescript
+Stdin.null()
+```
+
+Connect stdin to `/dev/null`
+
+<p className="msb-label">Returns</p>
+
+`() => `[`StdinMode`](#stdinmode)
+
+#### <span className="msb-recv">Stdin.</span><span className="msb-hn">pipe()</span>
+
+```typescript
+Stdin.pipe()
+```
+
+Open a writable pipe; caller writes via [`ExecHandle.takeStdin()`](#exechandle)
+
+<p className="msb-label">Returns</p>
+
+`() => `[`StdinMode`](#stdinmode)
+
+#### <span className="msb-recv">Stdin.</span><span className="msb-hn">bytes()</span>
+
+```typescript
+Stdin.bytes(data)
+```
+
+Send the given bytes (or UTF-8-encoded string) and close stdin
+
+<p className="msb-label">Returns</p>
+
+`(data: Uint8Array \| string) => `[`StdinMode`](#stdinmode)
+
+## Types
+
+### ExecEvent
+
+<p className="msb-backref">Emitted by <a href="#exechandle">ExecHandle</a></p>
+
+Discriminated union emitted while iterating an [`ExecHandle`](#exechandle). The discriminator is `kind`.
+
+```typescript
+type ExecEvent =
+  | { kind: "started"; pid: number }
+  | { kind: "stdout"; data: Uint8Array }
+  | { kind: "stderr"; data: Uint8Array }
+  | { kind: "exited"; code: number };
+```
+
+| `kind` | Payload | Description |
+|--------|---------|-------------|
+| `"started"` | `pid: number` | The process has started |
+| `"stdout"` | `data: Uint8Array` | A chunk of stdout data |
+| `"stderr"` | `data: Uint8Array` | A chunk of stderr data |
+| `"exited"` | `code: number` | The process has exited |
+
+### ExitStatus
+
+<p className="msb-backref">Returned by <a href="#exechandle">ExecHandle.wait()</a> · <a href="#execoutput">ExecOutput.status</a></p>
+
+The exit result of a process.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| code | `number` | Process exit code |
+| success | `boolean` | `true` when `code === 0` |
+
+### StdinMode
+
+<p className="msb-backref">Produced by <a href="#stdin">Stdin</a></p>
+
+Discriminated union describing stdin behavior for an execution.
+
+```typescript
+type StdinMode =
+  | { kind: "null" }
+  | { kind: "pipe" }
+  | { kind: "bytes"; data: Uint8Array };
+```
+
+| `kind` | Payload | Description |
+|--------|---------|-------------|
+| `"null"` | - | Stdin connected to `/dev/null` |
+| `"pipe"` | - | Writable pipe opened for the caller |
+| `"bytes"` | `data: Uint8Array` | Pre-supplied stdin bytes, then EOF |
+
+### Rlimit
+
+<p className="msb-backref">Set via <a href="#execoptionsbuilder">ExecOptionsBuilder.rlimit()</a> · <a href="#attachoptionsbuilder">AttachOptionsBuilder.rlimit()</a></p>
+
+A POSIX resource limit applied to the process.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| resource | [`RlimitResource`](#rlimitresource) | Which resource is limited |
+| soft | `number` | Soft limit |
+| hard | `number` | Hard limit |
+
+### RlimitResource
+
+<p className="msb-backref">Used by <a href="#rlimit">Rlimit.resource</a> · <a href="#execoptionsbuilder">rlimit()</a> · <a href="#attachoptionsbuilder">rlimit()</a></p>
+
+String union naming a limitable POSIX resource.
+
+```typescript
+type RlimitResource =
+  | "cpu" | "fsize" | "data" | "stack" | "core" | "rss"
+  | "nproc" | "nofile" | "memlock" | "as" | "locks"
+  | "sigpending" | "msgqueue" | "nice" | "rtprio" | "rttime";
+```
+
+## Managed jobs
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">execDetached()</span>
+
+```typescript
+execDetached(cmd: string, args?: CommandArgs): Promise<Job>
+```
+
+Start a runtime-owned command and return after guest startup. Defaults to pipes with stdin retained. Requires a supporting local runtime. Dropping the handle does not stop the job; stopping the sandbox does. See [background jobs](/desktop/wasm/sandboxes/commands#managed-jobs) for lifecycle and limits.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">execDetachedWith()</span>
+
+```typescript
+execDetachedWith(cmd: string, configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder): Promise<Job>
+```
+
+Configure detached execution with the existing execution builder. `stdinNull()` closes stdin; `stdinBytes()` provides at most 64 KiB followed by EOF. Use attachment writes for larger input.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">getJob()</span>
+
+```typescript
+getJob(id: string): Promise<Job>
+```
+
+Look up a sandbox-scoped job. Available on `Sandbox` and `Sandbox`.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">listJobs()</span>
+
+```typescript
+listJobs(): Promise<JobPage>
+```
+
+List active jobs. Available on `Sandbox` and `Sandbox`.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">listJobsWith()</span>
+
+```typescript
+listJobsWith(configure: (b: JobListBuilder) => JobListBuilder): Promise<JobPage>
+```
+
+Configure pagination or include retained completed jobs. Available on `Sandbox` and `Sandbox`.
+
+### Job
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">id</span>
+
+```typescript
+readonly id: string
+```
+
+Opaque sandbox-scoped job identity.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">inspect()</span>
+
+```typescript
+inspect(): Promise<JobInfo>
+```
+
+Read current status and capture failures.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">wait()</span>
+
+```typescript
+wait(): Promise<JobExit>
+```
+
+Wait for process exit independently of output consumption.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">signal()</span>
+
+```typescript
+signal(signal: number): Promise<void>
+```
+
+Request delivery of a numeric signal.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">kill()</span>
+
+```typescript
+kill(): Promise<void>
+```
+
+Request termination. Use `wait()` to confirm exit.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">eof()</span>
+
+```typescript
+eof(): Promise<void>
+```
+
+Permanently close pipe stdin. PTYs reject EOF; use terminal control characters.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">logs()</span>
+
+```typescript
+logs(options?: JobLogOptions): Promise<JobLogEntry[]>
+```
+
+Read bounded retained output. Cursors are opaque and job-scoped; retention gaps are explicit.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">logStream()</span>
+
+```typescript
+logStream(options?: JobLogOptions): Promise<JobLogStream>
+```
+
+Open an output stream. Close or dispose it to release the observer.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">followLogs()</span>
+
+```typescript
+followLogs(options?: JobLogOptions): Promise<JobLogStream>
+```
+
+Open a stream with following enabled.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">attach()</span>
+
+```typescript
+attach(): Promise<JobAttachment>
+```
+
+Attach as the single input owner. Detaching preserves the job and its stdin.
+
+#### <span className="msb-recv">job.</span><span className="msb-hn">attachWith()</span>
+
+```typescript
+attachWith(configure: (b: JobAttachOptionsBuilder) => JobAttachOptionsBuilder): Promise<JobAttachment>
+```
+
+Configure read-only observation or replay. Multiple read-only observers may coexist.
+
+### JobAttachment
+
+#### <span className="msb-recv">attachment.</span><span className="msb-hn">recv()</span>
+
+```typescript
+recv(): Promise<JobEvent | null>
+```
+
+Receive output, a retention gap, or completion; `null` ends the stream. May run concurrently with input and detach.
+
+#### <span className="msb-recv">attachment.</span><span className="msb-hn">writeStdin()</span>
+
+```typescript
+writeStdin(data: Uint8Array): Promise<void>
+```
+
+Admit at most 16 KiB per call. An empty buffer does not send EOF.
+
+#### <span className="msb-recv">attachment.</span><span className="msb-hn">resize()</span>
+
+```typescript
+resize(rows: number, cols: number): Promise<void>
+```
+
+Resize the attached PTY.
+
+#### <span className="msb-recv">attachment.</span><span className="msb-hn">detach()</span>
+
+```typescript
+detach(): Promise<void>
+```
+
+Release the attachment without closing stdin or killing the job. Async disposal and ending async iteration also detach.
+
+### JobLogStream
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">next()</span>
+
+```typescript
+next(): Promise<JobLogEntry | null>
+```
+
+Read the next entry, or `null` at end. Also supports async iteration.
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">close()</span>
+
+```typescript
+close(): Promise<void>
+```
+
+Release the observer without killing the job. Async disposal and ending async iteration also close the stream.
+
+### JobListBuilder
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">all()</span>
+
+```typescript
+all(value?: boolean): this
+```
+
+Include completed jobs. Calling without an argument enables it.
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">limit()</span>
+
+```typescript
+limit(value: number): this
+```
+
+Set page size (default 50).
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">cursor()</span>
+
+```typescript
+cursor(value: string): this
+```
+
+Continue from `JobPage.nextCursor`.
+
+### JobAttachOptionsBuilder
+
+#### <span className="msb-recv">options.</span><span className="msb-hn">readOnly()</span>
+
+```typescript
+readOnly(value?: boolean): this
+```
+
+Observe without owning input. Calling without an argument enables it.
+
+#### <span className="msb-recv">options.</span><span className="msb-hn">replayRecent()</span>
+
+```typescript
+replayRecent(maxBytes: number): this
+```
+
+Replay up to this many recent bytes; replaces a replay cursor.
+
+#### <span className="msb-recv">options.</span><span className="msb-hn">replayAfter()</span>
+
+```typescript
+replayAfter(cursor: string): this
+```
+
+Replay after a job-scoped cursor; replaces the recent-byte limit.
+
+### JobState
+
+```typescript
+type JobState = "starting" | "running" | "exited" | "failed" | "lost";
+```
+
+### JobInfo
+
+```typescript
+interface JobInfo {
+  readonly id: string;
+  readonly runtimeBootId: string;
+  readonly command: readonly string[];
+  readonly state: JobState;
+  readonly tty: boolean;
+  readonly stdinClosed: boolean;
+  readonly pid: number | null;
+  /** Unix milliseconds. */
+  readonly createdAt: number;
+  readonly startedAt: number | null;
+  readonly finishedAt: number | null;
+  readonly exitCode: number | null;
+  readonly timedOut: boolean;
+  readonly error: string | null;
+  readonly failure: { kind: string; message: string; errno?: number; errno_name?: string; stage?: string } | null;
+}
+```
+
+### JobPage
+
+```typescript
+interface JobPage { readonly items: readonly JobInfo[]; readonly nextCursor: string | null }
+```
+
+### JobExit
+
+```typescript
+interface JobExit { readonly code: number; readonly success: boolean; readonly timedOut: boolean }
+```
+
+### JobLogEntry
+
+```typescript
+type JobOutputSource = "stdout" | "stderr" | "output" | "stdin_error";
+
+interface JobLogEntry {
+  readonly timestamp: number;
+  readonly source: JobOutputSource;
+  readonly data: Buffer;
+  readonly cursor: string;
+}
+```
+
+### JobLogOptions
+
+```typescript
+interface JobLogOptions {
+  tail?: number;
+  since?: number;
+  until?: number;
+  sources?: readonly JobOutputSource[];
+  fromCursor?: string;
+  follow?: boolean;
+}
+```
+
+Timestamps use Unix milliseconds. `fromCursor` resumes after an opaque job-scoped cursor; `follow` keeps reading new output. `tail`, `since`, `until`, and `sources` filter logs.
+
+### JobEvent
+
+```typescript
+type JobEvent =
+  | { type: "output"; value: JobLogEntry }
+  | { type: "gap"; value: { cursor: string } }
+  | { type: "completed"; value: JobInfo };
+```
+
+### JobError
+
+```typescript
+declare class JobError extends Error {
+  readonly code: string;
+  readonly jobId?: string;
+}
+```
+
+Stable failure code and, for uncertain launch errors, a recoverable job ID. Inspect that ID before retrying.

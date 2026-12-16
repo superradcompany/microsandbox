@@ -2282,8 +2282,8 @@ fn complete_kwnet_ipv4_tx_checksum(frame: &mut [u8]) {
     // Linux `CHECKSUM_PARTIAL` seeds the L4 checksum field with the folded
     // non-complemented IPv4 pseudo-header sum.
     let mut pseudo: u32 = 0;
-    for chunk in frame[ip_start + 12..ip_start + 20].chunks_exact(2) {
-        pseudo += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    for chunk in frame[ip_start + 12..ip_start + 20].as_chunks::<2>().0 {
+        pseudo += u32::from(u16::from_be_bytes(*chunk));
     }
     pseudo += u32::from(proto);
     pseudo += l4_len as u32;
@@ -2358,8 +2358,8 @@ fn complete_kwnet_ipv6_tx_checksum(frame: &mut [u8]) {
     // RFC 8200 IPv6 pseudo-header: 16-byte src + 16-byte dst + u32 upper-layer
     // packet length + u32 next-header.
     let mut pseudo: u32 = 0;
-    for chunk in frame[ip_start + 8..ip_start + 40].chunks_exact(2) {
-        pseudo += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    for chunk in frame[ip_start + 8..ip_start + 40].as_chunks::<2>().0 {
+        pseudo += u32::from(u16::from_be_bytes(*chunk));
     }
     pseudo += (l4_len as u32) >> 16;
     pseudo += (l4_len as u32) & 0xffff;
@@ -2388,11 +2388,11 @@ fn finalize_partial_l4_checksum(
     frame[csum_off] = 0;
     frame[csum_off + 1] = 0;
     let mut sum = u32::from(pseudo_folded);
-    let mut chunks = frame[l4_start..l4_end].chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (chunks, remainder) = frame[l4_start..l4_end].as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = remainder {
         sum += u32::from(u16::from_be_bytes([*last, 0]));
     }
     let mut completed = !fold_internet_checksum(sum);

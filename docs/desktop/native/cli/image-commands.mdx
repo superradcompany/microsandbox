@@ -1,0 +1,176 @@
+---
+title: Image commands
+"og:title": Microsandbox CLI OCI image commands
+sidebarTitle: "Images"
+description: Pull, inspect, and manage cached OCI images with the microsandbox CLI.
+icon: "layer-group"
+---
+
+## msb pull
+
+Download an image to the local cache. Shared layers are stored once.
+
+<CodeGroup>
+```bash Default
+msb pull python
+```
+
+```bash Flat root
+msb pull python --materialize flat
+```
+
+```bash Both formats
+msb pull python --materialize all
+```
+</CodeGroup>
+
+Use a full image reference such as `ghcr.io/my-org/my-image:v1` to pull from another registry.
+
+Expanded form: `msb image pull`.
+
+| Flag | Description |
+|------|-------------|
+| `-f`, `--force` | Force re-download even if cached |
+| `-q`, `--quiet` | Suppress progress output |
+| `--insecure` | Connect over plain HTTP instead of HTTPS |
+| `--ca-certs <PATH>` | Path to a PEM file with additional CA root certificates |
+| `--materialize <MODE>` | Explicitly prepare `layered`, `flat`, or `all` rootfs artifacts |
+
+[Managed registry settings](/desktop/native/configuration#auth-resolution-order) take precedence over `--insecure`, `--ca-certs`, and supplied credentials. A managed TLS-only entry preserves normal credential lookup.
+
+`layered` prepares the standard root; `flat` prepares a complete ext4 base; `all` prepares both. See [flat roots](/desktop/native/cli/sandbox-commands#flat-oci-rootfs).
+
+Without `--materialize`, the configured `sandbox_defaults.oci.root_disk` selects the layout. The built-in default is layered.
+
+<Tip>
+  Pre-pulling is useful when you want sandbox creation to be instant. Without a pre-pull, the first `Sandbox.create` with a new image will block on the download.
+</Tip>
+
+## msb load
+
+Load a Docker image archive or OCI Image Layout archive into the local microsandbox cache. References are installed and recorded individually; if a later reference fails, earlier completed references remain installed. A cache eviction during a warm import is recovered from the supplied archive.
+
+<CodeGroup>
+```bash From Docker
+docker save my-image:latest | msb load
+```
+
+```bash From a file
+msb load --input my-image.tar
+```
+
+```bash Override tag
+msb load --input oci-layout.tar --tag my-image:latest
+```
+</CodeGroup>
+
+Expanded form: `msb image load`.
+
+| Flag | Description |
+|------|-------------|
+| `-i`, `--input <PATH>` | Read archive from a tar file instead of stdin |
+| `-t`, `--tag <REF>` | Add a local image reference to the first imported image |
+| `--materialize <MODE>` | Override the configured layout with `layered`, `flat`, or `all` |
+| `-q`, `--quiet` | Suppress output |
+
+Plain `msb load` prepares a flat root when `sandbox_defaults.oci.root_disk.kind` is `flat`. Otherwise it prepares a layered root.
+
+## msb save
+
+Save one or more cached images as a Docker-compatible archive or OCI Image Layout archive.
+
+```bash
+msb save --output my-image.tar my-image:latest
+msb save --format oci --output my-image.oci.tar my-image:latest
+msb save my-image:latest > my-image.tar
+```
+
+Expanded form: `msb image save`.
+
+| Flag | Description |
+|------|-------------|
+| `--format <FORMAT>` | Archive format (`docker`, `oci`; default: `docker`) |
+| `-o`, `--output <PATH>` | Write archive to a tar file instead of stdout |
+| `-q`, `--quiet` | Suppress output |
+
+Exports preserve image contents, but regenerated layers can change image and layer digests.
+
+## msb images
+
+List images in the local cache.
+
+```bash
+msb images
+msb images --format json
+msb images -q               # References only
+```
+
+Expanded form: `msb image ls`.
+
+| Flag | Description |
+|------|-------------|
+| `--format` | Output format (`json`) |
+| `-q`, `--quiet` | Show only image references |
+
+## msb image inspect
+
+Show detailed metadata for a cached image (manifest, layers, config).
+
+```bash
+msb image inspect python
+msb image inspect python --format json
+```
+
+| Flag | Description |
+|------|-------------|
+| `--format` | Output format (`json`) |
+
+## msb rmi
+
+Remove one or more cached images and their layers (layers shared with other images are kept).
+
+<CodeGroup>
+```bash One image
+msb rmi python
+```
+
+```bash Several images
+msb rmi alpine ubuntu
+```
+</CodeGroup>
+
+Expanded form: `msb image rm`.
+
+| Flag | Description |
+|------|-------------|
+| `-f`, `--force` | Remove the image reference while preserving backing needed by sandboxes or snapshots |
+| `-q`, `--quiet` | Suppress output |
+
+## msb image prune
+
+Remove cached images that are not used by any sandbox or indexed snapshot, then clean up dangling image artifacts.
+
+```bash
+msb image prune
+```
+
+Add `--format json` for a machine-readable report. Use `--yes` only when you want to skip confirmation.
+
+Images referenced by sandboxes or indexed snapshots are kept. Pass `--exclude-from <PATH>` (repeatable) to pin additional OCI image references from a line-oriented text file (one reference per line; surrounding whitespace is trimmed, blank lines and `#` comments are ignored). Entries are normalized using the same OCI reference rules as `msb pull`, so short names like `alpine:3.20` preserve `docker.io/library/alpine:3.20` and its layers. If an `--exclude-from` file is missing, unreadable, or contains an invalid image reference, `msb image prune` exits with an error without deleting anything.
+
+`msb rmi --force` can remove a specific reference, but retains backing and cached metadata needed by those dependencies and refuses to remove a reference held by an active operation. Retained metadata files may remain after the last dependency is removed; pruning does not sweep unindexed metadata files.
+
+Prune skips cache entries held by participating pulls, imports, exports, or sandbox creation and continues with unrelated entries. Cleanup commits bounded batches, so an error can leave earlier batches completed. Shared aliases are checked together before removing their metadata file. JSON reports include `skipped_in_use`, counting busy references, manifests, and layers. Stable lock files remain in the cache. Interrupted cleanup is recovered on a later image prune or removal, with the catalog and exact file identity checked again before deletion.
+
+Concurrent cleanup requires every accessing CLI and SDK to participate in the lease protocol. Older clients can ignore these locks; coordinate a maintenance window when they share the same storage. Ordinary runtime and snapshot formats are unchanged. Pull and sandbox creation report an error if image ownership cannot be persisted in the catalog.
+
+| Flag | Description |
+|------|-------------|
+| `-y`, `--yes` | Skip the confirmation prompt |
+| `--exclude-from <PATH>` | Exclude OCI image references listed in a file from pruning (one per line; repeatable) |
+| `--format` | Output format (`json`) |
+| `-q`, `--quiet` | Suppress output |
+
+## msb registry
+
+See [Registry commands](/desktop/native/cli/registry-commands) for login, logout, and stored credentials.

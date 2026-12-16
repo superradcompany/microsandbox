@@ -1,0 +1,42 @@
+---
+title: "Snapshots"
+description: "Save a running sandbox and resume it later in iOS."
+---
+
+## Suspend and resume across app lifecycle
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+
+```swift
+public func suspend(snapshotId: String? = nil) async throws -> SuspendResult
+public func resume(snapshotId: String) async throws -> Sandbox
+```
+
+Persist guest memory to your app's configured `snapshotDirectory` and release RAM when moving to the background, then resume later without cold-booting.
+
+<Accordion title="Example">
+
+```swift
+try await sb.suspend(snapshotId: "primary")
+
+let resumed = try await Sandbox.builder("workspace")
+    .image("alpine")
+    .memory(256.mib)
+    .resume(snapshotId: "primary")
+```
+
+</Accordion>
+
+## Live snapshots and forking
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```swift
+public func snapshot(_ group: String) async throws -> SnapshotCreateResult
+public static func restoreFrom(_ snapshot: Snapshot) -> RestoreBuilder
+public func fork(_ newName: String) async throws -> Sandbox
+```
+
+Capture a live checkpoint while the parent keeps running, restore with overrides (`.name(_:)`, `.hostname(_:)`, `.workdir(_:)`, `.env(_:_:)`, `.disableNetwork()`, `.networkPolicy(_:)`), or fork in one step.
+
+Manage checkpoints with `Snapshot.list()`, `Snapshot.get(_:)`, and `Snapshot.remove(_:)`.

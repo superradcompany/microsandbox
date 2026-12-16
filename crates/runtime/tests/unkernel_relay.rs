@@ -680,6 +680,23 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         "set -e; ip addr show eth0; ip -6 route; ping -c 1 -W 2 172.16.0.5; wget -T 3 -O- '{url}'; ping -6 -c 1 -W 2 fd42:6d73:62:1::1; wget -T 3 -O- '{url6}'"
     );
     let (stdout, stderr, code) = run_exec(&client, "/bin/sh", &["-c", &script]).await;
+
+    // Reap the guest before asserting, even when the network check fails.
+    let _ = client
+        .stream(MessageType::Shutdown, &serde_json::json!({}))
+        .await;
+    let status = tokio::task::spawn_blocking(move || worker.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "unkernel worker exited with {status}");
+
+    let _ = shutdown_tx.send(true);
+    shared.close();
+    relay_task.abort();
+    http_task.abort();
+    http6_task.abort();
+
     assert_eq!(
         code, 0,
         "network exec failed (stdout={stdout}\nstderr={stderr})"
@@ -700,22 +717,6 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         stdout.contains("hello-ipv6-through-smoltcp-from-unkernel"),
         "expected IPv6 HTTP body through SmoltcpNetwork, got stdout={stdout}"
     );
-
-    // 5. Clean shutdown.
-    let _ = client
-        .stream(MessageType::Shutdown, &serde_json::json!({}))
-        .await;
-    let status = tokio::task::spawn_blocking(move || worker.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success(), "unkernel worker exited with {status}");
-
-    let _ = shutdown_tx.send(true);
-    shared.close();
-    relay_task.abort();
-    http_task.abort();
-    http6_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -917,8 +917,8 @@ impl SandboxConfig {
             {
                 config.branch_memory = None;
             }
-            config.forked = false;
         }
+        config.forked = false;
         config.snapshot_restore_mode = SnapshotRestoreMode::Full;
         config.restore_resources = Default::default();
         config.resumed_from_full_snapshot = false;

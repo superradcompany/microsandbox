@@ -1,0 +1,46 @@
+---
+title: Vite and Next.js
+"og:title": Browser SDK Vite and Next.js integration
+description: Configure Vite and Next.js for cross-origin isolation and runtime asset serving.
+keywords: ["Browser SDK", "Vite", "Next.js", "COOP", "COEP"]
+---
+
+Multi-vCPU browser sandboxes need `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, plus clean serving of `.wasm` and `.erofs` assets with HTTP Range support.
+
+## Vite (`@microsandbox/wasm/vite`)
+
+#### <span className="msb-hn">microsandboxVitePlugin()</span>
+
+```typescript
+microsandboxVitePlugin(options?: MicrosandboxVitePluginOptions): Plugin
+```
+
+Adds cross-origin isolation headers in `vite dev` and `vite preview`, excludes `@microsandbox/wasm` from dependency pre-bundling so worker/asset URLs resolve cleanly, and enables HTTP Range serving for local disk images.
+
+```typescript vite.config.ts
+import { defineConfig } from "vite";
+import { microsandboxVitePlugin } from "@microsandbox/wasm/vite";
+
+export default defineConfig({
+  plugins: [microsandboxVitePlugin()],
+});
+```
+
+## Next.js (`@microsandbox/wasm/next`)
+
+#### <span className="msb-hn">withMicrosandbox()</span> / <span className="msb-hn">microsandboxHeaders()</span>
+
+```typescript
+withMicrosandbox(nextConfig?: NextConfig): NextConfig
+microsandboxHeaders(): HeaderEntry[]
+```
+
+Wrap your existing Next.js configuration with `withMicrosandbox(...)` to merge cross-origin isolation headers while preserving your existing `headers()` and Webpack/Turbopack settings:
+
+```javascript next.config.mjs
+import { withMicrosandbox } from "@microsandbox/wasm/next";
+
+export default withMicrosandbox({
+  reactStrictMode: true,
+});
+```

@@ -1,0 +1,50 @@
+---
+title: "Filesystem"
+description: "Read and write files in the guest in Flutter Web."
+---
+
+## SandboxFsOps (`sb.fs()`)
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span> / <span className="msb-hn">writeString()</span> / <span className="msb-hn">read()</span> / <span className="msb-hn">readToString()</span>
+
+```dart
+Future<void> write(String path, Uint8List data)
+Future<void> writeString(String path, String text)
+Future<Uint8List> read(String path)
+Future<String> readToString(String path)
+```
+
+Read and write guest files as bytes or UTF-8 text.
+
+<Accordion title="Example">
+
+```dart
+final fs = sb.fs();
+await fs.writeString('/tmp/hello.txt', 'Hello from Dart!');
+final content = await fs.readToString('/tmp/hello.txt');
+print(content);
+```
+
+</Accordion>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span> / <span className="msb-hn">stat()</span> / <span className="msb-hn">exists()</span>
+
+```dart
+Future<List<FsEntry>> list(String path)
+Future<FsMetadata> stat(String path)
+Future<bool> exists(String path)
+```
+
+List guest directories and inspect entry metadata.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span> / <span className="msb-hn">remove()</span> / <span className="msb-hn">removeDir()</span> / <span className="msb-hn">copy()</span> / <span className="msb-hn">rename()</span>
+
+```dart
+Future<void> mkdir(String path)
+Future<void> remove(String path)
+Future<void> removeDir(String path)
+Future<void> copy(String src, String dst)
+Future<void> rename(String src, String dst)
+```
+
+Manage guest files and directories directly.

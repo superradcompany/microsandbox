@@ -1,0 +1,889 @@
+---
+title: Volumes
+"og:title": TypeScript SDK Volumes reference
+description: Create and mount persistent sandbox volumes with the TypeScript SDK.
+keywords: ["TypeScript SDK", "TypeScript volumes", "microsandbox volumes"]
+---
+
+See [Volumes](/desktop/wasm/sandboxes/volumes) for usage examples.
+
+## Volume
+
+Creation, lookup and list items return the same `Volume` type. Each resource retains its destination and stable identity. Dropping it does not delete storage.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">id</span>
+
+`string`
+
+An opaque identity for this connection. Reading it does not contact the backend. A replacement with the same name has a different identity.
+
+<p className="msb-member-group">Instance properties</p>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">name</span>
+
+`string`
+
+The volume's name.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">path</span>
+
+`string`
+
+Absolute host path to the volume's directory. By default volumes live under `~/.microsandbox/volumes/<name>/`.
+
+<p className="msb-member-group">Static methods</p>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span>
+
+```typescript
+static builder(name: string): VolumeBuilder
+```
+
+<Accordion title="Example">
+
+```typescript
+const data = await Volume.builder("my-data")
+  .label("env", "prod")
+  .create();
+```
+
+</Accordion>
+
+Begin building a named volume. Directory-backed volumes are the default. Call `.disk().size(...)` for a disk-backed volume. See [`VolumeBuilder`](#volumebuilder) for all options.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volume-builder">VolumeBuilder</a></div>
+    <div className="msb-param-desc">Fluent builder for configuring the volume.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get()</span>
+
+```typescript
+static get(name: string): Promise<Volume>
+```
+
+<Accordion title="Example">
+
+```typescript
+const handle = await Volume.get("my-data");
+console.log((await handle.info()).usedBytes);
+```
+
+</Accordion>
+
+Get an existing named volume, retaining its identity and context for filesystem operations and `destroy()`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volume">Promise&lt;Volume&gt;</a></div>
+    <div className="msb-param-desc">Live handle with metadata, filesystem access, and removal.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">list()</span>
+
+```typescript
+static list(): Promise<Volume[]>
+```
+
+<Accordion title="Example">
+
+```typescript
+for (const v of await Volume.list()) {
+  console.log(`${v.name} - ${v.kind} - ${(await v.info()).usedBytes} bytes`);
+}
+```
+
+</Accordion>
+
+List all named volumes. Each item is an operational `Volume`, retaining its identity and context for `.fs()` and `.destroy()` without another lookup.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volume">Promise&lt;Volume[]&gt;</a></div>
+    <div className="msb-param-desc">All volumes, as read-only handles.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">remove()</span>
+
+```typescript
+static remove(name: string): Promise<void>
+```
+
+<Accordion title="Example">
+
+```typescript
+await Volume.remove("my-data");
+```
+
+</Accordion>
+
+Delete a named volume and its contents. Fails if the volume is currently mounted by a sandbox.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+</div>
+
+<p className="msb-member-group" id="instance-methods">Instance methods</p>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">fs()</span>
+
+```typescript
+fs(): VolumeFs
+```
+
+<Accordion title="Example">
+
+```typescript
+const vfs = data.fs();
+await vfs.write("seed.txt", "hello");
+console.log(await vfs.readToString("seed.txt"));
+```
+
+</Accordion>
+
+Get a filesystem handle for this volume. Local reads and writes use the managed host directory. No sandbox needs to be running. See [`VolumeFs`](#volumefs) for the full API.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumefs">VolumeFs</a></div>
+    <div className="msb-param-desc">Host-side filesystem handle.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">kind</span>
+
+`VolumeKind`
+
+Both the getter and the live observation use `"dir"` or `"disk"`.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">diskFormat</span>
+
+`string \| null`
+
+Disk image format (disk volumes)
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">diskFstype</span>
+
+`string \| null`
+
+Inner disk filesystem (disk volumes)
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info()</span>
+
+```typescript
+const info = await volume.info();
+console.log(info.quotaMib, info.usedBytes, info.capacityBytes, info.labels);
+```
+
+Fetch one current backend observation. Quota, usage, capacity, and labels are read live; unknown usage stays `null`. Lookup failures are returned without captured fallback. A deleted or replaced volume fails inspection. The result also includes identity, name, kind, default-volume status, disk format/filesystem, and creation time.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">createdAt</span>
+
+`Date \| null`
+
+Creation timestamp
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">destroy()</span>
+
+```typescript
+destroy()
+```
+
+Delete this volume by its captured identity and context. A same-name replacement is left untouched.
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+## VolumeBuilder
+
+Fluent builder for a named volume. Obtained via [`Volume.builder(name)`](#volume-builder). Directory-backed volumes are the default; call [`disk()`](#volumebuilder-disk) plus [`size()`](#volumebuilder-size) for a disk-backed volume. Every setter returns the builder, so calls chain.
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">directory()</span>
+
+```typescript
+directory(): this
+```
+
+Create a directory-backed volume. This is the default, so calling it is only needed for clarity.
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">disk()</span>
+
+```typescript
+disk(): this
+```
+
+<Accordion title="Example">
+
+```typescript
+const dockerData = await Volume.builder("docker-data")
+  .disk()
+  .size(20 * 1024)
+  .create();
+```
+
+</Accordion>
+
+Create a raw ext4 disk-backed volume. Pair with [`size()`](#volumebuilder-size) to set the capacity.
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">size()</span>
+
+```typescript
+size(mib: number): this
+```
+
+Set the disk capacity in MiB. Required after [`disk()`](#volumebuilder-disk).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mib</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">Disk capacity in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">quota()</span>
+
+```typescript
+quota(mib: number): this
+```
+
+Record a quota in MiB as metadata for directory-backed volumes.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mib</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">Quota in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">label()</span>
+
+```typescript
+label(key: string, value: string): this
+```
+
+Add a metadata label. Can be called multiple times.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>key</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Label key.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>value</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Label value.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">build()</span>
+
+```typescript
+build(): { name: string; kind: string; quotaMib?: number | null; capacityMib?: number | null; labels: Record<string, string> }
+```
+
+Materialize the volume configuration without creating the volume on disk. To create it, use [`create()`](#volumebuilder-create) instead. The returned config object is the internal `NapiVolumeConfig` shape (not a public export).
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">{`{ name, kind, quotaMib?, capacityMib?, labels }`}</span></div>
+    <div className="msb-param-desc">Frozen volume configuration object.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">create()</span>
+
+```typescript
+create(): Promise<Volume>
+```
+
+<Accordion title="Example">
+
+```typescript
+const data = await Volume.builder("my-data").create();
+```
+
+</Accordion>
+
+Build and create the volume on disk, returning a [`Volume`](#instance-methods).
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#instance-methods">Promise&lt;Volume&gt;</a></div>
+    <div className="msb-param-desc">The created volume.</div>
+  </div>
+</div>
+
+## VolumeFs
+
+<p className="msb-backref">Returned by <a href="#volume-fs">volume.fs()</a> · <a href="#volume">Volume.fs()</a></p>
+
+Host-side filesystem operations for a named volume.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">read()</span>
+
+```typescript
+read(path: string): Promise<Uint8Array>
+```
+
+<Accordion title="Example">
+
+```typescript
+const bytes = await vfs.read("data.bin");
+```
+
+</Accordion>
+
+Read a file's full contents as bytes.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">Promise&lt;Uint8Array&gt;</span></div>
+    <div className="msb-param-desc">File contents.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">readToString()</span>
+
+```typescript
+readToString(path: string): Promise<string>
+```
+
+<Accordion title="Example">
+
+```typescript
+const text = await vfs.readToString("config.json");
+```
+
+</Accordion>
+
+Read a file's full contents as a UTF-8 string.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">Promise&lt;string&gt;</span></div>
+    <div className="msb-param-desc">Decoded file contents.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">readStream()</span>
+
+```typescript
+readStream(path: string): Promise<VolumeFsReadStream>
+```
+
+<Accordion title="Example">
+
+```typescript
+const stream = await vfs.readStream("large.bin");
+for await (const chunk of stream) {
+  console.log(chunk.byteLength);
+}
+```
+
+</Accordion>
+
+Open a streaming reader for a file, for chunked reads of large files without loading them fully into memory.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumefsreadstream">Promise&lt;VolumeFsReadStream&gt;</a></div>
+    <div className="msb-param-desc">Async-iterable read stream.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">write()</span>
+
+```typescript
+write(path: string, data: Uint8Array | string): Promise<void>
+```
+
+<Accordion title="Example">
+
+```typescript
+await vfs.write("seed.txt", "hello");
+```
+
+</Accordion>
+
+Write a file, replacing any existing contents. Strings are encoded as UTF-8.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>data</code><span className="msb-type">Uint8Array | string</span></div>
+    <div className="msb-param-desc">Bytes, or a UTF-8 string.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">writeStream()</span>
+
+```typescript
+writeStream(path: string): Promise<VolumeFsWriteSink>
+```
+
+<Accordion title="Example">
+
+```typescript
+const sink = await vfs.writeStream("out.bin");
+await sink.write(chunk);
+await sink.close();
+```
+
+</Accordion>
+
+Open a streaming writer for a file, for chunked writes of large files.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumefswritesink">Promise&lt;VolumeFsWriteSink&gt;</a></div>
+    <div className="msb-param-desc">Write sink; call <code>close()</code> when done.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">list()</span>
+
+```typescript
+list(path: string): Promise<FsEntry[]>
+```
+
+<Accordion title="Example">
+
+```typescript
+for (const e of await vfs.list("")) {
+  console.log(e.path, e.kind, e.size);
+}
+```
+
+</Accordion>
+
+List the entries in a directory. Pass `""` for the volume root.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Directory path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/desktop/wasm/sdk/typescript/filesystem#fsentry">Promise&lt;FsEntry[]&gt;</a></div>
+    <div className="msb-param-desc">Directory entries.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">mkdir()</span>
+
+```typescript
+mkdir(path: string): Promise<void>
+```
+
+<Accordion title="Example">
+
+```typescript
+await vfs.mkdir("cache/images");
+```
+
+</Accordion>
+
+Create a directory, including any missing parents.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Directory path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">removeDir()</span>
+
+```typescript
+removeDir(path: string): Promise<void>
+```
+
+<Accordion title="Example">
+
+```typescript
+await vfs.removeDir("cache");
+```
+
+</Accordion>
+
+Recursively remove a directory and its contents.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Directory path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">remove()</span>
+
+```typescript
+remove(path: string): Promise<void>
+```
+
+<Accordion title="Example">
+
+```typescript
+await vfs.remove("seed.txt");
+```
+
+</Accordion>
+
+Remove a single file.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">File path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">copy()</span>
+
+```typescript
+copy(from: string, to: string): Promise<void>
+```
+
+<Accordion title="Example">
+
+```typescript
+await vfs.copy("seed.txt", "backup/seed.txt");
+```
+
+</Accordion>
+
+Copy a file or directory from one path to another.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>from</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Source path relative to the volume root.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>to</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Destination path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">rename()</span>
+
+```typescript
+rename(from: string, to: string): Promise<void>
+```
+
+<Accordion title="Example">
+
+```typescript
+await vfs.rename("draft.txt", "final.txt");
+```
+
+</Accordion>
+
+Move or rename a file or directory.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>from</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Source path relative to the volume root.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>to</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Destination path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">stat()</span>
+
+```typescript
+stat(path: string): Promise<FsMetadata>
+```
+
+<Accordion title="Example">
+
+```typescript
+const meta = await vfs.stat("seed.txt");
+console.log(meta.size, meta.kind);
+```
+
+</Accordion>
+
+Get metadata for a file or directory.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/desktop/wasm/sdk/typescript/filesystem#fsmetadata">Promise&lt;FsMetadata&gt;</a></div>
+    <div className="msb-param-desc">Kind, size, mode, and timestamps.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">exists()</span>
+
+```typescript
+exists(path: string): Promise<boolean>
+```
+
+<Accordion title="Example">
+
+```typescript
+if (await vfs.exists("seed.txt")) {
+  await vfs.remove("seed.txt");
+}
+```
+
+</Accordion>
+
+Check whether a path exists.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">Promise&lt;boolean&gt;</span></div>
+    <div className="msb-param-desc"><code>true</code> if the path exists.</div>
+  </div>
+</div>
+
+## VolumeFsReadStream
+
+<p className="msb-backref">Returned by <a href="#volumefs">VolumeFs.readStream()</a></p>
+
+A streaming reader over a volume file. Implements `AsyncIterable<Uint8Array>` and `AsyncDisposable`, so it works with `for await` and `using`.
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">recv()</span>
+
+```typescript
+recv()
+```
+
+Read the next chunk; `null` when the stream is exhausted
+
+<p className="msb-label">Returns</p>
+
+`Promise<Uint8Array \| null>`
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">collect()</span>
+
+```typescript
+collect()
+```
+
+Drain the stream into a single byte array
+
+<p className="msb-label">Returns</p>
+
+`Promise<Uint8Array>`
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">[Symbol.asyncIterator]()</span>
+
+```typescript
+[Symbol.asyncIterator]()
+```
+
+Iterate chunks with `for await`
+
+<p className="msb-label">Returns</p>
+
+`AsyncIterator<Uint8Array>`
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">[Symbol.asyncDispose]()</span>
+
+```typescript
+[Symbol.asyncDispose]()
+```
+
+Mark the stream done (for `using`)
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+## VolumeFsWriteSink
+
+<p className="msb-backref">Returned by <a href="#volumefs">VolumeFs.writeStream()</a></p>
+
+A streaming writer for a volume file. Implements `AsyncDisposable`, so `await using` closes it automatically.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">write()</span>
+
+```typescript
+write(data)
+```
+
+Write a chunk (`Uint8Array` or UTF-8 string)
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">close()</span>
+
+```typescript
+close()
+```
+
+Flush and close the sink; idempotent
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">[Symbol.asyncDispose]()</span>
+
+```typescript
+[Symbol.asyncDispose]()
+```
+
+Close the sink (for `await using`)
+
+<p className="msb-label">Returns</p>
+
+`Promise<void>`
+
+## MountBuilder
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">owned()</span>
+
+```typescript
+owned(options?: OwnedVolumeOptions): this
+```
+
+Allocate local storage for this sandbox. The storage survives stop/start and is deleted with the sandbox. See [Volumes](/desktop/wasm/sandboxes/volumes) for usage.
+
+`OwnedVolumeOptions` accepts `kind` (`"dir"` by default or `"disk"`), `quotaMib` for directories, and `sizeMib` for disks. Disks require a positive capacity and use raw ext4. Common mount flags remain on `MountBuilder`; `owner()` and metadata policies apply only to directories.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">owner()</span>
+
+```typescript
+owner(uid: number, gid: number): this
+```

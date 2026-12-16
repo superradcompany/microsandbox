@@ -1,0 +1,90 @@
+---
+title: "Execution"
+description: "Run commands, stream output and manage background jobs in Flutter Web."
+---
+
+Start with the `sb` returned by [creating a sandbox](/web/sdk/dart/sandbox).
+
+## Buffered execution
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span> / <span className="msb-hn">execWith()</span> / <span className="msb-hn">execDefault()</span> / <span className="msb-hn">shell()</span>
+
+```dart
+Future<ExecOutput> exec(String cmd, [List<String> args = const []])
+Future<ExecOutput> execWith(String cmd, ExecOptionsBuilder Function(ExecOptionsBuilder) configure)
+Future<ExecOutput> execDefault()
+Future<ExecOutput> shell(String script)
+```
+
+Run a command inside the sandbox and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
+
+<Accordion title="Example">
+
+```dart
+final out = await sb.execWith(
+  'sh',
+  (e) => e
+      .args(['-c', 'echo \$GREETING'])
+      .cwd('/tmp')
+      .env('GREETING', 'hello')
+      .timeoutMs(5000),
+);
+print(out.stdout());
+```
+
+</Accordion>
+
+## Streaming & PTY execution
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span>
+
+```dart
+Future<ExecHandle> execStream(String cmd, [List<String> args = const []])
+Future<ExecHandle> execStreamWith(String cmd, ExecOptionsBuilder Function(ExecOptionsBuilder) configure)
+```
+
+Start a streaming command or interactive PTY session and receive incremental `ExecEvent` items (`started`, `stdout`, `stderr`, `exited`, `error`) through `ExecHandle`:
+
+| Method / Property | Signature |
+|---|---|
+| `events` | `Stream<ExecEvent> get events` |
+| `writeStdin()` / `writeStdinString()` | `Future<void> writeStdin(Uint8List data)` / `Future<void> writeStdinString(String text)` |
+| `closeStdin()` | `Future<void> closeStdin()` |
+| `resize()` | `Future<void> resize(int rows, int cols)` |
+| `signal()` / `kill()` | `Future<void> signal(int sig)` / `Future<void> kill()` |
+| `wait()` | `Future<int> wait()` |
+
+<Accordion title="Example">
+
+```dart
+final handle = await sb.execStreamWith(
+  'sh',
+  (e) => e.tty(true).ttySize(24, 80),
+);
+
+await handle.writeStdinString('uname -a\nexit\n');
+await for (final ev in handle.events) {
+  if (ev.isStdout) print(ev.text ?? '');
+}
+final exitCode = await handle.wait();
+print('exit: $exitCode');
+```
+
+</Accordion>
+
+## Background jobs
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span>
+
+```dart
+Future<Job> execDetached(String cmd, [List<String> args = const []])
+```
+
+Start a detached background job and control it via `Job`:
+
+| Method | Signature |
+|---|---|
+| `inspect()` | `Future<JobInfo> inspect()` |
+| `wait()` | `Future<int> wait()` |
+| `signal()` | `Future<void> signal(int sig)` |
+| `kill()` | `Future<void> kill()` |

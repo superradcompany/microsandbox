@@ -1,0 +1,33 @@
+---
+title: "Volumes"
+description: "Keep files across sandbox sessions in Flutter."
+---
+
+Pass the `WebViewBridgeEngine` for your app as `engine` in the calls below.
+
+## Named volumes
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">remove()</span>
+
+```dart
+static VolumeBuilder builder(String name)
+static Future<List<Volume>> list(WebViewBridgeEngine engine)
+static Future<void> remove(String name, WebViewBridgeEngine engine)
+```
+
+Create a volume with `Volume.builder(name).create(engine)`, list existing volumes, or remove them with `Volume.remove(name, engine)` or `volume.destroy()`.
+
+<Accordion title="Example">
+
+```dart
+final vol = await Volume.builder('workspace')
+    .quota(128.mib)
+    .create(engine);
+
+final config = Sandbox.builder('app')
+    .image('alpine')
+    .volume('/workspace', (m) => m.named('workspace'))
+    .build();
+```
+
+</Accordion>

@@ -1,0 +1,28 @@
+---
+title: Save a local Wasm VM
+sidebarTitle: Snapshots
+description: Copy a disk or preserve a running Wasm VM with the CLI.
+---
+
+For installed packages and saved files, use a disk snapshot. For a running process, use a full checkpoint. These examples use the [local Wasm worker](/desktop/wasm/quickstart).
+
+## Save a disk
+
+Use a fresh sandbox name and snapshot group. Write a file and let the VM stop before capturing the disk.
+
+```bash
+msb run --wasm --name wasm-base alpine -- sh -c 'echo ready > /root/status'
+msb --local snap create wasm-history --sandbox wasm-base --name ready
+```
+
+## Start a copy
+
+```bash
+msb run --wasm --from-snapshot wasm-history --checkpoint ready -- cat /root/status
+```
+
+The new VM prints `ready`. The CLI removes this unnamed copy, leaving `wasm-base` and the saved checkpoint on your machine.
+
+## Preserve a running process
+
+A [full checkpoint](/desktop/wasm/sandboxes/snapshots#full-snapshots) includes memory and execution state. Use the same Wasm runtime to restore it.

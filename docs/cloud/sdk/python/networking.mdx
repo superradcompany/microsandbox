@@ -1,0 +1,147 @@
+---
+title: "Networking"
+sidebarTitle: "Networking"
+description: "Set a network policy for new sandboxes with the Python SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Python application. Set the policy before creating the sandbox. For a public HTTPS address, [create a Service](/cloud/sandboxes/services).
+
+## Network
+
+#### <span className="msb-recv">Network.</span><span className="msb-hn">none()</span>
+
+```python
+@classmethod
+def none() -> Network
+```
+
+Deny all traffic in both directions. The network interface remains present; `exec` and `fs` still work since they use the host-guest channel, not the network.
+
+#### <span className="msb-recv">Network.</span><span className="msb-hn">from_profiles()</span>
+
+```python
+@classmethod
+def from_profiles(*profiles: NetworkProfile) -> Network
+```
+
+Build a deny-by-default network configuration from `PUBLIC`, `PRIVATE`, and `HOST` profiles. Duplicate profiles are ignored, generated rules use canonical order, and gateway DNS is added automatically for every non-empty profile set.
+
+#### <span className="msb-recv">Network.</span><span className="msb-hn">allow_all()</span>
+
+```python
+@classmethod
+def allow_all() -> Network
+```
+
+## Rule
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">allow_dns()</span>
+
+```python
+@classmethod
+def allow_dns() -> tuple[Rule, Rule]
+```
+
+Allow plain DNS (UDP/53 and TCP/53) to the sandbox gateway, i.e. the in-process DNS forwarder. The standard one-liner for opening DNS under a deny-by-default policy. See DNS as egress for the underlying semantics.
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">deny_dns()</span>
+
+```python
+@classmethod
+def deny_dns() -> tuple[Rule, Rule]
+```
+
+Deny gateway UDP/53 and TCP/53. Place these rules before profile-generated rules to override their automatic DNS access.
+
+## Destination
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">any()</span>
+
+```python
+@staticmethod
+def any() -> NetworkDestination
+```
+
+Match any destination.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">cidr()</span>
+
+```python
+@staticmethod
+def cidr(cidr: str) -> NetworkDestination
+```
+
+Match a CIDR range.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">domain()</span>
+
+```python
+@staticmethod
+def domain(domain: str) -> NetworkDestination
+```
+
+Match an exact domain. Domain strings are validated at sandbox creation; invalid names raise `ValueError`.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">domain_suffix()</span>
+
+```python
+@staticmethod
+def domain_suffix(suffix: str) -> NetworkDestination
+```
+
+Match the apex domain and all subdomains.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">group()</span>
+
+```python
+@staticmethod
+def group(group: DestGroup) -> NetworkDestination
+```
+
+Match a well-known `DestGroup` address group.
+
+## PortBinding
+
+#### <span className="msb-recv">PortBinding.</span><span className="msb-hn">tcp()</span>
+
+```python
+@classmethod
+def tcp(cls, host_port: int, guest_port: int, *, bind: str = "127.0.0.1") -> PortBinding
+```
+
+Publish a TCP port from the sandbox to the host.
+
+#### <span className="msb-recv">PortBinding.</span><span className="msb-hn">udp()</span>
+
+```python
+@classmethod
+def udp(cls, host_port: int, guest_port: int, *, bind: str = "127.0.0.1") -> PortBinding
+```
+
+Publish a UDP port from the sandbox to the host.
+
+## NetworkPolicy
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">none()</span>
+
+```python
+NetworkPolicy.none()
+```
+
+Deny all ingress and egress traffic.
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">allow_all()</span>
+
+```python
+NetworkPolicy.allow_all()
+```
+
+Allow all ingress and egress traffic.
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">from_profiles()</span>
+
+```python
+NetworkPolicy.from_profiles(profiles)
+```
+
+Compose the selected canonical network profiles

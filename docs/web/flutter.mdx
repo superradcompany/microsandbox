@@ -1,0 +1,70 @@
+---
+title: "Run Linux in Flutter Web"
+sidebarTitle: "Flutter Web"
+description: "Connect the Dart SDK to the Wasm runtime in your browser tab."
+---
+
+## Add the package
+
+```yaml pubspec.yaml
+dependencies:
+  microsandbox_flutter: ^0.8.5
+```
+
+Install the [browser SDK](/web/quickstart#prepare-the-browser-sdk). In the page that hosts your Flutter app, load the bridge before Flutter starts. Bundle this module with your app.
+
+```javascript
+import { attachFlutterWebBridge } from "@microsandbox/wasm/webview-host";
+
+attachFlutterWebBridge();
+```
+
+## Run your first sandbox
+
+The plugin connects to the bridge in the page. Call this code from an async function.
+
+```dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('hello')
+    .image('alpine')
+    .memory(256.mib)
+    .create();
+
+try {
+  final output = await sb.exec('uname', ['-a']);
+  print(output.stdout());
+
+  final fs = sb.fs();
+  await fs.writeString('/tmp/note.txt', 'Hello from Flutter!');
+  print(await fs.readToString('/tmp/note.txt'));
+} finally {
+  await sb.destroy();
+}
+```
+
+## Stream a terminal and suspend the session
+
+Start a new sandbox for this session. The previous example closed its sandbox after the command finished.
+
+```dart
+final sb = await Sandbox.builder('terminal').image('alpine').memory(256.mib).create();
+final handle = await sb.execStreamWith(
+  'sh',
+  (e) => e.tty(true).ttySize(24, 80),
+);
+await handle.writeStdinString('echo hello-pty\nexit\n');
+await for (final ev in handle.events) {
+  if (ev.isStdout) print(ev.text ?? '');
+}
+
+// Save the session before leaving the page.
+await sb.suspend(snapshotId: 'primary');
+
+final resumed = await Sandbox.builder('terminal')
+    .image('alpine')
+    .memory(256.mib)
+    .resume(snapshotId: 'primary');
+```
+
+See the [Dart reference](/web/sdk/dart/sandbox) for the sandbox API.

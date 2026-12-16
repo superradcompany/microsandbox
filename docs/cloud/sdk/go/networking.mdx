@@ -1,0 +1,67 @@
+---
+title: "Networking"
+sidebarTitle: "Networking"
+description: "Set a network policy for new sandboxes with the Go SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Go application. Set the policy before creating the sandbox. For a public HTTPS address, [create a Service](/cloud/sandboxes/services).
+
+## Functions
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">WithNetwork()</span>
+
+```go
+func WithNetwork(net *NetworkConfig) SandboxOption
+```
+
+Set the network configuration for the sandbox. Pass a profile policy from the `NetworkPolicy` factory, or a custom `NetworkConfig` value with your own rules, DNS, TLS, and port settings.
+
+## NetworkPolicy
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">FromProfiles()</span>
+
+```go
+func (networkPolicyFactory) FromProfiles(profiles ...NetworkProfile) *NetworkConfig
+```
+
+Build a deny-by-default policy from `NetworkProfilePublic`, `NetworkProfilePrivate`, and `NetworkProfileHost`. Duplicate profiles are ignored, rules use canonical order, and each non-empty set receives one gateway DNS rule. An empty profile set permits no egress and adds no DNS; ingress defaults to allow.
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">FromProfilesChecked()</span>
+
+```go
+func (networkPolicyFactory) FromProfilesChecked(profiles ...NetworkProfile) (*NetworkConfig, error)
+```
+
+Builds the same canonical deny-by-default policy as `FromProfiles`, but returns an error instead of panicking when a profile is unknown. Use this method for values derived from runtime input.
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">None()</span>
+
+```go
+func (networkPolicyFactory) None() *NetworkConfig
+```
+
+Block all network traffic in both directions. The network interface remains present; `Exec` and `FS` still work because they use the host-guest channel.
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">AllowAll()</span>
+
+```go
+func (networkPolicyFactory) AllowAll() *NetworkConfig
+```
+
+## Rule
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">AllowDNS()</span>
+
+```go
+Rule.AllowDNS()
+```
+
+Allow gateway DNS over UDP and TCP port 53.
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">DenyDNS()</span>
+
+```go
+Rule.DenyDNS()
+```
+
+Deny gateway DNS over UDP and TCP port 53.

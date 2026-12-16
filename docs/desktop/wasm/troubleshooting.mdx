@@ -1,0 +1,13 @@
+---
+title: Troubleshoot the Wasm worker
+sidebarTitle: Troubleshooting
+description: Check the part of startup that failed before changing the VM settings.
+---
+
+## The CLI can’t find a worker
+
+Run `msb self runtime list` in the same shell as the failing command. [Install the worker](/desktop/wasm/quickstart#check-the-worker) if it’s missing. For a source build, check that the guest agent is a static arm64 Linux binary and `node --version` reports version 24 or later.
+
+## The VM starts with the wrong runtime
+
+Use `--wasm` when you create the sandbox. Existing names retain the runtime they were created with. Use a fresh name to [check the worker](/desktop/wasm/quickstart#check-the-worker).

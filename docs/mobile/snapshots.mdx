@@ -1,0 +1,40 @@
+---
+title: Save a WebView session
+sidebarTitle: Suspend and resume
+description: Save the guest before the operating system reclaims the WebView.
+---
+
+## Save a session
+
+Check that the view has access to the Origin Private File System (OPFS). Use the [bundled sandbox helper](/mobile/configuration#bundle-the-guest) to recreate the builder with the same guest files.
+
+```typescript
+import { OpfsSnapshotStore } from "@microsandbox/wasm";
+import { buildSandbox } from "./sandbox";
+
+const store = await OpfsSnapshotStore.open();
+const builder = await buildSandbox();
+const sb = await builder.create();
+try {
+  await sb.fs().write("/tmp/progress", "step 2");
+  await sb.suspend(store, "lesson-1");
+} finally {
+  await sb.stop();
+}
+
+const next = await buildSandbox();
+const resumed = await next.resume(store, "lesson-1");
+try {
+  console.log(await resumed.fs().readToString("/tmp/progress"));
+} finally {
+  await resumed.stop();
+}
+```
+
+Check for `step 2` in the WebView console. When you finish testing, remove the snapshot with `await store.remove("lesson-1")`.
+
+## Handle backgrounding
+
+The [mobile example](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-unkernel/web/src/main.ts) uses `attachPageLifecycle` to request a save when the page leaves the foreground. Mobile operating systems can interrupt that save. Keep important files in the [native workspace](/mobile/files#keep-files-in-the-app) as you go.
+
+If OPFS is unavailable, `MemorySnapshotStore` keeps a snapshot only while the page is alive. Test a complete app restart on a real device.

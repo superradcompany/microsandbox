@@ -1,0 +1,259 @@
+---
+title: "Sandbox"
+sidebarTitle: "Sandbox"
+description: "Create a Wasm VM in a browser tab and control it from JavaScript."
+---
+
+[Prepare the package](/web/quickstart#prepare-the-browser-sdk) before importing it.
+
+## Global configuration
+
+#### <span className="msb-recv">Microsandbox.</span><span className="msb-hn">configure()</span> / <span className="msb-recv">Microsandbox.</span><span className="msb-hn">reset()</span>
+
+```typescript
+Microsandbox.configure(config: MicrosandboxConfig): void
+Microsandbox.config(): Readonly<MicrosandboxConfig>
+Microsandbox.reset(): void
+Microsandbox.capabilities(): RuntimeCapabilities
+```
+
+Configure app-wide defaults shared across `Sandbox`, `Volume`, and `Snapshot` (such as `snapshotStore`, `net`, `imageBaseUrl`, `imageCache`, `agentd`, `worker`, `memory64`, and `fetchImpl`). Any option set directly on a `SandboxBuilder` overrides the global default.
+
+<Accordion title="Example">
+
+```typescript
+import { Microsandbox, Sandbox, SnapshotStore } from "@microsandbox/wasm";
+
+Microsandbox.configure({
+  snapshotStore: await SnapshotStore.opfs("my-app"),
+  imageCache: "opfs",
+  worker: false,
+});
+
+const sb = await Sandbox.builder("playground").image("alpine").create();
+```
+
+</Accordion>
+
+## Sandbox
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
+
+```typescript
+static builder(name?: string): SandboxBuilder
+```
+
+Create a builder. The name also supplies the default hostname. Set the image and any [resource or download options](/web/configuration) before calling `create()`.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span>
+
+```typescript
+static list(): Promise<SandboxPage>
+```
+
+List sandboxes currently tracked in the active browser runtime.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">get()</span>
+
+```typescript
+static get(name: string): Promise<Sandbox>
+```
+
+Look up a sandbox by name in the active browser session. Throws `SandboxNotFoundError` if missing.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">start()</span>
+
+```typescript
+static start(name: string): Promise<Sandbox>
+```
+
+Start a stopped sandbox in the active session.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">remove()</span>
+
+```typescript
+static remove(name: string): Promise<void>
+```
+
+Stop (if running) and remove a sandbox entry from the registry.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span>
+
+```typescript
+info(): Promise<SandboxInfo>
+status(): Promise<SandboxStatus>
+config(): SandboxConfig
+```
+
+Inspect live metadata (`id`, `name`, `status`, `cpus`, `memoryMib`, `hostname`, `labels`, `createdAt`), current lifecycle status (`"running" | "stopped" | "suspended"`), and effective configuration.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">metrics()</span> / <span className="msb-hn">metricsStream()</span>
+
+```typescript
+metrics(): Promise<SandboxMetrics>
+metricsStream(intervalMs?: number): Promise<MetricsStream>
+```
+
+Fetch point-in-time or periodic CPU, memory, and uptime metrics.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">logs()</span> / <span className="msb-hn">logStream()</span>
+
+```typescript
+logs(options?: LogReadOptions): Promise<LogEntry[]>
+logStream(options?: LogStreamOptions): LogStream
+```
+
+Read buffered sandbox logs or follow live log entries.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">setMemory()</span> / <span className="msb-hn">modify()</span>
+
+```typescript
+setMemory(memoryMiB: number): Promise<number>
+modify(opts?: ModifyOptions): Promise<SandboxModificationPlan>
+```
+
+Resize guest memory dynamically within configured headroom (`maxMemory`).
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / restart() / destroy()
+
+```typescript
+stop(timeoutMs?: number): Promise<void>
+restart(): Promise<Sandbox>
+destroy(): Promise<void>
+```
+
+Use `stop()` to shut down the guest. `restart()` returns the restarted sandbox. `destroy()` also removes its registry entry. The default timeout is 5,000 ms. Call this in a `finally` block. To keep a running session, [save a snapshot](/web/snapshots) before stopping.
+
+<Accordion title="Example">
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("demo").image("alpine").create();
+try {
+  console.log((await sb.shell("uname -s")).stdout());
+} finally {
+  await sb.stop();
+}
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">display</span>
+
+```typescript
+readonly display?: SandboxDisplay
+```
+
+The framebuffer and input devices. This property is `undefined` unless you enabled the display on the builder.
+
+## SandboxBuilder
+
+### Options
+
+| Method | Description |
+|---|---|
+| `.image(ref)` | Select an image preset (for example `"alpine"`) or URL. |
+| `.imageBaseUrl(url)` | Override the base URL used to resolve preset `.erofs` images. |
+| `.imageCache("range" \| "opfs" \| "memory")` | Stream over HTTP Range requests (default), cache in OPFS, or buffer in memory. |
+| `.cpus(n)` / `.maxCpus(n)` | Set virtual CPU count (multiple CPUs require cross-origin isolation). |
+| `.memory(size)` / `.maxMemory(size)` | Set guest memory using `MiB(...)` or `GiB(...)`. |
+| `.worker(boolean)` | Run in a Web Worker (default when using Range-streamed images). |
+| `.env(key, value)` / `.workdir(path)` / `.shell(path)` | Configure default command environment, working directory, and shell. |
+| `.label(key, value)` | Attach metadata labels. |
+| `.script(name, content)` | Mount an executable script into `/.msb/scripts/` on `PATH`. |
+| `.patch(configure)` | Apply boot-time filesystem patches (`text`, `mkdir`, `append`, `symlink`). |
+| `.volume(guestPath, configure)` | Mount named, owned, or tmpfs volumes. |
+| `.security("default" \| "restricted")` | Select the guest security profile. |
+| `.disableNetwork()` / `.network(configure)` | Disable guest networking or configure network policy rules. |
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span>
+
+```typescript
+create(): Promise<Sandbox>
+```
+
+Load the guest assets, boot Linux, and wait for the agent to connect. The returned sandbox can [run a command](/web/sdk/typescript/execution) or [open the filesystem](/web/sdk/typescript/filesystem).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+
+```typescript
+resume(storeOrId?: SnapshotStore | string, id?: string): Promise<Sandbox>
+```
+
+Restore a session with the builder settings and image used to save it. The snapshot ID identifies the session in your store.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">display()</span>
+
+```typescript
+display(size?: boolean | DisplaySize): this
+```
+
+Enable a framebuffer, keyboard, mouse and absolute pointer. The display is off by default. Call `display()` for 640 × 480 or pass `{ width, height, dpi? }` in pixels with an optional pixel density. The kernel can reduce the resolution above one megapixel. Read the actual dimensions from each frame.
+
+The [Playground](/playground) uses this device to draw its desktop. Your image needs a program that writes to `/dev/fb0`.
+
+<Accordion title="Example">
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("screen")
+  .image("alpine")
+  .display({ width: 800, height: 600 })
+  .create();
+try {
+  const result = await sb.shell("ls /dev/fb0 /dev/input");
+  console.log(result.stdout());
+} finally {
+  await sb.stop();
+}
+```
+
+</Accordion>
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">onDisplay()</span>
+
+```typescript
+onDisplay(cb: (mode: DisplayMode | null) => void): this
+```
+
+Receive the mode when a guest opens the framebuffer or changes its resolution. The callback receives `null` when the last program closes the device.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">onInput()</span>
+
+```typescript
+onInput(cb: (state: InputState) => void): this
+```
+
+Receive the `keyboard`, `mouse` and `tablet` flags when a program opens or closes an input device.
+
+## SandboxDisplay
+
+The [playground desktop](/playground#desktop) reads pixels from `sb.display` and sends keyboard and pointer events back to Linux. Enable the display before you call `create()`. The first frame is available once a guest program opens `/dev/fb0`.
+
+#### Read pixels
+
+```typescript
+readonly mode: DisplayMode | null
+frame(out?: Uint8ClampedArray): DisplayFrame | null
+readFrame(out?: Uint8ClampedArray): Promise<DisplayFrame | null>
+```
+
+`frame()` returns the latest available frame. Use `readFrame()` to request a fresh frame from a worker. Both return `null` when the display is closed. Each frame has `width`, `height` and `data` in RGBA order. Pass a buffer of `width * height * 4` bytes to reuse it.
+
+#### Send input
+
+```typescript
+readonly input: InputState
+key(code: string, down: boolean): boolean
+moveTo(x: number, y: number): boolean
+move(dx: number, dy: number): boolean
+button(button: number, down: boolean, device?: "tablet" | "mouse"): boolean
+wheel(steps: number, device?: "tablet" | "mouse"): boolean
+releaseAll(): void
+```
+
+Use `KeyboardEvent.code` for keys and `PointerEvent.button` for buttons. Pass `true` on press and `false` on release. `moveTo()` uses tablet coordinates from 0 to 1, starting at the top left. `move()` sends relative motion to the mouse. Buttons and wheel steps go to the tablet when open and otherwise to the mouse. Positive wheel steps scroll up.
+
+A return value of `false` means the input could not be sent. Call `releaseAll()` when the view loses focus so keys and buttons do not stick.

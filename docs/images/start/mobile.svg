@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" viewBox="0 0 164 94" shape-rendering="crispEdges">
+  <defs>
+    <pattern id="shade" width="2" height="1" patternUnits="userSpaceOnUse">
+      <path fill="#e85b93" d="M0 0h1v1H0z"/>
+    </pattern>
+  </defs>
+  <path fill="#fb97bb" opacity=".45" d="M36 82h12v1H36zm11 2h68v1H47zm67-2h14v1h-14zM39 87h3v1h-3zm74 0h4v1h-4z"/>
+  <path fill="url(#shade)" opacity=".55" d="M53 82h60v5H53zm-6 1h6v2h-6zm66 0h6v2h-6z"/>
+  <!-- Stepped bezel, side buttons and speaker. -->
+  <path fill="#40192f" d="M64 7h34v2h5v2h2v3h2v60h-2v4h-3v2h-4v2H64v-2h-3v-2h-2v-3h-2V15h2v-4h2V9h3zM55 25h3v6h-3zm0 9h3v8h-3zm51-6h3v12h-3z"/>
+  <path fill="#ad326c" d="M66 11h35v2h2v2h2v58h-2v4h-3v1h-4v2H66z"/>
+  <path fill="#ff8fba" d="M64 9h33v2h3v3h2v60h-2v3h-3v3H64v-2h-3v-3h-2V15h2v-4h3z"/>
+  <path fill="#ffd8e8" d="M64 9h32v2H64zm-3 2h3v3h-3zm-2 4h2v59h-2zm5 62h31v1H64z"/>
+  <path fill="#40192f" d="M64 14h33v2h2v55h-2v2H64v-2h-2V16h2zm10 61h13v2H74z"/>
+  <path fill="#662044" d="M65 17h6v2h19v-2h6v53H65z"/>
+  <path fill="#d94181" d="M76 15h9v1h-9zm12 0h1v1h-1zm-22 6h28v1H66zm0 43h28v1H66z"/>
+  <path fill="#40192f" d="M65 24h31v38H65z"/>
+  <!-- Terminal prompt on the handset. -->
+  <path fill="#ffe4f0" d="M69 30h3v3h3v3h3v5h-3v3h-3v3h-3v-5h3v-3h2v-1h-2v-3h-3z"/>
+  <path fill="#ff86b9" d="M79 44h11v3H79zM69 53h9v2h-9zm12 0h5v2h-5zm-12 5h17v1H69z"/>
+  <path fill="#ec5792" d="M41 28h2v3h3v2h-3v3h-2v-3h-3v-2h3zm76 22h2v4h4v2h-4v4h-2v-4h-4v-2h4zm-72 8h1v2h2v1h-2v2h-1v-2h-2v-1h2zm77-40h1v2h2v1h-2v2h-1v-2h-2v-1h2z"/>
+  <path fill="#fb9ec3" d="M33 45h2v2h-2zm15-27h2v2h-2zm82 23h2v2h-2zm-10 28h2v2h-2zm-83 3h2v2h-2z"/>
+</svg>

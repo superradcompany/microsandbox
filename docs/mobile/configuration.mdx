@@ -1,0 +1,40 @@
+---
+title: Configure the WebView sandbox
+sidebarTitle: Configuration
+description: Load the guest from the app bundle and choose how much memory to give the VM.
+---
+
+## Bundle the guest
+
+Place `agentd`, `alpine.erofs`, and `unkernel.wasm` beside the page as described in [Prepare the assets](/mobile/quickstart#prepare-the-assets). Put this helper in `sandbox.ts` alongside the WebView entry module.
+
+```typescript
+import { MiB, Sandbox, memoryRoDisk } from "@microsandbox/wasm";
+
+async function readAsset(url: string) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Failed to load ${url} (${response.status})`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+export async function buildSandbox() {
+  const [agent, root] = await Promise.all([
+    readAsset("./agentd"),
+    readAsset("./alpine.erofs"),
+  ]);
+
+  return Sandbox.builder("mobile")
+    .agentd(agent)
+    .rootBlockDevice(memoryRoDisk(root))
+    .kernel("./unkernel.wasm")
+    .worker(false)
+    .memory(MiB(128))
+    .cpus(1);
+}
+```
+
+The WebView loads the agent and filesystem into memory. The builder runs in the same JavaScript context as the page so it can use the [native bridge](/mobile/bridge).
+
+## Resources
+
+Start with one CPU. Before increasing the count, check that the view exposes `SharedArrayBuffer` and reports `window.crossOriginIsolated`. Test memory use on the oldest device you support, including the space needed for the filesystem and a saved session.

@@ -1,0 +1,24 @@
+---
+title: "Android WebView"
+sidebarTitle: "Android WebView"
+description: "Load the bundled page from Android assets and connect it to Kotlin."
+---
+
+Add [MsbWebViewBridge.kt](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd/examples/mobile-unkernel/android) to your app. Place the [web assets](/mobile/quickstart#prepare-the-assets) under `src/main/assets/msb-web/`. Create a workspace directory inside `context.filesDir` and pass it as `workspaceDir`.
+
+## Configure the view
+
+```kotlin
+webView.settings.javaScriptEnabled = true
+webView.webViewClient = MsbIsolatedWebViewClient(context.assets, assetPrefix = "msb-web")
+webView.addJavascriptInterface(MsbWebViewBridge(webView, workspaceDir), "MsbBridge")
+webView.loadUrl("https://appassets.androidplatform.net/index.html")
+```
+
+The interface name `MsbBridge` is case-sensitive. Keep the view on the bundled app origin. Open external links in a separate browser so third-party pages cannot call the native interface.
+
+## Test the integration
+
+Check that the page reads `window.MsbBridge`. Write a file in the mounted folder and look for it under `workspaceDir`. Save the VM before closing the activity if the user needs to continue later.
+
+[See how the native bridge works](/mobile/bridge).

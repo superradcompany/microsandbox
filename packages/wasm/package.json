@@ -55,17 +55,21 @@
     "build:wasm": "node scripts/build-wasm-core.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test": "npm run build && node --test --test-timeout=90000 tests/*.test.mjs",
+    "test:browser": "npm run build && node --test --test-timeout=90000 tests/*.browser.mjs"
   },
   "dependencies": {
     "@microsandbox/agent-client": "file:../agent-client/typescript",
     "@microsandbox/protocol-client": "file:../protocol-client/typescript",
     "@microsandbox/types": "file:../microsandbox-types/typescript",
+    "@superradcompany/wakrun": "0.1.1",
     "cbor-x": "^1.6.0",
     "unkernel": "https://github.com/superradcompany/unkernel/releases/download/v0.3.0-superrad.3/unkernel-0.3.0-superrad.3.tgz"
   },
   "devDependencies": {
     "@types/node": "^25.5.2",
+    "esbuild": "^0.27.7",
+    "playwright": "^1.65.2",
     "typescript": "^5.6.0"
   }
 }

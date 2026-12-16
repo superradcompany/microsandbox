@@ -1,0 +1,31 @@
+---
+title: "Execution"
+description: "Run Linux commands through the Dart client."
+---
+
+Use `context.client` from the [sandbox example](/cloud/sdk/dart/sandbox) while the sandbox is running.
+
+## Run a command
+
+Pass arguments separately to `exec`. Use `shell` when the script needs shell features like pipes.
+
+```dart
+final client = context.client;
+final result = client.exec('workspace', 'cat', ['/etc/alpine-release']);
+print(result.stdout());
+```
+
+## SSH
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">sshExec()</span>
+
+```dart
+ExecOutput sshExec(String name, String command, {int? inactivityTimeoutSecs})
+```
+
+Run a command over the sandbox’s SSH session. Set `inactivityTimeoutSecs` to change the idle timeout.
+
+```dart
+final output = context.client.sshExec('workspace', 'uname -a');
+print(output.stdout());
+```

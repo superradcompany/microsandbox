@@ -1,0 +1,29 @@
+---
+title: Work with files in a WebView
+sidebarTitle: Files
+description: Choose which files can disappear with the VM and which ones belong in the app’s workspace.
+---
+
+## Write a temporary file
+
+Use the [bundled sandbox helper](/mobile/configuration#bundle-the-guest) from your WebView entry module. The path `/tmp/note.txt` lives inside the guest.
+
+```typescript
+import { buildSandbox } from "./sandbox";
+
+const sb = await (await buildSandbox()).create();
+try {
+  await sb.fs().write("/tmp/note.txt", "hello from the app");
+  console.log(await sb.fs().readToString("/tmp/note.txt"));
+} finally {
+  await sb.stop();
+}
+```
+
+The WebView console should print `hello from the app`. The guest loses this file when the VM stops.
+
+## Keep files in the app
+
+The [mobile example](/mobile/bridge#files) mounts a workspace at `/workspace`. With the native bridge connected, write to `/workspace/note.txt` and check the app’s workspace directory on the device. The helper above boots a VM without a mount. Use the example’s `buildSandbox` to test the share.
+
+[Save a session](/mobile/snapshots) if you need to keep running processes as well.

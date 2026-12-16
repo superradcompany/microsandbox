@@ -1,0 +1,14 @@
+#!/bin/sh
+# Standalone desktop images also work without the playground's shell bundle.
+if [ -x /opt/msb-shell/bin/zsh ]; then
+    export SHELL=/opt/msb-shell/bin/zsh ZDOTDIR=/opt/msb-shell/etc
+    export PATH=/opt/msb-shell/bin:$PATH
+    # Startup windows pass their own welcome script with -e.
+    if [ "$#" -eq 0 ]; then set -- -e "$SHELL" -di; fi
+fi
+if [ -n "$MSB_SCALE" ]; then
+    set -- -b "$((20 * MSB_SCALE))" -bw 0 -fs 10.5 -bg "#171720" -xrm "XTerm*color8: #abaabb" "$@"
+fi
+exec xterm -title Terminal -fa 'Maple Mono' -fs 11 -bg '#151528' -fg '#efedff' \
+    -xrm "XTerm*color12: #84bcff" -xrm "XTerm*color13: #c29aff" -xrm "XTerm*color14: #7de4d7" \
+    -cr '#cda0ff' -b 18 -geometry 54x14 "$@"

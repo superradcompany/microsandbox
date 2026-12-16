@@ -1,0 +1,103 @@
+---
+title: Proxies
+"og:title": Go SDK Proxies reference
+description: Route outbound sandbox connections through an HTTP CONNECT, SOCKS4, or SOCKS5 proxy with the Go SDK.
+---
+
+Configure one HTTP CONNECT, SOCKS4, or SOCKS5 proxy for outbound sandbox connections with [`WithProxy`](#m-withproxy). Proxy protocols are mutually exclusive.
+
+See [Proxies](/desktop/wasm/networking/outbound-proxy) for routing behavior, security considerations, and limits.
+
+## Typical flow
+
+```go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python"),
+    m.WithProxy(m.SOCKS5Proxy("127.0.0.1:1080")),
+)
+```
+
+## Functions
+
+### <span className="msb-recv" id="m-withproxy">m.</span><span className="msb-hn">WithProxy()</span>
+
+```go
+func WithProxy(proxy *OutboundProxy) SandboxOption
+```
+
+Set the single proxy used for outbound sandbox connections.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>proxy</code><a className="msb-type" href="#outboundproxy">*OutboundProxy</a></div>
+    <div className="msb-param-desc">Protocol-specific outbound proxy configuration.</div>
+  </div>
+</div>
+
+### <span className="msb-recv" id="m-socks4proxy">m.</span><span className="msb-hn">SOCKS4Proxy()</span>
+
+```go
+func SOCKS4Proxy(address string, options ...SOCKS4ProxyOptions) *OutboundProxy
+```
+
+Construct a SOCKS4 proxy at `IP:port` for [`WithProxy`](#m-withproxy). Pass `SOCKS4ProxyOptions{UserID: "sandbox"}` to include the optional SOCKS4 user ID. It must contain 1–255 bytes and no null byte; it is an identifier, not a password.
+
+### <span className="msb-recv" id="m-httpconnectproxy">m.</span><span className="msb-hn">HTTPConnectProxy()</span>
+
+```go
+func HTTPConnectProxy(address string) *OutboundProxy
+```
+
+Construct an HTTP CONNECT proxy at `IP:port` for [`WithProxy`](#m-withproxy). It supports TCP only. Call [`Credentials`](#m-credentials) on the result to enable optional HTTP Basic authentication.
+
+### <span className="msb-recv" id="m-socks5proxy">m.</span><span className="msb-hn">SOCKS5Proxy()</span>
+
+```go
+func SOCKS5Proxy(address string) *OutboundProxy
+```
+
+Construct a SOCKS5 proxy at `IP:port` for [`WithProxy`](#m-withproxy).
+
+### <span className="msb-recv">(*OutboundProxy).</span><span className="msb-hn" id="m-credentials">Credentials()</span>
+
+```go
+func (p *OutboundProxy) Credentials(username string, password SecretSource) *OutboundProxy
+```
+
+Return a copy configured with SOCKS5 or HTTP CONNECT username/password authentication. Call this on a value returned by [`SOCKS5Proxy`](#m-socks5proxy) or [`HTTPConnectProxy`](#m-httpconnectproxy) and pass `SecretSourceEnv("SOCKS5_PASSWORD")`, `SecretSourceEnv("HTTP_CONNECT_PASSWORD")`, or `SecretSourceStore("proxy/production")` as `password`.
+
+HTTP CONNECT accepts an empty username for token-only authentication. A non-empty username must not contain `:` or control characters.
+
+The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `ConfigJSON()` and the database contain the source reference but never the resolved password. For SOCKS5, the username and resolved password must each contain 1–255 bytes.
+
+### <span className="msb-recv">m.</span><span className="msb-hn" id="m-secretsourceenv">SecretSourceEnv()</span>
+
+```go
+func SecretSourceEnv(variable string) SecretSource
+```
+
+Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT password.
+
+### <span className="msb-recv">m.</span><span className="msb-hn" id="m-secretsourcestore">SecretSourceStore()</span>
+
+```go
+func SecretSourceStore(reference string) SecretSource
+```
+
+Create an OS credential-store reference for a SOCKS5 or HTTP CONNECT password. Populate it with `msb secret set REFERENCE` before starting the sandbox.
+
+## OutboundProxy
+
+Opaque outbound proxy configuration constructed with a protocol-specific function. Pass it to [`WithProxy`](#m-withproxy).
+
+## SecretSource
+
+Opaque host-side secret source constructed with [`SecretSourceEnv`](#m-secretsourceenv) or [`SecretSourceStore`](#m-secretsourcestore). Durable configuration contains this source reference, not the resolved password.
+
+## SOCKS4ProxyOptions
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `UserID` | `string` | `""` | Optional user ID sent during the SOCKS4 handshake |

@@ -1,0 +1,133 @@
+---
+title: "Filesystem"
+sidebarTitle: "Filesystem"
+description: "Read or write a file in a running Cloud sandbox with the Python SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Python application. Use guest paths for files inside the sandbox. [Read results](/cloud/files) before stopping a temporary session.
+
+## SandboxFsOps
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span>
+
+```python
+async def read(path: str) -> bytes
+```
+
+Read the entire contents of a file as raw bytes.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read_stream()</span>
+
+```python
+async def read_stream(path: str) -> FsReadStream
+```
+
+Open a streaming reader for a file. Use this for files too large to hold in memory. The returned `FsReadStream` is an async iterator that yields chunks of bytes, or call its `collect()` to gather everything into one `bytes`.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span>
+
+```python
+async def write(path: str, data: bytes) -> None
+```
+
+Write content to a file, creating it if it doesn't exist and overwriting it if it does.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write_stream()</span>
+
+```python
+async def write_stream(path: str) -> FsWriteSink
+```
+
+Open a streaming writer for a file. Use this for files too large to hold in memory. The returned `FsWriteSink` supports the async context manager protocol, so `async with` closes and finalizes the file automatically.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span>
+
+```python
+async def list(path: str) -> list[FsEntry]
+```
+
+List the entries in a directory.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span>
+
+```python
+async def mkdir(path: str) -> None
+```
+
+Create a directory, including any missing parent directories.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">stat()</span>
+
+```python
+async def stat(path: str) -> FsMetadata
+```
+
+Get detailed metadata for a file or directory.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">exists()</span>
+
+```python
+async def exists(path: str) -> bool
+```
+
+Check whether a path exists inside the sandbox.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove_dir()</span>
+
+```python
+async def remove_dir(path: str) -> None
+```
+
+Remove a directory and its contents recursively.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">copy()</span>
+
+```python
+async def copy(src: str, dst: str) -> None
+```
+
+Copy a file within the sandbox.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">rename()</span>
+
+```python
+async def rename(src: str, dst: str) -> None
+```
+
+Rename or move a file or directory within the sandbox.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove()</span>
+
+```python
+async def remove(path: str) -> None
+```
+
+Remove a file. Use `remove_dir()` for directories.
+
+## FsReadStream
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">collect()</span>
+
+```python
+collect()
+```
+
+*(async)* Collect all remaining data into a single `bytes` object
+
+## FsWriteSink
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">write()</span>
+
+```python
+write(data)
+```
+
+*(async)* Write a chunk of `bytes` to the file
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">close()</span>
+
+```python
+close()
+```
+
+*(async)* Send EOF and finalize the file

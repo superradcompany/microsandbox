@@ -195,7 +195,7 @@ class ParitySmoke:
 
         # 4a. Live CPU/RAM resize + live online root disk grow (no restart on either vm or wasm).
         self.run("modify-live-cpu-ram", "modify", src, "--cpus", "3", "--memory", "768M")
-        self.run("modify-grow-root", "modify", src, "--oci-upper-size", "5G")
+        self.run("modify-grow-root", "modify", src, "--root-disk", "5G")
         grown_df, _, _ = self.run(
             "exec-verify-grown-root",
             "exec",
@@ -224,9 +224,17 @@ class ParitySmoke:
             raise AssertionError(f"unexpected exec output: {exec_out!r}")
 
         # 5. Logs: kernel.log + `msb logs --source system` + `msb logs --source stdout`.
-        # libkrun boots with quiet kernel loglevel by default (0-byte kernel.log on clean boot),
-        # while wasm emits early boot console lines into kernel.log.
         kernel_log = self.home / "sandboxes" / src / "logs" / "kernel.log"
+        if backend == "vm":
+            # Quiet kernels may boot without a single diagnostic. Exercise
+            # the actual console path and wait for the host writer to flush.
+            self.run("console-marker", "exec", src, "--", "sh", "-ec", "echo parity-console > /dev/console")
+            for _ in range(40):
+                if kernel_log.is_file() and b"parity-console" in kernel_log.read_bytes():
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError(f"missing console marker in {kernel_log}")
         if not kernel_log.is_file():
             raise AssertionError(f"expected kernel.log at {kernel_log}")
         if backend == "wasm" and kernel_log.stat().st_size == 0:

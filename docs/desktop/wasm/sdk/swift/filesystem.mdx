@@ -1,0 +1,58 @@
+---
+title: "Filesystem"
+description: "Read and write guest files with Swift in a local Wasm VM."
+---
+
+## SandboxFsOps (`sb.fs()`)
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span> / <span className="msb-hn">read()</span> / <span className="msb-hn">readToString()</span>
+
+```swift
+public func write(_ path: String, data: Data) async throws
+public func write(_ path: String, text: String) async throws
+public func read(_ path: String) async throws -> Data
+public func readToString(_ path: String) async throws -> String
+```
+
+Read and write guest files directly from Swift without mounting a share.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span> / <span className="msb-hn">stat()</span> / <span className="msb-hn">exists()</span>
+
+```swift
+public func list(_ path: String) async throws -> [FsEntry]
+public func stat(_ path: String) async throws -> FsMetadata
+public func exists(_ path: String) async throws -> Bool
+```
+
+Inspect guest directory contents and file metadata.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span> / <span className="msb-hn">remove()</span> / <span className="msb-hn">removeDir()</span> / <span className="msb-hn">copy()</span> / <span className="msb-hn">rename()</span>
+
+```swift
+public func mkdir(_ path: String) async throws
+public func remove(_ path: String) async throws
+public func removeDir(_ path: String) async throws
+public func copy(from src: String, to dst: String) async throws
+public func rename(from src: String, to dst: String) async throws
+```
+
+Manage guest files and directories.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">copyFromHost()</span> / <span className="msb-hn">copyToHost()</span>
+
+```swift
+public func copyFromHost(hostPath: String, guestPath: String) async throws
+public func copyToHost(guestPath: String, hostPath: String) async throws
+```
+
+Transfer files between your computer and the sandbox guest filesystem.
+
+<Accordion title="Example">
+
+```swift
+let fs = sb.fs()
+try await fs.copyFromHost(hostPath: inputURL.path, guestPath: "/tmp/input.bin")
+try await fs.copyToHost(guestPath: "/tmp/output.bin", hostPath: outputURL.path)
+```
+
+</Accordion>

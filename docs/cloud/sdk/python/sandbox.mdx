@@ -1,0 +1,171 @@
+---
+title: "Sandbox"
+sidebarTitle: "Sandbox"
+description: "Create a sandbox, inspect its state, or stop a running workload with the Python SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) before creating a sandbox. See [Lifecycle](/cloud/sandboxes/lifecycle) for storage and cleanup.
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fs</span>
+
+```python
+@property
+def fs(self) -> SandboxFsOps
+```
+
+Get a filesystem handle for reading and writing files inside the running sandbox. This is a synchronous property; use `sb.fs` (no `await`). See Filesystem for API details.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">create()</span>
+
+```python
+@staticmethod
+async def create(name: str, **kwargs) -> Sandbox
+```
+
+Create and boot a sandbox. Keyword arguments provide individual config fields; see `SandboxConfig` for the full set. Pulls the image if needed, boots the VM, starts the guest agent, and waits until it is ready to accept commands. Sandbox names must be non-empty and no longer than 128 UTF-8 bytes.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">connect_or_create()</span>
+
+```python
+@staticmethod
+async def connect_or_create(name: str, **kwargs) -> Sandbox
+```
+
+Reuse or create the sandbox with this name. The method connects when it is running, waits while it is starting, starts it when it is created, stopped, or crashed, and creates it only when the name is unused. Keyword arguments apply only to a new sandbox. Concurrent callers reuse the same sandbox. Passing `replace=True` or `replace_with_timeout` raises an invalid-configuration error.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">start()</span>
+
+```python
+@staticmethod
+async def start(name: str, *, detached: bool = False) -> Sandbox
+```
+
+Restart a previously stopped sandbox. The VM reboots using the persisted configuration.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">get_running()</span>
+
+```python
+@staticmethod
+async def get_running(name: str) -> Sandbox
+```
+
+Get an existing sandbox and connect to its run, starting it when stopped. A missing sandbox is an error; this never creates one. Unlike explicit start, an already-running sandbox succeeds. If the name is replaced during preparation, the operation fails instead of targeting the replacement.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">get()</span>
+
+```python
+@staticmethod
+async def get(name: str) -> Sandbox
+```
+
+Look up an existing sandbox without starting it or connecting to its guest. The result is the same Sandbox type returned by creation. Guest execution prepares it automatically, while inspection remains non-starting. A missing or replaced resource is an error.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span>
+
+```python
+@staticmethod
+async def list() -> SandboxPage
+```
+
+Return the first page of sandboxes (running, stopped, and crashed), ordered newest first. The default page size is 20.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list_with()</span>
+
+```python
+@staticmethod
+async def list_with(
+    *,
+    cursor: str | None = None,
+    limit: int | None = None,
+    labels: Mapping[str, str] | None = None,
+) -> SandboxPage
+```
+
+Return a configured page of sandboxes. Label filters are applied before pagination and match every supplied key/value pair.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">remove()</span>
+
+```python
+@staticmethod
+async def remove(name: str) -> None
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">name</span>
+
+```python
+@property
+def name(self) -> str
+```
+
+Read the name captured when this object was created or fetched, without I/O. It is not a live rename lookup.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">id</span>
+
+```python
+@property
+def id(self) -> str
+```
+
+Read the opaque stable identity of this persisted sandbox. It remains unchanged across stop and restart and changes when the reusable name is removed and recreated. Use it for equality, logging, and correlation; do not parse it.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span>
+
+```python
+async def stop(self, timeout: float | timedelta | None = None) -> None
+```
+
+Wait indefinitely for graceful shutdown and release of the targeted runtime's ownership. Success allows immediate removal. Cancelling the await does not kill the sandbox or undo a delivered shutdown request. Paused or unreachable sandboxes return errors; resume or kill explicitly. The optional `timeout` retains its call syntax and uses the same total budget as `stop_with_timeout()`.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop_with_timeout()</span>
+
+```python
+async def stop_with_timeout(self, timeout: float | timedelta) -> None
+```
+
+Use `await sb.stop_with_timeout(seconds)` for an explicit total graceful-completion budget. Expiry raises `StopTimeoutError`; zero expires before dispatch. A delivered request may finish later, but the timeout never requests force termination.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">request_stop()</span>
+
+```python
+async def request_stop(self) -> None
+```
+
+Request graceful shutdown and return once the request is sent, without waiting for stopped state. Pair with `wait_until_stopped()` when the caller needs to observe the terminal state.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">wait_until_stopped()</span>
+
+```python
+async def wait_until_stopped(self) -> SandboxStopResult
+```
+
+Block until the sandbox is observed in a terminal non-running state, without triggering a stop or kill request.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">wait_for_status()</span>
+
+```python
+async def wait_for_status(self, status: SandboxStatus) -> None
+```
+
+Returns completion only and never starts the sandbox. The existing resource remains usable; call `info()` for a fresh observation afterward. The observed status may change after this wait completes.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">restart()</span>
+
+```python
+async def restart(
+    self,
+    *,
+    force: bool = False,
+    timeout: float | timedelta | None = None,
+    detached: bool = False,
+) -> Sandbox
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">destroy()</span>
+
+```python
+async def destroy(self, *, force: bool = False, timeout: float | timedelta | None = None) -> None
+```
+
+Stop and remove this exact sandbox. Defaults to graceful shutdown with the SDK's ten-second timeout. Raises `SandboxReplacedError` rather than deleting a same-name replacement.

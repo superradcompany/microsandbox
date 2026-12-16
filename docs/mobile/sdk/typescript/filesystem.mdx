@@ -1,0 +1,61 @@
+---
+title: "Filesystem"
+sidebarTitle: "Filesystem"
+description: "Use sb.fs() to read and write files inside Linux."
+---
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fs()</span>
+
+```typescript
+fs(): SandboxFsOps
+```
+
+Paths refer to the guest filesystem. By default the writable layer lives in memory.
+
+## SandboxFsOps
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span>
+
+```typescript
+write(path: string, data: Uint8Array | string): Promise<void>
+```
+
+Write text or bytes to a guest path.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span>
+
+```typescript
+read(path: string): Promise<Uint8Array>
+```
+
+Read the file as bytes.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">readToString()</span>
+
+```typescript
+readToString(path: string): Promise<string>
+```
+
+Read the file as text.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span>
+
+```typescript
+list(path: string): Promise<FsEntry[]>
+```
+
+List the entries in a directory.
+
+<Accordion title="Example">
+
+```typescript
+const fs = sb.fs();
+await fs.write("/tmp/status", "ready");
+console.log(await fs.readToString("/tmp/status"));
+```
+
+</Accordion>
+
+See [Files and storage](/mobile/files) to run the complete example.

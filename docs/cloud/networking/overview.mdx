@@ -1,0 +1,17 @@
+---
+title: "Networking"
+sidebarTitle: "Overview"
+description: "Choose how clients reach a sandbox and which destinations it can reach."
+---
+
+## Accept requests
+
+Run the application on the guest port you plan to expose. [Create a Service](/cloud/sandboxes/services#create-a-service) with the running sandbox and port as its target. The public URL stays the same when you move the Service to a new target.
+
+## Make outgoing requests
+
+Use a network policy when you create a sandbox to restrict outbound traffic. For a job that needs a credential, [limit the secret to its intended host](/cloud/sandboxes/secrets).
+
+## Diagnose a failed request
+
+Run `msb exec --remote workshop -- wget -qO- http://127.0.0.1:8080` with your own sandbox name and port. If that succeeds, check [the Service target and status](/cloud/services).

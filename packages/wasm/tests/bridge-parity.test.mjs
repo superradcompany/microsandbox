@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { fetchDistro, openDistroDisk } from "unkernel";
+import { openDistroDisk } from "unkernel";
+import { alpinePath } from "./alpine.mjs";
 import {
   MiB,
   NetworkPolicy,
@@ -101,11 +102,7 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
   });
 
   it("live E2E over WebViewRuntimeHost JSON-RPC bridge: create with scripts+patches+volumes, execDefault, stream, jobs, fs, metrics, snapshot, suspend+resume", async () => {
-    const distroPath = await fetchDistro("alpine", {
-      releaseUrl:
-        process.env.UNKERNEL_RELEASE_URL ||
-        "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/",
-    });
+    const distroPath = await alpinePath();
     const rootDisk = await openDistroDisk(distroPath);
 
     // Simulated Swift/Kotlin native side of the bidirectional JSON-RPC channel.
@@ -278,11 +275,7 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
   });
 
   it("live E2E over attachFlutterWebBridge(): default networking + default snapshot store, vm rejection, streaming events, and suspend/resume", async () => {
-    const distroPath = await fetchDistro("alpine", {
-      releaseUrl:
-        process.env.UNKERNEL_RELEASE_URL ||
-        "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/",
-    });
+    const distroPath = await alpinePath();
     const rootDisk = await openDistroDisk(distroPath);
     const prevWindow = globalThis.window;
     const mockWindow = {};

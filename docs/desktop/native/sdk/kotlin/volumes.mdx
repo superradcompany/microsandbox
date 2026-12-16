@@ -1,0 +1,17 @@
+---
+title: "Volumes"
+description: "Manage named volumes with Kotlin in a native VM."
+---
+
+## Named volumes
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">remove()</span>
+
+```kotlin
+fun builder(name: String): VolumeBuilder
+suspend fun list(): List<Volume>
+suspend fun get(name: String): Volume
+suspend fun remove(name: String)
+```
+
+Create and manage named volumes across sandboxes in the active engine.

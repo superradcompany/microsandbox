@@ -1,0 +1,197 @@
+---
+title: "Filesystem"
+sidebarTitle: "Filesystem"
+description: "Read or write a file in a running Cloud sandbox with the Rust SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Rust application. Use guest paths for files inside the sandbox. [Read results](/cloud/files) before stopping a temporary session.
+
+## SandboxFsOps
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span>
+
+```rust
+async fn read(&self, path: &str) -> MicrosandboxResult<Bytes>
+```
+
+Read an entire file from the guest filesystem into memory as raw bytes.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read_to_string()</span>
+
+```rust
+async fn read_to_string(&self, path: &str) -> MicrosandboxResult<String>
+```
+
+Read an entire file and decode it as UTF-8. Errors if the contents are not valid UTF-8.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read_stream()</span>
+
+```rust
+async fn read_stream(&self, path: &str) -> MicrosandboxResult<FsReadStream>
+```
+
+Open a streaming reader that yields chunks of file data as they arrive. Use this for files too large to hold in memory, or to process data incrementally.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span>
+
+```rust
+async fn write(&self, path: &str, data: impl AsRef<[u8]>) -> MicrosandboxResult<()>
+```
+
+Write data to a file in the guest, creating it if it doesn't exist and truncating it if it does. Parent directories must already exist.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read_dir()</span>
+
+```rust
+async fn read_dir(&self, handle: &FsHandle, limit: Option<u32>) -> MicrosandboxResult<Vec<FsEntry>>
+```
+
+Compatibility alias for `read_dir_handle()`.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span>
+
+```rust
+async fn list(&self, path: &str) -> MicrosandboxResult<Vec<FsEntry>>
+```
+
+List the immediate children of a directory (non-recursive). Each entry carries its path, kind, size, mode, and modification time.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span>
+
+```rust
+async fn mkdir(&self, path: &str) -> MicrosandboxResult<()>
+```
+
+Create a directory, including any missing parent directories.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove_dir()</span>
+
+```rust
+async fn remove_dir(&self, path: &str) -> MicrosandboxResult<()>
+```
+
+Remove a directory and everything under it, recursively. For a single file use `remove()`.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove_empty_dir()</span>
+
+```rust
+async fn remove_empty_dir(&self, path: &str) -> MicrosandboxResult<()>
+```
+
+Remove an empty directory. Unlike `remove_dir()`, this does not remove child entries and fails when the directory is not empty.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove()</span>
+
+```rust
+async fn remove(&self, path: &str) -> MicrosandboxResult<()>
+```
+
+Delete a single file. Use `remove_dir()` for directories.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">copy()</span>
+
+```rust
+async fn copy(&self, from: &str, to: &str) -> MicrosandboxResult<()>
+```
+
+Copy a file from one path to another within the sandbox.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">rename()</span>
+
+```rust
+async fn rename(&self, from: &str, to: &str) -> MicrosandboxResult<()>
+```
+
+Rename or move a file or directory within the sandbox.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">stat()</span>
+
+```rust
+async fn stat(&self, path: &str) -> MicrosandboxResult<FsMetadata>
+```
+
+Get metadata for a file or directory: kind, size, mode, read-only flag, and timestamps. A final symlink is followed (equivalent to `stat_with_follow(path, true)`); use `stat_with_follow()` to control that.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">stat_with_follow()</span>
+
+```rust
+async fn stat_with_follow(&self, path: &str, follow_symlink: bool) -> MicrosandboxResult<FsMetadata>
+```
+
+Get metadata, choosing whether to follow a final symlink. With `follow_symlink = false` you stat the link itself rather than its target.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">set_stat()</span>
+
+```rust
+async fn set_stat(&self, path: &str, follow_symlink: bool, attrs: FsSetAttrs) -> MicrosandboxResult<()>
+```
+
+Update metadata on a file or directory: mode, owner uid/gid, size, and access/modification times. Only the fields you set on `FsSetAttrs` are applied.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read_link()</span>
+
+```rust
+async fn read_link(&self, path: &str) -> MicrosandboxResult<String>
+```
+
+Read the target of a symbolic link, returning the literal target text.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">symlink()</span>
+
+```rust
+async fn symlink(&self, target: &str, link_path: &str) -> MicrosandboxResult<()>
+```
+
+Create a symbolic link at `link_path` that points to `target`.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">real_path()</span>
+
+```rust
+async fn real_path(&self, path: &str) -> MicrosandboxResult<String>
+```
+
+Resolve a path to its canonical absolute path inside the guest.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">exists()</span>
+
+```rust
+async fn exists(&self, path: &str) -> MicrosandboxResult<bool>
+```
+
+Check whether a file or directory exists at the given path in the guest. Implemented as a `stat()` probe: a successful stat yields `true`, a filesystem-op error yields `false`, and transport errors still propagate.
+
+## FsReadStream
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">recv()</span>
+
+```rust
+recv()
+```
+
+Receive the next chunk; `None` once the file is fully read. Errors if the guest reports a failure.
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">collect()</span>
+
+```rust
+collect()
+```
+
+Consume the stream and collect all remaining chunks into a single buffer.
+
+## FsWriteSink
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">write()</span>
+
+```rust
+write()
+```
+
+Write a chunk of data.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">close()</span>
+
+```rust
+close()
+```
+
+Send EOF and wait for confirmation. Must be called to finalize the write; errors if the guest reports a write failure.

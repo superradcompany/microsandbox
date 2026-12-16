@@ -1,0 +1,58 @@
+---
+title: "Snapshots"
+description: "Save a running sandbox and resume it later in Flutter Web."
+---
+
+## Live capture and forking
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span>
+
+```dart
+Future<SnapshotCreateResult> snapshot(String group)
+```
+
+Capture a live checkpoint of the running sandbox under `group`.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```dart
+Future<Sandbox> fork(String newName)
+```
+
+Create an independent running copy of the sandbox named `newName`.
+
+<Accordion title="Example">
+
+```dart
+final created = await sb.snapshot('baseline');
+print('Captured ${created.name} (${created.sizeBytes} bytes)');
+
+final child = await sb.fork('workspace-copy');
+```
+
+</Accordion>
+
+## Suspend and resume
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+
+```dart
+Future<SuspendResult> suspend({String? snapshotId})
+Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine})
+```
+
+Persist the sandbox's full memory and disk state to browser storage and stop it, then resume from that checkpoint later (including after a reload). When `snapshotId` is omitted, the sandbox name is used as the checkpoint ID.
+
+<Accordion title="Example">
+
+```dart
+final saved = await sb.suspend(snapshotId: 'primary');
+print('Suspended ${saved.snapshotId} (${saved.bytes} bytes)');
+
+final resumed = await Sandbox.builder('workspace')
+    .image('alpine')
+    .memory(256.mib)
+    .resume(snapshotId: 'primary');
+```
+
+</Accordion>

@@ -1,0 +1,279 @@
+---
+title: "Sandbox"
+sidebarTitle: "Sandbox"
+description: "Create a sandbox, inspect its state, or stop a running workload with the TypeScript SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) before creating a sandbox. See [Lifecycle](/cloud/sandboxes/lifecycle) for storage and cleanup.
+
+## Sandbox
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
+
+```typescript
+static builder(name: string): SandboxBuilder
+```
+
+Begin building a new sandbox. Configure it with chainable setters, then call `.create()` to boot it. Sandbox names must be non-empty and no longer than 128 UTF-8 bytes. See `SandboxBuilder` for all available options.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">getRunning()</span>
+
+```typescript
+static getRunning(name: string): Promise<Sandbox>
+```
+
+Get an existing sandbox and connect to its run, starting it when stopped. A missing sandbox is an error; this never creates one. Unlike explicit start, an already-running sandbox succeeds. If the name is replaced during preparation, the operation fails instead of targeting the replacement.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">get()</span>
+
+```typescript
+static get(name: string): Promise<Sandbox>
+```
+
+Look up an existing sandbox without starting it or connecting to its guest. The result is the same Sandbox type returned by creation. Guest execution prepares it automatically, while inspection remains non-starting. A missing or replaced resource is an error.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span>
+
+```typescript
+static list(): Promise<SandboxPage>
+```
+
+Return the first page of sandboxes (running, stopped, and crashed), ordered newest first. The default page size is 20. Handles are read-only - call `Sandbox.get(name)` to get a live handle for lifecycle calls.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">listWith()</span>
+
+```typescript
+static listWith(configure: (list: SandboxListBuilder) => SandboxListBuilder): Promise<SandboxPage>
+```
+
+Return a configured page of sandboxes. Label filters are applied before pagination and are AND-matched. Like `list()`, returned handles are read-only.
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">remove()</span>
+
+```typescript
+static remove(name: string): Promise<void>
+```
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">start()</span>
+
+```typescript
+static start(name: string): Promise<Sandbox>
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">fs()</span>
+
+```typescript
+fs(): SandboxFsOps
+```
+
+Get a filesystem handle for reading and writing files inside the running sandbox. See Filesystem for API details.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">requestStop()</span>
+
+```typescript
+requestStop(): Promise<void>
+```
+
+Request graceful shutdown and return once the request is sent, without waiting for the stopped state to be observed.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">ssh()</span>
+
+```typescript
+ssh(): SandboxSshOps
+```
+
+Get an SSH handle for opening interactive sessions and port forwards into the running guest. See SSH for API details.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">stop()</span>
+
+```typescript
+stop(): Promise<void>
+```
+
+Wait indefinitely for graceful shutdown and release of the targeted runtime's ownership. Success allows immediate removal without racing teardown. No implicit kill is requested. Paused or unreachable sandboxes return errors; resume or kill explicitly. Ignoring a Promise does not cancel its operation.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">waitForStatus()</span>
+
+```typescript
+waitForStatus(status: SandboxStatus): Promise<void>
+```
+
+Returns completion only and never starts the sandbox. The existing resource remains usable; call `info()` for a fresh observation afterward. The observed status may change after this wait completes.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">restart()</span>
+
+```typescript
+restart(options?: { force?: boolean; timeoutMs?: number; detached?: boolean }): Promise<Sandbox>
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">destroy()</span>
+
+```typescript
+destroy(options?: { force?: boolean; timeoutMs?: number }): Promise<void>
+```
+
+Stop and remove this exact sandbox. Defaults to graceful shutdown with a 10_000 ms timeout. Identity checks throw `SandboxReplacedError` instead of deleting a replacement that reused the name.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">stopWithTimeout()</span>
+
+```typescript
+stopWithTimeout(timeoutMs: number): Promise<void>
+```
+
+Apply one total budget to graceful dispatch and completion. Expiry throws `StopTimeoutError` without killing; `0` expires before dispatch. A delivered request can complete later. Only explicit `kill()` requests force termination.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">waitUntilStopped()</span>
+
+```typescript
+waitUntilStopped(): Promise<SandboxStopResult>
+```
+
+Block until the sandbox is observed in a terminal non-running state, without triggering a stop or kill request.
+
+## SandboxBuilder
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">cpus()</span>
+
+```typescript
+cpus(n: number): this
+```
+
+Set the number of virtual CPUs. This is a limit, not a reservation.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">create()</span>
+
+```typescript
+create(): Promise<Sandbox>
+```
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">connectOrCreate()</span>
+
+```typescript
+connectOrCreate(): Promise<Sandbox>
+```
+
+Reuse or create the sandbox with this name. The method connects when it is running, waits while it is starting, starts it when it is created, stopped, or crashed, and creates it only when the name is unused. Builder settings apply only to a new sandbox. Concurrent callers reuse the same sandbox. Calling `replace()` or `replaceWithTimeout()` on this builder is invalid.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">entrypoint()</span>
+
+```typescript
+entrypoint(cmd: string[]): this
+```
+
+Override the image ENTRYPOINT used by default-workload execution. `sandbox.execDefault` combines it with the effective CMD. Literal `sandbox.exec`, `sandbox.attach`, and `sandbox.shell` calls ignore it.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">env()</span>
+
+```typescript
+env(key: string, value: string): this
+```
+
+Set an environment variable visible to all commands. Can be called multiple times. Per-command env vars (via `execWith`) are merged on top.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">envs()</span>
+
+```typescript
+envs(vars: Record<string, string>): this
+```
+
+Add many environment variables at once.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">ephemeral()</span>
+
+```typescript
+ephemeral(enabled: boolean): this
+```
+
+When `true`, the sandbox and all its persisted state are removed automatically once it stops, rather than left on disk for restart.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">idleTimeoutSeconds()</span>
+
+```typescript
+idleTimeoutSeconds(secs: number): this
+```
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">image()</span>
+
+```typescript
+image(src: string): this
+```
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">cmd()</span>
+
+```typescript
+cmd(cmd: string[]): this
+```
+
+Override the image CMD used by default-workload execution. An empty array explicitly clears the image CMD. This describes durable configuration and does not execute anything during `create()`.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">label()</span>
+
+```typescript
+label(key: string, value: string): this
+```
+
+Attach a single label to the sandbox. Labels can be matched later with `Sandbox.listWith()`.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">labels()</span>
+
+```typescript
+labels(labels: Record<string, string>): this
+```
+
+Attach many labels at once.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">maxDurationSeconds()</span>
+
+```typescript
+maxDurationSeconds(secs: number): this
+```
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">memory()</span>
+
+```typescript
+memory(mib: number): this
+```
+
+Set the guest memory size in MiB. Physical pages are only allocated as the guest touches them, so this is a limit, not an upfront reservation.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">shell()</span>
+
+```typescript
+shell(shell: string): this
+```
+
+Set the shell binary used by `sandbox.shell()`.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">user()</span>
+
+```typescript
+user(user: string): this
+```
+
+Set the default guest user for all commands.
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">workdir()</span>
+
+```typescript
+workdir(path: string): this
+```
+
+Set the default working directory for all commands.
+
+## SandboxListBuilder
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">label()</span>
+
+```typescript
+label(key, value)
+```
+
+Require one label; repeated calls are AND-matched.
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">labels()</span>
+
+```typescript
+labels(record)
+```
+
+Add several AND-matched labels

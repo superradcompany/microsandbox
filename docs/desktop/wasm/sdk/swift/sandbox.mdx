@@ -1,0 +1,68 @@
+---
+title: "Sandbox"
+description: "Create and manage a sandbox with Swift in a local Wasm VM."
+---
+
+[Install the runtime](/desktop/wasm/quickstart). `LocalContext` connects to the host. Select `wasm` when you create the sandbox. The runtime stays with the sandbox when you restart it.
+
+```swift
+import Microsandbox
+
+let local = try LocalContext()
+let sb = try await local.sandbox("workspace")
+    .runtime(.wasm)
+    .image("alpine")
+    .create()
+```
+
+## LocalContext
+
+```swift
+public init(_ options: LocalContextOptions = LocalContextOptions()) throws
+```
+
+## Manage the sandbox
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span> / <span className="msb-hn">start()</span> / <span className="msb-hn">remove()</span>
+
+```swift
+public static func list() async throws -> SandboxPage
+public static func get(_ name: String) async throws -> Sandbox
+public static func getRunning(_ name: String) async throws -> Sandbox
+public static func start(_ name: String) async throws -> Sandbox
+public static func remove(_ name: String) async throws
+```
+
+These calls use the default engine. Pass `engine: local.engine` to work with a specific local context.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
+
+```swift
+public func info() async throws -> SandboxInfo
+public func status() async throws -> SandboxStatus
+public func config() async throws -> SandboxConfig
+public func metrics() async throws -> SandboxMetrics
+public func logs(_ options: LogReadOptions = LogReadOptions()) async throws -> [LogEntry]
+```
+
+Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">setMemory()</span> / <span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+
+```swift
+public func setMemory(_ memory: Mebibytes) async throws -> SandboxModificationPlan
+public func ping() async throws -> SandboxPingResult
+public func touch() async throws -> SandboxTouchResult
+```
+
+Dynamically resize guest memory within `maxMemory`, measure guest responsiveness, or refresh idle timers.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
+
+```swift
+public func stop(timeoutMs: Int? = nil) async throws
+public func restart() async throws -> Sandbox
+public func destroy() async throws
+```
+
+Gracefully stop, cleanly restart, or permanently destroy the sandbox.

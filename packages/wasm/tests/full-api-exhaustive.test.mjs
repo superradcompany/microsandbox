@@ -4,7 +4,8 @@ import { resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { fetchDistro, openDistroDisk } from "unkernel";
+import { openDistroDisk } from "unkernel";
+import { alpinePath } from "./alpine.mjs";
 import {
   MemoryShare,
   MemorySnapshotStore,
@@ -28,11 +29,7 @@ const agentdPath = process.env.MSB_AGENTD_BIN ?? resolve(repoRoot, "build/agentd
 
 async function loadFixtures() {
   const agentdBytes = await readFile(agentdPath);
-  const distroPath = await fetchDistro("alpine", {
-    releaseUrl:
-      process.env.UNKERNEL_RELEASE_URL ||
-      "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/",
-  });
+  const distroPath = await alpinePath();
   const rootDisk = await openDistroDisk(distroPath);
   return { agentdBytes, rootDisk };
 }

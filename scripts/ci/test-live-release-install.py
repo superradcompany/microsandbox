@@ -24,7 +24,7 @@ import urllib.error
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DOCS = ROOT / "docs/getting-started/versions.mdx"
+DOCS = ROOT / "docs/desktop/native/getting-started/versions.mdx"
 API = "https://api.github.com/repos/superradcompany/microsandbox/releases"
 
 

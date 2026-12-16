@@ -1,0 +1,77 @@
+---
+title: "Disk snapshots"
+sidebarTitle: "Disk snapshots"
+description: "Look up a saved disk in your organization with the Rust SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Rust application. [Capture the disk](/cloud/snapshots) from a stopped persistent sandbox. Wait for the operation to succeed. Use the resulting ID for an exact lookup.
+
+## Static methods
+
+#### <span className="msb-recv">Checkpoint::</span><span className="msb-hn">remote()</span>
+
+```rust
+fn remote() -> MicrosandboxResult<Checkpoints>
+```
+
+Capture remote environment credentials and endpoint without network I/O. Requires the cloud feature. Missing credentials fail; existing resources keep their destination. See selector examples.
+
+#### <span className="msb-recv">Checkpoint::</span><span className="msb-hn">get()</span>
+
+```rust
+async fn get(name_or_digest: &str) -> MicrosandboxResult<Checkpoint>
+```
+
+#### <span className="msb-recv">Checkpoint::</span><span className="msb-hn">list()</span>
+
+```rust
+async fn list() -> MicrosandboxResult<Vec<Checkpoint>>
+```
+
+## Instance methods
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">id()</span>
+
+```rust
+fn id(&self) -> &str
+```
+
+Stable identifier for the selected snapshot.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">reference()</span>
+
+```rust
+fn reference(&self) -> SnapshotReference
+```
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">size_bytes()</span>
+
+```rust
+fn size_bytes(&self) -> Option<u64>
+```
+
+Stored size in bytes, when available.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">name()</span>
+
+```rust
+fn name(&self) -> Option<&str>
+```
+
+The snapshot name, if one was recorded.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">image_ref()</span>
+
+```rust
+fn image_ref(&self) -> &str
+```
+
+Image reference the snapshot was taken from.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">created_at()</span>
+
+```rust
+fn created_at(&self) -> chrono::NaiveDateTime
+```
+
+Checkpoint creation time, parsed from the manifest.

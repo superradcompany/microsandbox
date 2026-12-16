@@ -7,8 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { decodeSnapshot, encodeSnapshot } from "unkernel";
-
+import { decodeSnapshot, encodeSnapshot } from "../../../packages/wasm/worker.mjs";
 import { readRestoreMemory } from "./restore-memory.mjs";
 
 test("worker advertises restore and disk contracts without launching a VM", () => {

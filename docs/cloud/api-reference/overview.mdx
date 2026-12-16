@@ -1,0 +1,105 @@
+---
+title: Overview
+"og:title": managed cloud REST API reference
+description: Authenticate cloud REST API requests with API keys or personal tokens, and handle errors and pagination.
+keywords: ["cloud API", "REST API", "API keys", "personal access tokens", "endpoint reference"]
+icon: "book-open"
+---
+
+Use the REST API to create and manage sandboxes, check usage, and read audit events. To [run commands](/cloud/commands) or [transfer files](/cloud/files), use the CLI or an SDK. They connect to the running sandbox through a separate channel.
+
+## Credentials
+
+The sidebar separates endpoints by who the request represents:
+
+| Credential | Format | Represents | Use for |
+| --- | --- | --- | --- |
+| API key | `msb_...` | An organization | Services, SDKs, CLI automation, and organization resources |
+| Personal token | `msb_pat_...` | A user | Account and organization administration |
+
+API keys and personal tokens are both sent as bearer tokens:
+
+```bash
+curl https://api.microsandbox.dev/v1/sandboxes \
+  -H "Authorization: Bearer $MSB_API_KEY"
+```
+
+API-key paths infer the organization from the key. Personal-token paths include the organization slug when the request needs an organization. See [Team access](/cloud/team-access#choose-credentials) for where to create either credential.
+
+## Base URL
+
+```text
+https://api.microsandbox.dev
+```
+
+## Errors
+
+An error response includes a stable `code`, a human-readable `message` and optional `details`. For example, an invalid API key returns HTTP 401 with this body.
+
+<div className="msb-output">
+  <span>{`{`}</span>
+  <span>{`  "error": {`}</span>
+  <span>{`    "code": "invalid_api_key",`}</span>
+  <span>{`    "message": "unauthorized",`}</span>
+  <span>{`    "details": null`}</span>
+  <span>{`  }`}</span>
+  <span>{`}`}</span>
+</div>
+
+### Service gateway errors
+
+<span id="error-responses" />
+
+These codes are returned by public Service URLs. For errors from creating, updating, or removing a Service, see [handling Service changes](/cloud/sdk/errors#service-changes).
+
+When Microsandbox answers instead of your application, the response has an `x-msb-error` header. Microsandbox removes this header from your application's responses, so it always means Microsandbox answered. The body is JSON with the same code in `error.code`, or an HTML page when the client asks for `text/html`.
+
+| Status | `x-msb-error` | Meaning | What to do |
+|--------|---------------|---------|------------|
+| `404` | `not_found` | The Service does not exist, or is disabled or detached. | Check the URL. Enable the Service or set a target. |
+| `429` | `service_busy_inflight` | The target sandbox has too many requests in progress. | Retry with backoff, or use additional Services targeting other sandboxes. |
+| `431` | `request_header_too_large` | The request headers are too large. | Send fewer or smaller headers. |
+| `502` | `port_closed` | Nothing is listening on the target port. | Start your application on that port. |
+| `502` | `guest_closed` | Your application closed the connection or sent an invalid HTTP response. | Check your application's logs. |
+| `503` | `no_target` | The target sandbox was removed. | Set a new target. |
+| `503` | `sandbox_not_running` | The target sandbox is not running. | Start the sandbox, then enable the Service. |
+| `503` | `service_unavailable` | Microsandbox cannot serve the request right now. | Retry. If `Retry-After` is set, wait that many seconds first. |
+| `504` | `upstream_timeout` | The target port did not accept the connection within 10 seconds. | Retry. If it persists, check that your application is running and not overloaded. |
+
+## Pagination
+
+Use `limit` to set the page size. If `has_more` is `true`, pass the value of `next_cursor` as the `cursor` parameter on the next request.
+
+Here’s the response for an empty list.
+
+<div className="msb-output">
+  <span>{`{`}</span>
+  <span>{`  "data": [],`}</span>
+  <span>{`  "next_cursor": null,`}</span>
+  <span>{`  "has_more": false`}</span>
+  <span>{`}`}</span>
+</div>
+
+## Audit events
+
+An audit record includes its `id`, `org_id`, UTC `timestamp`, `event_type`, `actor`, event-specific `payload`, and the `audit` category. See [List audit events](/cloud/api-reference/endpoints/audit-events/list-audit-events) for supported filters and [Get an audit event](/cloud/api-reference/endpoints/audit-events/get-an-audit-event) to retrieve a record by ID.
+
+### Service audit events
+
+The `payload` includes `org_id` and the fields below. Sandbox references use IDs.
+
+| Event type | When it occurs | Additional payload fields |
+| --- | --- | --- |
+| `service_created` | A Service is created. | `slug`, `sandbox_id`, `port` |
+| `service_rotated` | A Service is pointed at a new target. | `slug`, `from_sandbox_id`, `to_sandbox_id`, `port` |
+| `service_disabled` | A Service is disabled, including when its sandbox stops or fails. | `slug`, `sandbox_id` |
+| `service_enabled` | A Service is enabled on its existing target. | `slug`, `sandbox_id` |
+| `service_deleted` | A Service is removed and its slug is released. | `slug`, `sandbox_id` |
+
+For `service_rotated`, `from_sandbox_id` is `null` when the Service had no target. For `service_enabled` and `service_disabled`, `sandbox_id` can be `null` if the target sandbox was deleted during the change. For `service_deleted`, `sandbox_id` is `null` when the Service was detached.
+
+Each committed Service change records one event. A change that is already in effect records no event. Removing a target sandbox detaches its Service without recording a `service_*` event.
+
+## Usage and billing
+
+The usage endpoints report metered consumption for the current period. Reported cost figures are estimates; the [dashboard](https://dashboard.microsandbox.dev/billing) is the source of truth for billing.

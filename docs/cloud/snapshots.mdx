@@ -1,0 +1,42 @@
+---
+title: Save a cloud snapshot
+sidebarTitle: Snapshots
+description: Save the files on a persistent sandbox’s disk and check when the snapshot is ready.
+---
+
+A disk snapshot preserves files. Running processes won’t resume when you restore it.
+
+The [quickstart](/cloud/quickstart) uses a temporary sandbox that disappears when it stops. For this example, use a [named, persistent sandbox](/cloud/commands#keep-a-named-sandbox). Finish writing your files and stop the sandbox first.
+
+## Find the sandbox ID
+
+Use the same `MSB_API_KEY` you used to create the sandbox. This request lists sandboxes eligible for capture.
+
+```bash
+curl https://api.microsandbox.dev/v1/sandboxes/snapshot-candidates \
+  -H "Authorization: Bearer $MSB_API_KEY"
+```
+
+Find your sandbox in the response. Copy its ID into the next request in place of `SANDBOX_ID`.
+
+## Save the disk
+
+Choose a snapshot name you haven’t used yet. This example uses `ready`.
+
+```bash
+curl https://api.microsandbox.dev/v1/snapshots \
+  -H "Authorization: Bearer $MSB_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"disk","sandbox_id":"SANDBOX_ID","name":"ready"}'
+```
+
+A `202 Accepted` response means Cloud queued the request. Copy the operation ID from the response.
+
+## Check the result
+
+Replace `OPERATION_ID` with the operation ID. Wait for the operation to succeed before using the snapshot.
+
+```bash
+curl https://api.microsandbox.dev/v1/snapshot-operations/OPERATION_ID \
+  -H "Authorization: Bearer $MSB_API_KEY"
+```

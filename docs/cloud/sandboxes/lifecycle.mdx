@@ -1,0 +1,31 @@
+---
+title: "Sandbox lifecycle"
+sidebarTitle: "Lifecycle"
+description: "Stop a workspace between sessions and start it again with the same disk."
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key). These commands use a persistent sandbox, which requires a [paid plan](/cloud/pricing).
+
+## Create a sandbox
+
+```bash
+msb create --remote alpine --name workshop
+msb exec --remote workshop -- sh -c 'echo ready > /root/status'
+```
+
+## Stop and start again
+
+```bash
+msb stop --remote workshop
+msb start --remote workshop
+msb exec --remote workshop -- cat /root/status
+msb stop --remote workshop
+```
+
+The command prints `ready`. Stopping ends the running processes and compute charges. The disk still occupies storage. [Save a snapshot](/cloud/snapshots) if you want a separate copy before changing the workspace.
+
+<span id="destroy-or-remove" />
+
+## Remove a sandbox
+
+When you no longer need the disk, `msb rm --remote workshop` deletes the stopped sandbox and its private filesystem.

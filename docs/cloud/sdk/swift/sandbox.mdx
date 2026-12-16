@@ -1,0 +1,47 @@
+---
+title: "Sandbox"
+description: "Create and manage a sandbox with Swift on Microsandbox Cloud."
+---
+
+[Set up access to Cloud](/cloud/connect) and set `MSB_API_KEY` in the process that runs this code. `RemoteContext.fromEnv()` reads the key and the optional `MSB_API_URL`. Use `RemoteContext.fromProfile("work")` for a saved profile.
+
+```swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await remote.sandbox("workspace")
+    .image("alpine")
+    .create()
+```
+
+## RemoteContext
+
+```swift
+public init(apiKey: String, url: String? = nil, requestTimeoutMs: Int? = nil) throws
+public static func fromEnv() throws -> RemoteContext
+public static func fromProfile(_ name: String) throws -> RemoteContext
+```
+
+## Manage the sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
+
+```swift
+public func info() async throws -> SandboxInfo
+public func status() async throws -> SandboxStatus
+public func config() async throws -> SandboxConfig
+public func metrics() async throws -> SandboxMetrics
+public func logs(_ options: LogReadOptions = LogReadOptions()) async throws -> [LogEntry]
+```
+
+Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
+
+```swift
+public func stop(timeoutMs: Int? = nil) async throws
+public func restart() async throws -> Sandbox
+public func destroy() async throws
+```
+
+Gracefully stop, cleanly restart, or permanently destroy the sandbox.

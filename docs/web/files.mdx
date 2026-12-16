@@ -1,0 +1,44 @@
+---
+title: Work with files in a browser sandbox
+sidebarTitle: Files
+description: Read and write files from JavaScript and choose where the browser loads Alpine.
+---
+
+Start with the [browser SDK](/web/quickstart). The paths you pass to `sb.fs()` are inside Linux. A path like `/tmp/note.txt` belongs to the sandbox, even when the VM runs in your own tab.
+
+## Write and read a file
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("notes").image("alpine").create();
+
+try {
+  await sb.fs().write("/tmp/note.txt", "hello from the page");
+  const text = await sb.fs().readToString("/tmp/note.txt");
+  console.log(text);
+} finally {
+  await sb.stop();
+}
+```
+
+The browser console should print `hello from the page`. The VM stores changes in memory by default. Read the files you want to keep before calling `stop()`, or [suspend the session](/web/snapshots).
+
+## Choose an image
+
+The browser SDK recognizes `alpine` and `debian` as names for prepared filesystem images. It fetches the parts it needs over HTTP. If you host the image yourself, pass its URL.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const image = new URL("/images/alpine.erofs", window.location.origin);
+const sb = await Sandbox.builder("local-image").image(image).create();
+
+try {
+  console.log(await sb.fs().readToString("/etc/alpine-release"));
+} finally {
+  await sb.stop();
+}
+```
+
+Serve the arm64 image at that path with HTTP range support.

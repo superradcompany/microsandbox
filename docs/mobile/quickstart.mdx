@@ -1,0 +1,28 @@
+---
+title: Run Linux in a mobile WebView
+sidebarTitle: Quickstart
+description: Run Linux inside an iOS or Android app and save the session when the app goes into the background.
+---
+
+The app runs Linux on the device using a Wasm kernel inside a WebView. The [mobile example](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd/examples/mobile-unkernel) uses a shared web page. The iOS and Android hosts supply the files and native features the page needs.
+
+Using Swift, Kotlin or Flutter directly? Start with [SDK setup](/mobile/sdk-setup). The steps below are for apps that host their own web page.
+
+## Prepare the assets
+
+Bundle the web page with the Wasm kernel, an arm64 Linux build of `agentd`, and the Alpine filesystem image. The example expects `unkernel.wasm`, `agentd`, and `alpine.erofs` beside `index.html`.
+
+Build the web entry point in `examples/mobile-unkernel/web` with your app’s bundler. Keep the generated JavaScript and the three assets under the same URL origin. In the WebView, check that all three requests succeed before starting the VM.
+
+## Choose the host
+
+- [iOS with WKWebView](/mobile/ios) — Use `MsbWebViewBridge.swift` to configure `WKWebView`, register the message handler, and serve the bundled page.
+- [Android WebView](/mobile/android) — Use `MsbWebViewBridge.kt` to configure the asset handler and the JavaScript interface on your `WebView`.
+
+Start with a single CPU. For multiple CPUs, check that the page reports `window.crossOriginIsolated` and can access `SharedArrayBuffer`.
+
+## Save progress
+
+A mobile operating system can reclaim a backgrounded WebView. Save important work before the user leaves the screen. The example uses `attachPageLifecycle` to suspend the VM when the page goes into the background.
+
+Use [the bridge reference](/mobile/bridge) to connect the page to native code. See [Suspend and resume](/mobile/snapshots) for the storage requirements.

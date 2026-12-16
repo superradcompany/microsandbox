@@ -1,0 +1,106 @@
+---
+title: CLI management
+"og:title": Microsandbox CLI setup and management commands
+sidebarTitle: "Management"
+description: Inspect the active backend, diagnose runtime setup, and manage the microsandbox CLI installation.
+icon: "wrench"
+---
+
+For first-time installation, see the [CLI overview](/desktop/native/cli/overview#install).
+
+<a id="msb-install" className="msb-moved-command" href="/desktop/native/cli/sandbox-commands#msb-install">The msb install reference has moved to Sandbox commands.</a>
+<a id="msb-uninstall" className="msb-moved-command" href="/desktop/native/cli/sandbox-commands#msb-uninstall">The msb uninstall reference has moved to Sandbox commands.</a>
+
+## msb context
+
+Use `msb context` to inspect the active profile or `msb context list` to see saved profiles. Set `MSB_BACKEND=local` in the current shell to select this machine.
+
+## msb self
+
+Diagnose, update, downgrade, or remove the CLI. `msb doctor`, `msb update` (alias: `upgrade`), and `msb downgrade` are also available at the top level.
+
+Check the host and the installed runtime.
+
+```bash
+msb doctor
+```
+
+<Accordion title="Fix host setup">
+
+If the report suggests a fix, ask the CLI to apply it. Windows may ask for administrator access.
+
+```bash
+msb doctor --fix
+```
+
+</Accordion>
+
+<Accordion title="Update the CLI">
+
+Install the latest release. Add `--force` to download it again if you’re already up to date.
+
+```bash
+msb self update
+```
+
+</Accordion>
+
+<Accordion title="Downgrade the CLI">
+
+Run this from the newer CLI. Replace `0.6.0` with your target version and review the proposed changes to local data before confirming.
+
+```bash
+msb self downgrade 0.6.0
+```
+
+</Accordion>
+
+<Accordion title="Uninstall the CLI">
+
+This removes `msb`, the runtime library and command links. The CLI asks for confirmation.
+
+```bash
+msb self uninstall
+```
+
+</Accordion>
+
+| Subcommand | Description |
+|------------|-------------|
+| `doctor` (alias: `check`) | Check runtime files, supported host virtualization prerequisites, and non-blocking host performance capabilities |
+| `repair [--sandbox SANDBOX]` | Inspect and repair sandbox storage. In a terminal, omit `--sandbox` to select multiple sandboxes |
+| `update` (alias: `upgrade`) | Update msb and libkrunfw to the latest release and refresh command links |
+| `downgrade <version>` | Downgrade msb and compatible local state to a supported older release at or above 0.6.0, refusing unsafe downgrades before touching files or state |
+| `uninstall` | Remove msb, libkrunfw, and command links |
+
+`msb self update` always targets the latest release; it does not accept a version argument. Use `msb self downgrade <version>` to move to a supported older release.
+
+Run downgrade from the newer CLI before replacing it: the older binary does not contain rollback steps for newer migrations. If you already installed an older binary and see `database schema is newer than this msb binary`, follow the [catalog recovery steps](/desktop/native/migrations/v0.7#database-schema-is-newer-than-this-msb-binary). [Snapshot groups can also block downgrade](/desktop/native/migrations/v0.7#snapshot-groups-can-block-downgrade).
+
+Only one downgrade can run per installation. A second command fails immediately; wait for the first to finish or cancel it before retrying.
+
+Downgrade checks compatibility and requires affected sandboxes to be stopped. Releases below 0.6.0 and irreversible state changes are rejected. Database rollback creates a retained backup unless `--no-backup` is set; affected image caches are cleared unless `--keep-cache` is set.
+
+| Flag | Subcommand | Description |
+|------|------------|-------------|
+| `--fix` | `doctor` | Try supported host setup fixes; on Windows this opens an elevated PowerShell prompt to enable Windows Hypervisor Platform without forcing an immediate reboot |
+| `-f`, `--force` | `update` | Re-download even if already on the latest version |
+| `-f`, `--force` | `downgrade` | Accepted for an explicit reinstall request; downgrade always reinstalls the target and this flag does not bypass safety checks |
+| `-y`, `--yes` | `downgrade` | Skip destructive-step confirmations |
+| `--keep-cache` | `downgrade` | Keep the image cache even when rollback metadata marks it affected |
+| `--no-backup` | `downgrade` | Skip the database backup before rolling back local state |
+| `-y`, `--yes` | `uninstall` | Skip confirmation prompt |
+
+Doctor reports supported virtualization and storage capabilities. Disabled interrupt acceleration is a performance warning, not a failed health check; doctor does not reload kernel modules.
+
+A temporary clone probe checks whether flat roots can use native copy-on-write. Probe files are removed afterward. See [Performance](/desktop/native/sandboxes/optimization) for details.
+
+### Check sandbox storage
+
+`msb doctor --sandbox app` inspects storage for one local sandbox. Use `msb doctor --all` to inspect every sandbox in the configured home. Add `--format json` for automation. These checks read storage metadata and leave VMs running. Bare `msb doctor` checks the host. Positional sandbox names remain supported for both diagnosis and repair.
+
+Storage checks exit with `0` for ready or eligible storage, `2` for a blocker or incomplete migration, `3` when a sandbox could not be inspected, and `1` for a command-level failure. Results for running sandboxes are provisional.
+
+Run `msb self repair --sandbox app` in a terminal when the report calls for repair, or omit `--sandbox` to select multiple sandboxes. The picker hides verified-ready sandboxes by default; press `r` to show them. Repair imports supported storage without asking you to choose disk versions. On macOS and Linux, it can also [repair host file permissions](/desktop/native/migrations/v0.7#repair-file-permissions). It asks before stopping a blocking VM and reports each sandbox's result. Unresolved cases offer a diagnostic report to review and copy for the maintainers; nothing is uploaded automatically. Safety confirmations are interactive. For JSON output limits and macOS maintenance requirements, see [sandbox storage repair](/desktop/native/migrations/v0.7#sandbox-storage-migration).
+
+See [Performance](/desktop/native/sandboxes/optimization) for interpreting these checks, choosing sandbox-level policies, and preparing the host storage and virtualization environment.

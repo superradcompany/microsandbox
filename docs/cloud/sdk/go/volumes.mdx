@@ -1,0 +1,121 @@
+---
+title: "Volumes"
+sidebarTitle: "Volumes"
+description: "Create and reuse a directory in your organization with the Go SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Go application. [Create the volume](/cloud/sandboxes/volumes) before mounting it. Specify any quota in whole GiB. Use the organization’s default volume for host paths.
+
+## Functions
+
+#### <span className="msb-recv"></span><span className="msb-hn">GetDefaultVolume()</span>
+
+```go
+func GetDefaultVolume(ctx context.Context) (*Volume, error)
+```
+
+#### <span className="msb-recv"></span><span className="msb-hn">CreateVolume()</span>
+
+```go
+func CreateVolume(ctx context.Context, name string, opts ...VolumeOption) (*Volume, error)
+```
+
+#### <span className="msb-recv"></span><span className="msb-hn">GetVolume()</span>
+
+```go
+func GetVolume(ctx context.Context, name string) (*Volume, error)
+```
+
+Look up a volume by name and return its metadata. Returns `ErrVolumeNotFound` if no such volume exists.
+
+#### <span className="msb-recv"></span><span className="msb-hn">ListVolumes()</span>
+
+```go
+func ListVolumes(ctx context.Context) ([]*Volume, error)
+```
+
+Return metadata for every named volume on the host.
+
+#### <span className="msb-recv"></span><span className="msb-hn">RemoveVolume()</span>
+
+```go
+func RemoveVolume(ctx context.Context, name string) error
+```
+
+Delete a volume by name. All sandboxes referencing the volume must be stopped first.
+
+## Volume
+
+#### <span className="msb-recv">v.</span><span className="msb-hn">Info()</span>
+
+```go
+func (v *Volume) Info(ctx context.Context) (*VolumeInfo, error)
+```
+
+The observation includes identity, kind, quota, optional usage/capacity, labels, and creation time. Compare `info.Kind` with `VolumeKindDir` or `VolumeKindDisk`. Unknown measurements remain `nil`. A failed lookup returns an error without falling back to captured values.
+
+#### <span className="msb-recv">v.</span><span className="msb-hn">Name()</span>
+
+```go
+func (v *Volume) Name() string
+```
+
+Return the volume's name.
+
+#### <span className="msb-recv">v.</span><span className="msb-hn">FS()</span>
+
+```go
+func (v *Volume) FS() *VolumeFs
+```
+
+#### <span className="msb-recv">v.</span><span className="msb-hn">Destroy()</span>
+
+```go
+func (v *Volume) Destroy(ctx context.Context) error
+```
+
+Delete this captured volume identity. A replacement with the same name is rejected. Use `RemoveVolume(ctx, name)` to explicitly select a volume by name.
+
+## VolumeFs
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">Read()</span>
+
+```go
+func (fs *VolumeFs) Read(ctx context.Context, relPath string) ([]byte, error)
+```
+
+Read the contents of a file relative to the volume root.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">Write()</span>
+
+```go
+func (fs *VolumeFs) Write(ctx context.Context, relPath string, data []byte) error
+```
+
+Write data to a file, creating or truncating it. Created files use mode `0o644`.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">Mkdir()</span>
+
+```go
+func (fs *VolumeFs) Mkdir(ctx context.Context, relPath string) error
+```
+
+Create a directory and all missing parents (mode `0o755`).
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">Destroy()</span>
+
+```go
+func (fs *VolumeFs) Remove(ctx context.Context, relPath string) error
+```
+
+Delete a single file or empty directory.
+
+## Options
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithVolumeQuota()</span>
+
+```go
+func WithVolumeQuota(mebibytes uint32) VolumeOption
+```
+
+Set the recorded quota in MiB for directory volumes. Zero means unlimited.

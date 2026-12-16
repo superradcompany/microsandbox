@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" viewBox="0 0 1440 840" width="1440" height="840">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#1a1848"/><stop offset=".25" stop-color="#514199"/>
+      <stop offset=".54" stop-color="#ae6ace"/><stop offset=".73" stop-color="#ff98af"/>
+      <stop offset=".91" stop-color="#ffb688"/><stop offset="1" stop-color="#ffce99"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#ffefab" stop-opacity=".96"/><stop offset=".36" stop-color="#ffbb87" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#ff8696" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#fffee3"/><stop offset="1" stop-color="#ffcd8e"/>
+    </linearGradient>
+    <linearGradient id="mist" x2="0" y2="1">
+      <stop stop-color="#7c4fa3"/><stop offset="1" stop-color="#ea8da7"/>
+    </linearGradient>
+    <linearGradient id="range" x2="0" y2="1">
+      <stop stop-color="#44377d"/><stop offset="1" stop-color="#8660aa"/>
+    </linearGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#ffb690"/><stop offset=".2" stop-color="#e384ab"/>
+      <stop offset=".6" stop-color="#8562c3"/><stop offset="1" stop-color="#3f378a"/>
+    </linearGradient>
+    <linearGradient id="trail">
+      <stop stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fffacf"/>
+    </linearGradient>
+    <pattern id="stars" width="385" height="217" patternUnits="userSpaceOnUse">
+      <path stroke="#fff" stroke-linecap="round" stroke-width="2" d="M34 43h.1M258 48h.1M202 149h.1M127 179h.1M335 88h.1M58 102h.1M317 189h.1M95 199h.1M137 15h.1"/>
+      <path stroke="#ffe4fb" d="M225 27h1M115 93h1M32 98h1M70 122h1M289 14h1M104 206h1M294 170h1M331 76h1M215 158h1M145 163h1M364 109h1M318 59h1M140 78h1M126 114h1M22 174h1M109 66h1M243 189h1"/>
+    </pattern>
+    <path id="spark" d="m0-7 1 6 6 1-6 1-1 6-1-6-6-1 6-1z"/>
+    <!-- A few irregular silhouettes at different scales keep the forest small. -->
+    <path id="pine" d="M-2 0v-15l-20 3 10-9-6 1 11-13-11 4 9-11-4 2 8-12-10 5 10-14-6 3 8-16-6 4 6-13-3 2L0-104 5-81 3-82 10-69 4-71 12-56 6-59 15-46 6-49 16-35 9-38 19-26 9-29 22-14 16-16 23-10 3-15 2 0Z"/>
+    <g id="grove">
+      <use href="#pine" transform="scale(.7 .86)"/><use href="#pine" transform="translate(16) scale(.4 .68)"/>
+      <use href="#pine" transform="translate(32) scale(.8 1.2)"/><use href="#pine" transform="translate(50) scale(.8 .73)"/>
+      <use href="#pine" transform="translate(68) scale(.55 .92)"/><use href="#pine" transform="translate(80) scale(.6 .5)"/>
+    </g>
+    <g id="shore">
+      <use href="#grove"/><use href="#grove" transform="translate(83) scale(1 .6)"/>
+      <use href="#grove" transform="translate(161) scale(.87 .85)"/><use href="#grove" transform="translate(228) scale(.93 .54)"/>
+      <path d="M0-32H308V0H0z"/>
+    </g>
+  </defs>
+
+  <!-- The portrait crop extends upward, above the main illustration. -->
+  <path fill="#1a1848" d="M0-1024h1440V1H0z"/>
+  <path fill="url(#sky)" d="M0 0h1440v530H0z"/>
+  <path fill="url(#stars)" opacity=".64" d="M0-1024h1440V309H0z"/>
+  <g fill="#ffefd8">
+    <use href="#spark" x="730" y="162"/><use href="#spark" x="1314" y="258"/>
+    <use href="#spark" x="1147" y="85"/><use href="#spark" x="152" y="222"/>
+    <use href="#spark" x="866" y="257"/><use href="#spark" x="1060" y="-146"/>
+  </g>
+  <path fill="url(#trail)" transform="translate(1200 207) rotate(153)" d="M-153 0 0-1.3V1.3Z"/>
+  <circle cx="1200" cy="207" r="2" fill="white"/>
+  <circle cx="1024" cy="365" r="335" fill="url(#halo)"/>
+  <circle cx="1024" cy="365" r="91" fill="url(#sun)"/>
+  <path fill="#ffd1b7" opacity=".68" d="m599 336 113-11 23 2 66-13 74 6-40 6 122 9-143-2-86 7zm489-23 139-15 38 3 75-18 100-13v35l-132-1-97 14 21-9zM761 373l103-5 38 3 75 7-153-3zm310-8 77-6 36 3-29 3 95 4-177 2z"/>
+  <path fill="#fff2ce" opacity=".7" d="m900 391 94-3 125 3-72 2zm237-67 127-7-45 7zm-475 23 165-7-21 4z"/>
+  <path fill="#6b427b" d="M798 283q8-1 12 4 4-7 13-7-8 2-13 11-4-5-12-8zm37-12q7-1 9 2 4-5 11-5-8 4-11 9-3-4-9-6zm-57 33q7-1 10 2 3-5 10-5-6 3-10 9-3-4-10-6z"/>
+
+  <!-- Snow catches the last light on the two sides of the pass. -->
+  <path fill="#dc7f9f" d="M0 369 425 317 690 381 773 367 828 403 850 394 887 409 902 401 952 430 978 420 1018 446 1080 404 1110 411 1168 366 1440 376V530H0Z"/>
+  <path fill="url(#mist)" d="M0 369 374 238 576 390 696 307 728 345 741 348 793 403 819 402 866 438 887 434 977 483 1033 462 1097 442 1143 397 1162 401 1205 366 1232 359 1307 268 1326 295 1345 296 1410 363 1440 340V530H0Z"/>
+  <path fill="#ffb9ac" d="M696 307 728 345 741 348 793 403 757 384 721 347 726 365 703 347 687 354 692 332 658 350zm611-39-12 51 15-8-43 34 8-22-34 39-36 4 27-7zm19 27 19 1 29 31-29-17-10 6z"/>
+  <path fill="url(#range)" d="M0 470 208 248 240 282 322 350 405 313 551 423 628 408 655 419 760 448 783 460 868 474 948 516 1037 518 1114 485 1156 479 1191 456 1242 440 1270 410 1308 395 1368 331 1440 312V531H0Z"/>
+  <path fill="#58448c" d="M1132 510 1239 456 1293 446 1380 380 1440 361V530H1096z"/>
+  <path fill="url(#water)" d="M0 520h1440v320H0z"/>
+  <path fill="#fff1bc" opacity=".88" d="M911 520h218l-69 4 43 3H935l73-4zm54 14 99-2 36 3-111 3zm-24 12 87-4 37 3-79 2 87 4H969zm64 11h91l-44 4zm-39 11h83l-61 3zm36 9h94l-83 4zm-71 13h97l-35 4zm79 13h58l-43 3zm-42 15h49l-34 3zm53 14h46l-41 3z"/>
+  <path fill="#ffcac3" opacity=".58" d="M680 561h214l-98 3zm63 21 167-3 35 3zm338 10 120-4v4zm-257 20h150l-87 3zm264 10 180-4-22 4zm-469 10h284l-111 3zm206 23h182l-92 3zm129 16 90-3 72 3zm-252 14 166-3-49 4z"/>
+
+  <g fill="#41377c">
+    <path d="M0 313 294 399 430 393 666 485 731 494 819 526 917 532 856 540 705 547 0 533ZM1440 429l-218 50-83 43-74 13 375 3Z"/>
+    <use href="#shore" transform="translate(787 527) skewY(6) scale(.24 .16)"/>
+    <use href="#shore" transform="translate(1216 501) skewY(-17) scale(-.34 .22)"/>
+  </g>
+  <g fill="#28245c">
+    <path d="M0 429 258 449 468 521 567 532 700 574 810 586 748 593 459 597 684 632 0 722ZM1440 473l-122 23-90 52-89 11-37 10 338 12Z"/>
+    <use href="#shore" transform="translate(422 520) skewY(12) scale(.92 .6)"/>
+    <use href="#shore" transform="translate(678 579) skewY(7) scale(.32 .28)"/>
+    <use href="#shore" transform="translate(1330 520) skewY(-16) scale(-.6 .36)"/>
+  </g>
+  <g fill="#171833">
+    <path d="M0 521 152 565 218 565 402 654 483 658 595 698 751 731 896 721 980 696 1064 678 1096 636 1139 626 1169 581 1201 563 1198 543 1222 537 1238 514 1341 515 1440 468V840H0Z"/>
+    <use href="#shore" transform="translate(14 545) skewY(18) scale(1.42 1.48)"/>
+    <use href="#grove" transform="translate(402 670) skewY(14) scale(1.54 1.16)"/>
+    <use href="#grove" transform="translate(554 708) skewY(10) scale(.9 .64)"/>
+    <use href="#grove" transform="translate(1338 534) skewY(-21) scale(1.38 1.3)"/>
+    <use href="#pine" transform="translate(1198 585) scale(.54 .73)"/>
+    <use href="#pine" transform="translate(1146 634) scale(.67 1)"/>
+    <use href="#pine" transform="translate(1123 639) scale(.5 .65)"/>
+    <use href="#pine" transform="translate(1061 695) scale(.56 .77)"/>
+    <use href="#pine" transform="translate(1037 703) scale(.46 .54)"/>
+  </g>
+
+  <!-- A fire lookout on the eastern ridge. -->
+  <g transform="translate(1286 519)" stroke="#171833" fill="#171833">
+    <path fill="none" stroke-width="6" d="M-34 0-25-67M34 0 25-67M-28-34H29"/>
+    <path fill="none" stroke-width="3" d="M-32 0 27-35-24-65M32 0-27-35 24-65M-46-68v-12h92v12"/>
+    <path d="M-49-70h98v6h-98zM-32-101h64v33h-64zM-43-101 0-118 43-101z"/>
+    <path stroke-width="2" d="M23-109v-48m-6 14h12m-9-6h6M-12-113v-14"/>
+    <path fill="#ffc475" d="M-29-98h11v17h-11zm14 0h11v17h-11zm14 0h11v17H-1z"/>
+    <path fill="#ea7757" d="M13-98h7v17h-7zm10 0h6v17h-6z"/>
+    <circle stroke="none" fill="#ff725f" cx="23" cy="-157" r="2.6"/>
+  </g>
+</svg>

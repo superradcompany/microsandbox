@@ -1,0 +1,35 @@
+---
+title: Save and restore a local VM
+sidebarTitle: Snapshots
+description: Prepare a disk once and start a fresh copy whenever you need it.
+---
+
+A disk snapshot keeps the files you’ve written. A full checkpoint also keeps the state of running processes.
+
+## Prepare a disk
+
+Use a fresh sandbox name. The command writes a file and exits. Because the sandbox has a name, its disk stays on your computer.
+
+```bash
+msb run --local --name baseline alpine -- sh -c 'echo ready > /root/status'
+```
+
+## Save a checkpoint
+
+```bash
+msb --local snap create history --sandbox baseline --name ready
+```
+
+`history` is the name of the snapshot group. `ready` identifies this particular copy of the disk.
+
+## Check the copy
+
+```bash
+msb --local run --from-snapshot history --checkpoint ready -- cat /root/status
+```
+
+You should see `ready`. The temporary copy disappears when the command finishes. The original VM and its checkpoint remain available.
+
+## Keep running processes
+
+For a running VM, [capture a full checkpoint](/desktop/native/sandboxes/snapshots#full-snapshots) with `--full`. Restore it with the same runtime that captured it.

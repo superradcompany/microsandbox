@@ -1,0 +1,2 @@
+module_path=(/opt/msb-shell/lib $module_path)
+fpath=(/opt/msb-shell/functions $fpath)

@@ -1,0 +1,55 @@
+---
+title: "Cloud volumes"
+sidebarTitle: "Volumes"
+description: "Keep files independently of the sandbox that creates them."
+---
+
+## Named volumes
+
+[Select Cloud](/cloud/connect#switch-to-cloud) first. Create a volume before mounting it. For a custom quota, use a whole number of GiB.
+
+```bash
+msb volume create reports
+msb run -v reports:/data alpine -- sh -c 'echo ready > /data/status'
+msb run -v reports:/data alpine -- cat /data/status
+```
+
+The second sandbox prints `ready`. The two sandboxes have separate root filesystems. Both see the same directory at `/data`. The volume stays in your account until you remove it.
+
+## Cloud default volume
+
+Your organization’s default volume is available even when no sandbox is running.
+
+<CodeGroup>
+```typescript TypeScript
+const remote = RemoteContext.fromEnv();
+const volume = await remote.volumes.getDefault();
+await volume.fs().write("state.json", JSON.stringify({ ready: true }));
+```
+
+```rust Rust
+let remote = RemoteContext::from_env()?;
+let volume = remote.volumes().get_default().await?;
+volume.fs().write("state.json", br#"{"ready":true}"#).await?;
+```
+
+```python Python
+remote = RemoteContext.from_env()
+volume = await remote.volumes.get_default()
+await volume.fs.write("state.json", b'{"ready": true}')
+```
+
+```go Go
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+volume, err := remote.Volumes().GetDefault(ctx)
+if err != nil {
+    return err
+}
+err = volume.FS().WriteString(ctx, "state.json", `{"ready":true}`)
+```
+</CodeGroup>
+
+The default volume belongs to your organization. Paths used for a bind mount refer to files in that volume.

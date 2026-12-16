@@ -1,0 +1,65 @@
+---
+title: Run your first cloud sandbox
+sidebarTitle: Quickstart
+description: Use an API key to run Alpine Linux on Microsandbox Cloud.
+---
+
+[Create an API key](https://dashboard.microsandbox.dev/api-keys) in your organization. You can run this example on the Free plan.
+
+## Set your API key
+
+Keep the key in your shell or on your application server. Don’t put it in browser code.
+
+<CodeGroup>
+```bash Bash
+read -rsp "API key: " MSB_API_KEY && echo
+export MSB_API_KEY
+```
+
+```bash Zsh
+read -rs 'MSB_API_KEY?API key: ' && echo
+export MSB_API_KEY
+```
+
+```powershell PowerShell 7
+$env:MSB_API_KEY = Read-Host "API key" -MaskInput
+```
+</CodeGroup>
+
+Paste your key at the prompt. Keep this terminal open for the next step.
+
+## Run a command
+
+Use the [CLI](/cloud/cli/overview#install) or install the [TypeScript SDK](/cloud/sdk/overview#installation) on your server.
+
+<CodeGroup>
+```bash CLI
+msb run --remote alpine -- uname -s
+```
+
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote().builder("first-run")
+  .image("alpine")
+  .ephemeral(true)
+  .create();
+
+try {
+  const result = await sb.exec("uname", ["-s"]);
+  console.log(result.stdout().trim());
+} finally {
+  await sb.stop();
+}
+```
+</CodeGroup>
+
+Both examples print `Linux`, the name of the kernel inside the sandbox.
+
+Cloud removes the temporary sandbox when it stops. Your default connection stays the same.
+
+## How do I know it ran in the cloud?
+
+The key identifies your organization. `--remote` or `Sandbox.remote()` selects the remote service. By default, that service is Microsandbox Cloud. If you previously set `MSB_API_URL` for a different server, [check your connection settings](/cloud/connect#another-endpoint).
+
+[Run more commands](/cloud/commands) or [save a connection](/cloud/connect#save-a-connection) for future sessions.

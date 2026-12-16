@@ -1,0 +1,31 @@
+---
+title: "Browser configuration"
+sidebarTitle: "Configuration"
+description: "Choose the image, size the VM, and report startup progress to your users."
+---
+
+## Resources
+
+The builder defaults to one CPU and 256 MiB of memory. `cpus(n)` and `memory(mib)` set the initial allocation. For multiple CPUs check `window.crossOriginIsolated` and `SharedArrayBuffer` first. Use `upperTmpfsSize(mib)` to set the writable layer size. It defaults to 64 MiB.
+
+## Assets
+
+Use `image("alpine")` for a prepared filesystem or `image(url)` for an image you host. You can pass bytes to `kernel(bytes)` and `agentd(bytes)`. Supply `rootBlockDevice(memoryRoDisk(bytes))` for a filesystem you’ve already downloaded. In that case run the builder inside your own Web Worker with `worker(false)`.
+
+## Startup progress
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const controller = new AbortController();
+const sb = await Sandbox.builder("lesson")
+  .image("alpine")
+  .onAssetProgress(({ asset, loaded, total }) => {
+    console.log(asset, loaded, total ?? "unknown size");
+  })
+  .onProgress(({ stage }) => console.log(stage))
+  .signal(controller.signal)
+  .create();
+```
+
+Report bytes as they arrive. If the image uses range requests, the guest can continue fetching blocks after boot. Show the shell when `create()` resolves. To cancel startup, call `controller.abort()` from your cancel button.

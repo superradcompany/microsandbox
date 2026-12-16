@@ -1,0 +1,379 @@
+---
+title: Observability
+sidebarTitle: Observability
+description: Export microsandbox metrics to an OpenTelemetry-compatible backend
+icon: "gauge"
+---
+
+`msb-metrics` is a separate binary that continuously exports sandbox CPU,
+memory, disk, and network metrics to an OpenTelemetry-compatible backend.
+Run one collector on each host alongside microsandbox.
+
+For a one-time reading, use [`msb metrics`](/desktop/native/cli/sandbox-commands#msb-metrics).
+To read metrics in application code, use
+[`Sandbox::metrics()`](/desktop/native/sandboxes/metrics).
+
+## How it works
+
+```mermaid
+flowchart TD
+    classDef store fill:#f5f5f5,stroke:#9d9d9d,color:#333
+    classDef thispage fill:#bf84fe,color:#fff,stroke:#9d5fe0
+
+    SB1[Sandbox A]
+    SB2[Sandbox B]
+    SB3[Sandbox N]
+    SB1 -->|writes| SHM
+    SB2 -->|writes| SHM
+    SB3 -->|writes| SHM
+    SHM[(Shared-memory registry)]:::store
+
+    SHM --> CLI["msb metrics<br/>one-time"]
+    SHM --> SDK["Sandbox::metrics<br/>in your code"]
+    SHM --> MSB["msb-metrics<br/>continuous"]:::thispage
+
+    CLI --> TERM[Terminal]
+    SDK --> APP[Application]
+    MSB -->|OTLP| BACKEND[Observability backend]:::thispage
+```
+
+All three interfaces read the same host-local registry and can run together.
+This page covers continuous export with `msb-metrics`.
+
+## Setup
+
+### Install
+
+`msb-metrics` is not included with the
+[main `msb` installer](/desktop/native/getting-started/quickstart). Download it from the
+[latest release](https://github.com/superradcompany/microsandbox/releases/latest)
+and place it on your `PATH`.
+
+### Requirements
+
+The collector reads the shared-memory registry directly:
+
+- Run it as the **same Unix user** as `msb`. The registry is owner-only.
+- Use the **same `$MSB_HOME`** as `msb`. If needed, pass `--msb-home`; the
+  default is `~/.microsandbox`.
+- Run **one collector per host**. Each registry contains only that host's
+  sandboxes.
+
+### Quick start
+
+<Steps>
+  <Step title="Start the collector">
+    <CodeGroup>
+    ```sh gRPC
+    # Port 4317 is typical for local collectors and sidecars.
+    msb-metrics otel --endpoint=http://localhost:4317
+    ```
+
+    ```sh HTTP
+    # Use a complete metrics endpoint, commonly on port 4318.
+    msb-metrics otel --endpoint=https://example.com/otlp/v1/metrics --protocol=http
+    ```
+    </CodeGroup>
+  </Step>
+  <Step title="Run a sandbox">
+    ```sh
+    msb run alpine
+    ```
+  </Step>
+  <Step title="Check your backend">
+    Metrics appear after the next collection and export intervals.
+  </Step>
+</Steps>
+
+### Backends
+
+For production, use Grafana Alloy or another local collector as a forwarder.
+You can also export directly to a hosted backend.
+
+End-to-end setup walkthroughs live in [Guides](/desktop/native/how-to/overview#observability):
+
+<CardGroup cols={2}>
+  <Card title="Grafana Alloy" icon="route" href="/desktop/native/how-to/metrics-backends/grafana-alloy">
+    Forward metrics through a local Alloy process.
+  </Card>
+  <Card title="Grafana Cloud" icon="cloud-arrow-up" href="/desktop/native/how-to/metrics-backends/grafana-cloud">
+    Export directly to Grafana Cloud.
+  </Card>
+  <Card title="Prometheus" icon="fire" href="/desktop/native/how-to/metrics-backends/prometheus">
+    Use Prometheus's native OTLP receiver.
+  </Card>
+  <Card title="OpenTelemetry Collector" icon="terminal" href="/desktop/native/how-to/metrics-backends/otel-collector">
+    Run a local OpenTelemetry Collector.
+  </Card>
+  <Card title="Datadog" icon="chart-line" href="/desktop/native/how-to/metrics-backends/datadog">
+    Export through the Datadog Agent.
+  </Card>
+</CardGroup>
+
+## Metrics
+
+### Sandbox metrics
+
+Metrics use the `microsandbox.*` namespace. The table shows only the suffix.
+
+| Suffix | Unit | Description |
+| --- | --- | --- |
+| `cpu.utilization` | `1` | vCPU-seconds per wall-second. A fully used 2-vCPU sandbox reports `2.0`. |
+| `memory.usage` | `By` | Confirmed configured allocation minus fresh guest-reported available memory. |
+| `memory.limit` | `By` | Last confirmed configured allocation, initially the boot allocation. Pending resize requests do not advance it. |
+| `memory.total` | `By` | Fresh guest-reported usable memory capacity; this can be smaller than the configured allocation. |
+| `memory.available` | `By` | Fresh guest-reported memory available for workloads. |
+| `memory.host_resident` | `By` | Host-resident memory backing the guest, when the VMM can report it. |
+| `disk.bytes_read` | `By` | Cumulative bytes read by the sandbox process. |
+| `disk.bytes_written` | `By` | Cumulative bytes written. |
+| `network.bytes_received` | `By` | Cumulative bytes from runtime to guest. |
+| `network.bytes_sent` | `By` | Cumulative bytes from guest to runtime. |
+| `network.inbound_tcp.rejected` | `{connection}` | Published TCP connections rejected when the admission queue is full or the wait expires. |
+| `network.outbound_tcp.rejected` | `{connection}` | Outbound TCP connection attempts rejected at the active connection limit. |
+| `network.outbound_udp.evicted` | `{session}` | Outbound UDP sessions evicted to enforce the session limit. |
+| `upper.used` | `By` | Used space on the OCI upper filesystem when reporting is available. |
+| `upper.free` | `By` | Available space on the OCI upper filesystem when reporting is available. |
+| `upper.host_allocated` | `By` | Host-allocated space for the writable upper image when observable. |
+| `uptime` | `s` | Sandbox uptime. |
+
+The runtime confirms a live allocation only when host device state and guest readiness agree. While a resize is pending or observation is unsupported, `memory.limit` retains its last confirmed value. A restored sandbox obtains fresh confirmation of captured hotplug capacity without creating a new resize operation.
+
+After the limit changes, usage waits for a new guest statistics response. A delayed response requested before confirmation cannot be combined with the new limit. Usage retains its configured-allocation basis; it is not computed as `memory.total - memory.available`. If available memory exceeds the confirmed limit during a transition, usage is unavailable rather than underflowing.
+
+Guest total, available memory and usage expire after the greater of three seconds or three guest reporting intervals. Reading, sampling and exporting do not renew that receipt time. Pause invalidates these observations immediately; resume and full restore require fresh observations. OTLP omits unavailable values, and stdout shows `N/A` for unavailable usage. The confirmed limit and independently reported host-resident memory remain available.
+
+Older runtimes retain their existing metrics behavior. New guest total and freshness guarantees require the updated runtime and native telemetry; unsupported resource observation is never treated as resize completion. Existing metric names and the shared-memory layout remain compatible. Disk and network totals are cumulative gauges; use `rate()` in PromQL for throughput.
+
+TCP rejections have `reason="connection_limit"`; UDP evictions have
+`reason="session_limit"`. Use `increase()` to see recent counts.
+Older runtimes omit these metrics.
+
+### Attributes
+
+Every datapoint identifies its source and sandbox.
+
+| Attribute | Default | Description |
+| --- | --- | --- |
+| `service.name` | `microsandbox` | Service resource attribute. Override with `--resource`. |
+| `service.instance.id` | Hostname | Host identity, when available. Override with `--resource`. |
+| `sandbox.name` | on | Sandbox name. |
+| `sandbox.id` | on | Sandbox catalog ID. |
+| `sandbox.run_id` | off | Enable with `--emit-run-id`; creates a series after every restart. |
+| `sandbox.pid` | off | Enable with `--emit-pid`; creates a series after every restart. |
+
+[Sandbox labels](/desktop/native/sandboxes/labels) are also included by default. Disable all
+labels with `--no-labels`, or repeat `--exclude-label-key <key>` to omit
+specific keys from metrics without removing them from the sandbox catalog.
+
+<Warning>
+  High-cardinality labels such as `user.id`, `sandbox.run_id`, and
+  `sandbox.pid` can increase active-series counts and backend costs. Include
+  only the dimensions you query.
+</Warning>
+
+Label lookup is best-effort. If the catalog is unavailable, the collector
+exports that sample without labels and tries again on the next interval.
+
+### Labels in queries
+
+Prometheus replaces dots in OpenTelemetry names with underscores. For example,
+`user.id` becomes `user_id`, and `microsandbox.cpu.utilization` becomes
+`microsandbox_cpu_utilization`.
+
+<CodeGroup>
+```promql promql
+# CPU by user
+sum by (user_id) (microsandbox_cpu_utilization)
+
+# One user's sandboxes
+microsandbox_cpu_utilization{user_id="alice"}
+
+# CPU by user in one tenant
+sum by (user_id) (microsandbox_cpu_utilization{tenant="acme"})
+```
+</CodeGroup>
+
+### Restarts and stops
+
+Disk and network totals reset when a sandbox restarts. PromQL `rate()` handles
+these resets, though a brief negative interval can appear before the next
+sample.
+
+Stopped sandboxes stop producing samples, so their series become stale. A
+crashed sandbox behaves the same way: readers retire its abandoned registry
+entry on the next collection. See [Sandbox metrics](/desktop/native/sandboxes/metrics) for
+the underlying lifecycle behavior.
+
+## Operations
+
+### Collector health
+
+The collector exports its own health metrics through the same OTLP pipeline.
+
+| Suffix | Type | Description |
+| --- | --- | --- |
+| `collector.exports.success` | counter | Successful exports since startup. |
+| `collector.exports.failure` | counter | Failed exports since startup. |
+| `collector.collections.dropped` | counter | Collections dropped because the buffer was full. |
+| `collector.last_success_timestamp` | gauge | Unix time of the latest successful export. |
+
+All use the OTel scope `microsandbox-metrics-collector`.
+
+**Exports are flowing**
+
+<CodeGroup>
+```promql promql
+rate(microsandbox_collector_exports_success_total[1m])
+```
+</CodeGroup>
+
+**Export failure ratio**
+
+<CodeGroup>
+```promql promql
+rate(microsandbox_collector_exports_failure_total[5m])
+  /
+clamp_min(
+  rate(microsandbox_collector_exports_success_total[5m]) +
+  rate(microsandbox_collector_exports_failure_total[5m]),
+  1
+)
+```
+</CodeGroup>
+
+**No successful export for five minutes**
+
+<CodeGroup>
+```promql promql
+time() - microsandbox_collector_last_success_timestamp_seconds > 300
+```
+</CodeGroup>
+
+### Outages and retries
+
+Failed exports return to the front of the buffer and retry with capped
+exponential backoff, from `--flush-interval` up to 32 times that interval.
+Oldest collections are dropped when the buffer fills. The collector reports
+the loss through `collector.collections.dropped` and continues running.
+
+### Scaling
+
+Collector memory grows with the number of active sandboxes and buffered
+collections. Lower `--max-buffered` to reduce memory use during backend
+outages, at the cost of dropping samples sooner. Monitor
+`collector.collections.dropped` when choosing a buffer size.
+
+### Shutdown
+
+On SIGINT or SIGTERM, the collector stops collecting, exports buffered samples,
+closes the OTLP transport, and exits. `--export-timeout` bounds the final
+export.
+
+### Troubleshooting
+
+<div className="msb-accordion-group">
+  <AccordionGroup>
+    <Accordion title="EACCES opening shared memory">
+      Run `msb-metrics` as the Unix user that owns the registry.
+    </Accordion>
+
+    <Accordion title="No sandboxes appear">
+      Confirm a sandbox is running and both processes use the same `$MSB_HOME`.
+      Pass `--msb-home` explicitly if necessary. Use `--log-level=debug` to see
+      the registry name.
+    </Accordion>
+
+    <Accordion title="The backend returns 401, 403, or 422">
+      Check authentication headers and the endpoint protocol. gRPC commonly
+      uses port `4317`; HTTP needs the complete metrics URL expected by your
+      backend, often ending in `/v1/metrics`.
+    </Accordion>
+
+    <Accordion title="Restarts create new series">
+      Disable `--emit-run-id` and `--emit-pid` to keep one series per sandbox
+      identity across restarts.
+    </Accordion>
+  </AccordionGroup>
+</div>
+
+## Reference
+
+Use `msb-metrics <command> --help` to see the same options in your terminal.
+
+<div className="msb-accordion-group">
+<AccordionGroup>
+  <Accordion title="msb-metrics otel">
+Export metrics over OTLP.
+
+<div className="msb-output">
+  <span>{`msb-metrics otel --endpoint=<URL>`}</span>
+  <span>{`                 [--protocol=grpc|http]`}</span>
+  <span>{`                 [--compression=none|gzip]`}</span>
+  <span>{`                 [--ca-cert=<path>]`}</span>
+  <span>{`                 [--header=KEY=VALUE]...`}</span>
+  <span>{`                 [--resource=KEY=VALUE]...`}</span>
+  <span>{`                 [--emit-run-id] [--emit-pid]`}</span>
+  <span>{`                 [--collect-interval=<dur>]`}</span>
+  <span>{`                 [--flush-interval=<dur>]`}</span>
+  <span>{`                 [--max-buffered=<n>]`}</span>
+  <span>{`                 [--export-timeout=<dur>]`}</span>
+  <span>{`                 [--msb-home=<path>]`}</span>
+  <span>{`                 [--no-labels]`}</span>
+  <span>{`                 [--exclude-label-key=<key>]...`}</span>
+</div>
+
+**Connection**
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--endpoint` | required | OTLP endpoint. For HTTP, provide the complete metrics URL. |
+| `--protocol` | `grpc` | `grpc` or `http`. |
+| `--compression` | `none` | `gzip` or `none`; available for gRPC only. |
+| `--ca-cert` | none | Additional PEM-encoded CA certificate; available for gRPC only. |
+| `--header` | none | Repeatable `KEY=VALUE` header, commonly used for authentication. |
+
+**Attributes**
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--resource` | none | Override or add a resource attribute; repeatable. |
+| `--emit-run-id` | off | Include `sandbox.run_id`. |
+| `--emit-pid` | off | Include `sandbox.pid`. |
+| `--no-labels` | off | Do not include sandbox labels. |
+| `--exclude-label-key` | none | Omit one label key from metrics; repeatable. |
+
+**Collection**
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--collect-interval` | `1s` | How often to read the registry. |
+| `--flush-interval` | `1s` | Scheduled export interval. |
+| `--max-buffered` | `60` | Collection buffer limit per exporter. |
+| `--export-timeout` | `30s` | Timeout for one export. |
+| `--msb-home` | `$MSB_HOME`, then `~/.microsandbox` | Used to locate the registry. |
+  </Accordion>
+
+  <Accordion title="msb-metrics stdout">
+Print one human-readable line per snapshot without an OTLP receiver.
+
+<div className="msb-output">
+  <span>{`msb-metrics stdout [--collect-interval=<dur>]`}</span>
+  <span>{`                   [--flush-interval=<dur>]`}</span>
+  <span>{`                   [--max-buffered=<n>]`}</span>
+  <span>{`                   [--export-timeout=<dur>]`}</span>
+  <span>{`                   [--msb-home=<path>]`}</span>
+  <span>{`                   [--no-labels]`}</span>
+  <span>{`                   [--exclude-label-key=<key>]...`}</span>
+</div>
+
+The output is intended for inspection, not production parsers.
+  </Accordion>
+
+  <Accordion title="Global flags">
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--log-level` | `info` | `error`, `warn`, `info`, `debug`, or `trace`. `RUST_LOG` takes precedence. |
+| `--log-format` | `text` | `text` or newline-delimited `json`. |
+  </Accordion>
+</AccordionGroup>
+</div>

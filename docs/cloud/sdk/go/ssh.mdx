@@ -1,0 +1,85 @@
+---
+title: "SSH"
+sidebarTitle: "SSH"
+description: "Open a native SSH session through the sandbox connection with the Go SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Go application. Use a running sandbox. Closing a session leaves the sandbox available for another connection. See [opening a shell](/cloud/sandboxes/ssh).
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">SSH()</span>
+
+```go
+func (s *Sandbox) SSH() *SandboxSSHOps
+```
+
+Return the SSH operations namespace for this sandbox. The namespace groups the client and server helpers; it holds no resources of its own.
+
+## SSHClient
+
+#### <span className="msb-recv">c.</span><span className="msb-hn">Exec()</span>
+
+```go
+func (c *SSHClient) Exec(ctx context.Context, command string, opts ...SSHExecOption) (*SSHOutput, error)
+```
+
+Run an SSH exec request and collect stdout, stderr, and the exit status. The command is run through the sandbox's configured shell. No PTY is requested unless `WithSSHTTY` is passed.
+
+#### <span className="msb-recv">c.</span><span className="msb-hn">SFTP()</span>
+
+```go
+func (c *SSHClient) SFTP(ctx context.Context) (*SFTPClient, error)
+```
+
+Open an SFTP session over this SSH connection. Returns a high-level SFTP client for reading, writing, and managing files inside the guest. Requires SFTP enabled on the client (the default).
+
+#### <span className="msb-recv">c.</span><span className="msb-hn">Close()</span>
+
+```go
+func (c *SSHClient) Close(ctx context.Context) error
+```
+
+Close this SSH client session. The handle is consumed; do not use it after closing.
+
+## SFTPClient
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">Read()</span>
+
+```go
+Read(ctx, path)
+```
+
+Read a file into memory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">Write()</span>
+
+```go
+Write(ctx, path, data)
+```
+
+Write a file, creating or truncating it.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">Mkdir()</span>
+
+```go
+Mkdir(ctx, path)
+```
+
+Create a directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">Rename()</span>
+
+```go
+Rename(ctx, oldPath, newPath)
+```
+
+Rename a file or directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">Close()</span>
+
+```go
+Close(ctx)
+```
+
+Close the session (consumes the handle)

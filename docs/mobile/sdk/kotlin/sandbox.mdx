@@ -1,0 +1,93 @@
+---
+title: "Sandbox"
+description: "Create and manage a Linux sandbox in Android."
+---
+
+[Set up Android](/mobile/sdk-setup) before creating the first sandbox.
+
+## Configure the engine
+
+#### <span className="msb-hn">AndroidWebViewEngine</span>
+
+```kotlin
+class AndroidWebViewEngine(
+    context: Context,
+    config: AndroidWebViewEngineConfig = AndroidWebViewEngineConfig(),
+) : SandboxEngine
+```
+
+Optional override on Android when customizing the asset prefix or storage directories via `Microsandbox.setDefaultEngine(engine)`.
+
+<Accordion title="Example">
+
+```kotlin
+import dev.microsandbox.Microsandbox
+import dev.microsandbox.android.AndroidWebViewEngine
+import dev.microsandbox.android.AndroidWebViewEngineConfig
+
+val engine = AndroidWebViewEngine(
+    context = applicationContext,
+    config = AndroidWebViewEngineConfig(assetPrefix = "msb-runtime"),
+)
+Microsandbox.setDefaultEngine(engine)
+```
+
+</Accordion>
+
+## Sandbox
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
+
+```kotlin
+fun builder(name: String): SandboxBuilder
+```
+
+Configure a sandbox with chainable setters (`.image(...)`, `.cpus(...)`, `.maxCpus(...)`, `.memory(...)`, `.maxMemory(...)`, `.env(...)`, `.label(...)`, `.workdir(...)`, `.shell(...)`, `.script(...)`, `.patch { ... }`, `.volume(...) { ... }`, `.security(...)`, `.disableNetwork()`, `.network { ... }`), then call `create()` or `resume(snapshotId)`.
+
+<Accordion title="Example">
+
+```kotlin
+val sb = Sandbox.builder("workspace")
+    .image("alpine")
+    .cpus(1)
+    .memory(256.MiB)
+    .env("APP_ENV", "mobile")
+    .label("feature", "editor")
+    .create()
+```
+
+</Accordion>
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span> / <span className="msb-hn">start()</span> / <span className="msb-hn">remove()</span>
+
+```kotlin
+suspend fun list(): SandboxPage
+suspend fun get(name: String): Sandbox
+suspend fun getRunning(name: String): Sandbox
+suspend fun start(name: String): Sandbox
+suspend fun remove(name: String)
+```
+
+Inspect and manage sandboxes registered in the active engine.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
+
+```kotlin
+suspend fun info(): SandboxInfo
+suspend fun status(): SandboxStatus
+fun config(): SandboxConfig
+suspend fun metrics(): SandboxMetrics
+suspend fun logs(options: LogReadOptions = LogReadOptions()): List<LogEntry>
+```
+
+Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
+
+```kotlin
+suspend fun stop(timeoutMs: Long? = null)
+suspend fun restart(): Sandbox
+suspend fun destroy()
+```
+
+Gracefully stop, cleanly restart, or permanently destroy the sandbox.

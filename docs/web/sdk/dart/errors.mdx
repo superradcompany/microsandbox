@@ -1,0 +1,32 @@
+---
+title: "Errors"
+description: "Handle configuration and runtime errors in Flutter Web."
+---
+
+## MicrosandboxException
+
+The SDK reports validation and runtime failures through `MicrosandboxException`, carrying a typed `MicrosandboxErrorCode` (`code`) and human-readable `message`:
+
+```dart
+import 'package:microsandbox/microsandbox.dart';
+
+try {
+  final out = await sb.exec('sh', ['-c', 'echo ok']);
+  if (!out.success) {
+    print('Exit ${out.code}: ${out.stderr()}');
+  }
+} on MicrosandboxException catch (e) {
+  switch (e.code) {
+    case MicrosandboxErrorCode.execTimeout:
+      print('Command timed out: ${e.message}');
+    case MicrosandboxErrorCode.sandboxNotFound:
+      print('Sandbox not found: ${e.message}');
+    default:
+      print('${e.code}: ${e.message}');
+  }
+}
+```
+
+### Error sources
+
+Invalid settings can fail before the sandbox starts. Check `e.code` for `invalidConfig` or `networkBuilder`. If a command ran, check its exit code and read `out.stderr()`.

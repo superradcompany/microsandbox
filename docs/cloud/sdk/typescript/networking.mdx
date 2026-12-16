@@ -1,0 +1,341 @@
+---
+title: "Networking"
+sidebarTitle: "Networking"
+description: "Set a network policy for new sandboxes with the TypeScript SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your TypeScript application. Set the policy before creating the sandbox. For a public HTTPS address, [create a Service](/cloud/sandboxes/services).
+
+## NetworkPolicy
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">none()</span>
+
+```typescript
+none(): NetworkPolicy
+```
+
+Deny all traffic in both directions, no rules. The guest is fully offline. `exec` and `fs` still work since they use the host-guest channel, not the network.
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">allowAll()</span>
+
+```typescript
+allowAll(): NetworkPolicy
+```
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">fromProfiles()</span>
+
+```typescript
+fromProfiles(profiles: Iterable<NetworkProfile>): NetworkPolicy
+```
+
+Build a deny-by-default policy from `"public"`, `"private"`, and `"host"` profiles. Duplicate profiles are ignored, rules use canonical order, and every non-empty profile set receives one narrow gateway DNS rule. An empty set permits no egress and adds no DNS; ingress defaults to allow.
+
+## Rule
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">allowEgress()</span>
+
+```typescript
+allowEgress(destination: Destination): Rule
+```
+
+Allow rule with direction `egress`. Empty protocols and ports mean "any".
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">denyEgress()</span>
+
+```typescript
+denyEgress(destination: Destination): Rule
+```
+
+Deny rule with direction `egress`.
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">allowIngress()</span>
+
+```typescript
+allowIngress(destination: Destination): Rule
+```
+
+Allow rule with direction `ingress`.
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">denyIngress()</span>
+
+```typescript
+denyIngress(destination: Destination): Rule
+```
+
+Deny rule with direction `ingress`.
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">allowDns()</span>
+
+```typescript
+allowDns(): Rule
+```
+
+Allow plain DNS (UDP/53 and TCP/53) to the sandbox gateway, i.e. the in-process DNS forwarder. The standard one-liner for opening DNS under a deny-by-default policy. See DNS as egress for the underlying semantics.
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">denyDns()</span>
+
+```typescript
+denyDns(): Rule
+```
+
+Deny plain gateway DNS (UDP/53 and TCP/53). Place this rule before profile-generated rules to override their automatic DNS access.
+
+## Destination
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">any()</span>
+
+```typescript
+any(): Destination
+```
+
+Match any destination.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">cidr()</span>
+
+```typescript
+cidr(cidr: string): Destination
+```
+
+Match an IP range.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">domain()</span>
+
+```typescript
+domain(domain: string): Destination
+```
+
+Match an exact domain.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">domainSuffix()</span>
+
+```typescript
+domainSuffix(suffix: string): Destination
+```
+
+Match the apex domain and every subdomain.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">group()</span>
+
+```typescript
+group(group: DestinationGroup): Destination
+```
+
+Match a predefined address group.
+
+## PortRange
+
+#### <span className="msb-recv">PortRange.</span><span className="msb-hn">single()</span>
+
+```typescript
+single(port: number): PortRange
+```
+
+Match a single port. `start` and `end` are set to the same value.
+
+#### <span className="msb-recv">PortRange.</span><span className="msb-hn">range()</span>
+
+```typescript
+range(start: number, end: number): PortRange
+```
+
+Match an inclusive port range.
+
+## NetworkBuilder
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">policy()</span>
+
+```typescript
+policy(policy: NetworkPolicy | NetworkPolicyBuilder): this
+```
+
+Set the policy. Accepts a `NetworkPolicy` literal or factory result, or a `NetworkPolicyBuilder` (routed through the native bridge so lazy parse/validation errors surface at this call site).
+
+## NetworkPolicyBuilder
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">defaultDeny()</span>
+
+```typescript
+defaultDeny(): this
+```
+
+Set both `defaultEgress` and `defaultIngress` to `"deny"`.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">defaultAllow()</span>
+
+```typescript
+defaultAllow(): this
+```
+
+Set both `defaultEgress` and `defaultIngress` to `"allow"`.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">defaultEgress()</span>
+
+```typescript
+defaultEgress(action: "allow" | "deny"): this
+```
+
+Per-direction override for the egress default action.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">defaultIngress()</span>
+
+```typescript
+defaultIngress(action: "allow" | "deny"): this
+```
+
+Per-direction override for the ingress default action.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">egress()</span>
+
+```typescript
+egress(configure: (rb: RuleBuilder) => RuleBuilder): this
+```
+
+Sugar for `rule()` with direction pre-set to `egress`.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">ingress()</span>
+
+```typescript
+ingress(configure: (rb: RuleBuilder) => RuleBuilder): this
+```
+
+Sugar for `rule()` with direction pre-set to `ingress`.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">any()</span>
+
+```typescript
+any(configure: (rb: RuleBuilder) => RuleBuilder): this
+```
+
+Sugar for `rule()` with direction pre-set to `any`. Rules committed inside apply in both directions.
+
+## RuleBuilder
+
+#### <span className="msb-recv" id="rb-egress">rule.</span><span className="msb-hn">egress()</span>
+
+```typescript
+egress(): this
+```
+
+Set direction to `egress` for subsequent rule-adders.
+
+#### <span className="msb-recv" id="rb-ingress">rule.</span><span className="msb-hn">ingress()</span>
+
+```typescript
+ingress(): this
+```
+
+Set direction to `ingress` for subsequent rule-adders.
+
+#### <span className="msb-recv" id="rb-any">rule.</span><span className="msb-hn">any()</span>
+
+```typescript
+any(): this
+```
+
+Set direction to `any` for subsequent rule-adders. Rules committed after this apply in both directions.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">tcp()</span>
+
+```typescript
+tcp(): this
+```
+
+Add `tcp` to the protocols set.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">udp()</span>
+
+```typescript
+udp(): this
+```
+
+Add `udp` to the protocols set.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">portRange()</span>
+
+```typescript
+portRange(lo: number, hi: number): this
+```
+
+Add an inclusive port range. `lo > hi` records an error surfaced at `build()` time.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">ports()</span>
+
+```typescript
+ports(ports: number[]): this
+```
+
+Add multiple single ports. Equivalent to calling `port()` once per element.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">allowPublic()</span>
+
+```typescript
+allowPublic(): this
+```
+
+Allow the `public` group (complement of named categories: every IP not in any other group).
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">denyPublic()</span>
+
+```typescript
+denyPublic(): this
+```
+
+Deny the `public` group.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">allowPrivate()</span>
+
+```typescript
+allowPrivate(): this
+```
+
+Allow the `private` group (RFC1918 + ULA + CGN).
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">denyPrivate()</span>
+
+```typescript
+denyPrivate(): this
+```
+
+Deny the `private` group.
+
+## RuleDestinationBuilder
+
+#### <span className="msb-recv" id="rd-cidr">destination.</span><span className="msb-hn">cidr()</span>
+
+```typescript
+cidr(cidr: string): this
+```
+
+Commit with `Destination::Cidr`.
+
+#### <span className="msb-recv" id="rd-domain">destination.</span><span className="msb-hn">domain()</span>
+
+```typescript
+domain(domain: string): this
+```
+
+Commit with `Destination::Domain`.
+
+#### <span className="msb-recv" id="rd-domainsuffix">destination.</span><span className="msb-hn">domainSuffix()</span>
+
+```typescript
+domainSuffix(suffix: string): this
+```
+
+Commit with `Destination::DomainSuffix`.
+
+#### <span className="msb-recv" id="rd-group">destination.</span><span className="msb-hn">group()</span>
+
+```typescript
+group(group: string): this
+```
+
+Commit with `Destination::Group`. `group` is a `DestinationGroup` string.
+
+#### <span className="msb-recv" id="rd-any">destination.</span><span className="msb-hn">any()</span>
+
+```typescript
+any(): this
+```
+
+Commit with `Destination::Any`.

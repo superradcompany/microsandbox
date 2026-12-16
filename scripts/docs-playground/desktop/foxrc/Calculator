@@ -1,0 +1,19 @@
+[SETTINGS]
+x=216
+y=145
+w=546
+h=354
+digitcolor=#ffffff
+hexdigitcolor=#e5e5f4
+operatorcolor=#cab8fd
+functioncolor=#dedcf1
+memorycolor=#d0def8
+inversecolor=#b7ebdf
+hypercolor=#b7ebdf
+clearcolor=#ffdbc8
+clearallcolor=#ffbcbb
+displaycolor=#23223d
+displaynumbercolor=#faf9ff
+numbasecolor=#ebeaf6
+anglemodecolor=#ebeaf6
+displayfont=Maple Mono,180

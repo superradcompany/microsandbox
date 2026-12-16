@@ -1,0 +1,200 @@
+.msb-start {
+  --line: #dfdfe5;
+  --dots: #e3e3e9;
+  --copy: #464552;
+  --violet: #7043ae;
+  --blue: #1464a7;
+  --orange: #a44416;
+  --pink: #ae3166;
+  color: #1c1a22;
+  container-type: inline-size;
+  width: min(76rem, 92%);
+  /* Mintlify's anchor offset leaves room for the navbar and a little breathing
+     space below the picker. Short screens can scroll the full page. */
+  min-height: calc(100svh - var(--scroll-mt, 152px));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  margin-inline: auto;
+  padding-block: 2rem;
+  font-size: 1rem;
+  line-height: 1.55;
+}
+.dark .msb-start {
+  --line: #34343c;
+  --dots: #323239;
+  --copy: #c5c4ce;
+  --violet: #c692ff;
+  --blue: #86c4ff;
+  --orange: #ffb773;
+  --pink: #ff97c4;
+  color: #f6f5f8;
+}
+.msb-start h1 {
+  margin: 0 0 clamp(1.75rem, 6vh, 4rem);
+  color: inherit;
+  font-size: clamp(1.85rem, 4cqw, 2.65rem);
+  line-height: 1.15;
+  font-weight: 650;
+  letter-spacing: -.04em;
+  text-wrap: balance;
+  text-align: center;
+}
+.msb-start a {
+  color: inherit;
+  text-decoration: none;
+  border-bottom: 0;
+}
+.msb-start a:focus-visible {
+  outline: 2px solid var(--accent, var(--violet));
+  outline-offset: 3px;
+}
+.msb-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-block: 1px solid var(--line);
+}
+.msb-vm { --accent: var(--violet); --scene: url('/images/start/vm.svg'); }
+.msb-mobile { --accent: var(--pink); --scene: url('/images/start/mobile.svg'); }
+.msb-browser { --accent: var(--orange); --scene: url('/images/start/web.svg'); }
+.msb-cloud { --accent: var(--blue); --scene: url('/images/start/cloud.svg'); }
+.msb-choice {
+  display: flex;
+  flex-direction: column;
+}
+.msb-choice:nth-child(even) { border-left: 1px solid var(--line); }
+.msb-choice:nth-child(n + 3) { border-top: 1px solid var(--line); }
+.msb-scene {
+  display: block;
+  height: clamp(6.5rem, 13cqw, 8.5rem);
+  background: var(--scene) center / auto 94% no-repeat,
+              radial-gradient(var(--dots) .85px, transparent 1px) center / 11px 11px;
+  mask-image: linear-gradient(black 86%, transparent);
+}
+.msb-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  text-align: center;
+  padding: .6rem clamp(1rem, 2.75cqw, 1.65rem) 1.35rem;
+}
+.msb-copy .msb-choice-title {
+  font-size: 1.25rem;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: -.025em;
+}
+.msb-copy > span:not(.msb-choice-title) {
+  margin: .35rem 0 .75rem;
+  font-size: .94rem;
+  color: var(--copy);
+  text-wrap: balance;
+}
+.msb-links {
+  display: flex;
+  justify-content: center;
+  gap: .25rem 1.25rem;
+  flex-wrap: wrap;
+  margin-top: auto;
+}
+.msb-start b, .msb-start .msb-links a {
+  font-size: .94rem;
+  font-weight: 550;
+  color: var(--accent);
+  margin-top: auto;
+  white-space: nowrap;
+}
+.msb-start b span, .msb-links a span { margin-left: .2rem; }
+.msb-start a:hover b, .msb-links a:hover {
+  text-decoration: underline;
+  text-underline-offset: .25rem;
+}
+@container (min-width: 68rem) {
+  .msb-choices { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .msb-choice + .msb-choice { border: 0; border-left: 1px solid var(--line); }
+  .msb-copy { padding: .75rem 1.35rem 1.65rem; }
+  .msb-links { column-gap: 1rem; }
+  .msb-scene { height: 10rem; }
+}
+@container (max-width: 580px) {
+  .msb-scene { height: clamp(5rem, 24cqw, 7rem); }
+  .msb-copy { padding: .5rem .65rem 1rem; }
+  .msb-copy > span:not(.msb-choice-title) { font-size: .9rem; margin: .35rem 0 .55rem; }
+  .msb-copy .msb-choice-title { font-size: 1.1rem; }
+  .msb-links { column-gap: .8rem; }
+  .msb-start b, .msb-start .msb-links a { font-size: .875rem; }
+}
+@container (max-width: 21rem) {
+  .msb-choices { grid-template-columns: 1fr; }
+  .msb-choice + .msb-choice { border-left: 0; border-top: 1px solid var(--line); }
+}
+
+/* Keep the invitation a single link at every width. The picker owns download sizes. */
+#content a.msb-invite {
+  --prompt: #7241b6;
+  --tint: #8851c906;
+  --edge: #8851c931;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  position: relative;
+  align-items: center;
+  gap: .75rem;
+  width: min(100%, 26rem);
+  margin: 2rem auto;
+  padding: .85rem 1rem;
+  overflow: hidden;
+  background: var(--tint);
+  border: 1px solid var(--edge);
+  border-radius: .625rem;
+  text-decoration: none;
+  color: inherit;
+}
+#content a.msb-invite::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 0 3.2rem 0 auto;
+  width: min(26%, 10rem);
+  background: radial-gradient(var(--edge) 1px, transparent 1px) center / 8px 8px;
+  mask-image: linear-gradient(to right, transparent, black 75%, transparent);
+}
+#content .msb-invite span { color: inherit; font-size: .96rem; font-weight: 550; line-height: 1.5; }
+#content .msb-invite svg { color: var(--prompt); margin: 0; }
+.dark #content a.msb-invite { --prompt: #c49aff; --tint: #c49aff08; --edge: #c49aff36; }
+#content a.msb-invite:is(:hover,:focus-visible) { border-color: var(--prompt); color: var(--prompt); }
+@container (max-width: 430px) {
+  #content a.msb-invite { padding: .75rem; gap: .55rem; }
+  #content a.msb-invite::before { display: none; }
+  #content .msb-invite span { font-size: .9rem; }
+}
+
+/* Mintlify routes / to its first visible tab. Keep the introduction registered
+   there and use the wordmark as its only link in the desktop navigation. */
+#navbar .nav-tabs-item[href="/getting-started/introduction"] { display: none; }
+
+/* Custom pages have no article hierarchy. Keep the navigation drawer accessible
+   on phones without repeating the page title in a breadcrumb. */
+body:has(.msb-start, #msb-playground) #navbar button:has(use[href$="-Menu"]) > div + div {
+  display: none;
+}
+body:has(.msb-start, #msb-playground) #navbar button:has(use[href$="-Menu"]) .sr-only {
+  position: static;
+  width: auto;
+  height: auto;
+  margin: 0;
+  clip: auto;
+  clip-path: none;
+}
+body:has(.msb-start, #msb-playground) #navbar button:has(use[href$="-Menu"]) > div:first-child {
+  display: flex;
+  align-items: center;
+  flex-direction: row-reverse;
+  gap: .75rem;
+  font-size: .875rem;
+}
+#content .msb-start a.msb-invite { margin-bottom: 0; text-align: center; }
+@media (max-width: 640px) {
+  .msb-start { padding-block: 1.5rem 1rem; }
+  .msb-start h1 { margin-bottom: 1.5rem; }
+  #content .msb-start a.msb-invite { margin-top: 1rem; }
+}

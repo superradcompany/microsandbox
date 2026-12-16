@@ -1,0 +1,81 @@
+---
+title: "Filesystem"
+sidebarTitle: "Filesystem"
+description: "Use sb.fs() to read and write files inside Linux."
+---
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fs()</span>
+
+```typescript
+fs(): SandboxFsOps
+```
+
+Paths refer to the guest filesystem. By default the writable layer lives in memory.
+
+## SandboxFsOps (`sb.fs()`)
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span> / <span className="msb-hn">writeStream()</span>
+
+```typescript
+write(path: string, data: Uint8Array | string): Promise<void>
+writeStream(path: string): Promise<FsWriteSink>
+```
+
+Create or overwrite a file in the guest filesystem from bytes, a UTF-8 string, or a chunked stream.
+
+<Accordion title="Example">
+
+```typescript
+const fs = sb.fs();
+await fs.write("/tmp/hello.txt", "Hello from the browser!\n");
+```
+
+</Accordion>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span> / <span className="msb-hn">readToString()</span> / <span className="msb-hn">readStream()</span>
+
+```typescript
+read(path: string): Promise<Uint8Array>
+readToString(path: string): Promise<string>
+readStream(path: string): Promise<FsReadStream>
+```
+
+Read a guest file into memory or stream it in chunks.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span> / <span className="msb-hn">stat()</span> / <span className="msb-hn">exists()</span>
+
+```typescript
+list(path: string): Promise<FsEntry[]>
+stat(path: string): Promise<FsMetadata>
+exists(path: string): Promise<boolean>
+```
+
+Inspect guest directories and file metadata (`kind`, `size`, `mode`, `readonly`, `modified`, `created`).
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span> / <span className="msb-hn">remove()</span> / <span className="msb-hn">removeDir()</span> / <span className="msb-hn">copy()</span> / <span className="msb-hn">rename()</span>
+
+```typescript
+mkdir(path: string): Promise<void>
+remove(path: string): Promise<void>
+removeDir(path: string): Promise<void>
+copy(src: string, dst: string): Promise<void>
+rename(src: string, dst: string): Promise<void>
+```
+
+Manage guest directories and files directly without shelling out.
+
+## Read back a file
+
+<Accordion title="Example">
+
+```typescript
+const fs = sb.fs();
+await fs.write("/tmp/status", "ready");
+console.log(await fs.readToString("/tmp/status"));
+```
+
+</Accordion>
+
+See [Files and images](/web/files) to run the complete example.

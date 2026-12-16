@@ -1,0 +1,17 @@
+---
+title: Manage a Cloud organization
+sidebarTitle: Cloud access
+description: Give people and workloads separate credentials so you can trace activity back to its source.
+---
+
+## Invite your team
+
+An owner or admin can [invite teammates](/cloud/team-access#invite-teammates). Give each person their own account. Use the Member role for people who work with sandboxes. Reserve Admin for people who manage access and organization settings.
+
+## Identify your workloads
+
+Create a separate organization API key for each workload that needs independent access. Record the key ID and the service that uses it. Keep the key value in your deployment’s secret store.
+
+## Verify access
+
+Ask a teammate to start a test sandbox and run a command. As an owner or admin, [open the audit log](/cloud/audit-logs#view-the-audit-log) and look for that sandbox. Check the actor and timestamp. Repeat the test with a workload and match the recorded key ID to the service.

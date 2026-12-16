@@ -1,0 +1,25 @@
+---
+title: "Disk snapshots"
+sidebarTitle: "Disk snapshots"
+description: "Look up a saved disk in your organization with the TypeScript SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your TypeScript application. [Capture the disk](/cloud/snapshots) from a stopped persistent sandbox. Wait for the operation to succeed. Use the resulting ID for an exact lookup.
+
+## Checkpoint
+
+#### <span className="msb-recv">Checkpoint.</span><span className="msb-hn">get()</span>
+
+```typescript
+static get(nameOrDigest: string): Promise<Checkpoint>
+```
+
+Look up the saved disk by name or digest.
+
+#### <span className="msb-recv">Checkpoint.</span><span className="msb-hn">list()</span>
+
+```typescript
+static list(): Promise<Checkpoint[]>
+```
+
+List the disk snapshots in your organization.

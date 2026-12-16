@@ -1,0 +1,13 @@
+---
+title: "v0.8.0"
+sidebarTitle: "v0.8.0"
+description: "SDK connections and command defaults on Cloud."
+---
+
+## SDK connections
+
+A [remote context](/cloud/connect) keeps an endpoint and credentials together. Lookups return resources that retain the connection you used to find them. See [the v0.8 migration guide](/cloud/migrations/v0.8) before upgrading.
+
+## Command execution
+
+Cloud uses the sandbox’s working directory, shell, and default command. Check that the configured working directory exists in the guest when a command fails to start.

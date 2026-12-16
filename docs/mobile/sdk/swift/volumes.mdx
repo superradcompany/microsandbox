@@ -1,0 +1,44 @@
+---
+title: "Volumes"
+description: "Keep files across sandbox sessions in iOS."
+---
+
+## Mounting volumes on a sandbox
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">volume()</span>
+
+```swift
+public func volume(_ guestPath: String, _ configure: (MountBuilder) -> MountBuilder) -> SandboxBuilder
+```
+
+Mount a folder under your app's `shareRootDirectory` (`.bind(_:)`, optionally `.readonly()` / `.noexec()`), a named volume (`.named(_:)`), or temporary memory storage (`.tmpfs().size(_:)`).
+
+<Accordion title="Example">
+
+```swift
+let sb = try await Sandbox.builder("app")
+    .image("alpine")
+    .volume("/workspace") { $0.bind("workspace") }
+    .volume("/readonly") { $0.bind("assets").readonly() }
+    .volume("/tmp/scratch") { $0.tmpfs().size(64.mib) }
+    .create()
+```
+
+</Accordion>
+
+<Note>
+Bind mount paths resolve inside your configured `WKWebViewEngineConfiguration.shareRootDirectory`. Path traversal and symlink escapes outside that directory are blocked automatically, and read-only shares reject writes, directory creation, and deletions.
+</Note>
+
+## Named volumes
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">remove()</span>
+
+```swift
+public static func builder(_ name: String) -> VolumeBuilder
+public static func list() async throws -> [Volume]
+public static func get(_ name: String) async throws -> Volume
+public static func remove(_ name: String) async throws
+```
+
+Create and manage named volumes across sandboxes in the active engine.

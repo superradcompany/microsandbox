@@ -1,0 +1,17 @@
+---
+title: Run on your own infrastructure
+sidebarTitle: Your infrastructure
+description: Test a representative workload on the hosts you plan to use.
+---
+
+## Check the host
+
+Run the [native VM quickstart](/desktop/native/quickstart) on a test host with hardware virtualization. If the host can’t expose a hypervisor, evaluate the [Wasm VM preview](/desktop/wasm/quickstart) on the same host.
+
+## Measure one workload
+
+Use the image and commands you plan to run in production. Measure startup time with an empty image cache and again with a warm cache. Record peak memory and disk use. Check that the sandbox can reach the services it needs and that the output you want to keep survives shutdown.
+
+## Plan for concurrent runs
+
+Repeat the test with the number of simultaneous sandboxes you expect per host. Decide who handles image updates, capacity, and cleanup after failed jobs. To [discuss your deployment](/enterprise/contact), include the host OS and architecture, workload duration, expected concurrency, and network requirements.

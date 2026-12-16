@@ -1,0 +1,84 @@
+---
+title: "Execution"
+description: "Run commands, stream output and manage background jobs in iOS."
+---
+
+Start with the `sb` returned by [creating a sandbox](/mobile/sdk/swift/sandbox).
+
+## Buffered execution
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span> / <span className="msb-hn">execWith()</span> / <span className="msb-hn">shell()</span>
+
+```swift
+public func exec(_ cmd: String, args: [String] = []) async throws -> ExecOutput
+public func execWith(_ cmd: String, _ configure: (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecOutput
+public func shell(_ script: String) async throws -> ExecOutput
+```
+
+Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutData`, `stderrData`).
+
+<Accordion title="Example">
+
+```swift
+let out = try await sb.execWith("sh") {
+    $0.args(["-c", "echo $MSG"])
+        .cwd("/tmp")
+        .env("MSG", "hello")
+        .timeoutMilliseconds(5_000)
+}
+print(out.stdout())
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span>
+
+```swift
+public func execDefault() async throws -> ExecOutput
+public func execDefaultWith(_ configure: (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecOutput
+public func execDefaultStream() async throws -> ExecHandle
+```
+
+Run the sandbox's configured `entrypoint` + `cmd`.
+
+## Streaming and PTY
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span>
+
+```swift
+public func execStream(_ cmd: String, args: [String] = []) async throws -> ExecHandle
+public func execStreamWith(_ cmd: String, _ configure: (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecHandle
+```
+
+Iterate over `ExecEvent` values (`started`, `stdout`, `stderr`, `exited`) using Swift `for try await`. Use `handle.takeStdin()` to write stdin data, `handle.resize(rows:cols:)` for PTY sessions, `handle.signal(_:)` / `handle.kill()`, and `handle.wait()`.
+
+<Accordion title="Example">
+
+```swift
+let stream = try await sb.execStreamWith("sh") {
+    $0.tty(true).ttySize(rows: 24, cols: 80)
+}
+if let stdin = await stream.takeStdin() {
+    try await stdin.write("uname -a\nexit\n")
+}
+for try await event in stream.events {
+    if case let .stdout(data) = event, let text = String(data: data, encoding: .utf8) {
+        print(text, terminator: "")
+    }
+}
+```
+
+</Accordion>
+
+## Background jobs
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span> / <span className="msb-hn">getJob()</span> / <span className="msb-hn">listJobsWith()</span>
+
+```swift
+public func execDetached(_ cmd: String, args: [String] = []) async throws -> Job
+public func execDetachedWith(_ cmd: String, _ configure: (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> Job
+public func getJob(_ id: String) async throws -> Job
+public func listJobsWith(_ configure: (JobListBuilder) -> JobListBuilder) async throws -> JobPage
+```
+
+Manage detached processes with `job.inspect()`, `job.wait()`, `job.logs()`, `job.signal(_:)`, and `job.kill()`.

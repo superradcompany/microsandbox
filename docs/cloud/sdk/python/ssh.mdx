@@ -1,0 +1,85 @@
+---
+title: "SSH"
+sidebarTitle: "SSH"
+description: "Open a native SSH session through the sandbox connection with the Python SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Python application. Use a running sandbox. Closing a session leaves the sandbox available for another connection. See [opening a shell](/cloud/sandboxes/ssh).
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ssh()</span>
+
+```python
+def ssh() -> SandboxSshOps
+```
+
+Return the SSH namespace for this sandbox. The namespace holds the SSH client and server helpers; nothing connects until you call `open_client()` or `prepare_server()`. This method is synchronous; the helpers it returns are async.
+
+## SshClient
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">exec()</span>
+
+```python
+async def exec(command: str, *, tty: bool = False) -> SshOutput
+```
+
+Run an SSH exec request and collect stdout, stderr, and the exit status. The command runs through the sandbox's configured shell. When `tty=True` a PTY is allocated and stderr is folded into stdout.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">sftp()</span>
+
+```python
+async def sftp() -> SftpClient
+```
+
+Open an SFTP client session over this SSH connection. Requests the `sftp` subsystem and returns a high-level session for reading, writing, and listing files inside the guest.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">close()</span>
+
+```python
+async def close() -> None
+```
+
+Close this native SSH client session. Sends a disconnect and aborts the internal server task.
+
+## SftpClient
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">read()</span>
+
+```python
+read(path)
+```
+
+Read a file into memory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">write()</span>
+
+```python
+write(path, data)
+```
+
+Write a file, creating or truncating it.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">mkdir()</span>
+
+```python
+mkdir(path)
+```
+
+Create a directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">rename()</span>
+
+```python
+rename(old_path, new_path)
+```
+
+Rename a file or directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">close()</span>
+
+```python
+close()
+```
+
+Close the SFTP session.

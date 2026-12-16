@@ -1,0 +1,112 @@
+---
+title: "Volumes"
+sidebarTitle: "Volumes"
+description: "Create and reuse a directory in your organization with the Ruby SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Ruby application. [Create the volume](/cloud/sandboxes/volumes) before mounting it. Specify any quota in whole GiB. Use the organization’s default volume for host paths.
+
+## Volume
+
+#### <span className="msb-recv">Microsandbox::Volume.</span><span className="msb-hn">builder()</span>
+
+```ruby
+Microsandbox::Volume.builder(name) # => VolumeBuilder
+```
+
+Configure a named volume.
+
+#### <span className="msb-recv">Microsandbox::Volume.</span><span className="msb-hn">get()</span>
+
+```ruby
+Microsandbox::Volume.get(name) # => Volume
+```
+
+Look up a named volume.
+
+#### <span className="msb-recv">Microsandbox::Volume.</span><span className="msb-hn">list()</span>
+
+```ruby
+Microsandbox::Volume.list # => Array<Volume>
+```
+
+#### <span className="msb-recv">Microsandbox::Volume.</span><span className="msb-hn">remove()</span>
+
+```ruby
+Microsandbox::Volume.remove(name) # => nil
+```
+
+Remove a named volume.
+
+## VolumeBuilder
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">directory()</span>
+
+```ruby
+builder.directory # => VolumeBuilder
+```
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">quota()</span>
+
+```ruby
+builder.quota(mib) # => VolumeBuilder
+```
+
+Set quota in MiB.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">label()</span>
+
+```ruby
+builder.label(key, value) # => VolumeBuilder
+```
+
+Add a string label.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span>
+
+```ruby
+builder.create # => Volume
+```
+
+Create the volume; consumes the builder.
+
+## Volume instance
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">id</span>
+
+```ruby
+volume.id # => String
+```
+
+An opaque identity for this connection. Reading it does not contact the backend; a replacement with the same name has a different identity.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">name</span>
+
+```ruby
+volume.name # => String
+```
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info</span>
+
+```ruby
+info = volume.info
+puts info.fetch("quota_mib")
+puts info.fetch("used_bytes")
+puts info.fetch("labels")
+```
+
+Fetch the current quota, usage, capacity, labels, and metadata from the backend. The method performs a fresh lookup on each call; unknown usage is `nil` and lookup errors do not return captured data. Reuse this returned hash when several values should come from the same lookup.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">created_at</span>
+
+```ruby
+volume.created_at # => String | nil
+```
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">destroy()</span>
+
+```ruby
+volume.destroy # => nil
+```
+
+Delete this volume using its identity and connection. A same-name replacement is left untouched.

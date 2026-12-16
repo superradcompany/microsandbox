@@ -1,0 +1,47 @@
+---
+title: "Sandbox"
+description: "Create and manage a sandbox with Kotlin on Microsandbox Cloud."
+---
+
+[Set up access to Cloud](/cloud/connect) and set `MSB_API_KEY` in the process that runs this code. `RemoteContext.fromEnv()` reads the key and the optional `MSB_API_URL`. Use `RemoteContext.fromProfile("work")` for a saved profile. Call suspending methods from a coroutine. Close the context when you finish using it.
+
+```kotlin
+import dev.microsandbox.*
+
+val remote = RemoteContext.fromEnv()
+val sb = remote.sandbox("workspace")
+    .image("alpine")
+    .create()
+```
+
+## RemoteContext
+
+```kotlin
+class RemoteContext(apiKey: String, url: String? = null, requestTimeoutMs: Long? = null) : AutoCloseable
+RemoteContext.fromEnv(): RemoteContext
+RemoteContext.fromProfile(name: String): RemoteContext
+```
+
+## Manage the sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
+
+```kotlin
+suspend fun info(): SandboxInfo
+suspend fun status(): SandboxStatus
+fun config(): SandboxConfig
+suspend fun metrics(): SandboxMetrics
+suspend fun logs(options: LogReadOptions = LogReadOptions()): List<LogEntry>
+```
+
+Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
+
+```kotlin
+suspend fun stop(timeoutMs: Long? = null)
+suspend fun restart(): Sandbox
+suspend fun destroy()
+```
+
+Gracefully stop, cleanly restart, or permanently destroy the sandbox.

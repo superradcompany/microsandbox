@@ -1,81 +1,76 @@
 ---
-title: Managed cloud
-sidebarTitle: Overview
-description: Run your local sandbox workflows on our managed infrastructure
-keywords: ["managed cloud", "hosted sandboxes", "cloud API keys"]
-icon: "cloud"
+title: Microsandbox Cloud
+sidebarTitle: Cloud overview
+description: Run Linux sandboxes on managed hosts and share them with your team.
 ---
 
-Run agents and workloads locally for as long as you want. When you need more compute, our managed cloud is one CLI command or one SDK context change away. Keep the same sandbox code, switch back whenever you want, and let us manage the cloud infrastructure.
-
-<Note>
-Our managed cloud is in private beta. [Request access](https://dashboard.microsandbox.dev/signup).
-</Note>
-
 <span id="what-you-can-do" />
+<span id="what-you-get" />
+<span id="get-started" />
+<span id="run-a-cloud-sandbox" />
 
-## What you get
-
-<CardGroup cols={2}>
-  <Card title="Sandbox lifecycle" icon="box">
-    Create, inspect, list, reconnect, start, stop, and remove sandboxes.
-  </Card>
-  <Card title="Commands and files" icon="terminal">
-    Run commands, stream output, open a terminal, and move files in or out.
-  </Card>
-  <Card title="Persistent storage" icon="hard-drive">
-    Create managed volumes and access their files without starting a sandbox.
-  </Card>
-  <Card title="Network controls" icon="shield-halved">
-    Control outbound connections and limit which hosts receive secrets.
-  </Card>
-</CardGroup>
+To [run your first command](/cloud/quickstart), you need an organization API key and either the CLI or an SDK. Your machine sends the command to Cloud and receives the output.
 
 <span id="pricing" />
+<span id="plan-your-workload" />
+<span id="create-a-named-sandbox" />
+
+## What happens when a sandbox stops?
+
+A temporary sandbox disappears when it stops. [Copy any files you need](/cloud/files) before then. On the Free plan, sandboxes are temporary and can run for up to an hour each.
+
+A [persistent sandbox](/cloud/commands#keep-a-named-sandbox) keeps its disk when you stop it. You can restart it later or [save a disk snapshot](/cloud/snapshots). Check [pricing](/cloud/pricing) for compute and storage costs.
 
 <span id="start-locally-switch-when-you-need-to" />
 <span id="switch-connections" />
 <span id="keep-the-same-sandbox-code" />
 <span id="use-the-same-cli-commands" />
-
-<span id="get-started" />
-
-Use [Services](/sandboxes/services) to give a cloud sandbox port a public HTTPS URL.
+<span id="connect-remotely" />
+<span id="switch-to-cloud" />
+<span id="sdk-contexts" />
+<span id="choose-at-startup" />
+<span id="switch-back" />
+<span id="start-locally" />
+<span id="connect-from-an-sdk" />
+<span id="connect-the-cli" />
+<span id="cli-environment" />
 
 ## Connect
 
-Follow [Connect](/cloud/connect) to set up your CLI or SDK and switch between local and cloud execution. You do not need a local runtime or hardware virtualization to use our managed cloud.
+Use `--remote` for a single command. To make Cloud the default for your terminal or application, [set the backend](/cloud/connect#switch-to-cloud).
 
-The Free plan runs ephemeral sandboxes for up to one hour each and removes them when they stop. Set `ephemeral` at creation as shown in the [quickstart](/getting-started/quickstart), or use `msb run` without `--name`.
+<span id="profiles" />
+<span id="save-a-connection" />
+<span id="view-and-switch" />
+<span id="load-a-profile-in-code" />
+<span id="more-options" />
+<span id="another-endpoint" />
+<span id="remote-endpoints" />
+<span id="compute-type" />
+<span id="deriving-a-remote-context" />
+<span id="cli-profiles" />
+<span id="precedence" />
+<span id="explicit-cli-selection" />
+<span id="check-your-connection" />
+<span id="resource-selectors" />
+<span id="agent-connection-timeouts" />
+
+If you use more than one organization, [save a profile](/cloud/connect#save-a-connection) for each one. You can [check your connection](/cloud/connect#check-your-connection) before starting a sandbox.
 
 <span id="compatibility" />
-
 <span id="local-and-cloud" />
-
 <span id="cloud-limitations" />
 
-See [limitations](/cloud/limitations) before moving an existing workload.
+Moving an existing workload to Cloud? [Check the limits](/cloud/limitations) on features such as networking, mounts, and snapshots.
 
+<span id="publish-and-manage" />
 <span id="rest-api" />
 <span id="account-and-policy" />
 <span id="your-account" />
 
 ## Next steps
 
-<CardGroup cols={2}>
-  <Card title="Connect" icon="cloud-arrow-up" href="/cloud/connect">
-    Connect from your CLI or SDK.
-  </Card>
-
-  <Card title="Pricing" icon="microchip" href="/cloud/pricing">
-    Choose your compute type and estimate costs.
-  </Card>
-
-  <Card title="API reference" icon="brackets-curly" href="/api-reference/overview">
-    Manage cloud resources over HTTPS.
-  </Card>
-
-  <Card title="Dashboard" icon="gauge" href="https://dashboard.microsandbox.dev">
-    Manage sandboxes, API keys, and usage.
-  </Card>
-</CardGroup>
+- [Give a port a public HTTPS URL](/cloud/sandboxes/services) so someone else can try your app.
+- [Check metrics and logs](/cloud/monitoring) when a sandbox is slow or a command fails.
+- [Invite a teammate](/cloud/team-access) or [review account activity](/cloud/audit-logs).
+- [Use the REST API](/cloud/api-reference/overview) to manage sandboxes and track usage from your application.

@@ -1,0 +1,78 @@
+<?xml version="1.0"?>
+<JWM>
+  <IconPath>/usr/share/msb</IconPath>
+  <RootMenu onroot="123" height="32">
+    <Program icon="files.svg" label="Files">PathFinder /root</Program>
+    <Program icon="terminal.svg" label="Terminal">terminal</Program>
+    <Program icon="editor.svg" label="Text editor">adie /root/hello.txt</Program>
+    <Separator/>
+    <Program icon="calculator.svg" label="Calculator">calculator</Program>
+    <Program icon="clock.svg" label="Clock">xclock</Program>
+    <Program icon="eyes.svg" label="Eyes">xeyes</Program>
+  </RootMenu>
+
+  <!-- Keep running windows in the top panel. The dock always starts a new instance. -->
+  <Tray x="0" y="0" height="32">
+    <Spacer width="12"/>
+    <TrayButton icon="mark.svg" popup="Open applications">root:1</TrayButton>
+    <Spacer width="12"/>
+    <TaskList maxwidth="158"/>
+    <Clock format=" %a %d %b   %H:%M UTC "><Button mask="1">exec:xclock</Button></Clock>
+    <Spacer width="10"/>
+    <TrayButton icon="desktop.svg" popup="Show desktop">showdesktop</TrayButton>
+    <Spacer width="10"/>
+  </Tray>
+  <Tray halign="center" y="-15" height="60">
+    <Spacer width="6"/>
+    <TrayButton icon="files.svg" popup="Files">exec:PathFinder /root</TrayButton>
+    <TrayButton icon="terminal.svg" popup="Terminal">exec:terminal</TrayButton>
+    <TrayButton icon="editor.svg" popup="Text editor">exec:adie /root/hello.txt</TrayButton>
+    <TrayButton icon="calculator.svg" popup="Calculator">exec:calculator</TrayButton>
+    <TrayButton icon="clock.svg" popup="Clock">exec:xclock</TrayButton>
+    <TrayButton icon="eyes.svg" popup="Eyes">exec:xeyes</TrayButton>
+    <Spacer width="6"/>
+  </Tray>
+
+  <Group><Class>XTerm</Class><Option>icon:terminal.svg</Option></Group>
+  <Group><Name>PathFinder</Name><Option>icon:files.svg</Option></Group>
+  <Group><Name>Adie</Name><Option>icon:editor.svg</Option></Group>
+  <Group><Name>Calculator</Name><Option>icon:calculator.svg</Option></Group>
+  <Group><Class>XClock</Class><Option>icon:clock.svg</Option></Group>
+  <Group><Class>XEyes</Class><Option>icon:eyes.svg</Option></Group>
+  <!-- JWM handles hit testing and keeps the window menu on the right. -->
+  <TitleButtonOrder>ximtw</TitleButtonOrder>
+  <ButtonClose>inactive.svg</ButtonClose>
+  <ButtonCloseFocus>close.svg</ButtonCloseFocus>
+  <ButtonMin>inactive.svg</ButtonMin>
+  <ButtonMinFocus>minimize.svg</ButtonMinFocus>
+  <ButtonMax>inactive.svg</ButtonMax>
+  <ButtonMaxFocus>maximize.svg</ButtonMaxFocus>
+  <ButtonMaxActive>inactive.svg</ButtonMaxActive>
+  <ButtonMaxActiveFocus>maximize.svg</ButtonMaxActiveFocus>
+  <WindowStyle decorations="flat">
+    <Font align="center">DejaVu Sans-10:bold</Font><Width>2</Width><Height>26</Height><Corner>5</Corner>
+    <Foreground>#bdb8d4</Foreground><Background>#24233b</Background><Outline>#393451</Outline>
+    <Active><Foreground>#faf8ff</Foreground><Background>#2a2843</Background><Outline>#877aa6</Outline></Active>
+  </WindowStyle>
+  <TrayStyle decorations="flat">
+    <Font>DejaVu Sans-10</Font>
+    <Background>#333147</Background><Foreground>#f6f1ff</Foreground><Outline>#333147</Outline>
+    <Active><Background>#514f69</Background><Foreground>#ffffff</Foreground><Outline>#514f69</Outline></Active>
+  </TrayStyle>
+  <MenuStyle decorations="flat">
+    <Font>DejaVu Sans-10</Font>
+    <Foreground>#f6f1ff</Foreground><Background>#23223d</Background>
+    <Active><Foreground>#ffffff</Foreground><Background>#6041a1</Background></Active>
+  </MenuStyle>
+  <Desktops width="1" height="1">
+    <Background type="image">/tmp/background.svg</Background>
+  </Desktops>
+  <FocusModel>click</FocusModel>
+  <MoveMode>opaque</MoveMode>
+  <ResizeMode>opaque</ResizeMode>
+  <Key mask="A" key="Tab">next</Key>
+  <Key mask="A" key="F4">close</Key>
+  <Key mask="CA" key="t">exec:terminal</Key>
+  <StartupCommand>round-dock</StartupCommand>
+  <StartupCommand>terminal -geometry 54x14+56+82 -e sh /usr/share/msb/welcome</StartupCommand>
+</JWM>

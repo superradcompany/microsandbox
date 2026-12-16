@@ -1,0 +1,17 @@
+---
+title: "Troubleshoot Cloud"
+sidebarTitle: "Troubleshooting"
+description: "Check which organization received your request and what happened to the sandbox."
+---
+
+## The API rejects my key
+
+Check `msb context`, then run `msb ls --remote` in the shell where you [set the key](/cloud/quickstart#set-your-api-key). A key belongs to one organization. Check that it’s active in the dashboard and that `MSB_API_URL` points to the intended endpoint.
+
+## The sandbox disappeared
+
+A temporary sandbox is removed when it stops. For a workspace you can reopen, [create a persistent sandbox](/cloud/commands#keep-a-named-sandbox) and check that your plan includes persistent storage.
+
+## A request timed out
+
+Check the sandbox status before you retry. A stop request can finish after your client stops waiting. For a Service change, run `msb service inspect` with its slug. For a snapshot, [check the operation ID](/cloud/snapshots#check-the-result).

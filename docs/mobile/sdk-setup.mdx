@@ -1,0 +1,207 @@
+---
+title: "Run Linux from your app"
+sidebarTitle: "SDK setup"
+description: "Start a sandbox from Swift, Kotlin or Flutter. The kernel and filesystem run on the device."
+---
+
+<Tabs>
+  <Tab title="iOS">
+
+Use the `Microsandbox` Swift package on iOS 16 or later.
+
+### Add the Swift package
+
+Add `Microsandbox` to your `Package.swift` or Xcode project dependencies:
+
+```swift Package.swift
+dependencies: [
+    .package(url: "https://github.com/superradcompany/microsandbox", from: "0.8.5"),
+],
+targets: [
+    .target(
+        name: "MyApp",
+        dependencies: [
+            .product(name: "Microsandbox", package: "microsandbox"),
+        ]
+    ),
+]
+```
+
+Include the generated runtime bundle folder (`WebViewBundle`) as a folder reference in your app target's **Copy Bundle Resources**.
+
+### Run your first sandbox
+
+The Swift SDK looks for `WebViewBundle` in your app and starts the WebView when you create a sandbox.
+
+```swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("hello")
+    .image("alpine")
+    .memory(256.mib)
+    .create()
+
+defer {
+    Task { try? await sb.destroy() }
+}
+
+let output = try await sb.exec("uname", args: ["-a"])
+print(output.stdout())
+```
+
+Use [WKWebViewEngine](/mobile/sdk/swift/sandbox) if you store the bundle, shares or snapshots in a different directory.
+
+### Save files and suspend the sandbox
+
+```swift
+let sb = try await Sandbox.builder("files").image("alpine").memory(256.mib).create()
+let fs = sb.fs()
+try await fs.write("/tmp/note.txt", text: "Hello from iOS!")
+let content = try await fs.readToString("/tmp/note.txt")
+print(content)
+
+// Checkpoint to app-private storage before entering background
+try await sb.suspend(snapshotId: "primary")
+
+let resumed = try await Sandbox.builder("files")
+    .image("alpine")
+    .memory(256.mib)
+    .resume(snapshotId: "primary")
+```
+
+<Note>
+Automatic background suspend is enabled by default in `WKWebViewEngineConfiguration` (`autoSuspendOnBackground: true`) as best effort within iOS background execution limits. Explicitly calling `suspend(snapshotId:)` when entering background gives the most reliable checkpointing.
+</Note>
+
+  </Tab>
+  <Tab title="Android">
+
+Run isolated Linux sandboxes inside Android apps (API 26+) with the Microsandbox Kotlin SDK.
+
+### Add the Gradle dependency
+
+Add the Android artifact to your app module's `build.gradle.kts`:
+
+```kotlin build.gradle.kts
+dependencies {
+    implementation("dev.microsandbox:microsandbox:0.8.5")
+}
+```
+
+Package the runtime bundle folder under `src/main/assets/msb-runtime/` (or pass a custom `assetPrefix` in `AndroidWebViewEngineConfig`). Include `android.permission.INTERNET` in `AndroidManifest.xml` when sandboxes need outbound network access.
+
+### Run your first sandbox
+
+Gradle selects the Android AAR for your app.
+
+```kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("hello")
+    .image("alpine")
+    .memory(256.MiB)
+    .create()
+
+try {
+    val output = sb.exec("uname", "-a")
+    println(output.stdout())
+} finally {
+    sb.destroy()
+}
+```
+
+Use [AndroidWebViewEngine](/mobile/sdk/kotlin/sandbox) to change the asset prefix or storage directories.
+
+### Save files and suspend the sandbox
+
+```kotlin
+val sb = Sandbox.builder("files").image("alpine").memory(256.MiB).create()
+val fs = sb.fs()
+fs.write("/tmp/note.txt", "Hello from Android!")
+val content = fs.readToString("/tmp/note.txt")
+println(content)
+
+// Checkpoint to app-private storage in onStop()
+sb.suspend("primary")
+
+val resumed = Sandbox.builder("files")
+    .image("alpine")
+    .memory(256.MiB)
+    .resume("primary")
+```
+
+<Note>
+Android may reclaim background processes under memory pressure. Call `suspend(snapshotId)` in your lifecycle callback (such as `onStop`) to checkpoint active sandboxes before the process is killed.
+</Note>
+
+  </Tab>
+  <Tab title="Flutter">
+
+Use `microsandbox_flutter` with Dart 3.5 or later in the 3.x series and Flutter 3.24 or later.
+
+### Add the package
+
+```yaml pubspec.yaml
+dependencies:
+  microsandbox_flutter: ^0.8.5
+```
+
+On iOS, add `WebViewBundle` to the app target. On Android, put the bundle in `android/app/src/main/assets/msb-runtime/`.
+
+### Run your first sandbox
+
+The plugin starts the platform WebView for you.
+
+```dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('hello')
+    .image('alpine')
+    .memory(256.mib)
+    .create();
+
+try {
+  final output = await sb.exec('uname', ['-a']);
+  print(output.stdout());
+
+  final fs = sb.fs();
+  await fs.writeString('/tmp/note.txt', 'Hello from Flutter!');
+  print(await fs.readToString('/tmp/note.txt'));
+} finally {
+  await sb.destroy();
+}
+```
+
+### Stream a terminal and suspend the session
+
+Start a new sandbox for this session. The previous example closed its sandbox after the command finished.
+
+```dart
+final sb = await Sandbox.builder('terminal').image('alpine').memory(256.mib).create();
+final handle = await sb.execStreamWith(
+  'sh',
+  (e) => e.tty(true).ttySize(24, 80),
+);
+await handle.writeStdinString('echo hello-pty\nexit\n');
+await for (final ev in handle.events) {
+  if (ev.isStdout) print(ev.text ?? '');
+}
+
+// Checkpoint to app-private storage before entering background
+await sb.suspend(snapshotId: 'primary');
+
+final resumed = await Sandbox.builder('terminal')
+    .image('alpine')
+    .memory(256.mib)
+    .resume(snapshotId: 'primary');
+```
+
+Call `await MicrosandboxFlutter.configure(...)` before creating the first sandbox to change the bundle, share or snapshot directories.
+
+  </Tab>
+</Tabs>
+
+## SDK references
+
+[Swift](/mobile/sdk/swift/sandbox) · [Kotlin](/mobile/sdk/kotlin/sandbox) · [Dart](/mobile/sdk/dart/sandbox)

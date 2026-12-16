@@ -1,0 +1,32 @@
+---
+title: "Sandbox"
+description: "Create a sandbox with the Dart native client."
+---
+
+[Set up the runtime](/desktop/native/quickstart) before creating a sandbox. The Dart SDK calls the native client through `dart:ffi`. Close the context when you finish using it.
+
+```dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('workspace')
+      .image('alpine')
+      .runtime('vm')
+      .memory(256.mib)
+      .build();
+  context.client.createSandbox(config);
+  try {
+    final out = context.client.exec('workspace', 'uname', ['-s']);
+    print(out.stdout());
+  } finally {
+    context.client.destroySandbox('workspace');
+  }
+} finally {
+  context.close();
+}
+```
+
+## Manage the sandbox
+
+Use `context.client.listSandboxes()` to find names and `context.client.sandboxStatus(name)` to check a sandbox. Call `stopSandbox(name)` to stop it and `startSandbox(name)` to use it again. `destroySandbox(name)` removes it.

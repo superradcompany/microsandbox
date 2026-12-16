@@ -1,0 +1,73 @@
+---
+title: "Sandbox"
+description: "Create and manage a Linux sandbox in Flutter Web."
+---
+
+[Set up Flutter Web](/web/flutter) before creating the first sandbox.
+
+## Configure the engine
+
+#### <span className="msb-hn">Microsandbox</span> &amp; <span className="msb-hn">WebViewBridgeEngine</span>
+
+```dart
+Microsandbox.setDefaultEngine(WebViewBridgeEngine? engine)
+WebViewBridgeEngine(WebViewRpcChannel channel)
+```
+
+The Flutter plugin registers the default engine. To use a custom channel, pass `WebViewBridgeEngine(channel)` to `create` or register it with `Microsandbox.setDefaultEngine(engine)`.
+
+## Sandbox
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
+
+```dart
+static SandboxBuilder builder(String name)
+```
+
+Build a validated `SandboxConfig` using chainable setters (`image`, `cpus`, `maxCpus`, `memory`, `maxMemory`, `hostname`, `workdir`, `shell`, `env`, `label`, `script`, `volume`, `disableNetwork`, `network`), then call `.create([engine])` or `.resume({snapshotId, engine})`.
+
+<Accordion title="Example">
+
+```dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('workspace')
+    .image('alpine')
+    .cpus(1)
+    .memory(256.mib)
+    .env('APP_ENV', 'flutter')
+    .label('feature', 'runner')
+    .create();
+```
+
+</Accordion>
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">remove()</span>
+
+```dart
+static Future<SandboxPage> list([WebViewBridgeEngine? engine])
+static Future<void> remove(String name, [WebViewBridgeEngine? engine])
+```
+
+List active sandboxes or remove a sandbox by name through the default or provided engine.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">stop()</span> / <span className="msb-hn">destroy()</span>
+
+```dart
+Future<SandboxInfo> info()
+Future<SandboxMetrics> metrics()
+Future<void> stop({int? timeoutMs})
+Future<void> destroy()
+```
+
+Inspect sandbox metadata and resource metrics, stop cleanly, or destroy the sandbox.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+
+```dart
+Future<void> rotateSecret(String name, String value)
+Future<void> removeSecret(String name)
+Future<void> setSecretAllowedHosts(String name, List<String> hosts)
+```
+
+Rotate a secret's real host-side value, revoke a secret, or update its host allow-list on a running sandbox without restarting the guest.

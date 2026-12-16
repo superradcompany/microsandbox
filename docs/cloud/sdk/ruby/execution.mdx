@@ -1,0 +1,63 @@
+---
+title: "Execution"
+sidebarTitle: "Execution"
+description: "Run a program and read its output with the Ruby SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Ruby application. Pass arguments separately to the executable. Use a shell for redirection or pipelines. A nonzero exit status comes from the guest. Check standard error before retrying. [Run a command](/cloud/commands).
+
+## Sandbox
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">exec()</span>
+
+```ruby
+sandbox.exec(command, args = [], **options) # => ExecOutput
+```
+
+Run an executable and collect its output. Shell syntax is not interpreted. Ruby does not expose streaming execution handles.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">shell()</span>
+
+```ruby
+sandbox.shell(script, **options) # => ExecOutput
+```
+
+Run a script through the sandbox's configured shell. Accepts the same per-call options as `exec()`.
+
+## ExecOutput
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">stdout</span>
+
+```ruby
+output.stdout # => String
+```
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">stderr</span>
+
+```ruby
+output.stderr # => String
+```
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">stdout_bytes</span>
+
+```ruby
+output.stdout_bytes # => String
+```
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">stderr_bytes</span>
+
+```ruby
+output.stderr_bytes # => String
+```
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">exit_code</span>
+
+```ruby
+output.exit_code # => Integer
+```
+
+#### <span className="msb-recv">output.</span><span className="msb-hn">success?</span>
+
+```ruby
+output.success? # => Boolean
+```

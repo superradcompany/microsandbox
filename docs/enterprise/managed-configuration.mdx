@@ -33,10 +33,8 @@ Save the settings you want to enforce as `managed.json`:
 ```
 </CodeGroup>
 
-This example enforces **two vCPUs and 1 GiB of memory** for new local and cloud sandboxes, plus a **15-minute inactivity timeout** for SSH sessions created through the CLI or SDK, including sessions to cloud sandboxes.
-
 - **`version`** identifies the managed file format and defaults to `1` when omitted. It is independent of the user config version.
-- **`overrides`** accepts the fields in [Global config](/configuration), including registries, paths, runtime settings, and [outbound proxies](/enterprise/corporate-networking#route-sandbox-traffic).
+- **`overrides`** accepts the fields in [Global config](/desktop/native/configuration), including registries, paths, runtime settings, and [outbound proxies](/enterprise/corporate-networking#route-sandbox-traffic).
 - **Omitted settings** remain under employee control. Managed values are never written into the user's `config.json`.
 - **Unrecognized keys** are ignored with a warning listing their paths. Check warnings during rollout to catch misspelled settings.
 
@@ -52,34 +50,32 @@ This example enforces **two vCPUs and 1 GiB of memory** for new local and cloud 
   | Other maps | Merge by key; replace each supplied entry |
   | Array or tagged value | Replace the whole value |
 
-  Tagged values need their discriminator, such as `kind`, `mode`, or `protocol`. See [registry rules](/configuration#auth-resolution-order) and [backend selection](/cloud/connect#precedence) for their specific behavior.
+  Tagged values need their discriminator, such as `kind`, `mode`, or `protocol`.
 </Accordion>
 
 ## Understand policy coverage
 
-To require remote execution, add `"allowed_backends": ["remote"]` under `overrides`. Use `["local"]` for local only, or `["local", "remote"]` for both. This checks permission even when an employee explicitly chooses a backend through the SDK. To also set the default, use `active_profile` to name a configured remote profile.
+To require local execution, set `"allowed_backends": ["local"]`. This checks permission even when an employee explicitly chooses a backend through the SDK.
 
 An empty list is invalid. An omitted field inherits the user restriction; `null` clears it. `msb context list` shows prohibited profiles, while attempting to use one returns an error naming the restriction and its source.
 
-Supported CLI and SDK backends apply managed settings on the employee device. The file does not configure the cloud service or its hosted SSH gateway.
+Supported CLI and SDK backends apply managed settings on the employee device.
 
 | Setting | Applies to |
 | --- | --- |
-| Allowed backends | Construction of local and cloud CLI/SDK backends |
-| Sandbox defaults, such as CPU and memory | Local creation and outgoing cloud create requests; unsupported cloud options fail |
-| Outbound proxy | Local sandboxes; cloud creation fails while a proxy is enforced |
-| Registry settings | Host image pulls; cloud pulls use explicit or cloud-stored credentials |
+| Allowed backends | Construction of local CLI/SDK backends |
+| Sandbox defaults, such as CPU and memory | Local creation |
+| Outbound proxy | Local sandboxes |
 | Runtime and data paths | The local backend |
-| SSH inactivity timeout | New CLI/SDK SSH sessions, including connections to cloud sandboxes |
 | DNS, destination rules, guest CA trust, published ports | Per-sandbox configuration, rather than individual managed overrides |
 
-An enforced `multi-tenant` [deployment profile](/networking/overview#deployment-profiles) restricts several network settings together. Snapshot restores reject policy that conflicts with the captured root-disk layout or full-checkpoint CPU and memory geometry.
+An enforced `multi-tenant` [deployment profile](/desktop/native/networking/overview#deployment-profiles) restricts several network settings together. Snapshot restores reject policy that conflicts with the captured root-disk layout or full-checkpoint CPU and memory geometry.
 
 ### Keep credentials separate
 
 Employees can read `managed.json`. Distribute credential references rather than passwords or tokens, and provision the credentials separately. For registries, omit `auth` to preserve employee credentials, supply it to enforce an authentication configuration, or set it to `null` to require anonymous access. See the [registry example](/enterprise/corporate-networking#connect-to-private-registries).
 
-Use [`msb secret set`](/cli/secret-commands) to provision credentials in each employee's OS credential store. Remote profiles can refer to them with `keyring:dev.microsandbox.secret:<name>`; local sandbox secrets and proxy passwords use store references. Provision entries for the employee account that runs microsandbox, not the device manager's administrator account.
+Use [`msb secret set`](/desktop/native/cli/secret-commands) to provision credentials in each employee's OS credential store. Provision entries for the employee account that runs microsandbox, not the device manager's administrator account.
 
 ## Protect the policy file
 
@@ -107,7 +103,6 @@ On macOS and Linux, backend construction fails if the file or its immediate pare
 <Note>
   Deploy CLI and SDK versions that support `allowed_backends` before relying on it. Older versions ignore this field, and saving user config with an older version can remove it. Managed policy is never saved by user-config commands. Local administrators can remove policy or replace the runtime.
 </Note>
-
 
 ## Next step
 

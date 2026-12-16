@@ -1,0 +1,61 @@
+---
+title: "SSH"
+sidebarTitle: "SSH"
+description: "Open a native SSH session through the sandbox connection with the Rust SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Rust application. Use a running sandbox. Closing a session leaves the sandbox available for another connection. See [opening a shell](/cloud/sandboxes/ssh).
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ssh()</span>
+
+```rust
+fn ssh(&self) -> SandboxSshOps
+```
+
+Return the SSH namespace for this sandbox. The namespace holds the SSH client and server helpers; nothing connects until you call `connect` or `server`.
+
+## SandboxSshOps
+
+#### <span className="msb-recv">ssh.</span><span className="msb-hn">connect()</span>
+
+```rust
+async fn connect(&self) -> MicrosandboxResult<SshClient>
+```
+
+## SshClient
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">exec()</span>
+
+```rust
+async fn exec(&self, command: impl Into<String>) -> MicrosandboxResult<SshOutput>
+```
+
+Run an SSH exec request and collect stdout, stderr, and the exit status. The command is run through the sandbox's configured shell (default `/bin/sh -c`). No PTY is requested.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">sftp()</span>
+
+```rust
+async fn sftp(&self) -> MicrosandboxResult<SftpClient>
+```
+
+Open an SFTP client session over this SSH connection. Requests the `sftp` subsystem and returns a high-level SFTP session for reading, writing, and listing files inside the guest.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">close()</span>
+
+```rust
+async fn close(self) -> MicrosandboxResult<()>
+```
+
+Close this native SSH client session. Sends a disconnect and aborts the internal server task. Consumes the client.
+
+## SshClientOptionsBuilder
+
+#### <span className="msb-recv">client_options.</span><span className="msb-hn">sftp()</span>
+
+```rust
+sftp()
+```
+
+Enable or disable SFTP on the internal server. Default `true`.

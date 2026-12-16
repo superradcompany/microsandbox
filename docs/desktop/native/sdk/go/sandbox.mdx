@@ -1,0 +1,3160 @@
+---
+title: Sandbox
+"og:title": Go SDK Sandbox reference
+description: Create and manage microVM sandboxes with the Go SDK.
+keywords: ["Go SDK", "Go sandbox", "microsandbox sandbox"]
+---
+
+See [Overview](/desktop/native/sandboxes/overview) for configuration examples and [Lifecycle](/desktop/native/sandboxes/lifecycle) for state management.
+
+<span id="forking" />
+
+See [Snapshots](/desktop/native/sdk/go/snapshots#forking) for live fork methods.
+
+## Functions
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">CreateSandbox()</span>
+
+```go
+func CreateSandbox(ctx context.Context, name string, opts ...SandboxOption) (*Sandbox, error)
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "api",
+    m.WithImage("python:3.12"),
+    m.WithMemory(512),
+    m.WithCPUs(2),
+    m.WithEnv(map[string]string{"PYTHONDONTWRITEBYTECODE": "1"}),
+)
+if err != nil {
+    return err
+}
+defer func() {
+    _ = sb.Stop(context.Background())
+    _ = sb.Close()
+}()
+```
+
+</Accordion>
+
+Create and boot a new sandbox. Pulls the image if needed, boots the VM, starts the guest agent, and waits until it is ready to accept commands. Sandbox names must be non-empty and no longer than 128 UTF-8 bytes. The returned [`*Sandbox`](#sandbox) owns the VM process. Call `Close` (or `Stop` + `Close`) when done. See [Options](#options) for all configuration knobs.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the boot operation only. Cancelling after this function returns has no effect on the running sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Sandbox name, up to 128 UTF-8 bytes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#options">...SandboxOption</a></div>
+    <div className="msb-param-desc">Functional options applied in order.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandbox">*Sandbox</a></div>
+    <div className="msb-param-desc">Running sandbox. Safe for concurrent use from multiple goroutines.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">error</span></div>
+    <div className="msb-param-desc">Typed <code>*Error</code>, see <a href="/desktop/native/sdk/errors">Error handling</a>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">ConnectOrCreateSandbox()</span>
+
+```go
+func ConnectOrCreateSandbox(ctx context.Context, name string, opts ...SandboxOption) (*Sandbox, error)
+```
+
+Reuse or create the sandbox with this name. The function connects when it is running, waits while it is starting, starts it when it is created, stopped, or crashed, and creates it only when the name is unused. Options apply only to a new sandbox. Concurrent callers reuse the same sandbox. `WithReplace` and `WithReplaceWithTimeout` are invalid with this function.
+
+<p className="msb-label">Parameters</p>
+
+- `ctx`: controls this operation; cancellation does not stop a sandbox already returned.
+- `name`: reusable sandbox name, up to 128 UTF-8 bytes.
+- `opts`: the same creation options accepted by [`CreateSandbox`](#m-createsandbox), used only when creation is necessary.
+
+<p className="msb-label">Returns</p>
+
+`(*`[`Sandbox`](#sandbox)`, error)`
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">GetRunningSandbox()</span>
+
+```go
+func GetRunningSandbox(ctx context.Context, name string) (*Sandbox, error)
+```
+
+Get an existing sandbox and connect or start it. Missing resources are errors. Unlike StartSandbox, an already-running sandbox succeeds. The operation captures the selected destination and identity before preparation and refuses a same-name replacement.
+
+A newly started run belongs to the returned Sandbox; connecting to an existing run acquires no shutdown ownership. Release the native handle with Close when finished; use Stop when you need to await shutdown.
+
+<Accordion title="Example">
+
+```go
+sb, err := m.GetRunningSandbox(ctx, "task")
+if err != nil {
+    return err
+}
+defer sb.Close()
+```
+
+</Accordion>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">GetSandbox()</span>
+
+```go
+func GetSandbox(ctx context.Context, name string) (*Sandbox, error)
+```
+
+<Accordion title="Example">
+
+```go
+h, err := m.GetSandbox(ctx, "api")
+if err != nil {
+    return err
+}
+defer h.Close()
+status, err := h.Status(ctx)
+if err != nil {
+    return err
+}
+fmt.Println(status)
+```
+
+</Accordion>
+
+Look up an existing sandbox without connecting or starting it. Returns `*Sandbox`, retaining its stable identity and selected context. Missing resources return `ErrSandboxNotFound`. `EnsureRunning(ctx)` prepares this receiver explicitly; execution also prepares it automatically. `Info`, `Status` and `Config` fetch live backend information without startup. Call `Close` when finished.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Sandbox name, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandbox">*Sandbox</a></div>
+    <div className="msb-param-desc">Unprepared resource retaining identity and context.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">ListSandboxes()</span>
+
+```go
+func ListSandboxes(ctx context.Context) (*SandboxPage, error)
+```
+
+<Accordion title="Example">
+
+```go
+page, err := m.ListSandboxes(ctx)
+if err != nil {
+    return err
+}
+for _, h := range page.Sandboxes {
+    defer h.Close()
+    status, err := h.Status(ctx)
+    if err != nil {
+        return err
+    }
+    fmt.Printf("%s - %s\n", h.Name(), status)
+}
+```
+
+</Accordion>
+
+Return the first page of known sandboxes (running, stopped, draining, crashed), ordered newest first. The default page size is 20.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">*SandboxPage</span></div>
+    <div className="msb-param-desc">Unprepared Sandbox resources in this page and an optional cursor for the next page.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">ListSandboxesWith()</span>
+
+```go
+func ListSandboxesWith(ctx context.Context, options ...SandboxListOption) (*SandboxPage, error)
+```
+
+<Accordion title="Example">
+
+```go
+page, err := m.ListSandboxesWith(
+    ctx,
+    m.WithListLimit(50),
+    m.WithListLabels(map[string]string{"user.id": "alice"}),
+)
+if err != nil {
+    return err
+}
+if page.NextCursor != nil {
+    nextPage, err := m.ListSandboxesWith(
+        ctx,
+        m.WithListLimit(50),
+        m.WithListCursor(*page.NextCursor),
+        m.WithListLabels(map[string]string{"user.id": "alice"}),
+    )
+}
+```
+
+</Accordion>
+
+Return a configured page of unprepared `*Sandbox` resources. Listing performs no per-item connection or startup. Label selectors are applied before pagination and AND-matched.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>options</code><span className="msb-type">...SandboxListOption</span></div>
+    <div className="msb-param-desc"><code>WithListLimit</code>, <code>WithListCursor</code>, and/or <code>WithListLabels</code> options.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">*SandboxPage</span></div>
+    <div className="msb-param-desc">Matching handles and an optional cursor for the next page.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">StartSandbox()</span>
+
+```go
+func StartSandbox(ctx context.Context, name string) (*Sandbox, error)
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.StartSandbox(ctx, "api")
+```
+
+</Accordion>
+
+Restart a previously stopped sandbox. The VM reboots using the persisted configuration and returns a live [`*Sandbox`](#sandbox).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Name of a stopped sandbox, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandbox">*Sandbox</a></div>
+    <div className="msb-param-desc">Running sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">StartSandboxDetached()</span>
+
+```go
+func StartSandboxDetached(ctx context.Context, name string) (*Sandbox, error)
+```
+
+Boot a stopped sandbox in detached mode. The VM keeps running after the returned handle is released.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Name of a stopped sandbox, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandbox">*Sandbox</a></div>
+    <div className="msb-param-desc">Running sandbox in detached mode.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">RemoveSandbox()</span>
+
+```go
+func RemoveSandbox(ctx context.Context, name string) error
+```
+
+<Accordion title="Example">
+
+```go
+err := m.RemoveSandbox(ctx, "api")
+```
+
+</Accordion>
+
+Delete a stopped sandbox by name. See [Destroy or remove](/desktop/native/sandboxes/lifecycle#destroy-or-remove) for the exact local deletion scope and the external resources that are preserved. Fails if the sandbox is still running; stop it first.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Sandbox name, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">AllSandboxMetrics()</span>
+
+```go
+func AllSandboxMetrics(ctx context.Context) (map[string]*Metrics, error)
+```
+
+<Accordion title="Example">
+
+```go
+all, err := m.AllSandboxMetrics(ctx)
+for name, metrics := range all {
+    fmt.Printf("%s: %.1f%% CPU\n", name, metrics.CPUPercent)
+}
+```
+
+</Accordion>
+
+Return a point-in-time [`Metrics`](#metrics) snapshot for every running sandbox, keyed by sandbox name. Only running and draining sandboxes appear.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#metrics">map[string]*Metrics</a></div>
+    <div className="msb-param-desc">Per-sandbox metrics keyed by name.</div>
+  </div>
+</div>
+
+<span id="m-ensureinstalled"></span>
+<span id="m-isinstalled"></span>
+<span id="m-sdkversion"></span>
+<span id="m-runtimeversion"></span>
+
+See [Runtime setup](/desktop/native/sdk/setup#resolve-check-install-and-ensure) for runtime installation and verification helpers. See [Inspect Go versions](/desktop/native/sdk/setup#inspect-go-versions) for the Go-only version helpers.
+
+## Sandbox
+
+### Live inspection and preparation
+
+`Info(ctx)` returns identity, status, optional failure message, and creation/update timestamps. `Name()` and `ID()` require no I/O; mutable state is fetched on each inspection call. Execution starts stopped sandboxes as needed. Call `Close()` when finished. See [lifecycle](/desktop/native/sandboxes/lifecycle).
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">EnsureRunning()</span>
+
+```go
+func (s *Sandbox) EnsureRunning(ctx context.Context) error
+```
+
+Start the sandbox if needed. This never creates a missing sandbox or switches to a replacement with the same name.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Info()</span>
+
+```go
+func (s *Sandbox) Info(ctx context.Context) (*SandboxInfo, error)
+```
+
+Fetch the current identity, status, failure message, and timestamps without starting the sandbox.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Status()</span>
+
+```go
+func (s *Sandbox) Status(ctx context.Context) (SandboxStatus, error)
+```
+
+Fetch the current lifecycle status without starting the sandbox.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">LastFailureMessage()</span>
+
+```go
+func (s *Sandbox) LastFailureMessage(ctx context.Context) (*string, error)
+```
+
+Fetch the latest failure message, or `nil` when none is available.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Config()</span>
+
+```go
+func (s *Sandbox) Config(ctx context.Context) (*SandboxConfigInspection, error)
+```
+
+Fetch a fresh `SandboxConfigInspection` without starting the sandbox. Read `Kind`, `Name`, `Spec.Runtime`, `Unavailable` and `Redacted`; `Spec.Image` retains the backend-specific JSON source shape. This is not a creation `SandboxConfig`. Some persisted settings require restart to apply. See [inspection result shapes](/desktop/native/migrations/v0.8#configuration-result-shape).
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Name()</span>
+
+```go
+func (s *Sandbox) Name() string
+```
+
+Return the sandbox name.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Sandbox name, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ID()</span>
+
+```go
+func (s *Sandbox) ID() string
+```
+
+Return the opaque stable identity of this persisted sandbox. It remains unchanged across stop and restart and changes when the reusable name is removed and recreated. Use it for equality, logging, and correlation; do not parse it.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">FS()</span>
+
+```go
+func (s *Sandbox) FS() *SandboxFSOps
+```
+
+<Accordion title="Example">
+
+```go
+err := sb.FS().Write(ctx, "/tmp/hello.txt", []byte("hi"))
+```
+
+</Accordion>
+
+Return a filesystem accessor for reading and writing files inside the running sandbox. See [Filesystem](/desktop/native/sdk/go/filesystem) for the API.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/desktop/native/sdk/go/filesystem">*SandboxFSOps</a></div>
+    <div className="msb-param-desc">Filesystem accessor.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">SSH()</span>
+
+```go
+func (s *Sandbox) SSH() *SandboxSSHOps
+```
+
+<Accordion title="Example">
+
+```go
+client, err := sb.SSH().OpenClient(ctx)
+```
+
+</Accordion>
+
+Return an SSH accessor for opening a native in-process SSH client or preparing a reusable SSH server endpoint against the running sandbox. See [SSH](/desktop/native/sdk/go/ssh) for the API.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/desktop/native/sdk/go/ssh">*SandboxSSHOps</a></div>
+    <div className="msb-param-desc">SSH accessor.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Logs()</span>
+
+```go
+func (s *Sandbox) Logs(ctx context.Context, opts LogOptions) ([]LogEntry, error)
+```
+
+<Accordion title="Example">
+
+```go
+entries, err := sb.Logs(ctx, m.LogOptions{
+    Sources: []m.LogSource{m.LogSourceStdout, m.LogSourceStderr},
+})
+for _, e := range entries {
+    fmt.Printf("[%s] %s", e.Source, e.Text())
+}
+```
+
+</Accordion>
+
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without contacting the guest agent. See [Logs](/desktop/native/sandboxes/logs) for sources and files. The default sources are stdout and stderr; add `LogSourceOutput` for PTY-merged output or `LogSourceSystem` for runtime and kernel diagnostics. The same method exists on [`Sandbox`](#sandbox) for callers that don't want to start the sandbox first.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#logoptions">LogOptions</a></div>
+    <div className="msb-param-desc">Filters: <code>Tail</code>, <code>Since</code>, <code>Until</code>, <code>Sources</code>. The zero value returns everything for the default stdout and stderr sources.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#logentry">[]LogEntry</a></div>
+    <div className="msb-param-desc">Matching entries in chronological order.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">LogStream()</span>
+
+```go
+func (s *Sandbox) LogStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error)
+```
+
+<Accordion title="Example">
+
+```go
+stream, err := sb.LogStream(ctx, m.LogStreamOptions{Follow: true})
+if err != nil {
+    return err
+}
+defer stream.Close()
+for {
+    entry, err := stream.Recv(ctx)
+    if err != nil || entry == nil {
+        break
+    }
+    fmt.Print(entry.Text())
+}
+```
+
+</Accordion>
+
+Start a streaming log subscription against a live sandbox. Pass `LogStreamOptions{Follow: true}` to keep the stream open past current EOF and pick up new entries as they are written. Close the returned [`*LogStreamHandle`](#logstreamhandle) when done. Also available on [`Sandbox`](#sandbox).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#logstreamoptions">LogStreamOptions</a></div>
+    <div className="msb-param-desc">Sources, follow mode, and a <code>Since</code> or <code>FromCursor</code> start point.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#logstreamhandle">*LogStreamHandle</a></div>
+    <div className="msb-param-desc">Live subscription; call <code>Recv</code> in a loop.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Ping()</span>
+
+```go
+func (s *Sandbox) Ping(ctx context.Context) (*SandboxPingResult, error)
+```
+
+<Accordion title="Example">
+
+```go
+health, err := sb.Ping(ctx)
+if err != nil {
+    return err
+}
+fmt.Printf("%s: %s\n", health.Name, health.Latency)
+```
+
+</Accordion>
+
+Check that the running sandbox's guest agent is reachable without refreshing idle activity. This sends `core.ping` and waits for `core.pong`; it does not start stopped sandboxes and returns an error if the sandbox is not running or `agentd` cannot respond. After upgrading from a runtime that predates protocol generation 6, restart already-running sandboxes so the guest agent understands the message.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxpingresult">*SandboxPingResult</a></div>
+    <div className="msb-param-desc">Sandbox name and agent round-trip latency.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Touch()</span>
+
+```go
+func (s *Sandbox) Touch(ctx context.Context) (*SandboxTouchResult, error)
+```
+
+<Accordion title="Example">
+
+```go
+keepalive, err := sb.Touch(ctx)
+if err != nil {
+    return err
+}
+fmt.Printf("%s: %d\n", keepalive.Name, keepalive.ActivitySeq)
+```
+
+</Accordion>
+
+Explicitly refresh the running sandbox's idle activity. This sends `core.touch`, receives `core.touched`, and advances the guest activity sequence used by the runtime idle-timeout monitor. It does not start stopped sandboxes and it does not bypass `MaxDuration`.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxtouchresult">*SandboxTouchResult</a></div>
+    <div className="msb-param-desc">Sandbox name and updated activity sequence.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Modify()</span>
+
+```go
+func (s *Sandbox) Modify(ctx context.Context, opts ModifyOptions) (*SandboxModificationPlan, error)
+```
+
+<Accordion title="Example">
+
+```go
+// Live resize: applies to the running VM when within the booted capacity
+plan, err := sb.Modify(ctx, m.ModifyOptions{CPUs: 4, MemoryMiB: 4096})
+if err != nil {
+    return err
+}
+for _, r := range plan.ResizeStatus {
+    fmt.Printf("%s: %s -> %s (%s)\n", r.Resource, r.Requested, r.Actual, r.State)
+}
+
+// Preview a change without applying it
+preview, err := sb.Modify(ctx, m.ModifyOptions{MaxMemoryMiB: 16384, DryRun: true})
+if err != nil {
+    return err
+}
+for _, c := range preview.Changes {
+    fmt.Printf("%s: %s\n", c.Field, c.Disposition)
+}
+
+// Make an env change active now by restarting
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    Env:    map[string]string{"MODE": "prod"},
+    Policy: m.ModificationPolicyRestart,
+})
+// Grow the owned OCI root disk while it is running
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    RootDiskSizeMiB: 8192,
+})
+
+// Add or rotate a host-environment secret; restart if it is newly added
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    Secrets: map[string]m.SecretModifySpec{
+        "API_KEY": {
+            Env:          "API_KEY",
+            AllowedHosts: []string{"api.example.com"},
+        },
+    },
+    Policy: m.ModificationPolicyRestart,
+})
+
+// Remove an existing secret
+_, err = sb.Modify(ctx, m.ModifyOptions{
+    SecretsRemove: []string{"OLD_API_KEY"},
+})
+```
+
+</Accordion>
+
+Plan or apply a configuration change. The returned plan labels each change `"live"`, `"next start"`, `"requires restart"`, or `"unsupported"`.
+
+After a successful apply, this sandbox object uses the config the running VM now uses for later execs, the same config a new connect loads. A change saved for the next start is not included until a restart. A change made elsewhere, such as `msb modify` in another process, reaches it only after you connect again.
+
+`CPUs` and `MemoryMiB` resize live within the [`WithMaxCPUs`](#withmaxcpus) / [`WithMaxMemory`](#withmaxmemory) ceilings; raising a ceiling requires a restart.
+
+`RootDiskSizeMiB` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
+
+Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
+
+Secret specs are keyed by stable secret name. Each `SecretModifySpec` selects at most one source (`Env`, `Value`, or `Store`) and may also set `Placeholder`, `AllowedHosts`, and the settings listed under [`SecretModifySpec`](#secretmodifyspec); omitting a source updates only the other supplied fields. Plans expose only safe references and metadata; raw secret values never appear in a plan. Removal is explicit through `SecretsRemove`.
+
+Changing a secret's substitution rules, violation action, TLS identity requirement, or placeholder passthrough hosts requires a restart if the sandbox is running. Use `ModificationPolicyRestart` to apply now, or `ModificationPolicyNextStart` to save for the next start.
+
+A live CPU or memory resize can take a moment to settle. The immediate result's `ResizeStatus` reports `"accepted"` after the runtime accepts each target; it does not confirm guest completion. The plan's `Applied` field describes applying the modification request, not usable guest capacity. See [`SandboxModificationPlan`](#sandboxmodificationplan).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#modifyoptions">ModifyOptions</a></div>
+    <div className="msb-param-desc">Requested changes plus <code>Policy</code> and <code>DryRun</code>. Zero-valued fields are left unchanged.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxmodificationplan">*SandboxModificationPlan</a></div>
+    <div className="msb-param-desc">The modification plan, applied unless <code>DryRun</code> is set.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ModifyWithResizeTracking()</span>
+
+```go
+func (s *Sandbox) ModifyWithResizeTracking(ctx context.Context, opts ModifyOptions) (*SandboxModificationResult, error)
+```
+
+Accepts the same options as `Modify()` and returns `Plan` plus `ResizeOperations`, the exact live requests accepted by this call. Nil tracking means a dry run, a non-live change or a supported change through an older runtime. It must not be replaced with a later current operation. Existing `Modify()` output is unchanged. An older native library refuses the new method before mutation; dispatched mutations are never replayed through a legacy method.
+
+<Accordion title="Example">
+
+```go
+result, err := sb.ModifyWithResizeTracking(ctx, microsandbox.ModifyOptions{CPUs: 4})
+if err != nil {
+    return err
+}
+if result.ResizeOperations != nil {
+    _, err = sb.WaitForResizeOperationsWithTimeout(ctx, result.ResizeOperations, 30*time.Second)
+}
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ResizeOperations()</span>
+
+```go
+func (s *Sandbox) ResizeOperations(ctx context.Context) ([]ResizeOperation, error)
+```
+
+Read the latest operation per resource without changing targets. Reads return retained evidence and request a background refresh; they do not wait for a new guest sample. Use an operation-specific wait to await confirmed completion. Empty means no recorded request. Each record contains `ID`, `RuntimeBootID`, `Generation`, `RequestedTarget`, `AcceptedTarget`, `Status`, `Outcome` and `Observation`. Generation is uint64. Targets contain `Resource` with either `Online` (CPU count) or `TotalMiB` (uint64 memory allocation). Status preserves requested, actual, enforced and convergence quantities. Outcome is `ResizePending`, `ResizeApplied` or `ResizeSuperseded`; observation is available, unsupported, paused or unavailable. JSON round trips through these typed structs preserve integer precision.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">WaitForResizeOperations()</span>
+
+```go
+func (s *Sandbox) WaitForResizeOperations(ctx context.Context, operations []ResizeOperation) ([]ResourceResizeStatus, error)
+func (s *Sandbox) WaitForResizeOperationsWithTimeout(ctx context.Context, operations []ResizeOperation, timeout time.Duration) ([]ResourceResizeStatus, error)
+```
+
+Wait on the supplied one or two records, rechecking identities and immutable request fields. Reconnection to the same runtime is supported. Runtime replacement, expired history and supersession fail instead of following a newer request; supplied applied status is not proof. The first method has no built-in deadline; cancel its context to stop waiting. The timed method treats zero or negative duration as one bounded check. `ResizeTimeoutError.Status` retains completed resource reads. Cancellation and timeout do not undo the resize. Unsupported observation is an error, never successful completion.
+
+The runtime retains at most 256 operation records, protecting the latest CPU and memory records from eviction. Older records can expire; restarting the runtime clears its history. Resident pause preserves the history. An expired identity cannot establish completion.
+
+Use `errors.As` with `*ResizeWaitError` to inspect `Reason`, optional `Sandbox`/`OperationID` and verified `Status`; `IsKind` recognizes `ErrResizeWait`. Reasons distinguish supersession, interrupted continuity, unavailable history, invalid responses and unavailable observations. Timeout and unsupported-feature errors remain separate. An observation failure does not undo the resize or prove that it failed.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ResizeStatus()</span>
+
+```go
+func (s *Sandbox) ResizeStatus(ctx context.Context) ([]ResourceResizeStatus, error)
+```
+
+Read current status without identities. Use `ResizeOperations()` when a later wait must remain tied to those records.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">WaitUntilResized()</span>
+
+```go
+func (s *Sandbox) WaitUntilResized(ctx context.Context) ([]ResourceResizeStatus, error)
+func (s *Sandbox) WaitUntilResizedWithTimeout(ctx context.Context, timeout time.Duration) ([]ResourceResizeStatus, error)
+```
+
+Select the operations present at the first read and wait for those identities. This does not establish which caller submitted them; use the result of `ModifyWithResizeTracking()` to wait on your modification.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Metrics()</span>
+
+```go
+func (s *Sandbox) Metrics(ctx context.Context) (*Metrics, error)
+```
+
+<Accordion title="Example">
+
+```go
+metrics, err := sb.Metrics(ctx)
+fmt.Printf("cpu %.1f%% · mem %d MiB\n",
+    metrics.CPUPercent, metrics.MemoryBytes/(1<<20))
+```
+
+</Accordion>
+
+Get a point-in-time snapshot of the sandbox's resource usage: CPU, memory, disk I/O, network I/O, optional upper-disk usage, and uptime.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#metrics">*Metrics</a></div>
+    <div className="msb-param-desc">Resource snapshot.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">MetricsStream()</span>
+
+```go
+func (s *Sandbox) MetricsStream(ctx context.Context, interval time.Duration) (*MetricsStreamHandle, error)
+```
+
+<Accordion title="Example">
+
+```go
+stream, err := sb.MetricsStream(ctx, 500*time.Millisecond)
+if err != nil {
+    return err
+}
+defer stream.Close()
+for {
+    metrics, err := stream.Recv(ctx)
+    if err != nil || metrics == nil {
+        break
+    }
+    fmt.Printf("CPU: %.1f%%\n", metrics.CPUPercent)
+}
+```
+
+</Accordion>
+
+Start a streaming metrics subscription that delivers a [`Metrics`](#metrics) snapshot every `interval`. Sub-millisecond precision is rounded up; a zero or negative value uses the runtime minimum (~1 ms). The stream ends once the sandbox stops, after any snapshots buffered while it was running; a restarted sandbox needs a fresh subscription. Close the returned [`*MetricsStreamHandle`](#metricsstreamhandle) when done.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>interval</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Time between snapshots.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#metricsstreamhandle">*MetricsStreamHandle</a></div>
+    <div className="msb-param-desc">Live subscription; call <code>Recv</code> in a loop.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Attach()</span>
+
+```go
+func (s *Sandbox) Attach(ctx context.Context, cmd string, args ...string) (int, error)
+```
+
+Bridge the caller's terminal to a process inside the sandbox for a fully interactive PTY session. Blocks until the process exits and returns its exit code. The caller's terminal must be a real TTY, so this is primarily useful for CLI tools, not library code.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Command to run.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>args</code><span className="msb-type">...string</span></div>
+    <div className="msb-param-desc">Command arguments.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Exit code of the process.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">AttachWith()</span>
+
+```go
+func (s *Sandbox) AttachWith(ctx context.Context, cmd string, args []string, opts ...AttachOption) (int, error)
+```
+
+<Accordion title="Example">
+
+```go
+exitCode, err := sb.AttachWith(ctx, "bash", []string{"-l"},
+    m.WithAttachUser("dev"),
+    m.WithAttachCwd("/app"),
+    m.WithAttachEnv(map[string]string{"DEBUG": "1"}),
+    m.WithAttachDetachKeys("ctrl-q"),
+)
+```
+
+</Accordion>
+
+Same as [`Attach`](#sb-attach), but takes [`AttachOption`](#attachoption) values. Use them to run the session as a different guest user, in a different working directory, with extra environment variables, or with custom detach keys.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Command to run.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>args</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Command arguments; may be <code>nil</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#attachoption">...AttachOption</a></div>
+    <div className="msb-param-desc">Attach options.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Exit code of the process.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">AttachShell()</span>
+
+```go
+func (s *Sandbox) AttachShell(ctx context.Context) (int, error)
+```
+
+Attach to the sandbox's default shell (configured via [`WithShell`](#withshell), defaults to `/bin/sh`). Blocks until the shell exits and returns its exit code.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Exit code of the shell.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Stop()</span>
+
+```go
+func (s *Sandbox) Stop(ctx context.Context, opts ...StopOption) error
+```
+
+<Accordion title="Example">
+
+```go
+err := sb.Stop(ctx)
+```
+
+</Accordion>
+
+Request graceful shutdown and wait for the same sandbox run to finish, including local runtime ownership release. There is no built-in deadline and no automatic force-kill. Cancelling `ctx` ends the wait without force-killing. Use [`StopWithTimeout`](#sb-stopwithtimeout) or [`WithStopTimeout`](#withstoptimeout) for a bounded wait. These semantics require the matching updated native SDK and runtime; an older native library returns an unsupported-operation error.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#withstoptimeout">...StopOption</a></div>
+    <div className="msb-param-desc">Optional wait deadline, e.g. <code>WithStopTimeout(30 * time.Second)</code>; expiry never force-kills.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">StopWithTimeout()</span>
+
+```go
+func (s *Sandbox) StopWithTimeout(ctx context.Context, timeout time.Duration) error
+```
+
+Bound graceful shutdown with an explicit deadline. The deadline includes local transition ownership, request dispatch, and termination observation. Expiry returns `ErrStopTimeout` without force-killing; zero or a negative duration expires before sending a request. Use [`Kill`](#sb-kill) separately when forced termination is intended.
+
+```go
+err := sb.StopWithTimeout(ctx, 30*time.Second)
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">RequestStop()</span>
+
+```go
+func (s *Sandbox) RequestStop(ctx context.Context) error
+```
+
+Request graceful shutdown and return once the request is sent, without waiting for the sandbox to reach stopped state or scheduling a force-kill. Pair with [`WaitUntilStopped`](#sb-waituntilstopped) to await termination. A paused sandbox is not force-killed merely because its agent cannot process shutdown.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Kill()</span>
+
+```go
+func (s *Sandbox) Kill(ctx context.Context, opts ...KillOption) error
+```
+
+<Accordion title="Example">
+
+```go
+err := sb.Kill(ctx)
+```
+
+</Accordion>
+
+Force-terminate the sandbox with SIGKILL and wait until stopped state is observed. No graceful shutdown, so pending writes the workload hasn't `fsync`'d may be lost. Prefer [`Stop`](#sb-stop) for graceful shutdown. Defaults to a five-second observation window; pass [`WithKillTimeout`](#withkilltimeout) to change it.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#withkilltimeout">...KillOption</a></div>
+    <div className="msb-param-desc">Stopped-state observation window.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">RequestKill()</span>
+
+```go
+func (s *Sandbox) RequestKill(ctx context.Context) error
+```
+
+Request force termination and return once the request is sent, without waiting for the sandbox to reach stopped state.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">RequestDrain()</span>
+
+```go
+func (s *Sandbox) RequestDrain(ctx context.Context) error
+```
+
+Request a graceful drain and return once the request is sent. Existing commands run to completion while new exec calls are rejected; the sandbox transitions to stopped when all in-flight commands finish. Useful for zero-downtime rotation of worker sandboxes.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">WaitUntilStopped()</span>
+
+```go
+func (s *Sandbox) WaitUntilStopped(ctx context.Context) (*SandboxStopResult, error)
+```
+
+<Accordion title="Example">
+
+```go
+result, err := sb.WaitUntilStopped(ctx)
+fmt.Printf("ended as %s\n", result.Status)
+```
+
+</Accordion>
+
+Block until the sandbox is observed in a terminal state, then return how it ended.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxstopresult">*SandboxStopResult</a></div>
+    <div className="msb-param-desc">Terminal status, exit code, and signal.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">WaitForStatus()</span>
+
+```go
+func (s *Sandbox) WaitForStatus(ctx context.Context, status SandboxStatus) error
+```
+
+Returns completion only and never starts the sandbox. The existing resource remains usable; call `Info(ctx)` for a fresh observation afterward. The observed status may change after this wait completes.
+
+Wait until this exact sandbox reaches `status`. The context supplies cancellation or a deadline. Returns `ErrSandboxReplaced` rather than following a reused name.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Restart()</span>
+
+```go
+func (s *Sandbox) Restart(ctx context.Context, opts ...RestartOption) (*Sandbox, error)
+```
+
+Restart this exact sandbox. Defaults to graceful shutdown, a ten-second timeout, and attached local start. A created, stopped, or crashed sandbox starts directly; a starting sandbox is observed until it settles. Use `WithRestartForce`, `WithRestartTimeout`, and `WithRestartDetached` for explicit controls.
+
+Larger values fail before the restart request is sent.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Destroy()</span>
+
+```go
+func (s *Sandbox) Destroy(ctx context.Context, opts ...DestroyOption) error
+```
+
+Stop and remove this exact sandbox. Defaults to graceful shutdown with a ten-second timeout. Use `WithDestroyForce` or `WithDestroyTimeout` for explicit controls. Returns `ErrSandboxReplaced` instead of deleting a same-name replacement.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Detach()</span>
+
+```go
+func (s *Sandbox) Detach(ctx context.Context) error
+```
+
+<Accordion title="Example">
+
+```go
+err := sb.Detach(ctx) // keeps running in the background
+```
+
+</Accordion>
+
+Disarm automatic shutdown without releasing the native handle. Repeated detach and subsequent operations remain valid, including explicit stop/destroy. A failed detach returns an error and leaves the handle usable. Call `Close` when finished to release client resources; `WithDetached` results already have no automatic shutdown ownership.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Close()</span>
+
+```go
+func (s *Sandbox) Close() error
+```
+
+<Accordion title="Example">
+
+```go
+defer sb.Close()
+```
+
+</Accordion>
+
+Release the native handle. The second call returns an error with `Kind == ErrInvalidHandle`. Releasing the final attached owner triggers fallback cleanup; `Close` does not await shutdown completion. Call `Stop(ctx)` and observe its result before `Close` when completed shutdown is required.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">OwnsLifecycle()</span>
+
+```go
+func (s *Sandbox) OwnsLifecycle() (bool, error)
+```
+
+Report whether this handle owns the VM process. The error return covers stale handles and FFI failures; use [`OwnsLifecycleOrFalse`](#sb-ownslifecycleorfalse) for callers that don't need the error.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc"><code>true</code> for a local attached handle.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">OwnsLifecycleOrFalse()</span>
+
+```go
+func (s *Sandbox) OwnsLifecycleOrFalse() bool
+```
+
+Suitable for log lines and best-effort branching.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc"><code>true</code> if attached, <code>false</code> on detach or error.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">RestoreWarnings()</span>
+
+```go
+func (s *Sandbox) RestoreWarnings(ctx context.Context) ([]ExternalMountWarning, error)
+```
+
+Return warnings for unavailable external filesystems and accepted restore mismatches. See [External mounts](/desktop/native/sandboxes/snapshots#external-mounts) for restore options.
+
+Each `ExternalMountWarning` contains:
+
+#### <span className="msb-hn">GuestPath</span>
+
+`string`
+
+Guest-visible mount path.
+
+#### <span className="msb-hn">Reason</span>
+
+`string`
+
+Why the resource could not be reconstructed.
+
+#### <span className="msb-hn">StaleInodes</span>
+
+`[]uint64`
+
+Permanently invalid captured node IDs; empty when the whole export is unavailable.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">Snapshot()</span>
+
+```go
+Snapshot(ctx, name)
+```
+
+Capture a disk snapshot. Locally, the name selects a member within the sandbox's snapshot group. See [Snapshots](/desktop/native/sdk/go/snapshots).
+
+<p className="msb-label">Returns</p>
+
+`(*SnapshotArtifact, error)`
+
+## Options
+
+Functional options for creating and listing sandboxes. Map and slice options merge across repeated calls; single-value setters like [`WithImage`](#withimage) replace.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithListLimit()</span>
+
+```go
+func WithListLimit(limit uint32) SandboxListOption
+```
+
+Set the maximum number of sandboxes returned in a page. The limit must be between 1 and 100.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>limit</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Maximum number of sandboxes in the page.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithListCursor()</span>
+
+```go
+func WithListCursor(cursor string) SandboxListOption
+```
+
+Continue listing after a previous page's `NextCursor`. Keep the same label filters when requesting the next page.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cursor</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Opaque cursor returned by the previous page.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithListLabels()</span>
+
+```go
+func WithListLabels(labels map[string]string) SandboxListOption
+```
+
+Require every supplied label. Repeated selectors are AND-matched.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels</code><span className="msb-type">map[string]string</span></div>
+    <div className="msb-param-desc">Label key-value pairs that every result must match.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithImage()</span>
+
+```go
+func WithImage(image string) SandboxOption
+```
+
+Set the root filesystem source: an OCI image name, local directory path, or disk image path (e.g. `"python:3.12"`, `"docker.io/library/alpine"`). Required for creation; use `RestoreSandbox` for snapshots. Use [`WithImageDisk`](#withimagedisk) when a disk-image root needs an explicit filesystem type.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>image</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">OCI image, local path, or disk image.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRootDisk()</span>
+
+```go
+func WithRootDisk(disk RootDiskConfig) SandboxOption
+```
+
+Configure root storage for an OCI image. Construct the value with the [`RootDisk`](#rootdisk) factory.
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python:3.12"),
+    m.WithRootDisk(m.RootDisk.Managed(8192)),
+)
+```
+
+</Accordion>
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>disk</code><span className="msb-type">RootDiskConfig</span></div>
+    <div className="msb-param-desc">Managed, tmpfs, user-supplied disk-image, or flat OCI root storage.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithOCIUpperSize()</span>
+
+```go
+func WithOCIUpperSize(mebibytes uint32) SandboxOption
+```
+
+Deprecated alias for `WithRootDisk(RootDisk.Managed(mebibytes))`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mebibytes</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Upper layer size in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithImageDisk()</span>
+
+```go
+func WithImageDisk(path string, fstype string) SandboxOption
+```
+
+Use a disk image as the root filesystem and optionally provide the inner filesystem type, e.g. `"ext4"`. The disk format is inferred from the path extension (`.qcow2`, `.raw`, or `.vmdk`).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Host path to the disk image.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>fstype</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Inner filesystem hint, empty to auto-detect.</div>
+  </div>
+</div>
+
+---
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithMemory()</span>
+
+```go
+func WithMemory(mebibytes uint32) SandboxOption
+```
+
+Set the guest memory limit in MiB. This is a limit, not an upfront reservation. Default: `512` MiB.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mebibytes</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Memory in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithMaxMemory()</span>
+
+```go
+func WithMaxMemory(mebibytes uint32) SandboxOption
+```
+
+Set the boot-time maximum hotpluggable guest memory in MiB. This reserves the envelope a sandbox can use after restart-backed changes and future live memory activation; it does not increase the effective memory by itself.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mebibytes</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Maximum memory in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithTHP()</span>
+
+```go
+func WithTHP(policy THPPolicy) SandboxOption
+```
+
+Select the guest transparent huge-page policy applied through the kernel command line at boot. Default: `THPMadvise`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>policy</code><span className="msb-type">THPPolicy</span></div>
+    <div className="msb-param-desc"><code>THPAlways</code>, <code>THPMadvise</code>, or <code>THPNever</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithCPUs()</span>
+
+```go
+func WithCPUs(cpus uint8) SandboxOption
+```
+
+Set the number of virtual CPUs. This is a limit, not a reservation. Default: `1`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cpus</code><span className="msb-type">uint8</span></div>
+    <div className="msb-param-desc">Number of vCPUs.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithMaxCPUs()</span>
+
+```go
+func WithMaxCPUs(cpus uint8) SandboxOption
+```
+
+Set the boot-time maximum possible virtual CPU capacity. This reserves the envelope a sandbox can use after restart-backed changes and future live CPU activation; it does not increase the effective vCPU count by itself.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cpus</code><span className="msb-type">uint8</span></div>
+    <div className="msb-param-desc">Maximum possible vCPUs.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithWorkdir()</span>
+
+```go
+func WithWorkdir(path string) SandboxOption
+```
+
+Set the default working directory for all commands.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithShell()</span>
+
+```go
+func WithShell(shell string) SandboxOption
+```
+
+Set the shell used by [`Shell`](/desktop/native/sdk/go/execution) and [`AttachShell`](#sb-attachshell). Defaults to `/bin/sh` on most images.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>shell</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Shell path, e.g. <code>"/bin/bash"</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithSecurityProfile()</span>
+
+```go
+func WithSecurityProfile(profile SecurityProfile) SandboxOption
+```
+
+Set the in-guest security profile. [`SecurityProfileRestricted`](#securityprofile) applies stronger hardening: sets `no_new_privs`, drops mount-admin capability from user commands, and forces `nosuid,nodev` on user mounts.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>profile</code><a className="msb-type" href="#securityprofile">SecurityProfile</a></div>
+    <div className="msb-param-desc">Security profile.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithEnv()</span>
+
+```go
+func WithEnv(env map[string]string) SandboxOption
+```
+
+Set environment variables visible to all commands. Called repeatedly, the maps merge; later keys overwrite earlier ones.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env</code><span className="msb-type">map[string]string</span></div>
+    <div className="msb-param-desc">Environment variables.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithLabels()</span>
+
+```go
+func WithLabels(labels map[string]string) SandboxOption
+```
+
+Attach labels to the sandbox for metrics attribution and [`ListSandboxesWith`](#m-listsandboxeswith) filtering. Called repeatedly, the maps merge; later keys overwrite earlier ones. Keys must not use the reserved prefixes `sandbox.`, `microsandbox.`, or `service.`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels</code><span className="msb-type">map[string]string</span></div>
+    <div className="msb-param-desc">Label key-value pairs.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithLabel()</span>
+
+```go
+func WithLabel(key, value string) SandboxOption
+```
+
+Attach a single label. Shorthand for [`WithLabels`](#withlabels) with one entry.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>key</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Label key.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>value</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Label value.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithHostname()</span>
+
+```go
+func WithHostname(hostname string) SandboxOption
+```
+
+Set the guest hostname.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>hostname</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Hostname.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithUser()</span>
+
+```go
+func WithUser(user string) SandboxOption
+```
+
+Set the default guest user (UID or name) for all commands.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>user</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">User name or UID.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithReplace()</span>
+
+```go
+func WithReplace() SandboxOption
+```
+
+Replace any existing sandbox with the same name. Sends SIGTERM, waits up to 10s for graceful exit, then escalates to SIGKILL. Without this, creation fails on name conflict. Use [`WithReplaceWithTimeout`](#withreplacewithtimeout) to set a different window.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithReplaceWithTimeout()</span>
+
+```go
+func WithReplaceWithTimeout(timeout time.Duration) SandboxOption
+```
+
+Like [`WithReplace`](#withreplace) but with a caller-specified timeout between SIGTERM and SIGKILL. Implies `WithReplace`; calling this alone is enough. A zero duration skips SIGTERM and SIGKILLs immediately.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>timeout</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Grace period before SIGKILL.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithDetached()</span>
+
+```go
+func WithDetached() SandboxOption
+```
+
+Create the sandbox in detached mode. The VM continues running after the Go process exits; reattach via [`GetSandbox`](#m-getsandbox). `Close` releases this non-owning handle without stopping the VM.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithEphemeral()</span>
+
+```go
+func WithEphemeral(ephemeral bool) SandboxOption
+```
+
+Mark whether the runtime should remove the sandbox's DB row, on-disk state, logs, and captured output after it reaches a terminal status.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ephemeral</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc"><code>true</code> to delete all state on termination.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithEntrypoint()</span>
+
+```go
+func WithEntrypoint(cmd ...string) SandboxOption
+```
+
+Override the image ENTRYPOINT used by default-workload execution. Literal `Exec`, `Attach`, and `Shell` calls ignore it. This is the user workload, **not** the guest PID 1; for that, use [`WithInit`](#withinit) instead.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">...string</span></div>
+    <div className="msb-param-desc">Entrypoint command and arguments.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithCmd()</span>
+
+```go
+func WithCmd(cmd ...string) SandboxOption
+```
+
+Override the image CMD used by default-workload execution. Calling `WithCmd()` with no arguments explicitly clears the image CMD. This describes durable configuration and does not execute anything during `CreateSandbox`.
+
+```go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("example/worker:latest"),
+    m.WithCmd("worker.py", "--once"),
+)
+```
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithInit()</span>
+
+```go
+func WithInit(cfg InitConfig) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("jrei/systemd-debian:12"),
+    m.WithInit(m.Init.Auto()),
+)
+```
+
+</Accordion>
+
+Hand off PID 1 inside the guest to a custom init binary after agentd finishes boot-time setup. Construct `cfg` via the [`Init`](#init) factory. See [Custom init system](/desktop/native/sandboxes/bootstrap#custom-init-system) for image picks and shutdown semantics.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cfg</code><a className="msb-type" href="#initconfig">InitConfig</a></div>
+    <div className="msb-param-desc">Init specification.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithLogLevel()</span>
+
+```go
+func WithLogLevel(level LogLevel) SandboxOption
+```
+
+Override the sandbox process's log verbosity. See [`LogLevel`](#loglevel).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>level</code><a className="msb-type" href="#loglevel">LogLevel</a></div>
+    <div className="msb-param-desc">Log level.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithQuietLogs()</span>
+
+```go
+func WithQuietLogs() SandboxOption
+```
+
+Suppress sandbox-level log output entirely.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithScripts()</span>
+
+```go
+func WithScripts(scripts map[string]string) SandboxOption
+```
+
+Add named scripts mounted at `/.msb/scripts/<name>` inside the guest. Scripts are added to `PATH` and can be called by name. Called repeatedly, entries merge; later names overwrite earlier ones.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>scripts</code><span className="msb-type">map[string]string</span></div>
+    <div className="msb-param-desc">Script name to script content.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithPullPolicy()</span>
+
+```go
+func WithPullPolicy(p PullPolicy) SandboxOption
+```
+
+Control when the OCI image is pulled from the registry. See [`PullPolicy`](#pullpolicy).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>p</code><a className="msb-type" href="#pullpolicy">PullPolicy</a></div>
+    <div className="msb-param-desc">Pull behavior.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithMaxDuration()</span>
+
+```go
+func WithMaxDuration(d time.Duration) SandboxOption
+```
+
+Cap the sandbox's total runtime. When exceeded, the sandbox is drained and stopped. Zero means unlimited. The duration must be a non-negative whole number of seconds. Enforced on the host side.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>d</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Maximum lifetime.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithIdleTimeout()</span>
+
+```go
+func WithIdleTimeout(d time.Duration) SandboxOption
+```
+
+Stop the sandbox after this much wall-clock time without exec activity. Zero means unlimited. The duration must be a non-negative whole number of seconds.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>d</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Idle timeout.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRegistryAuth()</span>
+
+```go
+func WithRegistryAuth(auth RegistryAuth) SandboxOption
+```
+
+Set credentials for pulling from a private OCI registry. See [`RegistryAuth`](#registryauth). Explicit auth replaces credentials microsandbox would otherwise look up in the OS keyring, registry configuration and Docker's credential store.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>auth</code><a className="msb-type" href="#registryauth">RegistryAuth</a></div>
+    <div className="msb-param-desc">Registry credentials.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRegistryAnonymous()</span>
+
+```go
+func WithRegistryAnonymous() SandboxOption
+```
+
+Pull a public image without credentials, even when stale credentials for its registry are stored on the host. Replaces an earlier `WithRegistryAuth` option.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRegistryInsecure()</span>
+
+```go
+func WithRegistryInsecure() SandboxOption
+```
+
+Use plain HTTP for the registry instead of HTTPS, for local or self-hosted registries served without TLS such as `localhost:5050/my-app:latest`.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRegistryCACerts()</span>
+
+```go
+func WithRegistryCACerts(pem []byte) SandboxOption
+```
+
+Trust additional PEM-encoded CA certificates when pulling, for registries served with a private certificate authority. Called repeatedly, the bundles accumulate.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>pem</code><span className="msb-type">[]byte</span></div>
+    <div className="msb-param-desc">PEM-encoded CA certificates.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRegistryCACertsPath()</span>
+
+```go
+func WithRegistryCACertsPath(path string) SandboxOption
+```
+
+Like [`WithRegistryCACerts`](#withregistrycacerts) but reads the PEM bundle from a file. The file is read when [`CreateSandbox`](#m-createsandbox) runs, which fails if it is unreadable. Called repeatedly, the bundles accumulate.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Path to a PEM file.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithPorts()</span>
+
+```go
+func WithPorts(ports map[uint16]uint16) SandboxOption
+```
+
+Publish guest TCP ports onto host ports (map key = host port, value = guest port). The default host bind address is `127.0.0.1`. Called repeatedly, the maps merge.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ports</code><span className="msb-type">map[uint16]uint16</span></div>
+    <div className="msb-param-desc">Host port to guest port.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithPortsUDP()</span>
+
+```go
+func WithPortsUDP(ports map[uint16]uint16) SandboxOption
+```
+
+Publish guest UDP ports onto host ports. The default host bind address is `127.0.0.1`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ports</code><span className="msb-type">map[uint16]uint16</span></div>
+    <div className="msb-param-desc">Host port to guest port.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithPortBindings()</span>
+
+```go
+func WithPortBindings(bindings ...PortBinding) SandboxOption
+```
+
+Publish ports on explicit host bind addresses, such as `0.0.0.0`. See [`PortBinding`](/desktop/native/sdk/go/networking#portbinding) for the type definition and UDP examples.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>bindings</code><a className="msb-type" href="/desktop/native/sdk/go/networking#portbinding">...PortBinding</a></div>
+    <div className="msb-param-desc">Explicit bind-address port mappings.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithInterceptTLS()</span>
+
+```go
+func WithInterceptTLS() SandboxOption
+```
+
+Enable [TLS interception](/desktop/native/networking/tls) for a local sandbox. Existing network and TLS settings are preserved. A later `WithNetwork()` option replaces the network configuration.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithNetwork()</span>
+
+```go
+func WithNetwork(net *NetworkConfig) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "api",
+    m.WithImage("python"),
+    m.WithNetwork(m.NetworkPolicy.FromProfiles(m.NetworkProfilePublic)),
+)
+```
+
+</Accordion>
+
+Configure the network stack: profiles, custom rules, DNS, and TLS interception. Build via the [`NetworkPolicy`](/desktop/native/sdk/go/networking) factory or a [`*NetworkConfig`](/desktop/native/sdk/go/networking#networkconfig) literal. See [Networking](/desktop/native/sdk/go/networking).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>net</code><a className="msb-type" href="/desktop/native/sdk/go/networking#networkconfig">*NetworkConfig</a></div>
+    <div className="msb-param-desc">Network configuration.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithProxy()</span>
+
+```go
+func WithProxy(proxy *OutboundProxy) SandboxOption
+```
+
+Configure the single proxy used for outbound sandbox connections. See [Proxies](/desktop/native/sdk/go/proxies) for constructors and examples.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>proxy</code><a className="msb-type" href="/desktop/native/sdk/go/proxies#outboundproxy">*OutboundProxy</a></div>
+    <div className="msb-param-desc">Protocol-specific outbound proxy configuration.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithSecrets()</span>
+
+```go
+func WithSecrets(secrets ...SecretEntry) SandboxOption
+```
+
+Append credential secrets to the sandbox. Secrets never enter the VM; the network proxy substitutes them at the transport layer. Build entries via the [`Secret`](/desktop/native/sdk/go/secrets) factory. See [Secrets](/desktop/native/sdk/go/secrets).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>secrets</code><a className="msb-type" href="/desktop/native/sdk/go/secrets#secretentrystruct">...SecretEntry</a></div>
+    <div className="msb-param-desc">Secret injection entries.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithPatches()</span>
+
+```go
+func WithPatches(patches ...PatchConfig) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "api",
+    m.WithImage("python"),
+    m.WithPatches(
+        m.Patch.Mkdir("/app", m.PatchOptions{}),
+        m.Patch.Text("/app/config.txt", "ready\n", m.PatchOptions{}),
+    ),
+)
+```
+
+</Accordion>
+
+Append rootfs patches applied before the VM boots. Patches go into the writable layer; the base image is untouched. Only compatible with OverlayFS rootfs (not disk images). Build entries via the [`Patch`](#patch) factory.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>patches</code><a className="msb-type" href="#patchconfig">...PatchConfig</a></div>
+    <div className="msb-param-desc">Ordered rootfs patches.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithMounts()</span>
+
+```go
+func WithMounts(mounts map[string]MountConfig) SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "api",
+    m.WithImage("python"),
+    m.WithMounts(map[string]m.MountConfig{
+        "/data": m.Mount.Named("my-vol", m.MountOptions{}),
+        "/tmp":  m.Mount.Tmpfs(m.TmpfsOptions{SizeMiB: 256}),
+    }),
+)
+```
+
+</Accordion>
+
+Add volume mount configurations keyed by guest path. Build values via the [`Mount`](/desktop/native/sdk/go/volumes) factory. Called repeatedly, the maps merge; later entries overwrite earlier ones for the same guest path. See [Volumes](/desktop/native/sdk/go/volumes).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mounts</code><span className="msb-type">map[string]MountConfig</span></div>
+    <div className="msb-param-desc">Guest path to mount config.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithStopTimeout()</span>
+
+```go
+func WithStopTimeout(timeout time.Duration) StopOption
+```
+
+Set a deadline for [`Stop`](#sb-stop), which otherwise waits without a built-in timeout. Expiry returns `ErrStopTimeout` without force-killing. Zero or a negative duration expires before sending a shutdown request. This is a `StopOption`, not a `SandboxOption`; pass it to [`Stop`](#sb-stop), or use [`StopWithTimeout`](#sb-stopwithtimeout).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>timeout</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Stopped-state observation deadline.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRestartForce()</span>
+
+```go
+func WithRestartForce() RestartOption
+```
+
+Force-kill instead of requesting graceful shutdown during `Restart`.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRestartTimeout()</span>
+
+```go
+func WithRestartTimeout(timeout time.Duration) RestartOption
+```
+
+Set how long `Restart` waits for graceful shutdown before it times out. The default is ten seconds.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRestartDetached()</span>
+
+```go
+func WithRestartDetached() RestartOption
+```
+
+Start the restarted local sandbox in detached/background mode.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithDestroyForce()</span>
+
+```go
+func WithDestroyForce() DestroyOption
+```
+
+Force-kill instead of requesting graceful shutdown during `Destroy`.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithDestroyTimeout()</span>
+
+```go
+func WithDestroyTimeout(timeout time.Duration) DestroyOption
+```
+
+Set how long `Destroy` waits for graceful shutdown before it times out. The default is ten seconds.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithKillTimeout()</span>
+
+```go
+func WithKillTimeout(timeout time.Duration) KillOption
+```
+
+Set how long [`Kill`](#sb-kill) waits for confirmation that the sandbox stopped. The default is five seconds. This is a `KillOption`; pass it to [`Kill`](#sb-kill).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>timeout</code><span className="msb-type">time.Duration</span></div>
+    <div className="msb-param-desc">Observation window.</div>
+  </div>
+</div>
+
+Use `ResolveRuntime(RuntimeConfig{})` to require a pre-provisioned runtime without downloading. See [Runtime setup](/desktop/native/sdk/setup#customize-installation).
+
+<p className="msb-member-group">Attach options</p>
+
+#### <span className="msb-hn">WithAttachCwd()</span>
+
+```go
+func WithAttachCwd(path string) AttachOption
+```
+
+Set the working directory for the attached session. Defaults to the sandbox's workdir.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+</div>
+
+#### <span className="msb-hn">WithAttachUser()</span>
+
+```go
+func WithAttachUser(user string) AttachOption
+```
+
+Run the attached session as the given guest user instead of the sandbox's default user (set via [`WithUser`](#withuser)).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>user</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Guest user as a UID or name, optionally <code>user:group</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-hn">WithAttachEnv()</span>
+
+```go
+func WithAttachEnv(env map[string]string) AttachOption
+```
+
+Add environment variables for the attached session, merged on top of the sandbox's env. Called repeatedly, maps merge; later keys overwrite earlier ones.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env</code><span className="msb-type">map[string]string</span></div>
+    <div className="msb-param-desc">Environment variables to set.</div>
+  </div>
+</div>
+
+#### <span className="msb-hn">WithAttachDetachKeys()</span>
+
+```go
+func WithAttachDetachKeys(keys string) AttachOption
+```
+
+Set the key sequence that detaches from the session without stopping it. Uses Docker-style syntax: `ctrl-]` (the default), `ctrl-p,ctrl-q`, or a single character like `q`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>keys</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Detach key sequence.</div>
+  </div>
+</div>
+
+## Patch
+
+<p className="msb-backref">Produces <a href="#patchconfig">PatchConfig</a> for <a href="#withpatches">WithPatches()</a></p>
+
+Factory for [`PatchConfig`](#patchconfig) values.
+
+#### <span className="msb-recv">Patch.</span><span className="msb-hn">Text()</span>
+
+```go
+func (patchFactory) Text(path, content string, opts PatchOptions) PatchConfig
+```
+
+Write UTF-8 text content at `path`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>content</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Text content.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#patchoptions">PatchOptions</a></div>
+    <div className="msb-param-desc"><code>Mode</code> and <code>Replace</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Patch.</span><span className="msb-hn">Append()</span>
+
+```go
+func (patchFactory) Append(path, content string) PatchConfig
+```
+
+Append `content` to an existing file at `path`. If the file lives in a lower image layer, it is copied up first.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>content</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Text to append.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Patch.</span><span className="msb-hn">Mkdir()</span>
+
+```go
+func (patchFactory) Mkdir(path string, opts PatchOptions) PatchConfig
+```
+
+Create a directory. Idempotent. Only `opts.Mode` is honored; `Replace` is ignored.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#patchoptions">PatchOptions</a></div>
+    <div className="msb-param-desc">Only <code>Mode</code> applies.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Patch.</span><span className="msb-hn">Remove()</span>
+
+```go
+func (patchFactory) Remove(path string) PatchConfig
+```
+
+Delete a file or directory at `path`. Idempotent.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Patch.</span><span className="msb-hn">Symlink()</span>
+
+```go
+func (patchFactory) Symlink(target, link string, opts PatchOptions) PatchConfig
+```
+
+Create a symlink at `link` pointing to `target`. Only `opts.Replace` is honored.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>target</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">What the symlink points to.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>link</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path of the symlink itself.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#patchoptions">PatchOptions</a></div>
+    <div className="msb-param-desc">Only <code>Replace</code> applies.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Patch.</span><span className="msb-hn">CopyFile()</span>
+
+```go
+func (patchFactory) CopyFile(src, dst string, opts PatchOptions) PatchConfig
+```
+
+Copy a single host file at `src` into the guest rootfs at `dst`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>src</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Host source file.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dst</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute destination path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#patchoptions">PatchOptions</a></div>
+    <div className="msb-param-desc"><code>Mode</code> and <code>Replace</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Patch.</span><span className="msb-hn">CopyDir()</span>
+
+```go
+func (patchFactory) CopyDir(src, dst string, opts PatchOptions) PatchConfig
+```
+
+Recursively copy a host directory at `src` into the guest rootfs at `dst`. Only `opts.Replace` is honored.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>src</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Host source directory.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dst</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute destination path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#patchoptions">PatchOptions</a></div>
+    <div className="msb-param-desc">Only <code>Replace</code> applies.</div>
+  </div>
+</div>
+
+## Init
+
+<p className="msb-backref">Produces <a href="#initconfig">InitConfig</a> for <a href="#withinit">WithInit()</a></p>
+
+Factory for [`InitConfig`](#initconfig) values.
+
+#### <span className="msb-recv">Init.</span><span className="msb-hn">Auto()</span>
+
+```go
+func (initFactory) Auto() InitConfig
+```
+
+<Accordion title="Example">
+
+```go
+m.WithInit(m.Init.Auto())
+```
+
+</Accordion>
+
+Use a known init at the start of the image ENTRYPOINT when present, preserving attached init-entrypoint commands. Otherwise, delegate to agentd to probe common init paths (`/sbin/init`, `/lib/systemd/systemd`, ...) inside the guest.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#initconfig">InitConfig</a></div>
+    <div className="msb-param-desc">Auto-detect init config.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Init.</span><span className="msb-hn">Cmd()</span>
+
+```go
+func (initFactory) Cmd(cmd string, opts InitOptions) InitConfig
+```
+
+<Accordion title="Example">
+
+```go
+m.WithInit(m.Init.Cmd(
+    "/lib/systemd/systemd",
+    m.InitOptions{
+        Args: []string{"--unit=multi-user.target"},
+        Env:  map[string]string{"container": "microsandbox"},
+    },
+))
+```
+
+</Accordion>
+
+Specify the init binary explicitly with optional argv and env. `cmd` must be an absolute path inside the guest rootfs.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path to the init binary inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#initoptions">InitOptions</a></div>
+    <div className="msb-param-desc">Argv and env.</div>
+  </div>
+</div>
+
+## MetricsStreamHandle
+
+<p className="msb-backref">Returned by <a href="#sb-metricsstream">MetricsStream()</a></p>
+
+Live metrics subscription. Call `Close` to release Rust-side resources.
+
+#### <span className="msb-recv">metricsStream.</span><span className="msb-hn">Recv()</span>
+
+```go
+Recv(ctx)
+```
+
+Block until the next snapshot arrives. Stopping the sandbox ends the stream: `Recv` returns `(nil, nil)` once the sandbox stops, after any snapshots buffered while it was running. A restarted sandbox needs a fresh stream from [`MetricsStream()`](#sb-metricsstream). After `Close` the handle is invalid.
+
+<p className="msb-label">Returns</p>
+
+`(*`[`Metrics`](#metrics)`, error)`
+
+#### <span className="msb-recv">metricsStream.</span><span className="msb-hn">Close()</span>
+
+```go
+Close()
+```
+
+Stop the stream and release Rust-side resources
+
+<p className="msb-label">Returns</p>
+
+`error`
+
+## LogEntry
+
+<p className="msb-backref">Returned by <a href="#sb-logs">Logs()</a> · <a href="#sb-logstream">LogStream()</a></p>
+
+A single captured log entry.
+
+#### <span className="msb-recv">entry.</span><span className="msb-hn">Source</span>
+
+[`LogSource`](#logsource)
+
+Origin of the captured data
+
+#### <span className="msb-recv">entry.</span><span className="msb-hn">SessionID</span>
+
+`*uint64`
+
+Relay-monotonic session id; nil for system entries
+
+#### <span className="msb-recv">entry.</span><span className="msb-hn">Timestamp</span>
+
+`time.Time`
+
+Wall-clock capture time on the host
+
+#### <span className="msb-recv">entry.</span><span className="msb-hn">Data</span>
+
+`[]byte`
+
+The captured bytes
+
+#### <span className="msb-recv">entry.</span><span className="msb-hn">Cursor</span>
+
+`string`
+
+Opaque resume token; pass to [`LogStreamOptions.FromCursor`](#logstreamoptions)
+
+#### <span className="msb-recv">entry.</span><span className="msb-hn">Text()</span>
+
+```go
+Text()
+```
+
+Captured bytes as a string
+
+<p className="msb-label">Returns</p>
+
+`string`
+
+## LogStreamHandle
+
+<p className="msb-backref">Returned by <a href="#sb-logstream">LogStream()</a></p>
+
+Live log subscription. Call `Close` to release Rust-side resources.
+
+#### <span className="msb-recv">logStream.</span><span className="msb-hn">Recv()</span>
+
+```go
+Recv(ctx)
+```
+
+Block until the next entry arrives. Returns `(nil, nil)` when the stream ends
+
+<p className="msb-label">Returns</p>
+
+`(*`[`LogEntry`](#logentry)`, error)`
+
+#### <span className="msb-recv">logStream.</span><span className="msb-hn">Close()</span>
+
+```go
+Close()
+```
+
+Stop the stream and release Rust-side resources
+
+<p className="msb-label">Returns</p>
+
+`error`
+
+## Types
+
+### SandboxPingResult
+
+<p className="msb-backref">Returned by <a href="#sb-ping">Ping()</a></p>
+
+Agent reachability result.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Name | `string` | Sandbox name |
+| Latency | `time.Duration` | Round-trip latency |
+
+### SandboxTouchResult
+
+<p className="msb-backref">Returned by <a href="#sb-touch">Touch()</a></p>
+
+Explicit idle-refresh result.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Name | `string` | Sandbox name |
+| ActivitySeq | `uint64` | Monotonic activity sequence after the touch |
+
+### ModifyOptions
+
+<p className="msb-backref">Used by <a href="#sb-modify">Modify()</a></p>
+
+A requested sandbox modification. Zero-valued fields are left unchanged (`0` is not a valid CPU, memory, or disk size).
+
+#### <span className="msb-hn">CPUs</span>
+
+`uint8`
+
+Desired effective vCPU count. Live when within the booted `MaxCPUs`
+
+#### <span className="msb-hn">MaxCPUs</span>
+
+`uint8`
+
+Boot-time maximum possible vCPUs (restart-backed)
+
+#### <span className="msb-hn">MemoryMiB</span>
+
+`uint32`
+
+Desired effective guest memory in MiB. Live when within the booted `MaxMemoryMiB`
+
+#### <span className="msb-hn">MaxMemoryMiB</span>
+
+`uint32`
+
+Boot-time maximum hotpluggable memory in MiB (restart-backed)
+
+#### <span className="msb-hn">RootDiskSizeMiB</span>
+
+`uint32`
+
+Desired root disk size in MiB. Managed and flat OCI disks are grow-only; applies on restart or next start
+
+#### <span className="msb-hn">Env</span>
+
+`map[string]string`
+
+Environment variables to set for new commands
+
+#### <span className="msb-hn">EnvRemove</span>
+
+`[]string`
+
+Environment variable keys to remove
+
+#### <span className="msb-hn">Labels</span>
+
+`map[string]string`
+
+Labels to set
+
+#### <span className="msb-hn">LabelsRemove</span>
+
+`[]string`
+
+Label keys to remove
+
+#### <span className="msb-hn">Workdir</span>
+
+`string`
+
+Working directory for new commands; must be an absolute path
+
+#### <span className="msb-hn">Secrets</span>
+
+`map[string]SecretModifySpec`
+
+Desired secret specs keyed by stable secret name
+
+#### <span className="msb-hn">SecretsRemove</span>
+
+`[]string`
+
+Secret names to remove explicitly
+
+#### <span className="msb-hn">Ports</span>
+
+`[]PortBinding`
+
+Add/update published mappings; other endpoints stay unchanged
+
+#### <span className="msb-hn">PortsRemove</span>
+
+`[]PortEndpoint`
+
+Remove host endpoints (`Bind`, `HostPort`, `Protocol`); loopback TCP by default
+
+#### <span className="msb-hn">Mounts</span>
+
+`map[string]MountConfig`
+
+Mounts to add keyed by guest path; replaces a mount at the same path. Named volumes must already exist, so creation settings such as a quota are rejected, as are owned mounts. Applies on restart or next start
+
+#### <span className="msb-hn">MountsRemove</span>
+
+`[]string`
+
+Guest paths whose mounts are removed; applies on restart or next start
+
+#### <span className="msb-hn">Policy</span>
+
+`ModificationPolicy`
+
+`ModificationPolicyNoRestart` (default) applies only changes that can complete without restarting; `ModificationPolicyNextStart` persists changes for the next start without mutating a running VM; `ModificationPolicyRestart` restarts if needed so restart-required changes become active now
+
+#### <span className="msb-hn">DryRun</span>
+
+`bool`
+
+Compute the plan without applying anything
+
+### SecretModifySpec
+
+<p className="msb-backref">Used by <a href="#sb-modify">Modify()</a></p>
+
+Desired state for one secret. `Env`, `Value`, and `Store` are mutually exclusive sources. Leave all three empty to update only the other supplied fields. Zero-valued fields keep the stored setting.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Env</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Host environment variable to resolve when applying the modification.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Value</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Raw secret value. Stored in the durable sandbox config until replaced by a source reference.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Store</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">OS credential-store reference to resolve when applying the modification.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Placeholder</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Explicit guest-visible placeholder. New secrets default to <code>$MSB_&lt;NAME&gt;</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AllowedHosts</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Desired allowed host patterns. A new secret requires at least one; an empty slice leaves existing hosts unchanged.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Substitution</code><a className="msb-type" href="/desktop/native/sdk/go/secrets#secretsubstitutionstruct">*SecretSubstitution</a></div>
+    <div className="msb-param-desc">Desired substitution locations. A non-<code>nil</code> value replaces the stored rule; <code>nil</code> keeps it. New secrets default to headers only.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AllowPlaceholderFor</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Hosts permitted to receive the unchanged placeholder. A non-empty slice replaces the stored hosts; an empty slice leaves them unchanged.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ViolationAction</code><a className="msb-type" href="/desktop/native/sdk/go/secrets#violationactionstring-enum">ViolationAction</a></div>
+    <div className="msb-param-desc">Per-secret blocking action. <code>ViolationActionDefault</code> keeps the stored action.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>RequireTLSIdentity</code><span className="msb-type">*bool</span></div>
+    <div className="msb-param-desc">Whether substitution requires verified TLS identity. <code>nil</code> keeps the stored setting; new secrets default to <code>true</code>. <code>false</code> disables this requirement.</div>
+  </div>
+</div>
+
+### SandboxModificationPlan
+
+<p className="msb-backref">Returned by <a href="#sb-modify">Modify()</a></p>
+
+Dry-run or apply plan for a sandbox modification. Values never appear in a plan: secret entries carry only guest-visible references.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Sandbox | `string` | Sandbox being modified |
+| Status | `string` | Status used for classification (`"running"`, `"stopped"`, ...) |
+| Applied | `bool` | Whether the changes were applied; `false` for dry runs |
+| Policy | `ModificationPolicy` | Policy used to produce the plan |
+| Changes | `[]PlannedChange` | Planned changes, one entry per field or secret (see below) |
+| Conflicts | `[]ModificationConflict` | Conflicts (`Field` + `Message`) that must be resolved before the patch can apply |
+| Warnings | `[]ModificationWarning` | Non-fatal warnings (`Field` + `Message`), e.g. the future-execs-only env caveat |
+| ResizeStatus | `[]ResourceResizeStatus` | Live resource resize outcomes, populated by apply when a live change ran (see below) |
+
+`PlannedChange` is one planned entry. `Kind` is `"config"` or `"secret"`; config entries carry `Before` / `After` while secret entries carry `Name`, `BeforeRef` / `AfterRef` (guest-visible references, values are omitted by construction), and `AllowHosts`:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Kind | `string` | `"config"` or `"secret"` |
+| Field | `string` | Config field being changed; always `"secret"` for secret entries |
+| Name | `string` | Secret name (secret entries only) |
+| Change | `string` | `"added"`, `"updated"`, or `"removed"` for config; `"added"`, `"rotated"`, `"removed"`, `"renamed"`, `"hosts updated"`, or `"placeholder updated"` for secrets |
+| Before / After | `*string` | Previous / new visible state (config entries) |
+| BeforeRef / AfterRef | `*string` | Previous / new guest-visible reference (secret entries) |
+| Disposition | `string` | `"live"`, `"next start"`, `"requires restart"`, or `"unsupported"` |
+| AllowHosts | `[]string` | Allowed hosts after the requested change (secret entries) |
+| Reason | `*string` | Human-readable reason for the classification, when useful |
+
+`ResourceResizeStatus` describes a live resize. The immediate modification result reports `"accepted"`; equal reported quantities do not establish operation-bound guest completion, and plugged memory may still be offline:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Resource | `string` | `"cpus"` or `"memory"` |
+| Requested | `string` | Requested value |
+| Actual | `string` | Actual value observed in the guest/runtime |
+| Enforced | `string` | Host/VMM-enforced value |
+| State | `string` | The immediate modification result reports `"accepted"`. `"applied"` requires confirmed guest completion for the operation; equal quantities alone are insufficient |
+
+### SandboxPage
+
+One stable, newest-first page returned by [`ListSandboxes`](#m-listsandboxes) or [`ListSandboxesWith`](#m-listsandboxeswith). Pass `NextCursor` back through `WithListCursor` with the same filters to continue.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `Sandboxes` | `[]*Sandbox` | Handles in this page |
+| `NextCursor` | `*string` | Opaque continuation cursor, or `nil` on the final page |
+
+### SandboxListOption
+
+Functional options accepted by [`ListSandboxesWith`](#m-listsandboxeswith).
+
+### SandboxConfig
+
+<p className="msb-backref">Populated by <a href="#options">SandboxOption</a> · parsed by <a href="#sandbox">Sandbox.Config()</a></p>
+
+The full configuration of a sandbox. Most callers build a sandbox via `CreateSandbox(ctx, name, ...opts)`; `SandboxConfig` is exported for callers that prefer to construct a value directly.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Name | `string` | Sandbox name, up to 128 UTF-8 bytes |
+| Image | `string` | OCI image, local path, or disk image |
+| ImageFstype | `string` | Optional inner filesystem type for disk-image roots |
+| RootDisk | [`*RootDiskConfig`](#rootdiskconfig) | Root storage for an OCI image |
+| OCIUpperSizeMiB | `uint32` | Deprecated managed-root-disk size alias; ignored when `RootDisk` is set |
+| MemoryMiB | `uint32` | Guest memory in MiB |
+| CPUs | `uint8` | Virtual CPUs |
+| MaxMemoryMiB | `uint32` | Boot-time maximum hotpluggable memory in MiB |
+| MaxCPUs | `uint8` | Boot-time maximum possible virtual CPUs |
+| Workdir | `string` | Default working directory |
+| Shell | `string` | Shell binary used by `Shell` calls |
+| SecurityProfile | [`SecurityProfile`](#securityprofile) | In-guest security profile |
+| Hostname | `string` | Guest hostname |
+| User | `string` | Default guest user |
+| Replace | `bool` | Replace existing sandbox with same name |
+| ReplaceWithTimeout | `*time.Duration` | Timeout between SIGTERM and SIGKILL (implies `Replace`) |
+| Env | `map[string]string` | Environment variables |
+| Labels | `map[string]string` | Labels for metrics attribution and filtering |
+| Detached | `bool` | If `true`, sandbox survives after the process exits |
+| Ephemeral | `bool` | If `true`, all state is removed on termination |
+| Entrypoint | `[]string` | Override the image ENTRYPOINT used by default-workload execution |
+| Cmd | `[]string` | Override the image CMD used by default-workload execution; an empty non-nil slice clears CMD |
+| Init | [`*InitConfig`](#initconfig) | Hand PID 1 off to a guest init binary |
+| LogLevel | [`LogLevel`](#loglevel) | Sandbox log verbosity override |
+| QuietLogs | `bool` | Suppress sandbox-level log output |
+| Scripts | `map[string]string` | Named scripts mounted at `/.msb/scripts/` |
+| PullPolicy | [`PullPolicy`](#pullpolicy) | Image pull behavior |
+| MaxDuration | `time.Duration` | Maximum sandbox lifetime |
+| IdleTimeout | `time.Duration` | Idle timeout |
+| RegistryAuth | [`*RegistryAuth`](#registryauth) | Private registry credentials |
+| Ports | `map[uint16]uint16` | Host to guest TCP port mappings |
+| PortsUDP | `map[uint16]uint16` | Host to guest UDP port mappings |
+| PortBindings | [`[]PortBinding`](/desktop/native/sdk/go/networking#portbinding) | Port mappings with explicit bind addresses |
+| Network | [`*NetworkConfig`](/desktop/native/sdk/go/networking#networkconfig) | Network policy and configuration |
+| Secrets | [`[]SecretEntry`](/desktop/native/sdk/go/secrets#secretentrystruct) | Secret injection entries |
+| Patches | [`[]PatchConfig`](#patchconfig) | Rootfs modifications applied before boot |
+| Volumes | `map[string]MountConfig` | Volume mounts keyed by guest path |
+
+### RootDisk
+
+Factory namespace for [`RootDiskConfig`](#rootdiskconfig) values. Pass the result to [`WithRootDisk`](#withrootdisk).
+
+```go
+m.RootDisk.Managed(8192)
+m.RootDisk.Tmpfs(m.RootDiskTmpfsOptions{SizeMiB: 512})
+m.RootDisk.Disk("./scratch.qcow2", m.RootDiskImageOptions{Format: "qcow2", Fstype: "ext4"})
+m.RootDisk.Flat(m.RootDiskFlatOptions{SizeMiB: 8192, Clone: m.FlatCloneAuto})
+```
+
+### RootDiskConfig
+
+Root storage configuration returned by the [`RootDisk`](#rootdisk) factory. Use [`Kind()`](#rootdiskconfig-kind) to inspect its backing.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `SizeMiB` | `uint32` | Managed, tmpfs, or flat root-disk size; zero selects the runtime default where supported |
+| `Path` | `string` | Host path for a user-supplied disk image |
+| `Format` | `string` | Disk-image format: `raw` or `qcow2`; inferred from the path when empty |
+| `Fstype` | `string` | Inner filesystem type; defaults to `ext4` |
+| `Clone` | [`FlatClone`](#flatclone) | Private flat-root provisioning strategy |
+
+#### <span className="msb-recv">rootDiskConfig.</span><span className="msb-hn">Kind()</span>
+
+```go
+func (r RootDiskConfig) Kind() RootDiskKind
+```
+
+Return the configured root-disk backing.
+
+### RootDiskKind
+
+| Constant | Description |
+|----------|-------------|
+| `RootDiskKindManaged` | Microsandbox-owned sparse ext4 writable layer |
+| `RootDiskKindTmpfs` | Ephemeral RAM-backed writable layer |
+| `RootDiskKindDiskImage` | User-supplied writable disk image |
+| `RootDiskKindFlat` | Complete OCI root filesystem mounted without guest OverlayFS |
+
+### RootDiskTmpfsOptions
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `SizeMiB` | `uint32` | Tmpfs size; zero uses half of sandbox memory |
+
+### RootDiskImageOptions
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `Format` | `string` | Optional `raw` or `qcow2` format; inferred from the path when empty |
+| `Fstype` | `string` | Optional inner filesystem type; defaults to `ext4` |
+
+### RootDiskFlatOptions
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `SizeMiB` | `uint32` | Final guest capacity; zero uses the runtime default |
+| `Fstype` | `string` | Generated filesystem type; currently `ext4` |
+| `Clone` | [`FlatClone`](#flatclone) | Private disk provisioning strategy |
+
+### FlatClone
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `FlatCloneAuto` | `"auto"` | Try a native reflink, then fall back to a sparse copy |
+| `FlatCloneCopy` | `"copy"` | Always create a sparse copy |
+| `FlatCloneReflink` | `"reflink"` | Require a native reflink and fail when unavailable |
+
+### SandboxOption
+
+<p className="msb-backref">Consumed by <a href="#m-createsandbox">CreateSandbox()</a></p>
+
+```go
+type SandboxOption func(*SandboxConfig)
+```
+
+A functional option for [`CreateSandbox`](#m-createsandbox). Every `WithX` helper in the [Options](#options) section returns one. The lifecycle setters [`WithStopTimeout`](#withstoptimeout) and [`WithKillTimeout`](#withkilltimeout) return distinct `StopOption` / `KillOption` types passed to [`Stop`](#sb-stop) and [`Kill`](#sb-kill) instead.
+
+### AttachConfig
+
+<p className="msb-backref">Populated by <a href="#attachoption">AttachOption</a></p>
+
+Configures a single [`AttachWith`](#sb-attachwith) call. Most callers set fields through the `WithAttach*` functional options; `AttachConfig` is exported for parity with the other SDKs' config types.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `Cwd` | `string` | Working directory inside the guest; defaults to the sandbox workdir |
+| `User` | `string` | Guest user (UID or name, optionally `user:group`); defaults to the sandbox user |
+| `Env` | `map[string]string` | Environment variables merged on top of the sandbox env |
+| `DetachKeys` | `string` | Detach key sequence; defaults to `ctrl-]` |
+
+### AttachOption
+
+<p className="msb-backref">Accepted by <a href="#sb-attachwith">sb.AttachWith()</a></p>
+
+```go
+type AttachOption func(*AttachConfig)
+```
+
+A functional option that mutates an [`AttachConfig`](#attachconfig). Construct them with the `WithAttach*` functions below.
+
+### Metrics
+
+<p className="msb-backref">Returned by <a href="#sb-metrics">Metrics()</a> · <a href="#sb-metricsstream">MetricsStream()</a> · <a href="#m-allsandboxmetrics">AllSandboxMetrics()</a></p>
+
+Point-in-time resource usage snapshot.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| CPUPercent | `float64` | CPU usage as a percentage |
+| VCPUTimeNs | `uint64` | Cumulative vCPU time in nanoseconds |
+| MemoryBytes | `uint64` | Current memory usage in bytes |
+| MemoryAvailableBytes | `*uint64` | Guest-reported available memory when known |
+| MemoryHostResidentBytes | `*uint64` | Host RSS backing the guest when known |
+| MemoryLimitBytes | `uint64` | Memory limit in bytes |
+| DiskReadBytes | `uint64` | Total bytes read from disk since boot |
+| DiskWriteBytes | `uint64` | Total bytes written to disk since boot |
+| NetRxBytes | `uint64` | Total bytes received over the network since boot |
+| NetTxBytes | `uint64` | Total bytes sent over the network since boot |
+| UpperUsedBytes | `*uint64` | Guest-visible OCI upper filesystem used bytes when the protected reporter is available and fresh |
+| UpperFreeBytes | `*uint64` | Guest-visible OCI upper filesystem free bytes when the protected reporter is available and fresh |
+| UpperHostAllocatedBytes | `*uint64` | Host-allocated bytes for the writable OCI upper image when available |
+| Uptime | `time.Duration` | Time since the sandbox was created |
+
+### SandboxStopResult
+
+<p className="msb-backref">Returned by <a href="#sb-waituntilstopped">WaitUntilStopped()</a></p>
+
+Describes a terminal sandbox state observed by [`WaitUntilStopped`](#sb-waituntilstopped).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Name | `string` | Sandbox name |
+| Status | [`SandboxStatus`](#sandboxstatus) | Terminal status (`stopped` or `crashed`) |
+| ExitCode | `*int` | Process exit code when known |
+| Signal | `*int` | Terminating signal when known |
+| ObservedAt | `time.Time` | When the terminal state was observed |
+| Source | `*string` | Origin of the stop observation when known |
+
+### SandboxStatus
+
+<p className="msb-backref">Used by <a href="#sandbox">Sandbox.Status()</a> · <a href="#sandboxstopresult">SandboxStopResult.Status</a></p>
+
+```go
+type SandboxStatus string
+```
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `SandboxStatusCreated` | `"created"` | Persisted resource exists but has not started |
+| `SandboxStatusStarting` | `"starting"` | Runtime is booting or waiting for capacity |
+| `SandboxStatusRunning` | `"running"` | Guest agent is ready; `Exec`, `Shell`, `FS` work |
+| `SandboxStatusDraining` | `"draining"` | Graceful shutdown in progress; existing commands finish, new ones rejected |
+| `SandboxStatusPaused` | `"paused"` | VM is paused |
+| `SandboxStatusStopped` | `"stopped"` | VM shut down; configuration persisted; can be restarted |
+| `SandboxStatusCrashed` | `"crashed"` | VM exited unexpectedly (kernel panic, OOM, etc.) |
+
+### LogOptions
+
+<p className="msb-backref">Used by <a href="#sb-logs">Logs()</a></p>
+
+Filters passed to [`Logs`](#sb-logs). The zero value returns everything for the default sources (stdout + stderr).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Tail | `uint64` | Keep only the last N matching entries |
+| Since | `time.Time` | Inclusive lower timestamp bound |
+| Until | `time.Time` | Exclusive upper timestamp bound |
+| Sources | `[]`[`LogSource`](#logsource) | Sources to include; empty = stdout + stderr. Add `LogSourceOutput` or `LogSourceSystem` for PTY-merged output or runtime/kernel diagnostics |
+
+### LogStreamOptions
+
+<p className="msb-backref">Used by <a href="#sb-logstream">LogStream()</a></p>
+
+Configures a live log stream. The zero value reads the default sources from the beginning with follow off. `Since` and `FromCursor` are mutually exclusive.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Sources | `[]`[`LogSource`](#logsource) | Sources to include; empty = stdout + stderr + output |
+| Since | `time.Time` | Start at the first entry with timestamp >= this; mutually exclusive with `FromCursor` |
+| FromCursor | `string` | Resume strictly after the entry whose `Cursor` matches; mutually exclusive with `Since` |
+| Until | `time.Time` | Stop at the first entry with timestamp >= this |
+| Follow | `bool` | Keep the stream open past EOF and yield new entries as written |
+
+### LogSource
+
+<p className="msb-backref">Used by <a href="#logentry">LogEntry.Source</a> · <a href="#logoptions">LogOptions.Sources</a> · <a href="#logstreamoptions">LogStreamOptions.Sources</a></p>
+
+```go
+type LogSource string
+```
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `LogSourceStdout` | `"stdout"` | Captured stdout (pipe mode, streams stayed separated) |
+| `LogSourceStderr` | `"stderr"` | Captured stderr (pipe mode) |
+| `LogSourceOutput` | `"output"` | PTY-merged stdout and stderr from a session running in PTY mode |
+| `LogSourceSystem` | `"system"` | Synthetic lifecycle markers plus runtime/kernel diagnostic lines |
+
+### LogLevel
+
+<p className="msb-backref">Used by <a href="#withloglevel">WithLogLevel()</a></p>
+
+```go
+type LogLevel string
+```
+
+Sandbox process log verbosity.
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `LogLevelDefault` | `""` | Runtime default |
+| `LogLevelTrace` | `"trace"` | Most verbose, all diagnostic output |
+| `LogLevelDebug` | `"debug"` | Debug and higher |
+| `LogLevelInfo` | `"info"` | Info and higher |
+| `LogLevelWarn` | `"warn"` | Warnings and errors only |
+| `LogLevelError` | `"error"` | Errors only |
+
+### PullPolicy
+
+<p className="msb-backref">Used by <a href="#withpullpolicy">WithPullPolicy()</a></p>
+
+```go
+type PullPolicy string
+```
+
+Controls when the SDK fetches an OCI image from the registry.
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `PullPolicyDefault` | `""` | Runtime default (currently `PullPolicyIfMissing`) |
+| `PullPolicyAlways` | `"always"` | Pull every time, even if cached locally |
+| `PullPolicyIfMissing` | `"if-missing"` | Pull only if not already cached |
+| `PullPolicyNever` | `"never"` | Never pull; fail if missing |
+
+### SecurityProfile
+
+<p className="msb-backref">Used by <a href="#withsecurityprofile">WithSecurityProfile()</a></p>
+
+```go
+type SecurityProfile string
+```
+
+Sandbox-wide in-guest security profile.
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `SecurityProfileDefault` | `"default"` | Normal guest-root semantics |
+| `SecurityProfileRestricted` | `"restricted"` | Stronger hardening: `no_new_privs`, dropped mount-admin capability, forced `nosuid,nodev` on user mounts |
+
+### RegistryAuth
+
+#### <span className="msb-hn">Username</span>
+
+`string`
+
+Registry username.
+
+#### <span className="msb-hn">Password</span>
+
+`string`
+
+Registry password.
+
+### InitConfig
+
+<p className="msb-backref">Built by <a href="#init">Init</a> · used by <a href="#withinit">WithInit()</a></p>
+
+Custom guest PID-1 init specification. Construct via the [`Init`](#init) factory rather than building the struct directly.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Cmd | `string` | Absolute path inside the guest, or `"auto"` |
+| Args | `[]string` | Supplemental argv (`argv[0]` is implicitly `Cmd`) |
+| Env | `map[string]string` | Extra env vars merged on top of the inherited env |
+
+### InitOptions
+
+<p className="msb-backref">Used by <a href="#init-cmd">Init.Cmd()</a></p>
+
+Tuning struct for [`Init.Cmd`](#init-cmd) beyond the required cmd.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Args | `[]string` | Supplemental argv |
+| Env | `map[string]string` | Extra env vars |
+
+### PatchConfig
+
+<p className="msb-backref">Built by <a href="#patch">Patch</a> · used by <a href="#withpatches">WithPatches()</a></p>
+
+A single rootfs patch. Construct via the [`Patch`](#patch) factory; the fields populated depend on the [`PatchKind`](#patchkind).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Kind | [`PatchKind`](#patchkind) | Patch flavor |
+| Path | `string` | Absolute guest path (text / append / mkdir / remove) |
+| Content | `string` | Text content (text / append) |
+| Mode | `*uint32` | File or directory mode, e.g. `0o644` |
+| Replace | `bool` | When `true`, overwrite an existing path at the destination |
+| Src | `string` | Host source path (copy_file / copy_dir) |
+| Dst | `string` | Guest destination path (copy_file / copy_dir) |
+| Target | `string` | Symlink target |
+| Link | `string` | Symlink path |
+
+### PatchOptions
+
+<p className="msb-backref">Used by <a href="#patch">Patch</a> methods</p>
+
+Tuning struct passed to [`Patch`](#patch) methods that accept a mode and replace flag.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| Mode | `*uint32` | File or directory mode |
+| Replace | `bool` | Overwrite an existing path |
+
+### PatchKind
+
+<p className="msb-backref">Used by <a href="#patchconfig">PatchConfig.Kind</a></p>
+
+```go
+type PatchKind string
+```
+
+Discriminator for [`PatchConfig`](#patchconfig). Prefer the [`Patch`](#patch) factory.
+
+| Constant | Value |
+|----------|-------|
+| `PatchKindText` | `"text"` |
+| `PatchKindAppend` | `"append"` |
+| `PatchKindMkdir` | `"mkdir"` |
+| `PatchKindRemove` | `"remove"` |
+| `PatchKindSymlink` | `"symlink"` |
+| `PatchKindCopyFile` | `"copy_file"` |
+| `PatchKindCopyDir` | `"copy_dir"` |
+
+### InstallOptions
+
+See [Runtime setup](/desktop/native/sdk/setup#customize-installation) for the setup-only `InstallOptions` type.
+
+## Nested virtualization
+
+`WithNestedVirt(enabled bool)` controls nested virtualization for a local sandbox. Omit it to inherit configuration (off by default). See [nested VM snapshots](/desktop/native/sandboxes/snapshots#nested-vm-snapshots) for requirements.
+
+```go
+sandbox, err := microsandbox.CreateSandbox(ctx, "nested", microsandbox.WithImage("alpine"), microsandbox.WithNestedVirt(true))
+```
+
+## Storage recovery
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">RecoverStorage()</span>
+
+```go
+func RecoverStorage(
+    ctx context.Context, name string, options StorageRecoveryOptions,
+) (StorageRecovery, error)
+```
+
+Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/desktop/native/sdk/setup#inspect-legacy-storage). See [sandbox storage repair](/desktop/native/migrations/v0.7#sandbox-storage-migration) for maintenance requirements and recovery limits.
+
+<p className="msb-label">Options</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Selections</code><span className="msb-type">[]StorageRecoverySelection</span></div>
+    <div className="msb-param-desc">Exact IDs from storage diagnosis, with <code>DiskID</code> and <code>CandidateID</code> strings. Leave empty to import or resume the validated current view.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AcceptSelectedView</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Default <code>false</code>. Required for explicit selections, which may omit writes from other disk branches.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>LegacyWritersStopped</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Default <code>false</code>. On macOS, confirm that legacy VMs across all homes are stopped and new writers are prevented during recovery.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>StorageRecovery</code></div>
+    <div className="msb-param-desc"><code>Name</code> (string) identifies the sandbox. <code>Ready</code> (boolean) confirms protected storage is ready, and <code>OriginalsRetained</code> (boolean) confirms the original disks were retained.</div>
+  </div>
+</div>

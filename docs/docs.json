@@ -1,443 +1,1221 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "maple",
+  "theme": "mint",
   "name": "microsandbox",
   "logo": {
     "light": "/images/microsandbox-banner-light.svg",
     "dark": "/images/microsandbox-banner-dark.svg",
-    "href": "https://microsandbox.dev"
+    "href": "/getting-started/introduction"
   },
   "favicon": "/logo/favicon.png",
   "colors": {
-    "primary": "#BF84FE",
-    "light": "#BF84FE",
-    "dark": "#BF84FE"
+    "primary": "#8851C9",
+    "light": "#BB8AF8",
+    "dark": "#7241B6"
   },
   "thumbnails": {
     "appearance": "dark",
     "background": "/images/og-background.png"
   },
   "navbar": {
-    "primary": {
-      "type": "github",
-      "href": "https://github.com/superradcompany/microsandbox"
-    }
+    "links": [
+      {
+        "label": "Dashboard",
+        "href": "https://dashboard.microsandbox.dev"
+      },
+      {
+        "label": "GitHub",
+        "icon": "github",
+        "href": "https://github.com/superradcompany/microsandbox"
+      }
+    ]
+  },
+  "interaction": {
+    "drilldown": false
   },
   "navigation": {
     "tabs": [
       {
-        "tab": "Documentation",
+        "tab": "Start",
         "groups": [
           {
-            "group": "Getting Started",
-            "icon": "rocket",
+            "group": "Get started",
             "pages": [
-              "getting-started/introduction",
-              "getting-started/quickstart",
-              "getting-started/browser",
-              "getting-started/mobile",
-              "getting-started/managed-cloud",
-              "getting-started/agents"
-            ]
-          },
-          {
-            "group": "Sandboxes",
-            "icon": "box",
-            "pages": [
-              "sandboxes/overview",
-              "sandboxes/lifecycle",
-              "sandboxes/commands",
-              "sandboxes/filesystem",
-              "sandboxes/secrets",
-              "images/overview",
-              "sandboxes/volumes",
-              "sandboxes/services",
-              "sandboxes/ssh",
-              "sandboxes/snapshots",
-              "sandboxes/tuning",
-              "sandboxes/labels",
-              "sandboxes/logs",
-              "sandboxes/metrics",
-              "sandboxes/bootstrap"
-            ]
-          },
-          {
-            "group": "Networking",
-            "icon": "network-wired",
-            "pages": [
-              "networking/overview",
-              "networking/tls",
-              "networking/dns",
-              "networking/outbound-proxy",
-              "networking/host-sockets"
-            ]
-          },
-          {
-            "group": "Deep dive",
-            "icon": "gauge",
-            "pages": [
-              "operations/runtimes",
-              "operations/configuration",
-              "observability/msb-metrics",
-              "sandboxes/optimization"
-            ]
-          },
-          {
-            "group": "Troubleshooting",
-            "icon": "screwdriver-wrench",
-            "pages": [
-              "troubleshooting/linux",
-              "troubleshooting/macos",
-              "troubleshooting/windows",
-              "troubleshooting/browser",
-              "troubleshooting/mobile"
+              "getting-started/introduction"
             ]
           }
         ]
       },
       {
-        "tab": "SDKs & CLI",
-        "groups": [
+        "tab": "Desktop",
+        "menu": [
           {
-            "group": "Getting Started",
-            "icon": "flag",
-            "pages": [
-              "sdk/overview",
-              "sdk/setup",
-              "getting-started/versions",
-              "sdk/errors",
-              "configuration"
-            ]
-          },
-          {
-            "group": "SDKs",
-            "icon": "code",
-            "pages": [
+            "item": "Native VM",
+            "icon": "/images/native.svg",
+            "description": "Uses your machine’s hypervisor",
+            "groups": [
               {
-                "group": "TypeScript",
-                "icon": "js",
-                "expanded": false,
+                "group": "Native VM",
                 "pages": [
-                  "sdk/typescript/sandbox",
-                  "sdk/typescript/execution",
-                  "sdk/typescript/ssh",
-                  "sdk/typescript/filesystem",
-                  "sdk/typescript/volumes",
-                  "sdk/typescript/services",
-                  "sdk/typescript/networking",
-                  "sdk/typescript/proxies",
-                  "sdk/typescript/vsock",
-                  "sdk/typescript/secrets",
-                  "sdk/typescript/snapshots",
-                  "sdk/typescript/images",
-                  "sdk/typescript/agent-client",
+                  "desktop/native/quickstart",
+                  "desktop/native/commands",
+                  "desktop/native/files",
+                  "desktop/native/snapshots",
+                  "desktop/native/getting-started/quickstart",
+                  "desktop/native/getting-started/agents"
+                ]
+              },
+              {
+                "group": "Guides",
+                "pages": [
                   {
-                    "group": "Browser",
-                    "icon": "globe",
+                    "group": "Sandboxes",
                     "expanded": false,
                     "pages": [
-                      "sdk/typescript/browser/sandbox",
-                      "sdk/typescript/browser/execution",
-                      "sdk/typescript/browser/filesystem",
-                      "sdk/typescript/browser/networking",
-                      "sdk/typescript/browser/snapshots",
-                      "sdk/typescript/browser/volumes",
-                      "sdk/typescript/browser/terminal",
-                      "sdk/typescript/browser/frameworks"
+                      "desktop/native/sandboxes/overview",
+                      "desktop/native/sandboxes/lifecycle",
+                      "desktop/native/sandboxes/commands",
+                      "desktop/native/sandboxes/filesystem",
+                      "desktop/native/sandboxes/secrets",
+                      "desktop/native/images/overview",
+                      "desktop/native/sandboxes/volumes",
+                      "desktop/native/sandboxes/ssh",
+                      "desktop/native/sandboxes/snapshots",
+                      "desktop/native/sandboxes/tuning",
+                      "desktop/native/sandboxes/labels",
+                      "desktop/native/sandboxes/logs",
+                      "desktop/native/sandboxes/metrics",
+                      "desktop/native/sandboxes/bootstrap"
+                    ]
+                  },
+                  {
+                    "group": "Networking",
+                    "expanded": false,
+                    "pages": [
+                      "desktop/native/networking/overview",
+                      "desktop/native/networking/tls",
+                      "desktop/native/networking/dns",
+                      "desktop/native/networking/outbound-proxy",
+                      "desktop/native/networking/host-sockets"
                     ]
                   }
                 ]
               },
               {
-                "group": "Rust",
-                "icon": "rust",
-                "expanded": false,
+                "group": "Reference",
                 "pages": [
-                  "sdk/rust/sandbox",
-                  "sdk/rust/configuration",
-                  "sdk/rust/execution",
-                  "sdk/rust/ssh",
-                  "sdk/rust/filesystem",
-                  "sdk/rust/volumes",
-                  "sdk/rust/services",
-                  "sdk/rust/networking",
-                  "sdk/rust/proxies",
-                  "sdk/rust/vsock",
-                  "sdk/rust/secrets",
-                  "sdk/rust/snapshots",
-                  "sdk/rust/images",
-                  "sdk/rust/agent-client"
+                  {
+                    "group": "SDK setup",
+                    "pages": [
+                      "desktop/native/sdk/overview",
+                      "desktop/native/sdk/setup",
+                      "desktop/native/getting-started/versions",
+                      "desktop/native/sdk/errors",
+                      "desktop/native/configuration",
+                      "desktop/native/sdk/storage"
+                    ],
+                    "expanded": false
+                  },
+                  {
+                    "group": "SDKs",
+                    "pages": [
+                      {
+                        "group": "TypeScript",
+                        "icon": "js",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/sdk/typescript/sandbox",
+                          "desktop/native/sdk/typescript/execution",
+                          "desktop/native/sdk/typescript/ssh",
+                          "desktop/native/sdk/typescript/filesystem",
+                          "desktop/native/sdk/typescript/volumes",
+                          "desktop/native/sdk/typescript/networking",
+                          "desktop/native/sdk/typescript/proxies",
+                          "desktop/native/sdk/typescript/vsock",
+                          "desktop/native/sdk/typescript/secrets",
+                          "desktop/native/sdk/typescript/snapshots",
+                          "desktop/native/sdk/typescript/images",
+                          "desktop/native/sdk/typescript/agent-client"
+                        ]
+                      },
+                      {
+                        "group": "Rust",
+                        "icon": "rust",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/sdk/rust/sandbox",
+                          "desktop/native/sdk/rust/configuration",
+                          "desktop/native/sdk/rust/execution",
+                          "desktop/native/sdk/rust/ssh",
+                          "desktop/native/sdk/rust/filesystem",
+                          "desktop/native/sdk/rust/volumes",
+                          "desktop/native/sdk/rust/networking",
+                          "desktop/native/sdk/rust/proxies",
+                          "desktop/native/sdk/rust/vsock",
+                          "desktop/native/sdk/rust/secrets",
+                          "desktop/native/sdk/rust/snapshots",
+                          "desktop/native/sdk/rust/images",
+                          "desktop/native/sdk/rust/agent-client"
+                        ]
+                      },
+                      {
+                        "group": "Python",
+                        "icon": "python",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/sdk/python/sandbox",
+                          "desktop/native/sdk/python/execution",
+                          "desktop/native/sdk/python/ssh",
+                          "desktop/native/sdk/python/filesystem",
+                          "desktop/native/sdk/python/volumes",
+                          "desktop/native/sdk/python/networking",
+                          "desktop/native/sdk/python/proxies",
+                          "desktop/native/sdk/python/vsock",
+                          "desktop/native/sdk/python/secrets",
+                          "desktop/native/sdk/python/snapshots",
+                          "desktop/native/sdk/python/images",
+                          "desktop/native/sdk/python/agent-client"
+                        ]
+                      },
+                      {
+                        "group": "Go",
+                        "icon": "golang",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/sdk/go/sandbox",
+                          "desktop/native/sdk/go/execution",
+                          "desktop/native/sdk/go/ssh",
+                          "desktop/native/sdk/go/filesystem",
+                          "desktop/native/sdk/go/volumes",
+                          "desktop/native/sdk/go/images",
+                          "desktop/native/sdk/go/networking",
+                          "desktop/native/sdk/go/proxies",
+                          "desktop/native/sdk/go/vsock",
+                          "desktop/native/sdk/go/secrets",
+                          "desktop/native/sdk/go/snapshots",
+                          "desktop/native/sdk/go/agent-client"
+                        ]
+                      },
+                      {
+                        "group": "Ruby",
+                        "icon": "gem",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/sdk/ruby/sandbox",
+                          "desktop/native/sdk/ruby/configuration",
+                          "desktop/native/sdk/ruby/execution",
+                          "desktop/native/sdk/ruby/ssh",
+                          "desktop/native/sdk/ruby/filesystem",
+                          "desktop/native/sdk/ruby/volumes",
+                          "desktop/native/sdk/ruby/networking",
+                          "desktop/native/sdk/ruby/vsock",
+                          "desktop/native/sdk/ruby/snapshots",
+                          "desktop/native/sdk/ruby/images"
+                        ]
+                      },
+                      {
+                        "group": "Swift",
+                        "icon": "apple",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/sdk/swift/sandbox",
+                          "desktop/native/sdk/swift/execution",
+                          "desktop/native/sdk/swift/filesystem",
+                          "desktop/native/sdk/swift/networking",
+                          "desktop/native/sdk/swift/snapshots",
+                          "desktop/native/sdk/swift/volumes"
+                        ]
+                      },
+                      {
+                        "group": "Kotlin",
+                        "icon": "android",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/sdk/kotlin/sandbox",
+                          "desktop/native/sdk/kotlin/execution",
+                          "desktop/native/sdk/kotlin/filesystem",
+                          "desktop/native/sdk/kotlin/networking",
+                          "desktop/native/sdk/kotlin/snapshots",
+                          "desktop/native/sdk/kotlin/volumes"
+                        ]
+                      },
+                      {
+                        "group": "Dart",
+                        "icon": "mobile-screen",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/sdk/dart/sandbox",
+                          "desktop/native/sdk/dart/execution"
+                        ]
+                      }
+                    ],
+                    "expanded": false
+                  },
+                  {
+                    "group": "CLI",
+                    "pages": [
+                      "desktop/native/cli/overview",
+                      "desktop/native/cli/configuration",
+                      "desktop/native/cli/sandbox-commands",
+                      "desktop/native/cli/snapshot-commands",
+                      "desktop/native/cli/ssh-commands",
+                      "desktop/native/cli/volume-commands",
+                      "desktop/native/cli/storage-commands",
+                      "desktop/native/cli/image-commands",
+                      "desktop/native/cli/registry-commands",
+                      "desktop/native/cli/secret-commands",
+                      "desktop/native/cli/management"
+                    ],
+                    "expanded": false
+                  }
                 ]
               },
               {
-                "group": "Python",
-                "icon": "python",
-                "expanded": false,
+                "group": "Manage your VM",
                 "pages": [
-                  "sdk/python/sandbox",
-                  "sdk/python/execution",
-                  "sdk/python/ssh",
-                  "sdk/python/filesystem",
-                  "sdk/python/volumes",
-                  "sdk/python/services",
-                  "sdk/python/networking",
-                  "sdk/python/proxies",
-                  "sdk/python/vsock",
-                  "sdk/python/secrets",
-                  "sdk/python/snapshots",
-                  "sdk/python/images",
-                  "sdk/python/agent-client"
+                  {
+                    "group": "Runtime",
+                    "pages": [
+                      "desktop/native/sandboxes/vm-backends",
+                      "desktop/native/operations/configuration",
+                      "desktop/native/observability/msb-metrics",
+                      "desktop/native/sandboxes/optimization"
+                    ],
+                    "expanded": false
+                  },
+                  {
+                    "group": "Security",
+                    "pages": [
+                      "desktop/native/security/overview",
+                      "desktop/native/security/isolation",
+                      "desktop/native/security/filesystem",
+                      "desktop/native/security/network",
+                      "desktop/native/security/secrets",
+                      "desktop/native/security/hardening"
+                    ],
+                    "expanded": false
+                  },
+                  {
+                    "group": "Troubleshooting",
+                    "pages": [
+                      "desktop/native/troubleshooting/linux",
+                      "desktop/native/troubleshooting/macos",
+                      "desktop/native/troubleshooting/windows"
+                    ],
+                    "expanded": false
+                  }
                 ]
               },
               {
-                "group": "Go",
-                "icon": "golang",
-                "expanded": false,
+                "group": "Updates",
                 "pages": [
-                  "sdk/go/sandbox",
-                  "sdk/go/execution",
-                  "sdk/go/ssh",
-                  "sdk/go/filesystem",
-                  "sdk/go/volumes",
-                  "sdk/go/services",
-                  "sdk/go/images",
-                  "sdk/go/networking",
-                  "sdk/go/proxies",
-                  "sdk/go/vsock",
-                  "sdk/go/secrets",
-                  "sdk/go/snapshots",
-                  "sdk/go/agent-client"
-                ]
-              },
-              {
-                "group": "Ruby",
-                "icon": "gem",
-                "expanded": false,
-                "pages": [
-                  "sdk/ruby/sandbox",
-                  "sdk/ruby/configuration",
-                  "sdk/ruby/execution",
-                  "sdk/ruby/ssh",
-                  "sdk/ruby/filesystem",
-                  "sdk/ruby/volumes",
-                  "sdk/ruby/services",
-                  "sdk/ruby/networking",
-                  "sdk/ruby/vsock",
-                  "sdk/ruby/snapshots",
-                  "sdk/ruby/images"
-                ]
-              },
-              {
-                "group": "Swift",
-                "icon": "apple",
-                "expanded": false,
-                "pages": [
-                  "sdk/swift/sandbox",
-                  "sdk/swift/execution",
-                  "sdk/swift/filesystem",
-                  "sdk/swift/networking",
-                  "sdk/swift/snapshots",
-                  "sdk/swift/volumes"
-                ]
-              },
-              {
-                "group": "Kotlin",
-                "icon": "android",
-                "expanded": false,
-                "pages": [
-                  "sdk/kotlin/sandbox",
-                  "sdk/kotlin/execution",
-                  "sdk/kotlin/filesystem",
-                  "sdk/kotlin/networking",
-                  "sdk/kotlin/snapshots",
-                  "sdk/kotlin/volumes"
-                ]
-              },
-              {
-                "group": "Dart",
-                "icon": "mobile-screen",
-                "expanded": false,
-                "pages": [
-                  "sdk/dart/sandbox",
-                  "sdk/dart/execution",
-                  "sdk/dart/filesystem",
-                  "sdk/dart/networking",
-                  "sdk/dart/snapshots",
-                  "sdk/dart/volumes",
-                  "sdk/dart/errors"
+                  {
+                    "group": "Release notes",
+                    "expanded": false,
+                    "pages": [
+                      "desktop/native/changelog/v0.8.0",
+                      {
+                        "group": "v0.7",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/native/changelog/v0.7.16",
+                          "desktop/native/changelog/v0.7.15",
+                          "desktop/native/changelog/v0.7.14",
+                          "desktop/native/changelog/v0.7.13",
+                          "desktop/native/changelog/v0.7.12",
+                          "desktop/native/changelog/v0.7.11",
+                          "desktop/native/changelog/v0.7.10",
+                          "desktop/native/changelog/v0.7.9",
+                          "desktop/native/changelog/v0.7.8",
+                          "desktop/native/changelog/v0.7.7",
+                          "desktop/native/changelog/v0.7.6",
+                          "desktop/native/changelog/v0.7.5",
+                          "desktop/native/changelog/v0.7.4",
+                          "desktop/native/changelog/v0.7.3",
+                          "desktop/native/changelog/v0.7.2",
+                          "desktop/native/changelog/v0.7.1",
+                          "desktop/native/changelog/v0.7.0"
+                        ]
+                      },
+                      {
+                        "group": "Past updates",
+                        "pages": [
+                          {
+                            "group": "September 2026",
+                            "expanded": false,
+                            "pages": [
+                              "desktop/native/changelog/2026-09-25",
+                              "desktop/native/changelog/2026-09-11",
+                              "desktop/native/changelog/2026-09-04"
+                            ]
+                          },
+                          {
+                            "group": "August 2026",
+                            "expanded": false,
+                            "pages": [
+                              "desktop/native/changelog/2026-08-28",
+                              "desktop/native/changelog/2026-08-26",
+                              "desktop/native/changelog/2026-08-21",
+                              "desktop/native/changelog/2026-08-14",
+                              "desktop/native/changelog/2026-08-07"
+                            ]
+                          },
+                          {
+                            "group": "July 2026",
+                            "expanded": false,
+                            "pages": [
+                              "desktop/native/changelog/2026-07-31",
+                              "desktop/native/changelog/2026-07-24",
+                              "desktop/native/changelog/2026-07-17",
+                              "desktop/native/changelog/2026-07-10",
+                              "desktop/native/changelog/2026-07-05"
+                            ]
+                          },
+                          {
+                            "group": "June 2026",
+                            "expanded": false,
+                            "pages": [
+                              "desktop/native/changelog/2026-06-26",
+                              "desktop/native/changelog/2026-06-19",
+                              "desktop/native/changelog/2026-06-12",
+                              "desktop/native/changelog/2026-06-05"
+                            ]
+                          },
+                          {
+                            "group": "May 2026",
+                            "expanded": false,
+                            "pages": [
+                              "desktop/native/changelog/2026-05-29",
+                              "desktop/native/changelog/2026-05-22",
+                              "desktop/native/changelog/2026-05-15",
+                              "desktop/native/changelog/2026-05-01"
+                            ]
+                          },
+                          {
+                            "group": "April 2026",
+                            "expanded": false,
+                            "pages": [
+                              "desktop/native/changelog/2026-04-24",
+                              "desktop/native/changelog/2026-04-17",
+                              "desktop/native/changelog/2026-04-10",
+                              "desktop/native/changelog/2026-04-03"
+                            ]
+                          }
+                        ],
+                        "expanded": false
+                      }
+                    ]
+                  },
+                  {
+                    "group": "Migration guides",
+                    "expanded": false,
+                    "pages": [
+                      "desktop/native/migrations/overview",
+                      "desktop/native/migrations/v0.8",
+                      "desktop/native/migrations/v0.7"
+                    ]
+                  }
                 ]
               }
             ]
           },
           {
-            "group": "CLI",
-            "icon": "terminal",
-            "pages": [
-              "cli/overview",
-              "cli/configuration",
-              "cli/sandbox-commands",
-              "cli/snapshot-commands",
-              "cli/ssh-commands",
-              "cli/volume-commands",
-              "cli/service-commands",
-              "cli/storage-commands",
-              "cli/image-commands",
-              "cli/registry-commands",
-              "cli/secret-commands",
-              "cli/management"
+            "item": "Wasm VM",
+            "icon": "/images/wasm.svg",
+            "description": "Runs without a hypervisor",
+            "groups": [
+              {
+                "group": "Wasm VM",
+                "pages": [
+                  "desktop/wasm/quickstart",
+                  "desktop/wasm/commands",
+                  "desktop/wasm/files",
+                  "desktop/wasm/snapshots",
+                  "desktop/wasm/getting-started/quickstart",
+                  "desktop/wasm/getting-started/agents"
+                ]
+              },
+              {
+                "group": "Guides",
+                "pages": [
+                  {
+                    "group": "Sandboxes",
+                    "expanded": false,
+                    "pages": [
+                      "desktop/wasm/sandboxes/overview",
+                      "desktop/wasm/sandboxes/lifecycle",
+                      "desktop/wasm/sandboxes/commands",
+                      "desktop/wasm/sandboxes/filesystem",
+                      "desktop/wasm/sandboxes/secrets",
+                      "desktop/wasm/images/overview",
+                      "desktop/wasm/sandboxes/volumes",
+                      "desktop/wasm/sandboxes/ssh",
+                      "desktop/wasm/sandboxes/snapshots",
+                      "desktop/wasm/sandboxes/tuning",
+                      "desktop/wasm/sandboxes/labels",
+                      "desktop/wasm/sandboxes/logs",
+                      "desktop/wasm/sandboxes/metrics",
+                      "desktop/wasm/sandboxes/bootstrap"
+                    ]
+                  },
+                  {
+                    "group": "Networking",
+                    "expanded": false,
+                    "pages": [
+                      "desktop/wasm/networking/overview",
+                      "desktop/wasm/networking/tls",
+                      "desktop/wasm/networking/dns",
+                      "desktop/wasm/networking/outbound-proxy",
+                      "desktop/wasm/networking/host-sockets"
+                    ]
+                  }
+                ]
+              },
+              {
+                "group": "Reference",
+                "pages": [
+                  {
+                    "group": "SDK setup",
+                    "pages": [
+                      "desktop/wasm/sdk/overview",
+                      "desktop/wasm/sdk/errors",
+                      "desktop/wasm/configuration",
+                      "desktop/wasm/sdk/storage"
+                    ],
+                    "expanded": false
+                  },
+                  {
+                    "group": "SDKs",
+                    "pages": [
+                      {
+                        "group": "TypeScript",
+                        "icon": "js",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/wasm/sdk/typescript/sandbox",
+                          "desktop/wasm/sdk/typescript/execution",
+                          "desktop/wasm/sdk/typescript/ssh",
+                          "desktop/wasm/sdk/typescript/filesystem",
+                          "desktop/wasm/sdk/typescript/volumes",
+                          "desktop/wasm/sdk/typescript/networking",
+                          "desktop/wasm/sdk/typescript/proxies",
+                          "desktop/wasm/sdk/typescript/vsock",
+                          "desktop/wasm/sdk/typescript/secrets",
+                          "desktop/wasm/sdk/typescript/snapshots",
+                          "desktop/wasm/sdk/typescript/images",
+                          "desktop/wasm/sdk/typescript/agent-client"
+                        ]
+                      },
+                      {
+                        "group": "Rust",
+                        "icon": "rust",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/wasm/sdk/rust/sandbox",
+                          "desktop/wasm/sdk/rust/configuration",
+                          "desktop/wasm/sdk/rust/execution",
+                          "desktop/wasm/sdk/rust/ssh",
+                          "desktop/wasm/sdk/rust/filesystem",
+                          "desktop/wasm/sdk/rust/volumes",
+                          "desktop/wasm/sdk/rust/networking",
+                          "desktop/wasm/sdk/rust/proxies",
+                          "desktop/wasm/sdk/rust/vsock",
+                          "desktop/wasm/sdk/rust/secrets",
+                          "desktop/wasm/sdk/rust/snapshots",
+                          "desktop/wasm/sdk/rust/images",
+                          "desktop/wasm/sdk/rust/agent-client"
+                        ]
+                      },
+                      {
+                        "group": "Python",
+                        "icon": "python",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/wasm/sdk/python/sandbox",
+                          "desktop/wasm/sdk/python/execution",
+                          "desktop/wasm/sdk/python/ssh",
+                          "desktop/wasm/sdk/python/filesystem",
+                          "desktop/wasm/sdk/python/volumes",
+                          "desktop/wasm/sdk/python/networking",
+                          "desktop/wasm/sdk/python/proxies",
+                          "desktop/wasm/sdk/python/vsock",
+                          "desktop/wasm/sdk/python/secrets",
+                          "desktop/wasm/sdk/python/snapshots",
+                          "desktop/wasm/sdk/python/images",
+                          "desktop/wasm/sdk/python/agent-client"
+                        ]
+                      },
+                      {
+                        "group": "Go",
+                        "icon": "golang",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/wasm/sdk/go/sandbox",
+                          "desktop/wasm/sdk/go/execution",
+                          "desktop/wasm/sdk/go/ssh",
+                          "desktop/wasm/sdk/go/filesystem",
+                          "desktop/wasm/sdk/go/volumes",
+                          "desktop/wasm/sdk/go/images",
+                          "desktop/wasm/sdk/go/networking",
+                          "desktop/wasm/sdk/go/proxies",
+                          "desktop/wasm/sdk/go/vsock",
+                          "desktop/wasm/sdk/go/secrets",
+                          "desktop/wasm/sdk/go/snapshots",
+                          "desktop/wasm/sdk/go/agent-client"
+                        ]
+                      },
+                      {
+                        "group": "Ruby",
+                        "icon": "gem",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/wasm/sdk/ruby/sandbox",
+                          "desktop/wasm/sdk/ruby/configuration",
+                          "desktop/wasm/sdk/ruby/execution",
+                          "desktop/wasm/sdk/ruby/ssh",
+                          "desktop/wasm/sdk/ruby/filesystem",
+                          "desktop/wasm/sdk/ruby/volumes",
+                          "desktop/wasm/sdk/ruby/networking",
+                          "desktop/wasm/sdk/ruby/vsock",
+                          "desktop/wasm/sdk/ruby/snapshots",
+                          "desktop/wasm/sdk/ruby/images"
+                        ]
+                      },
+                      {
+                        "group": "Swift",
+                        "icon": "apple",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/wasm/sdk/swift/sandbox",
+                          "desktop/wasm/sdk/swift/execution",
+                          "desktop/wasm/sdk/swift/filesystem",
+                          "desktop/wasm/sdk/swift/networking",
+                          "desktop/wasm/sdk/swift/snapshots",
+                          "desktop/wasm/sdk/swift/volumes"
+                        ]
+                      },
+                      {
+                        "group": "Kotlin",
+                        "icon": "android",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/wasm/sdk/kotlin/sandbox",
+                          "desktop/wasm/sdk/kotlin/execution",
+                          "desktop/wasm/sdk/kotlin/filesystem",
+                          "desktop/wasm/sdk/kotlin/networking",
+                          "desktop/wasm/sdk/kotlin/snapshots",
+                          "desktop/wasm/sdk/kotlin/volumes"
+                        ]
+                      },
+                      {
+                        "group": "Dart",
+                        "icon": "mobile-screen",
+                        "expanded": false,
+                        "pages": [
+                          "desktop/wasm/sdk/dart/sandbox",
+                          "desktop/wasm/sdk/dart/execution"
+                        ]
+                      }
+                    ],
+                    "expanded": false
+                  },
+                  {
+                    "group": "CLI",
+                    "pages": [
+                      "desktop/wasm/cli/overview",
+                      "desktop/wasm/cli/configuration",
+                      "desktop/wasm/cli/sandbox-commands",
+                      "desktop/wasm/cli/snapshot-commands",
+                      "desktop/wasm/cli/ssh-commands",
+                      "desktop/wasm/cli/volume-commands",
+                      "desktop/wasm/cli/storage-commands",
+                      "desktop/wasm/cli/image-commands",
+                      "desktop/wasm/cli/registry-commands",
+                      "desktop/wasm/cli/secret-commands",
+                      "desktop/wasm/cli/management"
+                    ],
+                    "expanded": false
+                  }
+                ]
+              },
+              {
+                "group": "Manage your VM",
+                "pages": [
+                  "desktop/wasm/sandboxes/vm-backends",
+                  {
+                    "group": "Operations",
+                    "pages": [
+                      "desktop/wasm/security/network",
+                      "desktop/wasm/security/secrets",
+                      "desktop/wasm/operations/configuration",
+                      "desktop/wasm/observability/msb-metrics",
+                      "desktop/wasm/sandboxes/optimization"
+                    ],
+                    "expanded": false
+                  },
+                  "desktop/wasm/troubleshooting"
+                ]
+              },
+              {
+                "group": "Updates",
+                "pages": [
+                  "desktop/wasm/migrations/overview",
+                  "desktop/wasm/changelog/preview"
+                ]
+              }
             ]
           }
         ]
       },
       {
-        "tab": "Managed Cloud",
+        "tab": "Mobile",
         "groups": [
           {
-            "group": "Managed Cloud",
-            "icon": "cloud",
+            "group": "Get started",
             "pages": [
-              "cloud/overview",
-              "cloud/connect",
-              "cloud/pricing",
-              "cloud/limitations"
+              "mobile/quickstart",
+              "mobile/sdk-setup",
+              "mobile/ios",
+              "mobile/android"
             ]
           },
           {
-            "group": "API Reference",
-            "icon": "book-open",
+            "group": "App integration",
             "pages": [
-              "api-reference/overview",
+              "mobile/commands",
+              "mobile/files",
+              "mobile/snapshots",
+              "mobile/bridge"
+            ]
+          },
+          {
+            "group": "Reference",
+            "pages": [
+              "mobile/configuration",
               {
-                "group": "API keys",
-                "icon": "key",
-                "openapi": {
-                  "source": "/api-reference/openapi.json",
-                  "directory": "api-reference/endpoints"
-                },
-                "expanded": false
-              },
-              {
-                "group": "Personal tokens",
-                "icon": "user",
-                "openapi": {
-                  "source": "/api-reference/openapi.personal.json",
-                  "directory": "api-reference/personal"
-                },
-                "expanded": false
+                "group": "SDKs",
+                "pages": [
+                  {
+                    "group": "TypeScript",
+                    "pages": [
+                      "mobile/sdk/typescript/sandbox",
+                      "mobile/sdk/typescript/execution",
+                      "mobile/sdk/typescript/filesystem"
+                    ],
+                    "icon": "js"
+                  },
+                  {
+                    "group": "Swift",
+                    "icon": "apple",
+                    "expanded": false,
+                    "pages": [
+                      "mobile/sdk/swift/sandbox",
+                      "mobile/sdk/swift/execution",
+                      "mobile/sdk/swift/filesystem",
+                      "mobile/sdk/swift/networking",
+                      "mobile/sdk/swift/snapshots",
+                      "mobile/sdk/swift/volumes"
+                    ]
+                  },
+                  {
+                    "group": "Kotlin",
+                    "icon": "android",
+                    "expanded": false,
+                    "pages": [
+                      "mobile/sdk/kotlin/sandbox",
+                      "mobile/sdk/kotlin/execution",
+                      "mobile/sdk/kotlin/filesystem",
+                      "mobile/sdk/kotlin/networking",
+                      "mobile/sdk/kotlin/snapshots",
+                      "mobile/sdk/kotlin/volumes"
+                    ]
+                  },
+                  {
+                    "group": "Dart",
+                    "icon": "mobile-screen",
+                    "expanded": false,
+                    "pages": [
+                      "mobile/sdk/dart/sandbox",
+                      "mobile/sdk/dart/execution",
+                      "mobile/sdk/dart/filesystem",
+                      "mobile/sdk/dart/networking",
+                      "mobile/sdk/dart/snapshots",
+                      "mobile/sdk/dart/volumes",
+                      "mobile/sdk/dart/errors"
+                    ]
+                  }
+                ]
               }
-            ],
-            "expanded": false
+            ]
+          },
+          {
+            "group": "Help",
+            "pages": [
+              "mobile/troubleshooting"
+            ]
+          },
+          {
+            "group": "Updates",
+            "pages": [
+              "mobile/migrations/overview",
+              "mobile/changelog/preview"
+            ]
           }
         ]
       },
       {
-        "tab": "How-to guides",
+        "tab": "Web",
         "groups": [
           {
-            "group": "How-to guides",
+            "group": "Get started",
             "pages": [
-              "how-to/overview",
+              "web/quickstart",
+              "web/flutter"
+            ]
+          },
+          {
+            "group": "App integration",
+            "pages": [
+              "web/commands",
+              "web/files",
+              "web/snapshots"
+            ]
+          },
+          {
+            "group": "Reference",
+            "pages": [
+              "web/configuration",
+              {
+                "group": "SDKs",
+                "pages": [
+                  {
+                    "group": "TypeScript",
+                    "pages": [
+                      "web/sdk/typescript/sandbox",
+                      "web/sdk/typescript/execution",
+                      "web/sdk/typescript/filesystem",
+                      "web/sdk/typescript/terminal",
+                      "web/sdk/typescript/volumes",
+                      "web/sdk/typescript/snapshots",
+                      "web/sdk/typescript/networking",
+                      "web/sdk/typescript/frameworks"
+                    ],
+                    "icon": "js"
+                  },
+                  {
+                    "group": "Dart",
+                    "icon": "mobile-screen",
+                    "expanded": false,
+                    "pages": [
+                      "web/sdk/dart/sandbox",
+                      "web/sdk/dart/execution",
+                      "web/sdk/dart/filesystem",
+                      "web/sdk/dart/networking",
+                      "web/sdk/dart/snapshots",
+                      "web/sdk/dart/volumes",
+                      "web/sdk/dart/errors"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "group": "Help",
+            "pages": [
+              "web/troubleshooting"
+            ]
+          },
+          {
+            "group": "Updates",
+            "pages": [
+              "web/migrations/overview",
+              "web/changelog/preview"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Cloud",
+        "groups": [
+          {
+            "group": "Get started",
+            "pages": [
+              "cloud/quickstart",
+              "cloud/commands",
+              "cloud/files",
+              "cloud/snapshots",
+              "cloud/getting-started/quickstart",
+              "cloud/connect"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              {
+                "group": "Sandboxes",
+                "expanded": false,
+                "pages": [
+                  "cloud/sandboxes/overview",
+                  "cloud/sandboxes/lifecycle",
+                  "cloud/sandboxes/secrets",
+                  "cloud/images/overview",
+                  "cloud/sandboxes/volumes",
+                  "cloud/sandboxes/ssh"
+                ]
+              },
+              {
+                "group": "Networking",
+                "expanded": false,
+                "pages": [
+                  "cloud/networking/overview",
+                  "cloud/sandboxes/services",
+                  "cloud/services"
+                ]
+              },
+              {
+                "group": "Teams and billing",
+                "pages": [
+                  "cloud/overview",
+                  "cloud/team-access",
+                  "cloud/audit-logs",
+                  "cloud/pricing",
+                  "cloud/limitations"
+                ],
+                "expanded": false
+              },
+              "cloud/monitoring"
+            ]
+          },
+          {
+            "group": "Reference",
+            "pages": [
+              "cloud/configuration",
+              "cloud/sdk/overview",
+              {
+                "group": "SDKs",
+                "pages": [
+                  {
+                    "group": "TypeScript",
+                    "icon": "js",
+                    "expanded": false,
+                    "pages": [
+                      "cloud/sdk/typescript/sandbox",
+                      "cloud/sdk/typescript/execution",
+                      "cloud/sdk/typescript/ssh",
+                      "cloud/sdk/typescript/filesystem",
+                      "cloud/sdk/typescript/volumes",
+                      "cloud/sdk/typescript/services",
+                      "cloud/sdk/typescript/networking",
+                      "cloud/sdk/typescript/secrets",
+                      "cloud/sdk/typescript/snapshots"
+                    ]
+                  },
+                  {
+                    "group": "Rust",
+                    "icon": "rust",
+                    "expanded": false,
+                    "pages": [
+                      "cloud/sdk/rust/sandbox",
+                      "cloud/sdk/rust/configuration",
+                      "cloud/sdk/rust/execution",
+                      "cloud/sdk/rust/ssh",
+                      "cloud/sdk/rust/filesystem",
+                      "cloud/sdk/rust/volumes",
+                      "cloud/sdk/rust/services",
+                      "cloud/sdk/rust/networking",
+                      "cloud/sdk/rust/secrets",
+                      "cloud/sdk/rust/snapshots"
+                    ]
+                  },
+                  {
+                    "group": "Python",
+                    "icon": "python",
+                    "expanded": false,
+                    "pages": [
+                      "cloud/sdk/python/sandbox",
+                      "cloud/sdk/python/execution",
+                      "cloud/sdk/python/ssh",
+                      "cloud/sdk/python/filesystem",
+                      "cloud/sdk/python/volumes",
+                      "cloud/sdk/python/services",
+                      "cloud/sdk/python/networking",
+                      "cloud/sdk/python/secrets",
+                      "cloud/sdk/python/snapshots"
+                    ]
+                  },
+                  {
+                    "group": "Go",
+                    "icon": "golang",
+                    "expanded": false,
+                    "pages": [
+                      "cloud/sdk/go/sandbox",
+                      "cloud/sdk/go/execution",
+                      "cloud/sdk/go/ssh",
+                      "cloud/sdk/go/filesystem",
+                      "cloud/sdk/go/volumes",
+                      "cloud/sdk/go/services",
+                      "cloud/sdk/go/networking",
+                      "cloud/sdk/go/secrets",
+                      "cloud/sdk/go/snapshots"
+                    ]
+                  },
+                  {
+                    "group": "Ruby",
+                    "icon": "gem",
+                    "expanded": false,
+                    "pages": [
+                      "cloud/sdk/ruby/sandbox",
+                      "cloud/sdk/ruby/configuration",
+                      "cloud/sdk/ruby/execution",
+                      "cloud/sdk/ruby/ssh",
+                      "cloud/sdk/ruby/filesystem",
+                      "cloud/sdk/ruby/volumes",
+                      "cloud/sdk/ruby/services",
+                      "cloud/sdk/ruby/networking",
+                      "cloud/sdk/ruby/snapshots"
+                    ]
+                  },
+                  {
+                    "group": "Swift",
+                    "icon": "apple",
+                    "expanded": false,
+                    "pages": [
+                      "cloud/sdk/swift/sandbox",
+                      "cloud/sdk/swift/execution",
+                      "cloud/sdk/swift/filesystem",
+                      "cloud/sdk/swift/networking"
+                    ]
+                  },
+                  {
+                    "group": "Kotlin",
+                    "icon": "android",
+                    "expanded": false,
+                    "pages": [
+                      "cloud/sdk/kotlin/sandbox",
+                      "cloud/sdk/kotlin/execution",
+                      "cloud/sdk/kotlin/filesystem",
+                      "cloud/sdk/kotlin/networking"
+                    ]
+                  },
+                  {
+                    "group": "Dart",
+                    "icon": "mobile-screen",
+                    "expanded": false,
+                    "pages": [
+                      "cloud/sdk/dart/sandbox",
+                      "cloud/sdk/dart/execution"
+                    ]
+                  }
+                ],
+                "expanded": false
+              },
+              "cloud/sdk/errors",
+              {
+                "group": "CLI",
+                "pages": [
+                  "cloud/cli/overview",
+                  "cloud/cli/configuration",
+                  "cloud/cli/sandbox-commands",
+                  "cloud/cli/ssh-commands",
+                  "cloud/cli/volume-commands",
+                  "cloud/cli/service-commands"
+                ],
+                "expanded": false
+              },
+              {
+                "group": "API Reference",
+                "pages": [
+                  "cloud/api-reference/overview",
+                  {
+                    "group": "API keys",
+                    "openapi": {
+                      "source": "/api-reference/openapi.json",
+                      "directory": "cloud/api-reference/endpoints"
+                    },
+                    "expanded": false
+                  },
+                  {
+                    "group": "Personal tokens",
+                    "openapi": {
+                      "source": "/api-reference/openapi.personal.json",
+                      "directory": "cloud/api-reference/personal"
+                    },
+                    "expanded": false
+                  }
+                ],
+                "expanded": false
+              }
+            ]
+          },
+          {
+            "group": "Help",
+            "pages": [
+              "cloud/troubleshooting"
+            ]
+          },
+          {
+            "group": "Updates",
+            "pages": [
+              {
+                "group": "Release notes",
+                "expanded": false,
+                "pages": [
+                  "cloud/changelog/v0.8.0",
+                  "cloud/changelog/v0.7.16",
+                  "cloud/changelog/2026-07-31",
+                  "cloud/changelog/2026-06-19"
+                ]
+              },
+              {
+                "group": "Migration guides",
+                "expanded": false,
+                "pages": [
+                  "cloud/migrations/overview",
+                  "cloud/migrations/v0.8"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Guide",
+        "groups": [
+          {
+            "group": "Examples",
+            "pages": [
+              "guide",
+              "desktop/native/how-to/overview",
+              "desktop/wasm/how-to/overview",
               {
                 "group": "Agents",
                 "expanded": false,
-                "icon": "robot",
                 "pages": [
-                  "how-to/agents/claude-code",
-                  "how-to/agents/codex",
-                  "how-to/agents/opencode",
-                  "how-to/agents/openclaw",
-                  "how-to/agents/goose",
-                  "how-to/agents/gemini-cli",
-                  "how-to/agents/hermes-agent",
-                  "how-to/agents/pi"
+                  "desktop/native/how-to/agents/claude-code",
+                  "desktop/wasm/how-to/agents/claude-code",
+                  "desktop/native/how-to/agents/codex",
+                  "desktop/wasm/how-to/agents/codex",
+                  "desktop/native/how-to/agents/opencode",
+                  "desktop/wasm/how-to/agents/opencode",
+                  "desktop/native/how-to/agents/openclaw",
+                  "desktop/wasm/how-to/agents/openclaw",
+                  "desktop/native/how-to/agents/goose",
+                  "desktop/wasm/how-to/agents/goose",
+                  "desktop/native/how-to/agents/gemini-cli",
+                  "desktop/wasm/how-to/agents/gemini-cli",
+                  "desktop/native/how-to/agents/hermes-agent",
+                  "desktop/wasm/how-to/agents/hermes-agent",
+                  "desktop/native/how-to/agents/pi",
+                  "desktop/wasm/how-to/agents/pi"
                 ]
               },
               {
                 "group": "Development",
                 "expanded": false,
-                "icon": "code",
                 "pages": [
-                  "how-to/development/vscode",
-                  "how-to/development/jetbrains-acp",
-                  "how-to/development/code-server",
-                  "how-to/development/jupyterlab",
-                  "how-to/development/vnc-desktop"
+                  "desktop/native/how-to/development/vscode",
+                  "desktop/wasm/how-to/development/vscode",
+                  "cloud/how-to/development/vscode",
+                  "desktop/native/how-to/development/jetbrains-acp",
+                  "desktop/wasm/how-to/development/jetbrains-acp",
+                  "desktop/native/how-to/development/code-server",
+                  "desktop/wasm/how-to/development/code-server",
+                  "desktop/native/how-to/development/jupyterlab",
+                  "desktop/wasm/how-to/development/jupyterlab",
+                  "desktop/native/how-to/development/vnc-desktop",
+                  "desktop/wasm/how-to/development/vnc-desktop"
                 ]
               },
               {
                 "group": "Browser automation",
                 "expanded": false,
-                "icon": "globe",
                 "pages": [
-                  "how-to/browser-automation/browser-use",
-                  "how-to/browser-automation/playwright"
+                  "desktop/native/how-to/browser-automation/browser-use",
+                  "desktop/wasm/how-to/browser-automation/browser-use",
+                  "desktop/native/how-to/browser-automation/playwright",
+                  "desktop/wasm/how-to/browser-automation/playwright"
                 ]
               },
               {
                 "group": "Workloads",
                 "expanded": false,
-                "icon": "gears",
                 "pages": [
-                  "how-to/file-processing/ffmpeg",
-                  "how-to/file-processing/libreoffice-pdf",
-                  "how-to/plugins/terraform",
-                  "how-to/data/migration-rehearsal",
-                  "how-to/web-automation/scrapy",
-                  "how-to/automation/parallel-batch-jobs"
+                  "desktop/native/how-to/file-processing/ffmpeg",
+                  "desktop/wasm/how-to/file-processing/ffmpeg",
+                  "desktop/native/how-to/file-processing/libreoffice-pdf",
+                  "desktop/wasm/how-to/file-processing/libreoffice-pdf",
+                  "desktop/native/how-to/plugins/terraform",
+                  "desktop/wasm/how-to/plugins/terraform",
+                  "desktop/native/how-to/data/migration-rehearsal",
+                  "desktop/wasm/how-to/data/migration-rehearsal",
+                  "desktop/native/how-to/web-automation/scrapy",
+                  "desktop/wasm/how-to/web-automation/scrapy",
+                  "desktop/native/how-to/automation/parallel-batch-jobs",
+                  "desktop/wasm/how-to/automation/parallel-batch-jobs"
                 ]
               },
               {
                 "group": "Sandbox setup",
                 "expanded": false,
-                "icon": "box",
                 "pages": [
-                  "how-to/docker/docker-in-sandbox",
-                  "how-to/docker/local-images",
-                  "how-to/guest/systemd-services",
-                  "how-to/sandboxing/warm-workers"
+                  "desktop/native/how-to/docker/docker-in-sandbox",
+                  "desktop/native/how-to/docker/local-images",
+                  "desktop/native/how-to/guest/systemd-services",
+                  "desktop/native/how-to/sandboxing/warm-workers",
+                  "desktop/wasm/how-to/sandboxing/warm-workers"
                 ]
               },
               {
                 "group": "Deployment",
                 "expanded": false,
-                "icon": "server",
                 "pages": [
-                  "how-to/docker/docker",
-                  "how-to/sandboxing/kubernetes"
+                  "desktop/native/how-to/docker/docker",
+                  "desktop/native/how-to/sandboxing/kubernetes"
                 ]
               },
               {
                 "group": "Storage",
                 "expanded": false,
-                "icon": "database",
                 "pages": [
-                  "how-to/data/postgresql",
-                  "how-to/data/redis",
-                  "how-to/data/juicefs-s3"
+                  "desktop/native/how-to/data/postgresql",
+                  "desktop/wasm/how-to/data/postgresql",
+                  "desktop/native/how-to/data/redis",
+                  "desktop/wasm/how-to/data/redis",
+                  "desktop/native/how-to/data/juicefs-s3",
+                  "desktop/wasm/how-to/data/juicefs-s3"
                 ]
               },
               {
                 "group": "CI/CD",
                 "expanded": false,
-                "icon": "code-pull-request",
                 "pages": [
-                  "how-to/ci-cd/github-actions-runner",
-                  "how-to/ci-cd/pr-checks",
-                  "how-to/ci-cd/compose-tests",
-                  "how-to/ci-cd/preview-deploys",
-                  "how-to/automation/dependency-audits"
+                  "desktop/native/how-to/ci-cd/github-actions-runner",
+                  "desktop/wasm/how-to/ci-cd/github-actions-runner",
+                  "desktop/native/how-to/ci-cd/pr-checks",
+                  "desktop/wasm/how-to/ci-cd/pr-checks",
+                  "desktop/native/how-to/ci-cd/compose-tests",
+                  "desktop/wasm/how-to/ci-cd/compose-tests",
+                  "desktop/native/how-to/ci-cd/preview-deploys",
+                  "desktop/wasm/how-to/ci-cd/preview-deploys",
+                  "desktop/native/how-to/automation/dependency-audits",
+                  "desktop/wasm/how-to/automation/dependency-audits"
                 ]
               },
               {
                 "group": "Observability",
                 "expanded": false,
-                "icon": "chart-line",
                 "pages": [
-                  "how-to/metrics-backends/grafana-cloud",
-                  "how-to/metrics-backends/grafana-alloy",
-                  "how-to/metrics-backends/otel-collector",
-                  "how-to/metrics-backends/prometheus",
-                  "how-to/metrics-backends/datadog"
+                  "desktop/native/how-to/metrics-backends/grafana-cloud",
+                  "desktop/wasm/how-to/metrics-backends/grafana-cloud",
+                  "desktop/native/how-to/metrics-backends/grafana-alloy",
+                  "desktop/wasm/how-to/metrics-backends/grafana-alloy",
+                  "desktop/native/how-to/metrics-backends/otel-collector",
+                  "desktop/wasm/how-to/metrics-backends/otel-collector",
+                  "desktop/native/how-to/metrics-backends/prometheus",
+                  "desktop/wasm/how-to/metrics-backends/prometheus",
+                  "desktop/native/how-to/metrics-backends/datadog",
+                  "desktop/wasm/how-to/metrics-backends/datadog"
                 ]
               }
             ]
@@ -449,10 +1227,15 @@
         "groups": [
           {
             "group": "Enterprise",
-            "pages": ["enterprise"]
+            "pages": [
+              "enterprise/overview",
+              "enterprise/cloud",
+              "enterprise/apps",
+              "enterprise/infrastructure"
+            ]
           },
           {
-            "group": "Employee devices",
+            "group": "Managed desktops",
             "pages": [
               "enterprise/prepare-environment",
               "enterprise/corporate-networking",
@@ -461,131 +1244,20 @@
             ]
           },
           {
-            "group": "Talk to us",
-            "pages": ["enterprise/contact"]
+            "group": "Support",
+            "pages": [
+              "enterprise/contact"
+            ]
           }
         ]
       },
       {
-        "tab": "Security",
-        "pages": [
-          "security/overview",
-          "security/isolation",
-          "security/filesystem",
-          "security/network",
-          "security/secrets",
-          "security/hardening"
-        ]
-      },
-      {
-        "tab": "Changelog",
+        "tab": "Playground",
         "groups": [
           {
-            "group": "Migration guides",
-            "icon": "arrow-right-arrow-left",
+            "group": "Playground",
             "pages": [
-              "migrations/overview",
-              "migrations/v0.8",
-              "migrations/v0.7"
-            ]
-          },
-          {
-            "group": "Releases",
-            "icon": "tag",
-            "pages": [
-              "changelog/v0.8.0",
-              {
-                "group": "v0.7",
-                "expanded": false,
-                "pages": [
-                  "changelog/v0.7.16",
-                  "changelog/v0.7.15",
-                  "changelog/v0.7.14",
-                  "changelog/v0.7.13",
-                  "changelog/v0.7.12",
-                  "changelog/v0.7.11",
-                  "changelog/v0.7.10",
-                  "changelog/v0.7.9",
-                  "changelog/v0.7.8",
-                  "changelog/v0.7.7",
-                  "changelog/v0.7.6",
-                  "changelog/v0.7.5",
-                  "changelog/v0.7.4",
-                  "changelog/v0.7.3",
-                  "changelog/v0.7.2",
-                  "changelog/v0.7.1",
-                  "changelog/v0.7.0"
-                ],
-                "icon": "bolt"
-              },
-              {
-                "group": "Past updates",
-                "icon": "clock-rotate-left",
-                "pages": [
-                  {
-                    "group": "September 2026",
-                    "expanded": false,
-                    "pages": [
-                      "changelog/2026-09-25",
-                      "changelog/2026-09-11",
-                      "changelog/2026-09-04"
-                    ]
-                  },
-                  {
-                    "group": "August 2026",
-                    "expanded": false,
-                    "pages": [
-                      "changelog/2026-08-28",
-                      "changelog/2026-08-26",
-                      "changelog/2026-08-21",
-                      "changelog/2026-08-14",
-                      "changelog/2026-08-07"
-                    ]
-                  },
-                  {
-                    "group": "July 2026",
-                    "expanded": false,
-                    "pages": [
-                      "changelog/2026-07-31",
-                      "changelog/2026-07-24",
-                      "changelog/2026-07-17",
-                      "changelog/2026-07-10",
-                      "changelog/2026-07-05"
-                    ]
-                  },
-                  {
-                    "group": "June 2026",
-                    "expanded": false,
-                    "pages": [
-                      "changelog/2026-06-26",
-                      "changelog/2026-06-19",
-                      "changelog/2026-06-12",
-                      "changelog/2026-06-05"
-                    ]
-                  },
-                  {
-                    "group": "May 2026",
-                    "expanded": false,
-                    "pages": [
-                      "changelog/2026-05-29",
-                      "changelog/2026-05-22",
-                      "changelog/2026-05-15",
-                      "changelog/2026-05-01"
-                    ]
-                  },
-                  {
-                    "group": "April 2026",
-                    "expanded": false,
-                    "pages": [
-                      "changelog/2026-04-24",
-                      "changelog/2026-04-17",
-                      "changelog/2026-04-10",
-                      "changelog/2026-04-03"
-                    ]
-                  }
-                ],
-                "expanded": false
-              }
+              "playground"
             ]
           }
         ]
@@ -594,8 +1266,16 @@
   },
   "redirects": [
     {
-      "source": "/sandboxes/vm-backends",
-      "destination": "/operations/runtimes"
+      "source": "/vm",
+      "destination": "/desktop/native/quickstart"
+    },
+    {
+      "source": "/cloud",
+      "destination": "/cloud/quickstart"
+    },
+    {
+      "source": "/wasm",
+      "destination": "/getting-started/introduction"
     },
     {
       "source": "/getting-started/managed-cloud",
@@ -615,35 +1295,35 @@
     },
     {
       "source": "/getting-started/installation",
-      "destination": "/getting-started/versions"
+      "destination": "/desktop/native/getting-started/versions"
     },
     {
       "source": "/networking/security-model",
-      "destination": "/security/network"
+      "destination": "/desktop/native/security/network"
     },
     {
       "source": "/getting-started/windows-troubleshooting",
-      "destination": "/troubleshooting/windows"
+      "destination": "/desktop/native/troubleshooting/windows"
     },
     {
       "source": "/examples/kubernetes",
-      "destination": "/how-to/sandboxing/kubernetes"
+      "destination": "/desktop/native/how-to/sandboxing/kubernetes"
     },
     {
       "source": "/examples/automation/parallel-batch-jobs",
-      "destination": "/how-to/automation/parallel-batch-jobs"
+      "destination": "/desktop/native/how-to/automation/parallel-batch-jobs"
     },
     {
       "source": "/examples/browser-automation/browser-use",
-      "destination": "/how-to/browser-automation/browser-use"
+      "destination": "/desktop/native/how-to/browser-automation/browser-use"
     },
     {
       "source": "/examples/web-automation/scrapy",
-      "destination": "/how-to/web-automation/scrapy"
+      "destination": "/desktop/native/how-to/web-automation/scrapy"
     },
     {
       "source": "/examples/overview",
-      "destination": "/how-to/overview"
+      "destination": "/desktop/native/how-to/overview"
     },
     {
       "source": "/getting-started/backends",
@@ -655,43 +1335,43 @@
     },
     {
       "source": "/observability/deep-dive",
-      "destination": "/observability/msb-metrics#metrics"
+      "destination": "/desktop/native/observability/msb-metrics#metrics"
     },
     {
       "source": "/optimization/overview",
-      "destination": "/sandboxes/optimization"
+      "destination": "/desktop/native/sandboxes/optimization"
     },
     {
       "source": "/sandboxes/cpu-placement",
-      "destination": "/sandboxes/optimization#cpu"
+      "destination": "/desktop/native/sandboxes/optimization#cpu"
     },
     {
       "source": "/images/disk-images",
-      "destination": "/images/overview#disk-images"
+      "destination": "/desktop/native/images/overview#disk-images"
     },
     {
       "source": "/networking/vsock",
-      "destination": "/networking/host-sockets"
+      "destination": "/desktop/native/networking/host-sockets"
     },
     {
       "source": "/sandbox-config",
-      "destination": "/cli/configuration"
+      "destination": "/desktop/native/cli/configuration"
     },
     {
       "source": "/recipes/use-cases/ai-coding-agent",
-      "destination": "/getting-started/agents"
+      "destination": "/desktop/native/getting-started/agents"
     },
     {
       "source": "/examples/use-cases/ai-coding-agent",
-      "destination": "/getting-started/agents"
+      "destination": "/desktop/native/getting-started/agents"
     },
     {
       "source": "/recipes",
-      "destination": "/how-to/overview"
+      "destination": "/desktop/native/how-to/overview"
     },
     {
       "source": "/examples/data/juicefs-r2",
-      "destination": "/how-to/data/juicefs-s3"
+      "destination": "/desktop/native/how-to/data/juicefs-s3"
     },
     {
       "source": "/cloud/compatibility",
@@ -703,175 +1383,2715 @@
     },
     {
       "source": "/recipes/overview",
-      "destination": "/how-to/overview"
+      "destination": "/desktop/native/how-to/overview"
     },
     {
       "source": "/examples/agents/claude-code",
-      "destination": "/how-to/agents/claude-code"
+      "destination": "/desktop/native/how-to/agents/claude-code"
     },
     {
       "source": "/examples/agents/codex",
-      "destination": "/how-to/agents/codex"
+      "destination": "/desktop/native/how-to/agents/codex"
     },
     {
       "source": "/examples/agents/opencode",
-      "destination": "/how-to/agents/opencode"
+      "destination": "/desktop/native/how-to/agents/opencode"
     },
     {
       "source": "/examples/agents/openclaw",
-      "destination": "/how-to/agents/openclaw"
+      "destination": "/desktop/native/how-to/agents/openclaw"
     },
     {
       "source": "/examples/agents/goose",
-      "destination": "/how-to/agents/goose"
+      "destination": "/desktop/native/how-to/agents/goose"
     },
     {
       "source": "/examples/agents/gemini-cli",
-      "destination": "/how-to/agents/gemini-cli"
+      "destination": "/desktop/native/how-to/agents/gemini-cli"
     },
     {
       "source": "/examples/agents/hermes-agent",
-      "destination": "/how-to/agents/hermes-agent"
+      "destination": "/desktop/native/how-to/agents/hermes-agent"
     },
     {
       "source": "/examples/agents/pi",
-      "destination": "/how-to/agents/pi"
+      "destination": "/desktop/native/how-to/agents/pi"
     },
     {
       "source": "/examples/development/vscode",
-      "destination": "/how-to/development/vscode"
+      "destination": "/desktop/native/how-to/development/vscode"
     },
     {
       "source": "/examples/development/jetbrains-acp",
-      "destination": "/how-to/development/jetbrains-acp"
+      "destination": "/desktop/native/how-to/development/jetbrains-acp"
     },
     {
       "source": "/examples/development/code-server",
-      "destination": "/how-to/development/code-server"
+      "destination": "/desktop/native/how-to/development/code-server"
     },
     {
       "source": "/examples/development/jupyterlab",
-      "destination": "/how-to/development/jupyterlab"
+      "destination": "/desktop/native/how-to/development/jupyterlab"
     },
     {
       "source": "/examples/development/vnc-desktop",
-      "destination": "/how-to/development/vnc-desktop"
+      "destination": "/desktop/native/how-to/development/vnc-desktop"
     },
     {
       "source": "/examples/ci-cd/github-actions-runner",
-      "destination": "/how-to/ci-cd/github-actions-runner"
+      "destination": "/desktop/native/how-to/ci-cd/github-actions-runner"
     },
     {
       "source": "/examples/ci-cd/pr-checks",
-      "destination": "/how-to/ci-cd/pr-checks"
+      "destination": "/desktop/native/how-to/ci-cd/pr-checks"
     },
     {
       "source": "/examples/ci-cd/compose-tests",
-      "destination": "/how-to/ci-cd/compose-tests"
+      "destination": "/desktop/native/how-to/ci-cd/compose-tests"
     },
     {
       "source": "/examples/ci-cd/preview-deploys",
-      "destination": "/how-to/ci-cd/preview-deploys"
+      "destination": "/desktop/native/how-to/ci-cd/preview-deploys"
     },
     {
       "source": "/examples/automation/dependency-audits",
-      "destination": "/how-to/automation/dependency-audits"
+      "destination": "/desktop/native/how-to/automation/dependency-audits"
     },
     {
       "source": "/examples/sandboxing/warm-workers",
-      "destination": "/how-to/sandboxing/warm-workers"
+      "destination": "/desktop/native/how-to/sandboxing/warm-workers"
     },
     {
       "source": "/examples/browser-automation/playwright",
-      "destination": "/how-to/browser-automation/playwright"
+      "destination": "/desktop/native/how-to/browser-automation/playwright"
     },
     {
       "source": "/examples/file-processing/libreoffice-pdf",
-      "destination": "/how-to/file-processing/libreoffice-pdf"
+      "destination": "/desktop/native/how-to/file-processing/libreoffice-pdf"
     },
     {
       "source": "/examples/file-processing/ffmpeg",
-      "destination": "/how-to/file-processing/ffmpeg"
+      "destination": "/desktop/native/how-to/file-processing/ffmpeg"
     },
     {
       "source": "/examples/docker/docker-in-sandbox",
-      "destination": "/how-to/docker/docker-in-sandbox"
+      "destination": "/desktop/native/how-to/docker/docker-in-sandbox"
     },
     {
       "source": "/examples/docker/docker",
-      "destination": "/how-to/docker/docker"
+      "destination": "/desktop/native/how-to/docker/docker"
     },
     {
       "source": "/examples/docker/local-images",
-      "destination": "/how-to/docker/local-images"
+      "destination": "/desktop/native/how-to/docker/local-images"
     },
     {
       "source": "/examples/guest/systemd-services",
-      "destination": "/how-to/guest/systemd-services"
+      "destination": "/desktop/native/how-to/guest/systemd-services"
     },
     {
       "source": "/examples/plugins/terraform",
-      "destination": "/how-to/plugins/terraform"
+      "destination": "/desktop/native/how-to/plugins/terraform"
     },
     {
       "source": "/examples/data/juicefs-s3",
-      "destination": "/how-to/data/juicefs-s3"
+      "destination": "/desktop/native/how-to/data/juicefs-s3"
     },
     {
       "source": "/examples/data/postgresql",
-      "destination": "/how-to/data/postgresql"
+      "destination": "/desktop/native/how-to/data/postgresql"
     },
     {
       "source": "/examples/data/migration-rehearsal",
-      "destination": "/how-to/data/migration-rehearsal"
+      "destination": "/desktop/native/how-to/data/migration-rehearsal"
     },
     {
       "source": "/examples/data/redis",
-      "destination": "/how-to/data/redis"
+      "destination": "/desktop/native/how-to/data/redis"
     },
     {
       "source": "/examples/metrics-backends/grafana-cloud",
-      "destination": "/how-to/metrics-backends/grafana-cloud"
+      "destination": "/desktop/native/how-to/metrics-backends/grafana-cloud"
     },
     {
       "source": "/examples/metrics-backends/grafana-alloy",
-      "destination": "/how-to/metrics-backends/grafana-alloy"
+      "destination": "/desktop/native/how-to/metrics-backends/grafana-alloy"
     },
     {
       "source": "/examples/metrics-backends/otel-collector",
-      "destination": "/how-to/metrics-backends/otel-collector"
+      "destination": "/desktop/native/how-to/metrics-backends/otel-collector"
     },
     {
       "source": "/examples/metrics-backends/prometheus",
-      "destination": "/how-to/metrics-backends/prometheus"
+      "destination": "/desktop/native/how-to/metrics-backends/prometheus"
     },
     {
       "source": "/examples/metrics-backends/datadog",
-      "destination": "/how-to/metrics-backends/datadog"
+      "destination": "/desktop/native/how-to/metrics-backends/datadog"
     },
     {
       "source": "/recipes/:slug*",
-      "destination": "/examples/:slug*"
+      "destination": "/desktop/native/how-to/:slug*"
     },
     {
       "source": "/migrations/sdk-contexts",
-      "destination": "/migrations/v0.8#sdk-api-migration"
+      "destination": "/desktop/native/migrations/v0.8#sdk-api-migration"
     },
     {
       "source": "/migrations/sdk-distributions",
-      "destination": "/migrations/v0.8#sdk-distribution-migration"
+      "destination": "/desktop/native/migrations/v0.8#sdk-distribution-migration"
     },
     {
       "source": "/repairs/sandbox-storage",
-      "destination": "/migrations/v0.7#sandbox-storage-migration"
+      "destination": "/desktop/native/migrations/v0.7#sandbox-storage-migration"
     },
     {
       "source": "/repairs/file-permissions",
-      "destination": "/migrations/v0.7#repair-file-permissions"
+      "destination": "/desktop/native/migrations/v0.7#repair-file-permissions"
     },
     {
       "source": "/migrations/sandbox-storage",
-      "destination": "/migrations/v0.7#sandbox-storage-migration"
+      "destination": "/desktop/native/migrations/v0.7#sandbox-storage-migration"
+    },
+    {
+      "source": "/configuration",
+      "destination": "/desktop/native/configuration"
+    },
+    {
+      "source": "/enterprise",
+      "destination": "/enterprise/overview"
+    },
+    {
+      "source": "/migrations/overview",
+      "destination": "/desktop/native/migrations/overview"
+    },
+    {
+      "source": "/migrations/v0.7",
+      "destination": "/desktop/native/migrations/v0.7"
+    },
+    {
+      "source": "/migrations/v0.8",
+      "destination": "/desktop/native/migrations/v0.8"
+    },
+    {
+      "source": "/sandboxes/bootstrap",
+      "destination": "/desktop/native/sandboxes/bootstrap"
+    },
+    {
+      "source": "/sandboxes/vm-backends",
+      "destination": "/desktop/native/sandboxes/vm-backends"
+    },
+    {
+      "source": "/sandboxes/snapshots",
+      "destination": "/desktop/native/sandboxes/snapshots"
+    },
+    {
+      "source": "/sandboxes/overview",
+      "destination": "/desktop/native/sandboxes/overview"
+    },
+    {
+      "source": "/sandboxes/filesystem",
+      "destination": "/desktop/native/sandboxes/filesystem"
+    },
+    {
+      "source": "/sandboxes/services",
+      "destination": "/cloud/sandboxes/services"
+    },
+    {
+      "source": "/sandboxes/logs",
+      "destination": "/desktop/native/sandboxes/logs"
+    },
+    {
+      "source": "/sandboxes/optimization",
+      "destination": "/desktop/native/sandboxes/optimization"
+    },
+    {
+      "source": "/sandboxes/volumes",
+      "destination": "/desktop/native/sandboxes/volumes"
+    },
+    {
+      "source": "/sandboxes/secrets",
+      "destination": "/desktop/native/sandboxes/secrets"
+    },
+    {
+      "source": "/sandboxes/labels",
+      "destination": "/desktop/native/sandboxes/labels"
+    },
+    {
+      "source": "/sandboxes/metrics",
+      "destination": "/desktop/native/sandboxes/metrics"
+    },
+    {
+      "source": "/sandboxes/ssh",
+      "destination": "/desktop/native/sandboxes/ssh"
+    },
+    {
+      "source": "/sandboxes/commands",
+      "destination": "/desktop/native/sandboxes/commands"
+    },
+    {
+      "source": "/sandboxes/lifecycle",
+      "destination": "/desktop/native/sandboxes/lifecycle"
+    },
+    {
+      "source": "/sandboxes/tuning",
+      "destination": "/desktop/native/sandboxes/tuning"
+    },
+    {
+      "source": "/changelog/v0.7.11",
+      "destination": "/desktop/native/changelog/v0.7.11"
+    },
+    {
+      "source": "/changelog/2026-04-24",
+      "destination": "/desktop/native/changelog/2026-04-24"
+    },
+    {
+      "source": "/changelog/v0.7.10",
+      "destination": "/desktop/native/changelog/v0.7.10"
+    },
+    {
+      "source": "/changelog/v0.7.12",
+      "destination": "/desktop/native/changelog/v0.7.12"
+    },
+    {
+      "source": "/changelog/2026-08-26",
+      "destination": "/desktop/native/changelog/2026-08-26"
+    },
+    {
+      "source": "/changelog/v0.7.13",
+      "destination": "/desktop/native/changelog/v0.7.13"
+    },
+    {
+      "source": "/changelog/2026-06-26",
+      "destination": "/desktop/native/changelog/2026-06-26"
+    },
+    {
+      "source": "/changelog/v0.7.16",
+      "destination": "/desktop/native/changelog/v0.7.16"
+    },
+    {
+      "source": "/changelog/v0.7.14",
+      "destination": "/desktop/native/changelog/v0.7.14"
+    },
+    {
+      "source": "/changelog/2026-08-21",
+      "destination": "/desktop/native/changelog/2026-08-21"
+    },
+    {
+      "source": "/changelog/v0.8.0",
+      "destination": "/desktop/native/changelog/v0.8.0"
+    },
+    {
+      "source": "/changelog/2026-06-19",
+      "destination": "/desktop/native/changelog/2026-06-19"
+    },
+    {
+      "source": "/changelog/v0.7.15",
+      "destination": "/desktop/native/changelog/v0.7.15"
+    },
+    {
+      "source": "/changelog/v0.7.9",
+      "destination": "/desktop/native/changelog/v0.7.9"
+    },
+    {
+      "source": "/changelog/v0.7.8",
+      "destination": "/desktop/native/changelog/v0.7.8"
+    },
+    {
+      "source": "/changelog/2026-07-17",
+      "destination": "/desktop/native/changelog/2026-07-17"
+    },
+    {
+      "source": "/changelog/2026-09-04",
+      "destination": "/desktop/native/changelog/2026-09-04"
+    },
+    {
+      "source": "/changelog/2026-09-11",
+      "destination": "/desktop/native/changelog/2026-09-11"
+    },
+    {
+      "source": "/changelog/2026-07-10",
+      "destination": "/desktop/native/changelog/2026-07-10"
+    },
+    {
+      "source": "/changelog/2026-05-15",
+      "destination": "/desktop/native/changelog/2026-05-15"
+    },
+    {
+      "source": "/changelog/2026-05-01",
+      "destination": "/desktop/native/changelog/2026-05-01"
+    },
+    {
+      "source": "/changelog/2026-05-29",
+      "destination": "/desktop/native/changelog/2026-05-29"
+    },
+    {
+      "source": "/changelog/2026-07-05",
+      "destination": "/desktop/native/changelog/2026-07-05"
+    },
+    {
+      "source": "/changelog/v0.7.0",
+      "destination": "/desktop/native/changelog/v0.7.0"
+    },
+    {
+      "source": "/changelog/v0.7.1",
+      "destination": "/desktop/native/changelog/v0.7.1"
+    },
+    {
+      "source": "/changelog/2026-09-25",
+      "destination": "/desktop/native/changelog/2026-09-25"
+    },
+    {
+      "source": "/changelog/v0.7.3",
+      "destination": "/desktop/native/changelog/v0.7.3"
+    },
+    {
+      "source": "/changelog/v0.7.2",
+      "destination": "/desktop/native/changelog/v0.7.2"
+    },
+    {
+      "source": "/changelog/2026-07-31",
+      "destination": "/desktop/native/changelog/2026-07-31"
+    },
+    {
+      "source": "/changelog/v0.7.6",
+      "destination": "/desktop/native/changelog/v0.7.6"
+    },
+    {
+      "source": "/changelog/v0.7.7",
+      "destination": "/desktop/native/changelog/v0.7.7"
+    },
+    {
+      "source": "/changelog/2026-07-24",
+      "destination": "/desktop/native/changelog/2026-07-24"
+    },
+    {
+      "source": "/changelog/v0.7.5",
+      "destination": "/desktop/native/changelog/v0.7.5"
+    },
+    {
+      "source": "/changelog/2026-05-22",
+      "destination": "/desktop/native/changelog/2026-05-22"
+    },
+    {
+      "source": "/changelog/v0.7.4",
+      "destination": "/desktop/native/changelog/v0.7.4"
+    },
+    {
+      "source": "/changelog/2026-04-10",
+      "destination": "/desktop/native/changelog/2026-04-10"
+    },
+    {
+      "source": "/changelog/2026-08-07",
+      "destination": "/desktop/native/changelog/2026-08-07"
+    },
+    {
+      "source": "/changelog/2026-04-03",
+      "destination": "/desktop/native/changelog/2026-04-03"
+    },
+    {
+      "source": "/changelog/2026-04-17",
+      "destination": "/desktop/native/changelog/2026-04-17"
+    },
+    {
+      "source": "/changelog/2026-06-12",
+      "destination": "/desktop/native/changelog/2026-06-12"
+    },
+    {
+      "source": "/changelog/2026-08-14",
+      "destination": "/desktop/native/changelog/2026-08-14"
+    },
+    {
+      "source": "/changelog/2026-08-28",
+      "destination": "/desktop/native/changelog/2026-08-28"
+    },
+    {
+      "source": "/changelog/2026-06-05",
+      "destination": "/desktop/native/changelog/2026-06-05"
+    },
+    {
+      "source": "/security/hardening",
+      "destination": "/desktop/native/security/hardening"
+    },
+    {
+      "source": "/security/overview",
+      "destination": "/desktop/native/security/overview"
+    },
+    {
+      "source": "/security/filesystem",
+      "destination": "/desktop/native/security/filesystem"
+    },
+    {
+      "source": "/security/isolation",
+      "destination": "/desktop/native/security/isolation"
+    },
+    {
+      "source": "/security/secrets",
+      "destination": "/desktop/native/security/secrets"
+    },
+    {
+      "source": "/security/network",
+      "destination": "/desktop/native/security/network"
+    },
+    {
+      "source": "/images/overview",
+      "destination": "/desktop/native/images/overview"
+    },
+    {
+      "source": "/networking/host-sockets",
+      "destination": "/desktop/native/networking/host-sockets"
+    },
+    {
+      "source": "/networking/tls",
+      "destination": "/desktop/native/networking/tls"
+    },
+    {
+      "source": "/networking/overview",
+      "destination": "/desktop/native/networking/overview"
+    },
+    {
+      "source": "/networking/dns",
+      "destination": "/desktop/native/networking/dns"
+    },
+    {
+      "source": "/networking/outbound-proxy",
+      "destination": "/desktop/native/networking/outbound-proxy"
+    },
+    {
+      "source": "/api-reference/overview",
+      "destination": "/cloud/api-reference/overview"
+    },
+    {
+      "source": "/wasm/webviews",
+      "destination": "/mobile/quickstart"
+    },
+    {
+      "source": "/troubleshooting/linux",
+      "destination": "/desktop/native/troubleshooting/linux"
+    },
+    {
+      "source": "/troubleshooting/windows",
+      "destination": "/desktop/native/troubleshooting/windows"
+    },
+    {
+      "source": "/troubleshooting/macos",
+      "destination": "/desktop/native/troubleshooting/macos"
+    },
+    {
+      "source": "/cli/management",
+      "destination": "/desktop/native/cli/management"
+    },
+    {
+      "source": "/cli/configuration",
+      "destination": "/desktop/native/cli/configuration"
+    },
+    {
+      "source": "/cli/volume-commands",
+      "destination": "/desktop/native/cli/volume-commands"
+    },
+    {
+      "source": "/cli/sandbox-commands",
+      "destination": "/desktop/native/cli/sandbox-commands"
+    },
+    {
+      "source": "/cli/overview",
+      "destination": "/desktop/native/cli/overview"
+    },
+    {
+      "source": "/cli/secret-commands",
+      "destination": "/desktop/native/cli/secret-commands"
+    },
+    {
+      "source": "/cli/image-commands",
+      "destination": "/desktop/native/cli/image-commands"
+    },
+    {
+      "source": "/cli/registry-commands",
+      "destination": "/desktop/native/cli/registry-commands"
+    },
+    {
+      "source": "/cli/storage-commands",
+      "destination": "/desktop/native/cli/storage-commands"
+    },
+    {
+      "source": "/cli/ssh-commands",
+      "destination": "/desktop/native/cli/ssh-commands"
+    },
+    {
+      "source": "/cli/snapshot-commands",
+      "destination": "/desktop/native/cli/snapshot-commands"
+    },
+    {
+      "source": "/cli/service-commands",
+      "destination": "/cloud/cli/service-commands"
+    },
+    {
+      "source": "/observability/msb-metrics",
+      "destination": "/desktop/native/observability/msb-metrics"
+    },
+    {
+      "source": "/operations/configuration",
+      "destination": "/desktop/native/operations/configuration"
+    },
+    {
+      "source": "/how-to/overview",
+      "destination": "/desktop/native/how-to/overview"
+    },
+    {
+      "source": "/getting-started/agents",
+      "destination": "/desktop/native/getting-started/agents"
+    },
+    {
+      "source": "/getting-started/versions",
+      "destination": "/desktop/native/getting-started/versions"
+    },
+    {
+      "source": "/getting-started/compare",
+      "destination": "/getting-started/introduction"
+    },
+    {
+      "source": "/getting-started/quickstart",
+      "destination": "/desktop/native/getting-started/quickstart"
+    },
+    {
+      "source": "/sdk/overview",
+      "destination": "/desktop/native/sdk/overview"
+    },
+    {
+      "source": "/sdk/errors",
+      "destination": "/desktop/native/sdk/errors"
+    },
+    {
+      "source": "/sdk/setup",
+      "destination": "/desktop/native/sdk/setup"
+    },
+    {
+      "source": "/sdk/storage",
+      "destination": "/desktop/native/sdk/storage"
+    },
+    {
+      "source": "/sdk/go/vsock",
+      "destination": "/desktop/native/sdk/go/vsock"
+    },
+    {
+      "source": "/sdk/go/snapshots",
+      "destination": "/desktop/native/sdk/go/snapshots"
+    },
+    {
+      "source": "/sdk/go/proxies",
+      "destination": "/desktop/native/sdk/go/proxies"
+    },
+    {
+      "source": "/sdk/go/execution",
+      "destination": "/desktop/native/sdk/go/execution"
+    },
+    {
+      "source": "/sdk/go/filesystem",
+      "destination": "/desktop/native/sdk/go/filesystem"
+    },
+    {
+      "source": "/sdk/go/services",
+      "destination": "/cloud/sdk/go/services"
+    },
+    {
+      "source": "/sdk/go/networking",
+      "destination": "/desktop/native/sdk/go/networking"
+    },
+    {
+      "source": "/sdk/go/volumes",
+      "destination": "/desktop/native/sdk/go/volumes"
+    },
+    {
+      "source": "/sdk/go/images",
+      "destination": "/desktop/native/sdk/go/images"
+    },
+    {
+      "source": "/sdk/go/secrets",
+      "destination": "/desktop/native/sdk/go/secrets"
+    },
+    {
+      "source": "/sdk/go/agent-client",
+      "destination": "/desktop/native/sdk/go/agent-client"
+    },
+    {
+      "source": "/sdk/go/ssh",
+      "destination": "/desktop/native/sdk/go/ssh"
+    },
+    {
+      "source": "/sdk/go/sandbox",
+      "destination": "/desktop/native/sdk/go/sandbox"
+    },
+    {
+      "source": "/sdk/python/vsock",
+      "destination": "/desktop/native/sdk/python/vsock"
+    },
+    {
+      "source": "/sdk/python/snapshots",
+      "destination": "/desktop/native/sdk/python/snapshots"
+    },
+    {
+      "source": "/sdk/python/proxies",
+      "destination": "/desktop/native/sdk/python/proxies"
+    },
+    {
+      "source": "/sdk/python/execution",
+      "destination": "/desktop/native/sdk/python/execution"
+    },
+    {
+      "source": "/sdk/python/filesystem",
+      "destination": "/desktop/native/sdk/python/filesystem"
+    },
+    {
+      "source": "/sdk/python/services",
+      "destination": "/cloud/sdk/python/services"
+    },
+    {
+      "source": "/sdk/python/networking",
+      "destination": "/desktop/native/sdk/python/networking"
+    },
+    {
+      "source": "/sdk/python/volumes",
+      "destination": "/desktop/native/sdk/python/volumes"
+    },
+    {
+      "source": "/sdk/python/images",
+      "destination": "/desktop/native/sdk/python/images"
+    },
+    {
+      "source": "/sdk/python/secrets",
+      "destination": "/desktop/native/sdk/python/secrets"
+    },
+    {
+      "source": "/sdk/python/agent-client",
+      "destination": "/desktop/native/sdk/python/agent-client"
+    },
+    {
+      "source": "/sdk/python/ssh",
+      "destination": "/desktop/native/sdk/python/ssh"
+    },
+    {
+      "source": "/sdk/python/sandbox",
+      "destination": "/desktop/native/sdk/python/sandbox"
+    },
+    {
+      "source": "/sdk/typescript/vsock",
+      "destination": "/desktop/native/sdk/typescript/vsock"
+    },
+    {
+      "source": "/sdk/typescript/snapshots",
+      "destination": "/desktop/native/sdk/typescript/snapshots"
+    },
+    {
+      "source": "/sdk/typescript/proxies",
+      "destination": "/desktop/native/sdk/typescript/proxies"
+    },
+    {
+      "source": "/sdk/typescript/execution",
+      "destination": "/desktop/native/sdk/typescript/execution"
+    },
+    {
+      "source": "/sdk/typescript/filesystem",
+      "destination": "/desktop/native/sdk/typescript/filesystem"
+    },
+    {
+      "source": "/sdk/typescript/services",
+      "destination": "/cloud/sdk/typescript/services"
+    },
+    {
+      "source": "/sdk/typescript/networking",
+      "destination": "/desktop/native/sdk/typescript/networking"
+    },
+    {
+      "source": "/sdk/typescript/volumes",
+      "destination": "/desktop/native/sdk/typescript/volumes"
+    },
+    {
+      "source": "/sdk/typescript/images",
+      "destination": "/desktop/native/sdk/typescript/images"
+    },
+    {
+      "source": "/sdk/typescript/secrets",
+      "destination": "/desktop/native/sdk/typescript/secrets"
+    },
+    {
+      "source": "/sdk/typescript/agent-client",
+      "destination": "/desktop/native/sdk/typescript/agent-client"
+    },
+    {
+      "source": "/sdk/typescript/ssh",
+      "destination": "/desktop/native/sdk/typescript/ssh"
+    },
+    {
+      "source": "/sdk/typescript/sandbox",
+      "destination": "/desktop/native/sdk/typescript/sandbox"
+    },
+    {
+      "source": "/sdk/rust/configuration",
+      "destination": "/desktop/native/sdk/rust/configuration"
+    },
+    {
+      "source": "/sdk/rust/vsock",
+      "destination": "/desktop/native/sdk/rust/vsock"
+    },
+    {
+      "source": "/sdk/rust/snapshots",
+      "destination": "/desktop/native/sdk/rust/snapshots"
+    },
+    {
+      "source": "/sdk/rust/proxies",
+      "destination": "/desktop/native/sdk/rust/proxies"
+    },
+    {
+      "source": "/sdk/rust/execution",
+      "destination": "/desktop/native/sdk/rust/execution"
+    },
+    {
+      "source": "/sdk/rust/filesystem",
+      "destination": "/desktop/native/sdk/rust/filesystem"
+    },
+    {
+      "source": "/sdk/rust/services",
+      "destination": "/cloud/sdk/rust/services"
+    },
+    {
+      "source": "/sdk/rust/networking",
+      "destination": "/desktop/native/sdk/rust/networking"
+    },
+    {
+      "source": "/sdk/rust/volumes",
+      "destination": "/desktop/native/sdk/rust/volumes"
+    },
+    {
+      "source": "/sdk/rust/images",
+      "destination": "/desktop/native/sdk/rust/images"
+    },
+    {
+      "source": "/sdk/rust/secrets",
+      "destination": "/desktop/native/sdk/rust/secrets"
+    },
+    {
+      "source": "/sdk/rust/agent-client",
+      "destination": "/desktop/native/sdk/rust/agent-client"
+    },
+    {
+      "source": "/sdk/rust/ssh",
+      "destination": "/desktop/native/sdk/rust/ssh"
+    },
+    {
+      "source": "/sdk/rust/sandbox",
+      "destination": "/desktop/native/sdk/rust/sandbox"
+    },
+    {
+      "source": "/sdk/ruby/configuration",
+      "destination": "/desktop/native/sdk/ruby/configuration"
+    },
+    {
+      "source": "/sdk/ruby/vsock",
+      "destination": "/desktop/native/sdk/ruby/vsock"
+    },
+    {
+      "source": "/sdk/ruby/snapshots",
+      "destination": "/desktop/native/sdk/ruby/snapshots"
+    },
+    {
+      "source": "/sdk/ruby/execution",
+      "destination": "/desktop/native/sdk/ruby/execution"
+    },
+    {
+      "source": "/sdk/ruby/filesystem",
+      "destination": "/desktop/native/sdk/ruby/filesystem"
+    },
+    {
+      "source": "/sdk/ruby/services",
+      "destination": "/cloud/sdk/ruby/services"
+    },
+    {
+      "source": "/sdk/ruby/networking",
+      "destination": "/desktop/native/sdk/ruby/networking"
+    },
+    {
+      "source": "/sdk/ruby/volumes",
+      "destination": "/desktop/native/sdk/ruby/volumes"
+    },
+    {
+      "source": "/sdk/ruby/images",
+      "destination": "/desktop/native/sdk/ruby/images"
+    },
+    {
+      "source": "/sdk/ruby/ssh",
+      "destination": "/desktop/native/sdk/ruby/ssh"
+    },
+    {
+      "source": "/sdk/ruby/sandbox",
+      "destination": "/desktop/native/sdk/ruby/sandbox"
+    },
+    {
+      "source": "/how-to/docker/docker-in-sandbox",
+      "destination": "/desktop/native/how-to/docker/docker-in-sandbox"
+    },
+    {
+      "source": "/how-to/docker/docker",
+      "destination": "/desktop/native/how-to/docker/docker"
+    },
+    {
+      "source": "/how-to/docker/local-images",
+      "destination": "/desktop/native/how-to/docker/local-images"
+    },
+    {
+      "source": "/how-to/development/vscode",
+      "destination": "/desktop/native/how-to/development/vscode"
+    },
+    {
+      "source": "/how-to/development/jupyterlab",
+      "destination": "/desktop/native/how-to/development/jupyterlab"
+    },
+    {
+      "source": "/how-to/development/code-server",
+      "destination": "/desktop/native/how-to/development/code-server"
+    },
+    {
+      "source": "/how-to/development/jetbrains-acp",
+      "destination": "/desktop/native/how-to/development/jetbrains-acp"
+    },
+    {
+      "source": "/how-to/development/vnc-desktop",
+      "destination": "/desktop/native/how-to/development/vnc-desktop"
+    },
+    {
+      "source": "/how-to/plugins/terraform",
+      "destination": "/desktop/native/how-to/plugins/terraform"
+    },
+    {
+      "source": "/how-to/file-processing/libreoffice-pdf",
+      "destination": "/desktop/native/how-to/file-processing/libreoffice-pdf"
+    },
+    {
+      "source": "/how-to/file-processing/ffmpeg",
+      "destination": "/desktop/native/how-to/file-processing/ffmpeg"
+    },
+    {
+      "source": "/how-to/agents/hermes-agent",
+      "destination": "/desktop/native/how-to/agents/hermes-agent"
+    },
+    {
+      "source": "/how-to/agents/pi",
+      "destination": "/desktop/native/how-to/agents/pi"
+    },
+    {
+      "source": "/how-to/agents/openclaw",
+      "destination": "/desktop/native/how-to/agents/openclaw"
+    },
+    {
+      "source": "/how-to/agents/codex",
+      "destination": "/desktop/native/how-to/agents/codex"
+    },
+    {
+      "source": "/how-to/agents/claude-code",
+      "destination": "/desktop/native/how-to/agents/claude-code"
+    },
+    {
+      "source": "/how-to/agents/opencode",
+      "destination": "/desktop/native/how-to/agents/opencode"
+    },
+    {
+      "source": "/how-to/agents/gemini-cli",
+      "destination": "/desktop/native/how-to/agents/gemini-cli"
+    },
+    {
+      "source": "/how-to/agents/goose",
+      "destination": "/desktop/native/how-to/agents/goose"
+    },
+    {
+      "source": "/how-to/sandboxing/kubernetes",
+      "destination": "/desktop/native/how-to/sandboxing/kubernetes"
+    },
+    {
+      "source": "/how-to/sandboxing/warm-workers",
+      "destination": "/desktop/native/how-to/sandboxing/warm-workers"
+    },
+    {
+      "source": "/how-to/guest/systemd-services",
+      "destination": "/desktop/native/how-to/guest/systemd-services"
+    },
+    {
+      "source": "/how-to/automation/dependency-audits",
+      "destination": "/desktop/native/how-to/automation/dependency-audits"
+    },
+    {
+      "source": "/how-to/automation/parallel-batch-jobs",
+      "destination": "/desktop/native/how-to/automation/parallel-batch-jobs"
+    },
+    {
+      "source": "/how-to/web-automation/scrapy",
+      "destination": "/desktop/native/how-to/web-automation/scrapy"
+    },
+    {
+      "source": "/how-to/ci-cd/pr-checks",
+      "destination": "/desktop/native/how-to/ci-cd/pr-checks"
+    },
+    {
+      "source": "/how-to/ci-cd/preview-deploys",
+      "destination": "/desktop/native/how-to/ci-cd/preview-deploys"
+    },
+    {
+      "source": "/how-to/ci-cd/github-actions-runner",
+      "destination": "/desktop/native/how-to/ci-cd/github-actions-runner"
+    },
+    {
+      "source": "/how-to/ci-cd/compose-tests",
+      "destination": "/desktop/native/how-to/ci-cd/compose-tests"
+    },
+    {
+      "source": "/how-to/browser-automation/browser-use",
+      "destination": "/desktop/native/how-to/browser-automation/browser-use"
+    },
+    {
+      "source": "/how-to/browser-automation/playwright",
+      "destination": "/desktop/native/how-to/browser-automation/playwright"
+    },
+    {
+      "source": "/how-to/data/migration-rehearsal",
+      "destination": "/desktop/native/how-to/data/migration-rehearsal"
+    },
+    {
+      "source": "/how-to/data/juicefs-s3",
+      "destination": "/desktop/native/how-to/data/juicefs-s3"
+    },
+    {
+      "source": "/how-to/data/redis",
+      "destination": "/desktop/native/how-to/data/redis"
+    },
+    {
+      "source": "/how-to/data/postgresql",
+      "destination": "/desktop/native/how-to/data/postgresql"
+    },
+    {
+      "source": "/how-to/metrics-backends/prometheus",
+      "destination": "/desktop/native/how-to/metrics-backends/prometheus"
+    },
+    {
+      "source": "/how-to/metrics-backends/otel-collector",
+      "destination": "/desktop/native/how-to/metrics-backends/otel-collector"
+    },
+    {
+      "source": "/how-to/metrics-backends/datadog",
+      "destination": "/desktop/native/how-to/metrics-backends/datadog"
+    },
+    {
+      "source": "/how-to/metrics-backends/grafana-cloud",
+      "destination": "/desktop/native/how-to/metrics-backends/grafana-cloud"
+    },
+    {
+      "source": "/how-to/metrics-backends/grafana-alloy",
+      "destination": "/desktop/native/how-to/metrics-backends/grafana-alloy"
+    },
+    {
+      "source": "/snapshot-groups-explained",
+      "destination": "/desktop/native/sandboxes/snapshots#snapshot-groups"
+    },
+    {
+      "source": "/api-reference/endpoints/:slug*",
+      "destination": "/cloud/api-reference/endpoints/:slug*"
+    },
+    {
+      "source": "/api-reference/personal/:slug*",
+      "destination": "/cloud/api-reference/personal/:slug*"
+    },
+    {
+      "source": "/vm/sdk",
+      "destination": "/desktop/native/sdk/overview"
+    },
+    {
+      "source": "/vm/cli",
+      "destination": "/desktop/native/cli/overview"
+    },
+    {
+      "source": "/vm/changelog",
+      "destination": "/desktop/native/changelog/v0.8.0"
+    },
+    {
+      "source": "/vm/migrations",
+      "destination": "/desktop/native/migrations/overview"
+    },
+    {
+      "source": "/cloud/sdk",
+      "destination": "/cloud/sdk/overview"
+    },
+    {
+      "source": "/cloud/cli",
+      "destination": "/cloud/cli/overview"
+    },
+    {
+      "source": "/cloud/changelog",
+      "destination": "/cloud/changelog/v0.8.0"
+    },
+    {
+      "source": "/cloud/migrations",
+      "destination": "/cloud/migrations/overview"
+    },
+    {
+      "source": "/wasm/sdk",
+      "destination": "/web/sdk/typescript/sandbox"
+    },
+    {
+      "source": "/wasm/cli",
+      "destination": "/desktop/wasm/cli/overview"
+    },
+    {
+      "source": "/wasm/changelog",
+      "destination": "/desktop/wasm/changelog/preview"
+    },
+    {
+      "source": "/wasm/migrations",
+      "destination": "/desktop/wasm/migrations/overview"
+    },
+    {
+      "source": "/wasm/quickstart",
+      "destination": "/getting-started/introduction"
+    },
+    {
+      "source": "/wasm/local/sdk",
+      "destination": "/desktop/wasm/sdk/overview"
+    },
+    {
+      "source": "/wasm/sdk/overview",
+      "destination": "/web/sdk/typescript/sandbox"
+    },
+    {
+      "source": "/vm/changelog/2026-04-03",
+      "destination": "/desktop/native/changelog/2026-04-03"
+    },
+    {
+      "source": "/vm/changelog/2026-04-10",
+      "destination": "/desktop/native/changelog/2026-04-10"
+    },
+    {
+      "source": "/vm/changelog/2026-04-17",
+      "destination": "/desktop/native/changelog/2026-04-17"
+    },
+    {
+      "source": "/vm/changelog/2026-04-24",
+      "destination": "/desktop/native/changelog/2026-04-24"
+    },
+    {
+      "source": "/vm/changelog/2026-05-01",
+      "destination": "/desktop/native/changelog/2026-05-01"
+    },
+    {
+      "source": "/vm/changelog/2026-05-15",
+      "destination": "/desktop/native/changelog/2026-05-15"
+    },
+    {
+      "source": "/vm/changelog/2026-05-22",
+      "destination": "/desktop/native/changelog/2026-05-22"
+    },
+    {
+      "source": "/vm/changelog/2026-05-29",
+      "destination": "/desktop/native/changelog/2026-05-29"
+    },
+    {
+      "source": "/vm/changelog/2026-06-05",
+      "destination": "/desktop/native/changelog/2026-06-05"
+    },
+    {
+      "source": "/vm/changelog/2026-06-12",
+      "destination": "/desktop/native/changelog/2026-06-12"
+    },
+    {
+      "source": "/vm/changelog/2026-06-19",
+      "destination": "/desktop/native/changelog/2026-06-19"
+    },
+    {
+      "source": "/vm/changelog/2026-06-26",
+      "destination": "/desktop/native/changelog/2026-06-26"
+    },
+    {
+      "source": "/vm/changelog/2026-07-05",
+      "destination": "/desktop/native/changelog/2026-07-05"
+    },
+    {
+      "source": "/vm/changelog/2026-07-10",
+      "destination": "/desktop/native/changelog/2026-07-10"
+    },
+    {
+      "source": "/vm/changelog/2026-07-17",
+      "destination": "/desktop/native/changelog/2026-07-17"
+    },
+    {
+      "source": "/vm/changelog/2026-07-24",
+      "destination": "/desktop/native/changelog/2026-07-24"
+    },
+    {
+      "source": "/vm/changelog/2026-07-31",
+      "destination": "/desktop/native/changelog/2026-07-31"
+    },
+    {
+      "source": "/vm/changelog/2026-08-07",
+      "destination": "/desktop/native/changelog/2026-08-07"
+    },
+    {
+      "source": "/vm/changelog/2026-08-14",
+      "destination": "/desktop/native/changelog/2026-08-14"
+    },
+    {
+      "source": "/vm/changelog/2026-08-21",
+      "destination": "/desktop/native/changelog/2026-08-21"
+    },
+    {
+      "source": "/vm/changelog/2026-08-26",
+      "destination": "/desktop/native/changelog/2026-08-26"
+    },
+    {
+      "source": "/vm/changelog/2026-08-28",
+      "destination": "/desktop/native/changelog/2026-08-28"
+    },
+    {
+      "source": "/vm/changelog/2026-09-04",
+      "destination": "/desktop/native/changelog/2026-09-04"
+    },
+    {
+      "source": "/vm/changelog/2026-09-11",
+      "destination": "/desktop/native/changelog/2026-09-11"
+    },
+    {
+      "source": "/vm/changelog/2026-09-25",
+      "destination": "/desktop/native/changelog/2026-09-25"
+    },
+    {
+      "source": "/vm/changelog/v0.7.0",
+      "destination": "/desktop/native/changelog/v0.7.0"
+    },
+    {
+      "source": "/vm/changelog/v0.7.1",
+      "destination": "/desktop/native/changelog/v0.7.1"
+    },
+    {
+      "source": "/vm/changelog/v0.7.10",
+      "destination": "/desktop/native/changelog/v0.7.10"
+    },
+    {
+      "source": "/vm/changelog/v0.7.11",
+      "destination": "/desktop/native/changelog/v0.7.11"
+    },
+    {
+      "source": "/vm/changelog/v0.7.12",
+      "destination": "/desktop/native/changelog/v0.7.12"
+    },
+    {
+      "source": "/vm/changelog/v0.7.13",
+      "destination": "/desktop/native/changelog/v0.7.13"
+    },
+    {
+      "source": "/vm/changelog/v0.7.14",
+      "destination": "/desktop/native/changelog/v0.7.14"
+    },
+    {
+      "source": "/vm/changelog/v0.7.15",
+      "destination": "/desktop/native/changelog/v0.7.15"
+    },
+    {
+      "source": "/vm/changelog/v0.7.16",
+      "destination": "/desktop/native/changelog/v0.7.16"
+    },
+    {
+      "source": "/vm/changelog/v0.7.2",
+      "destination": "/desktop/native/changelog/v0.7.2"
+    },
+    {
+      "source": "/vm/changelog/v0.7.3",
+      "destination": "/desktop/native/changelog/v0.7.3"
+    },
+    {
+      "source": "/vm/changelog/v0.7.4",
+      "destination": "/desktop/native/changelog/v0.7.4"
+    },
+    {
+      "source": "/vm/changelog/v0.7.5",
+      "destination": "/desktop/native/changelog/v0.7.5"
+    },
+    {
+      "source": "/vm/changelog/v0.7.6",
+      "destination": "/desktop/native/changelog/v0.7.6"
+    },
+    {
+      "source": "/vm/changelog/v0.7.7",
+      "destination": "/desktop/native/changelog/v0.7.7"
+    },
+    {
+      "source": "/vm/changelog/v0.7.8",
+      "destination": "/desktop/native/changelog/v0.7.8"
+    },
+    {
+      "source": "/vm/changelog/v0.7.9",
+      "destination": "/desktop/native/changelog/v0.7.9"
+    },
+    {
+      "source": "/vm/changelog/v0.8.0",
+      "destination": "/desktop/native/changelog/v0.8.0"
+    },
+    {
+      "source": "/vm/cli/configuration",
+      "destination": "/desktop/native/cli/configuration"
+    },
+    {
+      "source": "/vm/cli/image-commands",
+      "destination": "/desktop/native/cli/image-commands"
+    },
+    {
+      "source": "/vm/cli/management",
+      "destination": "/desktop/native/cli/management"
+    },
+    {
+      "source": "/vm/cli/overview",
+      "destination": "/desktop/native/cli/overview"
+    },
+    {
+      "source": "/vm/cli/registry-commands",
+      "destination": "/desktop/native/cli/registry-commands"
+    },
+    {
+      "source": "/vm/cli/sandbox-commands",
+      "destination": "/desktop/native/cli/sandbox-commands"
+    },
+    {
+      "source": "/vm/cli/secret-commands",
+      "destination": "/desktop/native/cli/secret-commands"
+    },
+    {
+      "source": "/vm/cli/snapshot-commands",
+      "destination": "/desktop/native/cli/snapshot-commands"
+    },
+    {
+      "source": "/vm/cli/ssh-commands",
+      "destination": "/desktop/native/cli/ssh-commands"
+    },
+    {
+      "source": "/vm/cli/storage-commands",
+      "destination": "/desktop/native/cli/storage-commands"
+    },
+    {
+      "source": "/vm/cli/volume-commands",
+      "destination": "/desktop/native/cli/volume-commands"
+    },
+    {
+      "source": "/vm/commands",
+      "destination": "/desktop/native/commands"
+    },
+    {
+      "source": "/vm/configuration",
+      "destination": "/desktop/native/configuration"
+    },
+    {
+      "source": "/vm/enterprise",
+      "destination": "/enterprise/overview"
+    },
+    {
+      "source": "/vm/enterprise/contact",
+      "destination": "/enterprise/contact"
+    },
+    {
+      "source": "/vm/enterprise/corporate-networking",
+      "destination": "/enterprise/corporate-networking"
+    },
+    {
+      "source": "/vm/enterprise/deploy-and-verify",
+      "destination": "/enterprise/deploy-and-verify"
+    },
+    {
+      "source": "/vm/enterprise/managed-configuration",
+      "destination": "/enterprise/managed-configuration"
+    },
+    {
+      "source": "/vm/enterprise/prepare-environment",
+      "destination": "/enterprise/prepare-environment"
+    },
+    {
+      "source": "/vm/files",
+      "destination": "/desktop/native/files"
+    },
+    {
+      "source": "/vm/getting-started/agents",
+      "destination": "/desktop/native/getting-started/agents"
+    },
+    {
+      "source": "/vm/getting-started/quickstart",
+      "destination": "/desktop/native/getting-started/quickstart"
+    },
+    {
+      "source": "/vm/getting-started/versions",
+      "destination": "/desktop/native/getting-started/versions"
+    },
+    {
+      "source": "/vm/how-to/agents/claude-code",
+      "destination": "/desktop/native/how-to/agents/claude-code"
+    },
+    {
+      "source": "/vm/how-to/agents/codex",
+      "destination": "/desktop/native/how-to/agents/codex"
+    },
+    {
+      "source": "/vm/how-to/agents/gemini-cli",
+      "destination": "/desktop/native/how-to/agents/gemini-cli"
+    },
+    {
+      "source": "/vm/how-to/agents/goose",
+      "destination": "/desktop/native/how-to/agents/goose"
+    },
+    {
+      "source": "/vm/how-to/agents/hermes-agent",
+      "destination": "/desktop/native/how-to/agents/hermes-agent"
+    },
+    {
+      "source": "/vm/how-to/agents/openclaw",
+      "destination": "/desktop/native/how-to/agents/openclaw"
+    },
+    {
+      "source": "/vm/how-to/agents/opencode",
+      "destination": "/desktop/native/how-to/agents/opencode"
+    },
+    {
+      "source": "/vm/how-to/agents/pi",
+      "destination": "/desktop/native/how-to/agents/pi"
+    },
+    {
+      "source": "/vm/how-to/automation/dependency-audits",
+      "destination": "/desktop/native/how-to/automation/dependency-audits"
+    },
+    {
+      "source": "/vm/how-to/automation/parallel-batch-jobs",
+      "destination": "/desktop/native/how-to/automation/parallel-batch-jobs"
+    },
+    {
+      "source": "/vm/how-to/browser-automation/browser-use",
+      "destination": "/desktop/native/how-to/browser-automation/browser-use"
+    },
+    {
+      "source": "/vm/how-to/browser-automation/playwright",
+      "destination": "/desktop/native/how-to/browser-automation/playwright"
+    },
+    {
+      "source": "/vm/how-to/ci-cd/compose-tests",
+      "destination": "/desktop/native/how-to/ci-cd/compose-tests"
+    },
+    {
+      "source": "/vm/how-to/ci-cd/github-actions-runner",
+      "destination": "/desktop/native/how-to/ci-cd/github-actions-runner"
+    },
+    {
+      "source": "/vm/how-to/ci-cd/pr-checks",
+      "destination": "/desktop/native/how-to/ci-cd/pr-checks"
+    },
+    {
+      "source": "/vm/how-to/ci-cd/preview-deploys",
+      "destination": "/desktop/native/how-to/ci-cd/preview-deploys"
+    },
+    {
+      "source": "/vm/how-to/data/juicefs-s3",
+      "destination": "/desktop/native/how-to/data/juicefs-s3"
+    },
+    {
+      "source": "/vm/how-to/data/migration-rehearsal",
+      "destination": "/desktop/native/how-to/data/migration-rehearsal"
+    },
+    {
+      "source": "/vm/how-to/data/postgresql",
+      "destination": "/desktop/native/how-to/data/postgresql"
+    },
+    {
+      "source": "/vm/how-to/data/redis",
+      "destination": "/desktop/native/how-to/data/redis"
+    },
+    {
+      "source": "/vm/how-to/development/code-server",
+      "destination": "/desktop/native/how-to/development/code-server"
+    },
+    {
+      "source": "/vm/how-to/development/jetbrains-acp",
+      "destination": "/desktop/native/how-to/development/jetbrains-acp"
+    },
+    {
+      "source": "/vm/how-to/development/jupyterlab",
+      "destination": "/desktop/native/how-to/development/jupyterlab"
+    },
+    {
+      "source": "/vm/how-to/development/vnc-desktop",
+      "destination": "/desktop/native/how-to/development/vnc-desktop"
+    },
+    {
+      "source": "/vm/how-to/development/vscode",
+      "destination": "/desktop/native/how-to/development/vscode"
+    },
+    {
+      "source": "/vm/how-to/docker/docker",
+      "destination": "/desktop/native/how-to/docker/docker"
+    },
+    {
+      "source": "/vm/how-to/docker/docker-in-sandbox",
+      "destination": "/desktop/native/how-to/docker/docker-in-sandbox"
+    },
+    {
+      "source": "/vm/how-to/docker/local-images",
+      "destination": "/desktop/native/how-to/docker/local-images"
+    },
+    {
+      "source": "/vm/how-to/file-processing/ffmpeg",
+      "destination": "/desktop/native/how-to/file-processing/ffmpeg"
+    },
+    {
+      "source": "/vm/how-to/file-processing/libreoffice-pdf",
+      "destination": "/desktop/native/how-to/file-processing/libreoffice-pdf"
+    },
+    {
+      "source": "/vm/how-to/guest/systemd-services",
+      "destination": "/desktop/native/how-to/guest/systemd-services"
+    },
+    {
+      "source": "/vm/how-to/metrics-backends/datadog",
+      "destination": "/desktop/native/how-to/metrics-backends/datadog"
+    },
+    {
+      "source": "/vm/how-to/metrics-backends/grafana-alloy",
+      "destination": "/desktop/native/how-to/metrics-backends/grafana-alloy"
+    },
+    {
+      "source": "/vm/how-to/metrics-backends/grafana-cloud",
+      "destination": "/desktop/native/how-to/metrics-backends/grafana-cloud"
+    },
+    {
+      "source": "/vm/how-to/metrics-backends/otel-collector",
+      "destination": "/desktop/native/how-to/metrics-backends/otel-collector"
+    },
+    {
+      "source": "/vm/how-to/metrics-backends/prometheus",
+      "destination": "/desktop/native/how-to/metrics-backends/prometheus"
+    },
+    {
+      "source": "/vm/how-to/overview",
+      "destination": "/desktop/native/how-to/overview"
+    },
+    {
+      "source": "/vm/how-to/plugins/terraform",
+      "destination": "/desktop/native/how-to/plugins/terraform"
+    },
+    {
+      "source": "/vm/how-to/sandboxing/kubernetes",
+      "destination": "/desktop/native/how-to/sandboxing/kubernetes"
+    },
+    {
+      "source": "/vm/how-to/sandboxing/warm-workers",
+      "destination": "/desktop/native/how-to/sandboxing/warm-workers"
+    },
+    {
+      "source": "/vm/how-to/web-automation/scrapy",
+      "destination": "/desktop/native/how-to/web-automation/scrapy"
+    },
+    {
+      "source": "/vm/images/overview",
+      "destination": "/desktop/native/images/overview"
+    },
+    {
+      "source": "/vm/migrations/overview",
+      "destination": "/desktop/native/migrations/overview"
+    },
+    {
+      "source": "/vm/migrations/v0.7",
+      "destination": "/desktop/native/migrations/v0.7"
+    },
+    {
+      "source": "/vm/migrations/v0.8",
+      "destination": "/desktop/native/migrations/v0.8"
+    },
+    {
+      "source": "/vm/networking/dns",
+      "destination": "/desktop/native/networking/dns"
+    },
+    {
+      "source": "/vm/networking/host-sockets",
+      "destination": "/desktop/native/networking/host-sockets"
+    },
+    {
+      "source": "/vm/networking/outbound-proxy",
+      "destination": "/desktop/native/networking/outbound-proxy"
+    },
+    {
+      "source": "/vm/networking/overview",
+      "destination": "/desktop/native/networking/overview"
+    },
+    {
+      "source": "/vm/networking/tls",
+      "destination": "/desktop/native/networking/tls"
+    },
+    {
+      "source": "/vm/observability/msb-metrics",
+      "destination": "/desktop/native/observability/msb-metrics"
+    },
+    {
+      "source": "/vm/operations/configuration",
+      "destination": "/desktop/native/operations/configuration"
+    },
+    {
+      "source": "/vm/quickstart",
+      "destination": "/desktop/native/quickstart"
+    },
+    {
+      "source": "/vm/sandboxes/bootstrap",
+      "destination": "/desktop/native/sandboxes/bootstrap"
+    },
+    {
+      "source": "/vm/sandboxes/commands",
+      "destination": "/desktop/native/sandboxes/commands"
+    },
+    {
+      "source": "/vm/sandboxes/filesystem",
+      "destination": "/desktop/native/sandboxes/filesystem"
+    },
+    {
+      "source": "/vm/sandboxes/labels",
+      "destination": "/desktop/native/sandboxes/labels"
+    },
+    {
+      "source": "/vm/sandboxes/lifecycle",
+      "destination": "/desktop/native/sandboxes/lifecycle"
+    },
+    {
+      "source": "/vm/sandboxes/logs",
+      "destination": "/desktop/native/sandboxes/logs"
+    },
+    {
+      "source": "/vm/sandboxes/metrics",
+      "destination": "/desktop/native/sandboxes/metrics"
+    },
+    {
+      "source": "/vm/sandboxes/optimization",
+      "destination": "/desktop/native/sandboxes/optimization"
+    },
+    {
+      "source": "/vm/sandboxes/overview",
+      "destination": "/desktop/native/sandboxes/overview"
+    },
+    {
+      "source": "/vm/sandboxes/secrets",
+      "destination": "/desktop/native/sandboxes/secrets"
+    },
+    {
+      "source": "/vm/sandboxes/snapshots",
+      "destination": "/desktop/native/sandboxes/snapshots"
+    },
+    {
+      "source": "/vm/sandboxes/ssh",
+      "destination": "/desktop/native/sandboxes/ssh"
+    },
+    {
+      "source": "/vm/sandboxes/tuning",
+      "destination": "/desktop/native/sandboxes/tuning"
+    },
+    {
+      "source": "/vm/sandboxes/vm-backends",
+      "destination": "/desktop/native/sandboxes/vm-backends"
+    },
+    {
+      "source": "/vm/sandboxes/volumes",
+      "destination": "/desktop/native/sandboxes/volumes"
+    },
+    {
+      "source": "/vm/sdk/errors",
+      "destination": "/desktop/native/sdk/errors"
+    },
+    {
+      "source": "/vm/sdk/go/agent-client",
+      "destination": "/desktop/native/sdk/go/agent-client"
+    },
+    {
+      "source": "/vm/sdk/go/execution",
+      "destination": "/desktop/native/sdk/go/execution"
+    },
+    {
+      "source": "/vm/sdk/go/filesystem",
+      "destination": "/desktop/native/sdk/go/filesystem"
+    },
+    {
+      "source": "/vm/sdk/go/images",
+      "destination": "/desktop/native/sdk/go/images"
+    },
+    {
+      "source": "/vm/sdk/go/networking",
+      "destination": "/desktop/native/sdk/go/networking"
+    },
+    {
+      "source": "/vm/sdk/go/proxies",
+      "destination": "/desktop/native/sdk/go/proxies"
+    },
+    {
+      "source": "/vm/sdk/go/sandbox",
+      "destination": "/desktop/native/sdk/go/sandbox"
+    },
+    {
+      "source": "/vm/sdk/go/secrets",
+      "destination": "/desktop/native/sdk/go/secrets"
+    },
+    {
+      "source": "/vm/sdk/go/snapshots",
+      "destination": "/desktop/native/sdk/go/snapshots"
+    },
+    {
+      "source": "/vm/sdk/go/ssh",
+      "destination": "/desktop/native/sdk/go/ssh"
+    },
+    {
+      "source": "/vm/sdk/go/volumes",
+      "destination": "/desktop/native/sdk/go/volumes"
+    },
+    {
+      "source": "/vm/sdk/go/vsock",
+      "destination": "/desktop/native/sdk/go/vsock"
+    },
+    {
+      "source": "/vm/sdk/overview",
+      "destination": "/desktop/native/sdk/overview"
+    },
+    {
+      "source": "/vm/sdk/python/agent-client",
+      "destination": "/desktop/native/sdk/python/agent-client"
+    },
+    {
+      "source": "/vm/sdk/python/execution",
+      "destination": "/desktop/native/sdk/python/execution"
+    },
+    {
+      "source": "/vm/sdk/python/filesystem",
+      "destination": "/desktop/native/sdk/python/filesystem"
+    },
+    {
+      "source": "/vm/sdk/python/images",
+      "destination": "/desktop/native/sdk/python/images"
+    },
+    {
+      "source": "/vm/sdk/python/networking",
+      "destination": "/desktop/native/sdk/python/networking"
+    },
+    {
+      "source": "/vm/sdk/python/proxies",
+      "destination": "/desktop/native/sdk/python/proxies"
+    },
+    {
+      "source": "/vm/sdk/python/sandbox",
+      "destination": "/desktop/native/sdk/python/sandbox"
+    },
+    {
+      "source": "/vm/sdk/python/secrets",
+      "destination": "/desktop/native/sdk/python/secrets"
+    },
+    {
+      "source": "/vm/sdk/python/snapshots",
+      "destination": "/desktop/native/sdk/python/snapshots"
+    },
+    {
+      "source": "/vm/sdk/python/ssh",
+      "destination": "/desktop/native/sdk/python/ssh"
+    },
+    {
+      "source": "/vm/sdk/python/volumes",
+      "destination": "/desktop/native/sdk/python/volumes"
+    },
+    {
+      "source": "/vm/sdk/python/vsock",
+      "destination": "/desktop/native/sdk/python/vsock"
+    },
+    {
+      "source": "/vm/sdk/ruby/configuration",
+      "destination": "/desktop/native/sdk/ruby/configuration"
+    },
+    {
+      "source": "/vm/sdk/ruby/execution",
+      "destination": "/desktop/native/sdk/ruby/execution"
+    },
+    {
+      "source": "/vm/sdk/ruby/filesystem",
+      "destination": "/desktop/native/sdk/ruby/filesystem"
+    },
+    {
+      "source": "/vm/sdk/ruby/images",
+      "destination": "/desktop/native/sdk/ruby/images"
+    },
+    {
+      "source": "/vm/sdk/ruby/networking",
+      "destination": "/desktop/native/sdk/ruby/networking"
+    },
+    {
+      "source": "/vm/sdk/ruby/sandbox",
+      "destination": "/desktop/native/sdk/ruby/sandbox"
+    },
+    {
+      "source": "/vm/sdk/ruby/snapshots",
+      "destination": "/desktop/native/sdk/ruby/snapshots"
+    },
+    {
+      "source": "/vm/sdk/ruby/ssh",
+      "destination": "/desktop/native/sdk/ruby/ssh"
+    },
+    {
+      "source": "/vm/sdk/ruby/volumes",
+      "destination": "/desktop/native/sdk/ruby/volumes"
+    },
+    {
+      "source": "/vm/sdk/ruby/vsock",
+      "destination": "/desktop/native/sdk/ruby/vsock"
+    },
+    {
+      "source": "/vm/sdk/rust/agent-client",
+      "destination": "/desktop/native/sdk/rust/agent-client"
+    },
+    {
+      "source": "/vm/sdk/rust/configuration",
+      "destination": "/desktop/native/sdk/rust/configuration"
+    },
+    {
+      "source": "/vm/sdk/rust/execution",
+      "destination": "/desktop/native/sdk/rust/execution"
+    },
+    {
+      "source": "/vm/sdk/rust/filesystem",
+      "destination": "/desktop/native/sdk/rust/filesystem"
+    },
+    {
+      "source": "/vm/sdk/rust/images",
+      "destination": "/desktop/native/sdk/rust/images"
+    },
+    {
+      "source": "/vm/sdk/rust/networking",
+      "destination": "/desktop/native/sdk/rust/networking"
+    },
+    {
+      "source": "/vm/sdk/rust/proxies",
+      "destination": "/desktop/native/sdk/rust/proxies"
+    },
+    {
+      "source": "/vm/sdk/rust/sandbox",
+      "destination": "/desktop/native/sdk/rust/sandbox"
+    },
+    {
+      "source": "/vm/sdk/rust/secrets",
+      "destination": "/desktop/native/sdk/rust/secrets"
+    },
+    {
+      "source": "/vm/sdk/rust/snapshots",
+      "destination": "/desktop/native/sdk/rust/snapshots"
+    },
+    {
+      "source": "/vm/sdk/rust/ssh",
+      "destination": "/desktop/native/sdk/rust/ssh"
+    },
+    {
+      "source": "/vm/sdk/rust/volumes",
+      "destination": "/desktop/native/sdk/rust/volumes"
+    },
+    {
+      "source": "/vm/sdk/rust/vsock",
+      "destination": "/desktop/native/sdk/rust/vsock"
+    },
+    {
+      "source": "/vm/sdk/setup",
+      "destination": "/desktop/native/sdk/setup"
+    },
+    {
+      "source": "/vm/sdk/storage",
+      "destination": "/desktop/native/sdk/storage"
+    },
+    {
+      "source": "/vm/sdk/typescript/agent-client",
+      "destination": "/desktop/native/sdk/typescript/agent-client"
+    },
+    {
+      "source": "/vm/sdk/typescript/execution",
+      "destination": "/desktop/native/sdk/typescript/execution"
+    },
+    {
+      "source": "/vm/sdk/typescript/filesystem",
+      "destination": "/desktop/native/sdk/typescript/filesystem"
+    },
+    {
+      "source": "/vm/sdk/typescript/images",
+      "destination": "/desktop/native/sdk/typescript/images"
+    },
+    {
+      "source": "/vm/sdk/typescript/networking",
+      "destination": "/desktop/native/sdk/typescript/networking"
+    },
+    {
+      "source": "/vm/sdk/typescript/proxies",
+      "destination": "/desktop/native/sdk/typescript/proxies"
+    },
+    {
+      "source": "/vm/sdk/typescript/sandbox",
+      "destination": "/desktop/native/sdk/typescript/sandbox"
+    },
+    {
+      "source": "/vm/sdk/typescript/secrets",
+      "destination": "/desktop/native/sdk/typescript/secrets"
+    },
+    {
+      "source": "/vm/sdk/typescript/snapshots",
+      "destination": "/desktop/native/sdk/typescript/snapshots"
+    },
+    {
+      "source": "/vm/sdk/typescript/ssh",
+      "destination": "/desktop/native/sdk/typescript/ssh"
+    },
+    {
+      "source": "/vm/sdk/typescript/volumes",
+      "destination": "/desktop/native/sdk/typescript/volumes"
+    },
+    {
+      "source": "/vm/sdk/typescript/vsock",
+      "destination": "/desktop/native/sdk/typescript/vsock"
+    },
+    {
+      "source": "/vm/security/filesystem",
+      "destination": "/desktop/native/security/filesystem"
+    },
+    {
+      "source": "/vm/security/hardening",
+      "destination": "/desktop/native/security/hardening"
+    },
+    {
+      "source": "/vm/security/isolation",
+      "destination": "/desktop/native/security/isolation"
+    },
+    {
+      "source": "/vm/security/network",
+      "destination": "/desktop/native/security/network"
+    },
+    {
+      "source": "/vm/security/overview",
+      "destination": "/desktop/native/security/overview"
+    },
+    {
+      "source": "/vm/security/secrets",
+      "destination": "/desktop/native/security/secrets"
+    },
+    {
+      "source": "/vm/snapshots",
+      "destination": "/desktop/native/snapshots"
+    },
+    {
+      "source": "/vm/troubleshooting/linux",
+      "destination": "/desktop/native/troubleshooting/linux"
+    },
+    {
+      "source": "/vm/troubleshooting/macos",
+      "destination": "/desktop/native/troubleshooting/macos"
+    },
+    {
+      "source": "/vm/troubleshooting/windows",
+      "destination": "/desktop/native/troubleshooting/windows"
+    },
+    {
+      "source": "/wasm/browser",
+      "destination": "/web/quickstart"
+    },
+    {
+      "source": "/wasm/changelog/preview",
+      "destination": "/desktop/wasm/changelog/preview"
+    },
+    {
+      "source": "/wasm/cli/configuration",
+      "destination": "/desktop/wasm/cli/configuration"
+    },
+    {
+      "source": "/wasm/cli/image-commands",
+      "destination": "/desktop/wasm/cli/image-commands"
+    },
+    {
+      "source": "/wasm/cli/management",
+      "destination": "/desktop/wasm/cli/management"
+    },
+    {
+      "source": "/wasm/cli/overview",
+      "destination": "/desktop/wasm/cli/overview"
+    },
+    {
+      "source": "/wasm/cli/registry-commands",
+      "destination": "/desktop/wasm/cli/registry-commands"
+    },
+    {
+      "source": "/wasm/cli/sandbox-commands",
+      "destination": "/desktop/wasm/cli/sandbox-commands"
+    },
+    {
+      "source": "/wasm/cli/secret-commands",
+      "destination": "/desktop/wasm/cli/secret-commands"
+    },
+    {
+      "source": "/wasm/cli/snapshot-commands",
+      "destination": "/desktop/wasm/cli/snapshot-commands"
+    },
+    {
+      "source": "/wasm/cli/ssh-commands",
+      "destination": "/desktop/wasm/cli/ssh-commands"
+    },
+    {
+      "source": "/wasm/cli/storage-commands",
+      "destination": "/desktop/wasm/cli/storage-commands"
+    },
+    {
+      "source": "/wasm/cli/volume-commands",
+      "destination": "/desktop/wasm/cli/volume-commands"
+    },
+    {
+      "source": "/wasm/configuration",
+      "destination": "/web/configuration"
+    },
+    {
+      "source": "/wasm/files",
+      "destination": "/web/files"
+    },
+    {
+      "source": "/wasm/getting-started/agents",
+      "destination": "/desktop/wasm/getting-started/agents"
+    },
+    {
+      "source": "/wasm/getting-started/quickstart",
+      "destination": "/desktop/wasm/getting-started/quickstart"
+    },
+    {
+      "source": "/wasm/how-to/agents/claude-code",
+      "destination": "/desktop/wasm/how-to/agents/claude-code"
+    },
+    {
+      "source": "/wasm/how-to/agents/codex",
+      "destination": "/desktop/wasm/how-to/agents/codex"
+    },
+    {
+      "source": "/wasm/how-to/agents/gemini-cli",
+      "destination": "/desktop/wasm/how-to/agents/gemini-cli"
+    },
+    {
+      "source": "/wasm/how-to/agents/goose",
+      "destination": "/desktop/wasm/how-to/agents/goose"
+    },
+    {
+      "source": "/wasm/how-to/agents/hermes-agent",
+      "destination": "/desktop/wasm/how-to/agents/hermes-agent"
+    },
+    {
+      "source": "/wasm/how-to/agents/openclaw",
+      "destination": "/desktop/wasm/how-to/agents/openclaw"
+    },
+    {
+      "source": "/wasm/how-to/agents/opencode",
+      "destination": "/desktop/wasm/how-to/agents/opencode"
+    },
+    {
+      "source": "/wasm/how-to/agents/pi",
+      "destination": "/desktop/wasm/how-to/agents/pi"
+    },
+    {
+      "source": "/wasm/how-to/automation/dependency-audits",
+      "destination": "/desktop/wasm/how-to/automation/dependency-audits"
+    },
+    {
+      "source": "/wasm/how-to/automation/parallel-batch-jobs",
+      "destination": "/desktop/wasm/how-to/automation/parallel-batch-jobs"
+    },
+    {
+      "source": "/wasm/how-to/browser-automation/browser-use",
+      "destination": "/desktop/wasm/how-to/browser-automation/browser-use"
+    },
+    {
+      "source": "/wasm/how-to/browser-automation/playwright",
+      "destination": "/desktop/wasm/how-to/browser-automation/playwright"
+    },
+    {
+      "source": "/wasm/how-to/ci-cd/compose-tests",
+      "destination": "/desktop/wasm/how-to/ci-cd/compose-tests"
+    },
+    {
+      "source": "/wasm/how-to/ci-cd/github-actions-runner",
+      "destination": "/desktop/wasm/how-to/ci-cd/github-actions-runner"
+    },
+    {
+      "source": "/wasm/how-to/ci-cd/pr-checks",
+      "destination": "/desktop/wasm/how-to/ci-cd/pr-checks"
+    },
+    {
+      "source": "/wasm/how-to/ci-cd/preview-deploys",
+      "destination": "/desktop/wasm/how-to/ci-cd/preview-deploys"
+    },
+    {
+      "source": "/wasm/how-to/data/juicefs-s3",
+      "destination": "/desktop/wasm/how-to/data/juicefs-s3"
+    },
+    {
+      "source": "/wasm/how-to/data/migration-rehearsal",
+      "destination": "/desktop/wasm/how-to/data/migration-rehearsal"
+    },
+    {
+      "source": "/wasm/how-to/data/postgresql",
+      "destination": "/desktop/wasm/how-to/data/postgresql"
+    },
+    {
+      "source": "/wasm/how-to/data/redis",
+      "destination": "/desktop/wasm/how-to/data/redis"
+    },
+    {
+      "source": "/wasm/how-to/development/code-server",
+      "destination": "/desktop/wasm/how-to/development/code-server"
+    },
+    {
+      "source": "/wasm/how-to/development/jetbrains-acp",
+      "destination": "/desktop/wasm/how-to/development/jetbrains-acp"
+    },
+    {
+      "source": "/wasm/how-to/development/jupyterlab",
+      "destination": "/desktop/wasm/how-to/development/jupyterlab"
+    },
+    {
+      "source": "/wasm/how-to/development/vnc-desktop",
+      "destination": "/desktop/wasm/how-to/development/vnc-desktop"
+    },
+    {
+      "source": "/wasm/how-to/development/vscode",
+      "destination": "/desktop/wasm/how-to/development/vscode"
+    },
+    {
+      "source": "/wasm/how-to/file-processing/ffmpeg",
+      "destination": "/desktop/wasm/how-to/file-processing/ffmpeg"
+    },
+    {
+      "source": "/wasm/how-to/file-processing/libreoffice-pdf",
+      "destination": "/desktop/wasm/how-to/file-processing/libreoffice-pdf"
+    },
+    {
+      "source": "/wasm/how-to/metrics-backends/datadog",
+      "destination": "/desktop/wasm/how-to/metrics-backends/datadog"
+    },
+    {
+      "source": "/wasm/how-to/metrics-backends/grafana-alloy",
+      "destination": "/desktop/wasm/how-to/metrics-backends/grafana-alloy"
+    },
+    {
+      "source": "/wasm/how-to/metrics-backends/grafana-cloud",
+      "destination": "/desktop/wasm/how-to/metrics-backends/grafana-cloud"
+    },
+    {
+      "source": "/wasm/how-to/metrics-backends/otel-collector",
+      "destination": "/desktop/wasm/how-to/metrics-backends/otel-collector"
+    },
+    {
+      "source": "/wasm/how-to/metrics-backends/prometheus",
+      "destination": "/desktop/wasm/how-to/metrics-backends/prometheus"
+    },
+    {
+      "source": "/wasm/how-to/overview",
+      "destination": "/desktop/wasm/how-to/overview"
+    },
+    {
+      "source": "/wasm/how-to/plugins/terraform",
+      "destination": "/desktop/wasm/how-to/plugins/terraform"
+    },
+    {
+      "source": "/wasm/how-to/sandboxing/warm-workers",
+      "destination": "/desktop/wasm/how-to/sandboxing/warm-workers"
+    },
+    {
+      "source": "/wasm/how-to/web-automation/scrapy",
+      "destination": "/desktop/wasm/how-to/web-automation/scrapy"
+    },
+    {
+      "source": "/wasm/images/overview",
+      "destination": "/desktop/wasm/images/overview"
+    },
+    {
+      "source": "/wasm/local",
+      "destination": "/desktop/wasm/quickstart"
+    },
+    {
+      "source": "/wasm/local-files",
+      "destination": "/desktop/wasm/files"
+    },
+    {
+      "source": "/wasm/local-snapshots",
+      "destination": "/desktop/wasm/snapshots"
+    },
+    {
+      "source": "/wasm/local/configuration",
+      "destination": "/desktop/wasm/configuration"
+    },
+    {
+      "source": "/wasm/local/sdk/errors",
+      "destination": "/desktop/wasm/sdk/errors"
+    },
+    {
+      "source": "/wasm/local/sdk/go/agent-client",
+      "destination": "/desktop/wasm/sdk/go/agent-client"
+    },
+    {
+      "source": "/wasm/local/sdk/go/execution",
+      "destination": "/desktop/wasm/sdk/go/execution"
+    },
+    {
+      "source": "/wasm/local/sdk/go/filesystem",
+      "destination": "/desktop/wasm/sdk/go/filesystem"
+    },
+    {
+      "source": "/wasm/local/sdk/go/images",
+      "destination": "/desktop/wasm/sdk/go/images"
+    },
+    {
+      "source": "/wasm/local/sdk/go/networking",
+      "destination": "/desktop/wasm/sdk/go/networking"
+    },
+    {
+      "source": "/wasm/local/sdk/go/proxies",
+      "destination": "/desktop/wasm/sdk/go/proxies"
+    },
+    {
+      "source": "/wasm/local/sdk/go/sandbox",
+      "destination": "/desktop/wasm/sdk/go/sandbox"
+    },
+    {
+      "source": "/wasm/local/sdk/go/secrets",
+      "destination": "/desktop/wasm/sdk/go/secrets"
+    },
+    {
+      "source": "/wasm/local/sdk/go/snapshots",
+      "destination": "/desktop/wasm/sdk/go/snapshots"
+    },
+    {
+      "source": "/wasm/local/sdk/go/ssh",
+      "destination": "/desktop/wasm/sdk/go/ssh"
+    },
+    {
+      "source": "/wasm/local/sdk/go/volumes",
+      "destination": "/desktop/wasm/sdk/go/volumes"
+    },
+    {
+      "source": "/wasm/local/sdk/go/vsock",
+      "destination": "/desktop/wasm/sdk/go/vsock"
+    },
+    {
+      "source": "/wasm/local/sdk/overview",
+      "destination": "/desktop/wasm/sdk/overview"
+    },
+    {
+      "source": "/wasm/local/sdk/python/agent-client",
+      "destination": "/desktop/wasm/sdk/python/agent-client"
+    },
+    {
+      "source": "/wasm/local/sdk/python/execution",
+      "destination": "/desktop/wasm/sdk/python/execution"
+    },
+    {
+      "source": "/wasm/local/sdk/python/filesystem",
+      "destination": "/desktop/wasm/sdk/python/filesystem"
+    },
+    {
+      "source": "/wasm/local/sdk/python/images",
+      "destination": "/desktop/wasm/sdk/python/images"
+    },
+    {
+      "source": "/wasm/local/sdk/python/networking",
+      "destination": "/desktop/wasm/sdk/python/networking"
+    },
+    {
+      "source": "/wasm/local/sdk/python/proxies",
+      "destination": "/desktop/wasm/sdk/python/proxies"
+    },
+    {
+      "source": "/wasm/local/sdk/python/sandbox",
+      "destination": "/desktop/wasm/sdk/python/sandbox"
+    },
+    {
+      "source": "/wasm/local/sdk/python/secrets",
+      "destination": "/desktop/wasm/sdk/python/secrets"
+    },
+    {
+      "source": "/wasm/local/sdk/python/snapshots",
+      "destination": "/desktop/wasm/sdk/python/snapshots"
+    },
+    {
+      "source": "/wasm/local/sdk/python/ssh",
+      "destination": "/desktop/wasm/sdk/python/ssh"
+    },
+    {
+      "source": "/wasm/local/sdk/python/volumes",
+      "destination": "/desktop/wasm/sdk/python/volumes"
+    },
+    {
+      "source": "/wasm/local/sdk/python/vsock",
+      "destination": "/desktop/wasm/sdk/python/vsock"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/configuration",
+      "destination": "/desktop/wasm/sdk/ruby/configuration"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/execution",
+      "destination": "/desktop/wasm/sdk/ruby/execution"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/filesystem",
+      "destination": "/desktop/wasm/sdk/ruby/filesystem"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/images",
+      "destination": "/desktop/wasm/sdk/ruby/images"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/networking",
+      "destination": "/desktop/wasm/sdk/ruby/networking"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/sandbox",
+      "destination": "/desktop/wasm/sdk/ruby/sandbox"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/snapshots",
+      "destination": "/desktop/wasm/sdk/ruby/snapshots"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/ssh",
+      "destination": "/desktop/wasm/sdk/ruby/ssh"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/volumes",
+      "destination": "/desktop/wasm/sdk/ruby/volumes"
+    },
+    {
+      "source": "/wasm/local/sdk/ruby/vsock",
+      "destination": "/desktop/wasm/sdk/ruby/vsock"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/agent-client",
+      "destination": "/desktop/wasm/sdk/rust/agent-client"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/configuration",
+      "destination": "/desktop/wasm/sdk/rust/configuration"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/execution",
+      "destination": "/desktop/wasm/sdk/rust/execution"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/filesystem",
+      "destination": "/desktop/wasm/sdk/rust/filesystem"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/images",
+      "destination": "/desktop/wasm/sdk/rust/images"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/networking",
+      "destination": "/desktop/wasm/sdk/rust/networking"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/proxies",
+      "destination": "/desktop/wasm/sdk/rust/proxies"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/sandbox",
+      "destination": "/desktop/wasm/sdk/rust/sandbox"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/secrets",
+      "destination": "/desktop/wasm/sdk/rust/secrets"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/snapshots",
+      "destination": "/desktop/wasm/sdk/rust/snapshots"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/ssh",
+      "destination": "/desktop/wasm/sdk/rust/ssh"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/volumes",
+      "destination": "/desktop/wasm/sdk/rust/volumes"
+    },
+    {
+      "source": "/wasm/local/sdk/rust/vsock",
+      "destination": "/desktop/wasm/sdk/rust/vsock"
+    },
+    {
+      "source": "/wasm/local/sdk/storage",
+      "destination": "/desktop/wasm/sdk/storage"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/agent-client",
+      "destination": "/desktop/wasm/sdk/typescript/agent-client"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/execution",
+      "destination": "/desktop/wasm/sdk/typescript/execution"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/filesystem",
+      "destination": "/desktop/wasm/sdk/typescript/filesystem"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/images",
+      "destination": "/desktop/wasm/sdk/typescript/images"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/networking",
+      "destination": "/desktop/wasm/sdk/typescript/networking"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/proxies",
+      "destination": "/desktop/wasm/sdk/typescript/proxies"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/sandbox",
+      "destination": "/desktop/wasm/sdk/typescript/sandbox"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/secrets",
+      "destination": "/desktop/wasm/sdk/typescript/secrets"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/snapshots",
+      "destination": "/desktop/wasm/sdk/typescript/snapshots"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/ssh",
+      "destination": "/desktop/wasm/sdk/typescript/ssh"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/volumes",
+      "destination": "/desktop/wasm/sdk/typescript/volumes"
+    },
+    {
+      "source": "/wasm/local/sdk/typescript/vsock",
+      "destination": "/desktop/wasm/sdk/typescript/vsock"
+    },
+    {
+      "source": "/wasm/migrations/overview",
+      "destination": "/desktop/wasm/migrations/overview"
+    },
+    {
+      "source": "/wasm/mobile",
+      "destination": "/mobile/quickstart"
+    },
+    {
+      "source": "/wasm/mobile/android",
+      "destination": "/mobile/android"
+    },
+    {
+      "source": "/wasm/mobile/bridge",
+      "destination": "/mobile/bridge"
+    },
+    {
+      "source": "/wasm/mobile/ios",
+      "destination": "/mobile/ios"
+    },
+    {
+      "source": "/wasm/networking/dns",
+      "destination": "/desktop/wasm/networking/dns"
+    },
+    {
+      "source": "/wasm/networking/host-sockets",
+      "destination": "/desktop/wasm/networking/host-sockets"
+    },
+    {
+      "source": "/wasm/networking/outbound-proxy",
+      "destination": "/desktop/wasm/networking/outbound-proxy"
+    },
+    {
+      "source": "/wasm/networking/overview",
+      "destination": "/desktop/wasm/networking/overview"
+    },
+    {
+      "source": "/wasm/networking/tls",
+      "destination": "/desktop/wasm/networking/tls"
+    },
+    {
+      "source": "/wasm/observability/msb-metrics",
+      "destination": "/desktop/wasm/observability/msb-metrics"
+    },
+    {
+      "source": "/wasm/operations/configuration",
+      "destination": "/desktop/wasm/operations/configuration"
+    },
+    {
+      "source": "/wasm/overview",
+      "destination": "/getting-started/introduction"
+    },
+    {
+      "source": "/wasm/playground",
+      "destination": "/playground"
+    },
+    {
+      "source": "/wasm/sandboxes/bootstrap",
+      "destination": "/desktop/wasm/sandboxes/bootstrap"
+    },
+    {
+      "source": "/wasm/sandboxes/commands",
+      "destination": "/desktop/wasm/sandboxes/commands"
+    },
+    {
+      "source": "/wasm/sandboxes/filesystem",
+      "destination": "/desktop/wasm/sandboxes/filesystem"
+    },
+    {
+      "source": "/wasm/sandboxes/labels",
+      "destination": "/desktop/wasm/sandboxes/labels"
+    },
+    {
+      "source": "/wasm/sandboxes/lifecycle",
+      "destination": "/desktop/wasm/sandboxes/lifecycle"
+    },
+    {
+      "source": "/wasm/sandboxes/logs",
+      "destination": "/desktop/wasm/sandboxes/logs"
+    },
+    {
+      "source": "/wasm/sandboxes/metrics",
+      "destination": "/desktop/wasm/sandboxes/metrics"
+    },
+    {
+      "source": "/wasm/sandboxes/optimization",
+      "destination": "/desktop/wasm/sandboxes/optimization"
+    },
+    {
+      "source": "/wasm/sandboxes/overview",
+      "destination": "/desktop/wasm/sandboxes/overview"
+    },
+    {
+      "source": "/wasm/sandboxes/secrets",
+      "destination": "/desktop/wasm/sandboxes/secrets"
+    },
+    {
+      "source": "/wasm/sandboxes/snapshots",
+      "destination": "/desktop/wasm/sandboxes/snapshots"
+    },
+    {
+      "source": "/wasm/sandboxes/ssh",
+      "destination": "/desktop/wasm/sandboxes/ssh"
+    },
+    {
+      "source": "/wasm/sandboxes/tuning",
+      "destination": "/desktop/wasm/sandboxes/tuning"
+    },
+    {
+      "source": "/wasm/sandboxes/vm-backends",
+      "destination": "/desktop/wasm/sandboxes/vm-backends"
+    },
+    {
+      "source": "/wasm/sandboxes/volumes",
+      "destination": "/desktop/wasm/sandboxes/volumes"
+    },
+    {
+      "source": "/wasm/sdk/typescript/execution",
+      "destination": "/web/sdk/typescript/execution"
+    },
+    {
+      "source": "/wasm/sdk/typescript/filesystem",
+      "destination": "/web/sdk/typescript/filesystem"
+    },
+    {
+      "source": "/wasm/sdk/typescript/sandbox",
+      "destination": "/web/sdk/typescript/sandbox"
+    },
+    {
+      "source": "/wasm/security/network",
+      "destination": "/desktop/wasm/security/network"
+    },
+    {
+      "source": "/wasm/security/secrets",
+      "destination": "/desktop/wasm/security/secrets"
+    },
+    {
+      "source": "/wasm/snapshots",
+      "destination": "/web/snapshots"
+    },
+    {
+      "source": "/wasm/troubleshooting",
+      "destination": "/desktop/wasm/troubleshooting"
+    },
+    {
+      "source": "/desktop",
+      "destination": "/desktop/native/quickstart"
+    },
+    {
+      "source": "/desktop/native",
+      "destination": "/desktop/native/quickstart"
+    },
+    {
+      "source": "/desktop/wasm",
+      "destination": "/desktop/wasm/quickstart"
+    },
+    {
+      "source": "/mobile",
+      "destination": "/mobile/quickstart"
+    },
+    {
+      "source": "/web",
+      "destination": "/web/quickstart"
+    },
+    {
+      "source": "/web/playground",
+      "destination": "/playground"
+    },
+    {
+      "source": "/desktop/native/sdk",
+      "destination": "/desktop/native/sdk/overview"
+    },
+    {
+      "source": "/desktop/native/cli",
+      "destination": "/desktop/native/cli/overview"
+    },
+    {
+      "source": "/desktop/native/migrations",
+      "destination": "/desktop/native/migrations/overview"
+    },
+    {
+      "source": "/desktop/native/changelog",
+      "destination": "/desktop/native/changelog/v0.8.0"
+    },
+    {
+      "source": "/desktop/wasm/sdk",
+      "destination": "/desktop/wasm/sdk/overview"
+    },
+    {
+      "source": "/desktop/wasm/cli",
+      "destination": "/desktop/wasm/cli/overview"
+    },
+    {
+      "source": "/desktop/wasm/migrations",
+      "destination": "/desktop/wasm/migrations/overview"
+    },
+    {
+      "source": "/desktop/wasm/changelog",
+      "destination": "/desktop/wasm/changelog/preview"
+    },
+    {
+      "source": "/sdk/typescript/browser/sandbox",
+      "destination": "/web/sdk/typescript/sandbox"
+    },
+    {
+      "source": "/sdk/typescript/browser/execution",
+      "destination": "/web/sdk/typescript/execution"
+    },
+    {
+      "source": "/sdk/typescript/browser/filesystem",
+      "destination": "/web/sdk/typescript/filesystem"
+    },
+    {
+      "source": "/sdk/typescript/browser/terminal",
+      "destination": "/web/sdk/typescript/terminal"
+    },
+    {
+      "source": "/sdk/typescript/browser/volumes",
+      "destination": "/web/sdk/typescript/volumes"
+    },
+    {
+      "source": "/sdk/typescript/browser/snapshots",
+      "destination": "/web/sdk/typescript/snapshots"
+    },
+    {
+      "source": "/sdk/typescript/browser/networking",
+      "destination": "/web/sdk/typescript/networking"
+    },
+    {
+      "source": "/sdk/typescript/browser/frameworks",
+      "destination": "/web/sdk/typescript/frameworks"
+    },
+    {
+      "source": "/getting-started/browser",
+      "destination": "/web/quickstart"
+    },
+    {
+      "source": "/troubleshooting/browser",
+      "destination": "/web/troubleshooting"
+    },
+    {
+      "source": "/getting-started/mobile",
+      "destination": "/mobile/sdk-setup"
+    },
+    {
+      "source": "/troubleshooting/mobile",
+      "destination": "/mobile/troubleshooting"
+    },
+    {
+      "source": "/sdk/swift/sandbox",
+      "destination": "/mobile/sdk/swift/sandbox"
+    },
+    {
+      "source": "/sdk/swift/execution",
+      "destination": "/mobile/sdk/swift/execution"
+    },
+    {
+      "source": "/sdk/swift/filesystem",
+      "destination": "/mobile/sdk/swift/filesystem"
+    },
+    {
+      "source": "/sdk/swift/networking",
+      "destination": "/mobile/sdk/swift/networking"
+    },
+    {
+      "source": "/sdk/swift/snapshots",
+      "destination": "/mobile/sdk/swift/snapshots"
+    },
+    {
+      "source": "/sdk/swift/volumes",
+      "destination": "/mobile/sdk/swift/volumes"
+    },
+    {
+      "source": "/sdk/kotlin/sandbox",
+      "destination": "/mobile/sdk/kotlin/sandbox"
+    },
+    {
+      "source": "/sdk/kotlin/execution",
+      "destination": "/mobile/sdk/kotlin/execution"
+    },
+    {
+      "source": "/sdk/kotlin/filesystem",
+      "destination": "/mobile/sdk/kotlin/filesystem"
+    },
+    {
+      "source": "/sdk/kotlin/networking",
+      "destination": "/mobile/sdk/kotlin/networking"
+    },
+    {
+      "source": "/sdk/kotlin/snapshots",
+      "destination": "/mobile/sdk/kotlin/snapshots"
+    },
+    {
+      "source": "/sdk/kotlin/volumes",
+      "destination": "/mobile/sdk/kotlin/volumes"
+    },
+    {
+      "source": "/sdk/dart/sandbox",
+      "destination": "/mobile/sdk/dart/sandbox"
+    },
+    {
+      "source": "/sdk/dart/execution",
+      "destination": "/mobile/sdk/dart/execution"
+    },
+    {
+      "source": "/sdk/dart/filesystem",
+      "destination": "/mobile/sdk/dart/filesystem"
+    },
+    {
+      "source": "/sdk/dart/networking",
+      "destination": "/mobile/sdk/dart/networking"
+    },
+    {
+      "source": "/sdk/dart/snapshots",
+      "destination": "/mobile/sdk/dart/snapshots"
+    },
+    {
+      "source": "/sdk/dart/volumes",
+      "destination": "/mobile/sdk/dart/volumes"
+    },
+    {
+      "source": "/sdk/dart/errors",
+      "destination": "/mobile/sdk/dart/errors"
+    },
+    {
+      "source": "/operations/runtimes",
+      "destination": "/desktop/native/sandboxes/vm-backends"
     }
   ],
   "integrations": {
@@ -883,7 +4103,7 @@
   "appearance": {
     "default": "system"
   },
-  "description": "Easy, fast microVMs for untrusted workloads, on your machine or in the cloud",
+  "description": "Run Linux sandboxes on your computer, in a mobile app, in a web browser, or on Microsandbox Cloud.",
   "seo": {
     "organization": {
       "id": "https://microsandbox.dev/#organization",
