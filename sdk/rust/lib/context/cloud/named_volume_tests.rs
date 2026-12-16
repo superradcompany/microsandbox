@@ -48,14 +48,14 @@ fn builder(server: &FakeServer) -> SandboxBuilder {
 #[tokio::test]
 async fn named_volume_mounts_reuse_or_create_once_before_sandbox_create() {
     for (existing, race) in [(true, false), (false, false), (false, true)] {
-        let mut replies = vec![reply(
-            200,
-            if existing {
-                json!([volume()])
-            } else {
-                json!([])
-            },
-        )];
+        let mut replies = vec![if existing {
+            reply(200, volume())
+        } else {
+            reply(
+                404,
+                json!({"error": {"code": "volume_not_found", "message": "volume not found"}}),
+            )
+        }];
         if !existing {
             replies.push(if race {
                 reply(409, json!({"error": {"code": "name_already_exists", "message": "volume already exists"}}))
@@ -64,7 +64,7 @@ async fn named_volume_mounts_reuse_or_create_once_before_sandbox_create() {
             });
         }
         if race {
-            replies.push(reply(200, json!([volume()])));
+            replies.push(reply(200, volume()));
         }
         replies.push(reply(201, sandbox()));
         let server = FakeServer::scripted(replies).await;
@@ -75,14 +75,14 @@ async fn named_volume_mounts_reuse_or_create_once_before_sandbox_create() {
             .unwrap();
 
         let requests = server.requests();
-        let mut expected = vec![("GET", "/v1/volumes")];
+        let mut expected = vec![("GET", "/v1/volumes/by-name/cache")];
         if !existing {
             expected.push(("POST", "/v1/volumes"));
             let body: Value = serde_json::from_str(&requests[1].body).unwrap();
             assert_eq!(body, json!({"name": "cache", "labels": {}}));
         }
         if race {
-            expected.push(("GET", "/v1/volumes"));
+            expected.push(("GET", "/v1/volumes/by-name/cache"));
         }
         expected.push((
             "POST",
@@ -124,7 +124,10 @@ async fn named_volume_failures_do_not_create_a_sandbox() {
     for create_failure in [false, true] {
         let mut replies = Vec::new();
         if create_failure {
-            replies.push(reply(200, json!([])));
+            replies.push(reply(
+                404,
+                json!({"error": {"code": "volume_not_found", "message": "volume not found"}}),
+            ));
         }
         replies.push(reply(403, json!({"error": {"message": "denied"}})));
         let server = FakeServer::scripted(replies).await;
@@ -136,8 +139,21 @@ async fn named_volume_failures_do_not_create_a_sandbox() {
             Err(MicrosandboxError::CloudHttp { status: 403, .. })
         ));
         let requests = server.requests();
-        assert_eq!(requests.len(), if create_failure { 2 } else { 1 });
-        assert!(requests.iter().all(|r| r.target == "/v1/volumes"));
+        let expected = if create_failure {
+            vec![
+                ("GET", "/v1/volumes/by-name/cache"),
+                ("POST", "/v1/volumes"),
+            ]
+        } else {
+            vec![("GET", "/v1/volumes/by-name/cache")]
+        };
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| (r.method.as_str(), r.target.as_str()))
+                .collect::<Vec<_>>(),
+            expected,
+        );
     }
 }
 
@@ -202,5 +218,34 @@ async fn plain_named_mount_keeps_existing_only_behavior() {
     assert_eq!(
         server.only_request().target,
         "/v1/sandboxes?start=true&wait_for=running&wait_timeout=90"
+    );
+}
+
+#[tokio::test]
+async fn cloud_volume_remove_deletes_by_name_in_one_request() {
+    let server = FakeServer::scripted(vec![
+        reply(200, json!({"message": "volume deleted"})),
+        reply(
+            404,
+            json!({"error": {"code": "volume_not_found", "message": "volume not found"}}),
+        ),
+    ])
+    .await;
+    let volumes = crate::volume::Volume::ctx(server.backend().as_ref());
+
+    volumes.remove("cache").await.unwrap();
+    let missing = volumes.remove("missing").await;
+    assert!(matches!(missing, Err(MicrosandboxError::VolumeNotFound(_))));
+
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .map(|r| (r.method.as_str(), r.target.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("DELETE", "/v1/volumes/by-name/cache"),
+            ("DELETE", "/v1/volumes/by-name/missing"),
+        ],
     );
 }

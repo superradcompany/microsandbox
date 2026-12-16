@@ -692,9 +692,9 @@ pub struct SandboxOpts {
     #[arg(long)]
     pub tls_intercept: bool,
 
-    /// TCP port to apply TLS interception on (default: 443).
+    /// TCP port to apply TLS interception on (default: 443). Can be specified multiple times.
     #[cfg(feature = "net")]
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub tls_intercept_port: Vec<u16>,
 
     /// Skip TLS interception for this domain (e.g. *.internal.com).
@@ -3852,6 +3852,51 @@ pub async fn resolve_bulk_targets(
     Ok(resolved)
 }
 
+/// Compute a CLI `--replace` hint when local sandbox creation fails with
+/// `SandboxAlreadyExists`, or `None` when replacement does not apply (remote
+/// context, `--replace` already passed, or a non-directory leftover entry).
+pub(crate) fn sandbox_already_exists_replace_hint(
+    is_local: bool,
+    error: &microsandbox::MicrosandboxError,
+    name: &str,
+    is_named: bool,
+    opts: &SandboxOpts,
+) -> Option<String> {
+    let microsandbox::MicrosandboxError::SandboxAlreadyExists(message) = error else {
+        return None;
+    };
+    if !is_local
+        || opts.replace
+        || opts.replace_with_timeout.is_some()
+        || !message.contains(".replace()")
+    {
+        return None;
+    }
+    if is_named {
+        Some(format!("rerun with --replace to recreate '{name}'"))
+    } else {
+        Some(format!(
+            "rerun with --name '{name}' --replace to recreate '{name}'"
+        ))
+    }
+}
+
+/// Render a sandbox-creation error, adding a local `--replace` CLI hint when applicable.
+pub(crate) fn render_create_sandbox_error(
+    is_local: bool,
+    error: microsandbox::MicrosandboxError,
+    name: &str,
+    is_named: bool,
+    opts: &SandboxOpts,
+) -> anyhow::Error {
+    if let Some(hint) = sandbox_already_exists_replace_hint(is_local, &error, name, is_named, opts)
+    {
+        ui::error_with_lines(&error.to_string(), &[ui::ErrorLine::Hint(&hint)]);
+        return ui::AlreadyRenderedError.into();
+    }
+    error.into()
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -3899,6 +3944,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn tls_intercept_port_accepts_repeated_ports_and_rejects_zero() {
+        let matches = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from([
+                "test",
+                "--tls-intercept-port",
+                "443",
+                "--tls-intercept-port",
+                "8442",
+            ])
+            .unwrap();
+        let opts = SandboxOpts::from_arg_matches(&matches).unwrap();
+        assert_eq!(opts.tls_intercept_port, vec![443, 8442]);
+
+        let err = SandboxOpts::augment_args(Command::new("test"))
+            .try_get_matches_from(["test", "--tls-intercept-port", "0"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]
@@ -6323,5 +6389,46 @@ mod tests {
         .build_network_policy()
         .unwrap_err();
         assert_eq!(err.to_string(), "--net `all` may only be specified once");
+    }
+
+    #[test]
+    fn sandbox_already_exists_replace_hint_guards_local_and_flags() {
+        let mut opts = SandboxOpts::default();
+        let replaceable = microsandbox::MicrosandboxError::SandboxAlreadyExists(
+            "sandbox 'dev' already exists; recreate with .replace()".into(),
+        );
+        let non_dir = microsandbox::MicrosandboxError::SandboxAlreadyExists(
+            "sandbox 'dev' has no catalog record, but /tmp/dev already exists as a non-directory entry".into(),
+        );
+
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts).as_deref(),
+            Some("rerun with --replace to recreate 'dev'")
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", false, &opts).as_deref(),
+            Some("rerun with --name 'dev' --replace to recreate 'dev'")
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(false, &replaceable, "dev", true, &opts),
+            None
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &non_dir, "dev", true, &opts),
+            None
+        );
+
+        opts.replace = true;
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
+            None
+        );
+
+        opts.replace = false;
+        opts.replace_with_timeout = Some("5s".into());
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
+            None
+        );
     }
 }

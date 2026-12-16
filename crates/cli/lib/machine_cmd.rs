@@ -153,6 +153,7 @@ fn parse_agent_transport_profile(s: &str) -> Result<AgentTransportProfile, Strin
 
 /// Run the sandbox process. This function **never returns**.
 pub fn run(args: MachineArgs) -> ! {
+    microsandbox::register_runtime_secret_cleaner();
     // Keep these sidecar handles on this never-returning stack until process teardown. They
     // are non-inheritable, so unrelated descendants cannot extend the sandbox's ownership.
     #[cfg(windows)]

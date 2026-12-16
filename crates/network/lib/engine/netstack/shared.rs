@@ -105,6 +105,15 @@ pub struct SharedState {
 
     /// HTTP denial settings installed before the network starts.
     http: OnceLock<HttpConfig>,
+
+    /// Whether guest-facing TCP relay sockets enable Nagle batching.
+    pub(crate) tcp_nagle: bool,
+}
+
+/// Builder for [`SharedState`].
+pub struct SharedStateBuilder {
+    queue_capacity: usize,
+    tcp_nagle: bool,
 }
 
 /// Aggregate network counters shared with the runtime metrics sampler.
@@ -140,23 +149,14 @@ struct ResolvedHostnameKey {
 impl SharedState {
     /// Create shared state with the given queue capacity.
     pub fn new(queue_capacity: usize) -> Self {
-        Self {
-            tx_ring: ArrayQueue::new(queue_capacity),
-            rx_ring: ArrayQueue::new(queue_capacity),
-            rx_wake: WakePipe::new(),
-            tx_wake: WakePipe::new(),
-            proxy_wake: WakePipe::new(),
-            termination_hook: Mutex::new(None),
-            resolved_hostnames: RwLock::new(TtlReverseIndex::default()),
-            gateway_ipv4: OnceLock::new(),
-            gateway_ipv6: OnceLock::new(),
-            host_ipv4: OnceLock::new(),
-            host_ipv4_networks: OnceLock::new(),
-            host_ipv6: OnceLock::new(),
-            host_ipv6_networks: OnceLock::new(),
-            nat64_prefixes: OnceLock::new(),
-            metrics: NetworkMetrics::default(),
-            http: OnceLock::new(),
+        Self::builder(queue_capacity).build()
+    }
+
+    /// Create a builder for shared state with the given queue capacity.
+    pub fn builder(queue_capacity: usize) -> SharedStateBuilder {
+        SharedStateBuilder {
+            queue_capacity,
+            tcp_nagle: false,
         }
     }
 
@@ -457,6 +457,37 @@ impl SharedState {
     /// Total bytes delivered by the runtime to the guest.
     pub fn rx_bytes(&self) -> u64 {
         self.metrics.rx_bytes.load(Ordering::Relaxed)
+    }
+}
+
+impl SharedStateBuilder {
+    /// Enable or disable Nagle batching on guest-facing TCP relay sockets.
+    pub fn tcp_nagle(mut self, enabled: bool) -> Self {
+        self.tcp_nagle = enabled;
+        self
+    }
+
+    /// Build the configured [`SharedState`].
+    pub fn build(self) -> SharedState {
+        SharedState {
+            tx_ring: ArrayQueue::new(self.queue_capacity),
+            rx_ring: ArrayQueue::new(self.queue_capacity),
+            rx_wake: WakePipe::new(),
+            tx_wake: WakePipe::new(),
+            proxy_wake: WakePipe::new(),
+            termination_hook: Mutex::new(None),
+            resolved_hostnames: RwLock::new(TtlReverseIndex::default()),
+            gateway_ipv4: OnceLock::new(),
+            gateway_ipv6: OnceLock::new(),
+            host_ipv4: OnceLock::new(),
+            host_ipv4_networks: OnceLock::new(),
+            host_ipv6: OnceLock::new(),
+            host_ipv6_networks: OnceLock::new(),
+            nat64_prefixes: OnceLock::new(),
+            metrics: NetworkMetrics::default(),
+            http: OnceLock::new(),
+            tcp_nagle: self.tcp_nagle,
+        }
     }
 }
 

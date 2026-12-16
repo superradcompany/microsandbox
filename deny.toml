@@ -44,7 +44,7 @@ ignore = [
     { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar is unmaintained; no security vulnerability, replacement tracked in #2037" },
     { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained (wraps chrono); no security vulnerability" },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no security vulnerability, shared with sea-orm and sqlx" },
-    { id = "RUSTSEC-2026-0620", allow = ["x25519-dalek@=2.0.1"], expiry = "2026-12-05", reason = "age 0.11 uses the unaffected X25519 operation; revisit when age publishes its Dalek upgrade" },
+    { id = "RUSTSEC-2026-0620", allow = ["x25519-dalek@=2.0.1"], expiry = "2027-01-10", reason = "age 0.11 uses the unaffected X25519 operation. age 0.13 rejects some X25519 key encodings accepted by 0.11." },
 ]
 
 # This section is considered when running `cargo deny check licenses`

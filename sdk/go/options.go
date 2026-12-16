@@ -59,8 +59,16 @@ type SandboxConfig struct {
 	PullPolicy         PullPolicy
 	MaxDuration        time.Duration
 	IdleTimeout        time.Duration
-	RegistryAuth       *RegistryAuth
-	registryAnonymous  bool
+	// MetricsSampleInterval overrides per-sandbox metrics sampling. A pointer
+	// distinguishes unset from an explicit zero (disable).
+	MetricsSampleInterval *time.Duration
+	// DisableMetricsSample force-disables sampling.
+	DisableMetricsSample bool
+	// Rlimits apply to every process in the sandbox, including agentd PID 1,
+	// and are persisted with the sandbox configuration.
+	Rlimits           []Rlimit
+	RegistryAuth      *RegistryAuth
+	registryAnonymous bool
 	// RegistryInsecure pulls the image over plain HTTP instead of HTTPS.
 	RegistryInsecure bool
 	// RegistryCACerts holds PEM-encoded CA root certificates trusted when
@@ -121,6 +129,7 @@ type persistedSandboxConfig struct {
 	CPUPlacement      CPUPlacement         `json:"cpu_placement"`
 	PlacementProfile  string               `json:"placement_profile"`
 	Resources         *persistedResources  `json:"resources"`
+	Rlimits           []persistedRlimit    `json:"rlimits"`
 	Runtime           *persistedRuntime    `json:"runtime"`
 	Workdir           string               `json:"workdir"`
 	Shell             string               `json:"shell"`
@@ -167,6 +176,12 @@ type persistedRuntime struct {
 	Hostname   string            `json:"hostname"`
 	User       string            `json:"user"`
 	LogLevel   LogLevel          `json:"log_level"`
+}
+
+type persistedRlimit struct {
+	Resource string `json:"resource"`
+	Soft     uint64 `json:"soft"`
+	Hard     uint64 `json:"hard"`
 }
 
 type persistedLifecycle struct {
@@ -234,6 +249,7 @@ func (c *SandboxConfig) UnmarshalJSON(data []byte) error {
 		PlacementProfile:  raw.placementProfile(),
 		THP:               raw.thp(),
 		NestedVirt:        raw.nestedVirt(),
+		Rlimits:           decodePersistedRlimits(raw.Rlimits),
 		Workdir:           runtime.Workdir,
 		Shell:             runtime.Shell,
 		SecurityProfile:   raw.SecurityProfile,
@@ -255,6 +271,21 @@ func (c *SandboxConfig) UnmarshalJSON(data []byte) error {
 		IdleTimeout:       time.Duration(raw.lifecycleIdleTimeoutSecs()) * time.Second,
 	}
 	return nil
+}
+
+func decodePersistedRlimits(raw []persistedRlimit) []Rlimit {
+	if len(raw) == 0 {
+		return nil
+	}
+	limits := make([]Rlimit, 0, len(raw))
+	for _, entry := range raw {
+		resource, ok := normalizeRlimitResource(entry.Resource)
+		if !ok {
+			resource = RlimitResource(entry.Resource)
+		}
+		limits = append(limits, Rlimit{Resource: resource, Soft: entry.Soft, Hard: entry.Hard})
+	}
+	return limits
 }
 
 func (c persistedSandboxConfig) cpus() uint8 {
@@ -917,6 +948,31 @@ func WithMaxDuration(d time.Duration) SandboxOption {
 // Zero means unlimited. The duration must be a non-negative whole number of seconds.
 func WithIdleTimeout(d time.Duration) SandboxOption {
 	return func(o *SandboxConfig) { o.IdleTimeout = d }
+}
+
+// WithMetricsSampleInterval overrides per-sandbox metrics sampling. Zero
+// disables sampling. Fractional milliseconds are rejected.
+func WithMetricsSampleInterval(interval time.Duration) SandboxOption {
+	return func(o *SandboxConfig) {
+		o.MetricsSampleInterval = &interval
+		o.DisableMetricsSample = false
+	}
+}
+
+// WithDisableMetricsSample force-disables metrics sampling. Applying it clears
+// any previously configured sampling interval; the last option wins.
+func WithDisableMetricsSample() SandboxOption {
+	return func(o *SandboxConfig) {
+		o.DisableMetricsSample = true
+		o.MetricsSampleInterval = nil
+	}
+}
+
+// WithSandboxRlimits sets sandbox-wide resource limits. The slice is copied and
+// replaces any previously configured limits.
+func WithSandboxRlimits(limits ...Rlimit) SandboxOption {
+	copy := append([]Rlimit(nil), limits...)
+	return func(o *SandboxConfig) { o.Rlimits = copy }
 }
 
 // WithRegistryAuth sets credentials for pulling private OCI images.
@@ -1686,6 +1742,12 @@ type ExecConfig struct {
 	TTY       bool
 	User      string
 	Env       map[string]string
+	// StdinBytes supplies fixed input and closes stdin after it is written.
+	// A nil slice means unset; an empty non-nil slice supplies empty input.
+	StdinBytes []byte
+	// Rlimits apply to this command. The slice is copied by WithExecRlimits;
+	// direct literals are validated before dispatch.
+	Rlimits []Rlimit
 }
 
 // ExecOption is a functional option for Exec.
@@ -1706,7 +1768,21 @@ func WithExecTimeout(d time.Duration) ExecOption {
 // WithExecStdinPipe enables a stdin pipe for the exec session, allowing data
 // to be written to the process via ExecHandle.TakeStdin.
 func WithExecStdinPipe() ExecOption {
-	return func(o *ExecConfig) { o.StdinPipe = true }
+	return func(o *ExecConfig) {
+		o.StdinPipe = true
+		o.StdinBytes = nil
+	}
+}
+
+// WithExecStdinBytes supplies fixed stdin bytes and closes stdin after they are
+// written. The slice is copied. It is mutually exclusive with
+// WithExecStdinPipe; the last stdin option applied wins.
+func WithExecStdinBytes(data []byte) ExecOption {
+	bytes := append([]byte{}, data...)
+	return func(o *ExecConfig) {
+		o.StdinBytes = bytes
+		o.StdinPipe = false
+	}
 }
 
 // WithExecTTY controls whether the command runs inside a pseudo-terminal.
@@ -1733,6 +1809,13 @@ func WithExecEnv(env map[string]string) ExecOption {
 	}
 }
 
+// WithExecRlimits sets resource limits for this command. The slice is copied
+// and replaces any previously configured exec limits.
+func WithExecRlimits(limits ...Rlimit) ExecOption {
+	copy := append([]Rlimit(nil), limits...)
+	return func(o *ExecConfig) { o.Rlimits = copy }
+}
+
 // ---------------------------------------------------------------------------
 // Attach options
 // ---------------------------------------------------------------------------
@@ -1745,6 +1828,7 @@ type AttachConfig struct {
 	User       string
 	Env        map[string]string
 	DetachKeys string
+	Rlimits    []Rlimit
 }
 
 // AttachOption is a functional option for AttachWith.
@@ -1777,6 +1861,18 @@ func WithAttachEnv(env map[string]string) AttachOption {
 // "ctrl-]" (the default), "ctrl-p,ctrl-q", or a single character like "q".
 func WithAttachDetachKeys(keys string) AttachOption {
 	return func(o *AttachConfig) { o.DetachKeys = keys }
+}
+
+// WithAttachRlimits sets resource limits for this attached session. The slice
+// is copied.
+func WithAttachRlimits(limits ...Rlimit) AttachOption {
+	copy := append([]Rlimit(nil), limits...)
+	return func(o *AttachConfig) { o.Rlimits = copy }
+}
+
+// validateAttachConfig rejects unknown resources and inverted ranges.
+func validateAttachConfig(config AttachConfig) error {
+	return validateRlimits(config.Rlimits)
 }
 
 // ---------------------------------------------------------------------------

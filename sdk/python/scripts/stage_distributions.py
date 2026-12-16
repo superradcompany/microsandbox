@@ -11,6 +11,7 @@ import base64
 import csv
 import hashlib
 import io
+import re
 import zipfile
 from pathlib import Path
 
@@ -21,13 +22,90 @@ VERSION = tomllib.loads((ROOT.parents[1] / "Cargo.toml").read_text())["workspace
     "version"
 ]
 
+_CARGO_VERSION_RE = re.compile(
+    r"^(?P<release>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))"
+    r"(?:-(?P<pre>[0-9A-Za-z.-]+))?"
+    r"(?:\+(?P<local>[0-9A-Za-z.-]+))?$"
+)
+_PEP440_PRERELEASE_RE = re.compile(
+    r"^(?:(?P<pre_l>alpha|a|beta|b|rc|c|preview|pre)(?:[.-]?(?P<pre_n>\d+))?)?"
+    r"(?:[.-]?(?P<post_l>post|rev|r)(?:[.-]?(?P<post_n>\d+))?)?"
+    r"(?:[.-]?(?P<dev_l>dev)(?:[.-]?(?P<dev_n>\d+))?)?$",
+    re.IGNORECASE,
+)
+_PRE_LABELS = {
+    "a": "a",
+    "alpha": "a",
+    "b": "b",
+    "beta": "b",
+    "c": "rc",
+    "pre": "rc",
+    "preview": "rc",
+    "rc": "rc",
+}
 
-def wheel(output, name, files, *, tag="py3-none-any", dependencies=(), entry_points=None):
+
+def cargo_to_pep440(version: str) -> str:
+    """Convert a Cargo SemVer version string to a canonical PEP 440 version."""
+    match = _CARGO_VERSION_RE.fullmatch(version)
+    if not match:
+        raise ValueError(f"unsupported Cargo version for PEP 440: {version!r}")
+    pep440 = match.group("release")
+    pre = match.group("pre")
+    if pre is not None:
+        if (
+            pre[0] in ".-"
+            or pre[-1] in ".-"
+            or any(bad in pre for bad in ("..", "--", ".-", "-."))
+        ):
+            raise ValueError(f"unsupported Cargo prerelease for PEP 440: {version!r}")
+        pre_match = _PEP440_PRERELEASE_RE.fullmatch(pre)
+        if not pre_match or not any(
+            pre_match.group(key) for key in ("pre_l", "post_l", "dev_l")
+        ):
+            raise ValueError(f"unsupported Cargo prerelease for PEP 440: {version!r}")
+        if pre_match.group("pre_l"):
+            label = _PRE_LABELS[pre_match.group("pre_l").lower()]
+            pep440 += f"{label}{int(pre_match.group('pre_n') or 0)}"
+        if pre_match.group("post_l"):
+            pep440 += f".post{int(pre_match.group('post_n') or 0)}"
+        if pre_match.group("dev_l"):
+            pep440 += f".dev{int(pre_match.group('dev_n') or 0)}"
+    local = match.group("local")
+    if local is not None:
+        if (
+            local[0] in ".-"
+            or local[-1] in ".-"
+            or any(bad in local for bad in ("..", "--", ".-", "-."))
+        ):
+            raise ValueError(f"unsupported Cargo build metadata for PEP 440: {version!r}")
+        parts = [
+            str(int(part)) if part.isdigit() else part.lower()
+            for part in re.split(r"[.-]", local)
+        ]
+        pep440 += "+" + ".".join(parts)
+    return pep440
+
+
+WHEEL_VERSION = cargo_to_pep440(VERSION)
+
+
+def wheel(
+    output,
+    name,
+    files,
+    *,
+    tag="py3-none-any",
+    dependencies=(),
+    entry_points=None,
+    version=None,
+):
+    wheel_version = WHEEL_VERSION if version is None else cargo_to_pep440(version)
     normalized = name.replace("-", "_")
-    dist = f"{normalized}-{VERSION}.dist-info"
+    dist = f"{normalized}-{wheel_version}.dist-info"
     files = dict(files)
     files[f"{dist}/METADATA"] = (
-        f"Metadata-Version: 2.3\nName: {name}\nVersion: {VERSION}\nRequires-Python: >=3.10\n"
+        f"Metadata-Version: 2.3\nName: {name}\nVersion: {wheel_version}\nRequires-Python: >=3.10\n"
         + "".join(f"Requires-Dist: {dependency}\n" for dependency in dependencies)
         + "\n"
     ).encode()
@@ -44,7 +122,7 @@ def wheel(output, name, files, *, tag="py3-none-any", dependencies=(), entry_poi
         writer.writerow((path, f"sha256={digest}", len(data)))
     writer.writerow((f"{dist}/RECORD", "", ""))
     files[f"{dist}/RECORD"] = record.getvalue().encode()
-    destination = output / f"{normalized}-{VERSION}-{tag}.whl"
+    destination = output / f"{normalized}-{wheel_version}-{tag}.whl"
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
         for path, data in sorted(files.items()):
             info = zipfile.ZipInfo(path)
@@ -113,6 +191,8 @@ def core_files():
         node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
     functions += ["set_runtime_libkrunfw_path"]
+    # Keep raw Cargo VERSION here so the Python loader matches provider_info()
+    # from Rust (env!("CARGO_PKG_VERSION")), even when wheel metadata uses PEP 440.
     files["microsandbox_core/_schema.py"] = (
         f"VERSION = {VERSION!r}\nCLASSES = {classes!r}\nFUNCTIONS = {functions!r}\n".encode()
     )
@@ -199,7 +279,7 @@ def main():
                 f"microsandbox-{kind}",
                 files,
                 tag=f"cp310-abi3-{args.platform}",
-                dependencies=(f"microsandbox-core=={VERSION}",),
+                dependencies=(f"microsandbox-core=={WHEEL_VERSION}",),
             )
         )
     if args.full_binding:
@@ -221,7 +301,7 @@ def main():
                 "microsandbox",
                 files,
                 tag=f"cp310-abi3-{args.platform}",
-                dependencies=(f"microsandbox-core=={VERSION}",),
+                dependencies=(f"microsandbox-core=={WHEEL_VERSION}",),
                 entry_points=(
                     "[console_scripts]\nmicrosandbox = microsandbox._cli:main\n"
                     "msb = microsandbox._cli:main\n"

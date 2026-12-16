@@ -221,14 +221,20 @@ async def check():
         else:
             raise AssertionError("invalid remote constructor accepted")
     a, b = provider("a"), provider("b")
-    for selected in (a.replace(), a.replace(compute_type=ComputeType.STANDARD)):
+    assert ComputeType("standard") is ComputeType.PERFORMANCE
+    for selected in (
+        a.replace(),
+        a.replace(compute_type=ComputeType.PERFORMANCE),
+        a.replace(compute_type=ComputeType.STANDARD),
+        a.replace(compute_type="standard"),
+    ):
         try:
             await selected.sandboxes.create("task", image="python")
         except Exception as error:
             assert "403" in str(error), error
         else:
             raise AssertionError("fixture should deny creation")
-    assert creates == ["shared", "standard"], creates
+    assert creates == ["shared", "performance", "performance", "performance"], creates
     assert a.kind is ContextKind.REMOTE and LocalContext().kind is ContextKind.LOCAL
     shared_volume = await a.volumes.get_default()
     assert shared_volume.kind is VolumeKind.DIRECTORY

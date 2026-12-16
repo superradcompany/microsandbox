@@ -171,7 +171,7 @@ scc = "~3.8.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 serde_ignored = "0.1"
-serde_json = "1.0"
+serde_json = "1.0.157"
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["comments", "deserialize"] }
 sha2 = "0.11.0"
 # Temporary scheduling fix for smoltcp-rs/smoltcp#1214, based on v0.14.0.
@@ -248,3 +248,7 @@ russh-sftp = "2.3.0"
 [patch.crates-io]
 msb_krun = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
 msb_krun_utils = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
+
+# Temporary 0.18.0 backport for retrying token-service failures on denied pulls.
+# Remove after switching to a published release with compatible pull behavior.
+oci-client = { git = "https://github.com/superradcompany/rust-oci-client", rev = "da5739bc3520efcca8b7f0a1d9cc0bdb87a0a93f" }
