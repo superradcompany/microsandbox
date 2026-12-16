@@ -422,8 +422,9 @@ mod tests {
         }
 
         let mut tasks = Vec::new();
-        for closure in closures.iter().cloned() {
+        for closure in &closures {
             let dir = sandboxes.clone();
+            let closure = closure.clone();
             tasks.push(tokio::spawn(async move { discard(&dir, &closure).await }));
         }
         for task in tasks {
