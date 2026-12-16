@@ -514,6 +514,10 @@ bool provider_has_secret_policy_modification(msb_library *library) {
 }
 bool has_secret_policy_modification(void) { return provider_has_secret_policy_modification(&default_library); }
 
+bool provider_has_sandbox_secret_passthrough(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_sandbox_secret_passthrough") != NULL;
+}
+
 bool provider_has_resize_operations(msb_library *library) { return library->ptr_msb_sandbox_resize_operations != NULL; }
 bool has_resize_operations(void) { return provider_has_resize_operations(&default_library); }
 char *provider_call_msb_sandbox_resize_operations(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *name, const char *expected_id, const char *request_json, uint8_t *buf, size_t buf_len) {
@@ -2237,6 +2241,8 @@ type CreateOptions struct {
 	Secrets         []SecretOptions       `json:"secrets,omitempty"`
 	Patches         []PatchOptions        `json:"patches,omitempty"`
 	Volumes         map[string]MountSpec  `json:"volumes,omitempty"`
+
+	AllowSecretPlaceholdersFor []string `json:"allow_secret_placeholders_for,omitempty"`
 }
 
 // InitOptions describes a guest PID-1 init handoff.
@@ -5819,8 +5825,28 @@ func (library *Library) RequireSandboxRlimits() error {
 	return library.requireSandboxRlimits()
 }
 
+// CheckSandboxSecretPassthrough checks support before opening a creation progress handle or dispatching.
+func (library *Library) CheckSandboxSecretPassthrough(hosts []string) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_sandbox_secret_passthrough(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "sandbox-wide secret placeholder passthrough requires an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if err := library.CheckSandboxSecretPassthrough(opts.AllowSecretPlaceholdersFor); err != nil {
 		return nil, err
 	}
 	if connectOrCreate && len(opts.Rlimits) > 0 {

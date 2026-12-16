@@ -41,7 +41,7 @@ sandbox = Microsandbox::Sandbox.create(
 
 ### secrets
 
-An array of hashes. Each entry requires all three string fields below. Unknown keys raise `ArgumentError`. Ruby does not expose per-location substitution, violation-action, or passthrough-policy configuration.
+An array of hashes. Each entry requires all three string fields below. Unknown keys raise `ArgumentError`. Ruby uses the default substitution locations and the sandbox-wide blocking action.
 
 <p className="msb-label">Fields</p>
 
@@ -71,6 +71,27 @@ sandbox = Microsandbox::Sandbox.create(
 ```
 
 </Accordion>
+
+### secret_defaults
+
+Pass `secret_defaults:` to `Microsandbox::Sandbox.create` to configure sandbox-wide passthrough hosts and the blocking action.
+
+```ruby
+Microsandbox::Sandbox.create(
+  "worker",
+  image: "alpine",
+  secret_defaults: {
+    allow_placeholders_for: ["api.anthropic.com"],
+    violation_action: :block_and_log
+  }
+)
+```
+
+`violation_action` accepts `:block`, `:block_and_log`, and `:block_and_terminate`. The default is `:block_and_log`. Hosts in the `allow_secret_placeholders_for:` creation option are added to the grouped list. Keep using `allowed_host` on each secret to choose where its real value can be sent.
+
+### allow_secret_placeholders_for
+
+This creation keyword also sets hosts that can receive unchanged placeholders across the sandbox. Use [`secret_defaults:`](#secret_defaults) to set hosts alongside the blocking action.
 
 ### proxy
 
