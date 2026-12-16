@@ -724,6 +724,7 @@ pub(crate) mod agent {
 
     use crate::{
         MicrosandboxError, MicrosandboxResult,
+        agent::AgentClient,
         context::Context,
         sandbox::{AttachOptionsBuilder, SandboxConfig},
     };
