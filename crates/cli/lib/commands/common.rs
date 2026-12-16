@@ -2962,15 +2962,24 @@ fn apply_network_opts(
 
 // --- Parsing helpers ---
 
+/// Parse `n` and multiply by `unit` seconds, rejecting overflow instead of
+/// wrapping (release) or panicking (debug).
+fn scale_secs(s: &str, n: &str, unit: u64) -> anyhow::Result<u64> {
+    n.trim()
+        .parse::<u64>()?
+        .checked_mul(unit)
+        .ok_or_else(|| anyhow::anyhow!("duration {s:?} is too large"))
+}
+
 /// Parse a duration string (e.g., "30s", "5m", "1h") into seconds.
 pub fn parse_duration_secs(s: &str) -> anyhow::Result<u64> {
     let s = s.trim();
     if let Some(n) = s.strip_suffix('s') {
         Ok(n.trim().parse::<u64>()?)
     } else if let Some(n) = s.strip_suffix('m') {
-        Ok(n.trim().parse::<u64>()? * 60)
+        scale_secs(s, n, 60)
     } else if let Some(n) = s.strip_suffix('h') {
-        Ok(n.trim().parse::<u64>()? * 3600)
+        scale_secs(s, n, 3600)
     } else {
         Ok(s.parse::<u64>()?)
     }
@@ -2986,13 +2995,9 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
     } else if let Some(n) = s.strip_suffix('s') {
         Ok(std::time::Duration::from_secs(n.trim().parse::<u64>()?))
     } else if let Some(n) = s.strip_suffix('m') {
-        Ok(std::time::Duration::from_secs(
-            n.trim().parse::<u64>()? * 60,
-        ))
+        scale_secs(s, n, 60).map(std::time::Duration::from_secs)
     } else if let Some(n) = s.strip_suffix('h') {
-        Ok(std::time::Duration::from_secs(
-            n.trim().parse::<u64>()? * 3600,
-        ))
+        scale_secs(s, n, 3600).map(std::time::Duration::from_secs)
     } else {
         Ok(std::time::Duration::from_secs(s.parse::<u64>()?))
     }
@@ -6435,5 +6440,21 @@ mod tests {
             sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
             None
         );
+    }
+
+    #[test]
+    fn parse_duration_rejects_overflow() {
+        assert_eq!(parse_duration_secs("1h").unwrap(), 3600);
+        assert_eq!(parse_duration_secs("90m").unwrap(), 5400);
+        assert_eq!(parse_duration("2h").unwrap().as_secs(), 7200);
+        for s in [
+            "307445734561825862m",
+            "5124095576030432h",
+            "18446744073709551615h",
+        ] {
+            let e = parse_duration_secs(s).unwrap_err().to_string();
+            assert!(e.contains("too large"), "{e}");
+            assert!(parse_duration(s).is_err());
+        }
     }
 }
