@@ -383,6 +383,7 @@ type NetworkConfig struct {
     MaxUDPConnections       *uint
     RateLimiter             *NetworkRateLimiterConfig
     SecretViolationAction   ViolationAction
+    AllowSecretPlaceholdersFor []string
     TrustHostCAs            *bool
     HTTP                     *HTTPConfig
 }
@@ -478,6 +479,10 @@ The full network stack configuration passed via [`WithNetwork`](#m-withnetwork).
     <div className="msb-param-desc">Sandbox-wide action when a secret is sent to a disallowed host. Per-secret overrides via <code>SecretEntry.ViolationAction</code></div>
   </div>
   <div className="msb-param">
+    <div className="msb-param-key"><code>AllowSecretPlaceholdersFor</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Lists hosts that may receive any secret's unchanged placeholder. Exact hosts, <code>"*.example.com"</code>, and <code>"*"</code> are accepted. A per-secret <code>AllowPlaceholderFor</code> adds to this list. A secret with an explicit <code>ViolationAction</code> ignores this sandbox-wide default</div>
+  </div>
+  <div className="msb-param">
     <div className="msb-param-key"><code>TrustHostCAs</code><span className="msb-type">*bool</span></div>
     <div className="msb-param-desc">Ship the host's extra CA bundles into the guest. Opt-in for corporate MITM proxies whose gateway CA is unknown to the guest's stock bundle</div>
   </div>
@@ -496,6 +501,19 @@ For dedicated snapshot restore, use `WithRestoreMaxTCPConnections` and `WithRest
 `WithRestoreNetwork(RestoreNetworkOptions{DNSRebindProtection: &enabled})` (or `RestoreConfig.DNSRebindProtection`) sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
 
 `WithRestoreTCPAcceptQueueSize` (or `RestoreConfig.TCPAcceptQueueSize`) sets the accept-queue depth for the listeners a restored child publishes.
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python"),
+    m.WithNetwork(&m.NetworkConfig{
+        AllowSecretPlaceholdersFor: []string{"api.anthropic.com"},
+    }),
+)
+```
+
+</Accordion>
 
 Historical runtime launch contracts reject explicit UDP limits, including zero, with an upgrade-required error. See [deployment profiles](/networking/overview#connection-limits) for historical TCP limits and defaults.
 

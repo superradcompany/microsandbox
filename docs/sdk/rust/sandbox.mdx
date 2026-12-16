@@ -1856,6 +1856,23 @@ Add a secret with full configuration. See [Secrets](/sdk/rust/secrets) for the b
   </div>
 </div>
 
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">allow_secret_placeholders_for()</span>
+
+```rust
+fn allow_secret_placeholders_for(self, host: impl AsRef<str>) -> Self
+```
+
+Allow every secret's unchanged placeholder on `host` when it cannot be substituted. Delegates to [`NetworkBuilder::allow_secret_placeholders_for()`](/sdk/rust/networking#network-allow_secret_placeholders_for). Exact hosts, `*.example.com`, and `*` are accepted. Repeated calls are additive; a per-secret `violation_action()` overrides this default.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host</code><span className="msb-type">impl AsRef&lt;str&gt;</span></div>
+    <div className="msb-param-desc">Exact hostname, <code>*.example.com</code> wildcard, or <code>*</code>.</div>
+  </div>
+</div>
+
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">secret_env()</span>
 
 ```rust

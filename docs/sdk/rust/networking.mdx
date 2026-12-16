@@ -1020,8 +1020,36 @@ Enable or disable networking. Default: `true`. To fully turn networking off, pre
 fn secret_violation_action(self, action: SecretViolationAction) -> Self
 ```
 
-Set the sandbox-wide blocking action. Passthrough hosts are configured per secret with `allow_placeholder_for()`.
+Set the sandbox-wide blocking action. Passthrough hosts can be allowed sandbox-wide with [`allow_secret_placeholders_for()`](#network-allow_secret_placeholders_for) or per secret with [`allow_placeholder_for()`](/sdk/rust/secrets#secret-allow_placeholder_for). A per-secret `violation_action()` overrides this action and ignores the sandbox-wide placeholder host default.
 
+#### <span className="msb-recv">network.</span><span className="msb-hn">allow_secret_placeholders_for()</span>
+
+```rust
+fn allow_secret_placeholders_for(self, host: impl AsRef<str>) -> Self
+```
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .network(|n| n.allow_secret_placeholders_for("api.anthropic.com"))
+    .create()
+    .await?;
+```
+
+</Accordion>
+
+Allow every secret's unchanged placeholder on `host` when it cannot be substituted. Exact hosts, `*.example.com`, and `*` are accepted. Repeated calls are additive. This is the sandbox-wide default: a per-secret [`allow_placeholder_for()`](/sdk/rust/secrets#secret-allow_placeholder_for) adds another host, while a per-secret [`violation_action()`](/sdk/rust/secrets#secret-violation_action) overrides this default. It does not grant access to the real value.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host</code><span className="msb-type">impl AsRef&lt;str&gt;</span></div>
+    <div className="msb-param-desc">Exact hostname, <code>*.example.com</code> wildcard, or <code>*</code>.</div>
+  </div>
+</div>
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">secret()</span>
 
