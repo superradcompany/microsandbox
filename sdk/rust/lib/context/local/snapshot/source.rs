@@ -73,8 +73,8 @@ impl Source {
             }
         }
         Ok(SnapshotSourceBinding {
-            database_uuid: self.database_uuid.clone(),
-            sandbox_id: self.sandbox_id,
+            database_uuid: Some(self.database_uuid.clone()),
+            sandbox_id: Some(self.sandbox_id.to_string()),
             recorded_name: self.name.clone(),
             current_name,
             status,

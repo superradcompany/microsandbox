@@ -42,6 +42,7 @@ use crate::{
     platform::Platform,
     progress::{self, PullProgress, PullProgressHandle, PullProgressSender},
     pull::{PullOptions, PullPolicy, PullResult, RootfsMaterialization},
+    retry::retry_transient,
     tar::{self, Compression},
     tree::{
         DeviceNode, DirectoryNode, FileData, FileTree, RegularFileId, RegularFileNode,
@@ -200,9 +201,11 @@ impl Registry {
             manifest_digest,
             false,
             false,
+            RootfsMaterialization::Layered,
+            &Platform::host_linux(),
         )
         .await?
-        .map(|cached| (cached.result, cached.metadata)))
+        .map(|(cached, _)| (cached.result, cached.metadata)))
     }
 
     /// Resolve snapshot image defaults by immutable digest. Flat snapshots own
@@ -262,9 +265,11 @@ impl Registry {
             manifest_digest,
             metadata_only,
             allow_restricted_provenance,
+            RootfsMaterialization::Layered,
+            &Platform::host_linux(),
         )
         .await?
-        .map(|cached| (cached.result, cached.metadata)))
+        .map(|(cached, _)| (cached.result, cached.metadata)))
     }
 
     /// Fetch only the immutable manifest and config needed by a flat snapshot.
@@ -811,14 +816,18 @@ impl Registry {
     }
 
     /// Fetch manifest and config from the registry.
+    ///
+    /// Retries transient registry failures so a throttled mirror request does
+    /// not fail an otherwise healthy pull.
     async fn fetch_manifest_and_config(
         &self,
         reference: &oci_client::Reference,
     ) -> ImageResult<(Vec<u8>, String, Vec<u8>)> {
-        let (manifest, manifest_digest, config) = self
-            .client
-            .pull_manifest_and_config(reference, &self.auth)
-            .await?;
+        let operation = format!("pull manifest and config for {reference}");
+        let (manifest, manifest_digest, config) = retry_transient(&operation, || {
+            self.client.pull_manifest_and_config(reference, &self.auth)
+        })
+        .await?;
 
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| ImageError::ManifestParse(format!("failed to serialize manifest: {e}")))?;
@@ -1779,13 +1788,95 @@ fn resolve_cached_pull_result_for_platform(
     }
 
     let Some(metadata) = cache.read_image_entry(reference)? else {
+        if let Some(digest) = reference.digest() {
+            let digest: Digest = digest.parse().map_err(|_| {
+                ImageError::ManifestParse(format!(
+                    "invalid manifest digest in reference `{digest}`"
+                ))
+            })?;
+            if let Some((cached, pull_auth)) =
+                resolve_cached_pull_result_by_manifest_digest_for_platform(
+                    cache,
+                    &digest,
+                    options.materialization,
+                    platform,
+                )?
+            {
+                if let Err(error) = cache.write_image_metadata_with_provenance(
+                    reference,
+                    &cached.metadata,
+                    pull_auth,
+                ) {
+                    tracing::warn!(
+                        reference = %reference,
+                        %error,
+                        "failed to persist digest-pinned cache entry"
+                    );
+                }
+                return Ok(Some(cached));
+            }
+        }
         return Ok(None);
     };
     if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
         return Ok(None);
     }
-    let metadata = metadata.metadata;
 
+    resolve_cached_metadata_pull_result_for_platform(
+        cache,
+        metadata.metadata,
+        options.materialization,
+        platform,
+    )
+}
+
+fn resolve_cached_pull_result_by_manifest_digest_for_platform(
+    cache: &GlobalCache,
+    manifest_digest: &Digest,
+    materialization: RootfsMaterialization,
+    platform: &Platform,
+) -> ImageResult<Option<(CachedPullInfo, CacheAuthProvenance)>> {
+    let expected = manifest_digest.to_string();
+    let entries = std::fs::read_dir(cache.manifests_dir()).map_err(|source| ImageError::Cache {
+        path: cache.manifests_dir().to_path_buf(),
+        source,
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|source| ImageError::Cache {
+            path: cache.manifests_dir().to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(metadata) = cache.read_image_metadata_matching(&path, &expected)? else {
+            continue;
+        };
+        if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
+            continue;
+        }
+        let pull_auth = metadata.pull_auth;
+        if let Some(cached) = resolve_cached_metadata_pull_result_for_platform(
+            cache,
+            metadata.metadata,
+            materialization,
+            platform,
+        )? {
+            return Ok(Some((cached, pull_auth)));
+        }
+    }
+
+    Ok(None)
+}
+
+fn resolve_cached_metadata_pull_result_for_platform(
+    cache: &GlobalCache,
+    metadata: CachedImageMetadata,
+    materialization: RootfsMaterialization,
+    platform: &Platform,
+) -> ImageResult<Option<CachedPullInfo>> {
     let _leases = match cache.metadata_paths(&metadata) {
         Ok(paths) => cache.lease_paths(paths)?,
         Err(_) => return Ok(None),
@@ -1809,13 +1900,13 @@ fn resolve_cached_pull_result_for_platform(
         Ok(digest) => digest,
         Err(_) => return Ok(None),
     };
-    if options.materialization.includes_layered()
+    if materialization.includes_layered()
         && (!cache.is_fsmeta_materialized(&manifest_digest)
             || !cache.is_vmdk_materialized(&manifest_digest))
     {
         return Ok(None);
     }
-    if options.materialization.includes_flat()
+    if materialization.includes_flat()
         && flat::read_current_flat_ref(cache, &manifest_digest, &cached_diff_ids, platform)?
             .is_none()
     {
@@ -1874,6 +1965,44 @@ async fn resolve_cached_pull_result_async(
     }
 
     let Some(metadata) = cache.read_image_entry_async(reference).await? else {
+        // `msb load` caches under the tag form, and image_cache_key hashes
+        // the full reference string, so a digest-pinned reference
+        // (`thing@sha256:...`) never matches its entry directly. Resolve it
+        // by scanning cached manifests for the pinned digest and materialize
+        // the pinned cache entry so `msb save` and later untagging stay intact.
+        if let Some(digest) = reference.digest() {
+            let digest: Digest = digest.parse().map_err(|_| {
+                ImageError::ManifestParse(format!(
+                    "invalid manifest digest in reference `{digest}`"
+                ))
+            })?;
+            if let Some((cached, pull_auth)) = resolve_cached_pull_result_by_manifest_digest_async(
+                cache,
+                &digest,
+                false,
+                false,
+                options.materialization,
+                platform,
+            )
+            .await?
+            {
+                if let Err(error) = cache
+                    .write_image_metadata_with_provenance_async(
+                        reference,
+                        &cached.metadata,
+                        pull_auth,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        reference = %reference,
+                        %error,
+                        "failed to persist digest-pinned cache entry"
+                    );
+                }
+                return Ok(Some(cached));
+            }
+        }
         return Ok(None);
     };
     if !metadata.pull_auth.allows_unauthenticated_cache_hit() {
@@ -1890,7 +2019,9 @@ async fn resolve_cached_pull_result_by_manifest_digest_async(
     manifest_digest: &Digest,
     metadata_only: bool,
     allow_restricted_provenance: bool,
-) -> ImageResult<Option<CachedPullInfo>> {
+    materialization: RootfsMaterialization,
+    platform: &Platform,
+) -> ImageResult<Option<(CachedPullInfo, CacheAuthProvenance)>> {
     let expected = manifest_digest.to_string();
     let mut entries = tokio::fs::read_dir(cache.manifests_dir())
         .await
@@ -1918,10 +2049,28 @@ async fn resolve_cached_pull_result_by_manifest_digest_async(
             continue;
         }
 
-        if let Some(cached) =
-            resolve_snapshot_metadata(cache, metadata.metadata, metadata_only).await?
+        let pull_auth = metadata.pull_auth;
+        if metadata_only {
+            if let Ok(result) = cached_pull_result(&metadata.metadata) {
+                return Ok(Some((
+                    CachedPullInfo {
+                        result,
+                        metadata: metadata.metadata,
+                    },
+                    pull_auth,
+                )));
+            }
+            continue;
+        }
+        if let Some(cached) = resolve_cached_metadata_pull_result_async(
+            cache,
+            metadata.metadata,
+            materialization,
+            platform,
+        )
+        .await?
         {
-            return Ok(Some(cached));
+            return Ok(Some((cached, pull_auth)));
         }
     }
 
@@ -2463,6 +2612,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_pull_never_resolves_digest_pinned_reference_from_cache() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "docker.io/library/httpd:latest".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, true]);
+        // `msb load` stores under the tag form; pinning the digest must
+        // still resolve from the same cached manifest.
+        let pinned: oci_client::Reference =
+            format!("docker.io/library/httpd@{}", metadata.manifest_digest)
+                .parse()
+                .unwrap();
+
+        let registry = super::Registry::new(Platform::default(), cache).unwrap();
+        let result = registry
+            .pull(
+                &pinned,
+                &PullOptions {
+                    pull_policy: PullPolicy::Never,
+                    force: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.manifest_digest.to_string(), metadata.manifest_digest);
+        assert!(result.cached);
+    }
+
+    #[tokio::test]
+    async fn test_pull_never_digest_pin_honors_requested_materialization() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "docker.io/library/httpd:latest".parse().unwrap();
+        // The fixture holds layered artifacts only; no flat image exists.
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, true]);
+        let pinned: oci_client::Reference =
+            format!("docker.io/library/httpd@{}", metadata.manifest_digest)
+                .parse()
+                .unwrap();
+
+        let registry = super::Registry::new(Platform::default(), cache).unwrap();
+        let result = registry
+            .pull(
+                &pinned,
+                &PullOptions {
+                    pull_policy: PullPolicy::Never,
+                    materialization: RootfsMaterialization::Flat,
+                    force: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        // A digest hit must not paper over the missing requested artifact.
+        assert!(matches!(result, Err(ImageError::NotCached { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_pull_cached_resolves_digest_pin_and_persists_entry_across_untag() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference = "docker.io/library/httpd:latest".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::LocalArchive,
+            )
+            .await
+            .unwrap();
+        let pinned: oci_client::Reference =
+            format!("docker.io/library/httpd@{}", metadata.manifest_digest)
+                .parse()
+                .unwrap();
+
+        let options = PullOptions {
+            pull_policy: PullPolicy::Never,
+            force: false,
+            ..Default::default()
+        };
+        let (result, resolved) = super::Registry::pull_cached_async(&cache, &pinned, &options)
+            .await
+            .unwrap()
+            .expect("pull_cached_async must resolve digest-pinned LocalArchive cache hits");
+        assert_eq!(result.manifest_digest.to_string(), metadata.manifest_digest);
+        assert_eq!(resolved.manifest_digest, metadata.manifest_digest);
+
+        // The pinned reference must now have its own manifest entry on disk so
+        // `msb save` and later lookups still work after untagging `httpd:latest`.
+        assert!(cache.read_image_metadata(&pinned).unwrap().is_some());
+        cache.delete_image_metadata(&reference).unwrap();
+
+        let (after_untag, _) = super::Registry::pull_cached(&cache, &pinned, &options)
+            .unwrap()
+            .expect("pinned cache entry must survive removing the original tag");
+        assert_eq!(
+            after_untag.manifest_digest.to_string(),
+            metadata.manifest_digest
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pull_cached_digest_pin_rejects_authenticated_cache_entry() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let reference: oci_client::Reference =
+            "registry.example/private/app:latest".parse().unwrap();
+        let metadata = write_cached_image_fixture(&cache, &reference, &[true, true]);
+        cache
+            .write_image_metadata_with_provenance_async(
+                &reference,
+                &metadata,
+                CacheAuthProvenance::Authenticated,
+            )
+            .await
+            .unwrap();
+        let pinned: oci_client::Reference =
+            format!("registry.example/private/app@{}", metadata.manifest_digest)
+                .parse()
+                .unwrap();
+        let options = PullOptions {
+            pull_policy: PullPolicy::Never,
+            force: false,
+            ..Default::default()
+        };
+
+        assert!(
+            super::Registry::pull_cached(&cache, &pinned, &options)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::Registry::pull_cached_async(&cache, &pinned, &options)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn test_pull_with_progress_cached_if_missing_emits_only_summary_events() {
         let temp = tempdir().unwrap();
         let cache = GlobalCache::new(temp.path()).unwrap();
@@ -2983,15 +3274,49 @@ mod tests {
         index_media_type: Option<&'static str>,
         corrupt_index: bool,
         corrupt_manifest: bool,
+        /// Manifest requests rejected with `429 TOOMANYREQUESTS` before serving.
+        throttle_manifest_requests: usize,
+        /// Layer blob requests rejected with `429 TOOMANYREQUESTS` before serving.
+        throttle_blob_requests: usize,
+        truncate_first_manifest: bool,
+        /// Status and number of failures to serve before issuing a token.
+        token_failures: Option<(&'static str, usize)>,
+    }
+
+    /// Reply with a throttling error in the OCI distribution error envelope.
+    fn write_throttled_response(stream: &mut std::net::TcpStream) {
+        use std::io::Write;
+
+        let body =
+            br#"{"errors":[{"code":"TOOMANYREQUESTS","message":"pull request limit exceeded"}]}"#;
+        let header = format!(
+            "HTTP/1.1 429 Too Many Requests\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body);
+    }
+
+    /// Parse the start offset from a `Range: bytes=N-` request header.
+    fn parse_range_offset(value: &str) -> Option<u64> {
+        let range = value.strip_prefix("bytes=")?;
+        range.split_once('-')?.0.parse().ok()
     }
 
     struct MockOciRegistry {
         addr: std::net::SocketAddr,
         index_digest: String,
         manifest_digest: String,
+        layer_digest: String,
+        layer_bytes: std::sync::Arc<Vec<u8>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         manifest_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        token_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         layer_blob_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        layer_range_offsets: std::sync::Arc<std::sync::Mutex<Vec<Option<u64>>>>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -3026,6 +3351,7 @@ mod tests {
             }
 
             let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(&tar_bytes)));
+            let layer_bytes = std::sync::Arc::new(tar_bytes);
             let config_bytes = serde_json::to_vec(&serde_json::json!({
                 "architecture": Platform::host_linux().arch.to_string(),
                 "os": "linux",
@@ -3050,7 +3376,7 @@ mod tests {
                 "layers": [{
                     "mediaType": "application/vnd.oci.image.layer.v1.tar",
                     "digest": layer_digest,
-                    "size": tar_bytes.len()
+                    "size": layer_bytes.len()
                 }]
             }))
             .unwrap();
@@ -3100,11 +3426,17 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let manifest_requests = Arc::new(AtomicUsize::new(0));
+            let token_requests = Arc::new(AtomicUsize::new(0));
             let layer_blob_requests = Arc::new(AtomicUsize::new(0));
+            let layer_range_offsets = Arc::new(std::sync::Mutex::new(Vec::new()));
 
             let thread_stop = Arc::clone(&stop);
             let thread_manifest_requests = Arc::clone(&manifest_requests);
+            let thread_token_requests = Arc::clone(&token_requests);
             let thread_layer_blob_requests = Arc::clone(&layer_blob_requests);
+            let thread_layer_range_offsets = Arc::clone(&layer_range_offsets);
+            let thread_layer_bytes = Arc::clone(&layer_bytes);
+            let thread_layer_digest = layer_digest.clone();
             let required_auth = required_auth_header.map(str::to_owned);
             let server_index_digest = index_digest.clone();
             let server_manifest_digest = manifest_digest.clone();
@@ -3139,11 +3471,45 @@ mod tests {
                     let _method = parts.next().unwrap_or_default();
                     let path = parts.next().unwrap_or_default();
 
-                    let auth_header = lines.find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("authorization")
-                            .then(|| value.trim().to_owned())
-                    });
+                    let mut auth_header = None;
+                    let mut range_offset = None;
+                    for line in lines {
+                        let Some((name, value)) = line.split_once(':') else {
+                            continue;
+                        };
+                        if name.eq_ignore_ascii_case("authorization") {
+                            auth_header = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("range") {
+                            range_offset = parse_range_offset(value.trim());
+                        }
+                    }
+
+                    if let Some((failure_status, failures)) = options.token_failures {
+                        if path == "/v2/" {
+                            let challenge = format!(
+                                "HTTP/1.1 401 Unauthorized\r\n\
+                                 WWW-Authenticate: Bearer realm=\"http://{addr}/token\",service=\"test-registry\"\r\n\
+                                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(challenge.as_bytes());
+                            continue;
+                        }
+                        if path.starts_with("/token?") {
+                            let attempt = thread_token_requests.fetch_add(1, Ordering::SeqCst);
+                            let (status, body) = if attempt < failures {
+                                (failure_status, "")
+                            } else {
+                                ("200 OK", r#"{"token":"test-token"}"#)
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\
+                                 Connection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            continue;
+                        }
+                    }
 
                     if let Some(expected_auth) = &required_auth
                         && auth_header.as_deref() != Some(expected_auth.as_str())
@@ -3169,7 +3535,11 @@ mod tests {
                                       Connection: close\r\n\r\n{}";
                         let _ = stream.write_all(header.as_bytes());
                     } else if path.contains("/manifests/") {
-                        thread_manifest_requests.fetch_add(1, Ordering::SeqCst);
+                        let seen = thread_manifest_requests.fetch_add(1, Ordering::SeqCst);
+                        if seen < options.throttle_manifest_requests {
+                            write_throttled_response(&mut stream);
+                            continue;
+                        }
                         // Resolve the child by digest; tag and other digest requests
                         // receive the index so incorrect pins exercise verification.
                         let (bytes, digest, media_type) = if options.index_media_type.is_some()
@@ -3192,6 +3562,10 @@ mod tests {
                             bytes.len()
                         );
                         let _ = stream.write_all(header.as_bytes());
+                        if options.truncate_first_manifest && seen == 0 {
+                            let _ = stream.write_all(&bytes[..bytes.len() / 2]);
+                            continue;
+                        }
                         let _ = stream.write_all(bytes);
                     } else if path.ends_with(&format!("/blobs/{config_digest}")) {
                         let header = format!(
@@ -3203,17 +3577,42 @@ mod tests {
                         );
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(&config_bytes);
-                    } else if path.ends_with(&format!("/blobs/{layer_digest}")) {
-                        thread_layer_blob_requests.fetch_add(1, Ordering::SeqCst);
+                    } else if path.ends_with(&format!("/blobs/{thread_layer_digest}")) {
+                        let seen = thread_layer_blob_requests.fetch_add(1, Ordering::SeqCst);
+                        thread_layer_range_offsets
+                            .lock()
+                            .unwrap()
+                            .push(range_offset);
+                        if seen < options.throttle_blob_requests {
+                            write_throttled_response(&mut stream);
+                            continue;
+                        }
+                        let total = thread_layer_bytes.len();
+                        let (status, content_range, body) = match range_offset {
+                            Some(offset) => {
+                                let start =
+                                    usize::try_from(offset).unwrap_or(usize::MAX).min(total);
+                                (
+                                    "206 Partial Content",
+                                    format!(
+                                        "Content-Range: bytes {start}-{}/{total}\r\n",
+                                        total.saturating_sub(1)
+                                    ),
+                                    &thread_layer_bytes[start..],
+                                )
+                            }
+                            None => ("200 OK", String::new(), &thread_layer_bytes[..]),
+                        };
                         let header = format!(
-                            "HTTP/1.1 200 OK\r\n\
+                            "HTTP/1.1 {status}\r\n\
+                             {content_range}\
                              Content-Type: application/vnd.oci.image.layer.v1.tar\r\n\
                              Content-Length: {}\r\n\
                              Connection: close\r\n\r\n",
-                            tar_bytes.len()
+                            body.len()
                         );
                         let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(&tar_bytes);
+                        let _ = stream.write_all(body);
                     } else {
                         let header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(header.as_bytes());
@@ -3225,9 +3624,13 @@ mod tests {
                 addr,
                 index_digest,
                 manifest_digest,
+                layer_digest,
+                layer_bytes,
                 stop,
                 manifest_requests,
+                token_requests,
                 layer_blob_requests,
+                layer_range_offsets,
                 handle: Some(handle),
             }
         }
@@ -3248,6 +3651,10 @@ mod tests {
         fn layer_blob_requests(&self) -> usize {
             self.layer_blob_requests
                 .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn layer_range_offsets(&self) -> Vec<Option<u64>> {
+            self.layer_range_offsets.lock().unwrap().clone()
         }
 
         fn stop(mut self) {
@@ -3328,6 +3735,170 @@ mod tests {
         assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
         assert_eq!(server.manifest_requests(), 1);
         assert_eq!(server.layer_blob_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_pull_retries_after_registry_throttling() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                throttle_manifest_requests: 1,
+                throttle_blob_requests: 1,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache)
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let result = registry
+            .pull(&reference, &PullOptions::default())
+            .await
+            .unwrap();
+
+        assert!(!result.cached);
+        assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
+        assert_eq!(
+            server.manifest_requests(),
+            2,
+            "throttled manifest request must be retried"
+        );
+        assert_eq!(
+            server.layer_blob_requests(),
+            2,
+            "throttled layer request must be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pull_retries_truncated_manifest() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                truncate_first_manifest: true,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache)
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let result = registry
+            .pull(&reference, &PullOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
+        assert_eq!(server.manifest_requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_pull_retries_transient_token_failures_and_preserves_anonymous_access() {
+        for (status, failures, required_auth, expected_requests) in [
+            (
+                "503 Service Unavailable",
+                1,
+                Some("Bearer test-token"),
+                Some(2),
+            ),
+            ("401 Unauthorized", 1, Some("Bearer test-token"), Some(1)),
+            ("503 Service Unavailable", usize::MAX, None, None),
+        ] {
+            let server = MockOciRegistry::start_with_manifests(
+                required_auth,
+                MockManifestOptions {
+                    token_failures: Some((status, failures)),
+                    ..Default::default()
+                },
+            );
+            let reference = server.reference(&format!("library/image@{}", server.manifest_digest));
+            let temp = tempdir().unwrap();
+            let cache = GlobalCache::new(temp.path()).unwrap();
+            let registry = super::Registry::builder(Platform::host_linux(), cache)
+                .add_insecure_registries(vec![server.host()])
+                .build()
+                .unwrap();
+
+            let result = registry.pull(&reference, &PullOptions::default()).await;
+
+            if status == "401 Unauthorized" {
+                assert!(matches!(
+                    result,
+                    Err(ImageError::Registry(
+                        oci_client::errors::OciDistributionError::UnauthorizedError { .. }
+                    ))
+                ));
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.manifest_digest.to_string(), server.manifest_digest);
+                assert_eq!(server.manifest_requests(), 1);
+                assert_eq!(server.layer_blob_requests(), 1);
+            }
+            let token_requests = server
+                .token_requests
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(expected_requests) = expected_requests {
+                assert_eq!(
+                    token_requests, expected_requests,
+                    "{status}, {required_auth:?}"
+                );
+            } else {
+                assert!(token_requests > 0, "token service must be contacted");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_layer_download_retries_resumed_range_with_same_offset() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                throttle_blob_requests: 1,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let digest: crate::digest::Digest = server.layer_digest.parse().unwrap();
+        let layer_bytes = server.layer_bytes.as_slice();
+        let prefix_len = layer_bytes.len() / 2;
+        std::fs::write(cache.part_path(&digest), &layer_bytes[..prefix_len]).unwrap();
+
+        let layer = crate::layer::Layer::new(digest.clone(), &cache);
+        layer
+            .download(
+                &registry.client,
+                &reference,
+                Some(layer_bytes.len() as u64),
+                false,
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+
+        let downloaded = std::fs::read(cache.tar_path(&digest)).unwrap();
+        assert_eq!(downloaded, layer_bytes);
+        assert_eq!(server.layer_blob_requests(), 2);
+        assert_eq!(
+            server.layer_range_offsets(),
+            vec![Some(prefix_len as u64), Some(prefix_len as u64)],
+            "retry must reuse the resume offset"
+        );
     }
 
     #[tokio::test]

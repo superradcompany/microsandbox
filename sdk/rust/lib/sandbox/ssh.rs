@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{
@@ -40,6 +40,8 @@ use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Sig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex, Notify, mpsc};
 
+#[cfg(unix)]
+use super::terminal::TerminalResize;
 #[cfg(windows)]
 use super::terminal::{
     WindowsTerminalEvent, WindowsTerminalEventPump, WindowsTerminalGuard, current_terminal_size,
@@ -857,9 +859,7 @@ impl SshClient {
             let stdin_async = unsafe { tokio::io::unix::AsyncFd::register(tty_input) }
                 .map_err(|e| MicrosandboxError::Terminal(format!("async tty input: {e}")))?;
             let mut stdout = tokio::io::stdout();
-            let mut sigwinch =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
-                    .map_err(|e| MicrosandboxError::Runtime(format!("sigwinch: {e}")))?;
+            let mut resize = TerminalResize::new(stdin_async.get_ref().as_fd(), (cols, rows));
             let detach_seq = detach_keys.sequence();
             let mut match_pos = 0usize;
             let mut exit_code = 0i32;
@@ -929,12 +929,10 @@ impl SshClient {
                             _ => {}
                         }
                     }
-                    _ = sigwinch.recv() => {
-                        if let Ok((new_cols, new_rows)) = crossterm::terminal::size() {
-                            let _ = channel_tx
-                                .window_change(u32::from(new_cols), u32::from(new_rows), 0, 0)
-                                .await;
-                        }
+                    (cols, rows) = resize.changed() => {
+                        let _ = channel_tx
+                            .window_change(u32::from(cols), u32::from(rows), 0, 0)
+                            .await;
                     }
                 }
             }
@@ -1690,7 +1688,14 @@ impl russh::server::Handler for SshSession {
             return Ok(());
         }
 
-        let cwd = self
+        // Root sessions keep the agent's own identity; others act as the same user as exec.
+        let user = self
+            .settings
+            .guest_user
+            .clone()
+            .or_else(|| self.user.clone())
+            .filter(|user| user != "root");
+        let fallback_cwd = self
             .settings
             .sandbox
             .config()
@@ -1700,15 +1705,8 @@ impl russh::server::Handler for SshSession {
             .as_deref()
             .filter(|path| !path.is_empty() && path.starts_with('/'))
             .map(str::to_string)
-            .clone()
             .unwrap_or_else(|| "/".to_string());
-        // Root sessions keep the agent's own identity; others act as the same user as exec.
-        let user = self
-            .settings
-            .guest_user
-            .clone()
-            .or_else(|| self.user.clone())
-            .filter(|user| user != "root");
+        let cwd = resolve_sftp_cwd(&client, user.as_deref(), &fallback_cwd).await;
         let sftp = SftpServerSession {
             client,
             runtime: Some(self.settings.runtime.clone()),
@@ -2907,6 +2905,76 @@ fn signal_to_libc(signal: Sig) -> Option<i32> {
     }
 }
 
+async fn resolve_sftp_cwd(
+    client: &Arc<AgentClient>,
+    user: Option<&str>,
+    fallback_cwd: &str,
+) -> String {
+    let target_user = user.unwrap_or("root");
+    let passwd = match sftp_open_file(
+        client,
+        "/etc/passwd",
+        FsOpenOptions {
+            read: true,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        Ok(handle) => {
+            let bytes = sftp_read_handle(client, handle, 0, Some(64 * 1024)).await;
+            let _ = sftp_close_handle(client, handle).await;
+            bytes.ok()
+        }
+        Err(_) => None,
+    };
+
+    if let Some(bytes) = passwd
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Some(home) = parse_passwd_home(text, target_user)
+        && sftp_stat(client, &home, true)
+            .await
+            .is_ok_and(|info| (info.mode & 0o170000) == 0o040000)
+    {
+        return home;
+    }
+
+    fallback_cwd.to_string()
+}
+
+fn parse_passwd_home(passwd: &str, user: &str) -> Option<String> {
+    let user_key = user.split(':').next().unwrap_or(user);
+    let numeric_uid = user_key.parse::<u32>().ok().map(|uid| uid.to_string());
+
+    for line in passwd.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let (Some(name), Some(_password), Some(uid), Some(_gid), Some(_gecos), Some(home)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+
+        let matched = name == user_key
+            || numeric_uid
+                .as_deref()
+                .is_some_and(|target_uid| uid == target_uid);
+        if matched && home.starts_with('/') {
+            return Some(home.to_string());
+        }
+    }
+
+    None
+}
+
 async fn sftp_response(client: &AgentClient, op: FsOp) -> MicrosandboxResult<FsResponse> {
     let req = FsRequest { op, bulk: None };
     let resp_msg = client.request(MessageType::FsRequest, &req).await?;
@@ -3738,6 +3806,32 @@ mod tests {
             let user = fields.get("user").or_else(|| fields["options"].get("user"));
             assert_eq!(user, Some(&serde_json::json!("alice")), "{name}: {fields}");
         }
+    }
+
+    #[test]
+    fn parse_passwd_home_resolves_names_and_numeric_uids() {
+        let passwd = "\
+# comment
+malformed-line
+root:x:0:0:root:/root:/bin/sh
+nonroot:x:65532:65532:nonroot:/home/nonroot:/bin/sh
+relhome:x:1001:1001:rel:relative/home:/bin/sh
+";
+        assert_eq!(parse_passwd_home(passwd, "root").as_deref(), Some("/root"));
+        assert_eq!(
+            parse_passwd_home(passwd, "nonroot").as_deref(),
+            Some("/home/nonroot")
+        );
+        assert_eq!(
+            parse_passwd_home(passwd, "65532").as_deref(),
+            Some("/home/nonroot")
+        );
+        assert_eq!(
+            parse_passwd_home(passwd, "65532:65532").as_deref(),
+            Some("/home/nonroot")
+        );
+        assert_eq!(parse_passwd_home(passwd, "relhome"), None);
+        assert_eq!(parse_passwd_home(passwd, "missing"), None);
     }
 
     #[tokio::test]

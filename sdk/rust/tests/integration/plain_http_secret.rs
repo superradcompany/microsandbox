@@ -1014,6 +1014,7 @@ async fn migrated_legacy_literal_secret_boots_substitutes_and_cleans_up() {
                 sandbox: Some(name.to_string()),
                 to: None,
                 dry_run: false,
+                prune_source: false,
             })
             .await
             .expect("migrate legacy literal secret");

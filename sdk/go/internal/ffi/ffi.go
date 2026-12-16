@@ -23,8 +23,9 @@
 //     side MUST free it with call_msb_free_string immediately after reading.
 //
 // Raw agent calls (`msb_agent_*`) return scalars and allocated CBOR bodies.
-// Snapshot-object owned calls return allocated JSON. Go MUST copy both kinds
-// of allocated byte buffer and release them with call_msb_agent_free_bytes.
+// Snapshot-object and filesystem-list owned calls return allocated JSON. Go
+// MUST copy those allocated byte buffers and release them with
+// call_msb_agent_free_bytes.
 //
 // Sandboxes are identified across the boundary by opaque uint64 handles
 // allocated by the Rust side. Call (*Sandbox).Close to release.
@@ -36,8 +37,8 @@
 // Go pointers across calls. Error strings returned by Rust are heap-allocated
 // by Rust and freed by Go via call_msb_free_string. Output JSON is written
 // into a Go-owned buffer; Rust does not retain that pointer. Raw agent byte
-// outputs and snapshot-object owned responses are allocated by Rust, copied
-// by Go, then released through call_msb_agent_free_bytes.
+// outputs and snapshot-object or filesystem-list owned responses are allocated
+// by Rust, copied by Go, then released through call_msb_agent_free_bytes.
 //
 // # Thread safety
 //
@@ -187,6 +188,7 @@ typedef char *(*msb_exec_id_fn)(uint64_t exec_handle, uint8_t *buf, size_t buf_l
 typedef char *(*msb_fs_read_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_write_fn)(uint64_t cancel_id, uint64_t handle, const char *path, const char *data_b64, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_list_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_list_owned_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len);
 typedef char *(*msb_fs_stat_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_copy_from_host_fn)(uint64_t cancel_id, uint64_t handle, const char *host_path, const char *guest_path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_copy_to_host_fn)(uint64_t cancel_id, uint64_t handle, const char *guest_path, const char *host_path, uint8_t *buf, size_t buf_len);
@@ -400,6 +402,7 @@ struct msb_library {
     msb_fs_read_fn ptr_msb_fs_read;
     msb_fs_write_fn ptr_msb_fs_write;
     msb_fs_list_fn ptr_msb_fs_list;
+    msb_fs_list_owned_fn ptr_msb_fs_list_owned;
     msb_fs_stat_fn ptr_msb_fs_stat;
     msb_fs_copy_from_host_fn ptr_msb_fs_copy_from_host;
     msb_fs_copy_to_host_fn ptr_msb_fs_copy_to_host;
@@ -699,6 +702,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_fs_read);
 	RESOLVE(msb_fs_write);
 	RESOLVE(msb_fs_list);
+	RESOLVE_OPTIONAL(msb_fs_list_owned);
 	RESOLVE(msb_fs_stat);
 	RESOLVE(msb_fs_copy_from_host);
 	RESOLVE(msb_fs_copy_to_host);
@@ -1173,6 +1177,12 @@ char * provider_call_msb_fs_list(msb_library *library, uint64_t cancel_id, uint6
 	return library->ptr_msb_fs_list ? library->ptr_msb_fs_list(cancel_id, handle, path, buf, buf_len) : NULL;
 }
 char * call_msb_fs_list(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) { return provider_call_msb_fs_list(&default_library, cancel_id, handle, path, buf, buf_len); }
+bool provider_has_msb_fs_list_owned(msb_library *library) { return library->ptr_msb_fs_list_owned != NULL; }
+bool has_msb_fs_list_owned(void) { return provider_has_msb_fs_list_owned(&default_library); }
+char * provider_call_msb_fs_list_owned(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len) {
+	return library->ptr_msb_fs_list_owned(cancel_id, handle, path, out, len);
+}
+char * call_msb_fs_list_owned(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len) { return provider_call_msb_fs_list_owned(&default_library, cancel_id, handle, path, out, len); }
 char * provider_call_msb_fs_stat(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_stat ? library->ptr_msb_fs_stat(cancel_id, handle, path, buf, buf_len) : NULL;
 }
@@ -1254,6 +1264,21 @@ char * provider_call_msb_sandbox_modify(msb_library *library, uint64_t cancel_id
 }
 char * call_msb_sandbox_modify(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_sandbox_modify(&default_library, cancel_id, handle, opts_json, buf, buf_len); }
 bool provider_has_execution_result(msb_library *library) { return library->ptr_msb_execution_result != NULL; }
+bool provider_has_exec_stdin_bytes(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_exec_stdin_bytes") != NULL;
+}
+bool provider_has_metrics_sample_options(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_metrics_sample_options") != NULL;
+}
+bool provider_has_attach_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_attach_rlimits") != NULL;
+}
+bool provider_has_exec_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_exec_rlimits") != NULL;
+}
+bool provider_has_sandbox_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_sandbox_rlimits") != NULL;
+}
 char *provider_call_execution_result(msb_library *library, uint64_t cancel, uint64_t handle, const char *op, const char *command, const char *options, uint8_t **output, size_t *len) {
     return library->ptr_msb_execution_result(cancel, handle, op, command, options, output, len);
 }
@@ -1632,6 +1657,9 @@ const KindLibraryNotLoaded = "library_not_loaded"
 var (
 	loadOnce sync.Once
 	loadErr  error
+	// loadedPath records the path a successful load opened. Reads after Load
+	// returns are safe because sync.Once publishes them with happens-before.
+	loadedPath string
 )
 
 // Load opens the shared library at path and resolves every msb_* symbol.
@@ -1646,6 +1674,8 @@ func Load(path string) error {
 		defer C.free(unsafe.Pointer(cPath))
 		if errMsg := C.load_microsandbox(cPath); errMsg != nil {
 			loadErr = fmt.Errorf("%s", C.GoString(errMsg))
+		} else {
+			loadedPath = path
 		}
 	})
 	return loadErr
@@ -2151,42 +2181,45 @@ type SandboxPage struct {
 // Zero-valued scalar fields are omitted; pointer fields preserve explicit zero.
 // The Rust side applies defaults when optional fields are absent.
 type CreateOptions struct {
-	ContextHandle        uint64               `json:"context_handle,omitempty"`
-	CreationProgress     uint64               `json:"creation_progress,omitempty"`
-	Image                string               `json:"image,omitempty"`
-	ImageFstype          string               `json:"image_fstype,omitempty"`
-	ImageBind            string               `json:"image_bind,omitempty"`
-	RootDisk             *RootDiskSpec        `json:"root_disk,omitempty"`
-	MemoryMiB            uint32               `json:"memory_mib,omitempty"`
-	CPUs                 uint8                `json:"cpus,omitempty"`
-	MaxMemoryMiB         uint32               `json:"max_memory_mib,omitempty"`
-	MaxCPUs              uint8                `json:"max_cpus,omitempty"`
-	CPUPlacement         string               `json:"cpu_placement,omitempty"`
-	PlacementProfile     string               `json:"placement_profile,omitempty"`
-	NestedVirt           *bool                `json:"nested_virt,omitempty"`
-	THP                  string               `json:"thp,omitempty"`
-	Workdir              string               `json:"workdir,omitempty"`
-	Shell                string               `json:"shell,omitempty"`
-	SecurityProfile      string               `json:"security_profile,omitempty"`
-	DeploymentProfile    string               `json:"deployment_profile,omitempty"`
-	Hostname             string               `json:"hostname,omitempty"`
-	User                 string               `json:"user,omitempty"`
-	Replace              bool                 `json:"replace,omitempty"`
-	ReplaceWithTimeoutMs *uint64              `json:"replace_with_timeout_ms,omitempty"`
-	Env                  map[string]string    `json:"env,omitempty"`
-	Labels               map[string]string    `json:"labels,omitempty"`
-	Detached             bool                 `json:"detached,omitempty"`
-	Ephemeral            bool                 `json:"ephemeral,omitempty"`
-	Entrypoint           *[]string            `json:"entrypoint,omitempty"`
-	Cmd                  *[]string            `json:"cmd,omitempty"`
-	Init                 *InitOptions         `json:"init,omitempty"`
-	LogLevel             string               `json:"log_level,omitempty"`
-	QuietLogs            bool                 `json:"quiet_logs,omitempty"`
-	Scripts              map[string]string    `json:"scripts,omitempty"`
-	PullPolicy           string               `json:"pull_policy,omitempty"`
-	MaxDurationSecs      uint64               `json:"max_duration_secs,omitempty"`
-	IdleTimeoutSecs      uint64               `json:"idle_timeout_secs,omitempty"`
-	RegistryAuth         *RegistryAuthOptions `json:"registry_auth,omitempty"`
+	ContextHandle           uint64               `json:"context_handle,omitempty"`
+	CreationProgress        uint64               `json:"creation_progress,omitempty"`
+	Image                   string               `json:"image,omitempty"`
+	ImageFstype             string               `json:"image_fstype,omitempty"`
+	ImageBind               string               `json:"image_bind,omitempty"`
+	RootDisk                *RootDiskSpec        `json:"root_disk,omitempty"`
+	MemoryMiB               uint32               `json:"memory_mib,omitempty"`
+	CPUs                    uint8                `json:"cpus,omitempty"`
+	MaxMemoryMiB            uint32               `json:"max_memory_mib,omitempty"`
+	MaxCPUs                 uint8                `json:"max_cpus,omitempty"`
+	CPUPlacement            string               `json:"cpu_placement,omitempty"`
+	PlacementProfile        string               `json:"placement_profile,omitempty"`
+	NestedVirt              *bool                `json:"nested_virt,omitempty"`
+	THP                     string               `json:"thp,omitempty"`
+	Workdir                 string               `json:"workdir,omitempty"`
+	Shell                   string               `json:"shell,omitempty"`
+	SecurityProfile         string               `json:"security_profile,omitempty"`
+	DeploymentProfile       string               `json:"deployment_profile,omitempty"`
+	Hostname                string               `json:"hostname,omitempty"`
+	User                    string               `json:"user,omitempty"`
+	Replace                 bool                 `json:"replace,omitempty"`
+	ReplaceWithTimeoutMs    *uint64              `json:"replace_with_timeout_ms,omitempty"`
+	Env                     map[string]string    `json:"env,omitempty"`
+	Labels                  map[string]string    `json:"labels,omitempty"`
+	Detached                bool                 `json:"detached,omitempty"`
+	Ephemeral               bool                 `json:"ephemeral,omitempty"`
+	Entrypoint              *[]string            `json:"entrypoint,omitempty"`
+	Cmd                     *[]string            `json:"cmd,omitempty"`
+	Init                    *InitOptions         `json:"init,omitempty"`
+	LogLevel                string               `json:"log_level,omitempty"`
+	QuietLogs               bool                 `json:"quiet_logs,omitempty"`
+	Scripts                 map[string]string    `json:"scripts,omitempty"`
+	PullPolicy              string               `json:"pull_policy,omitempty"`
+	MaxDurationSecs         uint64               `json:"max_duration_secs,omitempty"`
+	IdleTimeoutSecs         uint64               `json:"idle_timeout_secs,omitempty"`
+	MetricsSampleIntervalMs *uint64              `json:"metrics_sample_interval_ms,omitempty"`
+	DisableMetricsSample    bool                 `json:"disable_metrics_sample,omitempty"`
+	Rlimits                 []Rlimit             `json:"rlimits,omitempty"`
+	RegistryAuth            *RegistryAuthOptions `json:"registry_auth,omitempty"`
 	// RegistryAnonymous pulls without credentials. Mutually exclusive with
 	// RegistryAuth; libraries that predate it reject the request.
 	RegistryAnonymous bool `json:"registry_anonymous,omitempty"`
@@ -3183,6 +3216,8 @@ type ExecOptions struct {
 	TTY         bool              `json:"tty,omitempty"`
 	User        string            `json:"user,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
+	StdinB64    *string           `json:"stdin_b64,omitempty"`
+	Rlimits     []Rlimit          `json:"rlimits,omitempty"`
 }
 
 // ExecResult is the collected output of a completed command.
@@ -3216,9 +3251,59 @@ func (s *Sandbox) ShellPath(ctx context.Context) (string, error) {
 }
 
 // Exec runs cmd in the sandbox and collects its output.
+func (library *Library) requireExecStdinBytes() error {
+	if !bool(C.provider_has_exec_stdin_bytes(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "fixed stdin bytes require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireExecStdinBytes refuses fixed stdin bytes on a native library that
+// predates the capability marker. Callers use it before other native work,
+// such as configured-shell lookup.
+func (s *Sandbox) RequireExecStdinBytes() error {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	return s.lib().requireExecStdinBytes()
+}
+
+func (library *Library) requireExecRlimits() error {
+	if !bool(C.provider_has_exec_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "per-exec resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireExecRlimits refuses per-exec limits on a native library that predates
+// the capability marker. Callers use it before other native work, such as
+// configured-shell lookup.
+func (s *Sandbox) RequireExecRlimits() error {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	return s.lib().requireExecRlimits()
+}
+
 func (s *Sandbox) Exec(ctx context.Context, cmd string, opts ExecOptions) (*ExecResult, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	if C.provider_has_execution_result(s.lib().table) {
 		return s.lib().executionResult(ctx, uint64(s.h()), "exec", cmd, opts)
@@ -3246,6 +3331,16 @@ func (s *Sandbox) Exec(ctx context.Context, cmd string, opts ExecOptions) (*Exec
 func (s *Sandbox) ExecDefault(ctx context.Context, opts ExecOptions) (*ExecResult, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	if C.provider_has_execution_result(s.lib().table) {
 		return s.lib().executionResult(ctx, uint64(s.h()), "default", "", opts)
@@ -3802,6 +3897,16 @@ func (s *Sandbox) ExecStream(ctx context.Context, cmd string, opts ExecOptions) 
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
+	}
 	optsJSON, err := json.Marshal(opts)
 	if err != nil {
 		return nil, fmt.Errorf("marshal exec opts: %w", err)
@@ -3830,6 +3935,16 @@ func (s *Sandbox) ExecStream(ctx context.Context, cmd string, opts ExecOptions) 
 func (s *Sandbox) ExecDefaultStream(ctx context.Context, opts ExecOptions) (*ExecStreamHandle, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	optsJSON, err := json.Marshal(opts)
 	if err != nil {
@@ -3992,6 +4107,7 @@ type Metrics struct {
 	UpperFreeBytes          *uint64       `json:"upper_free_bytes"`
 	UpperHostAllocatedBytes *uint64       `json:"upper_host_allocated_bytes"`
 	UptimeSecs              uint64        `json:"uptime_secs"`
+	TimestampUnixMs         *int64        `json:"timestamp_unix_ms"`
 	Uptime                  time.Duration `json:"-"`
 }
 
@@ -4081,6 +4197,7 @@ func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 		UpperFreeBytes          *uint64 `json:"upper_free_bytes"`
 		UpperHostAllocatedBytes *uint64 `json:"upper_host_allocated_bytes"`
 		UptimeSecs              uint64  `json:"uptime_secs"`
+		TimestampUnixMs         *int64  `json:"timestamp_unix_ms"`
 	}
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		return nil, fmt.Errorf("parse metrics_recv: %w", err)
@@ -4103,6 +4220,7 @@ func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 		UpperFreeBytes:          raw.UpperFreeBytes,
 		UpperHostAllocatedBytes: raw.UpperHostAllocatedBytes,
 		UptimeSecs:              raw.UptimeSecs,
+		TimestampUnixMs:         raw.TimestampUnixMs,
 		Uptime:                  time.Duration(raw.UptimeSecs) * time.Second,
 	}
 	return m, nil
@@ -4313,12 +4431,30 @@ func (h *ExecStreamHandle) Kill(ctx context.Context) error {
 // Attach
 
 // AttachOptions configures a single Attach call.
+// Rlimit is one resource limit in the internal attach wire shape.
+type Rlimit struct {
+	Resource string `json:"resource"`
+	Soft     uint64 `json:"soft"`
+	Hard     uint64 `json:"hard"`
+}
+
 type AttachOptions struct {
 	Args       []string          `json:"args,omitempty"`
 	Cwd        string            `json:"cwd,omitempty"`
 	User       string            `json:"user,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	DetachKeys string            `json:"detach_keys,omitempty"`
+	Rlimits    []Rlimit          `json:"rlimits,omitempty"`
+}
+
+func (library *Library) requireAttachRlimits() error {
+	if !bool(C.provider_has_attach_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "attach resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
 }
 
 // Attach starts an interactive PTY session running cmd with the given options.
@@ -4326,6 +4462,11 @@ type AttachOptions struct {
 func (s *Sandbox) Attach(ctx context.Context, cmd string, opts AttachOptions) (int, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return -1, err
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireAttachRlimits(); err != nil {
+			return -1, err
+		}
 	}
 	optsBytes, err := json.Marshal(opts)
 	if err != nil {
@@ -4354,6 +4495,11 @@ func (s *Sandbox) Attach(ctx context.Context, cmd string, opts AttachOptions) (i
 func (s *Sandbox) AttachDefault(ctx context.Context, opts AttachOptions) (int, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return -1, err
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireAttachRlimits(); err != nil {
+			return -1, err
+		}
 	}
 	optsBytes, err := json.Marshal(opts)
 	if err != nil {
@@ -4403,10 +4549,14 @@ func (s *Sandbox) AttachShell(ctx context.Context) (int, error) {
 
 // FsEntry is a single directory listing entry.
 type FsEntry struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"` // "file" | "dir" | "symlink" | "other"
-	Size int64  `json:"size"`
-	Mode uint32 `json:"mode"`
+	Path         string `json:"path"`
+	Kind         string `json:"kind"` // "file" | "directory" | "symlink" | "other"
+	Size         int64  `json:"size"`
+	Mode         uint32 `json:"mode"`
+	UID          uint32 `json:"uid"`
+	GID          uint32 `json:"gid"`
+	AccessedUnix *int64 `json:"accessed_unix"`
+	ModifiedUnix *int64 `json:"modified_unix"`
 }
 
 // FsStat is file or directory metadata.
@@ -4414,19 +4564,36 @@ type FsStat struct {
 	Kind         string `json:"kind"`
 	Size         int64  `json:"size"`
 	Mode         uint32 `json:"mode"`
+	UID          uint32 `json:"uid"`
+	GID          uint32 `json:"gid"`
 	Readonly     bool   `json:"readonly"`
+	AccessedUnix *int64 `json:"accessed_unix"`
 	ModifiedUnix *int64 `json:"modified_unix"`
+	CreatedUnix  *int64 `json:"created_unix"`
 }
 
-// IsDir reports whether the entry is a directory.
-func (s *FsStat) IsDir() bool { return s.Kind == "directory" }
+// AccessTime returns the access timestamp, or the zero value if absent.
+func (e *FsEntry) AccessTime() time.Time { return unixOrZero(e.AccessedUnix) }
 
 // ModTime returns the modified timestamp, or the zero value if absent.
-func (s *FsStat) ModTime() time.Time {
-	if s.ModifiedUnix == nil {
+func (e *FsEntry) ModTime() time.Time { return unixOrZero(e.ModifiedUnix) }
+
+// AccessTime returns the access timestamp, or the zero value if absent.
+func (s *FsStat) AccessTime() time.Time { return unixOrZero(s.AccessedUnix) }
+
+// ModTime returns the modified timestamp, or the zero value if absent.
+func (s *FsStat) ModTime() time.Time { return unixOrZero(s.ModifiedUnix) }
+
+// CreatedTime returns the creation timestamp, or the zero value if absent.
+func (s *FsStat) CreatedTime() time.Time { return unixOrZero(s.CreatedUnix) }
+
+// unixOrZero converts optional Unix seconds to a time, returning the zero
+// value when the guest did not report the timestamp.
+func unixOrZero(seconds *int64) time.Time {
+	if seconds == nil {
 		return time.Time{}
 	}
-	return time.Unix(*s.ModifiedUnix, 0)
+	return time.Unix(*seconds, 0)
 }
 
 // FsRead reads a file from the sandbox. Files larger than ~750 KiB may
@@ -4474,20 +4641,60 @@ func (s *Sandbox) FsList(ctx context.Context, path string) ([]FsEntry, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
-		return C.provider_call_msb_fs_list(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
+	var payload []byte
+	if s.lib().hasFsListOwned() {
+		owned, err := s.lib().fsListOwned(ctx, uint64(s.h()), cPath)
+		if err != nil {
+			return nil, err
+		}
+		payload = owned
+	} else {
+		out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+			return C.provider_call_msb_fs_list(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
+		})
+		if err != nil {
+			return nil, err
+		}
+		payload = []byte(out)
+	}
+
+	var entries []FsEntry
+	if err := json.Unmarshal(payload, &entries); err != nil {
+		return nil, fmt.Errorf("parse fs_list: %w", err)
+	}
+	return entries, nil
+}
+
+// hasFsListOwned reports whether the selected provider exports the optional
+// exact-size filesystem list entry point.
+func (library *Library) hasFsListOwned() bool {
+	return bool(C.provider_has_msb_fs_list_owned(library.table))
+}
+
+// fsListOwned retrieves an exact-size response. callRaw waits for the native
+// call to finish on cancellation before the input and output slots are freed.
+func (library *Library) fsListOwned(ctx context.Context, handle uint64, path *C.char) ([]byte, error) {
+	out, length, cleanup := library.allocRustBytesOut()
+	defer cleanup()
+	defer library.freeRustBytes(out, length)
+
+	err := library.callRaw(ctx, func(cancelID C.uint64_t) *C.char {
+		return C.provider_call_msb_fs_list_owned(library.table, cancelID, C.uint64_t(handle), path, out, length)
 	})
 	if err != nil {
 		return nil, err
 	}
-	var entries []FsEntry
-	if err := json.Unmarshal([]byte(out), &entries); err != nil {
-		return nil, fmt.Errorf("parse fs_list: %w", err)
-	}
-	return entries, nil
+
+	// Move ownership before copying, so a panicking copy cannot free the allocation twice.
+	ptr, size := *out, *length
+	*out, *length = nil, 0
+	return library.takeRustBytes(ptr, size), nil
 }
 
 // FsStat returns metadata for a file or directory.
@@ -5582,9 +5789,55 @@ func (library *Library) CloseCreationProgress(id uint64) error {
 	return err
 }
 
+func (library *Library) requireMetricsSampleOptions() error {
+	if !bool(C.provider_has_metrics_sample_options(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "metrics sampling options require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+func (library *Library) requireSandboxRlimits() error {
+	if !bool(C.provider_has_sandbox_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "sandbox-wide resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireSandboxRlimits refuses sandbox-wide limits on a native library that
+// predates the capability marker. Creation-progress helpers probe it before
+// opening a progress handle.
+func (library *Library) RequireSandboxRlimits() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	return library.requireSandboxRlimits()
+}
+
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if connectOrCreate && len(opts.Rlimits) > 0 {
+		return nil, &Error{
+			Kind:    KindInvalidConfig,
+			Message: "sandbox-wide rlimits cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := library.requireSandboxRlimits(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.MetricsSampleIntervalMs != nil || opts.DisableMetricsSample {
+		if err := library.requireMetricsSampleOptions(); err != nil {
+			return nil, err
+		}
 	}
 
 	optsJSON, err := json.Marshal(opts)
@@ -6422,6 +6675,7 @@ func (library *Library) SandboxHandleMetrics(ctx context.Context, name string) (
 		UpperFreeBytes          *uint64 `json:"upper_free_bytes"`
 		UpperHostAllocatedBytes *uint64 `json:"upper_host_allocated_bytes"`
 		UptimeSecs              uint64  `json:"uptime_secs"`
+		TimestampUnixMs         *int64  `json:"timestamp_unix_ms"`
 	}
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		return nil, fmt.Errorf("parse sandbox_handle_metrics: %w", err)
@@ -6441,6 +6695,7 @@ func (library *Library) SandboxHandleMetrics(ctx context.Context, name string) (
 		UpperFreeBytes:          raw.UpperFreeBytes,
 		UpperHostAllocatedBytes: raw.UpperHostAllocatedBytes,
 		UptimeSecs:              raw.UptimeSecs,
+		TimestampUnixMs:         raw.TimestampUnixMs,
 		Uptime:                  time.Duration(raw.UptimeSecs) * time.Second,
 	}, nil
 }

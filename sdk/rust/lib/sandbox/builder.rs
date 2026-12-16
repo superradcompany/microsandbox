@@ -1,9 +1,11 @@
 //! Fluent builder for [`SandboxConfig`].
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 #[cfg(feature = "net")]
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 
 #[cfg(feature = "local")]
@@ -1485,6 +1487,21 @@ impl SandboxBuilder {
         self
     }
 
+    /// Append multiple sandbox-wide resource limits.
+    ///
+    /// An empty iterator leaves the builder's existing limits unchanged. See
+    /// [`rlimit`](Self::rlimit).
+    pub fn rlimits(mut self, limits: impl IntoIterator<Item = Rlimit>) -> Self {
+        let limits = limits.into_iter().collect::<Vec<_>>();
+        if limits.is_empty() {
+            return self;
+        }
+
+        self.list_for_append(|config| &mut config.spec.rlimits)
+            .extend(limits);
+        self
+    }
+
     /// Register a script that will be mounted at `/.msb/scripts/<name>` in
     /// the guest. Scripts are added to `PATH` so they can be invoked by name
     /// via [`exec`](super::Sandbox::exec).
@@ -1769,7 +1786,15 @@ impl SandboxBuilder {
         ))
         .overlay(image_defaults.unwrap_or_default());
 
-        self.finish_config(Some(backend_config), Some(base), |_| {})
+        let config = self.finish_config(Some(backend_config), Some(base), |_| {})?;
+        #[cfg(feature = "net")]
+        {
+            let profile = backend_config
+                .resolved_config()
+                .effective_deployment_profile(config.spec.deployment_profile);
+            super::validation::validate_published_ports(&config.spec.network, profile)?;
+        }
+        Ok(config)
     }
 
     #[cfg(feature = "cloud")]
@@ -2233,13 +2258,11 @@ impl SandboxBuilder {
     /// Create the sandbox. Boots the VM with agentd ready.
     pub async fn create(self) -> MicrosandboxResult<Sandbox> {
         let detached = self.detached;
-        // Keep configuration and restore state off callers' stacks when they
-        // compose multiple creates in a single async task.
-        Box::pin(self.create_with_mode(
+        self.create_with_mode(
             detached,
             #[cfg(feature = "local")]
             None,
-        ))
+        )
         .await
     }
 
@@ -2289,11 +2312,11 @@ impl SandboxBuilder {
 
     /// Create the sandbox for detached/background use.
     pub async fn create_detached(self) -> MicrosandboxResult<Sandbox> {
-        Box::pin(self.create_with_mode(
+        self.create_with_mode(
             true,
             #[cfg(feature = "local")]
             None,
-        ))
+        )
         .await
     }
 
@@ -2415,40 +2438,54 @@ impl SandboxBuilder {
         Ok((handle, task))
     }
 
-    async fn create_with_mode(
-        mut self,
+    fn create_with_mode(
+        self,
         detached: bool,
         #[cfg(feature = "local")] progress: Option<PullProgressSender>,
-    ) -> MicrosandboxResult<Sandbox> {
-        let backend = self.context.clone();
-        #[cfg(feature = "local")]
-        if let Some(local) = backend.as_local() {
-            let mode = if detached {
-                SpawnMode::Detached
+    ) -> Pin<Box<impl Future<Output = MicrosandboxResult<Sandbox>>>> {
+        // Keep the future's construction temporaries out of callers' poll frames.
+        Box::pin(async move {
+            let backend = self.context.clone();
+            #[cfg(feature = "local")]
+            if let Some(local) = backend.as_local() {
+                let mode = if detached {
+                    SpawnMode::Detached
+                } else {
+                    SpawnMode::Attached
+                };
+                return local
+                    .create_sandbox(backend.clone(), self, mode, progress)
+                    .await;
+            }
+
+            // Cloud doesn't transmit progress information yet.
+            #[cfg(feature = "local")]
+            drop(progress);
+            self.create_nonlocal(backend, detached).await
+        })
+    }
+
+    fn create_nonlocal(
+        mut self,
+        backend: std::sync::Arc<dyn crate::Context>,
+        detached: bool,
+    ) -> Pin<Box<impl Future<Output = MicrosandboxResult<Sandbox>>>> {
+        Box::pin(async move {
+            #[cfg(feature = "cloud")]
+            if let Some(cloud) = backend.as_cloud() {
+                return cloud.create_from_builder(backend.clone(), self, true).await;
+            }
+            self.prepare(backend.clone()).await?;
+
+            // Custom backends receive a concrete request and own their configuration behavior.
+            let sandboxes = backend.sandbox_ops();
+            let config = self.finish(None, None)?;
+            if detached || config.resumed_from_full_snapshot() {
+                sandboxes.create_detached(backend.clone(), config).await
             } else {
-                SpawnMode::Attached
-            };
-            // Keep the local restore future off callers' stacks, including cloud callers.
-            return Box::pin(local.create_sandbox(backend.clone(), self, mode, progress)).await;
-        }
-
-        // Cloud doesn't transmit progress information yet.
-        #[cfg(feature = "local")]
-        drop(progress);
-        #[cfg(feature = "cloud")]
-        if let Some(cloud) = backend.as_cloud() {
-            return cloud.create_from_builder(backend.clone(), self, true).await;
-        }
-        self.prepare(backend.clone()).await?;
-
-        // Custom backends receive a concrete request and own their configuration behavior.
-        let sandboxes = backend.sandbox_ops();
-        let config = self.finish(None, None)?;
-        if detached || config.resumed_from_full_snapshot() {
-            sandboxes.create_detached(backend.clone(), config).await
-        } else {
-            sandboxes.create(backend.clone(), config, true).await
-        }
+                sandboxes.create(backend.clone(), config, true).await
+            }
+        })
     }
 }
 impl SandboxBuilder {
@@ -2631,13 +2668,15 @@ impl SandboxBuilder {
         }
 
         #[cfg(feature = "net")]
-        sandbox
-            .local_network_config()?
-            .secrets
-            .validate()
-            .map_err(|err| {
+        {
+            let network = sandbox.local_network_config()?;
+            network.secrets.validate().map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network secrets: {err}"))
             })?;
+            network.dns.validate().map_err(|err| {
+                crate::MicrosandboxError::InvalidConfig(format!("invalid network dns: {err}"))
+            })?;
+        }
 
         Ok(())
     }
@@ -3310,7 +3349,7 @@ impl From<SandboxConfig> for SandboxBuilder {
 #[cfg(all(test, feature = "local"))]
 mod tests {
     use super::{
-        BackendConfig, ConfigSource, RootfsSource, SandboxBuilder, SandboxConfig,
+        BackendConfig, ConfigSource, Rlimit, RootfsSource, SandboxBuilder, SandboxConfig,
         SandboxConfigPatch, SecurityProfile, checkpoint_network_override_conflicts,
     };
     use crate::config::GlobalConfigPatch;
@@ -4920,6 +4959,36 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "net")]
+    #[test]
+    fn published_port_overlaps_follow_effective_deployment_profile() {
+        use DeploymentProfile::{MultiTenant, SingleTenant};
+
+        for (requested, operator, allowed) in [
+            (SingleTenant, MultiTenant, true),
+            (MultiTenant, SingleTenant, false),
+        ] {
+            let defaults = GlobalConfigPatch::new().deployment_profile(operator);
+            let backend = BackendConfig::new(defaults, GlobalConfigPatch::new());
+            let result = SandboxBuilder::new("profile-test")
+                .image("alpine")
+                .deployment_profile(requested)
+                .port(8000, 80)
+                .port(8000, 90)
+                .finish_local(&backend, None);
+
+            if allowed {
+                assert_eq!(result.unwrap().spec.network.ports.len(), 2);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_builder_guest_clock_defaults_to_unset_and_records_explicit_policy() {
         let config = SandboxBuilder::new("test")
@@ -6252,6 +6321,118 @@ mod tests {
         assert_eq!(config.spec.rlimits[0].hard, 65_535);
     }
 
+    #[tokio::test]
+    async fn test_builder_rlimits_appends_in_order() {
+        let config = SandboxBuilder::new("test")
+            .image("alpine")
+            .rlimits([
+                Rlimit {
+                    resource: RlimitResource::Nofile,
+                    soft: 1_024,
+                    hard: 2_048,
+                },
+                Rlimit {
+                    resource: RlimitResource::Core,
+                    soft: 0,
+                    hard: 0,
+                },
+            ])
+            .build()
+            .await
+            .unwrap();
+
+        assert_eq!(config.spec.rlimits.len(), 2);
+        assert_eq!(config.spec.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(config.spec.rlimits[0].soft, 1_024);
+        assert_eq!(config.spec.rlimits[0].hard, 2_048);
+        assert_eq!(config.spec.rlimits[1].resource, RlimitResource::Core);
+        assert_eq!(config.spec.rlimits[1].soft, 0);
+        assert_eq!(config.spec.rlimits[1].hard, 0);
+    }
+
+    #[tokio::test]
+    async fn test_builder_rlimits_rejects_inverted_range() {
+        let error = SandboxBuilder::new("test")
+            .image("alpine")
+            .rlimits([Rlimit {
+                resource: RlimitResource::Nofile,
+                soft: 9,
+                hard: 8,
+            }])
+            .build()
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("soft"));
+    }
+
+    #[test]
+    fn test_builder_empty_rlimits_collection_is_a_no_op() {
+        let mut original = SandboxBuilder::new("existing")
+            .image("alpine")
+            .rlimit(RlimitResource::Nofile, 1_024)
+            .finish(None, None)
+            .unwrap();
+        original.caller_config_overrides = None;
+
+        let builder = SandboxBuilder::from(original).rlimits([]);
+        assert!(builder.config.spec.rlimits.is_none());
+
+        let rebuilt = builder.finish(None, None).unwrap();
+        assert_eq!(rebuilt.spec.rlimits.len(), 1);
+        assert_eq!(rebuilt.spec.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(rebuilt.spec.rlimits[0].soft, 1_024);
+    }
+
+    #[test]
+    fn test_builder_rlimits_appends_to_existing_config() {
+        let mut original = SandboxBuilder::new("existing")
+            .image("alpine")
+            .rlimit(RlimitResource::Nofile, 1_024)
+            .finish(None, None)
+            .unwrap();
+        original.caller_config_overrides = None;
+
+        let rebuilt = SandboxBuilder::from(original)
+            .rlimits([Rlimit {
+                resource: RlimitResource::Core,
+                soft: 0,
+                hard: 0,
+            }])
+            .finish(None, None)
+            .unwrap();
+
+        assert_eq!(rebuilt.spec.rlimits.len(), 2);
+        assert_eq!(rebuilt.spec.rlimits[0].resource, RlimitResource::Nofile);
+        assert_eq!(rebuilt.spec.rlimits[0].soft, 1_024);
+        assert_eq!(rebuilt.spec.rlimits[1].resource, RlimitResource::Core);
+        assert_eq!(rebuilt.spec.rlimits[1].soft, 0);
+        assert_eq!(rebuilt.spec.rlimits[1].hard, 0);
+    }
+
+    #[cfg(all(feature = "cloud", feature = "net"))]
+    #[test]
+    fn published_ports_follow_the_creation_destination() {
+        use crate::test_support::{cloud_backend, local_backend};
+
+        let local = local_backend(Default::default());
+        let cloud = cloud_backend("http://127.0.0.1:1", "test-key").unwrap();
+        let builder = SandboxBuilder::for_context(local.clone().into(), "ports")
+            .image("alpine")
+            .port(8000, 80)
+            .port(8000, 90);
+
+        let config = builder.finish_cloud(cloud.config_sources()).unwrap();
+        assert_eq!(config.spec.network.ports.len(), 2);
+
+        let builder = SandboxBuilder::from_config_for_context(cloud.into(), config);
+        let result = builder.finish_local(local.config_sources(), None);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "invalid config: published port 127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"
+        );
+    }
+
     #[cfg(feature = "net")]
     #[tokio::test]
     async fn test_builder_ports_are_repeatable() {
@@ -7138,6 +7319,42 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("copy-on-write memory")
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn builder_rejects_port_zero_nameservers_from_spec_json_and_patch() {
+        let base = SandboxBuilder::new("dns-zero-json")
+            .image("alpine")
+            .build()
+            .await
+            .unwrap();
+        let mut spec_json = serde_json::to_value(&base.spec).unwrap();
+        spec_json["network"]["dns"]["nameservers"] = serde_json::json!(["1.1.1.1:0"]);
+        let from_json = SandboxBuilder::from_spec_json(&spec_json.to_string())
+            .unwrap()
+            .build()
+            .await
+            .unwrap_err();
+        assert!(
+            from_json.to_string().contains("port from 1 to 65535"),
+            "{from_json}"
+        );
+
+        let patch: crate::SandboxConfigPatch = serde_json::from_str(
+            r#"{"spec":{"network":{"dns":{"nameservers":["dns.google:0"]}}}}"#,
+        )
+        .unwrap();
+        let from_patch = SandboxBuilder::new("dns-zero-patch")
+            .image("alpine")
+            .overlay(patch)
+            .build()
+            .await
+            .unwrap_err();
+        assert!(
+            from_patch.to_string().contains("port from 1 to 65535"),
+            "{from_patch}"
         );
     }
 }

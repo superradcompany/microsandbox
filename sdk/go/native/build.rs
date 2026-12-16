@@ -18,11 +18,13 @@ fn main() {
         .write_to_file(out_dir.join("microsandbox_go_ffi.h"));
 
     // Re-run only when the FFI source changes.
+    println!("cargo:rerun-if-changed=src/capabilities.rs");
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=src/jobs.rs");
     println!("cargo:rerun-if-changed=src/creation_progress.rs");
     println!("cargo:rerun-if-changed=src/exec_adapter.rs");
     println!("cargo:rerun-if-changed=src/execution_result.rs");
+    println!("cargo:rerun-if-changed=src/fs_metadata.rs");
     println!("cargo:rerun-if-changed=src/provider.rs");
     println!("cargo:rerun-if-changed=src/restore.rs");
     println!("cargo:rerun-if-changed=src/snapshot_objects.rs");

@@ -18,6 +18,7 @@ fn check(dir: &Path, contents: &str) -> Output {
         .env("MSB_HOME", dir.join("runtime"))
         .env("MSB_CONFIG_PATH", dir.join("invalid-config.json"))
         .env("MSB_BACKEND", "invalid-backend")
+        .env("MSB_CHECK_EMPTY_BIND_SOURCE", "")
         .env("NO_COLOR", "1")
         .args(["check", "sandboxfile"])
         .arg(file)
@@ -58,7 +59,7 @@ fn parity_directory() -> tempfile::TempDir {
         .unwrap()
 }
 
-fn parity(dir: &Path, contents: &str, valid: bool) {
+fn run_check_and_create(dir: &Path, contents: &str) -> (Output, Output) {
     let file = dir.join("Sandboxfile");
     std::fs::write(&file, contents).unwrap();
     let run = |create: bool| {
@@ -88,6 +89,11 @@ fn parity(dir: &Path, contents: &str, valid: bool) {
     let checked = run(false);
     assert!(!dir.join("h").exists(), "check created runtime state");
     let created = run(true);
+    (checked, created)
+}
+
+fn parity(dir: &Path, contents: &str, valid: bool) {
+    let (checked, created) = run_check_and_create(dir, contents);
     let check_error = String::from_utf8_lossy(&checked.stderr);
     let create_error = String::from_utf8_lossy(&created.stderr);
     assert_eq!(created.status.code(), Some(1), "{contents}: {create_error}");
@@ -186,6 +192,142 @@ fn duplicate_literal_disk_paths_match_create() {
     );
 }
 
+#[cfg(feature = "net")]
+#[test]
+fn duplicate_published_ports_match_create() {
+    for (port, valid) in [(8001, true), (8000, false)] {
+        let dir = parity_directory();
+        std::fs::create_dir(dir.path().join("root")).unwrap();
+        let contents = format!(
+            "image: {{bind: ./root}}\nports: ['8000:80']\nnetwork: {{ports: ['{port}:90']}}\n"
+        );
+
+        parity(dir.path(), &contents, valid);
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn duplicate_published_ports_match_create_before_image_resolution() {
+    for (port, conflict) in [(8000, true), (8001, false)] {
+        let dir = parity_directory();
+        let contents = format!(
+            "image: registry.invalid/dupports:missing\npull_policy: never\n\
+             ports: ['8000:80']\nnetwork: {{ports: ['{port}:90']}}\n"
+        );
+
+        let (checked, created) = run_check_and_create(dir.path(), &contents);
+        let check_error = String::from_utf8_lossy(&checked.stderr);
+        let create_error = String::from_utf8_lossy(&created.stderr);
+
+        assert_eq!(created.status.code(), Some(1), "{create_error}");
+        if conflict {
+            assert_eq!(checked.status.code(), Some(1), "{check_error}");
+            assert!(
+                check_error.contains("127.0.0.1:8000:80/tcp overlaps 127.0.0.1:8000:90/tcp"),
+                "{check_error}"
+            );
+            assert_eq!(create_error, check_error);
+        } else {
+            assert!(checked.status.success(), "{check_error}");
+            assert!(create_error.contains("image not cached"), "{create_error}");
+        }
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn mapped_udp_overlap_matches_runtime_guest_families() {
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    use microsandbox_network::config::IpFamilies;
+
+    let mapped = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    let accepts_mapped = UdpSocket::bind((mapped, 0)).is_ok();
+    let routes = IpFamilies::host_routes();
+    // The runtime supplies both private addresses for these listeners if there
+    // are no host routes. With a single host family it skips the other listener.
+    let overlap = accepts_mapped && routes.ipv4 == routes.ipv6;
+    let dir = parity_directory();
+    let contents = format!(
+        "image: registry.invalid/udp:missing\npull_policy: never\n\
+         ports: ['127.0.0.1:8000:53/udp', '[{mapped}]:8000:54/udp']\n"
+    );
+
+    let (checked, created) = run_check_and_create(dir.path(), &contents);
+    let check_error = String::from_utf8_lossy(&checked.stderr);
+    let create_error = String::from_utf8_lossy(&created.stderr);
+
+    assert_eq!(created.status.code(), Some(1), "{create_error}");
+    if overlap {
+        assert_eq!(checked.status.code(), Some(1), "{check_error}");
+        assert!(check_error.contains("overlaps"), "{check_error}");
+        assert_eq!(create_error, check_error);
+    } else {
+        assert!(checked.status.success(), "{check_error}");
+        assert!(create_error.contains("image not cached"), "{create_error}");
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn earlier_config_errors_match_create_with_overlapping_ports() {
+    for (fields, expected) in [
+        ("image: 'bad image reference'", "invalid image reference"),
+        (
+            "image: registry.invalid/missing\ncpus: 0",
+            "cpus must be greater than 0",
+        ),
+    ] {
+        let dir = parity_directory();
+        let contents = format!("{fields}\npull_policy: never\nports: ['8000:80', '8000:90']\n");
+        let (checked, created) = run_check_and_create(dir.path(), &contents);
+        let check_error = String::from_utf8_lossy(&checked.stderr);
+        let create_error = String::from_utf8_lossy(&created.stderr);
+
+        assert_eq!(checked.status.code(), Some(1), "{check_error}");
+        assert_eq!(created.status.code(), Some(1), "{create_error}");
+        assert!(check_error.contains(expected), "{check_error}");
+        assert_eq!(create_error, check_error);
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn multi_tenant_create_skips_duplicate_published_ports() {
+    for (image, next_error) in [
+        (
+            "image: {bind: ./root}",
+            "runtime installation is incomplete",
+        ),
+        (
+            "image: registry.invalid/dupports:missing\npull_policy: never",
+            "image not cached",
+        ),
+    ] {
+        let dir = parity_directory();
+        std::fs::create_dir(dir.path().join("root")).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"deployment_profile":"multi-tenant"}"#,
+        )
+        .unwrap();
+        let contents = format!("{image}\nports: ['8000:80', '8000:90']\n");
+
+        let (checked, created) = run_check_and_create(dir.path(), &contents);
+        let check_error = String::from_utf8_lossy(&checked.stderr);
+        let create_error = String::from_utf8_lossy(&created.stderr);
+
+        assert_eq!(checked.status.code(), Some(1), "{check_error}");
+        assert!(
+            check_error.contains("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+            "{check_error}"
+        );
+        assert_eq!(created.status.code(), Some(1), "{create_error}");
+        assert!(create_error.contains(next_error), "{create_error}");
+    }
+}
+
 #[test]
 fn missing_image_names_the_checked_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -220,6 +362,31 @@ fn rejects_semantic_errors_beyond_yaml_materialization() {
         (r#"init: {cmd: /init, args: ["\0"]}"#, "NUL"),
         #[cfg(feature = "net")]
         ("secrets: {TOKEN: {}}", "allowed host"),
+        #[cfg(feature = "net")]
+        (
+            "secrets: {TOKEN: {value: {env: TOKEN, store: team/key}, allow: [example.com]}}",
+            "value must contain exactly one of `store`, `env`, `literal`, or `template`",
+        ),
+        #[cfg(feature = "net")]
+        (
+            "secrets: {TOKEN: {value: {env: '123BAD'}, allow: [example.com]}}",
+            "invalid environment variable name",
+        ),
+        #[cfg(feature = "net")]
+        (
+            "secrets: {TOKEN: {value: {store: ''}, allow: [example.com]}}",
+            "must not be empty",
+        ),
+        #[cfg(feature = "net")]
+        (
+            "secrets: {TOKEN: {value: {store: 'msb-managed/reserved'}, allow: [example.com]}}",
+            "reserved `msb-managed/` prefix",
+        ),
+        #[cfg(feature = "net")]
+        (
+            "network: {proxy: {url: 'socks5://127.0.0.1:1080', username: user, password_store: 'msb-managed/proxy'}}",
+            "reserved `msb-managed/` prefix",
+        ),
     ] {
         let output = check(dir.path(), &format!("image: alpine\n{fields}\n"));
         assert_eq!(
@@ -240,12 +407,39 @@ fn rejects_semantic_errors_beyond_yaml_materialization() {
 }
 
 #[test]
+fn rejects_empty_sandboxfile_bind_sources() {
+    let dir = parity_directory();
+    let output = check(dir.path(), "image: alpine\nmounts: ['.:/x']\n");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    for fields in [
+        "mounts: [':/x']",
+        "mounts: ['${MSB_CHECK_EMPTY_BIND_SOURCE}:/x']",
+        "mounts: [{bind: '', target: /x}]",
+    ] {
+        let output = check(dir.path(), &format!("image: alpine\n{fields}\n"));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{fields}: {error}");
+        assert!(
+            error.contains("volume source must not be empty"),
+            "{fields}: {error}"
+        );
+    }
+}
+
+#[test]
 fn external_paths_and_snapshot_metadata_are_not_required() {
     let dir = tempfile::tempdir().unwrap();
     for contents in [
         "image: {bind: ./missing-root}\nmounts: [{disk: ./missing.raw, target: /data}]\npatches: [{copy_file: {src: ./missing-file, dst: /etc/config}}]\n",
         "image: {snapshot: missing-group}\n",
         "image: {snapshot: ./missing.msb}\n",
+        #[cfg(feature = "net")]
+        "image: alpine\nsecrets: {TOKEN: {value: {store: 'team/api-key'}, allow: [example.com]}, DB_URL: {value: {env: HOST_DB_URL}, allow: [db.example.com]}, LEGACY_PASS: {value: {literal: 'p@ss${not-an-env}'}, allow: [legacy.example.com]}, COMPOSED: {value: {template: 'prefix-${PATH}'}, allow: [template.example.com]}}\nnetwork: {proxy: {url: 'socks5://127.0.0.1:1080', username: user, password_store: 'proxy/prod'}}\n",
     ] {
         let output = check(dir.path(), contents);
         assert!(

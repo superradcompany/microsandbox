@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     iter, mem,
     path::{Path, PathBuf},
     thread,
@@ -9,11 +10,14 @@ use std::{
 
 use microsandbox_runtime::maintenance;
 use microsandbox_types::{SandboxModificationPatch, SecretEntry, SecretSource};
+use microsandbox_utils::SECRETS_SUBDIR;
 use tokio::{runtime::Handle, task};
 use zeroize::Zeroizing;
 
 use super::{
-    backend::{MANAGED_REFERENCE_PREFIX, SecretNamespace, SecretStore},
+    backend::{
+        MANAGED_REFERENCE_PREFIX, SecretNamespace, SecretStore, SecretStoreMode, SecretStoreStatus,
+    },
     managed_refs::ManagedSecretRefs,
 };
 use crate::{MicrosandboxError, MicrosandboxResult, context::LocalContext, sandbox::SandboxConfig};
@@ -76,6 +80,40 @@ impl StagedManagedSecrets {
         self.references.clear();
     }
 
+    /// Execute an asynchronous catalog/runtime commit inside a cancellation-resistant Tokio task
+    /// that owns `self`, disarming or rolling back inside the same task before returning.
+    ///
+    /// Even if the caller cancels or drops the outer future while the commit or RPC is in flight,
+    /// the spawned task waits for the operation to settle and calls `should_disarm(&result)`
+    /// before deciding whether to preserve or roll back the staged credentials.
+    pub(crate) async fn commit_with<T, F>(
+        mut self,
+        commit: F,
+        should_disarm: impl FnOnce(&MicrosandboxResult<T>) -> bool + Send + 'static,
+    ) -> MicrosandboxResult<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = MicrosandboxResult<T>> + Send + 'static,
+    {
+        if self.references.is_empty() {
+            return commit.await;
+        }
+
+        let handle = task::spawn(async move {
+            let result = commit.await;
+            if should_disarm(&result) {
+                self.disarm();
+            } else {
+                self.rollback().await;
+            }
+            result
+        });
+
+        handle.await.map_err(|error| {
+            MicrosandboxError::Runtime(format!("catalog secret commit task failed: {error}"))
+        })?
+    }
+
     /// Best-effort synchronous rollback for blocking worker paths so cleanup completes before
     /// returning an error.
     pub(super) fn rollback_sync(mut self) {
@@ -107,12 +145,6 @@ impl ManagedSecretStore {
         Self { store }
     }
 
-    /// Construct a managed store scoped to an explicit `secrets/` directory.
-    pub(crate) fn from_env_with_secrets_dir(secrets_dir: PathBuf) -> MicrosandboxResult<Self> {
-        let store = SecretStore::from_env_with_secrets_dir(secrets_dir)?;
-        Ok(Self { store })
-    }
-
     /// Best-effort delete managed secret entries rooted at an explicit `secrets_dir`.
     pub(crate) async fn cleanup_at(secrets_dir: PathBuf, refs: ManagedSecretRefs) {
         if refs.is_empty() {
@@ -120,14 +152,72 @@ impl ManagedSecretStore {
         }
 
         let refs = refs.into_vec();
-        match Self::from_env_with_secrets_dir(secrets_dir) {
-            Ok(managed) => managed.delete(refs).await,
-            Err(error) => {
+        let _ = task::spawn_blocking(move || {
+            Self::cleanup_ambient_sync(&secrets_dir, refs);
+        })
+        .await;
+    }
+
+    /// Best-effort synchronous cleanup for background and stale-run hooks that only know
+    /// `secrets_dir`.
+    ///
+    /// Cleans matching `msb-managed/` entries across both the anchored file store (without
+    /// creating directories) and the OS keyring so neither store-switch remnants, retained
+    /// migration copies, nor programmatic builder overrides are left behind.
+    pub(crate) fn cleanup_ambient_sync(secrets_dir: &Path, refs: Vec<String>) {
+        let primary_mode = SecretStoreStatus::resolve_ambient(None, None)
+            .ok()
+            .map(|(status, _)| status.mode);
+        Self::cleanup_across_stores_sync(primary_mode, secrets_dir, &refs);
+    }
+
+    /// Best-effort synchronous cleanup of retired `msb-managed/` references across both the
+    /// anchored file store (non-creating) and the OS keyring.
+    pub(crate) fn cleanup_across_stores_sync(
+        primary_mode: Option<SecretStoreMode>,
+        secrets_dir: &Path,
+        refs: &[String],
+    ) {
+        if refs.is_empty() {
+            return;
+        }
+
+        let file_store = SecretStore::for_mode_with_secrets_dir(
+            SecretStoreMode::File,
+            secrets_dir.to_path_buf(),
+        )
+        .ok();
+
+        for reference in refs {
+            if !SecretStore::is_managed_reference(reference) {
+                continue;
+            }
+
+            if let Some(store) = &file_store
+                && store.contains_managed_file(reference)
+                && let Err(error) = store.remove(SecretNamespace::Managed, reference)
+            {
                 tracing::warn!(
-                    count = refs.len(),
+                    reference = %reference,
                     %error,
-                    "failed to open host secret store while cleaning up managed secrets"
+                    "failed to remove retired managed secret from file store"
                 );
+            }
+
+            if let Err(error) = SecretStore::remove_managed_keyring(reference) {
+                if primary_mode == Some(SecretStoreMode::File) {
+                    tracing::debug!(
+                        reference = %reference,
+                        %error,
+                        "secondary OS keyring cleanup skipped while file secret store is active"
+                    );
+                } else {
+                    tracing::warn!(
+                        reference = %reference,
+                        %error,
+                        "failed to remove retired managed secret from OS keyring"
+                    );
+                }
             }
         }
     }
@@ -427,23 +517,20 @@ impl<'a> LocalManagedSecrets<'a> {
         Ok(staged_guard)
     }
 
-    /// Best-effort delete managed secret entries using this local context's configured store.
+    /// Best-effort delete retired managed secret entries across both file and keyring stores so
+    /// entries created before a store switch or retained during migration do not leak.
     pub(crate) async fn cleanup(&self, refs: ManagedSecretRefs) {
         if refs.is_empty() {
             return;
         }
 
         let refs = refs.into_vec();
-        match self.local.secret_store() {
-            Ok(store) => ManagedSecretStore::new(store).delete(refs).await,
-            Err(error) => {
-                tracing::warn!(
-                    count = refs.len(),
-                    %error,
-                    "failed to open host secret store while cleaning up managed secrets"
-                );
-            }
-        }
+        let primary_mode = self.local.secret_store().ok().map(|store| store.mode());
+        let secrets_dir = self.local.config().home().join(SECRETS_SUBDIR);
+        let _ = task::spawn_blocking(move || {
+            ManagedSecretStore::cleanup_across_stores_sync(primary_mode, &secrets_dir, &refs);
+        })
+        .await;
     }
 }
 
@@ -479,30 +566,12 @@ impl Drop for StagedManagedSecrets {
 /// Register the SDK's managed-secret cleaner with `microsandbox_runtime::maintenance`.
 #[doc(hidden)]
 pub fn register_runtime_secret_cleaner() {
-    maintenance::register_managed_secret_cleaner(cleanup_managed_refs_sync);
+    maintenance::register_managed_secret_cleaner(ManagedSecretStore::cleanup_ambient_sync);
 }
 
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
-
-/// Best-effort synchronous cleanup invoked by runtime maintenance hooks.
-fn cleanup_managed_refs_sync(secrets_dir: &Path, refs: Vec<String>) {
-    if refs.is_empty() {
-        return;
-    }
-
-    match ManagedSecretStore::from_env_with_secrets_dir(secrets_dir.to_path_buf()) {
-        Ok(managed) => managed.remove_sync(&refs),
-        Err(error) => {
-            tracing::warn!(
-                count = refs.len(),
-                %error,
-                "failed to open host secret store while cleaning up managed secrets"
-            );
-        }
-    }
-}
 
 fn config_needs_managed_staging(config: &SandboxConfig, is_branch: bool) -> bool {
     let spec_needs = config.spec.network.secrets.as_ref().is_some_and(|secrets| {
@@ -638,22 +707,27 @@ pub(super) fn random_uuid_v4() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::Duration};
+    use std::{env, fs, time::Duration};
 
     use microsandbox_types::{
         HostPattern, SecretEntry, SecretSource, SecretSubstitution, SecretsConfig,
         SecretsConfigPatch,
     };
+    use microsandbox_utils::SECRETS_SUBDIR;
     use tokio::time::{Instant, sleep};
     use zeroize::Zeroizing;
 
     use super::{
-        ManagedSecretRefs, ManagedSecretStore, StagedManagedSecrets, format_managed_reference,
-        parse_managed_owner_uuid, random_uuid_v4, sync_caller_config_override_secrets,
+        LocalContext, ManagedSecretRefs, ManagedSecretStore, StagedManagedSecrets,
+        format_managed_reference, parse_managed_owner_uuid, random_uuid_v4,
+        sync_caller_config_override_secrets,
     };
     use crate::{
+        MicrosandboxError,
         sandbox::{SandboxConfig, SandboxConfigPatch},
-        secret_store::backend::{SecretNamespace, SecretStore},
+        secret_store::backend::{
+            SECRET_STORE_ENV_VAR, SecretNamespace, SecretStore, SecretStoreMode,
+        },
     };
 
     fn literal_entry(env_var: &str, value: &str) -> SecretEntry {
@@ -822,10 +896,7 @@ mod tests {
             .unwrap();
         assert!(store.resolve_reference(&reference).is_ok());
 
-        let staged = StagedManagedSecrets {
-            store: Some(store.clone()),
-            references: vec![reference.clone()],
-        };
+        let staged = StagedManagedSecrets::new(store.clone(), vec![reference.clone()]);
         drop(staged);
 
         // Wait briefly for the spawned Drop rollback task to remove the entry.
@@ -872,6 +943,193 @@ mod tests {
         assert_eq!(
             store.resolve_reference(&staged[0]).unwrap().as_str(),
             "branch-batch-secret"
+        );
+    }
+
+    #[test]
+    fn background_and_stale_cleanup_remove_builder_selected_file_secrets_when_ambient_defaults_to_keyring()
+     {
+        let _env_guard = crate::test_support::lock_env();
+        let previous = env::var_os(SECRET_STORE_ENV_VAR);
+        let _restore = scopeguard::guard(previous, |previous| {
+            // SAFETY: the shared environment lock remains held during restoration.
+            unsafe {
+                match previous {
+                    Some(value) => env::set_var(SECRET_STORE_ENV_VAR, value),
+                    None => env::remove_var(SECRET_STORE_ENV_VAR),
+                }
+            }
+        });
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe { env::remove_var(SECRET_STORE_ENV_VAR) };
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let home = dir.path().join("home");
+                let cfg_path = dir.path().join("config.json");
+                let local = LocalContext::builder()
+                    .home(&home)
+                    .config_path(&cfg_path)
+                    .secret_store(SecretStoreMode::File)
+                    .build()
+                    .unwrap();
+                let secrets_dir = home.join(SECRETS_SUBDIR);
+
+                // Stage two managed secrets using only the builder's file-store override (ambient is keyring).
+                let store = local.secret_store().unwrap();
+                let managed = ManagedSecretStore::new(store.clone());
+                let catalog = random_uuid_v4();
+                let owner = random_uuid_v4();
+                let mut entries = vec![
+                    literal_entry("ROTATED_ACTIVE", "deferred-active-secret"),
+                    literal_entry("STALE_RUN_ACTIVE", "stale-run-secret"),
+                ];
+                let staged = managed
+                    .stage_entries(&catalog, &owner, &mut entries, false)
+                    .unwrap();
+                assert_eq!(staged.len(), 2);
+                assert!(store.contains_managed_file(&staged[0]));
+                assert!(store.contains_managed_file(&staged[1]));
+
+                // Runtime maintenance hook (sync) cleans up the deferred-rotation file secret.
+                ManagedSecretStore::cleanup_ambient_sync(&secrets_dir, vec![staged[0].clone()]);
+                assert!(!store.contains_managed_file(&staged[0]));
+                assert!(store.contains_managed_file(&staged[1]));
+
+                // Stale-run reconciliation hook (async) cleans up the superseded active file secret.
+                let mut active_cfg = SandboxConfig::default();
+                active_cfg.spec.network.secrets = Some(SecretsConfig {
+                    secrets: vec![entries[1].clone()],
+                    ..Default::default()
+                });
+                let desired_json = serde_json::to_string(&SandboxConfig::default()).unwrap();
+                let active_json = serde_json::to_string(&active_cfg).unwrap();
+                let stale_refs =
+                    ManagedSecretRefs::superseded_active(&desired_json, Some(&active_json), None);
+                ManagedSecretStore::cleanup_at(secrets_dir, stale_refs).await;
+                assert!(!store.contains_managed_file(&staged[1]));
+            });
+    }
+
+    #[test]
+    fn local_cleanup_removes_file_entries_even_when_context_uses_keyring() {
+        let _env_guard = crate::test_support::lock_env();
+        let previous = env::var_os(SECRET_STORE_ENV_VAR);
+        let _restore = scopeguard::guard(previous, |previous| {
+            // SAFETY: the shared environment lock remains held during restoration.
+            unsafe {
+                match previous {
+                    Some(value) => env::set_var(SECRET_STORE_ENV_VAR, value),
+                    None => env::remove_var(SECRET_STORE_ENV_VAR),
+                }
+            }
+        });
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe { env::remove_var(SECRET_STORE_ENV_VAR) };
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let home = dir.path().join("home");
+                let cfg_path = dir.path().join("config.json");
+
+                let file_local = LocalContext::builder()
+                    .home(&home)
+                    .config_path(&cfg_path)
+                    .secret_store(SecretStoreMode::File)
+                    .build()
+                    .unwrap();
+                let file_store = file_local.secret_store().unwrap();
+                let managed = ManagedSecretStore::new(file_store.clone());
+                let mut entries = vec![literal_entry("OLD_KEY", "old-file-secret")];
+                let staged = managed
+                    .stage_entries(&random_uuid_v4(), &random_uuid_v4(), &mut entries, false)
+                    .unwrap();
+                assert!(file_store.contains_managed_file(&staged[0]));
+
+                // A context now configured for keyring must still clean up retired file copies.
+                let keyring_local = LocalContext::builder()
+                    .home(&home)
+                    .config_path(&cfg_path)
+                    .secret_store(SecretStoreMode::Keyring)
+                    .build()
+                    .unwrap();
+                keyring_local
+                    .managed_secrets()
+                    .cleanup(ManagedSecretRefs::from(staged.clone()))
+                    .await;
+                assert!(!file_store.contains_managed_file(&staged[0]));
+            });
+    }
+
+    #[tokio::test]
+    async fn commit_with_preserves_on_ambiguous_outcome_and_rolls_back_on_definitive_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::file(dir.path().join("secrets"));
+        let managed = ManagedSecretStore::new(store.clone());
+
+        // Ambiguous outcome (e.g., cancelled RPC or transport disconnect) preserves credentials.
+        let mut entries = vec![literal_entry("LIVE_RPC_KEY", "preserve-on-ambiguous")];
+        let staged_refs = managed
+            .stage_entries(&random_uuid_v4(), &random_uuid_v4(), &mut entries, false)
+            .unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = StagedManagedSecrets::new(store.clone(), staged_refs.clone());
+        let mut future = Box::pin(guard.commit_with(
+            async move {
+                let _ = started_tx.send(());
+                let _ = finish_rx.await;
+                Err::<(), _>(MicrosandboxError::Runtime(
+                    "ambiguous transport drop".into(),
+                ))
+            },
+            |_| true,
+        ));
+        let mut started_rx = started_rx;
+        tokio::select! {
+            biased;
+            res = &mut started_rx => res.unwrap(),
+            _ = &mut future => panic!("commit task should wait on finish_rx"),
+        };
+        // Cancel the caller while the live RPC is still in flight.
+        drop(future);
+        let _ = finish_tx.send(());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            store.contains_managed_file(&staged_refs[0]),
+            "ambiguous live RPC cancellation must preserve staged credentials"
+        );
+
+        // Definitive rejection rolls back cleanly inside the spawned task.
+        let mut reject_entries = vec![literal_entry("REJECTED_KEY", "rollback-on-reject")];
+        let reject_refs = managed
+            .stage_entries(
+                &random_uuid_v4(),
+                &random_uuid_v4(),
+                &mut reject_entries,
+                false,
+            )
+            .unwrap();
+        let reject_guard = StagedManagedSecrets::new(store.clone(), reject_refs.clone());
+        let err = reject_guard
+            .commit_with(
+                async move { Err::<(), _>(MicrosandboxError::ControlStateChanged) },
+                |res| res.is_ok(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MicrosandboxError::ControlStateChanged));
+        assert!(
+            !store.contains_managed_file(&reject_refs[0]),
+            "definitive rejection must roll back staged credentials"
         );
     }
 }

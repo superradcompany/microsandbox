@@ -17,8 +17,9 @@ pub(crate) mod backend;
 mod dns;
 pub(crate) mod layers;
 mod network;
-mod persistence;
+pub(crate) mod persistence;
 mod registry;
+mod secrets;
 
 #[cfg(windows)]
 use std::io;
@@ -236,6 +237,10 @@ pub struct GlobalConfig {
     /// Host-owned network settings.
     #[config_patch(nested)]
     pub network: HostNetworkConfig,
+
+    /// Host-owned secret-store settings.
+    #[config_patch(nested)]
+    pub secrets: HostSecretsConfig,
 }
 
 /// Compatibility alias for the backend-owned global configuration.
@@ -976,6 +981,7 @@ pub use registry::{
 
 pub(crate) use runtime_paths::sdk_packaged_msb_path;
 pub use runtime_paths::set_sdk_packaged_msb_path;
+pub use secrets::{HostSecretsConfig, HostSecretsConfigPatch};
 
 //--------------------------------------------------------------------------------------------------
 // Tests
@@ -1084,7 +1090,8 @@ mod tests {
             "metrics": {"capacity": 128},
             "snapshots": {"max_filesystem_state_mib": 64, "copy_files": true},
             "dns": {"nameservers": ["9.9.9.9", "2620:fe::fe"]},
-            "network": {"tcp": {"nagle": true}}
+            "network": {"tcp": {"nagle": true}},
+            "secrets": {"store": "file"}
         });
         let mut previous = expected.clone();
         previous["allowed_backends"] = serde_json::json!(["local", "cloud"]);
