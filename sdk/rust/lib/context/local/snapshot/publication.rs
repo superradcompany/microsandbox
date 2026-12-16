@@ -118,10 +118,11 @@ pub(super) async fn complete_batch_report(
 /// whichever prefix happened to be unpinned first.
 pub(crate) async fn recover(local: &LocalContext) -> MicrosandboxResult<()> {
     let db = local.db().await?;
+    let mut completed_any = false;
     let pending = pending_groups(local).await?;
     for scope in pending.keys() {
         if scope.0 {
-            complete_batch(db.write(), &scope.1).await?;
+            completed_any |= complete_batch(db.write(), &scope.1).await?;
         }
     }
     // Finishing a journal may leave historical noncanonical reservations of the same
@@ -154,6 +155,9 @@ pub(crate) async fn recover(local: &LocalContext) -> MicrosandboxResult<()> {
         }
     }
     if admitted.is_empty() {
+        if completed_any {
+            super::deletion::evict_orphaned_snapshot_memory_cache(local).await;
+        }
         return Ok(());
     }
 
@@ -208,6 +212,10 @@ pub(crate) async fn recover(local: &LocalContext) -> MicrosandboxResult<()> {
             }
         }
         super::store::index_recover_batch(db.write(), &published, absent).await?;
+        completed_any = true;
+    }
+    if completed_any {
+        super::deletion::evict_orphaned_snapshot_memory_cache(local).await;
     }
     Ok(())
 }

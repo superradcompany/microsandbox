@@ -672,11 +672,20 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
     /// Build the cloud create body from an SDK config, rejecting the
     /// create-time options the cloud does not accept.
     fn try_from(mut config: SandboxConfig) -> MicrosandboxResult<Self> {
-        if config.forked {
-            return Err(MicrosandboxError::unsupported(
-                Operation::SandboxCreate,
-                UnsupportedReason::ConfigField("forked"),
-            ));
+        match config.restore_memory_mode {
+            crate::sandbox::RestoreMemoryMode::Eager => {}
+            crate::sandbox::RestoreMemoryMode::CopyOnWrite => {
+                return Err(MicrosandboxError::unsupported(
+                    Operation::SandboxCreate,
+                    UnsupportedReason::ConfigField("forked"),
+                ));
+            }
+            crate::sandbox::RestoreMemoryMode::CachedCopy => {
+                return Err(MicrosandboxError::unsupported(
+                    Operation::SandboxCreate,
+                    UnsupportedReason::ConfigField("restore_memory_mode"),
+                ));
+            }
         }
         if config.replace_existing {
             return Err(MicrosandboxError::unsupported(
@@ -1014,8 +1023,12 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     // Cloud's restore request currently names a disk snapshot. These local
     // execution/archive choices have no wire representation; dropping one
     // could report success after booting a different kind of sandbox.
-    if config.forked {
-        return Err(unsupported("forked"));
+    match config.restore_memory_mode {
+        crate::sandbox::RestoreMemoryMode::Eager => {}
+        crate::sandbox::RestoreMemoryMode::CopyOnWrite => return Err(unsupported("forked")),
+        crate::sandbox::RestoreMemoryMode::CachedCopy => {
+            return Err(unsupported("restore_memory_mode"));
+        }
     }
     if config.snapshot_restore_mode == crate::sandbox::config::SnapshotRestoreMode::DiskOnly {
         return Err(unsupported("disk_only"));
@@ -2384,8 +2397,13 @@ mod tests {
 
     #[test]
     fn cloud_snapshot_restore_rejects_local_only_restore_choices() {
-        let cases: [(&str, ConfigMutation); 5] = [
-            ("forked", |config| config.forked = true),
+        let cases: [(&str, ConfigMutation); 6] = [
+            ("forked", |config| {
+                config.restore_memory_mode = crate::sandbox::RestoreMemoryMode::CopyOnWrite;
+            }),
+            ("restore_memory_mode", |config| {
+                config.restore_memory_mode = crate::sandbox::RestoreMemoryMode::CachedCopy;
+            }),
             ("disk_only", |config| {
                 config.snapshot_restore_mode =
                     crate::sandbox::config::SnapshotRestoreMode::DiskOnly;

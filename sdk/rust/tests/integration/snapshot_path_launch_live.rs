@@ -340,3 +340,107 @@ async fn isolated_image_can_fork_and_restore_from_imported_bundle_offline() {
         std::panic::resume_unwind(error);
     }
 }
+
+#[tokio::test]
+#[ignore = "requires an installed VM runtime with full snapshot restore support"]
+async fn cached_copy_restore_prewarms_restores_and_evicts_cache() {
+    use microsandbox::sandbox::RestoreMemoryMode;
+
+    let root = tempfile::Builder::new()
+        .prefix("msb-cached-copy-")
+        .tempdir_in(if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        })
+        .unwrap();
+    let home = root.path().join("home");
+    let provider = LocalContext::builder()
+        .home(&home)
+        .config_path(home.join("config.json"))
+        .build()
+        .unwrap();
+    let backend: &dyn Context = &provider;
+
+    let ram_cache_entries = || -> Vec<PathBuf> {
+        let dir = home.join("cache").join("memory").join("snapshots");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ram"))
+            .collect()
+    };
+
+    let outcome = AssertUnwindSafe(async {
+        let source = backend
+            .sandboxes()
+            .builder("cached-copy-source")
+            .image("alpine:3.20")
+            .cpus(1)
+            .memory(256)
+            .hostname("template-host")
+            .create_detached()
+            .boxed()
+            .await
+            .unwrap();
+        let expected_sha = check(
+            &source,
+            "dd if=/dev/urandom of=/dev/shm/seed.bin bs=1048576 count=16 2>/dev/null && sha256sum /dev/shm/seed.bin | awk '{print $1}'",
+        )
+        .await
+        .trim()
+        .to_owned();
+
+        let captured = source
+            .snapshot_with("cached-copy-history", |capture| {
+                capture.initial_checkpoint("base").full()
+            })
+            .await
+            .unwrap();
+        assert!(captured.checkpoint.prewarm_memory_cache().await.unwrap());
+        assert!(!captured.checkpoint.prewarm_memory_cache().await.unwrap());
+        assert_eq!(ram_cache_entries().len(), 1);
+        remove(backend, "cached-copy-source").await;
+        drop(source);
+
+        let restored = backend
+            .sandboxes()
+            .restore_ref(captured.checkpoint.reference())
+            .name("cached-copy-child")
+            .memory_mode(RestoreMemoryMode::CachedCopy)
+            .restore()
+            .boxed()
+            .await
+            .unwrap();
+        assert_eq!(check(&restored, "hostname").await.trim(), "template-host");
+        assert_eq!(
+            check(&restored, "sha256sum /dev/shm/seed.bin | awk '{print $1}'")
+                .await
+                .trim(),
+            expected_sha
+        );
+        remove(backend, "cached-copy-child").await;
+        drop(restored);
+
+        captured.snapshot.remove().await.unwrap();
+        assert!(
+            ram_cache_entries().is_empty(),
+            "removing the last checkpoint must evict its cached .ram entry"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    for name in ["cached-copy-child", "cached-copy-source"] {
+        remove(backend, name).await;
+    }
+    if let Ok(group) = backend.snapshots().get("cached-copy-history").await {
+        let _ = group.remove().await;
+    }
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error);
+    }
+}

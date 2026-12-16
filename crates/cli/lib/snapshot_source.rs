@@ -5,11 +5,33 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// CLI spelling for full-snapshot restore memory loading modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RestoreMemoryModeArg {
+    /// Read and verify snapshot chunks directly into private guest RAM on each restore.
+    Eager,
+    /// Copy verified RAM from the host memory cache into private guest RAM.
+    #[value(name = "cached-copy")]
+    CachedCopy,
+    /// Map verified RAM from the host memory cache copy-on-write across children.
+    Cow,
+}
+
+impl From<RestoreMemoryModeArg> for microsandbox::sandbox::RestoreMemoryMode {
+    fn from(mode: RestoreMemoryModeArg) -> Self {
+        match mode {
+            RestoreMemoryModeArg::Eager => Self::Eager,
+            RestoreMemoryModeArg::CachedCopy => Self::CachedCopy,
+            RestoreMemoryModeArg::Cow => Self::CopyOnWrite,
+        }
+    }
+}
 
 /// Source selection for the canonical snapshot-backed launch commands.
 #[derive(Debug, Default, Clone, Args)]
@@ -26,8 +48,12 @@ pub struct SnapshotSourceArgs {
     pub checkpoint: Option<String>,
 
     /// Cold-boot the disk of a full checkpoint instead of resuming its processes.
-    #[arg(long, conflicts_with_all = ["image", "cow_memory", "forked"])]
+    #[arg(long, conflicts_with_all = ["image", "cow_memory", "forked", "memory_mode"])]
     pub disk_only: bool,
+
+    /// Select how full-checkpoint RAM is loaded (`eager`, `cached-copy`, or `cow`).
+    #[arg(long = "memory-mode", value_enum, conflicts_with_all = ["image", "disk_only", "cow_memory", "forked"])]
+    pub memory_mode: Option<RestoreMemoryModeArg>,
 
     /// Restore full checkpoint memory with private copy-on-write mappings.
     #[arg(long = "cow-mem", conflicts_with = "image")]
@@ -118,13 +144,16 @@ impl SnapshotSourceArgs {
                 microsandbox::sandbox::ExternalMountRestorePolicy::Strict
             }
         });
-        let builder = builder
+        let mut builder = builder
             .snapshot_launch_options(self.disk_only, self.cow_memory || self.forked)
             .snapshot_resource_options(
                 self.allow_missing_resources,
                 self.dangerously_inherit_resources,
                 policy,
             );
+        if let Some(mode) = self.memory_mode {
+            builder = builder.snapshot_memory_mode(mode.into());
+        }
         Ok((builder, label))
     }
 
@@ -152,6 +181,7 @@ impl SnapshotSourceArgs {
             anyhow::ensure!(
                 self.checkpoint.is_none()
                     && !self.disk_only
+                    && self.memory_mode.is_none()
                     && !self.cow_memory
                     && !self.forked
                     && !self.allow_missing_resources
@@ -638,5 +668,27 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn memory_mode_requires_snapshot_source_and_maps_variants() {
+        let orphan = SnapshotSourceArgs {
+            memory_mode: Some(RestoreMemoryModeArg::CachedCopy),
+            ..Default::default()
+        };
+        assert!(orphan.resolve(None, false).is_err());
+
+        assert_eq!(
+            microsandbox::sandbox::RestoreMemoryMode::from(RestoreMemoryModeArg::Eager),
+            microsandbox::sandbox::RestoreMemoryMode::Eager
+        );
+        assert_eq!(
+            microsandbox::sandbox::RestoreMemoryMode::from(RestoreMemoryModeArg::CachedCopy),
+            microsandbox::sandbox::RestoreMemoryMode::CachedCopy
+        );
+        assert_eq!(
+            microsandbox::sandbox::RestoreMemoryMode::from(RestoreMemoryModeArg::Cow),
+            microsandbox::sandbox::RestoreMemoryMode::CopyOnWrite
+        );
     }
 }

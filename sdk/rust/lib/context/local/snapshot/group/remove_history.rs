@@ -22,6 +22,7 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 struct Prepared {
     retirement: Retirement,
     sources: BTreeSet<String>,
+    memory_ids: BTreeSet<microsandbox_image::checkpoint::ObjectId>,
     report: SnapshotRemoveResult,
     _writer: WriterLease,
     _group: lease::GroupDeletionLease,
@@ -108,10 +109,11 @@ async fn remove_observed(
             source: Box::new(source),
         });
     }
-    let (report, sources) = super::blocking(move || {
+    let (report, sources, memory_ids) = super::blocking(move || {
         let Prepared {
             retirement,
             sources,
+            memory_ids,
             mut report,
             _writer,
             _group,
@@ -124,7 +126,7 @@ async fn remove_observed(
             ));
         }
         drop((members, lock, _writer, _group));
-        Ok((report, sources))
+        Ok((report, sources, memory_ids))
     })
     .await?;
     for source in sources {
@@ -132,6 +134,7 @@ async fn remove_observed(
             tracing::warn!(%error, source, "checkpoint objects of removed group were kept");
         }
     }
+    deletion::evict_unreferenced_memory_cache(local, memory_ids).await;
     Ok(report)
 }
 
@@ -184,11 +187,16 @@ fn prepare(directory: &Path, writer: WriterLease) -> MicrosandboxResult<Prepared
         warnings: Vec::new(),
     };
     let retirement = Retirement::prepare(directory)?;
+    let memory_ids = selected
+        .values()
+        .filter_map(|member| deletion::checkpoint_memory_id(&member.path))
+        .collect();
     Ok(Prepared {
         sources: selected
             .values()
             .filter_map(|member| member.source_lineage.clone())
             .collect(),
+        memory_ids,
         retirement,
         report,
         _writer: writer,
@@ -222,6 +230,7 @@ pub(in crate::context::local::snapshot) async fn recover(
 ) -> MicrosandboxResult<()> {
     let parent = parent.to_path_buf();
     let records = super::blocking(move || super::retirement::pending(&parent)).await?;
+    let mut deleted_any = false;
     for retirement in records {
         let source = retirement.source();
         let Some(writer) = WriterLease::try_reserve(&source)? else {
@@ -232,17 +241,20 @@ pub(in crate::context::local::snapshot) async fn recover(
         };
         retirement.validate_payload()?;
         retirement.confirm()?;
-        reconcile(local, &retirement).await?;
+        deleted_any |= reconcile(local, &retirement).await?;
         super::blocking(move || {
             let _guards = (writer, group);
             retirement.finish()
         })
         .await?;
     }
+    if deleted_any {
+        super::super::deletion::evict_orphaned_snapshot_memory_cache(local).await;
+    }
     Ok(())
 }
 
-async fn reconcile(local: &LocalContext, retirement: &Retirement) -> MicrosandboxResult<()> {
+async fn reconcile(local: &LocalContext, retirement: &Retirement) -> MicrosandboxResult<bool> {
     retirement.validate_payload()?;
     retirement.confirm()?;
     let source = retirement.source();
@@ -265,15 +277,17 @@ async fn reconcile(local: &LocalContext, retirement: &Retirement) -> Microsandbo
         .transaction(|transaction| {
             let missing = missing.clone();
             async move {
+                let mut deleted = false;
                 for (path, digest) in missing {
-                    snapshot::Entity::delete_many()
+                    let result = snapshot::Entity::delete_many()
                         .filter(snapshot::Column::ArtifactPath.eq(path.to_string_lossy().as_ref()))
                         .filter(snapshot::Column::Digest.eq(digest))
                         .exec(&transaction)
                         .await?;
+                    deleted |= result.rows_affected > 0;
                 }
                 store::recompute_children(&transaction).await?;
-                Ok((transaction, ()))
+                Ok((transaction, deleted))
             }
         })
         .await

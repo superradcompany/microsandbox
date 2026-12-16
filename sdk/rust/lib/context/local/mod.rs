@@ -279,6 +279,11 @@ impl LocalContext {
         self.config().cache_dir()
     }
 
+    /// Host-local verified memory images shared by restores and branches.
+    pub(crate) fn memory_cache_dir(&self) -> PathBuf {
+        self.cache_dir().join("memory")
+    }
+
     /// Resolved OCI image cache directory, honoring a per-sandbox override when present.
     pub(crate) fn image_cache_dir_for(&self, override_dir: Option<&Path>) -> PathBuf {
         override_dir

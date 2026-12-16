@@ -158,6 +158,7 @@ pub(crate) async fn materialize_checkpoint_child_state(
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: false,
+            memory_mode: None,
             closure: closure_destination.to_path_buf(),
             checkpoint_root: checkpoint_root.to_string(),
             checkpoint_id: checkpoint_id.to_string(),
@@ -317,6 +318,61 @@ pub(crate) async fn adopt_local_branch_for_child(
     // This retains compaction/growth's basename and reclamation contracts.
     append_private_writable_head(&mut layers, virtual_size, child_stage, root_disk).await?;
     Ok(layers)
+}
+
+/// Build or reuse an installed full snapshot's verified memory image in the host cache.
+///
+/// Returns whether this call built the entry; `false` means it was already cached.
+pub(crate) async fn prewarm_memory_cache(
+    local: &crate::context::LocalContext,
+    snapshot: &crate::snapshot::Checkpoint,
+) -> MicrosandboxResult<bool> {
+    let artifact =
+        super::store::open_snapshot_leased(local, snapshot.path()?.to_string_lossy().as_ref())
+            .await?;
+    if artifact.digest() != snapshot.digest() {
+        return Err(MicrosandboxError::SnapshotIntegrity(
+            "snapshot was replaced since this handle was opened".into(),
+        ));
+    }
+    let crate::snapshot::SnapshotState::Checkpoint(state) = &artifact.manifest().state else {
+        return Err(MicrosandboxError::unsupported(
+            Operation::SnapshotOps,
+            UnsupportedReason::NotAvailable("memory cache prewarm requires a full snapshot".into()),
+        ));
+    };
+    let checkpoint_root = ObjectId::new(&state.checkpoint_root)
+        .map_err(|error| MicrosandboxError::SnapshotIntegrity(error.to_string()))?;
+    let closure = artifact.path().join(super::create::CHECKPOINT_DIRECTORY);
+    let cache_root = local.memory_cache_dir();
+    let fs_state_limit = local.config().fs_state_limit();
+    tokio::task::spawn_blocking(move || {
+        let _artifact = artifact;
+        prewarm_closure_memory(&closure, &checkpoint_root, cache_root, fs_state_limit)
+    })
+    .await
+    .map_err(|error| MicrosandboxError::Runtime(format!("memory cache prewarm task: {error}")))?
+}
+
+/// Verify a closure's memory objects into the same cache entry a cached restore opens.
+fn prewarm_closure_memory(
+    closure: &Path,
+    checkpoint_root: &ObjectId,
+    cache_root: PathBuf,
+    fs_state_limit: usize,
+) -> MicrosandboxResult<bool> {
+    let closure = CheckpointClosure::open(closure, Some(checkpoint_root), fs_state_limit)
+        .map_err(|error| MicrosandboxError::SnapshotIntegrity(error.to_string()))?;
+    let cached = checkpoint::MemoryCache::open(cache_root)?.materialize_parallel(
+        closure.memory(),
+        &closure.checkpoint().memory,
+        |id, bytes| {
+            closure
+                .read_object_into(id, checkpoint::MAX_MEMORY_OBJECT_BYTES, bytes)
+                .map_err(std::io::Error::other)
+        },
+    )?;
+    Ok(!cached.cache_hit)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -513,14 +569,14 @@ pub(crate) async fn append_private_writable_head(
     let writable_head_for_create = writable_head.clone();
     let sealed_path = sealed_head.path.clone();
     let sealed_format = sealed_head.format.clone();
+    // imago's file driver issues plain blocking reads, writes and fsyncs from its async
+    // methods, so the create stays on a blocking thread. It needs no reactor or timers.
+    let runtime = tokio::runtime::Handle::current();
     {
         let worker_storage = child_stage.clone();
         tokio::task::spawn_blocking(move || -> MicrosandboxResult<()> {
             let _storage = worker_storage;
 
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
             runtime.block_on(microsandbox_image::checkpoint::create_qcow2_overlay(
                 &writable_head_for_create,
                 virtual_size,
@@ -748,6 +804,77 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_fills_the_entry_a_cached_restore_reuses() {
+        let temp = tempfile::tempdir().unwrap();
+        let closure = temp.path().join("checkpoint");
+        let store = LocalObjectStore::open(&closure).unwrap();
+        let ram = vec![0x5a; 64 * 1024];
+        let memory = MemoryManifest {
+            schema: "microsandbox.memory/1".into(),
+            architecture: std::env::consts::ARCH.into(),
+            guest_page_size: 4096,
+            topology_generation: 1,
+            generation: 1,
+            capture_mode: MemoryCaptureMode::Full,
+            pause_generation: 3,
+            extents: vec![MemoryExtent {
+                start: 0,
+                length: ram.len() as u64,
+                content: MemoryExtentContent::Object(ContentRef {
+                    object: store.put_bytes(&ram).unwrap(),
+                    object_offset: 0,
+                }),
+            }],
+        };
+        let checkpoint = CheckpointManifest {
+            schema: "microsandbox.checkpoint/1".into(),
+            checkpoint_id: "checkpoint_prewarm".into(),
+            capture_intent: CaptureIntent::FullSnapshot,
+            geometry: microsandbox_image::checkpoint::CheckpointGeometry {
+                vcpus: 1,
+                max_vcpus: 1,
+                memory_mib: 128,
+                max_memory_mib: 128,
+            },
+            architecture: std::env::consts::ARCH.into(),
+            pause_generation: 3,
+            execution_state: store.put_bytes(b"execution").unwrap(),
+            memory: store
+                .put_bytes(&memory.to_canonical_bytes().unwrap())
+                .unwrap(),
+            disks: Vec::new(),
+            devices: Vec::new(),
+            resources: Vec::new(),
+            owned_volumes: Vec::new(),
+            requires: Vec::new(),
+        };
+        let checkpoint_bytes = checkpoint.to_canonical_bytes().unwrap();
+        let checkpoint_root = ObjectId::from_bytes(&checkpoint_bytes).unwrap();
+        std::fs::write(closure.join("checkpoint.json"), checkpoint_bytes).unwrap();
+        let cache_root = temp.path().join("cache/memory");
+        let limit = crate::test_support::DEFAULT_FS_STATE_LIMIT;
+
+        assert!(
+            prewarm_closure_memory(&closure, &checkpoint_root, cache_root.clone(), limit).unwrap()
+        );
+        assert!(
+            !prewarm_closure_memory(&closure, &checkpoint_root, cache_root.clone(), limit).unwrap()
+        );
+
+        let opened = CheckpointClosure::open(&closure, Some(&checkpoint_root), limit).unwrap();
+        let cached = checkpoint::MemoryCache::open(&cache_root)
+            .unwrap()
+            .materialize_parallel(opened.memory(), &opened.checkpoint().memory, |_, _| {
+                panic!("a prewarmed cache reread a memory object")
+            })
+            .unwrap();
+        assert!(cached.cache_hit);
+        let mut bytes = vec![0; ram.len()];
+        std::io::Read::read_exact(&mut &cached.file, &mut bytes).unwrap();
+        assert_eq!(bytes, ram);
+    }
+
+    #[test]
     fn checkpoint_layer_paths_preserve_root_layout() {
         let child = Path::new("child");
         assert_eq!(
@@ -851,6 +978,7 @@ mod tests {
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: false,
+            memory_mode: None,
             closure: source.clone(),
             checkpoint_root: checkpoint_root.to_string(),
             checkpoint_id: checkpoint.checkpoint_id,
