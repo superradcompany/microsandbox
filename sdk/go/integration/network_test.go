@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -338,6 +339,55 @@ func TestNetworkSecretViolationActionCreates(t *testing.T) {
 		_ = sb.Stop(stopCtx)
 		_ = sb.Close()
 	})
+}
+
+func TestNetworkAllowSecretPlaceholdersForCreates(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-global-placeholder-" + t.Name()
+
+	sb, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithSecrets(microsandbox.Secret.Env(
+			"GITHUB_TOKEN",
+			"unused-placeholder-value",
+			microsandbox.SecretEnvOptions{Allow: []string{"api.github.com"}},
+		)),
+		microsandbox.WithNetwork(&microsandbox.NetworkConfig{
+			DefaultEgress:              microsandbox.PolicyActionAllow,
+			DefaultIngress:             microsandbox.PolicyActionAllow,
+			AllowSecretPlaceholdersFor: []string{"api.anthropic.com"},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	cfg, err := sb.Config(ctx)
+	if err != nil {
+		t.Fatalf("Config: %v", err)
+	}
+	raw, err := json.Marshal(cfg.Spec.Network)
+	if err != nil {
+		t.Fatalf("marshal network: %v", err)
+	}
+	var network struct {
+		Secrets struct {
+			PassthroughHosts []map[string]string `json:"passthrough_hosts"`
+		} `json:"secrets"`
+	}
+	if err := json.Unmarshal(raw, &network); err != nil {
+		t.Fatalf("decode network: %v", err)
+	}
+	if len(network.Secrets.PassthroughHosts) != 1 ||
+		network.Secrets.PassthroughHosts[0]["exact"] != "api.anthropic.com" {
+		t.Fatalf("persisted passthrough hosts = %v", network.Secrets.PassthroughHosts)
+	}
 }
 
 // TestSecretWithViolationAction exercises the per-secret override.

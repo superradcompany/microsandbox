@@ -1322,6 +1322,13 @@ type NetworkConfig struct {
 	// SecretViolationAction is the sandbox-wide action for blocked placeholders.
 	SecretViolationAction ViolationAction
 
+	// AllowSecretPlaceholdersFor lists hosts that may receive any secret's
+	// unchanged placeholder. Exact hosts, "*.example.com", and "*" are accepted.
+	// A per-secret AllowPlaceholderFor adds to this list. A secret with an
+	// explicit ViolationAction ignores this sandbox-wide default. Nil or empty
+	// leaves the default blocking behavior unchanged.
+	AllowSecretPlaceholdersFor []string
+
 	// TrustHostCAs ships the host's extra CA bundles into the guest.
 	TrustHostCAs *bool
 

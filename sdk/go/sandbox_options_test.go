@@ -826,6 +826,39 @@ func TestFFIWireShape_Secrets(t *testing.T) {
 	}
 }
 
+func TestFFIWireShape_AllowSecretPlaceholdersFor(t *testing.T) {
+	hosts := []string{"api.anthropic.com", "*.anthropic.com", "*"}
+	got := marshalCreateOptions(t,
+		WithImage("alpine"),
+		WithNetwork(&NetworkConfig{AllowSecretPlaceholdersFor: hosts}),
+	)
+	network := mustField(t, got, "network").(map[string]any)
+	values := mustField(t, network, "allow_secret_placeholders_for").([]any)
+	if len(values) != len(hosts) {
+		t.Fatalf("allow_secret_placeholders_for = %v", values)
+	}
+	for i, want := range hosts {
+		if values[i] != want {
+			t.Fatalf("allow_secret_placeholders_for[%d] = %v, want %v", i, values[i], want)
+		}
+	}
+
+	out := buildFFINetwork(&NetworkConfig{AllowSecretPlaceholdersFor: hosts})
+	hosts[0] = "mutated.example.com"
+	if out.AllowSecretPlaceholdersFor[0] != "api.anthropic.com" {
+		t.Fatalf("buildFFINetwork did not copy the slice: %v", out.AllowSecretPlaceholdersFor)
+	}
+
+	empty := marshalCreateOptions(t,
+		WithImage("alpine"),
+		WithNetwork(&NetworkConfig{}),
+	)
+	emptyNetwork := mustField(t, empty, "network").(map[string]any)
+	if _, ok := emptyNetwork["allow_secret_placeholders_for"]; ok {
+		t.Fatal("empty hosts must be omitted from the FFI payload")
+	}
+}
+
 func TestFFIWireShape_NetworkProfile(t *testing.T) {
 	got := marshalCreateOptions(t,
 		WithImage("alpine"),
