@@ -194,6 +194,7 @@ export interface NapiSandboxBuilderSetters {
   thp(policy: "always" | "madvise" | "never"): this;
   logLevel(level: LogLevel): this;
   recordEvents(categories: import("../logs.js").EventCategory[]): this;
+  recordEventFilters(filters: readonly import("../logs.js").EventRecordingSelector[]): this;
   quietLogs(): this;
   detached(enabled: boolean): this;
   ephemeral(enabled: boolean): this;
@@ -307,6 +308,7 @@ export interface NapiRestoreBuilderSetters {
   snapshotBase(base: string): this;
   logLevel(level: LogLevel): this;
   recordEvents(categories: import("../logs.js").EventCategory[]): this;
+  recordEventFilters(filters: readonly import("../logs.js").EventRecordingSelector[]): this;
   user(user: string): this;
   externalMountPolicy(policy: "strict" | "relaxed"): this;
   dangerouslyInheritResources(): this;

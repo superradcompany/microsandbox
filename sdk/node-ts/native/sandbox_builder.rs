@@ -227,6 +227,25 @@ impl JsSandboxBuilder {
         Ok(self)
     }
 
+    /// Set the event filters for this sandbox.
+    #[napi(
+        js_name = "recordEventFilters",
+        ts_args_type = r#"filters: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]"#
+    )]
+    pub fn record_event_filters(&mut self, filters: serde_json::Value) -> Result<&Self> {
+        let filters =
+            serde_json::from_value::<Vec<microsandbox::logs::EventRecordingSelector>>(filters)
+                .map_err(|error| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!("invalid recording filters: {error}"),
+                    )
+                })?;
+        let prev = self.take_inner();
+        self.inner = Some(prev.record_event_filters(filters));
+        Ok(self)
+    }
+
     /// Set the event categories to record.
     #[napi(js_name = "recordEvents")]
     pub fn record_events(&mut self, categories: Vec<String>) -> Result<&Self> {

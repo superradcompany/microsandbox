@@ -15,6 +15,59 @@ const (
 	EventCategoryNetwork EventCategory = "network"
 )
 
+// EventKind identifies the operation that produced a network policy event.
+type EventKind string
+
+const (
+	EventKindDNS        EventKind = "dns"
+	EventKindConnection EventKind = "connection"
+	EventKindSecret     EventKind = "secret"
+)
+
+// EventOutcome identifies the result of a network policy decision.
+type EventOutcome string
+
+const (
+	EventOutcomeAllowed              EventOutcome = "allowed"
+	EventOutcomeDenied               EventOutcome = "denied"
+	EventOutcomeSubstituted          EventOutcome = "substituted"
+	EventOutcomeBlocked              EventOutcome = "blocked"
+	EventOutcomeBlockedAndLogged     EventOutcome = "blocked_and_logged"
+	EventOutcomeBlockedAndTerminated EventOutcome = "blocked_and_terminated"
+	EventOutcomePassthrough          EventOutcome = "passthrough"
+)
+
+// EventRecordingFilter selects events to record. A nil slice uses the field's
+// default. An empty slice matches nothing. An empty Kind includes all kinds.
+type EventRecordingFilter struct {
+	Category   EventCategory
+	Kind       EventKind
+	Outcomes   []EventOutcome
+	Directions []PolicyDirection
+}
+
+func eventFiltersToFFI(filters []EventRecordingFilter) []ffi.EventRecordingFilter {
+	options := make([]ffi.EventRecordingFilter, len(filters))
+	for i, filter := range filters {
+		options[i] = ffi.EventRecordingFilter{Category: string(filter.Category), Kind: string(filter.Kind)}
+		if filter.Outcomes != nil {
+			choices := make([]string, len(filter.Outcomes))
+			for index, outcome := range filter.Outcomes {
+				choices[index] = string(outcome)
+			}
+			options[i].Outcomes = &choices
+		}
+		if filter.Directions != nil {
+			choices := make([]string, len(filter.Directions))
+			for index, direction := range filter.Directions {
+				choices[index] = string(direction)
+			}
+			options[i].Directions = &choices
+		}
+	}
+	return options
+}
+
 func eventCategoryNames(categories []EventCategory) []string {
 	names := make([]string, len(categories))
 	for i, category := range categories {

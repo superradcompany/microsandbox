@@ -1333,6 +1333,9 @@ char * provider_call_msb_sandbox_log_stream(msb_library *library, uint64_t cance
 	return library->ptr_msb_sandbox_log_stream ? library->ptr_msb_sandbox_log_stream(cancel_id, handle, opts_json, buf, buf_len) : NULL;
 }
 char * call_msb_sandbox_log_stream(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_sandbox_log_stream(&default_library, cancel_id, handle, opts_json, buf, buf_len); }
+bool provider_has_event_recording_filters(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_event_recording_filters") != NULL;
+}
 bool provider_has_event_stream(msb_library *library) { return library->ptr_msb_sandbox_event_stream != NULL; }
 char * provider_call_msb_sandbox_event_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_event_stream(cancel_id, handle, opts_json, buf, buf_len);
@@ -2184,6 +2187,14 @@ type SandboxPage struct {
 	NextCursor *string    `json:"next_cursor"`
 }
 
+// EventRecordingFilter is the native JSON representation of a recording selector.
+type EventRecordingFilter struct {
+	Category   string    `json:"category"`
+	Kind       string    `json:"kind,omitempty"`
+	Outcomes   *[]string `json:"outcomes,omitempty"`
+	Directions *[]string `json:"directions,omitempty"`
+}
+
 // CreateOptions matches the JSON payload shape expected by msb_sandbox_create.
 // Zero-valued scalar fields are omitted; pointer fields preserve explicit zero.
 // The Rust side applies defaults when optional fields are absent.
@@ -2245,6 +2256,8 @@ type CreateOptions struct {
 	Secrets         []SecretOptions       `json:"secrets,omitempty"`
 	Patches         []PatchOptions        `json:"patches,omitempty"`
 	Volumes         map[string]MountSpec  `json:"volumes,omitempty"`
+
+	RecordEventFilters *[]EventRecordingFilter `json:"record_event_filters,omitempty"`
 }
 
 // InitOptions describes a guest PID-1 init handoff.
@@ -5857,9 +5870,25 @@ func (library *Library) RequireSandboxRlimits() error {
 	return library.requireSandboxRlimits()
 }
 
+// RequireEventRecordingFilters refuses requested filters on an older native library.
+func (library *Library) RequireEventRecordingFilters() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_event_recording_filters(library.table)) {
+		return &Error{Kind: KindUnsupportedOperation, Message: "event recording filters require a newer native SDK library"}
+	}
+	return nil
+}
+
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.RecordEventFilters != nil {
+		if err := library.RequireEventRecordingFilters(); err != nil {
+			return nil, err
+		}
 	}
 	if opts.RecordEvents != nil && !bool(C.provider_has_event_stream(library.table)) {
 		return nil, &Error{Kind: KindUnsupportedOperation, Message: "recording events requires a newer native SDK library"}

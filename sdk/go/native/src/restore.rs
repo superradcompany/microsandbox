@@ -57,6 +57,7 @@ pub(super) struct RestoreOptions {
     user: Option<String>,
     log_level: Option<String>,
     record_events: Option<Vec<microsandbox::logs::EventCategory>>,
+    record_event_filters: Option<Vec<microsandbox::logs::EventRecordingSelector>>,
     external_mount_policy: Option<ExternalMountRestorePolicy>,
     #[serde(default)]
     dangerously_inherit_resources: bool,
@@ -231,6 +232,14 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     }
     if let Some(level) = &opts.log_level {
         builder = builder.log_level(parse_log_level(level)?);
+    }
+    if opts.record_events.is_some() && opts.record_event_filters.is_some() {
+        return Err(FfiError::invalid_argument(
+            "record_events and record_event_filters are mutually exclusive",
+        ));
+    }
+    if let Some(filters) = &opts.record_event_filters {
+        builder = builder.record_event_filters(filters.iter().cloned());
     }
     if let Some(categories) = &opts.record_events {
         builder = builder.record_events(categories.iter().copied());

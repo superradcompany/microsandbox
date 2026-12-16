@@ -968,6 +968,8 @@ export declare class RestoreBuilder {
   externalMountPolicy(policy: 'strict' | 'relaxed'): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */
   logLevel(level: string): this
+  /** Set the event filters for this sandbox. */
+  recordEventFilters(filters: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]): this
   /** Set the event categories to record. */
   recordEvents(categories: Array<string>): this
   /** Default running user. */
@@ -1460,6 +1462,8 @@ export declare class SandboxBuilder {
   nestedVirt(enabled: boolean): this
   /** Guest transparent huge-page policy selected at boot. */
   thp(policy: 'always' | 'madvise' | 'never'): this
+  /** Set the event filters for this sandbox. */
+  recordEventFilters(filters: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */
   logLevel(level: string): this
   /** Set the event categories to record. */

@@ -257,6 +257,9 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 	if o.recordEvents != nil {
 		ffiOpts.RecordEvents = &o.recordEvents
 	}
+	if o.recordEventFilters != nil {
+		ffiOpts.RecordEventFilters = &o.recordEventFilters
+	}
 	if o.Entrypoint != nil {
 		entrypoint := append([]string{}, o.Entrypoint...)
 		ffiOpts.Entrypoint = &entrypoint

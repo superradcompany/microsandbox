@@ -37,7 +37,7 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
     omit("event recording requires Linux or macOS") if Gem.win_platform?
     sandbox = create_sandbox(
       "events",
-      record_events: [:network],
+      record_event_filters: [{ category: :network, kind: :dns, outcomes: [:denied] }],
       network: { allowed_hosts: ["example.com"], allowed_ports: [443] }
     )
     host = "denied.example.invalid"

@@ -1104,6 +1104,11 @@ bool msb_supports_exec_rlimits(void);
 bool msb_supports_sandbox_rlimits(void);
 
 /**
+ * Capability marker for explicit event recording filters in the Go bindings.
+ */
+bool msb_supports_event_recording_filters(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);

@@ -260,7 +260,9 @@ async def check_network_rules(default):
     print(f"PASS default {default.value} with explicit rules: DNS, TCP/UDP egress and TCP ingress")
 
 
-async def check_secret(case, *, permitted=False, passthrough=False, violation=None, record_events=None):
+async def check_secret(
+    case, *, permitted=False, passthrough=False, violation=None, record_events=None, record_event_filters=None
+):
     secret = Secret.env(
         TOKEN_NAME,
         value=DUMMY_TOKEN,
@@ -276,6 +278,7 @@ async def check_secret(case, *, permitted=False, passthrough=False, violation=No
     async with sandbox(
         f"secret-{case}",
         record_events=record_events,
+        record_event_filters=record_event_filters,
         network=Network(policy=policy),
         secrets=[secret],
         secret_violation_action=violation,
@@ -607,7 +610,14 @@ async def main():
     for default in (Action.ALLOW, Action.DENY):
         await check_network_rules(default)
 
-    await check_secret("allowed", permitted=True)
+    await check_secret(
+        "allowed",
+        permitted=True,
+        record_event_filters=[
+            {"category": "network", "kind": "dns"},
+            {"category": "network", "kind": "secret", "outcomes": ["substituted"]},
+        ],
+    )
     await check_secret("passthrough", passthrough=True, violation=ViolationAction.BLOCK_AND_LOG)
     for action in ViolationAction:
         await check_secret(action.value, violation=action)

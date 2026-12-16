@@ -1723,6 +1723,20 @@ func WithRestoreRecordEvents(categories ...EventCategory) RestoreOption
 
 Use `EventCategoryNetwork` to record network policy denials. Omit the option to inherit the local defaults. Call either option without arguments to opt out of user defaults. Managed settings take precedence. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/logs#network-policy-events)
 
+#### <span className="msb-recv"></span><span className="msb-hn">WithRecordEventFilters()</span>
+
+```go
+func WithRecordEventFilters(filters ...EventRecordingFilter) SandboxOption
+func WithRestoreRecordEventFilters(filters ...EventRecordingFilter) RestoreOption
+```
+
+Each filter selects a category, an optional kind, outcomes, and directions.
+Use `EventCategoryNetwork` with `EventKindSecret` and
+`[]EventOutcome{EventOutcomeSubstituted}` to record secret substitutions.
+Call either option without filters to disable recording. The last recording
+option wins before managed overrides apply.
+[Network policy events](/sandboxes/logs#network-policy-events)
+
 #### <span className="msb-recv"></span><span className="msb-hn">WithLogLevel()</span>
 
 ```go

@@ -17,6 +17,7 @@ from microsandbox.types import (
     DeploymentProfile,
     DiskCompactionResult,
     DiskImageFormat,
+    EventRecordingSelector,
     ExecEventType,
     ExecOptions,
     FsEntryKind,
@@ -33,6 +34,7 @@ from microsandbox.types import (
     MountConfig,
     NamedVolumeMode,
     Network,
+    NetworkEventOutcome,
     NetworkPolicy,
     OutboundProxy,
     PatchConfig,
@@ -199,6 +201,7 @@ class Sandbox:
         user: str | None = None,
         log_level: LogLevel | None = None,
         record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         volumes: Mapping[str, MountConfig] | None = None,
         captured_volumes: Sequence[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
@@ -245,6 +248,7 @@ class Sandbox:
         user: str | None = None,
         log_level: LogLevel | None = None,
         record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         volumes: Mapping[str, MountConfig] | None = None,
         captured_volumes: Sequence[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
@@ -288,6 +292,7 @@ class Sandbox:
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
         record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -335,6 +340,7 @@ class Sandbox:
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
         record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -404,6 +410,7 @@ class Sandbox:
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
         record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: builtins.list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -902,15 +909,7 @@ class SandboxEvent:
     version: int
     category: Literal["network"]
     kind: Literal["dns", "connection", "secret"]
-    outcome: Literal[
-        "allowed",
-        "denied",
-        "substituted",
-        "blocked",
-        "blocked_and_logged",
-        "blocked_and_terminated",
-        "passthrough",
-    ]
+    outcome: NetworkEventOutcome
     sandbox: str
     run_id: int | None
     details: NetworkEventDetails
@@ -1306,9 +1305,21 @@ class ExternalMountWarning:
     def stale_inodes(self) -> list[int]: ...
 
 class Snapshot:
-    async def spawn_sandbox(self, *, name: str | None = None, **kwargs: Any) -> Sandbox: ...
+    async def spawn_sandbox(
+        self,
+        *,
+        name: str | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        **kwargs: Any,
+    ) -> Sandbox: ...
     async def spawn_sandbox_with_progress(
-        self, *, name: str | None = None, **kwargs: Any
+        self,
+        *,
+        name: str | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        **kwargs: Any,
     ) -> PullSession: ...
     async def save(
         self,
@@ -1609,9 +1620,21 @@ class SnapshotGroup:
         set_head: bool = False,
         maximum_disk_bytes: int | None = None,
     ) -> SnapshotImportResult: ...
-    async def spawn_sandbox(self, *, name: str | None = None, **kwargs: Any) -> Sandbox: ...
+    async def spawn_sandbox(
+        self,
+        *,
+        name: str | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        **kwargs: Any,
+    ) -> Sandbox: ...
     async def spawn_sandbox_with_progress(
-        self, *, name: str | None = None, **kwargs: Any
+        self,
+        *,
+        name: str | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        **kwargs: Any,
     ) -> PullSession: ...
     """Named checkpoint history; a cleared head does not remove its members."""
     @staticmethod
@@ -1746,6 +1769,7 @@ class Sandboxes:
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
         record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: builtins.list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -1795,6 +1819,7 @@ class Sandboxes:
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
         record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -1842,6 +1867,7 @@ class Sandboxes:
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
         record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,

@@ -1120,6 +1120,7 @@ struct SandboxCreateOpts {
     /// Sandbox log level: trace/debug/info/warn/error.
     log_level: Option<String>,
     record_events: Option<Vec<microsandbox::logs::EventCategory>>,
+    record_event_filters: Option<Vec<microsandbox::logs::EventRecordingSelector>>,
     #[serde(default)]
     quiet_logs: bool,
     /// Named scripts that can be invoked via the agent.
@@ -2515,6 +2516,11 @@ pub unsafe extern "C" fn msb_sandbox_create(
         let opts_raw = unsafe { cstr(opts_json) }?;
         let mut opts: SandboxCreateOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid opts JSON: {e}")))?;
+        if opts.record_events.is_some() && opts.record_event_filters.is_some() {
+            return Err(FfiError::invalid_argument(
+                "record_events and record_event_filters are mutually exclusive",
+            ));
+        }
         let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
 
         let context = match opts.context_handle {
@@ -2647,6 +2653,9 @@ pub unsafe extern "C" fn msb_sandbox_create(
             }
             if let Some(categories) = opts.record_events {
                 builder = builder.record_events(categories);
+            }
+            if let Some(filters) = opts.record_event_filters {
+                builder = builder.record_event_filters(filters);
             }
             if opts.quiet_logs {
                 builder = builder.quiet_logs();

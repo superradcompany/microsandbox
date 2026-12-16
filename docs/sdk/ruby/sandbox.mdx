@@ -1352,6 +1352,17 @@ builder.record_events([:network]) # => SandboxBuilder
 
 Use `[:network]` to record network policy denials. `Sandbox.create` and snapshot `spawn_sandbox` also accept `record_events:`. Omit the setting to inherit local defaults, or pass `[]` to opt out of user defaults. Managed settings take precedence. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/logs#network-policy-events)
 
+#### <span className="msb-recv">builder.</span><span className="msb-hn">record_event_filters()</span>
+
+```ruby
+builder.record_event_filters([{category: :network, kind: :secret, outcomes: [:substituted]}])
+```
+
+Set recording filters for this sandbox. `Sandbox.create` and snapshot
+`spawn_sandbox` accept the same list as `record_event_filters:`. Pass an empty
+list to disable recording. Supply one recording keyword per call.
+[Network policy events](/sandboxes/logs#network-policy-events)
+
 #### <span className="msb-recv">builder.</span><span className="msb-hn">quiet_logs()</span>
 
 ```ruby

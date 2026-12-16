@@ -76,7 +76,13 @@ For local sandboxes, `record_events: Sequence[Literal["network"]] | None`
 records network policy denials when set to `["network"]`. Omit it to inherit local defaults or pass
 `[]` to opt out of user defaults. Managed settings take precedence. Snapshot
 `spawn_sandbox` accepts the same keyword. Set `sandbox_defaults.events.record`
-in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/logs#network-policy-events)
+in `config.json` to inherit explicit recording filters.
+
+Pass `record_event_filters: Sequence[EventRecordingSelector]` to configure one
+sandbox at creation or when calling `spawn_sandbox`. Each entry is `"network"`
+or a `NetworkEventFilter` mapping. Use an empty list to disable recording.
+Supply either `record_events` or `record_event_filters` in one call.
+[Network policy events](/sandboxes/logs#network-policy-events)
 
 <Accordion title="Example">
 

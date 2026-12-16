@@ -598,6 +598,12 @@ replay with their original `denied` outcome and action in `reason`. Earlier
 pre-release PR readers do not recognize the new outcome values. No released
 SDK or runtime exposed this event contract.
 
+Programmatic filters use the same selector schema in the language SDKs. The Go
+SDK sends the optional `record_event_filters` native JSON field only when
+requested and checks the native library for `msb_supports_event_recording_filters`
+before create or restore dispatch. Existing category-only calls retain the
+original `record_events` field and capability check.
+
 Network policy records use one dedicated tracing target and versioned JSON
 messages in the existing host runtime log. The generic log line and its
 rotation remain compatible with older readers. New runtimes also write a

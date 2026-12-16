@@ -53,6 +53,8 @@ type RestoreOptions struct {
 	TCPAcceptQueueSize          *uint32               `json:"tcp_accept_queue_size,omitempty"`
 	MaxInboundTCPConnections    *uint                 `json:"max_inbound_tcp_connections,omitempty"`
 	Vsock                       []VsockRouteOptions   `json:"vsock,omitempty"`
+
+	RecordEventFilters *[]EventRecordingFilter `json:"record_event_filters,omitempty"`
 }
 
 // CheckRestoreGuestClock requires acknowledgement only for explicit selection. Older native
@@ -97,6 +99,14 @@ func CheckRestoreBootOptions(ctx context.Context, options RestoreOptions) error 
 }
 
 func (library *Library) CheckRestoreBootOptions(ctx context.Context, options RestoreOptions) error {
+	if options.RecordEventFilters != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := library.RequireEventRecordingFilters(); err != nil {
+			return err
+		}
+	}
 	var requested []string
 	if options.PullPolicy != "" {
 		requested = append(requested, "pull_policy")

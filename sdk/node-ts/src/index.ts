@@ -167,7 +167,7 @@ export type {
 
 // Logs
 export { LogEntry, LogStream, EventStream } from "./logs.js";
-export type { EventCategory, SandboxEvent, EventStreamOptions } from "./logs.js";
+export type { EventCategory, EventRecordingSelector, NetworkEventFilter, SandboxEvent, EventStreamOptions } from "./logs.js";
 export type {
   LogReadOptions,
   LogReadSource,

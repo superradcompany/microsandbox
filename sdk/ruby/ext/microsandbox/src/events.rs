@@ -7,7 +7,9 @@ use magnus::{
     Error, RArray, RClass, RHash, RModule, Ruby, Value, method, prelude::*, scan_args::scan_args,
     typed_data,
 };
-use microsandbox_core::logs::{EventCategory, EventStream, EventStreamOptions, EventStreamStart};
+use microsandbox_core::logs::{
+    EventCategory, EventRecordingSelector, EventStream, EventStreamOptions, EventStreamStart,
+};
 use tokio::sync::{Mutex, watch};
 
 use super::{
@@ -30,6 +32,15 @@ struct RubyEventStream {
 //--------------------------------------------------------------------------------------------------
 
 impl RubySandboxBuilder {
+    fn record_event_filters(
+        ruby: &Ruby,
+        this: typed_data::Obj<Self>,
+        filters: RArray,
+    ) -> Result<(), Error> {
+        let filters = parse_filters(ruby, filters)?;
+        put_builder(&this, |builder| builder.record_event_filters(filters))
+    }
+
     fn record_events(
         ruby: &Ruby,
         this: typed_data::Obj<Self>,
@@ -130,7 +141,39 @@ impl RubyEventStream {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-pub(super) fn categories_option(
+pub(super) fn recording_option(
+    ruby: &Ruby,
+    options: RHash,
+) -> Result<Option<Vec<EventRecordingSelector>>, Error> {
+    let categories = keyword::<RArray>(options, "record_events")?;
+    let filters = keyword::<RArray>(options, "record_event_filters")?;
+    match (categories, filters) {
+        (Some(_), Some(_)) => Err(argument_error(
+            ruby,
+            "record_events and record_event_filters are mutually exclusive",
+        )),
+        (Some(categories), None) => parse_categories(ruby, categories).map(|values| {
+            Some(
+                values
+                    .into_iter()
+                    .map(EventRecordingSelector::Category)
+                    .collect(),
+            )
+        }),
+        (None, Some(filters)) => parse_filters(ruby, filters).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_filters(ruby: &Ruby, filters: RArray) -> Result<Vec<EventRecordingSelector>, Error> {
+    ruby.require("json")?;
+    let json: RModule = ruby.class_object().const_get("JSON")?;
+    let payload: String = json.funcall("generate", (filters,))?;
+    serde_json::from_str(&payload)
+        .map_err(|error| argument_error(ruby, format!("invalid recording filters: {error}")))
+}
+
+fn categories_option(
     ruby: &Ruby,
     options: RHash,
     key: &str,
@@ -161,6 +204,10 @@ pub(super) fn register(
     builder.define_method(
         "record_events!",
         method!(RubySandboxBuilder::record_events, 1),
+    )?;
+    builder.define_method(
+        "record_event_filters!",
+        method!(RubySandboxBuilder::record_event_filters, 1),
     )?;
     let stream = module.define_class("EventStream", ruby.class_object())?;
     stream.define_method("_next_json", method!(RubyEventStream::next_json, 0))?;

@@ -186,6 +186,16 @@ export type SandboxEvent = import("../native/index.js").SandboxEvent;
 /** Category of sandbox events to record or read. */
 export type EventCategory = "network";
 
+/** Filter for recording network policy events. */
+export interface NetworkEventFilter {
+  category: "network";
+  kind?: "dns" | "connection" | "secret";
+  outcomes?: readonly SandboxEvent["outcome"][];
+  directions?: readonly ("ingress" | "egress" | "any")[];
+}
+
+export type EventRecordingSelector = EventCategory | NetworkEventFilter;
+
 /** Options for streaming events from a local sandbox. */
 export type EventStreamOptions = Omit<LogStreamOptions, "sources"> & {
   /** Include these categories. An empty list includes all recorded categories. */
