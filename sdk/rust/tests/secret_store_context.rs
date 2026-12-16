@@ -38,7 +38,7 @@ fn local_context_user_secret_round_trips_against_temp_home() {
         .build()
         .unwrap();
 
-    let before = local.secret_store_status().unwrap();
+    let before = local.host_secret_store_status().unwrap();
     assert_eq!(before.mode, SecretStoreMode::File);
     assert_eq!(before.source, SecretStoreSource::Env);
     assert_eq!(
@@ -47,7 +47,7 @@ fn local_context_user_secret_round_trips_against_temp_home() {
     );
 
     local.set_secret("team/api-key", "value-a").unwrap();
-    assert_eq!(local.secret_store_status().unwrap(), before);
+    assert_eq!(local.host_secret_store_status().unwrap(), before);
     local.remove_secret("team/api-key").unwrap();
     local.remove_secret("team/api-key").unwrap();
 }

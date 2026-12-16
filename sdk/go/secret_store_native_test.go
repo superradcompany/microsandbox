@@ -16,8 +16,8 @@ import (
 )
 
 // Opt in with MSB_SECRET_STORE_NATIVE_LIBRARY pointing at a freshly built native
-// library. Each run gets a private home and fresh process, so the file store and
-// ambient configuration cannot reach user data.
+// library. Each run gets a private home and fresh process. Writes require the
+// captured store to use the expected temporary file directory.
 func TestHostSecretStoreNative(t *testing.T) {
 	library := os.Getenv("MSB_SECRET_STORE_NATIVE_LIBRARY")
 	if library == "" {
@@ -50,12 +50,14 @@ func TestHostSecretStoreNative(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := os.Getenv("MSB_HOME")
+	ambientStore, err := SecretLocal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireTempFileStore(t, ambientStore, home)
 
 	t.Run("status and lifecycle", func(t *testing.T) {
-		store, err := SecretLocal()
-		if err != nil {
-			t.Fatal(err)
-		}
+		store := ambientStore
 		status, err := store.Status()
 		if err != nil {
 			t.Fatal(err)
@@ -107,8 +109,11 @@ func TestHostSecretStoreNative(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		store := context.Secrets()
+		requireTempFileStore(t, store, leakHome)
+
 		const sentinel = "synthetic-sentinel-value"
-		err = context.Secrets().Set("team/leak", sentinel)
+		err = store.Set("team/leak", sentinel)
 		if err == nil {
 			t.Fatal("file store accepted an entry without its base directory")
 		}
@@ -140,10 +145,10 @@ func TestHostSecretStoreNative(t *testing.T) {
 				return remote.inner.VerifySecretReference(ctx, "team/api-key")
 			}},
 			{"set", func() error {
-				return remote.inner.SetSecret(ctx, "team/api-key", "value")
+				return remote.inner.SetSecret("team/api-key", "value")
 			}},
 			{"remove", func() error {
-				return remote.inner.RemoveSecret(ctx, "team/api-key")
+				return remote.inner.RemoveSecret("team/api-key")
 			}},
 		}
 		for _, call := range calls {
@@ -166,10 +171,14 @@ func TestHostSecretStoreNative(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := contextA.Secrets().Set("team/api-key", "value-a"); err != nil {
+		storeA, storeB := contextA.Secrets(), contextB.Secrets()
+		requireTempFileStore(t, storeA, home)
+		requireTempFileStore(t, storeB, homeB)
+
+		if err := storeA.Set("team/api-key", "value-a"); err != nil {
 			t.Fatal(err)
 		}
-		if err := contextB.Secrets().Set("team/api-key", "value-b"); err != nil {
+		if err := storeB.Set("team/api-key", "value-b"); err != nil {
 			t.Fatal(err)
 		}
 		for _, entry := range []struct {
@@ -192,7 +201,10 @@ func TestHostSecretStoreNative(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := context.Secrets().Set("team/nul", "a\x00b"); err != nil {
+		store := context.Secrets()
+		requireTempFileStore(t, store, nulHome)
+
+		if err := store.Set("team/nul", "a\x00b"); err != nil {
 			t.Fatal(err)
 		}
 		values := readUserSecretFiles(t, nulHome)
@@ -239,6 +251,18 @@ func TestHostSecretStoreNative(t *testing.T) {
 			t.Fatalf("unexpected config-file status: %+v", status)
 		}
 	})
+}
+
+func requireTempFileStore(t *testing.T, store *HostSecretStore, home string) {
+	t.Helper()
+
+	status, err := store.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Mode != SecretStoreModeFile || status.FileDir != filepath.Join(home, "secrets") {
+		t.Fatalf("expected a file store in %s, got %+v", home, status)
+	}
 }
 
 func readUserSecretFiles(t *testing.T, home string) [][]byte {

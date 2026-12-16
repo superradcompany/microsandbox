@@ -137,9 +137,9 @@ func TestHostSecretStoreRefusesOlderNativeLibrary(t *testing.T) {
 	requireOlderSurfaceLibrary(t)
 	ctx := context.Background()
 	contextHandle := &Context{}
-	expectUnsupported(t, contextHandle.SetSecret(ctx, "team/api-key", "value"))
+	expectUnsupported(t, contextHandle.SetSecret("team/api-key", "value"))
 	expectUnsupported(t, contextHandle.VerifySecretReference(ctx, "team/api-key"))
-	expectUnsupported(t, contextHandle.RemoveSecret(ctx, "team/api-key"))
+	expectUnsupported(t, contextHandle.RemoveSecret("team/api-key"))
 	_, err := contextHandle.SecretStoreStatus(ctx)
 	expectUnsupported(t, err)
 }

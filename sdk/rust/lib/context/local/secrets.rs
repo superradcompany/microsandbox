@@ -7,7 +7,7 @@ use crate::{
     MicrosandboxError, MicrosandboxResult,
     secret_store::{
         LocalManagedSecrets, SecretMigrationOptions, SecretMigrationReport, SecretStore,
-        SecretStoreStatus, backend::SecretNamespace,
+        SecretStoreMode, SecretStoreStatus, backend::SecretNamespace,
     },
 };
 
@@ -16,16 +16,28 @@ use crate::{
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
-    /// Inspect the active host secret-store backend and where its selection came from.
+    /// Inspect the active secret store used by sandbox operations.
+    ///
+    /// Reads the current `MSB_SECRET_STORE` override.
     pub fn secret_store_status(&self) -> MicrosandboxResult<SecretStoreStatus> {
         self.config_sources().secret_store_status()
+    }
+
+    /// Inspect the host secret store used by [`Self::set_secret`] and [`Self::remove_secret`].
+    ///
+    /// The context captures this selection at construction.
+    pub fn host_secret_store_status(&self) -> MicrosandboxResult<&SecretStoreStatus> {
+        self.inner
+            .host_secret_store_status
+            .as_ref()
+            .map_err(|message| MicrosandboxError::InvalidConfig(message.clone()))
     }
 
     /// Store or replace a user-owned secret in this context's host store.
     pub fn set_secret(&self, reference: &str, value: &str) -> MicrosandboxResult<()> {
         SecretStore::verify_user_entry(reference, value)?;
 
-        self.secret_store()?
+        self.host_secret_store()?
             .set(SecretNamespace::User, reference, value.as_bytes())
             .map_err(MicrosandboxError::Custom)
     }
@@ -36,7 +48,7 @@ impl LocalContext {
     pub fn remove_secret(&self, reference: &str) -> MicrosandboxResult<()> {
         SecretStore::verify_user_reference(reference)?;
 
-        self.secret_store()?
+        self.host_secret_store()?
             .remove(SecretNamespace::User, reference)
             .map_err(MicrosandboxError::Custom)
     }
@@ -44,10 +56,7 @@ impl LocalContext {
     /// Configured host secret store scoped to `<home>/secrets/`.
     pub(crate) fn secret_store(&self) -> MicrosandboxResult<SecretStore> {
         let status = self.secret_store_status()?;
-        SecretStore::for_mode_with_secrets_dir(
-            status.mode,
-            self.config().home().join(SECRETS_SUBDIR),
-        )
+        self.secret_store_for_mode(status.mode)
     }
 
     /// Coordinator for SDK-managed sandbox secrets bound to this local context.
@@ -74,6 +83,15 @@ impl LocalContext {
 
         snapshot::catalog_uuid(pools.write()).await
     }
+
+    fn host_secret_store(&self) -> MicrosandboxResult<SecretStore> {
+        let status = self.host_secret_store_status()?;
+        self.secret_store_for_mode(status.mode)
+    }
+
+    fn secret_store_for_mode(&self, mode: SecretStoreMode) -> MicrosandboxResult<SecretStore> {
+        SecretStore::for_mode_with_secrets_dir(mode, self.config().home().join(SECRETS_SUBDIR))
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -85,7 +103,10 @@ mod tests {
     use std::env;
 
     use super::LocalContext;
-    use crate::secret_store::{SecretStoreMode, SecretStoreSource, backend::SecretNamespace};
+    use crate::{
+        MicrosandboxError,
+        secret_store::{SecretStoreMode, SecretStoreSource, backend::SecretNamespace},
+    };
 
     fn isolated_context(home: &std::path::Path) -> LocalContext {
         LocalContext::builder()
@@ -186,19 +207,23 @@ mod tests {
             .unwrap();
 
         context.set_secret("team/api-key", "value").unwrap();
-        // A later environment change must not retarget the bound store: a
-        // removal would otherwise report success against another backend.
+        // An invalid override exercises live resolution without letting a
+        // regression send the removal to the OS keyring.
         // SAFETY: environment-dependent SDK tests hold the shared lock.
-        unsafe { env::set_var("MSB_SECRET_STORE", "keyring") };
+        unsafe { env::set_var("MSB_SECRET_STORE", "invalid-test-mode") };
 
-        let status = context.secret_store_status().unwrap();
+        let status = context.host_secret_store_status().unwrap();
         assert_eq!(status.mode, SecretStoreMode::File);
         assert_eq!(status.source, SecretStoreSource::Env);
+        assert!(matches!(
+            context.secret_store_status(),
+            Err(MicrosandboxError::InvalidConfig(_))
+        ));
 
         context.remove_secret("team/api-key").unwrap();
         assert!(
             context
-                .secret_store()
+                .host_secret_store()
                 .unwrap()
                 .get(SecretNamespace::User, "team/api-key")
                 .unwrap()

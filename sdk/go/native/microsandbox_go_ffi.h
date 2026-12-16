@@ -1303,6 +1303,7 @@ char *msb_secret_store_verify(uint64_t cancel_id,
 
 /**
  * Store or replace a user-owned secret in the bound context's host store.
+ * Cancellation is honored before the mutation starts. Once started, the call returns its outcome.
  */
 char *msb_secret_store_set(uint64_t cancel_id,
                            Handle context_handle,
@@ -1314,6 +1315,7 @@ char *msb_secret_store_set(uint64_t cancel_id,
 
 /**
  * Remove a user-owned secret from the bound context's host store.
+ * Cancellation is honored before the mutation starts. Once started, the call returns its outcome.
  */
 char *msb_secret_store_remove(uint64_t cancel_id,
                               Handle context_handle,

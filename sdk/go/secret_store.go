@@ -89,7 +89,7 @@ func (s *HostSecretStore) Set(reference, value string) error {
 	if err != nil {
 		return err
 	}
-	return wrapFFI(native.SetSecret(context.Background(), reference, value))
+	return wrapFFI(native.SetSecret(reference, value))
 }
 
 // Remove removes a user-owned secret. Removing a missing reference succeeds.
@@ -98,7 +98,7 @@ func (s *HostSecretStore) Remove(reference string) error {
 	if err != nil {
 		return err
 	}
-	return wrapFFI(native.RemoveSecret(context.Background(), reference))
+	return wrapFFI(native.RemoveSecret(reference))
 }
 
 // bound returns the native context or a typed error when this store is nil or

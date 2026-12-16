@@ -131,7 +131,7 @@ func (c *Context) VerifySecretReference(ctx context.Context, reference string) e
 // SetSecret stores or replaces a user-owned secret in the bound context's host
 // store. The value crosses the boundary with an explicit length so embedded NUL
 // bytes are preserved.
-func (c *Context) SetSecret(ctx context.Context, reference, value string) error {
+func (c *Context) SetSecret(reference, value string) error {
 	if err := validateSecretEntry(reference, value); err != nil {
 		return err
 	}
@@ -146,7 +146,7 @@ func (c *Context) SetSecret(ctx context.Context, reference, value string) error 
 	defer C.free(unsafe.Pointer(cReference))
 	cValue := C.CBytes([]byte(value))
 	defer C.free(cValue)
-	_, err := library.call(ctx, func(id C.uint64_t, buf *C.uint8_t, size C.size_t) *C.char {
+	_, err := library.call(context.Background(), func(id C.uint64_t, buf *C.uint8_t, size C.size_t) *C.char {
 		return C.provider_call_msb_secret_store_set(
 			library.table, id, C.uint64_t(c.handle), cReference, (*C.uint8_t)(cValue), C.size_t(len(value)), buf, size,
 		)
@@ -157,7 +157,7 @@ func (c *Context) SetSecret(ctx context.Context, reference, value string) error 
 
 // RemoveSecret removes a user-owned secret from the bound context's host store.
 // Removing a missing reference succeeds.
-func (c *Context) RemoveSecret(ctx context.Context, reference string) error {
+func (c *Context) RemoveSecret(reference string) error {
 	if err := validateSecretReference(reference); err != nil {
 		return err
 	}
@@ -170,7 +170,7 @@ func (c *Context) RemoveSecret(ctx context.Context, reference string) error {
 	}
 	cReference := C.CString(reference)
 	defer C.free(unsafe.Pointer(cReference))
-	_, err := library.call(ctx, func(id C.uint64_t, buf *C.uint8_t, size C.size_t) *C.char {
+	_, err := library.call(context.Background(), func(id C.uint64_t, buf *C.uint8_t, size C.size_t) *C.char {
 		return C.provider_call_msb_secret_store_remove(library.table, id, C.uint64_t(c.handle), cReference, buf, size)
 	})
 	runtime.KeepAlive(c)
