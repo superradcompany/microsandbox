@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>Get started · microsandbox docs</title>
+    <link rel="icon" href="assets/mark.svg" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <a class="skip" href="#content">Skip to content</a>
+    <header id="mast"></header>
+    <main id="content" tabindex="-1"></main>
+    <dialog id="finder" aria-labelledby="find-label">
+      <form method="dialog">
+        <label id="find-label" for="query">Search these guides</label>
+        <button class="close" aria-label="Close search">Esc</button>
+        <input id="query" autocomplete="off" placeholder="Try “no KVM”, “Cloud” or “snapshots”" />
+      </form>
+      <div id="results"></div>
+    </dialog>
+    <div id="status" role="status" class="skip"></div>
+    <script src="art.js"></script>
+    <script src="guides.js"></script>
+    <script src="tour.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
