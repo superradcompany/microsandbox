@@ -76,6 +76,8 @@ sandbox = Microsandbox::Sandbox.create(
 
 Pass `secret_defaults:` to `Microsandbox::Sandbox.create` to configure sandbox-wide passthrough hosts and the blocking action.
 
+<Accordion title="Example">
+
 ```ruby
 Microsandbox::Sandbox.create(
   "worker",
@@ -86,6 +88,8 @@ Microsandbox::Sandbox.create(
   }
 )
 ```
+
+</Accordion>
 
 `violation_action` accepts `:block`, `:block_and_log`, and `:block_and_terminate`. The default is `:block_and_log`. Hosts in the `allow_secret_placeholders_for:` creation option are added to the grouped list. Keep using `allowed_host` on each secret to choose where its real value can be sent.
 
