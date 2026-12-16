@@ -3653,7 +3653,8 @@ mod tests {
             assert_ne!(copied.ino(), captured.ino());
             assert_eq!(copied.permissions().mode() & 0o777, 0o600);
         }
-        std::fs::remove_file(source_disk).unwrap();
+        // The capture moved the chain to its archive names, so the base is no longer disk.raw.
+        std::fs::remove_file(&chain.layers[0].path).unwrap();
         assert!(
             capture_stopped_owned_volumes(&sandbox, &temp.path().join("missing"), &mounts).is_err()
         );
