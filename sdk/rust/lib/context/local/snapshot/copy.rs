@@ -15,7 +15,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use microsandbox_utils::copy::copy_file_handles;
+use microsandbox_utils::copy::{copy_file_handles, copy_file_handles_without_sync};
 use microsandbox_utils::private_file;
 #[cfg(any(target_os = "macos", windows))]
 use tempfile::TempPath;
@@ -45,7 +45,24 @@ pub(super) fn private_staging(parent: &Path, prefix: &str, suffix: &str) -> io::
 
 /// Copy a payload to a new, owner-private inode. Keep clones and sparse copies independent.
 pub(super) fn copy_private_payload(source: &Path, destination: &Path) -> io::Result<()> {
+    copy_private_payload_inner(source, destination, true)
+}
+
+/// Like [`copy_private_payload`], but skips per-file durability flushes for transient staging.
+pub(super) fn copy_private_payload_without_sync(
+    source: &Path,
+    destination: &Path,
+) -> io::Result<()> {
+    copy_private_payload_inner(source, destination, false)
+}
+
+fn copy_private_payload_inner(source: &Path, destination: &Path, sync: bool) -> io::Result<()> {
     let source = File::open(source)?;
+    let transfer = if sync {
+        copy_file_handles
+    } else {
+        copy_file_handles_without_sync
+    };
 
     #[cfg(any(target_os = "macos", windows))]
     {
@@ -58,12 +75,12 @@ pub(super) fn copy_private_payload(source: &Path, destination: &Path) -> io::Res
         let staged = stage.path().join("payload");
 
         #[cfg(target_os = "macos")]
-        let cloned = clone_private_payload(&source, &staged)?;
+        let cloned = clone_private_payload(&source, &staged, sync)?;
         #[cfg(windows)]
         let cloned = false;
 
         if !cloned {
-            copy_private_fallback(&source, &staged, copy_file_handles)?;
+            copy_private_fallback(&source, &staged, transfer)?;
         }
 
         TempPath::try_from_path(staged)?.persist_noclobber(destination)?;
@@ -73,12 +90,12 @@ pub(super) fn copy_private_payload(source: &Path, destination: &Path) -> io::Res
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         // Linux's descriptor copy first attempts FICLONE into the already-private inode.
-        copy_private_fallback(&source, destination, copy_file_handles)
+        copy_private_fallback(&source, destination, transfer)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn clone_private_payload(source: &File, staged: &Path) -> io::Result<bool> {
+fn clone_private_payload(source: &File, staged: &Path, sync: bool) -> io::Result<bool> {
     // Darwin's sys/clonefile.h flag keeps the new inode owned by the copying account.
     const CLONE_NOOWNERCOPY: u32 = 0x0002;
 
@@ -104,7 +121,9 @@ fn clone_private_payload(source: &File, staged: &Path) -> io::Result<bool> {
     }
 
     private_file::harden_existing_file(staged)?;
-    File::open(staged)?.sync_all()?;
+    if sync {
+        File::open(staged)?.sync_all()?;
+    }
 
     Ok(true)
 }

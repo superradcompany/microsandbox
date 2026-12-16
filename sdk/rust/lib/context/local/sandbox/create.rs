@@ -30,6 +30,7 @@
 //! a stale record retaining unused files until normal sandbox cleanup removes the dependency.
 
 mod cleanup;
+mod consumed_closure;
 mod disk_editor;
 mod replacement;
 mod restore;
@@ -338,9 +339,6 @@ impl LocalContext {
             memory_mib = config.spec.resources.memory_mib,
             "create_local: starting"
         );
-        let mut pinned_manifest_digest: Option<String> = None;
-        let mut pinned_reference: Option<String> = None;
-
         config.apply_runtime_defaults();
         validate_hostname(config.spec.runtime.hostname.as_deref())?;
         self.validate_sandbox_name_for_runtime(&config.spec.name)?;
@@ -694,12 +692,16 @@ impl LocalContext {
                     let root_layout = snapshot_root_layout_from_config(&config)?;
                     match config.snapshot_restore_mode {
                         SnapshotRestoreMode::Full => {
-                            let materialized = crate::snapshot::materialize_checkpoint_for_child(
-                                &source,
-                                preparation,
-                                &root_layout,
-                                &config.restore_resources,
-                                self.config().fs_state_limit(),
+                            let materialized = timing::measure(
+                                &timing_name,
+                                "materialize_checkpoint",
+                                crate::snapshot::materialize_checkpoint_for_child(
+                                    &source,
+                                    preparation,
+                                    &root_layout,
+                                    &config.restore_resources,
+                                    self.config().fs_state_limit(),
+                                ),
                             )
                             .await?;
                             #[cfg(feature = "net")]
@@ -898,11 +900,6 @@ impl LocalContext {
                     }
                     if let Some(init) = &config.spec.init {
                         crate::sandbox::init::validate(init)?;
-                    }
-
-                    if using_default_cache {
-                        pinned_manifest_digest = Some(pull_result.manifest_digest.to_string());
-                        pinned_reference = Some(metadata_reference.clone());
                     }
 
                     // Layered roots boot through the stitched VMDK descriptor. Flat
@@ -1166,12 +1163,15 @@ impl LocalContext {
                         // reference, even when the cache match came from an older tag.
                         // Releasing operation leases is safe only after durable ownership is recorded.
                         // A catalog failure must not produce a live sandbox with untracked image backing.
-                        crate::image::Image::persist(self, &metadata_reference, metadata).await?;
-                        Self::persist_oci_manifest_pin(
-                            db.write(),
-                            sandbox_id,
-                            &pull_result.manifest_digest.to_string(),
-                        )
+                        timing::measure(&timing_name, "image_persist", async {
+                            crate::image::Image::persist(self, &metadata_reference, metadata).await?;
+                            Self::persist_oci_manifest_pin(
+                                db.write(),
+                                sandbox_id,
+                                &pull_result.manifest_digest.to_string(),
+                            )
+                            .await
+                        })
                         .await?;
                     }
                 }
@@ -1204,13 +1204,17 @@ impl LocalContext {
                     self.ensure_named_volumes(preparation, &config),
                 )
                 .await?;
-                self.prepare_sandbox_launch(
-                    &config,
-                    preparation,
-                    StoragePreparation::New {
-                        catalog_id: sandbox_id,
-                        expected_config: &reserved_config_json,
-                    },
+                timing::measure(
+                    &timing_name,
+                    "prepare_launch",
+                    self.prepare_sandbox_launch(
+                        &config,
+                        preparation,
+                        StoragePreparation::New {
+                            catalog_id: sandbox_id,
+                            expected_config: &reserved_config_json,
+                        },
+                    ),
                 )
                 .await?;
                 #[cfg(feature = "net")]
@@ -1327,79 +1331,87 @@ impl LocalContext {
         }
         returned_config.snapshot_upper_layers.clear();
         let mut sandbox = Sandbox::from_local(backend.clone(), local_state, returned_config);
-        // Keep Starting through every create-time validation. Publication and retirement of
-        // recovery ownership commit together only after the sandbox is ready to return.
-        if let Err(err) = Self::update_sandbox_active_config(
-            write_db,
-            sandbox_id,
-            &sandbox
-                .prepared_runtime()?
-                .config
-                .clone_for_active_persistence(),
-        )
-        .await
-        {
-            let err = sandbox.creation_failure(err).await;
-            return Err(creation_cleanup.finish_failure(err).await);
-        }
-
-        let validated = async {
-            if let (Some(_reference), Some(manifest_digest)) = (
-                pinned_reference.as_deref(),
-                pinned_manifest_digest.as_deref(),
-            ) {
-                Self::persist_oci_manifest_pin(write_db, sandbox_id, manifest_digest).await?;
-            }
-
-            // Accept a workdir only after proving it is a directory in the ready guest.
-            if let Some(workdir) = &sandbox.prepared_runtime()?.config.spec.runtime.workdir {
-                validate_guest_workdir(&sandbox, workdir).await?;
-            }
-            Ok::<_, MicrosandboxError>(())
-        }
-        .await;
-        if let Err(error) = validated {
-            let error = sandbox.creation_failure(error).await;
-            // A bounded termination attempt can expire before runtime ownership ends.
-            // Keep the original failure, but never remove storage without the lifecycle lock.
-            self.rollback_failed_startup(
+        timing::measure(&timing_name, "post_ready_publish", async {
+            // Keep Starting through every create-time validation. Publication and retirement of
+            // recovery ownership commit together only after the sandbox is ready to return.
+            if let Err(err) = Self::update_sandbox_active_config(
                 write_db,
                 sandbox_id,
-                sandbox.name(),
-                &created_named_volumes,
-            )
-            .await
-            .map_err(|cleanup| MicrosandboxError::Runtime(format!("{error}; {cleanup}")))?;
-            return Err(creation_cleanup.finish_failure(error).await);
-        }
-
-        if let Some(closure) = restore_closure {
-            // Do not lose the recovery discriminator if any preceding creation check failed.
-            // RAM/device state has been consumed and the runtime owns its disk chain and pins.
-            if let Err(error) = Self::complete_sandbox_restore(
-                write_db,
-                sandbox_id,
-                &persisted_config,
-                &sandbox.prepared_runtime()?.config,
+                &sandbox
+                    .prepared_runtime()?
+                    .config
+                    .clone_for_active_persistence(),
             )
             .await
             {
+                let err = sandbox.creation_failure(err).await;
+                return Err(creation_cleanup.finish_failure(err).await);
+            }
+
+            let validated = async {
+                // Accept a workdir only after proving it is a directory in the ready guest.
+                if let Some(workdir) = &sandbox.prepared_runtime()?.config.spec.runtime.workdir {
+                    validate_guest_workdir(&sandbox, workdir).await?;
+                }
+                Ok::<_, MicrosandboxError>(())
+            }
+            .await;
+            if let Err(error) = validated {
                 let error = sandbox.creation_failure(error).await;
+                // A bounded termination attempt can expire before runtime ownership ends.
+                // Keep the original failure, but never remove storage without the lifecycle lock.
+                self.rollback_failed_startup(
+                    write_db,
+                    sandbox_id,
+                    sandbox.name(),
+                    &created_named_volumes,
+                )
+                .await
+                .map_err(|cleanup| MicrosandboxError::Runtime(format!("{error}; {cleanup}")))?;
                 return Err(creation_cleanup.finish_failure(error).await);
             }
-            if let Err(error) = remove_dir_if_exists(&closure) {
-                tracing::warn!(error = %error, path = %closure.display(), "failed to remove consumed checkpoint closure");
+
+            if let Some(closure) = restore_closure {
+                // Do not lose the recovery discriminator if any preceding creation check failed.
+                // RAM/device state has been consumed and the runtime owns its disk chain and pins.
+                if let Err(error) = Self::complete_sandbox_restore(
+                    write_db,
+                    sandbox_id,
+                    &persisted_config,
+                    &sandbox.prepared_runtime()?.config,
+                )
+                .await
+                {
+                    let error = sandbox.creation_failure(error).await;
+                    return Err(creation_cleanup.finish_failure(error).await);
+                }
+                if let Err(error) = timing::measure(
+                    &timing_name,
+                    "cleanup_closure",
+                    consumed_closure::discard(&self.sandboxes_dir(), &closure),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        error = %error,
+                        path = %closure.display(),
+                        "failed to remove consumed checkpoint closure"
+                    );
+                }
             }
-        }
-        if matches!(mode, SpawnMode::Detached) {
-            sandbox.finish_detached_creation().await?;
-        }
-        creation_cleanup.begin_publication();
-        if let Err(error) = creation::complete(write_db, sandbox_id, SandboxStatus::Running).await {
-            return Err(creation_cleanup.finish_failure(error).await);
-        }
-        creation_cleanup.disarm();
-        Ok(sandbox)
+            if matches!(mode, SpawnMode::Detached) {
+                sandbox.finish_detached_creation().await?;
+            }
+            creation_cleanup.begin_publication();
+            if let Err(error) =
+                creation::complete(write_db, sandbox_id, SandboxStatus::Running).await
+            {
+                return Err(creation_cleanup.finish_failure(error).await);
+            }
+            creation_cleanup.disarm();
+            Ok(sandbox)
+        })
+        .await
     }
 
     /// Roll back a failed launch while the caller still owns the name transition.
@@ -1608,10 +1620,14 @@ impl LocalContext {
         .await?;
         let mut startup_process = StartupProcess::new(handle);
         let log_dir = self.sandboxes_dir().join(&config.spec.name).join("logs");
-        if let Err(error) = startup_process
-            .handle_mut()
-            .wait_for_preparation(&config.creation_progress)
-            .await
+        if let Err(error) = timing::measure(
+            &config.spec.name,
+            "wait_for_preparation",
+            startup_process
+                .handle_mut()
+                .wait_for_preparation(&config.creation_progress),
+        )
+        .await
         {
             // Preserve the runtime's structured diagnosis when an invalid checkpoint
             // closes the startup channel before activation can be announced.
@@ -1669,16 +1685,20 @@ impl LocalContext {
         }
         if config.checkpoint_restore.is_some() {
             // Resource reporting is part of readiness, not an unbounded wait after it.
-            let restored = tokio::time::timeout_at(
-                startup_deadline,
-                self.restore_requested_resources(&mut config),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(MicrosandboxError::Runtime(
-                    "startup deadline expired while reading restored resource targets".into(),
-                ))
-            });
+            let name = config.spec.name.clone();
+            let restored = timing::measure(&name, "restore_resources", async {
+                tokio::time::timeout_at(
+                    startup_deadline,
+                    self.restore_requested_resources(&mut config),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(MicrosandboxError::Runtime(
+                        "startup deadline expired while reading restored resource targets".into(),
+                    ))
+                })
+            })
+            .await;
             if let Err(error) = restored {
                 if let Err(cleanup) = startup_process
                     .handle_mut()

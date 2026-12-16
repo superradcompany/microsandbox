@@ -235,15 +235,19 @@ impl LocalContext {
         #[cfg(not(feature = "embed-binaries"))]
         crate::setup::resolve_runtime(self.config())?;
         launch_contract::validate_runtime_config(config, self.config()).await?;
+        let never_booted = matches!(preparation, StoragePreparation::New { .. });
         protected_state::prepare_launch(self, config, storage, preparation).await?;
         let runtime_storage = storage.clone();
         let scripts = config.spec.runtime.scripts.clone();
 
         tokio::task::spawn_blocking(move || {
             let runtime_dir = runtime_storage.join("runtime");
-            let guest_dir =
+            let guest_dir = if never_booted {
+                microsandbox_runtime::checkpoint::layout::new_guest_files(&runtime_dir)
+            } else {
                 microsandbox_runtime::checkpoint::layout::reset_guest_files(&runtime_dir)
-                    .map_err(MicrosandboxError::Runtime)?;
+            }
+            .map_err(MicrosandboxError::Runtime)?;
             let scripts_dir = guest_dir.join("scripts");
 
             std::fs::create_dir_all(runtime_storage.join("logs"))?;

@@ -499,6 +499,22 @@ fn read_private_json<T: serde::de::DeserializeOwned>(
 }
 
 fn write_private_json(directory: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+    write_private_json_inner(directory, name, value, EntrySync::Now)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntrySync {
+    Now,
+    #[cfg(any(feature = "runner", test))]
+    WithNextPublication,
+}
+
+fn write_private_json_inner(
+    directory: &Path,
+    name: &str,
+    value: &impl Serialize,
+    entry: EntrySync,
+) -> io::Result<()> {
     let created = private_directory(directory)?;
     // Sync the parent directory whenever `directory` was just created or has
     // not yet published `RECORD` (`state.json`), which inductively proves the
@@ -514,9 +530,13 @@ fn write_private_json(directory: &Path, name: &str, value: &impl Serialize) -> i
     serde_json::to_writer(&mut temporary, value)
         .map_err(|_| invalid("could not encode retention record"))?;
     temporary.flush()?;
-    temporary.as_file().sync_all()?;
+    temporary.as_file().sync_data()?;
     crate::checkpoint::replace_file(temporary.path(), &directory.join(name))?;
-    sync_directory(directory)
+    match entry {
+        EntrySync::Now => sync_directory(directory),
+        #[cfg(any(feature = "runner", test))]
+        EntrySync::WithNextPublication => Ok(()),
+    }
 }
 
 /// Identity of the catalog pathname, including deliberate symlinked catalog paths.
