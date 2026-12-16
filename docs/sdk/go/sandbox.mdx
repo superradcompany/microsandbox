@@ -1450,6 +1450,24 @@ Set the boot-time maximum possible virtual CPU capacity. This reserves the envel
   </div>
 </div>
 
+<span id="nested-virtualization" />
+
+#### <span className="msb-hn">WithNestedVirt()</span>
+
+```go
+func WithNestedVirt(enabled bool) SandboxOption
+```
+
+Controls nested virtualization for a local sandbox. Omit it to inherit configuration (off by default). See [nested VM snapshots](/sandboxes/snapshots#nested-vm-snapshots) for requirements.
+
+<Accordion title="Example">
+
+```go
+sandbox, err := microsandbox.CreateSandbox(ctx, "nested", microsandbox.WithImage("alpine"), microsandbox.WithNestedVirt(true))
+```
+
+</Accordion>
+
 #### <span className="msb-recv"></span><span className="msb-hn">WithWorkdir()</span>
 
 ```go
@@ -2287,24 +2305,6 @@ Set resource limits for the attached session. The slice is copied. Every limit m
   </div>
 </div>
 
-<span id="nested-virtualization" />
-
-#### <span className="msb-hn">WithNestedVirt()</span>
-
-```go
-func WithNestedVirt(enabled bool) SandboxOption
-```
-
-Controls nested virtualization for a local sandbox. Omit it to inherit configuration (off by default). See [nested VM snapshots](/sandboxes/snapshots#nested-vm-snapshots) for requirements.
-
-<Accordion title="Example">
-
-```go
-sandbox, err := microsandbox.CreateSandbox(ctx, "nested", microsandbox.WithImage("alpine"), microsandbox.WithNestedVirt(true))
-```
-
-</Accordion>
-
 ## Patch
 
 Factory for [`PatchConfig`](#patchconfig) values.
@@ -2983,6 +2983,8 @@ Functional options accepted by [`ListSandboxesWith`](#m-listsandboxeswith).
 ### SandboxConfig
 
 The full configuration of a sandbox. Set fields through the `With*` options in [Options](#options); the name comes from `CreateSandbox`, and disk-image roots set `ImageFstype` through `WithImageDisk`. `SandboxConfig` is exported for parity with the other SDKs and most callers do not construct it directly.
+
+When setting fields directly, a nonzero `OCIUpperSizeMiB` configures a managed root disk only if `RootDisk` is `nil`. The field is deprecated. Use [`WithRootDisk`](#withrootdisk) with `RootDisk.Managed` instead.
 
 ### RootDisk
 
