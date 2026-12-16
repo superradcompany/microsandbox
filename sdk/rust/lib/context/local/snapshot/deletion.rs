@@ -345,7 +345,9 @@ fn filter_referenced_memory_ids(
                 }
                 checked.insert(key);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                checked.insert(key);
+            }
             Err(error) => {
                 tracing::warn!(
                     %error,
