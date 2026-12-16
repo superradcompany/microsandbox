@@ -162,6 +162,13 @@ export {
   isAsyncifyJspiActive,
 } from "./asyncify-jspi.js";
 export {
+  type SandboxDisplay,
+  type DisplayFrame,
+  type DisplayMode,
+  type DisplaySize,
+  type InputState,
+} from "./display.js";
+export {
   attachTerminal,
   attachXterm,
   type AttachTerminalOptions,

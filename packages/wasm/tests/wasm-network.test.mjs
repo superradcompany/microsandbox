@@ -96,16 +96,25 @@ function generateSignedLeafCert(commonName) {
   const leafCertPath = path.join(dir, "leaf.cert.pem");
   const extPath = path.join(dir, "leaf.ext");
   try {
+    // LibreSSL can default to SHA-1 and explicit curve parameters. Use
+    // SHA-256 and a named curve that both Node and the Wasm verifier accept.
+    const keyOptions = [
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-pkeyopt",
+      "ec_param_enc:named_curve",
+    ];
+
     // 1. Ephemeral test CA (CA:TRUE)
     execFileSync(
       "openssl",
       [
         "req",
         "-x509",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
+        "-sha256",
+        ...keyOptions,
         "-keyout",
         caKeyPath,
         "-out",
@@ -128,10 +137,7 @@ function generateSignedLeafCert(commonName) {
       [
         "req",
         "-new",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
+        ...keyOptions,
         "-keyout",
         leafKeyPath,
         "-out",
@@ -150,6 +156,7 @@ function generateSignedLeafCert(commonName) {
       "openssl",
       [
         "x509",
+        "-sha256",
         "-req",
         "-in",
         leafCsrPath,
@@ -180,6 +187,7 @@ function generateSignedLeafCert(commonName) {
 function runHttpsExchange(backend, target, servername, caCertPem, requestText) {
   return new Promise((resolve, reject) => {
     let conn = null;
+    let receivedEnd = false;
     const rawDuplex = new Duplex({
       read() {},
       write(chunk, _enc, cb) {
@@ -229,12 +237,16 @@ function runHttpsExchange(backend, target, servername, caCertPem, requestText) {
         rawDuplex.push(Buffer.from(data));
       },
       onEnd() {
+        receivedEnd = true;
         rawDuplex.push(null);
       },
       onDrain() {},
       onClose(err) {
-        rawDuplex.push(null);
+        // A policy denial sends a TLS response and EOF before reporting the
+        // close reason. Destroying the stream here can discard the 403 on Node 24.
+        if (receivedEnd) return;
         if (err) rawDuplex.destroy(err);
+        else rawDuplex.push(null);
       },
     });
   });

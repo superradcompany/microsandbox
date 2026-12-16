@@ -26,6 +26,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -91,50 +92,41 @@ function findAarch64Agentd(explicitPath) {
   return isAarch64Elf(candidate) ? candidate : null;
 }
 
-function findUnkernelWasm(filename = "unkernel.wasm") {
-  const candidates = [
-    resolve(repoRoot, `scripts/smoke/unkernel/node_modules/unkernel/dist/${filename}`),
-    resolve(repoRoot, `packages/wasm/node_modules/unkernel/dist/${filename}`),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
+const runtimeDir = resolve(repoRoot, "packages/wasm");
+const runtimeRequire = createRequire(join(runtimeDir, "package.json"));
 
 function run(cmd, args, opts = {}) {
   execFileSync(cmd, args, { stdio: "inherit", ...opts });
 }
 
-function ensureRuntimeBuilt() {
-  const runtimeDir = resolve(repoRoot, "packages/wasm");
-  const runtimeDist = join(runtimeDir, "dist/node.js");
-  if (!existsSync(runtimeDist)) {
-    console.log("==> Building @microsandbox/wasm...");
-    run("npm", ["run", "build"], { cwd: runtimeDir });
+// A checkout may still have dependencies from an earlier runtime release.
+// Keep the runner and the kernel it ships on the SDK's locked versions.
+function ensureRuntimeInstalled() {
+  const { packages } = runtimeRequire("./package-lock.json");
+  const ready = ["@superradcompany/wakrun", "unkernel", "esbuild"].every((name) => {
+    const key = `node_modules/${name}`;
+    const manifest = join(runtimeDir, key, "package.json");
+    return existsSync(manifest) && runtimeRequire(manifest).version === packages[key].version;
+  });
+  if (!ready) {
+    run("npm", ["ci", "--no-audit", "--no-fund"], {
+      cwd: runtimeDir,
+      shell: process.platform === "win32",
+    });
   }
 }
 
 function bundleRunner(outfile) {
-  const entryPath = resolve(repoRoot, "scripts/smoke/unkernel/runner.mjs");
   console.log("==> Bundling wasm runner...");
-  run(
-    "npx",
-    [
-      "--yes",
-      "esbuild",
-      entryPath,
-      "--bundle",
-      "--platform=node",
-      "--format=esm",
-      "--target=node24",
-      "--external:node:sea",
-      `--outfile=${outfile}`,
-    ],
-    { cwd: repoRoot },
-  );
+  runtimeRequire("esbuild").buildSync({
+    entryPoints: [resolve(repoRoot, "scripts/smoke/unkernel/runner.mjs")],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node24",
+    external: ["node:sea"],
+    outfile,
+  });
 }
 
 function atomicInstall(src, dest) {
@@ -147,15 +139,11 @@ function atomicInstall(src, dest) {
 function main() {
   const { outputPath, bundleDir, agentdPath } = parseArgs(process.argv.slice(2));
   const [major] = process.versions.node.split(".").map(Number);
-  const wasmPath = findUnkernelWasm("unkernel.wasm");
-  if (!wasmPath) {
-    throw new Error(
-      "unkernel.wasm not found; run `npm install` in scripts/smoke/unkernel or packages/wasm first",
-    );
-  }
-  const wasm64Path = findUnkernelWasm("unkernel-m64.wasm");
+  ensureRuntimeInstalled();
+  // Resolve both kernels from the same SDK installation as the runner.
+  const wasmPath = runtimeRequire.resolve("unkernel/unkernel.wasm");
+  const wasm64Path = join(dirname(wasmPath), "unkernel-m64.wasm");
   const aarch64Agentd = findAarch64Agentd(agentdPath);
-  ensureRuntimeBuilt();
 
   const tmpDir = mkdtempSync(join(tmpdir(), "msb-unkernel-build-"));
   try {
@@ -176,7 +164,7 @@ function main() {
       console.log(`Installed self-contained wasm bundle -> ${bundleDir}`);
       console.log(`  - ${runnerDest}`);
       console.log(`  - ${wasmDest}`);
-      if (wasm64Path) {
+      if (existsSync(wasm64Path)) {
         const wasm64Dest = join(bundleDir, "unkernel-m64.wasm");
         atomicInstall(wasm64Path, wasm64Dest);
         console.log(`  - ${wasm64Dest}`);
@@ -207,7 +195,7 @@ function main() {
       useCodeCache: false,
       assets: {
         "unkernel.wasm": wasmPath,
-        ...(wasm64Path ? { "unkernel-m64.wasm": wasm64Path } : {}),
+        ...(existsSync(wasm64Path) ? { "unkernel-m64.wasm": wasm64Path } : {}),
       },
     };
     writeFileSync(seaConfigPath, JSON.stringify(seaConfig, null, 2));

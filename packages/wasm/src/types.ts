@@ -3,6 +3,7 @@ import type {
   BootProgress,
   CreateKernelOptions,
   DiskSpec,
+  DisplaySize,
   KernelHandle,
   KernelSnapshot,
   NetBackend,
@@ -12,58 +13,16 @@ import type {
   WorkerOption,
 } from "unkernel";
 
-/** Entry type reported by a [`ShareBackend`] to the 9P2000.L server. */
-export type ShareEntryKind = "file" | "dir" | "symlink";
+import type { ShareBackend, SnapshotStore } from "@superradcompany/wakrun";
 
-/** POSIX-style metadata returned by [`ShareBackend.stat`]. */
-export interface ShareStat {
-  kind: ShareEntryKind;
-  mode: number;
-  size: number;
-  mtimeMs: number;
-  ino?: bigint;
-  uid?: number;
-  gid?: number;
-}
-
-/** One entry returned by [`ShareBackend.readdir`]. */
-export interface ShareDirEntry {
-  name: string;
-  stat: ShareStat;
-}
-
-/** Open file handle returned by [`ShareBackend.open`]. */
-export interface ShareFileHandle {
-  read(offset: number, length: number): Promise<Uint8Array>;
-  write(offset: number, data: Uint8Array): Promise<number>;
-  sync?(): Promise<void>;
-  close(): Promise<void>;
-}
-
-/**
- * Runtime-agnostic host filesystem backend exported over 9P2000.L on AF_VSOCK.
- *
- * Implementations exist for every target environment:
- * - `MemoryShare` / `SingleFileShare` (universal: browsers, iOS WKWebView, Android, Node)
- * - `OpfsShare` (browser & mobile WebView persistent OPFS storage)
- * - `createNativeBridgeShare` (iOS `WKScriptMessageHandler` / Android bridge)
- * - `NodeFsShare` (`@microsandbox/wasm/node`)
- */
-export interface ShareBackend {
-  readonly readonly?: boolean;
-  stat(parts: readonly string[]): Promise<ShareStat>;
-  readdir(parts: readonly string[]): Promise<ShareDirEntry[]>;
-  open(
-    parts: readonly string[],
-    opts: { read: boolean; write: boolean; create: boolean; truncate: boolean; append: boolean; mode?: number },
-  ): Promise<ShareFileHandle>;
-  mkdir(parts: readonly string[], mode: number): Promise<void>;
-  unlink(parts: readonly string[], isDir: boolean): Promise<void>;
-  rename(oldParts: readonly string[], newParts: readonly string[]): Promise<void>;
-  setattr?(parts: readonly string[], attrs: { mode?: number; size?: number }): Promise<void>;
-  readlink?(parts: readonly string[]): Promise<string>;
-  symlink?(parts: readonly string[], target: string): Promise<void>;
-}
+export type {
+  ShareBackend,
+  ShareDirEntry,
+  ShareEntryKind,
+  ShareFileHandle,
+  ShareStat,
+  SnapshotStore,
+} from "@superradcompany/wakrun";
 
 /** Named host share mounted into the guest at `guestPath`. */
 export interface SandboxMount {
@@ -81,12 +40,6 @@ export interface SandboxMount {
   nodev?: boolean;
 }
 
-/** Persistence store for mobile/browser VM suspend & resume snapshots. */
-export interface SnapshotStore {
-  save(id: string, encoded: Uint8Array): Promise<void>;
-  load(id: string): Promise<Uint8Array | null>;
-  remove(id: string): Promise<void>;
-}
 
 /** Accepted inputs for supplying the static `aarch64` `agentd` binary. */
 export type AgentdSource = Uint8Array | ArrayBuffer | URL | string | Response;
@@ -204,6 +157,9 @@ export interface SandboxOptions {
     | undefined
   >;
   kernel?: CreateKernelOptions["kernel"];
+  display?: boolean | DisplaySize;
+  onDisplay?: CreateKernelOptions["onDisplay"];
+  onInput?: CreateKernelOptions["onInput"];
   disableAslr?: boolean;
   hostShareResolver?: (hostPath: string, readonly: boolean) => ShareBackend;
   snapshotStore?: SnapshotStore;

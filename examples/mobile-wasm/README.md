@@ -1,7 +1,6 @@
-# Microsandbox on Mobile (Wasm + `agentd` + `NativeBridgeClient`)
+# Microsandbox on mobile
 
-Minimal starter showing how to run a real Linux Microsandbox (`agentd` PID 1 +
-Wasm Linux runtime) inside an **iOS `WKWebView`** or **Android `WebView`**:
+Run Linux in an iOS WKWebView or an Android WebView. The Wasm SDK starts a Wakrun VM and connects to the guest agent over vsock.
 
 - `web/` — Shared browser/WebView entrypoint built on `@microsandbox/wasm`:
   - Detects iOS (`window.webkit.messageHandlers.msbBridge`), Android (`window.MsbBridge`), or pure-browser fallback.
@@ -10,9 +9,9 @@ Wasm Linux runtime) inside an **iOS `WKWebView`** or **Android `WebView`**:
 - `ios/MsbWebViewBridge.swift` — Swift `WKScriptMessageHandler` bridging `NativeBridgeClient` to `Network.framework` (`NWConnection`) and a strictly contained app-sandbox directory.
 - `android/MsbWebViewBridge.kt` — Kotlin `@JavascriptInterface` bridging `NativeBridgeClient` to JVM sockets and a strictly contained `context.filesDir` share.
 
-## Cross-Origin Isolation & Multi-vCPU SMP
+## CPU count and isolation
 
-Both native starters ship built-in COOP/COEP asset handlers so the WebView runs with `window.crossOriginIsolated === true`, unlocking `SharedArrayBuffer` and multi-vCPU (`cpus > 1`) worker threads automatically (`web/src/main.ts` detects `crossOriginIsolated` and scales up to 4 vCPUs):
+Both native starters set COOP and COEP headers. The sample passes live disk and native bridge objects to the SDK, so it runs inline. A WebView main thread that cannot wait on shared memory uses one vCPU. To use multiple vCPUs, create the sandbox and its live adapters in a dedicated worker and check `detectBrowserCapabilities().recommendedCpus` there.
 
 - **iOS (`WKWebView`):**
   ```swift

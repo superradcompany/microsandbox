@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { fetchDistro } from "unkernel";
+import { alpinePath } from "./alpine.mjs";
 import {
   DEFAULT_IMAGE_BASE_URL,
   MemoryShare,
@@ -300,11 +300,7 @@ describe("@microsandbox/wasm frontend DX", () => {
   });
 
   it("live E2E: boots worker: true Sandbox with bundled agentd, runs exec/execWith/shell/execStream + attachXterm", async () => {
-    const distroPath = await fetchDistro("alpine", {
-      releaseUrl:
-        process.env.UNKERNEL_RELEASE_URL ||
-        "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/",
-    });
+    const distroPath = await alpinePath();
 
     const workShare = new MemoryShare({ "greeting.txt": "hello-worker-pty\n" });
     const sandbox = await Sandbox.builder("msb-worker-xterm")

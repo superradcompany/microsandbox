@@ -14,6 +14,7 @@ on:
       - mintlify
       # Run the full matrix for the nested-virtualization stack before landing.
       - toks/windows-bootstrap-devtmpfs
+      - feat/unkernel-wasm-agentd
       - "releases/**"
 
 concurrency:
@@ -1951,11 +1952,11 @@ jobs:
           python3 -m unittest discover -s scripts/smoke/cli -p test_managed_job_integration.py
 
   wasm-parity:
-    name: Wasm KVM-less Parity (Linux)
+    name: Wakrun and Wasm parity (Linux)
     needs: [build-linux-x86_64, build-agentd-aarch64, changes]
     if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1981,15 +1982,10 @@ jobs:
           name: agentd-aarch64-linux-musl
           path: build/agentd-aarch64/
 
-      - name: Build shared TypeScript packages
+      - name: Build shared clients
         run: |
-          npm --prefix packages/microsandbox-types/typescript install --no-audit --no-fund
-          npm --prefix packages/microsandbox-types/typescript run build
-          npm --prefix packages/protocol-client/typescript install --no-audit --no-fund
-          npm --prefix packages/protocol-client/typescript run build
-          npm --prefix packages/agent-client/typescript install --no-audit --no-fund
-          npm --prefix packages/agent-client/typescript install --no-save --no-audit --no-fund "$(pwd)/packages/protocol-client/typescript"
-          npm --prefix packages/agent-client/typescript run build
+          npm --prefix packages ci --no-audit --no-fund
+          npm --prefix packages run build
 
       - name: Test @microsandbox/wasm
         working-directory: packages/wasm
@@ -1999,12 +1995,22 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build:wasm
           npm run prepare:assets
+          npm run build
+          export MSB_WASM_ALPINE_EROFS
+          MSB_WASM_ALPINE_EROFS="$(node tests/alpine.mjs)"
+          test -s "$MSB_WASM_ALPINE_EROFS"
+          echo "MSB_WASM_ALPINE_EROFS=$MSB_WASM_ALPINE_EROFS" >> "$GITHUB_ENV"
           npm test
-          npm run typecheck
+          ./node_modules/.bin/playwright install --with-deps chromium
+          npm run test:browser
+
+      - name: Check the WebView adapter
+        run: |
+          npm --prefix examples/mobile-wasm/web ci --no-audit --no-fund
+          npm --prefix examples/mobile-wasm/web run typecheck
 
       - name: Build self-contained wasm worker bundle
         run: |
-          npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
           node scripts/build-unkernel-worker.mjs --bundle-dir build/wasm --agentd build/agentd-aarch64/agentd
 
       - name: Download Linux msb artifact
@@ -2015,10 +2021,22 @@ jobs:
 
       - name: Run cross-backend CLI parity smoke on KVM-less Linux
         env:
+          MSB_AGENTD_BIN: ${{ github.workspace }}/build/agentd-aarch64/agentd
           MSB_WASM_RUNNER: ${{ github.workspace }}/build/wasm/runner.mjs
         run: |
           chmod +x build/msb
           python3 scripts/smoke/cli/backend-parity.py --backend wasm --binary build/msb
+
+      - name: Test backend and live relays with the bundled kernel
+        env:
+          MSB_SKIP_BUILD_TIME_RUNTIME_INSTALL: "1"
+          MSB_AGENTD_BIN: ${{ github.workspace }}/build/agentd-aarch64/agentd
+          MSB_WASM_RUNNER: ${{ github.workspace }}/build/wasm/runner.mjs
+        run: |
+          scripts/ci/install-apt-packages.sh libcap-ng-dev
+          node --test scripts/smoke/unkernel/p9.test.mjs
+          cargo test --locked -p microsandbox-runtime --no-default-features --features runner,net --lib backend::
+          cargo test --locked -p microsandbox-runtime --no-default-features --features runner,net --test unkernel_relay -- --include-ignored --test-threads=1
 
   cli-smoke-test:
     name: CLI Smoke Tests

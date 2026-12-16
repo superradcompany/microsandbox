@@ -6,9 +6,7 @@ import { decode, encode } from "cbor-x";
 import { AgentClient, VsockTransport, typedMessage, type ReadyPayload } from "@microsandbox/agent-client";
 import { encodeFrame, readRawFrame, type ByteTransport } from "@microsandbox/protocol-client";
 import {
-  createKernel,
   decodeSnapshot,
-  encodeSnapshot,
   isDiskSpec,
   isNetSpec,
   wispBackend,
@@ -25,8 +23,10 @@ import {
   type WorkerOption,
 } from "unkernel";
 
+import { startKernelMachine, type Vm } from "@superradcompany/wakrun";
 import { isAsyncifyJspiActive } from "./asyncify-jspi.js";
 import { Microsandbox } from "./config.js";
+import { SandboxDisplay, type DisplaySize, type DisplayMode, type InputState } from "./display.js";
 import {
   ImageBuilder,
   InitOptionsBuilder,
@@ -79,7 +79,7 @@ import {
 } from "./wasm-core.js";
 import { wrapNetBackendWithWasmNetwork } from "./wasm-net.js";
 import { buildAgentdInitrd } from "./initrd.js";
-import { MemoryShare, serveP9Shares, type P9ServerHandle } from "./p9-server.js";
+import { MemoryShare } from "./p9-server.js";
 import {
   Job,
   JobListBuilder,
@@ -641,6 +641,32 @@ export class SandboxBuilder {
   upperTmpfsSize(mib: number): this { this.opts.upperTmpfsSizeMiB = mib; return this; }
   agentd(source: AgentdSource): this { this.opts.agentd = source; return this; }
   kernel(kernel: CreateKernelOptions["kernel"]): this { this.opts.kernel = kernel; return this; }
+
+  /** Enable a framebuffer, keyboard, mouse and absolute pointer. Defaults to 640 × 480. */
+  display(size: DisplaySize | boolean = true): this {
+    if (typeof size === "object") {
+      const { width, height, dpi } = size;
+      if (![width, height].every(n => Number.isSafeInteger(n) && n > 0) ||
+          (dpi !== undefined && (!Number.isFinite(dpi) || dpi <= 0))) {
+        throw new RangeError("Display dimensions must be positive integers and DPI must be positive");
+      }
+    }
+    this.opts.display = size;
+    return this;
+  }
+
+  /** Observe framebuffer open, mode changes and close (null). */
+  onDisplay(cb: (mode: DisplayMode | null) => void): this {
+    this.opts.onDisplay = cb;
+    return this;
+  }
+
+  /** Observe which input devices the guest has opened. */
+  onInput(cb: (state: InputState) => void): this {
+    this.opts.onInput = cb;
+    return this;
+  }
+
   memory64(enabled: boolean): this { this.opts.memory64 = enabled; return this; }
   disableAslr(enabled: boolean): this { this.opts.disableAslr = enabled; return this; }
   imageBaseUrl(url: string | URL): this { this.opts.imageBaseUrl = url; return this; }
@@ -832,6 +858,8 @@ export class Sandbox implements AsyncDisposable {
   readonly id: string;
   readonly name: string;
   private readonly _config: SandboxConfig;
+  /** Available only for graphical sandboxes. */
+  readonly display?: SandboxDisplay;
   private readonly _options: SandboxOptions;
   private readonly _createdAt: Date;
   private readonly _bootTimeMs = Date.now();
@@ -862,8 +890,7 @@ export class Sandbox implements AsyncDisposable {
     readonly ready: ReadyPayload,
     readonly runtimeShare: ShareBackend,
     readonly inWorker: boolean,
-    private readonly p9Server: P9ServerHandle,
-    private readonly controlListener: { close(): void },
+    private readonly machine: Vm,
     private readonly netCloser?: { close?(): void },
     secretEnv?: ReadonlyArray<{ key: string; value: string }>,
     private readonly secretController?: NonNullable<
@@ -872,6 +899,7 @@ export class Sandbox implements AsyncDisposable {
   ) {
     this.id = id;
     this.name = config.name;
+    if (vm.evdev) this.display = new SandboxDisplay(vm);
     this._config = config;
     this._options = options;
     this._createdAt = createdAt;
@@ -1413,6 +1441,9 @@ export class Sandbox implements AsyncDisposable {
       cmdline: isRestore ? undefined : cmdlineParts.join(" "),
       net: effectiveNet,
       restore: options.restore,
+      display: options.display,
+      onDisplay: options.onDisplay,
+      onInput: options.onInput,
       onProgress: options.onProgress,
       signal: options.signal,
       ...(useWorker
@@ -1426,27 +1457,20 @@ export class Sandbox implements AsyncDisposable {
         : {}),
     };
 
-    const bootFn =
-      options.createKernelImpl ??
-      ((opts: CreateKernelOptions & WorkerOption) => createKernel(opts));
+    let machine: Vm;
     let vm: KernelHandle;
     try {
-      vm = await bootFn(kernelOpts);
+      ({ machine, vm } = await startKernelMachine(kernelOpts, {
+        createKernelImpl: options.createKernelImpl,
+        accept: CONTROL_PORT,
+        filesystem: { port: P9_PORT, shares },
+      }));
     } catch (err) {
       netCloser?.close?.();
       throw err;
     }
-    if (!vm.vsock) {
-      vm.stop();
-      netCloser?.close?.();
-      throw new Error("wasm runtime instance has no AF_VSOCK device");
-    }
-
-    const p9Server = serveP9Shares(vm.vsock, P9_PORT, shares);
-    const controlListener = vm.vsock.listen(CONTROL_PORT);
-
     try {
-      const conn = (await controlListener.accept()) as VsockConnection | null;
+      const conn = (await machine.vsock.accept(CONTROL_PORT)) as VsockConnection | null;
       if (!conn) throw new Error("control vsock listener closed before agentd connected");
       const transport = new VsockTransport(conn);
 
@@ -1576,8 +1600,7 @@ export class Sandbox implements AsyncDisposable {
         readyPayload!,
         runtimeShare,
         useWorker,
-        p9Server,
-        controlListener,
+        machine,
         netCloser,
         secretEnv,
         secretController,
@@ -1605,9 +1628,7 @@ export class Sandbox implements AsyncDisposable {
 
       return sandbox;
     } catch (err) {
-      controlListener.close();
-      await p9Server.close();
-      vm.stop();
+      await machine.stop().catch(() => {});
       netCloser?.close?.();
       throw err;
     }
@@ -1838,7 +1859,7 @@ export class Sandbox implements AsyncDisposable {
     if (!this.vm.setCpus) {
       throw new UnsupportedError("wasm runtime instance does not support live CPU hotplug");
     }
-    const actual = await this.vm.setCpus(target, opts);
+    const actual = await this.machine.controlHandle().setCpus(target, opts);
     this._cpus = actual;
     return actual;
   }
@@ -1847,7 +1868,7 @@ export class Sandbox implements AsyncDisposable {
     if (!this.vm.setMemory) {
       throw new UnsupportedError("wasm runtime instance does not support live memory resize");
     }
-    const actual = await this.vm.setMemory(targetMiB, opts);
+    const actual = await this.machine.controlHandle().setMemory(targetMiB, opts);
     this._memoryMib = actual;
     return actual;
   }
@@ -1873,8 +1894,8 @@ export class Sandbox implements AsyncDisposable {
   ): Promise<SnapshotCreateResult> {
     const opts = configure({ full: true });
     const storeKey = `snap-${group}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const snap = await this.vm.snapshot();
-    const encoded = encodeSnapshot(snap);
+    const snap = await this.machine.controlHandle().snapshot();
+    const encoded = snap.encode();
     const sizeBytes = encoded.length;
     const store = await this.resolveSnapshotStore();
     await store.save(storeKey, encoded);
@@ -1917,23 +1938,13 @@ export class Sandbox implements AsyncDisposable {
       ? (maybeId ?? this.name)
       : (storeOrId ?? this.name);
 
-    let savedBytes = 0;
-    await this.vm.snapshot({
-      stop: true,
-      commit: async (snap) => {
-        const encoded = encodeSnapshot(snap);
-        savedBytes = encoded.length;
-        await store.save(id, encoded);
-      },
-    });
+    const result = await this.machine.controlHandle().suspendTo(store, id);
     this._status = "suspended";
     this.clearTimers();
     const rec = sandboxRegistry.get(this.name);
     if (rec && rec.sandbox === this) rec.status = "suspended";
-    this.controlListener.close();
-    await this.p9Server.close();
     await this.client.close().catch(() => {});
-    return { bytes: savedBytes };
+    return result;
   }
 
   /** Rotate the real value of a configured network secret for future guest connections. */
@@ -1981,17 +1992,12 @@ export class Sandbox implements AsyncDisposable {
     try {
       const stream = await this.client.openStream(typedMessage("core.shutdown", {}));
       stream.close();
-      const result = await Promise.race([
-        this.vm.exited,
+      await Promise.race([
+        this.machine.exited,
         new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
       ]);
-      if (!result) {
-        this.vm.stop();
-        await this.vm.exited;
-      }
     } finally {
-      this.controlListener.close();
-      await this.p9Server.close();
+      await this.machine.stop();
       this.netCloser?.close?.();
       await this.client.close().catch(() => {});
     }

@@ -1,7 +1,8 @@
 // Hosted rootfs image loader, bundled `agentd` resolver, OPFS image cache, and
 // browser capability detection — strictly zero `node:*` imports.
 
-import { F_RO, type BlockDevice, type HttpDiskSpec } from "unkernel";
+import { detectMultiCpuBlocker, readOnlyDisk } from "@superradcompany/wakrun";
+import type { BlockDevice, HttpDiskSpec } from "unkernel";
 
 import { assertAarch64Elf } from "./initrd.js";
 import type {
@@ -85,7 +86,7 @@ export function detectBrowserCapabilities(): RuntimeCapabilities {
     typeof globalThis.navigator !== "undefined" && typeof globalThis.navigator.hardwareConcurrency === "number"
       ? globalThis.navigator.hardwareConcurrency
       : 2;
-  const smpReady = crossOriginIsolated && sharedArrayBuffer && webWorker;
+  const smpReady = crossOriginIsolated && sharedArrayBuffer && webWorker && !detectMultiCpuBlocker();
   const recommendedCpus = smpReady ? Math.min(4, Math.max(2, hw)) : 1;
 
   return {
@@ -101,23 +102,7 @@ export function detectBrowserCapabilities(): RuntimeCapabilities {
 
 /** Wrap an in-memory EROFS / raw byte buffer as a read-only Wasm [`BlockDevice`]. */
 export function memoryRoDisk(bytes: Uint8Array): BlockDevice {
-  return {
-    size: bytes.length,
-    flags: F_RO,
-    read(off: number, views: Uint8Array[]): void {
-      let cur = off;
-      for (const v of views) {
-        const end = Math.min(bytes.length, cur + v.length);
-        const copied = Math.max(0, end - cur);
-        if (copied > 0) v.set(bytes.subarray(cur, cur + copied), 0);
-        if (copied < v.length) v.fill(0, copied);
-        cur += v.length;
-      }
-    },
-    write(): void {
-      throw new Error("root image disk is read-only");
-    },
-  };
+  return readOnlyDisk(bytes) as BlockDevice;
 }
 
 /**

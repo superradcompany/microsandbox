@@ -4,7 +4,8 @@ import { resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { fetchDistro, openDistroDisk } from "unkernel";
+import { openDistroDisk } from "unkernel";
+import { alpinePath } from "./alpine.mjs";
 import {
   MemoryBlockStorage,
   MemoryShare,
@@ -29,6 +30,7 @@ describe("@microsandbox/wasm", () => {
     for (const file of [
       "index.js",
       "sandbox.js",
+      "display.js",
       "builders.js",
       "errors.js",
       "resources.js",
@@ -381,13 +383,78 @@ describe("@microsandbox/wasm", () => {
     bridge.close();
   });
 
+  it("validates framebuffer geometry", () => {
+    for (const size of [{ width: 10.5, height: 50 }, { width: 800, height: 0 }, { width: 640, height: 480, dpi: -1 }]) {
+      assert.throws(() => Sandbox.builder().display(size), RangeError);
+    }
+  });
+
+  for (const worker of [false, true]) {
+    it(`reads guest pixels and delivers input (worker=${worker})`, { timeout: 30000 }, async () => {
+      const path = await alpinePath();
+      const modes = [];
+      const opened = Promise.withResolvers();
+      const tablet = Promise.withResolvers();
+      const sb = await Sandbox.builder(worker ? "display-worker" : "display-inline")
+        .agentd(await readFile(agentdPath))
+        .rootBlockDevice({ kind: "file", path, readOnly: true })
+        .worker(worker)
+        .display({ width: 800, height: 600 })
+        .onDisplay(mode => modes.push(mode))
+        .onInput(state => {
+          if (state.keyboard) opened.resolve();
+          if (state.tablet) tablet.resolve();
+        })
+        .create();
+      try {
+        const screen = sb.display;
+        assert.ok(screen);
+        assert.equal(screen.mode, null);
+        assert.equal(await screen.readFrame(), null);
+        // Open the keyboard after writing a known XRGB pixel and keep the framebuffer
+        // open while the host reads it. Linux arm64 input_event records are 24 bytes.
+        const shell = await sb.shellStream(String.raw`exec 3>/dev/fb0
+printf '\063\042\021\000' >&3
+timeout 10 dd if=/dev/input/event0 bs=24 count=2 2>/dev/null`);
+        const done = shell.collect();
+        await opened.promise;
+        assert.equal(screen.input.keyboard, true);
+        assert.equal(modes[0].width, 800);
+        const frame = await screen.readFrame();
+        assert.equal(frame.height, 600);
+        assert.deepEqual([...frame.data.subarray(0, 4)], [17, 34, 51, 255]);
+        assert.equal(screen.key("Unidentified", true), false);
+        assert.equal(screen.key("KeyA", true), true);
+        screen.releaseAll();
+        const result = await done;
+        assert.equal(result.code, 0);
+        const bytes = result.stdoutBytes();
+        const record = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+        assert.equal(record.getUint16(16, true), 1); // EV_KEY
+        assert.equal(record.getUint16(18, true), 30); // KEY_A
+        assert.equal(record.getInt32(20, true), 1);
+
+        const pointer = await sb.shellStream("timeout 10 dd if=/dev/input/event2 bs=24 count=5 2>/dev/null");
+        const input = pointer.collect();
+        await tablet.promise;
+        assert.equal(screen.moveTo(0.25, 0.75), true);
+        assert.equal(screen.button(0, true), true);
+        screen.releaseAll();
+        const events = (await input).stdoutBytes();
+        const view = new DataView(events.buffer, events.byteOffset, events.length);
+        assert.equal(view.getUint16(16, true), 3); // EV_ABS
+        assert.equal(view.getInt32(20, true), 8192);
+        assert.equal(view.getInt32(44, true), 24576);
+        assert.equal(view.getUint16(3 * 24 + 18, true), 272); // BTN_LEFT
+      } finally {
+        await sb.destroy();
+      }
+    });
+  }
+
   it("boots Sandbox with MemoryShare + SingleFileShare 9P mounts, runs shell+fs, and suspends+resumes", async () => {
     const agentdBytes = await readFile(agentdPath);
-    const distroPath = await fetchDistro("alpine", {
-      releaseUrl:
-        process.env.UNKERNEL_RELEASE_URL ||
-        "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/",
-    });
+    const distroPath = await alpinePath();
     const rootDisk = await openDistroDisk(distroPath);
 
     const runtimeShare = new MemoryShare({
@@ -420,6 +487,7 @@ describe("@microsandbox/wasm", () => {
     const sandbox = await makeBuilder().create();
 
     try {
+      assert.equal(sandbox.display, undefined);
       // 1. Standard Sandbox.shell() + pure-memory 9P mounts.
       const out = await sandbox.shell(
         "set -e; hello.sh; cat /workspace/seed.txt; echo guest-wrote-it > /workspace/out.txt; cat /etc/app.toml; hostname",

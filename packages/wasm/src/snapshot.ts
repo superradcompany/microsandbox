@@ -4,27 +4,12 @@
 
 import type { SnapshotStore as SnapshotStoreInterface } from "./types.js";
 
-/** Re-export `SnapshotStore` interface alongside its companion factory object. */
+import { MemorySnapshotStore } from "@superradcompany/wakrun";
+export { MemorySnapshotStore };
 export type SnapshotStore = SnapshotStoreInterface;
 
-/** In-memory [`SnapshotStore`] for tests and ephemeral tab reloads. */
-export class MemorySnapshotStore implements SnapshotStore {
-  private readonly blobs = new Map<string, Uint8Array>();
-
-  async save(id: string, encoded: Uint8Array): Promise<void> {
-    this.blobs.set(id, Uint8Array.from(encoded));
-  }
-
-  async load(id: string): Promise<Uint8Array | null> {
-    const found = this.blobs.get(id);
-    return found ? Uint8Array.from(found) : null;
-  }
-
-  async remove(id: string): Promise<void> {
-    this.blobs.delete(id);
-  }
-}
-
+// Keep the SDK's existing filename encoding and WebKit fallback. Changing
+// either would make saved browser snapshots unreachable after an upgrade.
 /**
  * Browser / mobile WebView [`SnapshotStore`] backed by the Origin Private File
  * System (`navigator.storage.getDirectory()`).
