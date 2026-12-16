@@ -1,0 +1,267 @@
+---
+title: "Sandbox"
+sidebarTitle: "Sandbox"
+description: "Create a sandbox, inspect its state, or stop a running workload with the Go SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) before creating a sandbox. See [Lifecycle](/cloud/sandboxes/lifecycle) for storage and cleanup.
+
+## Functions
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">CreateSandbox()</span>
+
+```go
+func CreateSandbox(ctx context.Context, name string, opts ...SandboxOption) (*Sandbox, error)
+```
+
+Create and boot a new sandbox. Pulls the image if needed, boots the VM, starts the guest agent, and waits until it is ready to accept commands. Sandbox names must be non-empty and no longer than 128 UTF-8 bytes. The returned `*Sandbox` owns the VM process. Call `Close` (or `Stop` + `Close`) when done. See Options for all configuration knobs.
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">ConnectOrCreateSandbox()</span>
+
+```go
+func ConnectOrCreateSandbox(ctx context.Context, name string, opts ...SandboxOption) (*Sandbox, error)
+```
+
+Reuse or create the sandbox with this name. The function connects when it is running, waits while it is starting, starts it when it is created, stopped, or crashed, and creates it only when the name is unused. Options apply only to a new sandbox. Concurrent callers reuse the same sandbox. `WithReplace` and `WithReplaceWithTimeout` are invalid with this function.
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">GetRunningSandbox()</span>
+
+```go
+func GetRunningSandbox(ctx context.Context, name string) (*Sandbox, error)
+```
+
+Get an existing sandbox and connect or start it. Missing resources are errors. Unlike StartSandbox, an already-running sandbox succeeds. The operation captures the selected destination and identity before preparation and refuses a same-name replacement.
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">GetSandbox()</span>
+
+```go
+func GetSandbox(ctx context.Context, name string) (*Sandbox, error)
+```
+
+Look up an existing sandbox without connecting or starting it. Returns `*Sandbox`, retaining its stable identity and selected context. Missing resources return `ErrSandboxNotFound`. `EnsureRunning(ctx)` prepares this receiver explicitly; execution also prepares it automatically. `Info`, `Status` and `Config` fetch live backend information without startup. Call `Close` when finished.
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">ListSandboxes()</span>
+
+```go
+func ListSandboxes(ctx context.Context) (*SandboxPage, error)
+```
+
+Return the first page of known sandboxes (running, stopped, draining, crashed), ordered newest first. The default page size is 20.
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">ListSandboxesWith()</span>
+
+```go
+func ListSandboxesWith(ctx context.Context, options ...SandboxListOption) (*SandboxPage, error)
+```
+
+Return a configured page of unprepared `*Sandbox` resources. Listing performs no per-item connection or startup. Label selectors are applied before pagination and AND-matched.
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">StartSandbox()</span>
+
+```go
+func StartSandbox(ctx context.Context, name string) (*Sandbox, error)
+```
+
+Restart a previously stopped sandbox. The VM reboots using the persisted configuration and returns a live `*Sandbox`.
+
+#### <span className="msb-recv">m.</span><span className="msb-hn">RemoveSandbox()</span>
+
+```go
+func RemoveSandbox(ctx context.Context, name string) error
+```
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Info()</span>
+
+```go
+func (s *Sandbox) Info(ctx context.Context) (*SandboxInfo, error)
+```
+
+Fetch the current identity, status, failure message, and timestamps without starting the sandbox.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Status()</span>
+
+```go
+func (s *Sandbox) Status(ctx context.Context) (SandboxStatus, error)
+```
+
+Fetch the current lifecycle status without starting the sandbox.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">LastFailureMessage()</span>
+
+```go
+func (s *Sandbox) LastFailureMessage(ctx context.Context) (*string, error)
+```
+
+Fetch the latest failure message, or `nil` when none is available.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Name()</span>
+
+```go
+func (s *Sandbox) Name() string
+```
+
+Return the sandbox name.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ID()</span>
+
+```go
+func (s *Sandbox) ID() string
+```
+
+Return the opaque stable identity of this persisted sandbox. It remains unchanged across stop and restart and changes when the reusable name is removed and recreated. Use it for equality, logging, and correlation; do not parse it.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">FS()</span>
+
+```go
+func (s *Sandbox) FS() *SandboxFSOps
+```
+
+Return a filesystem accessor for reading and writing files inside the running sandbox. See Filesystem for the API.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">SSH()</span>
+
+```go
+func (s *Sandbox) SSH() *SandboxSSHOps
+```
+
+Return an SSH accessor for opening a native in-process SSH client or preparing a reusable SSH server endpoint against the running sandbox. See SSH for the API.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Stop()</span>
+
+```go
+func (s *Sandbox) Stop(ctx context.Context, opts ...StopOption) error
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">StopWithTimeout()</span>
+
+```go
+func (s *Sandbox) StopWithTimeout(ctx context.Context, timeout time.Duration) error
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">RequestStop()</span>
+
+```go
+func (s *Sandbox) RequestStop(ctx context.Context) error
+```
+
+Request graceful shutdown and return once the request is sent, without waiting for the sandbox to reach stopped state or scheduling a force-kill. Pair with `WaitUntilStopped` to await termination. A paused sandbox is not force-killed merely because its agent cannot process shutdown.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">WaitUntilStopped()</span>
+
+```go
+func (s *Sandbox) WaitUntilStopped(ctx context.Context) (*SandboxStopResult, error)
+```
+
+Block until the sandbox is observed in a terminal state, then return how it ended.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">WaitForStatus()</span>
+
+```go
+func (s *Sandbox) WaitForStatus(ctx context.Context, status SandboxStatus) error
+```
+
+Returns completion only and never starts the sandbox. The existing resource remains usable; call `Info(ctx)` for a fresh observation afterward. The observed status may change after this wait completes.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Restart()</span>
+
+```go
+func (s *Sandbox) Restart(ctx context.Context, opts ...RestartOption) (*Sandbox, error)
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Destroy()</span>
+
+```go
+func (s *Sandbox) Destroy(ctx context.Context, opts ...DestroyOption) error
+```
+
+Stop and remove this exact sandbox. Defaults to graceful shutdown with a ten-second timeout. Use `WithDestroyForce` or `WithDestroyTimeout` for explicit controls. Returns `ErrSandboxReplaced` instead of deleting a same-name replacement.
+
+## Options
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithImage()</span>
+
+```go
+func WithImage(image string) SandboxOption
+```
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithMemory()</span>
+
+```go
+func WithMemory(mebibytes uint32) SandboxOption
+```
+
+Set the guest memory limit in MiB. This is a limit, not an upfront reservation. Default: `512` MiB.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithCPUs()</span>
+
+```go
+func WithCPUs(cpus uint8) SandboxOption
+```
+
+Set the number of virtual CPUs. This is a limit, not a reservation. Default: `1`.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithWorkdir()</span>
+
+```go
+func WithWorkdir(path string) SandboxOption
+```
+
+Set the default working directory for all commands.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithShell()</span>
+
+```go
+func WithShell(shell string) SandboxOption
+```
+
+Set the shell used by `Shell` and `AttachShell`. Defaults to `/bin/sh` on most images.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithEnv()</span>
+
+```go
+func WithEnv(env map[string]string) SandboxOption
+```
+
+Set environment variables visible to all commands. Called repeatedly, the maps merge; later keys overwrite earlier ones.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithLabels()</span>
+
+```go
+func WithLabels(labels map[string]string) SandboxOption
+```
+
+Attach labels to the sandbox for metrics attribution and `ListSandboxesWith` filtering. Called repeatedly, the maps merge; later keys overwrite earlier ones. Keys must not use the reserved prefixes `sandbox.`, `microsandbox.`, or `service.`.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithLabel()</span>
+
+```go
+func WithLabel(key, value string) SandboxOption
+```
+
+Attach a single label. Shorthand for `WithLabels` with one entry.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithUser()</span>
+
+```go
+func WithUser(user string) SandboxOption
+```
+
+Set the default guest user (UID or name) for all commands.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithEphemeral()</span>
+
+```go
+func WithEphemeral(ephemeral bool) SandboxOption
+```
+
+Mark whether the runtime should remove the sandbox's DB row, on-disk state, logs, and captured output after it reaches a terminal status.
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithEntrypoint()</span>
+
+```go
+func WithEntrypoint(cmd ...string) SandboxOption
+```
+
+Override the image ENTRYPOINT used by default-workload execution. Literal `Exec`, `Attach`, and `Shell` calls ignore it. This is the user workload, **not** the guest PID 1; for that, use `WithInit` instead.

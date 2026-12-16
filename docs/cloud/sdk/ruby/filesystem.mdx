@@ -1,0 +1,89 @@
+---
+title: "Filesystem"
+sidebarTitle: "Filesystem"
+description: "Read or write a file in a running Cloud sandbox with the Ruby SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Ruby application. Use guest paths for files inside the sandbox. [Read results](/cloud/files) before stopping a temporary session.
+
+## Filesystem
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span>
+
+```ruby
+fs.read(path) # => String
+```
+
+Read file bytes.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span>
+
+```ruby
+fs.write(path, data) # => nil
+```
+
+Write a Ruby string as bytes.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span>
+
+```ruby
+fs.mkdir(path) # => nil
+```
+
+Create a guest directory.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span>
+
+```ruby
+fs.list(path) # => Array<Hash>
+```
+
+List directory entries.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">stat()</span>
+
+```ruby
+fs.stat(path) # => Hash
+```
+
+Read metadata.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">exists?()</span>
+
+```ruby
+fs.exists?(path) # => Boolean
+```
+
+Check whether a path exists.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">copy()</span>
+
+```ruby
+fs.copy(from, to) # => nil
+```
+
+Copy within the guest.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">rename()</span>
+
+```ruby
+fs.rename(from, to) # => nil
+```
+
+Rename within the guest.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove()</span>
+
+```ruby
+fs.remove(path) # => nil
+```
+
+Remove a file.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove_dir()</span>
+
+```ruby
+fs.remove_dir(path) # => nil
+```
+
+Remove a directory.

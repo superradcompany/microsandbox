@@ -1,0 +1,259 @@
+---
+title: "Sandbox"
+sidebarTitle: "Sandbox"
+description: "Create a sandbox, inspect its state, or stop a running workload with the Rust SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) before creating a sandbox. See [Lifecycle](/cloud/sandboxes/lifecycle) for storage and cleanup.
+
+## Sandbox
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">remote()</span>
+
+```rust
+fn remote() -> MicrosandboxResult<Sandboxes>
+```
+
+Capture remote environment credentials and endpoint without network I/O. Requires the cloud feature. Missing credentials fail; existing resources keep their destination. See selector examples.
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">builder()</span>
+
+```rust
+fn builder(name: impl Into<String>) -> SandboxBuilder
+```
+
+Create a builder for configuring a new sandbox. The builder lets you set the image, resources, volumes, networking, secrets, and other options before booting the VM. Sandbox names must be non-empty and no longer than 128 UTF-8 bytes. See `SandboxBuilder` for all available options.
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">get_running()</span>
+
+```rust
+async fn get_running(name: &str) -> MicrosandboxResult<Sandbox>
+```
+
+Get an existing sandbox and connect to its run, starting it when stopped. A missing sandbox is an error; this never creates one. Unlike explicit start, an already-running sandbox succeeds. If the name is replaced during preparation, the operation fails instead of targeting the replacement.
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">get()</span>
+
+```rust
+async fn get(name: &str) -> MicrosandboxResult<Sandbox>
+```
+
+Look up an existing sandbox without starting it or connecting to its guest. The result is the same Sandbox type returned by creation. Guest execution prepares it automatically, while inspection remains non-starting. A missing or replaced resource is an error.
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">list()</span>
+
+```rust
+async fn list() -> MicrosandboxResult<SandboxPage>
+```
+
+Return the first page of sandboxes (running, stopped, and crashed), ordered newest first. The default page size is 20.
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">list_with()</span>
+
+```rust
+async fn list_with(
+    configure: impl FnOnce(SandboxListBuilder) -> SandboxListBuilder,
+) -> MicrosandboxResult<SandboxPage>
+```
+
+Return a configured page of sandboxes. Limits must be between 1 and 100. Labels are AND-matched before pagination.
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">remove()</span>
+
+```rust
+async fn remove(name: &str) -> MicrosandboxResult<()>
+```
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">start()</span>
+
+```rust
+async fn start(name: &str) -> MicrosandboxResult<Sandbox>
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">id()</span>
+
+```rust
+fn id(&self) -> SandboxId
+```
+
+Return the opaque stable identity of this persisted sandbox. The ID is backend-qualified, remains unchanged across stop and restart, and changes when the name is removed and recreated. Treat it as an equality and correlation token; do not parse it.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fs()</span>
+
+```rust
+fn fs(&self) -> SandboxFsOps<'_>
+```
+
+Get a filesystem handle for reading and writing files inside the running sandbox. See Filesystem for API details.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">name()</span>
+
+```rust
+fn name(&self) -> &str
+```
+
+Get the sandbox name.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">request_stop()</span>
+
+```rust
+async fn request_stop(&self) -> MicrosandboxResult<()>
+```
+
+Request graceful shutdown and return once the request is sent, without waiting for confirmation that the sandbox stopped. Pair with `wait_until_stopped()` when you need to wait for the sandbox to stop.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span>
+
+```rust
+async fn stop(&self) -> MicrosandboxResult<()>
+```
+
+Request graceful shutdown and wait indefinitely for the targeted run to become terminal and release runtime ownership. Success allows immediate removal without racing teardown. Cancelling the wait does not kill the sandbox or undo a delivered request. Paused or unreachable sandboxes return an error; resume explicitly or choose `kill()` when force termination is intended.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop_with_timeout()</span>
+
+```rust
+async fn stop_with_timeout(&self, timeout: Duration) -> MicrosandboxResult<()>
+```
+
+Apply one total budget to graceful dispatch and completion. Expiry returns `MicrosandboxError::StopTimeout` without killing; `Duration::ZERO` expires before dispatch. A shutdown request already sent may complete later. Only explicit `kill()` requests force termination.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">wait_until_stopped()</span>
+
+```rust
+async fn wait_until_stopped(&self) -> MicrosandboxResult<SandboxStopResult>
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">wait_for_status()</span>
+
+```rust
+async fn wait_for_status(&self, status: SandboxStatus) -> MicrosandboxResult<()>
+```
+
+Returns completion only and never starts the sandbox. The existing resource remains usable; call `info()` for a fresh observation afterward. The observed status may change after this wait completes.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">restart()</span>
+
+```rust
+async fn restart(&self) -> MicrosandboxResult<Sandbox>
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">destroy()</span>
+
+```rust
+async fn destroy(&self) -> MicrosandboxResult<()>
+```
+
+Gracefully stop and remove this exact sandbox. Unlike `remove_persisted()`, `destroy` accepts a running sandbox, waits for it to shut down, and then deletes its persisted state.
+
+## SandboxBuilder
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">slug()</span>
+
+```rust
+fn slug(self, slug: impl Into<String>) -> Self
+```
+
+Request a globally unique cloud slug. When omitted, managed cloud assigns one; creation fails if the requested slug is already taken.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">cpus()</span>
+
+```rust
+fn cpus(self, count: u8) -> Self
+```
+
+Set the number of virtual CPUs. This is a limit, not a reservation. Default: `1`.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">create()</span>
+
+```rust
+async fn create(self) -> MicrosandboxResult<Sandbox>
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">connect_or_create()</span>
+
+```rust
+async fn connect_or_create(self) -> MicrosandboxResult<Sandbox>
+```
+
+Reuse or create the sandbox with this name. The method connects when it is running, waits while it is starting, starts it when it is created, stopped, or crashed, and creates it only when the name is unused. Builder configuration applies only to a new sandbox. Concurrent callers reuse the same sandbox. Combining this method with `replace()` returns `InvalidConfig`.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">entrypoint()</span>
+
+```rust
+fn entrypoint(self, cmd: impl IntoIterator<Item = impl Into<String>>) -> Self
+```
+
+Override the image ENTRYPOINT used by default-workload execution. `Sandbox::exec_default` combines it with the effective CMD. Literal `Sandbox::exec`, `Sandbox::attach`, and `Sandbox::shell` calls ignore it.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">env()</span>
+
+```rust
+fn env(self, key: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Set an environment variable visible to all commands. Can be called multiple times. Per-command env vars (via `exec_with`) are merged on top.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">cmd()</span>
+
+```rust
+fn cmd(self, cmd: impl IntoIterator<Item = impl Into<String>>) -> Self
+```
+
+Override the image CMD used by default-workload execution. An empty array explicitly clears the image CMD. This describes durable configuration and does not execute anything during `create()`.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">image()</span>
+
+```rust
+fn image(self, image: impl IntoImage) -> Self
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">memory()</span>
+
+```rust
+fn memory(self, size: impl Into<Mebibytes>) -> Self
+```
+
+Set the guest memory size. Physical pages are only allocated as the guest touches them, so this is a limit, not an upfront reservation. Default: `512` MiB.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">shell()</span>
+
+```rust
+fn shell(self, shell: impl Into<String>) -> Self
+```
+
+Set the shell used by `Sandbox::shell()`. Default: `/bin/sh`.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">user()</span>
+
+```rust
+fn user(self, user: impl Into<String>) -> Self
+```
+
+Set the default guest user for all commands.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">workdir()</span>
+
+```rust
+fn workdir(self, path: impl Into<String>) -> Self
+```
+
+Set the default working directory for all commands.
+
+## SandboxListBuilder
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">label()</span>
+
+```rust
+label(key, value)
+```
+
+Require one label; repeated calls are AND-matched.
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">labels()</span>
+
+```rust
+labels(iterable)
+```
+
+Add several AND-matched labels

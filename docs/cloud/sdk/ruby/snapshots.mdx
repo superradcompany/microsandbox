@@ -1,0 +1,55 @@
+---
+title: "Disk snapshots"
+sidebarTitle: "Disk snapshots"
+description: "Look up a saved disk in your organization with the Ruby SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Ruby application. [Capture the disk](/cloud/snapshots) from a stopped persistent sandbox. Wait for the operation to succeed. Use the resulting ID for an exact lookup.
+
+## Checkpoint
+
+#### <span className="msb-recv">Microsandbox::Checkpoint.</span><span className="msb-hn">get()</span>
+
+```ruby
+Microsandbox::Checkpoint.get(name) # => Checkpoint
+```
+
+Look up snapshot metadata using the selected backend.
+
+#### <span className="msb-recv">Microsandbox::Checkpoint.</span><span className="msb-hn">list()</span>
+
+```ruby
+Microsandbox::Checkpoint.list # => Array<Checkpoint>
+```
+
+#### <span className="msb-recv">snapshot.</span><span className="msb-hn">size_bytes</span>
+
+```ruby
+snapshot.size_bytes # => Integer | nil
+```
+
+#### <span className="msb-recv">snapshot.</span><span className="msb-hn">reference</span>
+
+```ruby
+snapshot.reference # => String
+```
+
+#### <span className="msb-recv">snapshot.</span><span className="msb-hn">name</span>
+
+```ruby
+handle.name # => String | nil
+```
+
+#### <span className="msb-recv">snapshot.</span><span className="msb-hn">image_ref</span>
+
+```ruby
+handle.image_ref # => String
+```
+
+#### <span className="msb-recv">snapshot.</span><span className="msb-hn">id</span>
+
+```ruby
+snapshot.id # => String
+```
+
+Stable identity captured at selection time; no backend I/O.

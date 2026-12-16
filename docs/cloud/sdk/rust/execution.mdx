@@ -1,0 +1,281 @@
+---
+title: "Execution"
+sidebarTitle: "Execution"
+description: "Run a program and read its output with the Rust SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Rust application. Pass arguments separately to the executable. Use a shell for redirection or pipelines. A nonzero exit status comes from the guest. Check standard error before retrying. [Run a command](/cloud/commands).
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span>
+
+```rust
+async fn exec(
+    &self,
+    cmd: impl Into<String>,
+    args: impl IntoIterator<Item = impl Into<String>>,
+) -> MicrosandboxResult<ExecOutput>
+```
+
+Run a command inside the sandbox and wait for it to complete. Collects all stdout and stderr into memory and returns them along with the exit status. `cmd` is passed literally to the guest agent: the image ENTRYPOINT is **not** consulted, and `args` are not shell-interpreted. For long-running processes or large output, use `exec_stream()`; for shell syntax like pipes and redirects, use `shell()`.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec_with()</span>
+
+```rust
+async fn exec_with(
+    &self,
+    cmd: impl Into<String>,
+    f: impl FnOnce(ExecOptionsBuilder) -> ExecOptionsBuilder,
+) -> MicrosandboxResult<ExecOutput>
+```
+
+Run a command with per-execution overrides and wait for completion. The closure receives an `ExecOptionsBuilder` to set args, working directory, environment variables, user, timeout, resource limits, stdin mode, and TTY allocation. These overrides apply only to this execution and don't change the sandbox's defaults.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">shell()</span>
+
+```rust
+async fn shell(&self, script: impl Into<String>) -> MicrosandboxResult<ExecOutput>
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec_stream()</span>
+
+```rust
+async fn exec_stream(
+    &self,
+    cmd: impl Into<String>,
+    args: impl IntoIterator<Item = impl Into<String>>,
+) -> MicrosandboxResult<ExecHandle>
+```
+
+Run a command with streaming output. Returns an `ExecHandle` that emits stdout, stderr, started, and exit events as they happen, rather than buffering everything until the command finishes. Use this for long-running processes, large output, or when you need to process output incrementally.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec_stream_with()</span>
+
+```rust
+async fn exec_stream_with(
+    &self,
+    cmd: impl Into<String>,
+    f: impl FnOnce(ExecOptionsBuilder) -> ExecOptionsBuilder,
+) -> MicrosandboxResult<ExecHandle>
+```
+
+Streaming execution with per-execution overrides. Enable `stdin_pipe()` to write to the process's stdin via `ExecHandle::take_stdin()`, and `tty(true)` to allocate a pseudo-terminal for interactive programs like shells, REPLs, or editors.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">shell_stream()</span>
+
+```rust
+async fn shell_stream(&self, script: impl Into<String>) -> MicrosandboxResult<ExecHandle>
+```
+
+Like `shell()`, but returns a streaming `ExecHandle` instead of waiting for completion.
+
+## ExecOptionsBuilder
+
+#### <span className="msb-recv">exec_options.</span><span className="msb-hn">cwd()</span>
+
+```rust
+fn cwd(self, cwd: impl Into<String>) -> Self
+```
+
+Override the working directory for this command. Overrides the sandbox default set via the builder's `workdir`.
+
+#### <span className="msb-recv">exec_options.</span><span className="msb-hn">user()</span>
+
+```rust
+fn user(self, user: impl Into<String>) -> Self
+```
+
+Override the guest user for this command.
+
+#### <span className="msb-recv">exec_options.</span><span className="msb-hn">env()</span>
+
+```rust
+fn env(self, key: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Set an environment variable for this command. Merged on top of the sandbox-level env vars.
+
+#### <span className="msb-recv">exec_options.</span><span className="msb-hn">envs()</span>
+
+```rust
+fn envs(
+    self,
+    vars: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+) -> Self
+```
+
+Set multiple environment variables for this command at once.
+
+#### <span className="msb-recv">exec_options.</span><span className="msb-hn">timeout()</span>
+
+```rust
+fn timeout(self, timeout: Duration) -> Self
+```
+
+Kill the process with SIGKILL if it hasn't exited within this duration.
+
+## AttachOptionsBuilder
+
+#### <span className="msb-recv">attach_options.</span><span className="msb-hn">cwd()</span>
+
+```rust
+fn cwd(self, cwd: impl Into<String>) -> Self
+```
+
+Override the working directory for the attached session.
+
+#### <span className="msb-recv">attach_options.</span><span className="msb-hn">user()</span>
+
+```rust
+fn user(self, user: impl Into<String>) -> Self
+```
+
+Override the guest user for the attached session.
+
+#### <span className="msb-recv">attach_options.</span><span className="msb-hn">env()</span>
+
+```rust
+fn env(self, key: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Set an environment variable for the attached session. Merged on top of the sandbox-level env vars.
+
+#### <span className="msb-recv">attach_options.</span><span className="msb-hn">envs()</span>
+
+```rust
+fn envs(
+    self,
+    vars: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+) -> Self
+```
+
+Set multiple environment variables for the attached session at once.
+
+## ExecHandle
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">recv()</span>
+
+```rust
+recv()
+```
+
+Receive the next event. `None` when the session has ended and all output has been delivered.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">wait()</span>
+
+```rust
+wait()
+```
+
+Wait for the process to exit, discarding any remaining output. Once `wait()`, `collect()`, or `recv()` observes a terminal outcome, later `wait()` calls return the recorded exit status or terminal execution error. They do not rerun the command or replay output. A nonzero exit remains an exit status. Cancelling a wait or losing the transport does not establish that the command finished.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">collect()</span>
+
+```rust
+collect()
+```
+
+Wait for exit and collect all remaining stdout/stderr. Completion remains available to `wait()` afterward; collected output is not retained for replay.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">take_stdin()</span>
+
+```rust
+take_stdin()
+```
+
+Take the stdin writer. Only available if `stdin_pipe()` was set; returns `None` after the first call.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">signal()</span>
+
+```rust
+signal(signal)
+```
+
+Send a POSIX signal to the process (e.g. `libc::SIGTERM`).
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">kill()</span>
+
+```rust
+kill()
+```
+
+Send SIGKILL to the process.
+
+## ExecControl
+
+#### <span className="msb-recv">control.</span><span className="msb-hn">signal()</span>
+
+```rust
+signal(signal)
+```
+
+Send a POSIX signal to the process (e.g. `libc::SIGTERM`).
+
+#### <span className="msb-recv">control.</span><span className="msb-hn">kill()</span>
+
+```rust
+kill()
+```
+
+Send SIGKILL to the process.
+
+## ExecSink
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">write()</span>
+
+```rust
+write(data)
+```
+
+Write bytes to the process's stdin. The write completes once the guest accepts the data, so it waits while the command is slow to read. For a command that also produces output, read output concurrently to avoid blocking each other. Writing empty data does nothing. Call `close()` when done writing; in pipe mode it sends EOF.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">close()</span>
+
+```rust
+close()
+```
+
+Close stdin. The process sees EOF on its stdin.
+
+## ExecOutput
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">status()</span>
+
+```rust
+status()
+```
+
+Exit code and success flag.
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">stdout()</span>
+
+```rust
+stdout()
+```
+
+Collected stdout decoded as UTF-8. Errors if the output is not valid UTF-8.
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">stderr()</span>
+
+```rust
+stderr()
+```
+
+Collected stderr decoded as UTF-8.
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">stdout_bytes()</span>
+
+```rust
+stdout_bytes()
+```
+
+Raw stdout bytes without decoding.
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">stderr_bytes()</span>
+
+```rust
+stderr_bytes()
+```
+
+Raw stderr bytes without decoding.

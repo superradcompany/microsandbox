@@ -1,0 +1,20 @@
+[SETTINGS]
+normalfont=DejaVu Sans,100
+basecolor=#eeeff7
+backcolor=#fcfcff
+forecolor=#28263e
+bordercolor=#d4d5e6
+hilitecolor=#eeeff7
+shadowcolor=#e4e5f1
+selbackcolor=#7052c2
+selforecolor=#ffffff
+selmenubackcolor=#7052c2
+selmenutextcolor=#ffffff
+tipbackcolor=#25243b
+tipforecolor=#fbfaff
+scrollbarsize=14
+iconpath=/usr/share/msb
+
+[FILETYPES]
+defaultdirbinding=;Folder;files-48.png;files-18.png;inode/directory
+txt=adie %s &;Text document;page-48.png;page-18.png;text/plain

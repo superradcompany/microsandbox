@@ -10,7 +10,7 @@ on:
       - scripts/ci/test_installer_selection.py
       - scripts/ci/test-install-selection.ps1
       - .github/workflows/release*.yml
-      - docs/getting-started/versions.mdx
+      - docs/desktop/native/getting-started/versions.mdx
   push:
     branches: [main]
     paths:
@@ -21,7 +21,7 @@ on:
       - scripts/ci/test_installer_selection.py
       - scripts/ci/test-install-selection.ps1
       - .github/workflows/release*.yml
-      - docs/getting-started/versions.mdx
+      - docs/desktop/native/getting-started/versions.mdx
 
 permissions:
   contents: read

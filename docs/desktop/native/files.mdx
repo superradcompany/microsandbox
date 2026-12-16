@@ -1,0 +1,34 @@
+---
+title: Read and copy files in a local VM
+sidebarTitle: Files
+description: Inspect a file inside the VM or copy it to your computer.
+---
+
+To read a single file, start a temporary sandbox and print the file in your terminal.
+
+```bash
+msb run --local alpine -- cat /etc/alpine-release
+```
+
+You’ll see the Alpine version number. The file belongs to the VM, even if your computer also runs Linux.
+
+## Copy a file out of the VM
+
+Use the [named sandbox](/desktop/native/commands) from the previous guide. The path before the colon names the sandbox. The second path is relative to your current directory on the host.
+
+```bash
+msb copy --local workshop:/etc/alpine-release ./alpine-version.txt
+```
+
+Open `alpine-version.txt` on your computer. This copy stays there after you remove the VM.
+
+## Copy a file into the VM
+
+Reverse the order of the paths to send a file back into the sandbox.
+
+```bash
+msb copy --local ./alpine-version.txt workshop:/tmp/version.txt
+msb exec --local workshop -- cat /tmp/version.txt
+```
+
+To work with files in application code, use the [filesystem API](/desktop/native/sandboxes/filesystem). To reuse a whole disk, [save a snapshot](/desktop/native/snapshots).

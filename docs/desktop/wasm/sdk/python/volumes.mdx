@@ -1,0 +1,845 @@
+---
+title: Volumes
+"og:title": Python SDK Volumes reference
+description: Create and mount persistent sandbox volumes with the Python SDK.
+keywords: ["Python SDK", "Python volumes", "microsandbox volumes"]
+---
+
+See [Volumes](/desktop/wasm/sandboxes/volumes) for usage examples.
+
+## Volume
+
+Creation, lookup and list items return the same `Volume` type. Each resource retains its destination and stable identity. Dropping it does not delete storage.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">id</span>
+
+`str`
+
+An opaque identity for this connection. Reading it does not contact the backend. A replacement with the same name has a different identity.
+
+<p className="msb-member-group" id="instance-properties">Instance properties</p>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">name</span>
+
+`str`
+
+Volume name.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">path</span>
+
+`str`
+
+Host path to the volume's directory.
+
+<p className="msb-member-group">Static methods</p>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">owned()</span>
+
+```python
+def owned(
+    *,
+    kind: VolumeKind | None = None,
+    size_mib: int | None = None,
+    quota_mib: int | None = None,
+    readonly: bool = False,
+    noexec: bool = False,
+    nosuid: bool = False,
+    nodev: bool = False,
+
+    uid: int | None = None,
+    gid: int | None = None,
+) -> MountConfig
+```
+
+Use `Volume.owned()` to configure local storage allocated for one sandbox. It starts empty, survives stop/start and reboot, and is deleted with the sandbox. Owned mounts do not appear in `Volume.list()` and cannot be shared or removed independently.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">create()</span>
+
+```python
+async def create(
+    name: str,
+    *,
+    kind: VolumeKind = VolumeKind.DIRECTORY,
+    size_mib: int | None = None,
+    quota_mib: int | None = None,
+    labels: dict[str, str] | None = None,
+) -> Volume
+```
+
+<Accordion title="Example">
+
+```python
+from microsandbox import VolumeKind
+
+await Volume.create("pip-cache", quota_mib=2048)
+await Volume.create("docker-data", kind=VolumeKind.DISK, size_mib=20 * 1024)
+```
+
+</Accordion>
+
+Create a new named volume of the selected [`VolumeKind`](#volumekind). Disk volumes require `size_mib`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>kind</code><a className="msb-type" href="#volumekind">VolumeKind</a></div>
+    <div className="msb-param-desc">Volume kind. Defaults to <code>DIRECTORY</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size_mib</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Disk capacity in MiB; required with <code>kind=VolumeKind.DISK</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>quota_mib</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Quota in MiB recorded for directory volumes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels</code><span className="msb-type">dict[str, str] | None</span></div>
+    <div className="msb-param-desc">Metadata labels.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#instance-properties">Volume</a></div>
+    <div className="msb-param-desc">Created volume, exposing <code>name</code> and <code>path</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get()</span>
+
+```python
+async def get(name: str) -> Volume
+```
+
+<Accordion title="Example">
+
+```python
+handle = await Volume.get("pip-cache")
+print(handle.kind, handle.used_bytes)
+```
+
+</Accordion>
+
+Get a lightweight handle to an existing named volume, with its metadata and a direct filesystem handle.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volume">Volume</a></div>
+    <div className="msb-param-desc">Handle with metadata and a filesystem accessor.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">list()</span>
+
+```python
+async def list() -> list[Volume]
+```
+
+<Accordion title="Example">
+
+```python
+for v in await Volume.list():
+    print(v.name, v.used_bytes)
+```
+
+</Accordion>
+
+List all named volumes.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volume">list[Volume]</a></div>
+    <div className="msb-param-desc">All volume handles.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">remove()</span>
+
+```python
+async def remove(name: str) -> None
+```
+
+<Accordion title="Example">
+
+```python
+await Volume.remove("pip-cache")
+```
+
+</Accordion>
+
+Delete a named volume and its contents. Fails if the volume is currently mounted.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info()</span>
+
+```python
+info = await volume.info()
+print(info["quota_mib"], info["used_bytes"], info["capacity_bytes"], info["labels"])
+```
+
+Fetch current metadata for the captured identity. Mutable quota, usage, capacity, and labels require this live lookup; `None` means a measurement is unavailable. Lookup failures propagate without stale fallback. The returned `VolumeInfo` dictionary contains the same `VolumeKind` enum as the resource getter.
+
+<p className="msb-member-group" id="mount-factories">Mount factories</p>
+
+Static factory methods on `Volume` that build a [`MountConfig`](#mountconfig). Pass the result as a value in the `volumes` dict when creating a sandbox, keyed by the guest mount point.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">bind()</span>
+
+```python
+def bind(
+    path: str,
+    *,
+    readonly: bool = False,
+    noexec: bool = False,
+    nosuid: bool = False,
+    nodev: bool = False,
+
+    uid: int | None = None,
+    gid: int | None = None,
+) -> MountConfig
+```
+
+<Accordion title="Example">
+
+```python
+sb = await Sandbox.create(
+    "build",
+    image="python",
+    volumes={"/src": Volume.bind("/home/me/project", readonly=True)},
+)
+```
+
+</Accordion>
+
+Mount a host directory into the sandbox. Changes in the guest are reflected on the host and vice versa.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Directory path on the host.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>readonly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Mount as read-only.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>noexec</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Prevent direct execution from the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nosuid</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore setuid and setgid privilege elevation from files on the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nodev</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore device files on the mount.</div>
+  </div>
+
+
+  <div className="msb-param">
+    <div className="msb-param-key"><code>uid</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Guest uid fallback for host files without a per-file stat override; set together with <code>gid</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>gid</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Guest gid fallback for host files without a per-file stat override; set together with <code>uid</code>.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#mountconfig">MountConfig</a></div>
+    <div className="msb-param-desc">Mount configuration.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">named()</span>
+
+```python
+def named(
+    name: str,
+    *,
+    mode: NamedVolumeMode | None = None,
+    kind: VolumeKind | None = None,
+    size_mib: int | None = None,
+    quota_mib: int | None = None,
+    readonly: bool = False,
+    noexec: bool = False,
+    nosuid: bool = False,
+    nodev: bool = False,
+
+    uid: int | None = None,
+    gid: int | None = None,
+) -> MountConfig
+```
+
+<Accordion title="Example">
+
+```python
+from microsandbox import NamedVolumeMode
+
+sb = await Sandbox.create(
+    "worker",
+    image="python",
+    volumes={
+        "/root/.cache/pip": Volume.named("pip-cache"),
+        "/etc/config": Volume.named(
+            "shared-config",
+            mode=NamedVolumeMode.ENSURE_EXISTS,
+            readonly=True,
+        ),
+    },
+)
+```
+
+</Accordion>
+
+Mount a named volume. By default the volume must already exist; set `mode` to control creation behavior and use `kind`, `size_mib`, and `quota_mib` when creating it.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mode</code><a className="msb-type" href="#namedvolumemode">NamedVolumeMode | None</a></div>
+    <div className="msb-param-desc">Whether to require, create, or ensure the named volume.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>kind</code><a className="msb-type" href="#volumekind">VolumeKind | None</a></div>
+    <div className="msb-param-desc">Storage kind when the mount may create the volume.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size_mib</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Disk capacity when creating a disk volume.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>quota_mib</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Quota when creating a directory volume.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>readonly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Mount as read-only.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>noexec</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Prevent direct execution from the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nosuid</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore setuid and setgid privilege elevation from files on the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nodev</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore device files on the mount.</div>
+  </div>
+
+
+  <div className="msb-param">
+    <div className="msb-param-key"><code>uid</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Guest uid fallback; set together with <code>gid</code> and use only with directory-backed volumes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>gid</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Guest gid fallback; set together with <code>uid</code> and use only with directory-backed volumes.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#mountconfig">MountConfig</a></div>
+    <div className="msb-param-desc">Mount configuration.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">tmpfs()</span>
+
+```python
+def tmpfs(
+    *,
+    size_mib: int | None = None,
+    readonly: bool = False,
+    noexec: bool = False,
+    nosuid: bool = False,
+    nodev: bool = False,
+) -> MountConfig
+```
+
+<Accordion title="Example">
+
+```python
+sb = await Sandbox.create(
+    "scratch",
+    image="python",
+    volumes={"/tmp/work": Volume.tmpfs(size_mib=256)},
+)
+```
+
+</Accordion>
+
+Use an in-memory filesystem. Contents are discarded when the sandbox stops.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size_mib</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Maximum size in MiB.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>readonly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Mount as read-only.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>noexec</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Prevent direct execution from the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nosuid</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore setuid and setgid privilege elevation from files on the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nodev</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore device files on the mount.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#mountconfig">MountConfig</a></div>
+    <div className="msb-param-desc">Mount configuration.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">disk()</span>
+
+```python
+def disk(
+    path: str,
+    *,
+    format: DiskImageFormat | None = None,
+    fstype: str | None = None,
+    readonly: bool = False,
+    noexec: bool = False,
+    nosuid: bool = False,
+    nodev: bool = False,
+) -> MountConfig
+```
+
+<Accordion title="Example">
+
+```python
+sb = await Sandbox.create(
+    "db",
+    image="postgres",
+    volumes={"/var/lib/postgresql": Volume.disk("/data/pg.qcow2", fstype="ext4")},
+)
+```
+
+</Accordion>
+
+Mount a host disk image as a virtio-blk device. `format` is the disk image format (`"qcow2"`, `"raw"`, or `"vmdk"`); when omitted it is inferred from the file extension. `fstype` (e.g. `"ext4"`) is the inner filesystem agentd mounts; when omitted, agentd probes `/proc/filesystems` for a type that mounts cleanly.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Host path to the disk image.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>format</code><a className="msb-type" href="#diskimageformat">DiskImageFormat | None</a></div>
+    <div className="msb-param-desc">Disk image format hint. See <a href="#diskimageformat">DiskImageFormat</a>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>fstype</code><span className="msb-type">str | None</span></div>
+    <div className="msb-param-desc">Inner filesystem type.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>readonly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Mount as read-only.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>noexec</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Prevent direct execution from the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nosuid</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore setuid and setgid privilege elevation from files on the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nodev</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore device files on the mount.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#mountconfig">MountConfig</a></div>
+    <div className="msb-param-desc">Mount configuration.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">kind</span>
+
+[`VolumeKind`](#volumekind)
+
+Volume storage kind
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">quota_mib</span>
+
+`int \| None`
+
+Storage quota in MiB
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">used_bytes</span>
+
+`int`
+
+Recorded usage at resource creation or lookup; not a live measurement.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">capacity_bytes</span>
+
+`int \| None`
+
+Disk capacity in bytes
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">disk_format</span>
+
+[`DiskImageFormat \| None`](#diskimageformat)
+
+Disk image format
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">disk_fstype</span>
+
+`str \| None`
+
+Disk filesystem type
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">labels</span>
+
+`dict[str, str]`
+
+Metadata labels
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">created_at</span>
+
+`float \| None`
+
+Creation timestamp (ms since epoch)
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">fs</span>
+
+[`VolumeFs`](#volumefs)
+
+Host-side filesystem handle
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">destroy()</span>
+
+```python
+destroy()
+```
+
+Delete this volume
+
+<p className="msb-label">Returns</p>
+
+*(async)* `None`
+
+## VolumeFs
+
+<p className="msb-backref">Returned by <a href="#volume">Volume.fs</a></p>
+
+Host-side filesystem operations for a named volume.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span>
+
+```python
+async def read(path: str) -> bytes
+```
+
+<Accordion title="Example">
+
+```python
+handle = await Volume.get("pip-cache")
+data = await handle.fs.read("index.json")
+```
+
+</Accordion>
+
+Read the entire contents of a file as raw bytes.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">bytes</span></div>
+    <div className="msb-param-desc">File contents as raw bytes.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read_text()</span>
+
+```python
+async def read_text(path: str) -> str
+```
+
+Read the entire contents of a file and decode it as UTF-8.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">File contents as a string.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span>
+
+```python
+async def write(path: str, data: bytes) -> None
+```
+
+<Accordion title="Example">
+
+```python
+handle = await Volume.get("pip-cache")
+await handle.fs.write("seed.txt", b"hello")
+```
+
+</Accordion>
+
+Write content to a file, creating it if it doesn't exist and overwriting if it does.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>data</code><span className="msb-type">bytes</span></div>
+    <div className="msb-param-desc">File content.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span>
+
+```python
+async def list(path: str) -> list[FsEntry]
+```
+
+List the entries in a directory.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/desktop/wasm/sdk/python/filesystem#fsentry">list[FsEntry]</a></div>
+    <div className="msb-param-desc">Directory entries.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span>
+
+```python
+async def mkdir(path: str) -> None
+```
+
+Create a directory and all parent directories.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove_file()</span>
+
+```python
+async def remove_file(path: str) -> None
+```
+
+Remove a file.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">exists()</span>
+
+```python
+async def exists(path: str) -> bool
+```
+
+Check whether a path exists within the volume.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Path relative to the volume root.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc"><code>True</code> if the path exists.</div>
+  </div>
+</div>
+
+## Types
+
+### MountConfig
+
+<p className="msb-backref">Returned by <a href="#volume-bind">Volume.bind()</a>, <a href="#volume-named">Volume.named()</a>, <a href="#volume-tmpfs">Volume.tmpfs()</a>, <a href="#volume-disk">Volume.disk()</a></p>
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| kind | [`MountKind`](#mountkind) | - | Type of mount (required) |
+| bind | `str \| None` | `None` | Host path for bind mounts |
+| named | `str \| None` | `None` | Volume name for named mounts |
+| named_mode | [`NamedVolumeMode`](#namedvolumemode)` \| None` | `None` | Named-volume creation behavior |
+| named_kind | [`VolumeKind`](#volumekind)` \| None` | `None` | Storage kind for created named volumes |
+| quota_mib | `int \| None` | `None` | Quota in MiB for directory named volumes |
+| size_mib | `int \| None` | `None` | Size limit for tmpfs, or capacity for disk named volumes |
+| readonly | `bool` | `False` | Whether the mount is read-only |
+| noexec | `bool` | `False` | Whether direct execution from the mount is disabled |
+| nosuid | `bool` | `False` | Whether setuid/setgid privilege elevation is ignored |
+| nodev | `bool` | `False` | Whether device files on the mount are ignored |
+| disk | `str \| None` | `None` | Host path to a disk image for disk mounts |
+| format | [`DiskImageFormat`](#diskimageformat)` \| None` | `None` | Disk image format for disk mounts |
+| fstype | `str \| None` | `None` | Inner filesystem type for disk mounts |
+
+| override_uid | `int \| None` | `None` | Guest uid fallback for host files without a per-file override; set through factory `uid=` with `gid=` |
+| override_gid | `int \| None` | `None` | Guest gid fallback for host files without a per-file override; set through factory `gid=` with `uid=` |
+
+### MountKind
+
+<p className="msb-backref">Used by <a href="#mountconfig">MountConfig</a></p>
+
+String enum (`StrEnum`) for the type of mount.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `MountKind.BIND` | `"bind"` | Host bind mount |
+| `MountKind.NAMED` | `"named"` | Named volume mount |
+| `MountKind.TMPFS` | `"tmpfs"` | In-memory filesystem |
+| `MountKind.DISK` | `"disk"` | Host disk image mount |
+
+### VolumeKind
+
+<p className="msb-backref">Used by <a href="#volume-create">Volume.create()</a> · <a href="#volume-named">Volume.named()</a> · <a href="#volume">Volume.kind</a></p>
+
+Storage kind for a named volume.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `VolumeKind.DIRECTORY` | `"dir"` | Directory-backed volume mounted through 9P |
+| `VolumeKind.DISK` | `"disk"` | Raw ext4 disk-image volume mounted through virtio-blk |
+
+### NamedVolumeMode
+
+<p className="msb-backref">Used by <a href="#volume-named">Volume.named(mode=...)</a> · <a href="#mountconfig">MountConfig.named_mode</a></p>
+
+Creation behavior for a named volume mount.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `NamedVolumeMode.EXISTING` | `"existing"` | Require the named volume to exist |
+| `NamedVolumeMode.CREATE` | `"create"` | Create a new named volume |
+| `NamedVolumeMode.ENSURE_EXISTS` | `"ensure-exists"` | Reuse the named volume if present, otherwise create it |
+
+### DiskImageFormat
+
+<p className="msb-backref">Used by <a href="#volume-disk">Volume.disk()</a>, <a href="#mountconfig">MountConfig</a></p>
+
+String enum (`StrEnum`) for the format of a backing disk image.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `DiskImageFormat.QCOW2` | `"qcow2"` | QEMU copy-on-write v2 image |
+| `DiskImageFormat.RAW` | `"raw"` | Raw disk image |
+| `DiskImageFormat.VMDK` | `"vmdk"` | VMware disk image |

@@ -1,0 +1,43 @@
+---
+title: Read files from a cloud sandbox
+sidebarTitle: Files
+description: Bring a result back to your computer before the sandbox shuts down.
+---
+
+A temporary sandbox disappears when it stops. If the result is text, print it while the command is running. With [your API key set](/cloud/quickstart#set-your-api-key), run this in your terminal.
+
+```bash
+msb run --remote alpine -- cat /etc/alpine-release
+```
+
+Your terminal prints the Alpine version from the remote machine.
+
+## Read a file from your application
+
+The SDK can read a file through the sandbox connection. This example reads the version into a string before stopping the sandbox.
+
+```typescript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote().builder("read-version")
+  .image("alpine")
+  .ephemeral(true)
+  .create();
+
+try {
+  const version = await sb.fs().readToString("/etc/alpine-release");
+  console.log(version.trim());
+} finally {
+  await sb.stop();
+}
+```
+
+## Download a file from a named sandbox
+
+If you have a [named sandbox](/cloud/commands#keep-a-named-sandbox) called `workshop`, copy a file to your current directory.
+
+```bash
+msb copy --remote workshop:/etc/alpine-release ./alpine-version.txt
+```
+
+The copy on your computer is independent of the sandbox. If you need the rest of the files too, [save the sandbox disk](/cloud/snapshots).

@@ -1,0 +1,14 @@
+XClock.title: Clock
+XClock.geometry: 222x222
+XClock*background: #23243d
+XClock*foreground: #efeaff
+XClock*hourColor: #c7abff
+XClock*minuteColor: #fff8fe
+XClock*majorColor: #ede4ff
+XClock*minorColor: #73728f
+XClock*padding: 12
+
+XEyes.title: Eyes
+XEyes*foreground: #242035
+XEyes*outline: #8482b5
+XEyes*center: #f4f3ff

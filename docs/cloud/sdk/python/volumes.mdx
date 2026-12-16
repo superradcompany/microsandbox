@@ -1,0 +1,113 @@
+---
+title: "Volumes"
+sidebarTitle: "Volumes"
+description: "Create and reuse a directory in your organization with the Python SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Python application. [Create the volume](/cloud/sandboxes/volumes) before mounting it. Specify any quota in whole GiB. Use the organization’s default volume for host paths.
+
+## Volume
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get_default()</span>
+
+```python
+async def get_default() -> Volume
+```
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">create()</span>
+
+```python
+async def create(
+    name: str,
+    *,
+    kind: VolumeKind = VolumeKind.DIRECTORY,
+    size_mib: int | None = None,
+    quota_mib: int | None = None,
+    labels: dict[str, str] | None = None,
+) -> Volume
+```
+
+Create a new named volume of the selected `VolumeKind`. Disk volumes require `size_mib`.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get()</span>
+
+```python
+async def get(name: str) -> Volume
+```
+
+Get a lightweight handle to an existing named volume, with its metadata and a direct filesystem handle.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">list()</span>
+
+```python
+async def list() -> list[Volume]
+```
+
+List all named volumes.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">remove()</span>
+
+```python
+async def remove(name: str) -> None
+```
+
+Delete a named volume and its contents. Fails if the volume is currently mounted.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info()</span>
+
+```python
+info = await volume.info()
+print(info["quota_mib"], info["used_bytes"], info["capacity_bytes"], info["labels"])
+```
+
+Fetch current metadata for the captured identity. Mutable quota, usage, capacity, and labels require this live lookup; `None` means a measurement is unavailable. Lookup failures propagate without stale fallback. The returned `VolumeInfo` dictionary contains the same `VolumeKind` enum as the resource getter.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">destroy()</span>
+
+```python
+destroy()
+```
+
+Delete this volume
+
+## VolumeFs
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span>
+
+```python
+async def read(path: str) -> bytes
+```
+
+Read the entire contents of a file as raw bytes.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span>
+
+```python
+async def write(path: str, data: bytes) -> None
+```
+
+Write content to a file, creating it if it doesn't exist and overwriting if it does.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span>
+
+```python
+async def list(path: str) -> list[FsEntry]
+```
+
+List the entries in a directory.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span>
+
+```python
+async def mkdir(path: str) -> None
+```
+
+Create a directory and all parent directories.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">remove_file()</span>
+
+```python
+async def remove_file(path: str) -> None
+```
+
+Remove a file.

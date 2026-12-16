@@ -1,0 +1,18 @@
+---
+title: "Snapshots"
+description: "Capture and fork a running sandbox with Swift in a native VM."
+---
+
+## Live snapshots and forking
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```swift
+public func snapshot(_ group: String) async throws -> SnapshotCreateResult
+public static func restoreFrom(_ snapshot: Snapshot) -> RestoreBuilder
+public func fork(_ newName: String) async throws -> Sandbox
+```
+
+Capture a live checkpoint while the parent keeps running, restore with overrides (`.name(_:)`, `.hostname(_:)`, `.workdir(_:)`, `.env(_:_:)`, `.disableNetwork()`, `.networkPolicy(_:)`), or fork in one step.
+
+Manage checkpoints with `Snapshot.list()`, `Snapshot.get(_:)`, and `Snapshot.remove(_:)`.

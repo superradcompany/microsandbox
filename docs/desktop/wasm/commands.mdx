@@ -1,0 +1,38 @@
+---
+title: Run commands in a Wasm VM
+sidebarTitle: Run commands
+description: Run several commands in a named sandbox and keep the files they create.
+---
+
+[Install the worker](/desktop/wasm/quickstart#check-the-worker) before you start. For a single command, use `msb run --wasm alpine -- uname -s`. The temporary sandbox disappears when the command exits.
+
+## Start a named sandbox
+
+Choose an unused name. These commands start Alpine, write a file, and read it back in a second process.
+
+```bash
+msb create --wasm alpine --name workshop
+msb exec --local workshop -- sh -c 'echo ready > /root/status'
+msb exec --local workshop -- cat /root/status
+```
+
+You should see `ready`. The CLI records the runtime when it creates `workshop`. Use `--local` to look up the sandbox on this computer.
+
+## Stop and restart
+
+```bash
+msb stop --local workshop
+msb start --local workshop
+msb exec --local workshop -- cat /root/status
+```
+
+The file survives the restart. To keep a copy outside the VM, [copy it to your computer](/desktop/wasm/files) or [save a disk snapshot](/desktop/wasm/snapshots).
+
+## Remove the VM
+
+When you’ve finished, stop the sandbox and delete its private disk.
+
+```bash
+msb stop --local workshop
+msb rm --local workshop
+```

@@ -1,0 +1,17 @@
+---
+title: "Volumes"
+description: "Manage named volumes with Swift in a native VM."
+---
+
+## Named volumes
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">remove()</span>
+
+```swift
+public static func builder(_ name: String) -> VolumeBuilder
+public static func list() async throws -> [Volume]
+public static func get(_ name: String) async throws -> Volume
+public static func remove(_ name: String) async throws
+```
+
+Create and manage named volumes across sandboxes in the active engine.

@@ -1,0 +1,58 @@
+---
+title: "Filesystem"
+description: "Read and write guest files with Kotlin in a local Wasm VM."
+---
+
+## SandboxFsOps (`sb.fs()`)
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span> / <span className="msb-hn">read()</span> / <span className="msb-hn">readToString()</span>
+
+```kotlin
+suspend fun write(path: String, data: ByteArray)
+suspend fun write(path: String, text: String)
+suspend fun read(path: String): ByteArray
+suspend fun readToString(path: String): String
+```
+
+Read and write guest files directly from Kotlin coroutines.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span> / <span className="msb-hn">stat()</span> / <span className="msb-hn">exists()</span>
+
+```kotlin
+suspend fun list(path: String): List<FsEntry>
+suspend fun stat(path: String): FsMetadata
+suspend fun exists(path: String): Boolean
+```
+
+Inspect guest directory contents and file metadata.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span> / <span className="msb-hn">remove()</span> / <span className="msb-hn">removeDir()</span> / <span className="msb-hn">copy()</span> / <span className="msb-hn">rename()</span>
+
+```kotlin
+suspend fun mkdir(path: String)
+suspend fun remove(path: String)
+suspend fun removeDir(path: String)
+suspend fun copy(src: String, dst: String)
+suspend fun rename(src: String, dst: String)
+```
+
+Manage guest files and directories directly.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">copyFromHost()</span> / <span className="msb-hn">copyToHost()</span>
+
+```kotlin
+suspend fun copyFromHost(hostFile: File, guestPath: String)
+suspend fun copyToHost(guestPath: String, hostFile: File)
+```
+
+Transfer files between the host filesystem (`File`) and the sandbox guest filesystem.
+
+<Accordion title="Example">
+
+```kotlin
+val fs = sb.fs()
+fs.copyFromHost(File(filesDir, "input.bin"), "/tmp/input.bin")
+fs.copyToHost("/tmp/output.bin", File(filesDir, "output.bin"))
+```
+
+</Accordion>

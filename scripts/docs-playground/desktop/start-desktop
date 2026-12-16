@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+export HOME=/root DISPLAY=:0 LANG=C.UTF-8 XENVIRONMENT=/usr/share/msb/Xresources
+cd "$HOME"
+
+# Crop the scene to the actual mode. Leave room above the hills for windows
+# on a portrait screen, and keep the sun circular on wide monitors.
+w=$((840 * $1 / $2))
+[ "$w" -ge 960 ] || w=960
+[ "$w" -le 1440 ] || w=1440
+h=$((w * $2 / $1))
+x=$((1440 - w))
+y=$((840 - h))
+if [ "$y" -gt 0 ]; then y=$((y / 2)); fi
+sed "s/viewBox=\"0 0 1440 840\" width=\"1440\" height=\"840\"/viewBox=\"$x $y $w $h\" width=\"$1\" height=\"$2\"/" \
+    /usr/share/wallpaper.svg > /tmp/background.svg
+
+# A narrow panel fits app icons better than several truncated window titles.
+config="$HOME/.jwmrc"
+if [ "$1" -lt 940 ]; then
+    sed 's/<TaskList [^>]*>/<TaskList labeled="false" maxwidth="42"\/>/' "$config" > /tmp/jwmrc
+    config=/tmp/jwmrc
+fi
+
+# Xvfb writes the display number only once it can accept connections.
+Xvfb :0 -displayfd 1 -noreset -nolisten tcp -nocursor -screen 0 "${1}x${2}x24" -fbdir /tmp |
+{
+    read -r number || exit 1
+    jwm -f "$config" >&2 &
+    exec /usr/bin/msb-display
+}

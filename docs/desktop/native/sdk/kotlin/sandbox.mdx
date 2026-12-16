@@ -1,0 +1,58 @@
+---
+title: "Sandbox"
+description: "Create and manage a sandbox with Kotlin in a native VM."
+---
+
+[Install the runtime](/desktop/native/quickstart). `LocalContext` connects to the host. Select `vm` when you create the sandbox. The runtime stays with the sandbox when you restart it. Call suspending methods from a coroutine. Close the context when you finish using it.
+
+```kotlin
+import dev.microsandbox.*
+
+val local = LocalContext()
+val sb = local.sandbox("workspace")
+    .runtime(SandboxRuntimeName.VM)
+    .image("alpine")
+    .create()
+```
+
+## LocalContext
+
+```kotlin
+class LocalContext(options: LocalContextOptions = LocalContextOptions()) : AutoCloseable
+```
+
+## Manage the sandbox
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span> / <span className="msb-hn">start()</span> / <span className="msb-hn">remove()</span>
+
+```kotlin
+suspend fun list(): SandboxPage
+suspend fun get(name: String): Sandbox
+suspend fun getRunning(name: String): Sandbox
+suspend fun start(name: String): Sandbox
+suspend fun remove(name: String)
+```
+
+These calls use the default engine. Pass `engine = local.engine` to work with a specific local context.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
+
+```kotlin
+suspend fun info(): SandboxInfo
+suspend fun status(): SandboxStatus
+fun config(): SandboxConfig
+suspend fun metrics(): SandboxMetrics
+suspend fun logs(options: LogReadOptions = LogReadOptions()): List<LogEntry>
+```
+
+Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
+
+```kotlin
+suspend fun stop(timeoutMs: Long? = null)
+suspend fun restart(): Sandbox
+suspend fun destroy()
+```
+
+Gracefully stop, cleanly restart, or permanently destroy the sandbox.

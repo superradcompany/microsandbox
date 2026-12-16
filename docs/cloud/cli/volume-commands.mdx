@@ -1,0 +1,21 @@
+---
+title: "Volume commands"
+sidebarTitle: "Volumes"
+description: "Create and inspect a persistent directory in your organization."
+---
+
+[Set `MSB_BACKEND=remote`](/cloud/connect#switch-to-cloud) before running these commands.
+
+## msb volume create
+
+```bash
+msb volume create reports
+msb volumes
+msb volume inspect reports
+```
+
+Mount the directory in a sandbox with `-v reports:/data`. See [Cloud volumes](/cloud/sandboxes/volumes).
+
+## msb volume rm
+
+After releasing the volume from all sandboxes, `msb volume rm reports` permanently deletes it and its contents.

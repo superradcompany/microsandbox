@@ -1,0 +1,90 @@
+---
+title: "Local VM runtime"
+sidebarTitle: "Runtime"
+description: "Choose the runtime for new sandboxes and verify the installation."
+---
+
+## Install runtimes
+
+Use the [VM installer](/desktop/native/quickstart#install-the-cli). On Linux check the current user can access `/dev/kvm`. On macOS use Apple silicon. On Windows enable Windows Hypervisor Platform.
+
+To install the runtime with the CLI and set it as the default for new sandboxes, run the following commands.
+
+```bash
+msb self runtime install vm
+msb self runtime default vm
+```
+
+## Select a runtime
+
+Set `MSB_RUNTIME=vm` to select the native VM for new sandboxes in this shell. Set `MSB_BACKEND=local` to keep requests on this machine. To select the native VM for one sandbox, pass `--vm` at creation.
+
+<CodeGroup>
+```typescript TypeScript
+await using sb = await Sandbox.builder("worker")
+    .image("alpine")
+    .runtime("vm")
+    .create();
+```
+
+```rust Rust
+let sb = Sandbox::builder("worker")
+    .image("alpine")
+    .runtime("vm")
+    .create()
+    .await?;
+```
+
+```python Python
+sb = await Sandbox.create("worker", image="alpine", runtime="vm")
+```
+
+```go Go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("alpine"),
+    m.WithRuntime("vm"),
+)
+```
+
+```ruby Ruby
+sb = Microsandbox::Sandbox.create("worker", image: "alpine", runtime: "vm")
+```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .runtime(.vm)
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .runtime(SandboxRuntimeName.VM)
+    .create()
+```
+
+```bash CLI
+msb create --vm alpine --name worker
+```
+</CodeGroup>
+
+Microsandbox saves the selected runtime with the sandbox. If you restart `worker` later, the CLI uses the native VM again.
+
+## Inspect and manage installed runtimes
+
+```bash
+msb self runtime list
+msb doctor
+msb list
+```
+
+The first command shows which runtimes are installed, how they’re packaged, and which one is the default. `msb doctor` checks whether they can run. Look for the `RUNTIME` column in `msb list` or `msb ps`, or check the `runtime` field in `msb inspect worker --format json`.
+
+A disk snapshot contains the filesystem. A full checkpoint also includes memory and must use the runtime that created it. A live fork keeps the parent’s runtime.
+
+<span id="sdk-contexts" />
+
+## Resource selectors
+
+Set `MSB_BACKEND=local` for the shell that launches your application. For a single lookup, use the local resource collection. For example, `await Sandbox.local().get("worker")` in TypeScript or `Sandbox::local().get("worker").await?` in Rust selects an existing sandbox by name. A lookup uses the runtime saved with the sandbox.

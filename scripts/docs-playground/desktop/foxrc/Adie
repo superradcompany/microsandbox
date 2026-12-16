@@ -1,0 +1,17 @@
+[SETTINGS]
+width=652
+height=360
+hidetoolbar=1
+hideclock=1
+hidestatus=1
+x=156
+y=138
+textfont=Maple Mono,110
+textbackground=#fafaff
+textforeground=#2b2844
+textcursor=#7044b1
+textactivebackground=#eee9ff
+textnumberbackground=#f1f1f8
+textnumberforeground=#73708b
+barcols=4
+showactive=1

@@ -1,0 +1,41 @@
+---
+title: "Open a shell over SSH"
+sidebarTitle: "SSH"
+description: "Connect to a running sandbox from your terminal."
+---
+
+Use [a named sandbox](/cloud/commands#keep-a-named-sandbox) and [select Cloud](/cloud/connect#switch-to-cloud) in your terminal.
+
+```bash
+msb ssh workshop
+```
+
+Type `exit` to close the session. The sandbox keeps running.
+
+To run one command, pass it after `--`.
+
+```bash
+msb ssh workshop -- uname -a
+```
+
+Stop the sandbox with `msb stop workshop` when you finish.
+
+## Hosted SSH
+
+Use the SSH gateway at `msb.run` to connect with OpenSSH.
+
+1. Start the sandbox in the dashboard.
+2. Open its **SSH Keys** tab and add your public key, such as the contents of `~/.ssh/id_ed25519.pub`. Keep the private key on your machine.
+3. Copy the SSH command from the sandbox's details and run it. Use the sandbox slug shown in the command.
+
+```bash
+ssh -i ~/.ssh/id_ed25519 devbox@msb.run
+```
+
+Replace `devbox` with your sandbox slug. The session uses the image's configured user by default. To select a user, append it to the slug, for example `devbox+app@msb.run`.
+
+Use a sandbox key for access to just that sandbox. Admins and owners can add keys for the whole organization in [SSH Keys](https://dashboard.microsandbox.dev/ssh-keys). Remove a key from the place it was added to revoke future sign-ins with it.
+
+## Inactivity timeout
+
+Native SSH sessions disconnect after 10 minutes without traffic by default. Input or output resets that timer. To set a different timeout for one session, use `msb ssh workshop --inactivity-timeout 30m`. Closing the SSH connection leaves the sandbox running.

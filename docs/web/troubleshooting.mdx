@@ -1,0 +1,51 @@
+---
+title: Troubleshoot the web app
+sidebarTitle: Troubleshooting
+description: Check the part of startup that failed before changing the VM settings.
+---
+
+## A browser download failed
+
+Look at the failed request in the Network panel. The response should contain the requested binary. A 200 response with an HTML body usually means the app router handled the request. Check the [image URL](/web/files#choose-an-image) and that your server accepts byte ranges.
+
+## More than one CPU fails
+
+Multi-vCPU sandboxes (`cpus(2)` or higher) require the page to be cross-origin isolated (`window.crossOriginIsolated === true`).
+
+Confirm that your server sends both headers on the HTML document and all runtime assets:
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+If you use Vite or Next.js, enable the built-in plugin (`microsandboxVitePlugin()` or `withMicrosandbox()`) so these headers are set automatically. Without cross-origin isolation, sandboxes can still run with `cpus(1)` in single-threaded mode.
+
+## The worker won’t start with a cached image
+
+When `.worker(true)` is set explicitly, the root image must be streamable by the worker (for example, `.image("alpine")` with `.imageCache("range")`).
+
+If you use `.imageCache("opfs")` or an in-memory block device, omit `.worker(true)` so the SDK automatically selects the compatible mode, or pass `.worker(false)`.
+
+## The server can’t find a runtime file
+
+Check the browser Network tab for requests to the kernel, agent, or image files:
+
+- Verify your dev server or CDN serves `.wasm` files with `Content-Type: application/wasm`.
+- Ensure HTTP `Range` requests (`Accept-Ranges: bytes`, status `206 Partial Content`) are enabled when streaming images with `.imageCache("range")`.
+- If you host images on a custom origin, pass `.imageBaseUrl("https://cdn.example.com/images/")` and ensure `Cross-Origin-Resource-Policy: cross-origin` (or `same-origin`) is set.
+
+## Guest network connections fail
+
+If a worker reports `network backend "direct" is not available on this platform`, set `.disableNetwork()` on the builder for offline workloads.
+
+Browser tabs cannot open raw TCP or UDP sockets directly, so guest networking is offline by default (this does not affect downloading images or runtime assets).
+
+To allow outbound network access from inside a browser sandbox, configure a Wisp relay with `.net(...)`. See [Browser networking](/web/sdk/typescript/networking).
+
+## OPFS quota or snapshot failures
+
+Browsers enforce per-origin storage quotas for the Origin Private File System (OPFS). Private browsing tabs often have tight quotas or disable persistent OPFS.
+
+- Remove unused snapshots with `store.remove(id)` when they are no longer needed.
+- Catch storage errors and fall back to a fresh boot when a saved snapshot is missing or evicted by the browser.

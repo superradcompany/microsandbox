@@ -1,0 +1,180 @@
+---
+title: "Volumes"
+sidebarTitle: "Volumes"
+description: "Create and reuse a directory in your organization with the TypeScript SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your TypeScript application. [Create the volume](/cloud/sandboxes/volumes) before mounting it. Specify any quota in whole GiB. Use the organization’s default volume for host paths.
+
+## Volume
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">getDefault()</span>
+
+```typescript
+static getDefault(): Promise<Volume>
+```
+
+Get your managed cloud organization's always-present default volume. It has no user-assigned name, cannot be removed, and supports direct filesystem operations through `.fs()`.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span>
+
+```typescript
+static builder(name: string): VolumeBuilder
+```
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get()</span>
+
+```typescript
+static get(name: string): Promise<Volume>
+```
+
+Get an existing named volume, retaining its identity and context for filesystem operations and `destroy()`.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">list()</span>
+
+```typescript
+static list(): Promise<Volume[]>
+```
+
+List all named volumes. Each item is an operational `Volume`, retaining its identity and context for `.fs()` and `.destroy()` without another lookup.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">remove()</span>
+
+```typescript
+static remove(name: string): Promise<void>
+```
+
+Delete a named volume and its contents. Fails if the volume is currently mounted by a sandbox.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">fs()</span>
+
+```typescript
+fs(): VolumeFs
+```
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info()</span>
+
+```typescript
+const info = await volume.info();
+console.log(info.quotaMib, info.usedBytes, info.capacityBytes, info.labels);
+```
+
+Fetch one current backend observation. Quota, usage, capacity, and labels are read live; unknown usage stays `null`. Lookup failures are returned without captured fallback. A deleted or replaced volume fails inspection. The result also includes identity, name, kind, default-volume status, disk format/filesystem, and creation time.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">destroy()</span>
+
+```typescript
+destroy()
+```
+
+Delete this volume by its captured identity and context. A same-name replacement is left untouched.
+
+## VolumeBuilder
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">directory()</span>
+
+```typescript
+directory(): this
+```
+
+Create a directory-backed volume. This is the default, so calling it is only needed for clarity.
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">quota()</span>
+
+```typescript
+quota(mib: number): this
+```
+
+Record a quota in MiB as metadata for directory-backed volumes.
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">label()</span>
+
+```typescript
+label(key: string, value: string): this
+```
+
+Add a metadata label. Can be called multiple times.
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">build()</span>
+
+```typescript
+build(): { name: string; kind: string; quotaMib?: number | null; capacityMib?: number | null; labels: Record<string, string> }
+```
+
+Materialize the volume configuration without creating the volume on disk. To create it, use `create()` instead. The returned config object is the internal `NapiVolumeConfig` shape (not a public export).
+
+#### <span className="msb-recv">volumeBuilder.</span><span className="msb-hn">create()</span>
+
+```typescript
+create(): Promise<Volume>
+```
+
+Build and create the volume on disk, returning a `Volume`.
+
+## VolumeFs
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">read()</span>
+
+```typescript
+read(path: string): Promise<Uint8Array>
+```
+
+Read a file's full contents as bytes.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">readToString()</span>
+
+```typescript
+readToString(path: string): Promise<string>
+```
+
+Read a file's full contents as a UTF-8 string.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">write()</span>
+
+```typescript
+write(path: string, data: Uint8Array | string): Promise<void>
+```
+
+Write a file, replacing any existing contents. Strings are encoded as UTF-8.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">list()</span>
+
+```typescript
+list(path: string): Promise<FsEntry[]>
+```
+
+List the entries in a directory. Pass `""` for the volume root.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">mkdir()</span>
+
+```typescript
+mkdir(path: string): Promise<void>
+```
+
+Create a directory, including any missing parents.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">remove()</span>
+
+```typescript
+remove(path: string): Promise<void>
+```
+
+Remove a single file.
+
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">stat()</span>
+
+```typescript
+stat(path: string): Promise<FsMetadata>
+```
+
+Get metadata for a file or directory.
+
+## VolumeFsWriteSink
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">write()</span>
+
+```typescript
+write(data)
+```
+
+Write a chunk (`Uint8Array` or UTF-8 string)

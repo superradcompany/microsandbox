@@ -1,0 +1,86 @@
+---
+title: Snapshots
+"og:title": Browser SDK Snapshots reference
+description: Capture snapshots, fork sandboxes, and suspend/resume across browser reloads.
+keywords: ["Browser SDK", "snapshots", "fork", "suspend", "resume", "opfs"]
+---
+
+## Suspend and resume across reloads
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+
+```typescript
+suspend(id?: string): Promise<{ bytes: number }>
+resume(id?: string): Promise<Sandbox>
+```
+
+Save guest memory and running state, stop the VM to free RAM, and resume later. When `id` is omitted, the sandbox name is used. By default in browsers, snapshots persist automatically using OPFS (falling back to IndexedDB, then in-memory).
+
+<Accordion title="Example">
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+await sb.suspend();
+
+const resumed = await Sandbox.builder("workspace")
+  .image("alpine")
+  .resume();
+```
+
+</Accordion>
+
+## Custom snapshot storage
+
+#### <span className="msb-hn">SnapshotStore</span>
+
+```typescript
+interface SnapshotStore {
+  save(id: string, encoded: Uint8Array): Promise<void>;
+  load(id: string): Promise<Uint8Array | null>;
+  remove(id: string): Promise<void>;
+}
+
+SnapshotStore.open(name?: string): Promise<SnapshotStore>
+SnapshotStore.opfs(subdir?: string): Promise<OpfsSnapshotStore>
+SnapshotStore.indexedDb(dbName?: string): Promise<IndexedDbSnapshotStore>
+SnapshotStore.memory(): MemorySnapshotStore
+```
+
+Override where `snapshot()`, `fork()`, `suspend()`, and `resume()` store bytes globally with `Microsandbox.configure({ snapshotStore })`, or per sandbox with `.snapshotStore(store)` on `SandboxBuilder`.
+
+<Accordion title="Example">
+
+```typescript
+import { Microsandbox, Sandbox, SnapshotStore } from "@microsandbox/wasm";
+
+Microsandbox.configure({
+  snapshotStore: await SnapshotStore.opfs("my-app"),
+});
+
+const sb = await Sandbox.builder("workspace")
+  .image("alpine")
+  .create();
+
+await sb.suspend();
+
+const resumed = await Sandbox.builder("workspace")
+  .image("alpine")
+  .resume();
+```
+
+</Accordion>
+
+## Live snapshots and forking
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```typescript
+snapshot(group: string): Promise<SnapshotCreateResult>
+static restoreFrom(snapshot: Snapshot): RestoreBuilder<Sandbox>
+fork(newName: string): Promise<Sandbox>
+```
+
+Capture a live checkpoint while the parent keeps running, restore a new sandbox with optional overrides (`.name(...)`, `.hostname(...)`, `.workdir(...)`, `.env(...)`, `.disableNetwork()`, `.networkPolicy(...)`), or fork in one step.
+
+Manage saved snapshots with `Snapshot.list()`, `Snapshot.get(name)`, and `Snapshot.remove(name)`.

@@ -1,0 +1,41 @@
+---
+title: Run a native Linux VM
+sidebarTitle: Quickstart
+description: Start Alpine Linux, run a command, and remove the temporary VM when it exits.
+---
+
+The native runtime uses your computer’s hypervisor. Check what your operating system needs before you install the CLI.
+
+- **Linux** — Your user needs access to [KVM](/desktop/native/troubleshooting/linux).
+- **macOS** — Use a [Mac with Apple silicon](/desktop/native/troubleshooting/macos).
+- **Windows** — Enable [Windows Hypervisor Platform](/desktop/native/troubleshooting/windows).
+
+## Install the CLI
+
+<CodeGroup>
+```bash macOS and Linux
+curl -fsSL https://install.microsandbox.dev | sh
+```
+
+```powershell Windows
+irm https://install.microsandbox.dev/windows | iex
+```
+</CodeGroup>
+
+If you already use Node.js, you can also try `npx microsandbox run --local alpine -- uname -s` without installing the CLI globally.
+
+Run `msb doctor` to check that the hardware VM runtime, `libkrun`, is ready. If your shell can’t find `msb`, follow the [PATH instructions](/desktop/native/cli/overview#install).
+
+## Run your first command
+
+```bash
+msb run --local alpine -- uname -s
+```
+
+The first run downloads Alpine. The command prints `Linux` because `uname -s` runs inside the VM, even on macOS or Windows. The CLI removes the temporary VM when the command finishes.
+
+`--local` selects this computer for one command. In a preview build, `--vm` selects the hardware VM explicitly.
+
+## Keep working in the same VM
+
+[Give the sandbox a name](/desktop/native/commands) to run more commands or [create one from your application](/desktop/native/getting-started/quickstart).

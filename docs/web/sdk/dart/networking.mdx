@@ -1,0 +1,37 @@
+---
+title: "Networking"
+description: "Control which addresses the guest can reach in Flutter Web."
+---
+
+The [browser networking settings](/web/sdk/typescript/networking) determine which connections can leave the tab. A policy can restrict those connections.
+
+## Disable networking
+
+```dart
+final config = Sandbox.builder('offline')
+    .image('alpine')
+    .disableNetwork()
+    .build();
+```
+
+## Custom network policies
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
+
+```dart
+static NetworkPolicyBuilder builder()
+```
+
+Build allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol, and port range, then pass the policy into `.network((n) => n.policy(policy))`:
+
+```dart
+final policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress((e) => e.tcp().port(443).allowDomain('api.example.com'))
+    .build();
+
+final config = Sandbox.builder('restricted')
+    .image('alpine')
+    .network((n) => n.policy(policy))
+    .build();
+```

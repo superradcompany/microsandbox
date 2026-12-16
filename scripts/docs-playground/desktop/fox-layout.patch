@@ -1,0 +1,95 @@
+--- a/adie/TextWindow.cpp
++++ b/adie/TextWindow.cpp
+@@ -275,3 +275,4 @@
+   dragshell1=new FXToolBarShell(this,FRAME_RAISED);
+-  menubar=new FXMenuBar(topdock,dragshell1,LAYOUT_DOCK_NEXT|LAYOUT_SIDE_TOP|LAYOUT_FILL_X|FRAME_RAISED);
++  const int scale=getApp()->reg().readIntEntry("SETTINGS","screenres",96)>140 ? 2 : 1;
++  menubar=new FXMenuBar(topdock,dragshell1,LAYOUT_DOCK_NEXT|LAYOUT_SIDE_TOP|LAYOUT_FILL_X,0,0,0,0, 6*scale,10*scale,6*scale,6*scale, 9*scale,4);
+   new FXToolBarGrip(menubar,menubar,FXMenuBar::ID_TOOLBARGRIP,TOOLBARGRIP_DOUBLE);
+@@ -337,3 +338,3 @@
+   // Make editor window
+-  editor=new FXText(textbox,this,ID_TEXT,LAYOUT_FILL_X|LAYOUT_FILL_Y|TEXT_SHOWACTIVE);
++  editor=new FXText(textbox,this,ID_TEXT,LAYOUT_FILL_X|LAYOUT_FILL_Y|TEXT_SHOWACTIVE,0,0,0,0, 14*scale,14*scale,14*scale,14*scale);
+   editor->setHiliteMatchTime(2000);
+--- a/pathfinder/PathFinder.cpp
++++ b/pathfinder/PathFinder.cpp
+@@ -219,3 +219,4 @@
+   dragshell1=new FXToolBarShell(this,FRAME_RAISED);
+-  FXMenuBar *menubar=new FXMenuBar(docksite,dragshell1,LAYOUT_DOCK_NEXT|LAYOUT_SIDE_TOP|LAYOUT_FILL_X|FRAME_RAISED);
++  const int scale=getApp()->reg().readIntEntry("SETTINGS","screenres",96)>140 ? 2 : 1;
++  FXMenuBar *menubar=new FXMenuBar(docksite,dragshell1,LAYOUT_DOCK_NEXT|LAYOUT_SIDE_TOP|LAYOUT_FILL_X,0,0,0,0, 6*scale,10*scale,6*scale,6*scale, 9*scale,4);
+   new FXToolBarGrip(menubar,menubar,FXMenuBar::ID_TOOLBARGRIP,TOOLBARGRIP_DOUBLE);
+@@ -229,3 +230,3 @@
+   dragshell3=new FXToolBarShell(this,FRAME_RAISED);
+-  locationbar=new FXToolBar(docksite,dragshell3,LAYOUT_DOCK_NEXT|LAYOUT_SIDE_TOP|LAYOUT_FILL_X|FRAME_RAISED);
++  locationbar=new FXToolBar(docksite,dragshell3,LAYOUT_DOCK_NEXT|LAYOUT_SIDE_TOP|LAYOUT_FILL_X,0,0,0,0, 6*scale,10*scale,2*scale,8*scale, 10*scale,4);
+   new FXToolBarGrip(locationbar,locationbar,FXToolBar::ID_TOOLBARGRIP,TOOLBARGRIP_DOUBLE);
+@@ -272,2 +273,4 @@
+   dirlist->setAssociations(associations);
++  dirlist->setBackColor(getApp()->getBaseColor());
++  dirlist->setLineColor(getApp()->getBaseColor());
+   dirlist->dropEnable();
+@@ -284,3 +287,4 @@
+   // Switcher to either image or filelist
+-  switcher=new FXSwitcher(group2,LAYOUT_FILL_X|LAYOUT_FILL_Y, 0,0,0,0, 0,0,0,0);
++  switcher=new FXSwitcher(group2,LAYOUT_FILL_X|LAYOUT_FILL_Y, 0,0,0,0, 10*scale,10*scale,14*scale,10*scale);
++  switcher->setBackColor(getApp()->getBackColor());
+
+@@ -289,2 +293,3 @@
+   filelist->setAssociations(associations);
++  filelist->setItemSpace(112*scale);
+   filelist->dropEnable();
+@@ -481,6 +486,11 @@
+   // Location bar
+-  new FXLabel(locationbar,"&Location:",NULL,LAYOUT_CENTER_Y);
+-  new FXButton(locationbar,"\tClear Location bar\tClear Location bar.",locationicon,this,ID_CLEAR_LOCATION,BUTTON_TOOLBAR|FRAME_RAISED|LAYOUT_CENTER_Y);
+-  address=new FXTextField(locationbar,10,this,ID_GOTO_LOCATION,TEXTFIELD_NORMAL|JUSTIFY_LEFT|LAYOUT_FILL_X|LAYOUT_CENTER_Y,0,0,0,0, 1,1,1,1);
+-  new FXButton(locationbar,"\tGo\tGo to location.",entericon,this,ID_GOTO_LOCATION,BUTTON_TOOLBAR|FRAME_RAISED|LAYOUT_CENTER_Y);
++  const FXuint nav=BUTTON_TOOLBAR|FRAME_RAISED|LAYOUT_CENTER_Y;
++  new FXButton(locationbar,"←\tBack",NULL,this,ID_GO_BACKWARD,nav);
++  new FXButton(locationbar,"→\tForward",NULL,this,ID_GO_FORWARD,nav);
++  new FXButton(locationbar,"↑\tParent folder",NULL,this,ID_UPDIRECTORY,nav);
++  new FXButton(locationbar,"Home",NULL,this,ID_GO_HOME,nav);
++  new FXLabel(locationbar,"&Location",NULL,LAYOUT_CENTER_Y);
++  address=new FXTextField(locationbar,10,this,ID_GOTO_LOCATION,JUSTIFY_LEFT|LAYOUT_FILL_X|LAYOUT_CENTER_Y,0,0,0,0, 9*scale,9*scale,6*scale,6*scale);
++  new FXButton(locationbar,"×\tClear location",NULL,this,ID_CLEAR_LOCATION,nav);
++  new FXButton(locationbar,"Go",NULL,this,ID_GOTO_LOCATION,nav);
+
+@@ -884,3 +894,3 @@
+ long PathFinderMain::onUpdTitle(FXObject* sender,FXSelector,void*){
+-  FXString title="PathFinder:- " + filelist->getDirectory();
++  FXString title="Files  —  " + filelist->getDirectory();
+   sender->handle(this,FXSEL(SEL_COMMAND,FXWindow::ID_SETSTRINGVALUE),(void*)&title);
+@@ -892,3 +902,3 @@
+ long PathFinderMain::onUpdFiles(FXObject* sender,FXSelector,void*){
+-  FXString string="Files in: " + filelist->getDirectory();
++  FXString string="Contents";
+   sender->handle(this,FXSEL(SEL_COMMAND,FXWindow::ID_SETSTRINGVALUE),(void*)&string);
+--- a/calculator/Calculator.cpp
++++ b/calculator/Calculator.cpp
+@@ -191,3 +191,3 @@
+ // Construct calculator dialog
+-Calculator::Calculator(FXApp* a):FXMainWindow(a,"FOX Calculator",NULL,NULL,DECOR_ALL, 0,0,0,0, 0,0){
++Calculator::Calculator(FXApp* a):FXMainWindow(a,"Calculator",NULL,NULL,DECOR_ALL, 0,0,0,0, 0,0){
+
+@@ -209,6 +209,5 @@
+   FXHorizontalFrame *displayframe=new FXHorizontalFrame(vert,LAYOUT_FILL_X,0,0,0,0, 0,0,0,0);
+-  new FXButton(displayframe,"FOX Calculator",bigicon,this,ID_PREFERENCES,ICON_BEFORE_TEXT|JUSTIFY_LEFT|LAYOUT_FILL_Y,0,0,0,0, 4,4,2,2);
+-  new FXButton(displayframe,FXString::null,quest,this,ID_QUESTION,ICON_BEFORE_TEXT|JUSTIFY_LEFT|LAYOUT_FILL_Y,0,0,0,0, 4,4,2,2);
+-  display=new FXTextField(displayframe,16,this,ID_TEXT,TEXTFIELD_READONLY|FRAME_SUNKEN|FRAME_THICK|JUSTIFY_RIGHT|LAYOUT_FILL_X|LAYOUT_FILL_Y, 0,0,0,0, 4,4,1,1);
+-  new FXLabel(vert,FXString::null,cmem,LAYOUT_RIGHT,0,0,0,0, 0,0,0,0);
++  new FXButton(displayframe,"Settings",NULL,this,ID_PREFERENCES,BUTTON_TOOLBAR|FRAME_RAISED|LAYOUT_FILL_Y);
++  new FXButton(displayframe,"Help",NULL,this,ID_QUESTION,BUTTON_TOOLBAR|FRAME_RAISED|LAYOUT_FILL_Y);
++  display=new FXTextField(displayframe,16,this,ID_TEXT,TEXTFIELD_READONLY|JUSTIFY_RIGHT|LAYOUT_FILL_X|LAYOUT_FILL_Y, 0,0,0,0, 12,12,8,8);
+
+@@ -300,2 +299,10 @@
+
++  // Flat keys at rest. Keep pressed and latched states visible.
++  FXMatrix *blocks[]={funcblock,mainblock};
++  for(int i=0;i<2;++i){
++    for(FXWindow *key=blocks[i]->getFirst();key;key=key->getNext()){
++      static_cast<FXButton*>(key)->setButtonStyle(BUTTON_TOOLBAR);
++      }
++    }
++
+   // Hot keys for digits

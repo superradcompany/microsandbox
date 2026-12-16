@@ -1,0 +1,29 @@
+---
+title: Work with files in a local Wasm VM
+sidebarTitle: Files and images
+description: Start a Wasm VM from an OCI image and copy a file from the VM to your computer.
+---
+
+[Set up the Wasm runtime](/desktop/wasm/quickstart) before you start.
+
+## Read a file
+
+```bash
+msb run --wasm alpine -- cat /etc/alpine-release
+```
+
+The command prints the Alpine version and removes the temporary VM.
+
+## Copy a file to your computer
+
+Start a named VM with a fresh name. The first command selects the Wasm runtime. After that, `--local` looks up the saved VM on your computer.
+
+```bash
+msb create --wasm alpine --name wasm-files
+msb copy --local wasm-files:/etc/alpine-release ./alpine-version.txt
+msb stop --local wasm-files
+```
+
+Open `alpine-version.txt` in your current directory. The local copy stays there even if you delete the VM.
+
+If you’ve finished with the sandbox, remove its private disk with `msb rm --local wasm-files`. To reuse the disk, [save a snapshot](/desktop/wasm/snapshots).

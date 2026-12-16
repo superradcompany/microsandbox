@@ -1,0 +1,297 @@
+---
+title: "Networking"
+sidebarTitle: "Networking"
+description: "Set a network policy for new sandboxes with the Rust SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Rust application. Set the policy before creating the sandbox. For a public HTTPS address, [create a Service](/cloud/sandboxes/services).
+
+## NetworkPolicy
+
+#### <span className="msb-recv">NetworkPolicy::</span><span className="msb-hn">none()</span>
+
+```rust
+fn none() -> NetworkPolicy
+```
+
+No network access: deny everything in both directions, no rules. This is the policy set by `SandboxBuilder::disable_network()`.
+
+#### <span className="msb-recv">NetworkPolicy::</span><span className="msb-hn">allow_all()</span>
+
+```rust
+fn allow_all() -> NetworkPolicy
+```
+
+Unrestricted network access: allow everything in both directions, no rules.
+
+#### <span className="msb-recv">NetworkPolicy::</span><span className="msb-hn">from_profiles()</span>
+
+```rust
+fn from_profiles<I: IntoIterator<Item = NetworkProfile>>(profiles: I) -> NetworkPolicy
+```
+
+Build a deny-by-default policy from composable `NetworkProfile` values. Duplicate profiles are ignored, the generated rules use canonical `Public`, `Private`, `Host` order, and every non-empty profile set receives exactly one narrow gateway DNS rule. An empty profile set permits no egress and adds no DNS. Ingress defaults to allow, preserving published-port behavior.
+
+## NetworkPolicyBuilder
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">default_deny()</span>
+
+```rust
+fn default_deny(self) -> Self
+```
+
+Set both `default_egress` and `default_ingress` to `Deny`.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">default_allow()</span>
+
+```rust
+fn default_allow(self) -> Self
+```
+
+Set both `default_egress` and `default_ingress` to `Allow`.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">default_egress()</span>
+
+```rust
+fn default_egress(self, action: Action) -> Self
+```
+
+Set the action when no egress rule matches.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">default_ingress()</span>
+
+```rust
+fn default_ingress(self, action: Action) -> Self
+```
+
+Set the action when no ingress rule matches.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">egress()</span>
+
+```rust
+fn egress<F>(self, f: F) -> Self
+where
+    F: for<'a> FnOnce(&'a mut RuleBuilder) -> &'a mut RuleBuilder
+```
+
+Sugar for `rule()` with direction pre-set to `Egress`.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">ingress()</span>
+
+```rust
+fn ingress<F>(self, f: F) -> Self
+where
+    F: for<'a> FnOnce(&'a mut RuleBuilder) -> &'a mut RuleBuilder
+```
+
+Sugar for `rule()` with direction pre-set to `Ingress`.
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">any()</span>
+
+```rust
+fn any<F>(self, f: F) -> Self
+where
+    F: for<'a> FnOnce(&'a mut RuleBuilder) -> &'a mut RuleBuilder
+```
+
+Sugar for `rule()` with direction pre-set to `Any`. Rules committed inside apply in both directions.
+
+## RuleBuilder
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">egress()</span>
+
+```rust
+fn egress(&mut self) -> &mut Self
+```
+
+Set direction to `Egress` for subsequent rule-adders. Last-write-wins.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">ingress()</span>
+
+```rust
+fn ingress(&mut self) -> &mut Self
+```
+
+Set direction to `Ingress` for subsequent rule-adders. Last-write-wins.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">any()</span>
+
+```rust
+fn any(&mut self) -> &mut Self
+```
+
+Set direction to `Any` for subsequent rule-adders. Rules committed after this apply in both directions. Last-write-wins.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">tcp()</span>
+
+```rust
+fn tcp(&mut self) -> &mut Self
+```
+
+Add `Tcp` to the protocols set.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">udp()</span>
+
+```rust
+fn udp(&mut self) -> &mut Self
+```
+
+Add `Udp` to the protocols set.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">port_range()</span>
+
+```rust
+fn port_range(&mut self, lo: u16, hi: u16) -> &mut Self
+```
+
+Add an inclusive port range.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">ports()</span>
+
+```rust
+fn ports<I: IntoIterator<Item = u16>>(&mut self, ports: I) -> &mut Self
+```
+
+Add multiple single ports. Equivalent to calling `port()` once per element.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">allow_public()</span>
+
+```rust
+fn allow_public(&mut self) -> &mut Self
+```
+
+Commit an allow rule for the `Public` group: every IP not in another named category. A matching `deny_public()` exists for each `allow_*` group adder below.
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">allow_private()</span>
+
+```rust
+fn allow_private(&mut self) -> &mut Self
+```
+
+Allow the `Private` group (RFC1918 + ULA + CGN).
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">deny_public()</span>
+
+```rust
+fn deny_public(&mut self) -> &mut Self
+```
+
+## RuleDestinationBuilder
+
+#### <span className="msb-recv">destination.</span><span className="msb-hn">cidr()</span>
+
+```rust
+fn cidr(self, cidr: impl Into<String>) -> &'a mut RuleBuilder
+```
+
+Commit with `Destination::Cidr`. Invalid values surface as `BuildError::InvalidCidr`.
+
+#### <span className="msb-recv">destination.</span><span className="msb-hn">domain()</span>
+
+```rust
+fn domain(self, domain: impl Into<String>) -> &'a mut RuleBuilder
+```
+
+Commit with `Destination::Domain`. Matches only when a cached hostname for the remote IP equals this name (after canonicalization).
+
+#### <span className="msb-recv">destination.</span><span className="msb-hn">domain_suffix()</span>
+
+```rust
+fn domain_suffix(self, suffix: impl Into<String>) -> &'a mut RuleBuilder
+```
+
+Commit with `Destination::DomainSuffix`. Matches the apex domain itself and any subdomain. A single-label suffix (e.g. `com`) is rejected at build as `BuildError::InvalidDomain`.
+
+#### <span className="msb-recv">destination.</span><span className="msb-hn">group()</span>
+
+```rust
+fn group(self, group: DestinationGroup) -> &'a mut RuleBuilder
+```
+
+Commit with `Destination::Group` for callers who already hold a `DestinationGroup` value.
+
+#### <span className="msb-recv">destination.</span><span className="msb-hn">any()</span>
+
+```rust
+fn any(self) -> &'a mut RuleBuilder
+```
+
+Commit with `Destination::Any`: matches every remote.
+
+## NetworkBuilder
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">policy()</span>
+
+```rust
+fn policy(self, policy: NetworkPolicy) -> Self
+```
+
+Set the network access policy. Pass a profile-composed or builder-constructed `NetworkPolicy`.
+
+## Rule
+
+#### <span className="msb-recv">Rule::</span><span className="msb-hn">allow_egress()</span>
+
+```rust
+Rule::allow_egress(destination)
+```
+
+Allow rule, direction `Egress`
+
+#### <span className="msb-recv">Rule::</span><span className="msb-hn">deny_egress()</span>
+
+```rust
+Rule::deny_egress(destination)
+```
+
+Deny rule, direction `Egress`
+
+#### <span className="msb-recv">Rule::</span><span className="msb-hn">allow_ingress()</span>
+
+```rust
+Rule::allow_ingress(destination)
+```
+
+Allow rule, direction `Ingress`
+
+#### <span className="msb-recv">Rule::</span><span className="msb-hn">deny_ingress()</span>
+
+```rust
+Rule::deny_ingress(destination)
+```
+
+Deny rule, direction `Ingress`
+
+#### <span className="msb-recv">Rule::</span><span className="msb-hn">allow_dns()</span>
+
+```rust
+Rule::allow_dns()
+```
+
+Allow plain DNS (UDP/53 + TCP/53) to the gateway forwarder (`Group::Host`); the one-liner for opening DNS under deny-by-default. See DNS as egress.
+
+#### <span className="msb-recv">Rule::</span><span className="msb-hn">deny_dns()</span>
+
+```rust
+Rule::deny_dns()
+```
+
+Deny plain DNS (UDP/53 + TCP/53) to the gateway forwarder; place before profile-generated rules to override automatic DNS.
+
+## PortRange
+
+#### <span className="msb-recv">PortRange::</span><span className="msb-hn">single()</span>
+
+```rust
+PortRange::single(port)
+```
+
+Match a single port.
+
+#### <span className="msb-recv">PortRange::</span><span className="msb-hn">range()</span>
+
+```rust
+PortRange::range(start, end)
+```
+
+Match an inclusive range

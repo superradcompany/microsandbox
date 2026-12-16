@@ -1,0 +1,19 @@
+---
+title: "WebView bridge"
+sidebarTitle: "Native bridge"
+description: "Pass file and network requests from Linux to the native app."
+---
+
+The [sample page](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-unkernel/web/src/main.ts) looks for the iOS message handler or Android interface before boot. It wraps that transport in `NativeBridgeClient`.
+
+## Files
+
+Use `createNativeBridgeShare` to serve a directory from the app over 9P. Choose a dedicated directory for this session. Guest paths are relative to the share root. If the page opens without a native bridge, the sample uses a `MemoryShare` and changes disappear with the page.
+
+## Network
+
+Use `createNativeBridgeNet` for TCP connections and DNS lookups through the native app. Only enable the bridge for your bundled page. Limit the destinations the native host accepts to the ones the app needs.
+
+## Saving the session
+
+The example uses `OpfsSnapshotStore` when the view has access to private storage. Its fallback, `MemorySnapshotStore`, lasts only as long as the page. Keep user files in the mounted folder if they must survive a process restart. [Test suspend and resume](/mobile/snapshots) on the devices your app supports.

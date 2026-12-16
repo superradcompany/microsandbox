@@ -1,25 +1,17 @@
 ---
-title: Limitations
-description: Current limits when running workloads on our managed cloud
-icon: circle-info
+title: "Plan and resource limits"
+sidebarTitle: "Resource limits"
+description: "Choose the storage, access, and monitoring options for a workload."
 ---
 
-Create sandboxes, run commands, copy files, and use outbound network rules and secrets with the same SDKs and CLI you use locally. These are the current limitations to plan for.
+## Storage
 
-<Note>
-We’re working toward full compatibility between local execution and our managed cloud. Expect this list to shrink as we close the gaps.
-</Note>
+Use a [temporary sandbox](/cloud/quickstart) for a single job. To keep a sandbox after it stops, choose a [plan with persistent storage](/cloud/pricing). Stop it before [saving a disk snapshot](/cloud/snapshots). Create [named volumes](/cloud/sandboxes/volumes) before mounting them. Quotas use whole GiB.
 
-| Feature | Limitation |
-|---|---|
-| Filesystem handles | Low-level open-handle operations are local-only. |
-| Named volumes | Disk-backed named volumes and creating a named volume while mounting it are local-only. Create managed cloud volumes before mounting them. |
-| Background jobs | Retained jobs, job history, and reconnectable job attachments are local-only. |
-| Custom networking | Published ports, custom nameservers, interface overrides, rate limiters, host-CA trust, and custom TLS settings are local-only. This does not restrict the default TLS interception flag used by secrets. |
-| Logs | Historical and bounded reads are local-only. Save live log output externally when you need retention. |
-| SSH | `msb ssh serve` is local-only. Reusable SDK servers require explicit keys. |
-| Image management | Local cache commands, plain-HTTP registries, and custom registry CAs are local-only. |
-| Reconfiguration | Only secrets can be changed. Values, allowed hosts, and removal can apply live; other secret changes need the next-start policy. Recreate the sandbox to change CPU, memory, mounts, or other settings. |
-| Snapshots | Capture requires a stopped persistent sandbox. Live capture, full checkpoints, forking, groups, and client-local archive import/export are local-only. |
-| Metrics clients | SDK metrics methods, `msb metrics`, and `msb-metrics` exporters are local-only. Use the [dashboard](https://dashboard.microsandbox.dev) or [REST API](/api-reference/endpoints/sandboxes/get-sandbox-metrics). |
-| Process controls | Pause/resume, force kill, drain, ping, and touch are local-only. |
+## Changing a running sandbox
+
+Choose memory, CPUs and mounts when you create the sandbox. To change them, start a replacement. You can rotate a secret’s value, update allowed hosts, or remove a secret while the sandbox runs. Schedule other [secret changes](/cloud/sandboxes/secrets) for the next start.
+
+## Access and logs
+
+Use a [Service](/cloud/sandboxes/services) for a public HTTPS address. For an interactive shell use [SSH](/cloud/sandboxes/ssh). Save a copy of the [live output](/cloud/monitoring) in your own logging system when you need to read it later.

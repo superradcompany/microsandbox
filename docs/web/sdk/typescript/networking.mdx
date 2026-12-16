@@ -1,0 +1,113 @@
+---
+title: Networking
+"og:title": Browser SDK Networking reference
+description: Configure offline execution, Wisp relays, and network policies in browser sandboxes.
+keywords: ["Browser SDK", "networking", "wisp", "NetworkPolicy"]
+---
+
+## Default behavior in browsers
+
+If your app creates the sandbox inside its own Web Worker, call `.disableNetwork()` for an offline guest. Linux loopback still works, so a browser in the guest can reach a local service on `127.0.0.1`.
+
+Browser sandboxes start **offline by default** for guest sockets because browser tabs cannot open raw TCP or UDP sockets directly. Fetching the runtime and `.erofs` image assets over HTTP works independently of guest networking.
+
+## Disabling networking explicitly
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">disableNetwork()</span>
+
+```typescript
+disableNetwork(): SandboxBuilder
+```
+
+Explicitly keep the guest offline.
+
+<Accordion title="Example">
+
+```typescript
+const sb = await Sandbox.builder("offline")
+  .image("alpine")
+  .disableNetwork()
+  .create();
+```
+
+</Accordion>
+
+## Connecting through a Wisp relay
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">net()</span>
+
+```typescript
+net(backend: NetBackend | NetSpec): SandboxBuilder
+```
+
+To allow outbound guest TCP/UDP traffic from a browser tab, point `.net(...)` at a Wisp WebSocket relay server:
+
+```typescript
+const sb = await Sandbox.builder("online")
+  .image("alpine")
+  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
+  .create();
+```
+
+<Note>
+Configuring `NetworkPolicy`, TLS inspection, HTTPS secrets, pinned DNS nameservers, rate limiting, connection limits, HTTP 403 deny responses, or outbound proxies (HTTP CONNECT, SOCKS4, SOCKS5 TCP and UDP) with a Wisp relay automatically runs the shared networking engine inside WebAssembly on the main thread (compatible with default `worker: false`; explicit `worker: true` requires an unwrapped `NetSpec`).
+</Note>
+
+## TLS inspection and secrets
+
+Enable inline TLS inspection and secret placeholder substitution directly in the browser. Microsandbox generates an ephemeral CA per sandbox, installs it into the guest trust store at `/.msb/tls/ca.pem`, and substitutes placeholders only for allowed hosts.
+
+```typescript
+const sb = await Sandbox.builder("api-agent")
+  .image("alpine")
+  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
+  .secret((s) =>
+    s
+      .env("OPENAI_API_KEY")
+      .value(apiKey)
+      .allow("api.openai.com"),
+  )
+  .create();
+
+// Rotate credentials live without restarting the sandbox
+await sb.rotateSecret("OPENAI_API_KEY", nextApiKey);
+```
+
+## Outbound proxies
+
+Route guest TCP and UDP traffic through an HTTP CONNECT, SOCKS4, or SOCKS5 proxy (including SOCKS5 UDP relay) over your Wisp relay:
+
+```typescript
+const sb = await Sandbox.builder("proxied")
+  .image("alpine")
+  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
+  .proxy((p) => p.socks5("127.0.0.1:1080"))
+  .create();
+```
+
+## Pinned DNS nameservers, connection limits, and rate limiting
+
+Pin explicit UDP DNS resolvers (with automatic DNS rebinding protection), cap concurrent connections, and throttle bandwidth or packet rate:
+
+```typescript
+const sb = await Sandbox.builder("bounded")
+  .image("alpine")
+  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
+  .network((n) =>
+    n
+      .dns((d) => d.nameservers(["1.1.1.1:53"]).rebindProtection(true))
+      .maxTcpConnections(64)
+      .rateLimiter((r) => r.egress((b) => b.bandwidth(1024 * 1024, 1000))),
+  )
+  .create();
+```
+
+## NetworkPolicy builder
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
+
+```typescript
+static builder(): NetworkPolicyBuilder
+```
+
+Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group (`public`, `private`, `loopback`, `linkLocal`, `meta`, `multicast`, `host`, `local`), protocol (`tcp`, `udp`), and port range.

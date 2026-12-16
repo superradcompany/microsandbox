@@ -1,0 +1,31 @@
+#!/bin/sh
+# Keep real X11 applications in the guest. Only the window frames, menus and
+# background are composited in the browser, in CSS pixels.
+set -eu
+export HOME=/root DISPLAY=:0 LANG=C.UTF-8
+cd "$HOME"
+scale=$3
+mkdir -p .foxrc
+cat > .foxrc/Desktop <<SETTINGS
+[SETTINGS]
+screenres=$((96 * scale))
+scrollbarsize=$((13 * scale))
+SETTINGS
+if [ "$scale" -gt 1 ]; then
+    cat > .foxrc/PathFinder <<SETTINGS
+[PathFinder Settings]
+dirwidth=$((168 * scale))
+[FILETYPES]
+defaultdirbinding=;Folder;files-96.png;files-36.png;inode/directory
+txt=adie %s &;Text document;page-96.png;page-36.png;text/plain
+SETTINGS
+fi
+# Keep stdin for layout commands and framebuffer acknowledgments.
+Xvfb :0 -noreset -nolisten tcp -nocursor -screen 0 "${1}x${2}x24" \
+    -dpi "$((96 * scale))" -displayfd 3 3>/tmp/x-ready >/dev/null &
+server=$!
+while [ ! -s /tmp/x-ready ]; do
+    kill -0 "$server"
+    sleep .025
+done
+exec msb-windows

@@ -1,0 +1,28 @@
+---
+title: "Cloud configuration"
+sidebarTitle: "Configuration"
+description: "Set the destination and credentials for an application or terminal."
+---
+
+## Environment variables
+
+| Name | Use |
+| --- | --- |
+| `MSB_API_KEY` | Organization key for the hosted API. [Set it in your shell](/cloud/quickstart#set-your-api-key). |
+| `MSB_BACKEND` | Set to `remote` for Cloud SDK calls and CLI commands. |
+| `MSB_API_URL` | Override the API endpoint. Leave it unset for the hosted default. |
+| `MSB_PROFILE` | Select a [saved connection](/cloud/connect#save-a-connection). |
+
+## Profiles
+
+In `~/.microsandbox/config.json`, set `kind` to `remote` and use `api_key_ref` to read a credential from the environment. Keep the key itself out of the file.
+
+```json
+{
+  "profiles": {
+    "team": { "kind": "remote", "api_key_ref": "env:MSB_API_KEY" }
+  }
+}
+```
+
+Run `MSB_PROFILE=team msb ls` to check the profile. The flag `--remote` uses the key and endpoint in the environment for that command, even when a profile is active.

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 420" width="680" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
   <title>Trust boundary: the hypervisor mediates every guest interaction</title>
   <text x="40" y="34" font-size="17" font-weight="600" fill="#1f2937">Trust boundary: the hypervisor mediates every guest interaction</text>
-  <text x="340" y="92" text-anchor="middle" font-size="13" fill="#6b7280">Hypervisor · KVM / HVF</text>
+  <text x="340" y="92" text-anchor="middle" font-size="13" fill="#6b7280">Hypervisor · KVM / HVF / WHP</text>
 
   <rect x="40" y="70" width="200" height="300" rx="10" fill="#d85a30" fill-opacity="0.07" stroke="#d85a30" stroke-opacity="0.5" stroke-width="1.2" stroke-dasharray="5 4"/>
   <text x="140" y="98" text-anchor="middle" font-size="15" font-weight="600" fill="#C2410C">Guest (untrusted)</text>

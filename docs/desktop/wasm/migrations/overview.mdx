@@ -1,0 +1,7 @@
+---
+title: Update the Wasm worker
+sidebarTitle: Update a preview
+description: Test a new Wasm build with a copy of your data.
+---
+
+[Save a disk snapshot](/desktop/wasm/snapshots) and stop the VM before replacing the worker. Keep the old runtime available until you have tested the new build. [Install the updated worker](/desktop/wasm/quickstart#check-the-worker), then run `msb run --wasm alpine -- uname -s`. Check that it prints `Linux`.

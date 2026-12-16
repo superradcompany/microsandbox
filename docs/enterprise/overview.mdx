@@ -1,0 +1,33 @@
+---
+title: Microsandbox for teams
+sidebarTitle: Overview
+description: Plan how your team will distribute the runtime, manage access, and verify updates.
+---
+
+## Choose your deployment
+
+Start with the part of the deployment you manage. A team can use more than one of these guides. For example, you might install the CLI on company laptops and run production workloads on Microsandbox Cloud.
+
+| What you manage | Where to start |
+| --- | --- |
+| Employee computers | [Prepare a test device](/enterprise/prepare-environment) with an approved runtime and images. |
+| A Cloud organization | [Set up team access](/enterprise/cloud) and check the audit log. |
+| An iOS, Android, or web app | [Plan an app release](/enterprise/apps) that includes the kernel, guest agent, and filesystem. |
+| Your own servers | [Plan a deployment](/enterprise/infrastructure) around your workloads and host requirements. |
+
+## Roll out to employee devices
+
+Test on one representative device before pushing a configuration to the whole team. The managed desktop guides cover the native runtime and clients that read `managed.json`. Cloud roles and app permissions have their own controls.
+
+1. [Prepare your environment](/enterprise/prepare-environment). Verify that approved packages, images, and the runtime work on the device.
+2. [Connect to company services](/enterprise/corporate-networking). Test DNS, proxies, and certificate trust from inside a sandbox.
+3. [Apply managed settings](/enterprise/managed-configuration). Choose which settings employees can change.
+4. [Deploy and verify](/enterprise/deploy-and-verify). Start with a pilot group and test rollback.
+
+### Deployment responsibilities
+
+Your team manages device permissions, software distribution, credentials, and updates. Supported clients enforce the settings in the protected policy file. A local administrator can remove that file or replace the runtime.
+
+## Discuss your deployment
+
+[Contact our team](/enterprise/contact) if you need help planning a deployment across multiple environments.

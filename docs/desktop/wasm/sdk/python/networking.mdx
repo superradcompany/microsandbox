@@ -1,0 +1,1043 @@
+---
+title: Networking
+"og:title": Python SDK Networking reference
+description: Configure sandbox network policies with the Python SDK.
+keywords: ["Python SDK", "Python networking", "microsandbox networking"]
+---
+
+See [Networking](/desktop/wasm/networking/overview) for network policies, DNS, TLS, and port publishing.
+
+## Network
+
+<p className="msb-backref">Used by <a href="/desktop/wasm/sdk/python/sandbox#sandbox-create">Sandbox.create(network=...)</a></p>
+
+Sandbox network configuration.
+
+```python
+Network(
+    policy: NetworkPolicy | None = None,
+    ports: Mapping[int, int] | Sequence[PortBinding] = {},
+    deny_domains: tuple[str, ...] = (),
+    deny_domain_suffixes: tuple[str, ...] = (),
+    dns: DnsConfig | None = None,
+    tls: TlsConfig | None = None,
+    strict: bool = True,
+    ipv4_pool: str | None = None,
+    ipv6_pool: str | None = None,
+    nat64_prefixes: tuple[str, ...] = ("64:ff9b::/96",),
+    max_tcp_connections: int | None = None,
+    max_udp_connections: int | None = None,
+    tcp_accept_queue_size: int | None = None,
+    max_inbound_tcp_connections: int | None = None,
+    secret_violation_action: ViolationAction = ViolationAction.BLOCK_AND_LOG,
+    http: HttpConfig | None = None,
+)
+```
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">policy</span>
+
+[`NetworkPolicy \| None`](#networkpolicy)
+
+Default: `None`.
+
+Concrete network policy
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">ports</span>
+
+[`Mapping[int, int] \| Sequence[PortBinding]`](#portbinding)
+
+Default: `{}`.
+
+Port mappings from host to guest. Mapping form binds TCP to `127.0.0.1`; [`PortBinding`](#portbinding) can set an explicit bind address or UDP
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">deny_domains</span>
+
+`tuple[str, ...]`
+
+Default: `()`.
+
+Deny egress to these exact domains. Each entry adds a `deny Domain("...")` policy rule that fires at DNS resolution (NXDOMAIN), TLS first-flight (SNI), and TCP egress (cache fallback). Prepended onto the policy so it takes precedence over later allow rules
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">deny_domain_suffixes</span>
+
+`tuple[str, ...]`
+
+Default: `()`.
+
+Deny egress to all subdomains of these suffixes. Adds `deny DomainSuffix("...")` rules; same enforcement layers as `deny_domains`
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">dns</span>
+
+[`DnsConfig \| None`](#dnsconfig)
+
+Default: `None`.
+
+DNS interception configuration
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">tls</span>
+
+[`TlsConfig \| None`](#tlsconfig)
+
+Default: `None`.
+
+TLS interception configuration
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">strict</span>
+
+`bool`
+
+Default: `True`.
+
+Require hostname-based policy allows to use an inspectable request authority. Plain HTTP exposes that authority in `Host`; HTTPS only exposes it when TLS interception is enabled and not bypassed. Without that visibility, strict mode denies HTTPS that would otherwise be allowed only by a hostname rule.
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">ipv4_pool</span>
+
+`str \| None`
+
+Default: `None`.
+
+IPv4 pool used for per-sandbox `/30` guest subnets. Defaults to `172.16.0.0/12`
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">ipv6_pool</span>
+
+`str \| None`
+
+Default: `None`.
+
+IPv6 pool used for per-sandbox `/64` guest prefixes. Defaults to `fd42:6d73:62::/48`
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">max_inbound_tcp_connections</span>
+
+`int \| None` · Default: `None`
+
+Limit active inbound TCP connections across published ports; `0` means unlimited. `None` uses the runtime default: unlimited in **0.7.9+**, or **256** in older versions. Local; unsupported overrides fail with an upgrade-required error. Pass by keyword: `Network(max_inbound_tcp_connections=512)`. Restore accepts the same keyword.
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">tcp_accept_queue_size</span>
+
+`int \| None` · Default: `None` (1,024)
+
+How many not-yet-accepted connections each published TCP port's host listener queues, from 1 to 2,147,483,647.
+
+<Accordion title="Queue behavior and host limits">
+
+Connections arriving while the queue is full never reach the sandbox, so raise this when a burst of parallel connections, such as a reverse proxy fanning out one page load, exceeds it. The host kernel caps the effective depth at its own `somaxconn` (4,096 by default on Linux, 128 on macOS).
+
+</Accordion>
+
+`Sandbox.restore(..., tcp_accept_queue_size=n)` applies it to the listeners a restored child publishes.
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">nat64_prefixes</span>
+
+`tuple[str, ...]` · Default: `("64:ff9b::/96",)`
+
+NAT64 `/96` prefixes for policy classification. Destinations inside these prefixes are also evaluated by their embedded IPv4 address.
+
+Pass this field by keyword. Custom or empty prefix lists are supported only for local sandboxes.
+
+#### max_udp_connections
+
+`Network(max_udp_connections=512)` sets the runtime UDP relay session limit. Omission is unlimited in single-tenant mode and defaults to 1,024 in multi-tenant mode; zero explicitly selects unlimited. At a finite limit, a new session evicts the least recently active session. Sessions expire after 60 seconds of inactivity.
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">max_tcp_connections</span>
+
+`max_connections` remains a deprecated TCP-only alias. Specifying both names is an error. Either name can be combined with the UDP limit.
+
+`int \| None` · Default: `None`
+
+Maximum concurrent TCP connections. Zero selects unlimited.
+
+The same limits can be selected when restoring, without changing the captured guest interface:
+
+```python
+restored = await Sandbox.restore(
+    "saved", name="child", max_tcp_connections=64, max_udp_connections=128,
+)
+```
+
+Omitted restore limits use destination defaults. `restore_with_progress()` accepts the same options; `max_connections` remains a deprecated TCP-only alias, and supplying both TCP names is an error.
+
+`Sandbox.restore(..., network=RestoreNetwork(dns_rebind_protection=enabled))` sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">rate_limiter</span>
+
+[`NetworkRateLimiter \| None`](#networkratelimiter)
+
+Default: `None`.
+
+Ingress and egress rate limits
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">secret_violation_action</span>
+
+[`ViolationAction`](/desktop/wasm/sdk/python/secrets#violationaction)
+
+Default: `BLOCK_AND_LOG`.
+
+Sandbox-wide action when a secret placeholder reaches a disallowed host
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">http</span>
+
+`HttpConfig | None` · Default: `None`
+
+Local denial responses default to JSON `403` errors. Set `HttpConfig(deny_response=False)` to disable them. `network_deny_message` and `secret_deny_message` customize the respective messages. Requires a supporting local runtime. See [HTTP denial responses](/desktop/wasm/networking/overview#http-denial-responses).
+
+<Accordion title="Example">
+
+```python
+from microsandbox import HttpConfig, Network
+
+network = Network(http=HttpConfig(deny_response=True, deny_response_format="json", network_deny_message="Request blocked."))
+```
+
+</Accordion>
+
+#### <span className="msb-recv">Network.</span><span className="msb-hn">none()</span>
+
+```python
+@classmethod
+def none() -> Network
+```
+
+<Accordion title="Example">
+
+```python
+sb = await Sandbox.create("offline", image="python", network=Network.none())
+```
+
+</Accordion>
+
+Deny all traffic in both directions. The network interface remains present; `exec` and `fs` still work since they use the host-guest channel, not the network.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#network">Network</a></div>
+    <div className="msb-param-desc">Network configuration with deny defaults in both directions.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Network.</span><span className="msb-hn">from_profiles()</span>
+
+```python
+@classmethod
+def from_profiles(*profiles: NetworkProfile) -> Network
+```
+
+Build a deny-by-default network configuration from `PUBLIC`, `PRIVATE`, and `HOST` profiles. Duplicate profiles are ignored, generated rules use canonical order, and gateway DNS is added automatically for every non-empty profile set.
+
+```python
+from microsandbox import Network, NetworkProfile
+
+network = Network.from_profiles(NetworkProfile.PUBLIC, NetworkProfile.PRIVATE)
+```
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#network">Network</a></div>
+    <div className="msb-param-desc">Network configuration containing the composed profiles.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Network.</span><span className="msb-hn">allow_all()</span>
+
+```python
+@classmethod
+def allow_all() -> Network
+```
+
+Unrestricted network access, including to private addresses and the host machine.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#network">Network</a></div>
+    <div className="msb-param-desc">Unrestricted network configuration.</div>
+  </div>
+</div>
+
+## Rule
+
+<p className="msb-backref">Used by <a href="#networkpolicy">NetworkPolicy(rules=...)</a></p>
+
+Frozen dataclass for a single network policy rule. Prefer the [`Rule.allow()`](#rule-allow) / [`Rule.deny()`](#rule-deny) class methods over the positional constructor.
+
+```python
+Rule(
+    action: Action,
+    direction: Direction = Direction.EGRESS,
+    destination: str | NetworkDestination | None = None,
+    protocol: Protocol | None = None,
+    port: int | str | None = None,
+)
+```
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">action</span>
+
+[`Action`](#action)
+
+Default: —.
+
+What to do when this rule matches
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">direction</span>
+
+[`Direction`](#direction)
+
+Default: `EGRESS`.
+
+Which evaluator considers this rule. `Direction.ANY` matches in either direction
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">destination</span>
+
+[`str \| NetworkDestination \| None`](#networkdestination)
+
+Default: `None`.
+
+Target filter. Prefer typed [`Destination`](#destination) helpers; string shorthand also works ([`DestGroup`](#destgroup) values, exact IPs, domains, CIDR ranges, domain suffixes prefixed with `"."`, or `"*"` for any). Domain and suffix strings are validated at sandbox creation; invalid names raise `ValueError`
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">protocol</span>
+
+[`Protocol \| None`](#protocol)
+
+Default: `None`.
+
+Protocol filter
+
+#### <span className="msb-recv">rule.</span><span className="msb-hn">port</span>
+
+`int \| str \| None`
+
+Default: `None`.
+
+Single port (`443`) or range (`"8000-9000"`)
+
+Ingress rules carrying ICMP protocols are rejected at sandbox creation; the host has no inbound ICMP path. Use `Direction.EGRESS` for ICMP allow/deny.
+
+A [`NetworkPolicy`](#networkpolicy) is an ordered list of [`Rule`](#rule) values plus two per-direction defaults, evaluated first-match-wins per direction. The class methods below build rules; assemble them into `NetworkPolicy(rules=(...))` and pass it as `Network(policy=...)`.
+
+```python
+from microsandbox import Action, Destination, NetworkPolicy, Protocol, Rule
+
+policy = NetworkPolicy(
+    default_egress=Action.DENY,
+    default_ingress=Action.ALLOW,
+    rules=(
+        Rule.allow(protocol=Protocol.TCP, port=443, destination=Destination.ip("1.1.1.1")),
+        Rule.deny(destination=Destination.domain("api.example.com")),
+    ),
+)
+```
+
+### Rule order matters
+
+The first matching rule wins, so a broad rule placed before a narrow one swallows it:
+
+```python
+policy = NetworkPolicy(
+    default_egress=Action.DENY,
+    default_ingress=Action.ALLOW,
+    rules=(
+        Rule.allow(destination="10.0.0.0/8"),     # matches everything in 10.x
+        Rule.deny(destination="10.0.0.5"),        # never reached
+    ),
+)
+```
+
+Put specific rules before general ones.
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">allow()</span>
+
+```python
+@classmethod
+def allow(
+    *,
+    direction: Direction = Direction.EGRESS,
+    protocol: Protocol | None = None,
+    port: int | str | None = None,
+    destination: str | NetworkDestination | None = None,
+) -> Rule
+```
+
+<Accordion title="Example">
+
+```python
+from microsandbox import Destination, Protocol, Rule
+
+r = Rule.allow(protocol=Protocol.TCP, port=443, destination=Destination.domain("api.example.com"))
+```
+
+</Accordion>
+
+Create a rule that permits matching traffic. All filters are keyword-only.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>direction</code><a className="msb-type" href="#direction">Direction</a></div>
+    <div className="msb-param-desc">Which evaluator considers the rule. Defaults to <code>EGRESS</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>protocol</code><a className="msb-type" href="#protocol">Protocol | None</a></div>
+    <div className="msb-param-desc">Protocol filter.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>port</code><span className="msb-type">int | str | None</span></div>
+    <div className="msb-param-desc">Single port (<code>443</code>) or range (<code>"8000-9000"</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>destination</code><a className="msb-type" href="#networkdestination">str | NetworkDestination | None</a></div>
+    <div className="msb-param-desc">Target filter. Prefer the typed <a className="msb-type" href="#destination">Destination</a> helpers; string shorthand is also accepted.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#rule">Rule</a></div>
+    <div className="msb-param-desc">An allow rule.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">deny()</span>
+
+```python
+@classmethod
+def deny(
+    *,
+    direction: Direction = Direction.EGRESS,
+    protocol: Protocol | None = None,
+    port: int | str | None = None,
+    destination: str | NetworkDestination | None = None,
+) -> Rule
+```
+
+Create a rule that blocks matching traffic. Same keyword-only filters as [`allow()`](#rule-allow).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>direction</code><a className="msb-type" href="#direction">Direction</a></div>
+    <div className="msb-param-desc">Which evaluator considers the rule. Defaults to <code>EGRESS</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>protocol</code><a className="msb-type" href="#protocol">Protocol | None</a></div>
+    <div className="msb-param-desc">Protocol filter.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>port</code><span className="msb-type">int | str | None</span></div>
+    <div className="msb-param-desc">Single port (0–65535) or inclusive port range such as <code>8000-9000</code>. Invalid values and reversed ranges raise <code>ValueError</code>; omit the filter to match any port.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>destination</code><a className="msb-type" href="#networkdestination">str | NetworkDestination | None</a></div>
+    <div className="msb-param-desc">Target filter.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#rule">Rule</a></div>
+    <div className="msb-param-desc">A deny rule.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">allow_dns()</span>
+
+```python
+@classmethod
+def allow_dns() -> tuple[Rule, Rule]
+```
+
+<Accordion title="Example">
+
+```python
+from microsandbox import Action, DestGroup, Destination, NetworkPolicy, Protocol, Rule
+
+policy = NetworkPolicy(
+    default_egress=Action.DENY,
+    rules=(
+        *Rule.allow_dns(),
+        Rule.allow(
+            protocol=Protocol.TCP,
+            port=443,
+            destination=Destination.group(DestGroup.PUBLIC),
+        ),
+    ),
+)
+```
+
+</Accordion>
+
+Allow plain DNS (UDP/53 and TCP/53) to the sandbox gateway, i.e. the in-process DNS forwarder. The standard one-liner for opening DNS under a deny-by-default policy. See [DNS as egress](/desktop/wasm/networking/dns#dns-as-egress) for the underlying semantics.
+
+Returns the pair `(udp_rule, tcp_rule)` since this SDK's [`Rule`](#rule) shape carries a single protocol; splat into `NetworkPolicy.rules`. DoT (TCP/853) is intentionally not included; add an explicit `Rule.allow(destination=Destination.group(DestGroup.HOST), protocol=Protocol.TCP, port=853)` if needed (and pair with TLS interception).
+
+#### <span className="msb-recv">Rule.</span><span className="msb-hn">deny_dns()</span>
+
+```python
+@classmethod
+def deny_dns() -> tuple[Rule, Rule]
+```
+
+Deny gateway UDP/53 and TCP/53. Place these rules before profile-generated rules to override their automatic DNS access.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#rule">tuple[Rule, Rule]</a></div>
+    <div className="msb-param-desc"><code>(udp_rule, tcp_rule)</code> for <code>DestGroup.HOST</code> on port 53.</div>
+  </div>
+</div>
+
+## Destination
+
+<p className="msb-backref">Returns <a href="#networkdestination">NetworkDestination</a> · used by <a href="#rule">Rule.allow() / Rule.deny()</a></p>
+
+Factory for typed [`NetworkDestination`](#networkdestination) values.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">any()</span>
+
+```python
+@staticmethod
+def any() -> NetworkDestination
+```
+
+Match any destination.
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">ip()</span>
+
+```python
+@staticmethod
+def ip(ip: str) -> NetworkDestination
+```
+
+Match an exact IPv4 or IPv6 address. Stored as `/32` for IPv4 or `/128` for IPv6.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ip</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">IPv4 or IPv6 address.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">cidr()</span>
+
+```python
+@staticmethod
+def cidr(cidr: str) -> NetworkDestination
+```
+
+Match a CIDR range.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cidr</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">CIDR notation, e.g. <code>"10.0.0.0/8"</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">domain()</span>
+
+```python
+@staticmethod
+def domain(domain: str) -> NetworkDestination
+```
+
+Match an exact domain. Domain strings are validated at sandbox creation; invalid names raise `ValueError`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>domain</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Fully qualified domain name.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">domain_suffix()</span>
+
+```python
+@staticmethod
+def domain_suffix(suffix: str) -> NetworkDestination
+```
+
+Match the apex domain and all subdomains.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>suffix</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Domain suffix, e.g. <code>".example.com"</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Destination.</span><span className="msb-hn">group()</span>
+
+```python
+@staticmethod
+def group(group: DestGroup) -> NetworkDestination
+```
+
+Match a well-known [`DestGroup`](#destgroup) address group.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><a className="msb-type" href="#destgroup">DestGroup</a></div>
+    <div className="msb-param-desc">Group keyword.</div>
+  </div>
+</div>
+
+## PortBinding
+
+<p className="msb-backref">Used by <a href="#network">Network(ports=...)</a></p>
+
+Frozen dataclass for a published host-to-guest port with an optional host bind address. Prefer the [`PortBinding.tcp()`](#portbinding-tcp) / [`PortBinding.udp()`](#portbinding-udp) class methods.
+
+```python
+PortBinding(
+    host_port: int,
+    guest_port: int,
+    bind: str = "127.0.0.1",
+    protocol: PortProtocol = PortProtocol.TCP,
+)
+```
+
+#### <span className="msb-recv">binding.</span><span className="msb-hn">host_port</span>
+
+`int`
+
+Default: —.
+
+Port on the host
+
+#### <span className="msb-recv">binding.</span><span className="msb-hn">guest_port</span>
+
+`int`
+
+Default: —.
+
+Port inside the sandbox
+
+#### <span className="msb-recv">binding.</span><span className="msb-hn">bind</span>
+
+`str`
+
+Default: `"127.0.0.1"`.
+
+Host address to bind. Use `0.0.0.0` for all IPv4 interfaces
+
+#### <span className="msb-recv">binding.</span><span className="msb-hn">protocol</span>
+
+[`PortProtocol`](#portprotocol) · Default: `TCP`
+
+Published port protocol
+
+[`PortBinding`](#portbinding) is a frozen dataclass for published ports that need an explicit host bind address or UDP. Prefer the protocol-specific constructors over building one by hand.
+
+```python
+PortBinding.tcp(8001, 8001, bind="0.0.0.0")
+PortBinding.udp(5353, 5353, bind="0.0.0.0")
+```
+
+Pass them to `Network(ports=(...))`. A plain `dict[int, int]` is also accepted for the common case, binding TCP to `127.0.0.1`.
+
+#### <span className="msb-recv">PortBinding.</span><span className="msb-hn">tcp()</span>
+
+```python
+@classmethod
+def tcp(cls, host_port: int, guest_port: int, *, bind: str = "127.0.0.1") -> PortBinding
+```
+
+Publish a TCP port from the sandbox to the host.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_port</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Port on the host.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest_port</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Port inside the sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>bind</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Host bind address. Defaults to <code>127.0.0.1</code>; use <code>0.0.0.0</code> for all IPv4 interfaces.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#portbinding">PortBinding</a></div>
+    <div className="msb-param-desc">A TCP port binding.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">PortBinding.</span><span className="msb-hn">udp()</span>
+
+```python
+@classmethod
+def udp(cls, host_port: int, guest_port: int, *, bind: str = "127.0.0.1") -> PortBinding
+```
+
+Publish a UDP port from the sandbox to the host.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_port</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Port on the host.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest_port</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Port inside the sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>bind</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Host bind address. Defaults to <code>127.0.0.1</code>.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#portbinding">PortBinding</a></div>
+    <div className="msb-param-desc">A UDP port binding.</div>
+  </div>
+</div>
+
+## NetworkPolicy
+
+<p className="msb-backref">Used by <a href="#network">Network(policy=...)</a></p>
+
+Ordered rules with per-direction defaults.
+
+```python
+NetworkPolicy(
+    default_egress: Action = Action.DENY,
+    default_ingress: Action = Action.ALLOW,
+    rules: tuple[Rule, ...] = (),
+)
+```
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">default_egress</span>
+
+[`Action`](#action)
+
+Default: `DENY`.
+
+Action when no egress-applicable rule matches
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">default_ingress</span>
+
+[`Action`](#action)
+
+Default: `ALLOW`.
+
+Action when no ingress-applicable rule matches
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">rules</span>
+
+[`tuple[Rule, ...]`](#rule)
+
+Default: `()`.
+
+Rules evaluated first-match-wins per direction
+
+Class methods `none()` and `allow_all()` construct terminal whole policies. `from_profiles(profiles)` composes [`NetworkProfile`](#networkprofile) values with canonical ordering and automatic gateway DNS.
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">none()</span>
+
+```python
+NetworkPolicy.none()
+```
+
+Deny all ingress and egress traffic
+
+<p className="msb-label">Returns</p>
+
+`NetworkPolicy`
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">allow_all()</span>
+
+```python
+NetworkPolicy.allow_all()
+```
+
+Allow all ingress and egress traffic
+
+<p className="msb-label">Returns</p>
+
+`NetworkPolicy`
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">from_profiles()</span>
+
+```python
+NetworkPolicy.from_profiles(profiles)
+```
+
+Compose the selected canonical network profiles
+
+<p className="msb-label">Returns</p>
+
+`NetworkPolicy`
+
+## Types
+
+### NetworkProfile
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `NetworkProfile.PUBLIC` | `"public"` | Public internet addresses |
+| `NetworkProfile.PRIVATE` | `"private"` | Private/LAN ranges |
+| `NetworkProfile.HOST` | `"host"` | Sandbox host gateway addresses |
+
+### NetworkDestination
+
+<p className="msb-backref">Produced by <a href="#destination">Destination</a> helpers</p>
+
+Frozen dataclass produced by [`Destination`](#destination) helpers.
+
+```python
+NetworkDestination(
+    kind: NetworkDestinationKind,
+    value: str | None = None,
+)
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| kind | [`NetworkDestinationKind`](#networkdestinationkind) | - | Destination variant |
+| value | `str \| None` | `None` | Variant value, omitted for `Destination.any()` |
+
+### NetworkDestinationKind
+
+<p className="msb-backref">Returned in <a href="#networkdestination">NetworkDestination.kind</a></p>
+
+Network destination variant.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `NetworkDestinationKind.ANY` | `"any"` | Any destination |
+| `NetworkDestinationKind.IP` | `"ip"` | One IP address |
+| `NetworkDestinationKind.CIDR` | `"cidr"` | One CIDR network |
+| `NetworkDestinationKind.DOMAIN` | `"domain"` | One exact domain |
+| `NetworkDestinationKind.DOMAIN_SUFFIX` | `"domain_suffix"` | A domain suffix and its subdomains |
+| `NetworkDestinationKind.GROUP` | `"group"` | A well-known [`DestGroup`](#destgroup) |
+
+### DnsConfig
+
+<p className="msb-backref">Used by <a href="#network">Network(dns=...)</a></p>
+
+Frozen dataclass for DNS interception settings. The value type of [`Network.dns`](#network); import it from `microsandbox.types`.
+
+```python
+DnsConfig(
+    rebind_protection: bool = True,
+    nameservers: tuple[str, ...] = (),
+    query_timeout_ms: int | None = None,
+)
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| rebind_protection | `bool` | `True` | Block DNS responses resolving to private IPs |
+| nameservers | `tuple[str, ...]` | `()` | Nameservers (`IP`, `IP:PORT`, `HOST`, or `HOST:PORT`). Overrides the host's `/etc/resolv.conf` when set. Hostnames are resolved once at startup via the host's OS resolver |
+| query_timeout_ms | `int \| None` | `None` | Per-DNS-query timeout in milliseconds. Defaults to `5000` |
+
+### TlsConfig
+
+<p className="msb-backref">Used by <a href="#network">Network(tls=...)</a></p>
+
+Frozen dataclass for TLS interception settings within [`Network`](#network).
+
+```python
+TlsConfig(
+    bypass: tuple[str, ...] = (),
+    verify_upstream: bool = True,
+    intercepted_ports: tuple[int, ...] = (443,),
+    block_quic: bool = False,
+    upstream_ca_certs: tuple[str, ...] = (),
+    scoped_upstream_ca_certs: tuple[ScopedUpstreamCACert, ...] = (),
+    scoped_verify_upstream: tuple[ScopedVerifyUpstream, ...] = (),
+    ca_cert: str | None = None,
+    ca_key: str | None = None,
+    ca_cn: str | None = None,
+)
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| bypass | `tuple[str, ...]` | `()` | Domains to skip interception. Use for domains with certificate pinning |
+| verify_upstream | `bool` | `True` | Verify upstream server certificates. Set to `False` only for self-signed servers |
+| intercepted_ports | `tuple[int, ...]` | `(443,)` | TCP ports where TLS interception is active |
+| block_quic | `bool` | `False` | Block QUIC/HTTP3 (UDP) on intercepted ports, forcing TCP/TLS fallback |
+| upstream_ca_certs | `tuple[str, ...]` | `()` | Paths to additional CA bundles trusted for every upstream host |
+| scoped_upstream_ca_certs | `tuple[ScopedUpstreamCACert, ...]` | `()` | Host-pattern-scoped CA bundles trusted only for matching upstream hosts |
+| scoped_verify_upstream | `tuple[ScopedVerifyUpstream, ...]` | `()` | Host-pattern-scoped upstream certificate verification overrides |
+| ca_cert | `str \| None` | `None` | Path to a custom interception CA certificate PEM file |
+| ca_key | `str \| None` | `None` | Path to a custom interception CA private key PEM file |
+| ca_cn | `str \| None` | `None` | Common name for the generated interception CA |
+
+### ScopedUpstreamCACert
+
+<div className="msb-tags"><span className="msb-tag is-type">dataclass</span></div>
+
+<p className="msb-backref">Used by <a href="#tlsconfig">TlsConfig(scoped_upstream_ca_certs=...)</a></p>
+
+A CA bundle trusted only for upstream hosts matching a pattern.
+
+```python
+ScopedUpstreamCACert(
+    pattern: str,
+    path: str,
+)
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| pattern | `str` | Exact host or `*.suffix` wildcard |
+| path | `str` | CA bundle path trusted for matching upstream hosts |
+
+### ScopedVerifyUpstream
+
+<div className="msb-tags"><span className="msb-tag is-type">dataclass</span></div>
+
+<p className="msb-backref">Used by <a href="#tlsconfig">TlsConfig(scoped_verify_upstream=...)</a></p>
+
+A per-host override for upstream certificate verification.
+
+```python
+ScopedVerifyUpstream(
+    pattern: str,
+    verify: bool,
+)
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| pattern | `str` | Exact host or `*.suffix` wildcard |
+| verify | `bool` | Whether to verify certificates for matching upstream hosts |
+
+### NetworkRateLimiter
+
+<div className="msb-tags"><span className="msb-tag is-type">dataclass</span></div>
+
+<p className="msb-backref">Used by <a href="#network">Network.rate_limiter</a></p>
+
+Groups local network limits by traffic direction. An omitted direction is unlimited.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| egress | [`RateLimiter`](#ratelimiter)` \| None` | Guest-to-runtime rate limiter |
+| ingress | [`RateLimiter`](#ratelimiter)` \| None` | Runtime-to-guest rate limiter |
+
+### RateLimiter
+
+<div className="msb-tags"><span className="msb-tag is-type">dataclass</span></div>
+
+<p className="msb-backref">Held by <a href="#networkratelimiter">NetworkRateLimiter</a></p>
+
+Limits bandwidth and packet rate for one traffic direction.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| bandwidth | [`TokenBucket`](#tokenbucket)` \| None` | Byte budget; one token per byte of frame data |
+| ops | [`TokenBucket`](#tokenbucket)` \| None` | Packet budget; one token per network frame |
+
+### TokenBucket
+
+<div className="msb-tags"><span className="msb-tag is-type">dataclass</span></div>
+
+<p className="msb-backref">Used by <a href="#ratelimiter">RateLimiter</a></p>
+
+Token-bucket configuration for one rate-limiter dimension.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| size | `int` | Bucket capacity in bytes or frames. Must be greater than zero |
+| refill_time_ms | `int` | Time to refill `size` tokens. Must be greater than zero |
+| one_time_burst | `int` | Extra startup-only tokens. Default: `0` |
+
+### Action
+
+<p className="msb-backref">Used by <a href="#networkpolicy">NetworkPolicy</a> · <a href="#rule">Rule</a></p>
+
+Policy action.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `Action.ALLOW` | `"allow"` | Permit the traffic |
+| `Action.DENY` | `"deny"` | Drop the traffic silently |
+
+### Direction
+
+<p className="msb-backref">Used by <a href="#rule">Rule</a></p>
+
+String enum for traffic direction.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `Direction.EGRESS` | `"egress"` | Traffic leaving the sandbox |
+| `Direction.INGRESS` | `"ingress"` | Traffic entering the sandbox (via published ports) |
+| `Direction.ANY` | `"any"` | Rule applies in either direction |
+
+### Protocol
+
+<p className="msb-backref">Used by <a href="#rule">Rule</a></p>
+
+String enum for network protocols in policy rules.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `Protocol.TCP` | `"tcp"` | TCP traffic |
+| `Protocol.UDP` | `"udp"` | UDP traffic |
+| `Protocol.ICMPV4` | `"icmpv4"` | ICMPv4 traffic |
+| `Protocol.ICMPV6` | `"icmpv6"` | ICMPv6 traffic |
+
+### PortProtocol
+
+<p className="msb-backref">Used by <a href="#portbinding">PortBinding</a></p>
+
+String enum for port-level protocol selection.
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `PortProtocol.TCP` | `"tcp"` | TCP port |
+| `PortProtocol.UDP` | `"udp"` | UDP port |
+
+### DestGroup
+
+<p className="msb-backref">Used by <a href="#destination">Destination.group()</a></p>
+
+String enum for well-known destination groups used in [`Destination.group()`](#destination-group) or string-shorthand [`Rule.destination`](#rule).
+
+| Member | Value | Description |
+|--------|-------|-------------|
+| `DestGroup.PUBLIC` | `"public"` | Complement of the named categories: every address not in any other group |
+| `DestGroup.PRIVATE` | `"private"` | Private/RFC 1918 addresses + ULA + CGN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`) |
+| `DestGroup.LOOPBACK` | `"loopback"` | Loopback addresses (`127.0.0.0/8`, `::1`); the **guest's own** loopback, not the host. See the [loopback-vs-host watch-out](/desktop/wasm/networking/overview#reaching-the-host) |
+| `DestGroup.LINK_LOCAL` | `"link-local"` | Link-local addresses (`169.254.0.0/16`, `fe80::/10`) excluding metadata |
+| `DestGroup.METADATA` | `"metadata"` | Cloud metadata endpoints (`169.254.169.254`) |
+| `DestGroup.MULTICAST` | `"multicast"` | Multicast addresses (`224.0.0.0/4`, `ff00::/8`) |
+| `DestGroup.HOST` | `"host"` | The host machine, reached via `host.microsandbox.internal`. This is the right group for "let the sandbox reach my host's localhost", not `"loopback"` |

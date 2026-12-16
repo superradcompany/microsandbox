@@ -1,0 +1,78 @@
+---
+title: Run Linux without a hypervisor
+sidebarTitle: Quickstart
+description: Start a Linux VM from your terminal using Wasm.
+keywords: ["Wasm", "WebAssembly", "no KVM", "local CLI"]
+---
+
+Use a preview build of `msb` with Wasm support. A local worker runs the Linux kernel as WebAssembly.
+
+## Check the worker
+
+```bash
+msb self runtime list
+```
+
+The CLI lists the Wasm runtime as `wasm`. If `msb` doesn’t recognize `self runtime`, check that you’re using the preview CLI.
+
+<Accordion title="Install the worker">
+  If your preview distribution provides the runtime bundle, install it with `msb self runtime install wasm`.
+
+  For a source build, use Node.js 24 or later.
+
+  Use the [Microsandbox source tree with Wasm support](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd). Run these commands from the repository root in Bash or Zsh.
+
+  Use a static arm64 Linux guest agent from the same preview build. Put it in `build/agentd`. Check the architecture with `file build/agentd`. The output should identify a statically linked aarch64 ELF binary.
+
+  Build the TypeScript packages in dependency order.
+
+  ```bash
+  npm --prefix packages ci
+  npm --prefix packages run build
+
+  npm --prefix packages/wasm install
+  npm --prefix packages/wasm run build
+  ```
+
+  Install the worker from the repository root.
+
+  ```bash
+  npm --prefix scripts/smoke/unkernel install
+  just install-unkernel
+  ```
+
+  The recipe installs the worker in `$MSB_HOME/unkernel`, normally `~/.microsandbox/unkernel`. You can use the [runtime reference](/desktop/wasm/sandboxes/vm-backends#install-runtimes) to check how the CLI locates it.
+</Accordion>
+
+## Run a command
+
+```bash
+msb run --wasm alpine -- uname -s
+```
+
+You should see `Linux`. The flag selects the Wasm runtime for this command. The sandbox has no name, so the CLI removes it after the command finishes.
+
+## Set the runtime for this shell
+
+[Check that the worker is installed](#check-the-worker), then run these commands in the shell you’ll use for the CLI or your application.
+
+```bash
+export MSB_BACKEND=local
+export MSB_RUNTIME=wasm
+```
+
+You can also [select the runtime in your SDK](/desktop/wasm/sandboxes/vm-backends#select-a-runtime).
+
+## Keep a sandbox
+
+Choose an unused name and start the VM.
+
+```bash
+msb create --wasm alpine --name lab
+msb exec --local lab -- cat /etc/alpine-release
+msb stop --local lab
+```
+
+Microsandbox remembers which runtime created `lab`. Use `msb start --local lab` to start it again or `msb rm --local lab` to delete the stopped sandbox and its disk.
+
+[Run more commands](/desktop/wasm/commands), [copy files](/desktop/wasm/files), or [save a disk snapshot](/desktop/wasm/snapshots).

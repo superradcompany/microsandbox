@@ -1,0 +1,49 @@
+---
+title: "Sandbox commands"
+sidebarTitle: "Sandboxes"
+description: "Run a one-off job or manage a persistent workspace from the CLI."
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) before using these commands.
+
+## msb run
+
+```bash
+msb run --remote alpine -- uname -s
+```
+
+Pass the image before `--` and the command after it. The unnamed sandbox is temporary.
+
+## msb create
+
+```bash
+msb create --remote python:3.12 --name workshop
+```
+
+The command returns with the sandbox running. Choose a [plan](/cloud/pricing) that includes persistent storage.
+
+## msb exec
+
+```bash
+msb exec --remote workshop -- python -V
+```
+
+The process runs in the existing sandbox. Its exit leaves the VM running.
+
+## msb logs
+
+```bash
+msb logs --remote workshop --follow
+```
+
+Stream new output. Save output you want to retain.
+
+## Manage a sandbox
+
+| Command | Effect |
+| --- | --- |
+| `msb ls --remote` | List your sandboxes. |
+| `msb inspect --remote workshop` | Show details for one sandbox. |
+| `msb stop --remote workshop` | Stop compute and keep the disk. |
+| `msb start --remote workshop` | Start from the saved disk. |
+| `msb rm --remote workshop` | Delete the stopped sandbox and its disk. |

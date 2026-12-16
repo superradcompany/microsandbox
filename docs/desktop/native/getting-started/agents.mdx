@@ -1,0 +1,134 @@
+---
+title: AI agents
+description: Connect AI agents to isolated microsandbox machines
+---
+
+Give your coding agent a sandbox where it can run commands, install packages, and edit files. Choose the integration your agent supports.
+
+- Use [Agent Skills](#agent-skills) if the agent can run the `msb` CLI.
+- Use the [MCP server](#mcp-server) if your client calls tools over the Model Context Protocol.
+- If you’re building the agent yourself, [use an SDK](/desktop/native/getting-started/quickstart) to create a sandbox from your application.
+
+## Agent Skills
+
+Install the [Microsandbox skills](https://github.com/superradcompany/skills) in your project. They work with Claude Code, Cursor, Codex, Gemini CLI, GitHub Copilot, and other agents that read skill files.
+
+```bash
+npx skills add superradcompany/skills
+```
+
+The files give your agent instructions for starting a sandbox, running commands, and moving files.
+
+## MCP server
+
+The [microsandbox MCP server](https://github.com/superradcompany/microsandbox-mcp) exposes microsandbox as a set of structured tool calls over the [Model Context Protocol](https://modelcontextprotocol.io). Any MCP-compatible client can use it to manage sandbox lifecycle, execute commands, access the filesystem, work with volumes, and monitor sandbox state.
+
+For Claude Code, run the command below. For the other clients, merge the JSON for your client into its settings.
+
+<Accordion title="Where to put the JSON">
+
+| Client | Settings file |
+| --- | --- |
+| Cursor | `~/.cursor/mcp.json` |
+| VS Code | `.vscode/mcp.json` |
+| Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` |
+| Open Code v1 | `.opencode.json` |
+| Open Code v2 | `~/.config/opencode/opencode.json` |
+| Zed | Settings |
+
+</Accordion>
+
+<CodeGroup>
+
+```bash Claude Code
+claude mcp add --transport stdio microsandbox -- npx -y microsandbox-mcp
+```
+
+```json Cursor
+{
+  "mcpServers": {
+    "microsandbox": {
+      "command": "npx",
+      "args": ["-y", "microsandbox-mcp"]
+    }
+  }
+}
+```
+
+```json VS Code
+{
+  "servers": {
+    "microsandbox": {
+      "command": "npx",
+      "args": ["-y", "microsandbox-mcp"]
+    }
+  }
+}
+```
+
+```json Claude Desktop
+{
+  "mcpServers": {
+    "microsandbox": {
+      "command": "npx",
+      "args": ["-y", "microsandbox-mcp"]
+    }
+  }
+}
+```
+
+```json Windsurf
+{
+  "mcpServers": {
+    "microsandbox": {
+      "command": "npx",
+      "args": ["-y", "microsandbox-mcp"]
+    }
+  }
+}
+```
+
+```json Open Code v1
+{
+  "mcpServers": {
+    "microsandbox": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "microsandbox-mcp"]
+    }
+  }
+}
+```
+
+```json Open Code v2
+{
+  "mcp": {
+    "microsandbox": {
+      "type": "local",
+      "command": [
+        "npx",
+        "-y",
+        "microsandbox-mcp"
+      ]
+    }
+  }
+}
+```
+
+```json Zed
+{
+  "context_servers": {
+    "microsandbox": {
+      "command": {
+        "path": "npx",
+        "args": ["-y", "microsandbox-mcp"]
+      }
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+Once connected, the agent gets access to tools for creating sandboxes, running commands inside them, reading and writing files, and managing the sandbox lifecycle, all through the MCP protocol.

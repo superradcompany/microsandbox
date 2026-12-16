@@ -1,0 +1,38 @@
+---
+title: Run commands in a browser tab
+sidebarTitle: Run commands
+description: Pass arguments to a Linux program and read the exit code, standard output, and error output.
+---
+
+Start with the [browser quickstart](/web/quickstart). Put this example in your app’s entry module and open the browser console.
+
+## Run a program
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("demo").image("alpine").create();
+try {
+  const result = await sb.exec("cat", ["/etc/alpine-release"]);
+  if (result.code === 0) {
+    console.log(result.stdout().trim());
+  } else {
+    console.error(result.stderr());
+  }
+} finally {
+  await sb.stop();
+}
+```
+
+You should see the Alpine version. The VM stops when the `finally` block runs.
+
+## Run a shell script
+
+Use `sb.shell()` for pipes and redirection. Try these lines inside the `try` block above.
+
+```typescript
+const output = await sb.shell("uname -s > /tmp/kernel && cat /tmp/kernel");
+console.log(output.stdout().trim());
+```
+
+This prints `Linux`. For a long-running command, [stream its output](/web/sdk/typescript/execution#stream-output) as it arrives.

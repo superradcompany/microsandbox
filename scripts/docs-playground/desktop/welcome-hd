@@ -1,0 +1,10 @@
+#!/bin/sh
+# The examples and the prompt run in the same guest as the graphical apps.
+printf '\033[1mAlpine Linux %s\033[0m  \033[90m·  %s\033[0m\n\n' "$(cat /etc/alpine-release)" "$(uname -m)"
+printf '\033[1;35m~\033[0m  \033[1;36m❯\033[0m uname -sr\n'
+uname -sr
+printf '\n\033[1;35m~\033[0m  \033[1;36m❯\033[0m ls\n'
+ls
+printf '\n'
+if [ -x /opt/msb-shell/bin/zsh ]; then exec /opt/msb-shell/bin/zsh -di; fi
+exec sh -i

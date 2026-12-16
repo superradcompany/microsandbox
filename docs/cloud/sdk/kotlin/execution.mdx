@@ -1,0 +1,98 @@
+---
+title: "Execution"
+description: "Run commands and read output with Kotlin on Microsandbox Cloud."
+---
+
+Use the `sb` returned by [creating a sandbox](/cloud/sdk/kotlin/sandbox).
+
+## Buffered execution
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span> / <span className="msb-hn">execWith()</span> / <span className="msb-hn">shell()</span>
+
+```kotlin
+suspend fun exec(cmd: String, vararg args: String): ExecOutput
+suspend fun execWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): ExecOutput
+suspend fun shell(script: String): ExecOutput
+```
+
+Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
+
+<Accordion title="Example">
+
+```kotlin
+val out = sb.execWith("sh") {
+    args("-c", "echo \$MSG")
+    cwd("/tmp")
+    env("MSG", "hello")
+    timeoutMs(5_000)
+}
+println(out.stdout())
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span>
+
+```kotlin
+suspend fun execDefault(): ExecOutput
+suspend fun execDefaultWith(configure: ExecOptionsBuilder.() -> Unit): ExecOutput
+suspend fun execDefaultStream(): ExecHandle
+```
+
+Execute the configured `entrypoint` + `cmd`.
+
+## Streaming and PTY
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span>
+
+```kotlin
+suspend fun execStream(cmd: String, vararg args: String): ExecHandle
+suspend fun execStreamWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): ExecHandle
+```
+
+Collect `ExecEvent` values (`Started`, `Stdout`, `Stderr`, `Exited`) from `handle.events` as a Kotlin `Flow`. Use `handle.takeStdin()` to write stdin, `handle.resize(rows, cols)` for PTY sessions, `handle.signal(sig)` / `handle.kill()`, and `handle.wait()` or `handle.collect()`.
+
+<Accordion title="Example">
+
+```kotlin
+val stream = sb.execStreamWith("cat") { stdinPipe() }
+stream.takeStdin()?.use { stdin ->
+    stdin.write("hello\n")
+}
+val output = stream.collect()
+println(output.stdout())
+```
+
+</Accordion>
+
+## Background jobs
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span> / <span className="msb-hn">getJob()</span> / <span className="msb-hn">listJobs()</span>
+
+```kotlin
+suspend fun execDetached(cmd: String, vararg args: String): Job
+suspend fun execDetachedWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): Job
+suspend fun getJob(id: String): Job
+suspend fun listJobs(): JobPage
+```
+
+Manage detached processes with `job.inspect()`, `job.wait()`, `job.logs()`, `job.signal(sig)`, and `job.kill()`.
+
+## Native SSH
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">sshExec()</span>
+
+```kotlin
+suspend fun sshExec(command: String, inactivityTimeoutSecs: Long? = null): ExecOutput
+```
+
+Run a command over an in-process native SSH session without opening a TCP listener or requiring a host `ssh` binary. Pass `inactivityTimeoutSecs = 0L` to disable the 10-minute inactivity timeout.
+
+<Accordion title="Example">
+
+```kotlin
+val out = sb.sshExec("uname -a", inactivityTimeoutSecs = 1800)
+println(out.stdout())
+```
+
+</Accordion>

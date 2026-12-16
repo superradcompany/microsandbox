@@ -1,0 +1,46 @@
+---
+title: "Command execution"
+sidebarTitle: "Execution"
+description: "Pass arguments directly to a program or use the shell to interpret a script."
+---
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span>
+
+```typescript
+exec(cmd: string, args?: readonly string[]): Promise<ExecOutput>
+```
+
+Pass the program name and arguments separately. For example, `await sb.exec("cat", ["/etc/alpine-release"])` reads the guest’s Alpine version.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">shell()</span>
+
+```typescript
+shell(script: string): Promise<ExecOutput>
+```
+
+Run a script using the guest shell. Each call starts a new process. Use `exec` with separate arguments for user-supplied values.
+
+## ExecOutput
+
+Read `result.code` for the exit code. Call `result.stdout()` and `result.stderr()` to decode the two streams as text. A nonzero exit code means the guest ran the command and reported a failure.
+
+## Stream output
+
+`execStream(cmd, args)` and `shellStream(script)` return a promise for an `ExecHandle`. Call `recv()` until you receive the exit event or the stream closes.
+
+<Accordion title="Example">
+
+```typescript
+const handle = await sb.execStream("uname", ["-a"]);
+const decoder = new TextDecoder();
+for (let event; (event = await handle.recv());) {
+  if (event.kind === "stdout" || event.kind === "stderr") {
+    console.log(decoder.decode(event.data, { stream: true }));
+  }
+  if (event.kind === "exited") break;
+}
+```
+
+</Accordion>

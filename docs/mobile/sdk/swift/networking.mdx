@@ -1,0 +1,40 @@
+---
+title: "Networking"
+description: "Control which addresses the guest can reach in iOS."
+---
+
+## Defaults
+
+By default, sandboxes on iOS can make outbound connections through the app's network stack while blocking private, loopback, link-local, and metadata destinations.
+
+## Disable networking
+
+```swift
+let sb = try await Sandbox.builder("offline")
+    .image("alpine")
+    .disableNetwork()
+    .create()
+```
+
+## Custom network policies
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
+
+```swift
+public static func builder() -> NetworkPolicyBuilder
+```
+
+Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp`, `udp`), and port range, then attach via `.network { $0.policy(policy) }`:
+
+```swift
+let policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.tcp().port(443).allowDomain("api.example.com") }
+    .egress { $0.tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+    .build()
+
+let sb = try await Sandbox.builder("restricted")
+    .image("alpine")
+    .network { $0.policy(policy) }
+    .create()
+```

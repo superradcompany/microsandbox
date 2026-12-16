@@ -1,0 +1,151 @@
+---
+title: "Execution"
+sidebarTitle: "Execution"
+description: "Run a program and read its output with the Python SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Python application. Pass arguments separately to the executable. Use a shell for redirection or pipelines. A nonzero exit status comes from the guest. Check standard error before retrying. [Run a command](/cloud/commands).
+
+## Sandbox
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">exec()</span>
+
+```python
+async def exec(
+    cmd: str,
+    args: list[str] | ExecOptions | None = None,
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float | timedelta | None = None,
+    stdin: Stdin | bytes | None = None,
+    tty: bool = False,
+    rlimits: list[Rlimit] | None = None,
+) -> ExecOutput
+```
+
+Run a command inside the sandbox and wait for it to complete, buffering all stdout and stderr into memory. The keyword-only options apply to this call alone and don't change the sandbox's defaults. For long-running processes or large output, use `exec_stream()` instead. Raises `ExecTimeoutError` if `timeout` elapses and `MicrosandboxError` if the process can't be spawned.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">shell()</span>
+
+```python
+async def shell(
+    script: str,
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float | timedelta | None = None,
+    stdin: Stdin | bytes | None = None,
+    tty: bool = False,
+    rlimits: list[Rlimit] | None = None,
+) -> ExecOutput
+```
+
+Run a command through the sandbox's configured shell (defaults to `/bin/sh`). Shell syntax like pipes, redirects, and `&&` chains works. Accepts the same keyword-only options as `exec()`.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">exec_stream()</span>
+
+```python
+async def exec_stream(
+    cmd: str,
+    args: list[str] | ExecOptions | None = None,
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float | timedelta | None = None,
+    stdin: Stdin | bytes | None = None,
+    tty: bool = False,
+    rlimits: list[Rlimit] | None = None,
+) -> ExecHandle
+```
+
+Run a command with streaming output. Returns an `ExecHandle` that emits stdout, stderr, and exit events as they happen rather than buffering everything. Takes the same per-call options as `exec()`. Pass `stdin=Stdin.pipe()` to write to the process while it runs via `take_stdin()`. For TTY sessions, call `resize(rows, cols)` when the terminal dimensions change.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">shell_stream()</span>
+
+```python
+async def shell_stream(
+    script: str,
+    *,
+    cwd: str | None = None,
+    user: str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float | timedelta | None = None,
+    stdin: Stdin | bytes | None = None,
+    tty: bool = False,
+    rlimits: list[Rlimit] | None = None,
+) -> ExecHandle
+```
+
+Streaming variant of `shell()`: runs `script` through the configured shell but returns an `ExecHandle` instead of buffering output.
+
+## ExecHandle
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">take_stdin()</span>
+
+```python
+take_stdin()
+```
+
+Take the stdin writer. Returns `None` after the first call, or when stdin wasn't piped
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">recv()</span>
+
+```python
+recv()
+```
+
+*(async)* Receive the next event. Returns `None` when the stream ends
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">wait()</span>
+
+```python
+wait()
+```
+
+*(async)* Wait for the process to exit, discarding remaining output. Returns `(code, success)`. After `wait()`, `collect()`, or `recv()` observes completion, later waits return the recorded status or raise the recorded terminal execution error. The command is not rerun and output is not replayed. Cancelling a wait or losing the transport does not establish that the command finished.
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">collect()</span>
+
+```python
+collect()
+```
+
+*(async)* Drain remaining output and wait for exit. The terminal outcome remains available to `wait()` afterward; output is not retained for replay.
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">signal()</span>
+
+```python
+signal(sig)
+```
+
+*(async)* Send a POSIX signal (numeric) to the process
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">kill()</span>
+
+```python
+kill()
+```
+
+*(async)* Send SIGKILL to the process
+
+## ExecSink
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">write()</span>
+
+```python
+write(data)
+```
+
+*(async)* Write bytes to the process's stdin. The write completes once the guest accepts the data, so it waits while the command is slow to read. For a command that also produces output, read output concurrently to avoid blocking each other. Writing empty data does nothing. Call `close()` when done writing; in pipe mode it sends EOF.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">close()</span>
+
+```python
+close()
+```
+
+*(async)* Close the sink. Sends EOF in non-TTY pipe mode; the guest PTY remains open in TTY mode

@@ -1,0 +1,3043 @@
+---
+title: Sandbox
+"og:title": Rust SDK Sandbox reference
+description: Create and manage microVM sandboxes with the Rust SDK.
+keywords: ["Rust SDK", "Rust sandbox", "microsandbox sandbox"]
+---
+
+See [Overview](/desktop/native/sandboxes/overview) for configuration examples and [Lifecycle](/desktop/native/sandboxes/lifecycle) for state management.
+
+<span id="forking" />
+
+See [Snapshots](/desktop/native/sdk/rust/snapshots#forking) for live fork methods.
+
+## Sandbox
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">local()</span>
+
+```rust
+fn local() -> Sandboxes
+```
+
+Select the default-local destination. Requires the local feature. See [selector examples](/desktop/native/sandboxes/vm-backends#resource-selectors).
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">builder()</span>
+
+```rust
+fn builder(name: impl Into<String>) -> SandboxBuilder
+```
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::builder("api")
+    .image("python")
+    .create()
+    .await?;
+```
+
+</Accordion>
+
+Create a builder for configuring a new sandbox. The builder lets you set the image, resources, volumes, networking, secrets, and other options before booting the VM. Sandbox names must be non-empty and no longer than 128 UTF-8 bytes. See [`SandboxBuilder`](#sandboxbuilder) for all available options.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Sandbox name. Must be unique and no longer than 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxbuilder">SandboxBuilder</a></div>
+    <div className="msb-param-desc">Builder for configuring the sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">get_running()</span>
+
+```rust
+async fn get_running(name: &str) -> MicrosandboxResult<Sandbox>
+```
+
+Get an existing sandbox and connect to its run, starting it when stopped. A missing sandbox is an error; this never creates one. Unlike explicit start, an already-running sandbox succeeds. If the name is replaced during preparation, the operation fails instead of targeting the replacement.
+
+A newly started run is owned by the returned Sandbox. Connecting to an existing run acquires no shutdown ownership.
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::get_running("task").await?;
+let output = sb.shell("echo hello").await?;
+```
+
+</Accordion>
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">get()</span>
+
+```rust
+async fn get(name: &str) -> MicrosandboxResult<Sandbox>
+```
+
+Look up an existing sandbox without starting it or connecting to its guest. The result is the same Sandbox type returned by creation. Guest execution prepares it automatically, while inspection remains non-starting. A missing or replaced resource is an error.
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::get("api").await?;
+let output = sb.shell("echo hello").await?;
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ensure_running()</span>
+
+```rust
+async fn ensure_running(&self) -> MicrosandboxResult<()>
+```
+
+Connect to the sandbox if running, or start it if stopped. The object and its clones own any attached local run they start. Ordinary shell and exec calls do this automatically. See [lifecycle](/desktop/native/sandboxes/lifecycle#prepare-ahead-of-time).
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::get("api").await?;
+sb.ensure_running().await?;
+```
+
+</Accordion>
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">list()</span>
+
+```rust
+async fn list() -> MicrosandboxResult<SandboxPage>
+```
+
+<Accordion title="Example">
+
+```rust
+let page = Sandbox::list().await?;
+for h in page.sandboxes {
+    println!("{} - {:?}", h.name(), h.status().await?);
+}
+```
+
+</Accordion>
+
+Return the first page of sandboxes (running, stopped, and crashed), ordered newest first. The default page size is 20.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">SandboxPage</span></div>
+    <div className="msb-param-desc">Unprepared Sandbox resources in this page and an optional cursor for the next page.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">list_with()</span>
+
+```rust
+async fn list_with(
+    configure: impl FnOnce(SandboxListBuilder) -> SandboxListBuilder,
+) -> MicrosandboxResult<SandboxPage>
+```
+
+Return a configured page of sandboxes. Limits must be between 1 and 100. Labels are AND-matched before pagination.
+
+<Accordion title="Example">
+
+```rust
+let page = Sandbox::list_with(|list| {
+    list.limit(50).label("role", "worker")
+}).await?;
+
+if let Some(cursor) = page.next_cursor {
+    let next_page = Sandbox::list_with(|list| {
+        list.limit(50).cursor(cursor).label("role", "worker")
+    }).await?;
+}
+```
+
+</Accordion>
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">remove()</span>
+
+```rust
+async fn remove(name: &str) -> MicrosandboxResult<()>
+```
+
+<Accordion title="Example">
+
+```rust
+Sandbox::remove("api").await?;
+```
+
+</Accordion>
+
+Delete a stopped sandbox by name. Locally, this removes the same state as [`sb.remove_persisted()`](#sb-remove_persisted); see [Destroy or remove](/desktop/native/sandboxes/lifecycle#destroy-or-remove) for the exact deletion scope. This associated function uses the configured destination. Use `Sandbox::local().remove(name)` to select local explicitly. Fails if the sandbox is still running. Stop it first.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">&amp;str</span></div>
+    <div className="msb-param-desc">Sandbox name, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">start()</span>
+
+```rust
+async fn start(name: &str) -> MicrosandboxResult<Sandbox>
+```
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::start("api").await?;
+```
+
+</Accordion>
+
+Restart a previously stopped sandbox. The VM reboots using the persisted configuration. Local handles enter attached mode and stop the sandbox when the client process exits.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">&amp;str</span></div>
+    <div className="msb-param-desc">Name of a stopped sandbox, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#instance-methods">Sandbox</a></div>
+    <div className="msb-param-desc">Running sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">start_detached()</span>
+
+```rust
+async fn start_detached(name: &str) -> MicrosandboxResult<Sandbox>
+```
+
+Restart a stopped sandbox in detached mode. The sandbox survives after your process exits.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">&amp;str</span></div>
+    <div className="msb-param-desc">Name of a stopped sandbox, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#instance-methods">Sandbox</a></div>
+    <div className="msb-param-desc">Running sandbox.</div>
+  </div>
+</div>
+
+<p className="msb-member-group" id="instance-methods">Instance methods</p>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">client()</span>
+
+```rust
+async fn client(&self) -> MicrosandboxResult<Arc<AgentClient>>
+```
+
+Prepare local guest access and return a client bound to that run. The client does not follow later restarts and retains transport access rather than lifecycle ownership, so keep the owning Sandbox alive while using it.
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::get("api").await?;
+let client = sb.client().await?;
+// Retain sb while using the raw client.
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">config()</span>
+
+```rust
+async fn config(&self) -> MicrosandboxResult<SandboxConfigInspection>
+```
+
+<Accordion title="Example">
+
+```rust
+let observed = sb.config().await?;
+println!("{:?}", observed.runtime().shell);
+```
+
+</Accordion>
+
+Fetch the latest persisted configuration, including other clients' changes. This does not start the sandbox or silently fall back to cached data when lookup fails. Persisted settings may still require a restart to apply to the running VM.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxconfiginspection">SandboxConfigInspection</a></div>
+    <div className="msb-param-desc">Sandbox configuration.</div>
+  </div>
+</div>
+
+See [inspection migration](/desktop/native/migrations/v0.8#configuration-result-shape).
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">id()</span>
+
+```rust
+fn id(&self) -> SandboxId
+```
+
+Return the opaque stable identity of this persisted sandbox. The ID is backend-qualified, remains unchanged across stop and restart, and changes when the name is removed and recreated. Treat it as an equality and correlation token; do not parse it.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">detach()</span>
+
+```rust
+async fn detach(&self) -> MicrosandboxResult<()>
+```
+
+<Accordion title="Example">
+
+```rust
+sb.detach().await?; // relinquish automatic shutdown; sb remains usable
+```
+
+</Accordion>
+
+Disarm automatic shutdown for this local ownership group without consuming the sandbox. Repeated calls succeed, and the object remains usable for guest operations and explicit stop/destroy. Detach errors are returned while cleanup remains armed.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">drain()</span>
+
+```rust
+async fn drain(&self) -> MicrosandboxResult<()>
+```
+
+<Accordion title="Example">
+
+```rust
+sb.drain().await?;
+```
+
+</Accordion>
+
+Start a graceful drain. Existing commands run to completion, but new `exec` calls are rejected. The sandbox transitions to `Stopped` when all in-flight commands finish. Useful for zero-downtime rotation of worker sandboxes.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">request_drain()</span>
+
+```rust
+async fn request_drain(&self) -> MicrosandboxResult<()>
+```
+
+Request graceful drain and return once the request is sent. Pair with [`wait_until_stopped()`](#sb-wait_until_stopped) when you need to wait for the sandbox to stop.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fs()</span>
+
+```rust
+fn fs(&self) -> SandboxFsOps<'_>
+```
+
+<Accordion title="Example">
+
+```rust
+sb.fs().write("/tmp/hello.txt", "hi").await?;
+```
+
+</Accordion>
+
+Get a filesystem handle for reading and writing files inside the running sandbox. See [Filesystem](/desktop/native/sdk/rust/filesystem) for API details.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/desktop/native/sdk/rust/filesystem">SandboxFsOps</a></div>
+    <div className="msb-param-desc">Filesystem handle.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">kill()</span>
+
+```rust
+async fn kill(&self) -> MicrosandboxResult<()>
+```
+
+<Accordion title="Example">
+
+```rust
+sb.kill().await?; // SIGKILL, no graceful shutdown
+```
+
+</Accordion>
+
+Force-terminate the sandbox immediately with SIGKILL. No graceful shutdown; use when the sandbox is unresponsive. Waits up to five seconds for confirmation that the sandbox stopped after the kill request. Pending writes that the workload hasn't `fsync`'d may be lost, same durability semantics as a sudden power loss on a physical machine. Prefer [`stop()`](#sb-stop) for graceful shutdown that gives the workload a chance to flush.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">kill_with_timeout()</span>
+
+```rust
+async fn kill_with_timeout(&self, timeout: Duration) -> MicrosandboxResult<()>
+```
+
+Force-terminate the sandbox and wait up to `timeout` for confirmation that the sandbox stopped.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">request_kill()</span>
+
+```rust
+async fn request_kill(&self) -> MicrosandboxResult<()>
+```
+
+Request force termination and return once the request is sent, without waiting for confirmation that the sandbox stopped.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">metrics()</span>
+
+```rust
+async fn metrics(&self) -> MicrosandboxResult<SandboxMetrics>
+```
+
+<Accordion title="Example">
+
+```rust
+let m = sb.metrics().await?;
+println!("cpu {:.1}% · mem {} MiB", m.cpu_percent, m.memory_bytes / 1_048_576);
+```
+
+</Accordion>
+
+Get a point-in-time snapshot of the sandbox's resource usage: CPU, memory, disk I/O, network I/O, optional upper disk usage, and uptime.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxmetrics">SandboxMetrics</a></div>
+    <div className="msb-param-desc">Resource metrics.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">metrics_stream()</span>
+
+```rust
+fn metrics_stream(&self, interval: Duration) -> impl Stream<Item = MicrosandboxResult<SandboxMetrics>>
+```
+
+<Accordion title="Example">
+
+```rust
+use futures::StreamExt;
+
+let mut stream = sb.metrics_stream(Duration::from_secs(1));
+while let Some(snapshot) = stream.next().await {
+    println!("{:.1}%", snapshot?.cpu_percent);
+}
+```
+
+</Accordion>
+
+Stream resource metrics at a regular interval. Returns an async stream that yields a new snapshot every `interval` duration. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metrics_stream` call.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>interval</code><span className="msb-type">Duration</span></div>
+    <div className="msb-param-desc">Time between metric snapshots.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxmetrics">impl Stream&lt;SandboxMetrics&gt;</a></div>
+    <div className="msb-param-desc">Async stream yielding a snapshot each interval.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">logs()</span>
+
+```rust
+fn logs(&self, opts: &LogOptions) -> MicrosandboxResult<Vec<LogEntry>>
+```
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::sandbox::{LogOptions, LogSource, Sandbox};
+
+let handle = Sandbox::get("web").await?;
+
+// Default: all user-program output, regardless of pipe/pty mode
+let entries = handle.logs(&LogOptions::default())?;
+
+for e in entries {
+    let source = match e.source {
+        LogSource::Stdout => "OUT",
+        LogSource::Stderr => "ERR",
+        LogSource::Output => "PTY",
+        LogSource::System => "SYS",
+    };
+    println!(
+        "[{}] {} {:?}: {}",
+        e.timestamp.to_rfc3339(),
+        source,
+        e.session_id,
+        String::from_utf8_lossy(&e.data).trim_end()
+    );
+}
+
+// Filtered: last 50 entries from the past hour, including system lines
+let recent = handle.logs(&LogOptions {
+    tail: Some(50),
+    since: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+    sources: vec![
+        LogSource::Stdout,
+        LogSource::Stderr,
+        LogSource::Output,
+        LogSource::System,
+    ],
+    ..Default::default()
+})?;
+```
+
+</Accordion>
+
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without starting the sandbox or contacting the guest agent. See [Logs](/desktop/native/sandboxes/logs) for sources and files.
+
+The default sources are `Stdout`, `Stderr`, and `Output` (PTY-merged). Pass `LogSource::System` to also include synthetic lifecycle markers and runtime/kernel diagnostic lines. `logs()` is **synchronous** because it's a pure file read.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>opts</code><a className="msb-type" href="#logoptions">&amp;LogOptions</a></div>
+    <div className="msb-param-desc">Filters: <code>tail</code>, <code>since</code>, <code>until</code>, <code>sources</code>. <code>LogOptions::default()</code> returns everything for the default sources.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#logentry">Vec&lt;LogEntry&gt;</a></div>
+    <div className="msb-param-desc">Matching entries in chronological order.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ping()</span>
+
+```rust
+async fn ping(&self) -> MicrosandboxResult<SandboxPingResult>
+```
+
+<Accordion title="Example">
+
+```rust
+let result = sb.ping().await?;
+println!("{} reachable in {:?}", result.name, result.latency);
+```
+
+</Accordion>
+
+Check whether the running sandbox's guest agent is reachable. This sends `core.ping`, returns the SDK-measured round-trip latency, and does not refresh the sandbox idle timer.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxpingresult">SandboxPingResult</a></div>
+    <div className="msb-param-desc">Sandbox name and ping latency.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">touch()</span>
+
+```rust
+async fn touch(&self) -> MicrosandboxResult<SandboxTouchResult>
+```
+
+<Accordion title="Example">
+
+```rust
+let result = sb.touch().await?;
+println!("{} activity seq {}", result.name, result.activity_seq);
+```
+
+</Accordion>
+
+Explicitly refresh the running sandbox's idle timer. This sends `core.touch`; use it when keeping an idle sandbox alive is intentional.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxtouchresult">SandboxTouchResult</a></div>
+    <div className="msb-param-desc">Sandbox name and agent activity sequence after the touch.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span>
+
+```rust
+fn modify(&self) -> SandboxModificationBuilder
+```
+
+<Accordion title="Example">
+
+```rust
+let plan = sb.modify()
+    .cpus(4)             // live when 4 <= max_cpus
+    .memory(4096)        // live when 4096 MiB <= max_memory
+    .env("MODE", "prod") // new commands only; the plan warns about this
+    .apply()
+    .await?;
+
+for r in &plan.resize_status {
+    println!("{:?}: requested {} · actual {} · {:?}", r.resource, r.requested, r.actual, r.state);
+}
+```
+
+</Accordion>
+
+Plan or apply a configuration change. Set what to change (CPUs, memory, env vars, labels, workdir, secrets), then call [`dry_run()`](#modification-dry_run) to preview or [`apply()`](#modification-apply) to commit. Both return a [`SandboxModificationPlan`](#sandboxmodificationplan) labeling each change `live`, `next start`, `requires restart`, or `unsupported`. Apply is all-or-nothing.
+
+After a successful apply, this sandbox object uses the config the running VM now uses for later execs, the same config a new connect loads. A change saved for the next start is not included until a restart. A change made elsewhere, such as `msb modify` in another process, reaches it only after you connect again.
+
+CPU and memory resize live within the [`max_cpus`](#modification-max_cpus) / [`max_memory`](#modification-max_memory) ceilings; raising a ceiling requires a restart.
+
+Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. On a stopped sandbox, changes are saved for the next boot.
+
+Changing a secret's substitution rules, violation action, TLS identity requirement, or placeholder passthrough hosts requires a restart if the sandbox is running. Use `.restart()` to apply now, or `.next_start()` to save for the next start. Omitted options keep their current settings.
+
+See [`SandboxModificationBuilder`](#sandboxmodificationbuilder) for all setters and [`msb modify`](/desktop/native/cli/sandbox-commands#msb-modify) for the CLI.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxmodificationbuilder">SandboxModificationBuilder</a></div>
+    <div className="msb-param-desc">Fluent builder; terminate with <code>dry_run()</code> or <code>apply()</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">name()</span>
+
+```rust
+fn name(&self) -> &str
+```
+
+Get the sandbox name.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">&amp;str</span></div>
+    <div className="msb-param-desc">Sandbox name, up to 128 UTF-8 bytes.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">owns_lifecycle()</span>
+
+```rust
+fn owns_lifecycle(&self) -> bool
+```
+
+Whether this handle owns the sandbox lifecycle.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc"><code>true</code> for a local attached handle.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">remove_persisted()</span>
+
+```rust
+async fn remove_persisted(&self) -> MicrosandboxResult<()>
+```
+
+<Accordion title="Example">
+
+```rust
+sb.stop().await?;
+sb.remove_persisted().await?;
+```
+
+</Accordion>
+
+Delete this stopped sandbox's persisted state. Use this method when you still hold the `Sandbox` instance. It deletes the same data as [`Sandbox::remove(name)`](#sandboxremove). It does **not** perform additional cleanup. See [Destroy or remove](/desktop/native/sandboxes/lifecycle#destroy-or-remove) for what is deleted and which external resources are preserved.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">request_stop()</span>
+
+```rust
+async fn request_stop(&self) -> MicrosandboxResult<()>
+```
+
+Request graceful shutdown and return once the request is sent, without waiting for confirmation that the sandbox stopped. Pair with [`wait_until_stopped()`](#sb-wait_until_stopped) when you need to wait for the sandbox to stop.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span>
+
+```rust
+async fn stop(&self) -> MicrosandboxResult<()>
+```
+
+<Accordion title="Example">
+
+```rust
+sb.stop().await?;
+```
+
+</Accordion>
+
+Request graceful shutdown and wait indefinitely for the targeted run to become terminal and release runtime ownership. Success allows immediate removal without racing teardown. Cancelling the wait does not kill the sandbox or undo a delivered request. Paused or unreachable sandboxes return an error; resume explicitly or choose `kill()` when force termination is intended.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop_with_timeout()</span>
+
+```rust
+async fn stop_with_timeout(&self, timeout: Duration) -> MicrosandboxResult<()>
+```
+
+Apply one total budget to graceful dispatch and completion. Expiry returns `MicrosandboxError::StopTimeout` without killing; `Duration::ZERO` expires before dispatch. A shutdown request already sent may complete later. Only explicit `kill()` requests force termination.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop_and_wait()</span>
+
+```rust
+async fn stop_and_wait(&self) -> MicrosandboxResult<ExitStatus>
+```
+
+<Accordion title="Example">
+
+```rust
+let status = sb.stop_and_wait().await?;
+println!("exited: {}", status.success());
+```
+
+</Accordion>
+
+Stop the sandbox and wait for runtime completion. An owned child-process handle supplies its actual exit status. Detached or connected handles retain the existing synthetic success status; use [`stop()`](#sb-stop) or [`stop_with_timeout()`](#sb-stop_with_timeout) when you only need completion.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/desktop/native/sdk/rust/execution#exitstatus">ExitStatus</a></div>
+    <div className="msb-param-desc">Exit code and success flag.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">wait()</span>
+
+```rust
+async fn wait(&self) -> MicrosandboxResult<ExitStatus>
+```
+
+<Accordion title="Example">
+
+```rust
+let status = sb.wait().await?;
+```
+
+</Accordion>
+
+Block until the sandbox exits on its own (without triggering a stop). Returns the exit status.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="/desktop/native/sdk/rust/execution#exitstatus">ExitStatus</a></div>
+    <div className="msb-param-desc">Exit code and success flag.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">wait_until_stopped()</span>
+
+```rust
+async fn wait_until_stopped(&self) -> MicrosandboxResult<SandboxStopResult>
+```
+
+Block until the sandbox is observed in a terminal non-running state.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxstopresult">SandboxStopResult</a></div>
+    <div className="msb-param-desc">Observed terminal sandbox state.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">wait_for_status()</span>
+
+```rust
+async fn wait_for_status(&self, status: SandboxStatus) -> MicrosandboxResult<()>
+```
+
+Returns completion only and never starts the sandbox. The existing resource remains usable; call `info()` for a fresh observation afterward. The observed status may change after this wait completes.
+
+Wait until this exact persisted sandbox reaches `status`. The method intentionally has no built-in timeout; wrap the future with `tokio::time::timeout` or another cancellation primitive when a deadline is required. Returns `SandboxReplaced` rather than following a reused name.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">restart()</span>
+
+```rust
+async fn restart(&self) -> MicrosandboxResult<Sandbox>
+```
+
+Gracefully stop and start this exact sandbox using the persisted configuration. A stopped, crashed, or newly created sandbox starts directly; a starting sandbox is observed until it settles.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">restart_with()</span>
+
+```rust
+async fn restart_with(&self, options: RestartOptions) -> MicrosandboxResult<Sandbox>
+```
+
+Restart with explicit lifecycle controls. `RestartOptions` defaults to graceful shutdown, a ten-second timeout, and attached local start. Set `force` to kill instead of draining, `timeout` to control how long shutdown can take, and `detached` to start a local background sandbox.
+
+Larger values fail before the restart request is sent.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">destroy()</span>
+
+```rust
+async fn destroy(&self) -> MicrosandboxResult<()>
+```
+
+Gracefully stop and remove this exact sandbox. Unlike [`remove_persisted()`](#sb-remove_persisted), `destroy` accepts a running sandbox, waits for it to shut down, and then deletes its persisted state.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">destroy_with()</span>
+
+```rust
+async fn destroy_with(&self, options: DestroyOptions) -> MicrosandboxResult<()>
+```
+
+Destroy with explicit shutdown controls. `DestroyOptions` defaults to graceful shutdown with a ten-second timeout; set `force` to kill immediately or `timeout` to change how long shutdown can take. Identity checks prevent this receiver from deleting a same-name replacement.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">restore_warnings()</span>
+
+```rust
+async fn restore_warnings(&self) -> MicrosandboxResult<Vec<ExternalMountWarning>>
+```
+
+Return warnings for unavailable external filesystems and accepted restore mismatches. See [External mounts](/desktop/native/sandboxes/snapshots#external-mounts) for restore options.
+
+Each `ExternalMountWarning` contains:
+
+#### <span className="msb-hn">guest_path</span>
+
+`String`
+
+Guest-visible mount path.
+
+#### <span className="msb-hn">reason</span>
+
+`String`
+
+Why the resource could not be reconstructed.
+
+#### <span className="msb-hn">stale_inodes</span>
+
+`Vec<u64>`
+
+Permanently invalid captured node IDs; empty when the whole export is unavailable.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">terminal_exit()</span>
+
+Available with the Rust SDK's `local` feature.
+
+```rust
+async fn terminal_exit(&self) -> MicrosandboxResult<Option<SandboxRunExit>>
+```
+
+Read the latest runtime-recorded exit for this exact sandbox identity, including
+`run_id`, optional `exit_code`, `signal`, `reason`, and `terminated_at`.
+`SandboxRunExit` and `SandboxTerminationReason` are in `microsandbox::sandbox`.
+Reasons include `IdleTimeout`, `MaxDurationExceeded`, `Completed`, and `Failed`.
+
+Returns `None` while the sandbox is nonterminal or the latest run lacks a terminal
+record. A new run never exposes an older run's exit. A removed or replaced sandbox
+returns an error. Missing metadata is not evidence of an idle timeout.
+
+Local ephemeral cleanup removes this information along with the sandbox. If an
+orchestrator needs the result, create the local sandbox with `.ephemeral(false)`,
+consume its exit, then explicitly destroy it when its retention policy requires
+cleanup. This does not disable idle timeouts or enable automatic snapshots.
+
+### local_state()
+
+```rust
+fn local_state(&self) -> Option<Arc<SandboxLocalState>>;
+```
+
+Return retained connection state without I/O. Local state requires the local feature. None can mean no connection has been prepared; use `context_kind()` to determine the destination. The Arc keeps the captured state valid when the receiver later changes runs. Use live inspection methods for current backend information.
+
+## SandboxBuilder
+
+Builder for configuring a sandbox before creation. Obtained via [`Sandbox::builder(name)`](#sandboxbuilder). Every setter returns `Self`, so calls chain. Examples are shown on the methods where usage is non-obvious.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">build()</span>
+
+```rust
+async fn build(self) -> MicrosandboxResult<SandboxConfig>
+```
+
+Materialize the [`SandboxConfig`](#sandboxconfig) without pulling an image or booting the sandbox. Validates fresh-boot configuration. Use `Sandbox::restore()` for snapshots. For booting, use [`create`](#sandbox-create) instead; call [`detached(true)`](#sandbox-detached) first for background mode. Local `create()` keeps patches until image metadata is available.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxconfig">SandboxConfig</a></div>
+    <div className="msb-param-desc">Validated, ready-to-boot configuration.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">overlay()</span>
+
+```rust
+fn overlay(self, patch: SandboxConfigPatch) -> Self
+```
+
+Apply sparse sandbox settings and create-time options after built-in and global defaults. Builder methods called after `overlay` take precedence over the patch; managed overrides are applied last.
+
+The builder uses the active backend's cached configuration when `build()` or `create()` runs. Local creation stacks image defaults, global defaults, CLI/SDK patches, then managed overrides in one resolver before validation. Omitted fields inherit lower layers; explicit nullable clears survive image defaults.
+
+`build()` returns a concrete `SandboxConfig` without pulling image metadata. On local creation, `workdir: None` inherits global defaults, then image defaults if global workdir is omitted. A concrete config cannot distinguish omission from an explicit clear; use direct builder `create()` to preserve sparse clears through image resolution. Managed overrides apply last in both paths.
+
+Reusing a concrete config supplies its populated CPU and memory values explicitly, including defaults. For memory restores, these values must match the snapshot; use a sparse builder patch to let omitted settings inherit the captured values.
+
+Local snapshot archives are decoded before settings are merged and validated. The built config retains temporary restore files until it is used or dropped.
+
+`SandboxConfigPatch` patches the SDK configuration. Its `spec` field is a `SandboxSpecPatch` for shared settings such as image, resources, and networking. Create-time options, including registry credentials, replacement settings, and the requested slug, live alongside `spec`.
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::{
+    EnvVar, Sandbox, SandboxConfigPatch, SandboxResourcesPatch, SandboxSpecPatch,
+};
+
+let resources = SandboxResourcesPatch::new()
+    .max_memory_mib(1024)
+    .memory_mib(1024)
+    .max_cpus(2)
+    .cpus(2);
+
+let patch = SandboxConfigPatch::new()
+    .spec(
+        SandboxSpecPatch::new()
+            .resources(resources)
+            .env(vec![EnvVar::new("MODE", "production")]),
+    )
+    .replace_existing(true);
+
+let sandbox = Sandbox::builder("agent")
+    .image("python:3.12")
+    .overlay(patch)
+    .memory(2048)
+    .create()
+    .await?;
+```
+
+</Accordion>
+
+Environment variables merge by variable name, while labels and scripts merge by map key. Secret entries merge by environment-variable name. Later values win when keys match. Use the generated `replace_*` methods to replace a complete collection; `clear_*` removes the field from the patch so the lower-precedence value remains unchanged.
+
+Patch fields preserve the visibility of their source configuration fields, so ordinary fields and nested patches can be updated directly:
+
+```rust
+let mut patch = SandboxConfigPatch::new();
+patch.spec.resources.cpus = Some(2);
+patch.spec.runtime.cmd = Some(vec!["python".into(), "app.py".into()]);
+patch.spec.runtime.workdir = Some(None); // Explicitly clear the working directory.
+patch.registry_auth = Some(None); // Explicitly clear per-create credentials.
+```
+
+For nullable fields, `None` omits the update, `Some(None)` clears the value, and `Some(Some(value))` sets it.
+
+Mergeable collections keep their merge/replacement state private and expose `get_<field>()` for borrowing their pending values. Ordinary fields have no generated getters. The collections’ `get_<field>_mut()` accessors edit pending values without cloning, initializing an absent collection empty in merge mode and preserving any existing replacement mode:
+
+```rust
+patch.spec.get_env_mut().push(EnvVar::new("REGION", "us-east"));
+patch.spec.get_labels_mut().insert("team".into(), "platform".into());
+```
+
+These accessors edit pending values without deduplicating them. Use `env_mut(...)` to merge entries by name immediately, or `replace_env_mut(...)` to replace the collection. Fluent setters, replacements, clears, and `overlay` remain available, along with their `_mut` variants returning `&mut Self`.
+
+Use fluent setters to construct patches and `if let` for optional inputs. Once all overlays are composed, `into_config()` applies the patch to the type's defaults:
+
+```rust
+use microsandbox::{SandboxConfigPatch, SandboxResourcesPatch, SandboxSpecPatch};
+
+let cpus = Some(4);
+let mut resources = SandboxResourcesPatch::new();
+if let Some(cpus) = cpus {
+    resources.cpus_mut(cpus);
+}
+let config = SandboxConfigPatch::new()
+    .spec(
+        SandboxSpecPatch::new()
+            .name("example".into())
+            .resources(resources),
+    )
+    .into_config();
+```
+
+`into_config()` does not load configuration files, consult a backend, or validate the result. Keep patches for `SandboxBuilder::overlay()` when creating a sandbox so backend and managed settings can still be layered. Use `apply_to(&mut config)` when updating an existing value.
+
+Both patches contain typed inputs. YAML loading, relative-path resolution, `${ENV}` expansion, and snapshot lookup remain CLI or builder responsibilities. Runtime metadata stays internal, and create-time credentials and flags retain their existing serialization exclusions.
+
+<Accordion title="Migrating from the earlier patch types">
+
+The shared patch previously named `SandboxConfigPatch` is now `SandboxSpecPatch`. To use it with the builder, wrap it with `SandboxConfigPatch::new().spec(spec_patch)`. Update direct field access such as `patch.resources` to `patch.spec.resources` when using the SDK patch. Existing configuration files and serialized sandbox specifications keep their shape.
+
+The generated patch model also replaces the handwritten patch hierarchy from microsandbox 0.6.15 and earlier:
+
+| Earlier type | Current type |
+| --- | --- |
+| `ResourceConfigPatch` | `SandboxResourcesPatch` |
+| `RuntimeConfigPatch` | `SandboxRuntimeOptionsPatch` |
+| `NetworkConfigPatch` | `NetworkSpecPatch` |
+| `NetworkPolicyConfigPatch` | `SandboxPolicyPatch` |
+| `SecretConfigPatch` | `SecretsConfigPatch` |
+
+Closure-based patch modifiers have been removed. Update Rust call sites to use direct field access or mutable collection accessors instead.
+
+Filesystem, script, image, and init values use `SandboxSpecPatch`, nested under `SandboxConfigPatch.spec` in the SDK. `LocalConfig` remains available as a deprecated alias of `GlobalConfig`.
+
+</Accordion>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">cpus()</span>
+
+```rust
+fn cpus(self, count: u8) -> Self
+```
+
+Set the number of virtual CPUs. This is a limit, not a reservation. Default: `1`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>count</code><span className="msb-type">u8</span></div>
+    <div className="msb-param-desc">Number of vCPUs.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">max_cpus()</span>
+
+```rust
+fn max_cpus(self, count: u8) -> Self
+```
+
+Set the boot-time maximum possible virtual CPU capacity. This reserves the envelope a sandbox can use after restart-backed changes and future live CPU activation; it does not increase the effective vCPU count by itself.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>count</code><span className="msb-type">u8</span></div>
+    <div className="msb-param-desc">Maximum possible vCPUs.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">create()</span>
+
+```rust
+async fn create(self) -> MicrosandboxResult<Sandbox>
+```
+
+Boot the sandbox. Local handles use attached mode and stop the sandbox when the client process exits.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#instance-methods">Sandbox</a></div>
+    <div className="msb-param-desc">Running sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">connect_or_create()</span>
+
+```rust
+async fn connect_or_create(self) -> MicrosandboxResult<Sandbox>
+```
+
+Reuse or create the sandbox with this name. The method connects when it is running, waits while it is starting, starts it when it is created, stopped, or crashed, and creates it only when the name is unused. Builder configuration applies only to a new sandbox. Concurrent callers reuse the same sandbox. Combining this method with [`replace()`](#sandbox-replace) returns `InvalidConfig`.
+
+<p className="msb-label">Returns</p>
+
+`MicrosandboxResult<`[`Sandbox`](#instance-methods)`>`
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">detached()</span>
+
+```rust
+fn detached(self, detached: bool) -> Self
+```
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .detached(true)
+    .create()
+    .await?;
+sb.detach().await?;
+```
+
+</Accordion>
+
+Choose whether the sandbox is created in detached/background mode. Detached sandboxes survive the creating process. Defaults to `false`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>detached</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">When <code>true</code>, create the sandbox in detached mode.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">create_detached()</span>
+
+```rust
+async fn create_detached(self) -> MicrosandboxResult<Sandbox>
+```
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::builder("worker")
+    .image("python")
+    .create_detached()
+    .await?;
+sb.detach().await?;
+```
+
+</Accordion>
+
+Boot the sandbox in detached mode. This is a compatibility helper for `.detached(true).create()`. Prefer [`detached(true)`](#sandbox-detached) with [`create()`](#sandbox-create) for new code so attached and detached creation use the same flow.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#instance-methods">Sandbox</a></div>
+    <div className="msb-param-desc">Running sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">disable_network()</span>
+
+```rust
+fn disable_network(self) -> Self
+```
+
+Fully disable networking. No network interface is created.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">entrypoint()</span>
+
+```rust
+fn entrypoint(self, cmd: impl IntoIterator<Item = impl Into<String>>) -> Self
+```
+
+Override the image ENTRYPOINT used by default-workload execution. [`Sandbox::exec_default`](/desktop/native/sdk/rust/execution) combines it with the effective CMD. Literal [`Sandbox::exec`](/desktop/native/sdk/rust/execution), [`Sandbox::attach`](/desktop/native/sdk/rust/execution), and [`Sandbox::shell`](/desktop/native/sdk/rust/execution) calls ignore it.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">impl IntoIterator</span></div>
+    <div className="msb-param-desc">Entrypoint command and arguments.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">env()</span>
+
+```rust
+fn env(self, key: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Set an environment variable visible to all commands. Can be called multiple times. Per-command env vars (via `exec_with`) are merged on top.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>key</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Variable name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>value</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Variable value.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">hostname()</span>
+
+```rust
+fn hostname(self, hostname: impl Into<String>) -> Self
+```
+
+Set the guest hostname.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>hostname</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Hostname.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">idle_timeout()</span>
+
+```rust
+fn idle_timeout(self, duration: Duration) -> Self
+```
+
+Auto-drain the sandbox after this many seconds of inactivity (no active exec sessions). Enforced on the host side.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>duration</code><span className="msb-type">Duration</span></div>
+    <div className="msb-param-desc">Idle timeout in whole seconds.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">cmd()</span>
+
+```rust
+fn cmd(self, cmd: impl IntoIterator<Item = impl Into<String>>) -> Self
+```
+
+Override the image CMD used by default-workload execution. An empty array explicitly clears the image CMD. This describes durable configuration and does not execute anything during `create()`.
+
+```rust
+let sb = Sandbox::builder("worker")
+    .image("example/worker:latest")
+    .cmd(["worker.py", "--once"])
+    .create()
+    .await?;
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">init()</span>
+
+```rust
+fn init(self, cmd: impl Into<PathBuf>) -> Self
+```
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::builder("worker")
+    .image("jrei/systemd-debian:12")
+    .init("auto")
+    .create()
+    .await?;
+```
+
+</Accordion>
+
+Hand off PID 1 inside the guest to `cmd` after agentd finishes its boot-time setup. The agent forks; the parent execs the init and becomes PID 1; the agent continues as a child process. See [Custom init system](/desktop/native/sandboxes/bootstrap#custom-init-system) for image picks, shutdown semantics, and tradeoffs.
+
+`cmd` is either an absolute path inside the guest rootfs or the literal `"auto"`.
+
+Auto first honors a known init at the start of the image ENTRYPOINT, such as `/init` in s6-overlay images. If none is found, it falls back to probing `/sbin/init`, `/lib/systemd/systemd`, and `/usr/lib/systemd/systemd` inside the guest.
+
+When attached `msb run` uses an image-declared init entrypoint, the remaining ENTRYPOINT plus CMD or trailing command is passed to that init instead of direct-executed through agentd. For init binaries that take argv or extra env (rare), use [`init_with`](#sandbox-init_with).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">impl Into&lt;PathBuf&gt;</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest, or <code>"auto"</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">init_with()</span>
+
+```rust
+fn init_with(
+    self,
+    cmd: impl Into<PathBuf>,
+    f: impl FnOnce(InitOptionsBuilder) -> InitOptionsBuilder,
+) -> Self
+```
+
+<Accordion title="Example">
+
+```rust
+let sb = Sandbox::builder("worker")
+    .image("jrei/systemd-debian:12")
+    .init_with("/lib/systemd/systemd", |i| i
+        .args(["--unit=multi-user.target"])
+        .env("container", "microsandbox"))
+    .create()
+    .await?;
+```
+
+</Accordion>
+
+Like [`init`](#sandbox-init), but with a closure-builder for argv and env vars. Mirrors `exec_with` in shape. The builder exposes `arg`, `args`, `env`, and `envs`. Calling `init` or `init_with` more than once overwrites, unlike `env`, which appends. The init is one-shot pre-boot.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">impl Into&lt;PathBuf&gt;</span></div>
+    <div className="msb-param-desc">Absolute path to the init binary inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>f</code><span className="msb-type">FnOnce(InitOptionsBuilder)</span></div>
+    <div className="msb-param-desc">Closure populating argv and env.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">image()</span>
+
+```rust
+fn image(self, image: impl IntoImage) -> Self
+```
+
+Set the root filesystem source. Accepts OCI image names, local directory paths, or disk image paths. The format is auto-detected.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>image</code><span className="msb-type">impl IntoImage</span></div>
+    <div className="msb-param-desc">OCI image name, local directory path, or disk image path.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">image_with()</span>
+
+```rust
+fn image_with(self, f: impl FnOnce(ImageBuilder) -> ImageBuilder) -> Self
+```
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::size::SizeExt;
+
+let sb = Sandbox::builder("worker")
+    .image_with(|i| i.oci("python:3.12").root_disk(8.gib()))
+    .create()
+    .await?;
+```
+
+</Accordion>
+
+Configure an explicit rootfs source. Use this for OCI-only settings such as the writable root disk, or for disk images when the filesystem type can't be auto-detected.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>f</code><span className="msb-type">FnOnce(ImageBuilder)</span></div>
+    <div className="msb-param-desc">Configure the rootfs source.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">log_level()</span>
+
+```rust
+fn log_level(self, level: LogLevel) -> Self
+```
+
+Override the sandbox process's log verbosity.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>level</code><a className="msb-type" href="#loglevel">LogLevel</a></div>
+    <div className="msb-param-desc">Log level.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">max_duration()</span>
+
+```rust
+fn max_duration(self, duration: Duration) -> Self
+```
+
+Set the maximum sandbox lifetime in seconds. When exceeded, the host drains and stops the sandbox. Enforced on the host side; the guest cannot override it.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>duration</code><span className="msb-type">Duration</span></div>
+    <div className="msb-param-desc">Maximum lifetime in whole seconds.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">memory()</span>
+
+```rust
+fn memory(self, size: impl Into<Mebibytes>) -> Self
+```
+
+Set the guest memory size. Physical pages are only allocated as the guest touches them, so this is a limit, not an upfront reservation. Default: `512` MiB.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size</code><span className="msb-type">impl Into&lt;Mebibytes&gt;</span></div>
+    <div className="msb-param-desc">Memory in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">max_memory()</span>
+
+```rust
+fn max_memory(self, size: impl Into<Mebibytes>) -> Self
+```
+
+Set the boot-time maximum hotpluggable guest memory. This reserves the envelope a sandbox can use after restart-backed changes and future live memory activation; it does not increase the effective memory by itself.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size</code><span className="msb-type">impl Into&lt;Mebibytes&gt;</span></div>
+    <div className="msb-param-desc">Maximum memory in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">thp()</span>
+
+```rust
+fn thp(self, policy: TransparentHugePagePolicy) -> Self
+```
+
+Select the guest transparent huge-page policy applied through the kernel command line at boot. Default: `TransparentHugePagePolicy::Madvise`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>policy</code><span className="msb-type">TransparentHugePagePolicy</span></div>
+    <div className="msb-param-desc"><code>Always</code>, <code>Madvise</code>, or <code>Never</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">guest_clock()</span>
+
+```rust
+fn guest_clock(self, policy: GuestClockPolicy) -> Self
+```
+
+Control whether the sandbox clock follows the host. Full snapshots save this setting; restores inherit it unless overridden. Local. See [guest clock](/desktop/native/sandboxes/snapshots#keep-the-guest-clock) for details.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>policy</code><span className="msb-type">GuestClockPolicy</span></div>
+    <div className="msb-param-desc"><code>Sync</code> (default) follows host time; <code>Off</code> stops host clock updates after boot.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">intercept_tls()</span>
+
+```rust
+fn intercept_tls(self) -> Self
+```
+
+Enable [TLS interception](/desktop/native/networking/tls) for a local sandbox. Existing network and TLS settings are preserved, including bypass hosts and custom CAs. Does not re-enable disabled networking.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">network()</span>
+
+```rust
+fn network(self, f: impl FnOnce(NetworkBuilder) -> NetworkBuilder) -> Self
+```
+
+Configure networking. See [Networking](/desktop/native/sdk/rust/networking) for the full builder API.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>f</code><a className="msb-type" href="/desktop/native/sdk/rust/networking#networkbuilder">NetworkBuilder</a></div>
+    <div className="msb-param-desc">Configure the network.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">proxy()</span>
+
+```rust
+fn proxy<P>(self, configure: impl FnOnce(OutboundProxyBuilder) -> P) -> Self
+where
+    P: OutboundProxyConfig
+```
+
+Configure the single proxy used for outbound sandbox connections. See [Proxies](/desktop/native/sdk/rust/proxies) for the protocol builders and examples.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">patch()</span>
+
+```rust
+fn patch(self, f: impl FnOnce(PatchBuilder) -> PatchBuilder) -> Self
+```
+
+Modify the rootfs before the VM boots. Patches go into the writable layer; the base image is untouched. See [`PatchBuilder`](#patchbuilder) for the operations.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>f</code><a className="msb-type" href="#patchbuilder">FnOnce(PatchBuilder)</a></div>
+    <div className="msb-param-desc">Configure rootfs patches.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">port()</span>
+
+```rust
+fn port(self, host_port: u16, guest_port: u16) -> Self
+```
+
+Publish a TCP port from the sandbox to the host. The default host bind address is `127.0.0.1`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_port</code><span className="msb-type">u16</span></div>
+    <div className="msb-param-desc">Port on the host.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest_port</code><span className="msb-type">u16</span></div>
+    <div className="msb-param-desc">Port inside the sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">port_bind()</span>
+
+```rust
+fn port_bind(self, host_bind: IpAddr, host_port: u16, guest_port: u16) -> Self
+```
+
+Publish a TCP port on a specific host bind address, such as `0.0.0.0`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_bind</code><span className="msb-type">IpAddr</span></div>
+    <div className="msb-param-desc">Host bind address.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_port</code><span className="msb-type">u16</span></div>
+    <div className="msb-param-desc">Port on the host.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest_port</code><span className="msb-type">u16</span></div>
+    <div className="msb-param-desc">Port inside the sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">port_udp()</span>
+
+```rust
+fn port_udp(self, host_port: u16, guest_port: u16) -> Self
+```
+
+Publish a UDP port. The default host bind address is `127.0.0.1`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_port</code><span className="msb-type">u16</span></div>
+    <div className="msb-param-desc">Port on the host.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest_port</code><span className="msb-type">u16</span></div>
+    <div className="msb-param-desc">Port inside the sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">port_udp_bind()</span>
+
+```rust
+fn port_udp_bind(self, host_bind: IpAddr, host_port: u16, guest_port: u16) -> Self
+```
+
+Publish a UDP port on a specific host bind address.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_bind</code><span className="msb-type">IpAddr</span></div>
+    <div className="msb-param-desc">Host bind address.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_port</code><span className="msb-type">u16</span></div>
+    <div className="msb-param-desc">Port on the host.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest_port</code><span className="msb-type">u16</span></div>
+    <div className="msb-param-desc">Port inside the sandbox.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">pull_policy()</span>
+
+```rust
+fn pull_policy(self, policy: PullPolicy) -> Self
+```
+
+Control when the OCI image is pulled from the registry.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>policy</code><a className="msb-type" href="#pullpolicy">PullPolicy</a></div>
+    <div className="msb-param-desc">Pull behavior.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">registry()</span>
+
+```rust
+fn registry(self, f: impl FnOnce(RegistryConfigBuilder) -> RegistryConfigBuilder) -> Self
+```
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::{RegistryAuth, Sandbox};
+
+let sb = Sandbox::builder("worker")
+    .image("registry.example.com/team/app:latest")
+    .registry(|r| r.auth(RegistryAuth::Basic {
+        username: "user".into(),
+        password: "token".into(),
+    }))
+    .create()
+    .await?;
+```
+
+</Accordion>
+
+Configure registry connection settings for the sandbox image pull, including explicit auth, insecure HTTP, and custom CA certificates.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>f</code><a className="msb-type" href="#registryconfigbuilder">RegistryConfigBuilder</a></div>
+    <div className="msb-param-desc">Closure that configures registry auth and TLS options.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">replace()</span>
+
+```rust
+fn replace(self) -> Self
+```
+
+If a sandbox with the same name already exists, stop it, remove it, and create a fresh one. Without this, creation fails on name conflict.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">script()</span>
+
+```rust
+fn script(self, name: impl Into<String>, content: impl Into<String>) -> Self
+```
+
+Add a named script at `/.msb/scripts/` inside the guest. Scripts are added to `PATH` and can be called by name via `exec()` or `shell()`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Script name (becomes the filename).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>content</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Script content.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">secret()</span>
+
+```rust
+fn secret(self, f: impl FnOnce(SecretBuilder) -> SecretBuilder) -> Self
+```
+
+Add a secret with full configuration. See [Secrets](/desktop/native/sdk/rust/secrets) for the builder API. Automatically enables TLS interception.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>f</code><a className="msb-type" href="/desktop/native/sdk/rust/secrets#secretbuilder">SecretBuilder</a></div>
+    <div className="msb-param-desc">Configure the secret.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">secret_env()</span>
+
+```rust
+fn secret_env(self, env_var: impl Into<String>, value: impl Into<String>, allowed_host: impl Into<String>) -> Self
+```
+
+Shorthand for adding a header-injected secret. Equivalent to `.secret(|s| s.env(env_var).value(value).allow(allowed_host))`.
+
+<Warning>
+  **Plaintext at rest.** The value is persisted verbatim in the durable sandbox config until a later `modify` rotate migrates the entry to a source reference. Prefer `.secret(|s| s.source(..))` when the value can be referenced; use this path when you hold only a value.
+</Warning>
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env_var</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Environment variable name (non-empty, no <code>=</code> or NUL).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>value</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Secret value.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>allowed_host</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Allowed destination host.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">shell()</span>
+
+```rust
+fn shell(self, shell: impl Into<String>) -> Self
+```
+
+Set the shell used by [`Sandbox::shell()`](/desktop/native/sdk/rust/execution). Default: `/bin/sh`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>shell</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Shell path (e.g. <code>"/bin/bash"</code>).</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">user()</span>
+
+```rust
+fn user(self, user: impl Into<String>) -> Self
+```
+
+Set the default guest user for all commands.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>user</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">User name or UID.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">volume()</span>
+
+```rust
+fn volume(self, guest_path: impl Into<String>, f: impl FnOnce(MountBuilder) -> MountBuilder) -> Self
+```
+
+Add a volume mount. See [Volumes](/desktop/native/sdk/rust/volumes) for mount types.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest_path</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Mount point inside the sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>f</code><a className="msb-type" href="/desktop/native/sdk/rust/volumes#mountbuilder">MountBuilder</a></div>
+    <div className="msb-param-desc">Configure the mount.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">workdir()</span>
+
+```rust
+fn workdir(self, path: impl Into<String>) -> Self
+```
+
+Set the default working directory for all commands.
+
+A local create checks the path in the guest. When the guest rejects it, create returns `MicrosandboxError::InvalidWorkdir` with a `WorkdirProblem`: `NotADirectory`, or `StatFailed` with the guest's reason. When the check gets no answer, create returns `InvalidConfig`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+</div>
+
+## PatchBuilder
+
+Builder for pre-boot root filesystem patches.
+
+#### <span className="msb-recv">patch.</span><span className="msb-hn">append()</span>
+
+```rust
+fn append(self, path: impl Into<String>, content: impl Into<String>) -> Self
+```
+
+Append `content` to an existing file at `path`. If the file lives in a lower image layer, it's copied up first.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>content</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Text to append.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">patch.</span><span className="msb-hn">copy_dir()</span>
+
+```rust
+fn copy_dir(self, src: impl Into<PathBuf>, dst: impl Into<String>, replace: bool) -> Self
+```
+
+Recursively copy a host directory at `src` into the guest rootfs at `dst`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>src</code><span className="msb-type">impl Into&lt;PathBuf&gt;</span></div>
+    <div className="msb-param-desc">Host source directory.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dst</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute destination path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>replace</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">When <code>true</code>, overwrite an existing path at <code>dst</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">patch.</span><span className="msb-hn">copy_file()</span>
+
+```rust
+fn copy_file(
+    self,
+    src: impl Into<PathBuf>,
+    dst: impl Into<String>,
+    mode: Option<u32>,
+    replace: bool,
+) -> Self
+```
+
+Copy a single host file at `src` into the guest rootfs at `dst`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>src</code><span className="msb-type">impl Into&lt;PathBuf&gt;</span></div>
+    <div className="msb-param-desc">Host source file.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dst</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute destination path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mode</code><span className="msb-type">Option&lt;u32&gt;</span></div>
+    <div className="msb-param-desc">File mode, e.g. <code>Some(0o644)</code>. <code>None</code> keeps the source mode.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>replace</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">When <code>true</code>, overwrite an existing path at <code>dst</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">patch.</span><span className="msb-hn">file()</span>
+
+```rust
+fn file(
+    self,
+    path: impl Into<String>,
+    content: impl Into<Vec<u8>>,
+    mode: Option<u32>,
+    replace: bool,
+) -> Self
+```
+
+Write raw bytes at `path`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>content</code><span className="msb-type">impl Into&lt;Vec&lt;u8&gt;&gt;</span></div>
+    <div className="msb-param-desc">Raw byte content.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mode</code><span className="msb-type">Option&lt;u32&gt;</span></div>
+    <div className="msb-param-desc">File mode, e.g. <code>Some(0o644)</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>replace</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">When <code>true</code>, overwrite an existing path.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">patch.</span><span className="msb-hn">mkdir()</span>
+
+```rust
+fn mkdir(self, path: impl Into<String>, mode: Option<u32>) -> Self
+```
+
+Create a directory at `path`. Idempotent: a no-op if the directory already exists.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mode</code><span className="msb-type">Option&lt;u32&gt;</span></div>
+    <div className="msb-param-desc">Directory mode, e.g. <code>Some(0o755)</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">patch.</span><span className="msb-hn">remove()</span>
+
+```rust
+fn remove(self, path: impl Into<String>) -> Self
+```
+
+Delete a file or directory at `path`. Idempotent: a no-op if the path doesn't exist.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">patch.</span><span className="msb-hn">symlink()</span>
+
+```rust
+fn symlink(self, target: impl Into<String>, link: impl Into<String>, replace: bool) -> Self
+```
+
+Create a symlink at `link` pointing to `target`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>target</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">What the symlink points to (literal symlink target text).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>link</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute path of the symlink itself.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>replace</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">When <code>true</code>, overwrite an existing path at <code>link</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">patch.</span><span className="msb-hn">text()</span>
+
+```rust
+fn text(
+    self,
+    path: impl Into<String>,
+    content: impl Into<String>,
+    mode: Option<u32>,
+    replace: bool,
+) -> Self
+```
+
+Write UTF-8 text content at `path`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>content</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Text content.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mode</code><span className="msb-type">Option&lt;u32&gt;</span></div>
+    <div className="msb-param-desc">File mode, e.g. <code>Some(0o644)</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>replace</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">When <code>true</code>, overwrite an existing path.</div>
+  </div>
+</div>
+
+## SandboxModificationBuilder
+
+Builder for planning or applying sandbox configuration changes.
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">apply()</span>
+
+```rust
+async fn apply(self) -> MicrosandboxResult<SandboxModificationPlan>
+```
+
+Apply the changes. Live changes are made to the running sandbox first, and the new config is saved only after they succeed, so a failed apply leaves the old config in place. Changes for a stopped sandbox, or requested with [`next_start()`](#modification-next_start), are saved and take effect on the next start. With [`restart()`](#modification-restart), `apply()` stops and starts the sandbox so that restart-required changes take effect; if the sandbox cannot start with them, the previous config is restored, the sandbox is started again, and `apply()` returns an error.
+
+A live CPU or memory resize can take a moment to settle. The immediate result's `resize_status` is `Accepted` after the runtime accepts each target; it does not confirm guest completion. `plan.applied` means the modification request was applied, not that the guest has usable capacity. See [`ResourceResizeStatus`](#resourceresizestatus).
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxmodificationplan">SandboxModificationPlan</a></div>
+    <div className="msb-param-desc">The applied plan, with <code>applied: true</code> and live resize outcomes in <code>resize_status</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">apply_with_resize_tracking()</span>
+
+```rust
+async fn apply_with_resize_tracking(self) -> MicrosandboxResult<SandboxModificationResult>
+```
+
+Apply with the same policy as `apply()`, returning `plan` plus `resize_operations: Option<Vec<ResizeOperation>>`. Missing tracking means no tracked live request was made, including supported modifications through older runtimes. Existing `apply()` retains its plan return value. Never replace absent identities with a later current operation.
+
+Both `Sandbox` and `SandboxHandle` provide:
+
+```rust
+async fn resize_operations(&self) -> MicrosandboxResult<Vec<ResizeOperation>>
+async fn wait_for_resize_operations(
+    &self,
+    operations: &[ResizeOperation],
+    timeout: Option<Duration>,
+) -> MicrosandboxResult<Vec<ResourceResizeStatus>>
+```
+
+Reading returns the latest operation per resource, or an empty list when none is recorded. Reads return retained evidence and request a background refresh; they do not wait for a new guest sample. Use an operation-specific wait to await confirmed completion. Waiting revalidates supplied records against their runtime and operation identities. A later same-target request, expired history or runtime replacement cannot become successful completion. `None` waits indefinitely; zero performs one bounded check. `ResizeTimeout` carries the latest completed status per resource and does not undo the request. Observation unsupported by an older runtime or guest is an explicit error.
+
+The runtime retains at most 256 operation records, protecting the latest CPU and memory records from eviction. Older records can expire; restarting the runtime clears its history. Resident pause preserves the history. An expired identity cannot establish completion.
+
+`MicrosandboxError::ResizeWait` carries `ResizeWaitError`: a machine-readable `reason`, optional sandbox/operation identity, verified `status` observations and the original error in its source chain. Reasons distinguish superseded, interrupted, unavailable history, invalid responses and unavailable transport observations. Supplied caller status is never accepted as evidence. Unknown future peer codes retain the original control-client error; timeout and unsupported-feature errors keep their established variants.
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">cpus()</span>
+
+```rust
+fn cpus(self, cpus: u8) -> Self
+```
+
+Set the desired effective vCPU count. Applies live to a running sandbox when the target fits inside the booted `max_cpus`; otherwise it requires a restart.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cpus</code><span className="msb-type">u8</span></div>
+    <div className="msb-param-desc">Number of vCPUs.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">max_cpus()</span>
+
+```rust
+fn max_cpus(self, max_cpus: u8) -> Self
+```
+
+Set the desired boot-time maximum possible vCPU count. Capacity is fixed at boot, so this is always restart-backed on a running sandbox.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>max_cpus</code><span className="msb-type">u8</span></div>
+    <div className="msb-param-desc">Maximum possible vCPUs.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">dry_run()</span>
+
+```rust
+async fn dry_run(self) -> MicrosandboxResult<SandboxModificationPlan>
+```
+
+<Accordion title="Example">
+
+```rust
+let plan = sb.modify().cpus(8).dry_run().await?;
+
+for change in &plan.changes {
+    if let PlannedChange::Config(c) = change {
+        println!("{}: {:?} -> {:?} ({:?})", c.field, c.before, c.after, c.disposition);
+    }
+}
+```
+
+</Accordion>
+
+Compute the modification plan without applying anything. Use it to preview how each change classifies and whether conflicts block the patch.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxmodificationplan">SandboxModificationPlan</a></div>
+    <div className="msb-param-desc">The plan, with <code>applied: false</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">env()</span>
+
+```rust
+fn env(self, key: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Set an environment variable for new commands. Can be called multiple times. On a running sandbox this applies live to commands started afterwards; running processes keep their current environment.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>key</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Variable name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>value</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Variable value.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">remove_env()</span>
+
+```rust
+fn remove_env(self, key: impl Into<String>) -> Self
+```
+
+Remove an environment variable. Same new-commands-only semantics as [`env()`](#modification-env). On a running sandbox started by an older runtime, whose guest agent cannot drop the variable, removal needs [`restart()`](#modification-restart) or [`next_start()`](#modification-next_start).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>key</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Variable name to remove.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">label()</span>
+
+```rust
+fn label(self, key: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Set a sandbox label. Can be called multiple times.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>key</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Label key.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>value</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Label value.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">remove_label()</span>
+
+```rust
+fn remove_label(self, key: impl Into<String>) -> Self
+```
+
+Remove a sandbox label.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>key</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Label key to remove.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">memory()</span>
+
+```rust
+fn memory(self, size: impl Into<Mebibytes>) -> Self
+```
+
+Set the desired effective guest memory. Applies live to a running sandbox when the target fits inside the booted `max_memory`; otherwise it requires a restart.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size</code><span className="msb-type">impl Into&lt;Mebibytes&gt;</span></div>
+    <div className="msb-param-desc">Memory in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">memory_mib()</span>
+
+```rust
+fn memory_mib(self, memory_mib: u32) -> Self
+```
+
+Set the desired effective guest memory in MiB. Same as [`memory()`](#modification-memory) with an explicit unit.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>memory_mib</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">Memory in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">max_memory()</span>
+
+```rust
+fn max_memory(self, size: impl Into<Mebibytes>) -> Self
+```
+
+Set the desired boot-time maximum hotpluggable memory. Capacity is fixed at boot, so this is always restart-backed on a running sandbox.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size</code><span className="msb-type">impl Into&lt;Mebibytes&gt;</span></div>
+    <div className="msb-param-desc">Maximum memory in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">max_memory_mib()</span>
+
+```rust
+fn max_memory_mib(self, max_memory_mib: u32) -> Self
+```
+
+Set the desired boot-time maximum hotpluggable memory in MiB. Same as [`max_memory()`](#modification-max_memory) with an explicit unit.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>max_memory_mib</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">Maximum memory in MiB.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">next_start()</span>
+
+```rust
+fn next_start(self) -> Self
+```
+
+Persist the requested changes for the next start, leaving any running VM unchanged. Every change classifies as `next start`.
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">restart()</span>
+
+```rust
+fn restart(self) -> Self
+```
+
+Plan under restart-backed apply semantics. When the patch contains restart-required changes, [`apply()`](#modification-apply) stops the sandbox, persists the config, and starts it again so the changes become active now.
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn" id="sandboxmodificationbuilder-secret">secret()</span>
+
+```rust
+fn secret(self, f: impl FnOnce(SecretPatchBuilder) -> SecretPatchBuilder) -> Self
+```
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::sandbox::SecretSource;
+
+let plan = sb.modify()
+    .secret(|s| s
+        .env("API_KEY")
+        .source(SecretSource::Env { var: "API_KEY".into() })
+        .allow("api.example.com"))
+    .apply()
+    .await?;
+```
+
+</Accordion>
+
+Declare the desired state of one secret via a [`SecretPatchBuilder`](#secretpatchbuilder) closure. The spec mirrors the create-time [`SecretBuilder`](/desktop/native/sdk/rust/secrets#secretbuilder) vocabulary. The planner diffs it against the existing config to infer the change. A secret that does not exist yet is `added`, and material on an existing secret is `rotated`. Host or placeholder differences update those aspects. Declaring the same secret again replaces the earlier spec; removal is always explicit through [`remove_secret()`](#modification-remove_secret).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>f</code><span className="msb-type">FnOnce(SecretPatchBuilder)</span></div>
+    <div className="msb-param-desc">Closure declaring the secret's desired state.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">mount()</span>
+
+```rust
+fn mount(self, mount: VolumeMount) -> Self
+```
+
+Add a volume mount, or replace the mount already at its guest path. Mounts are fixed when the VM boots, so a running sandbox needs [`next_start()`](#modification-next_start) or [`restart()`](#modification-restart). A named volume must already exist, so creation settings such as a quota are rejected. Private (owned) volumes cannot be added, and an existing one cannot be replaced.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mount</code><span className="msb-type">VolumeMount</span></div>
+    <div className="msb-param-desc">A mount built with <code>MountBuilder</code>. Relative host paths resolve against the caller's working directory.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">remove_mount()</span>
+
+```rust
+fn remove_mount(self, guest: impl Into<String>) -> Self
+```
+
+Remove the mount at a guest path. A path with no mount is a conflict, and so is a private (owned) volume, since removing it would delete its data. Restart-backed like [`mount()`](#modification-mount).
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>guest</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Guest path of the mount to remove.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">remove_secret()</span>
+
+```rust
+fn remove_secret(self, name: impl Into<String>) -> Self
+```
+
+Remove a secret. Removal is always explicit; omitting a secret from the patch never removes it.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Secret name (its environment variable name).</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">port() / remove_port()</span>
+
+```rust
+fn port(self, host_port: u16, guest_port: u16) -> Self
+fn port_mapping(self, port: PublishedPortSpec) -> Self
+fn remove_port(self, port: PublishedPortKey) -> Self
+```
+
+Add/update a mapping or remove a host endpoint, preserving other mappings. Both types are
+exported from `microsandbox::sandbox`. Port changes require restart or next-start policy
+on a running sandbox. See [published port changes](/desktop/native/sandboxes/tuning#change-published-ports).
+
+#### <span className="msb-recv">modification.</span><span className="msb-hn">workdir()</span>
+
+```rust
+fn workdir(self, path: impl Into<String>) -> Self
+```
+
+Set the working directory for new commands. It must be an absolute path. On a running sandbox this applies live to commands started afterwards, once modify has checked that the directory exists in the guest.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+</div>
+
+## RegistryConfigBuilder
+
+<p className="msb-backref">Used by <a href="#sandbox-registry">registry()</a></p>
+
+Builder passed to [`registry()`](#sandbox-registry) for per-sandbox registry connection settings.
+
+#### <span className="msb-recv">registry.</span><span className="msb-hn">auth()</span>
+
+```rust
+auth(auth: RegistryAuth)
+```
+
+Set explicit credentials for the image registry
+
+#### <span className="msb-recv">registry.</span><span className="msb-hn">insecure()</span>
+
+```rust
+insecure()
+```
+
+Use plain HTTP for the registry
+
+#### <span className="msb-recv">registry.</span><span className="msb-hn">ca_certs()</span>
+
+```rust
+ca_certs(pem_data: Vec<u8>)
+```
+
+Trust additional PEM-encoded CA certificates
+
+## SandboxListBuilder
+
+Fluent configuration passed to [`Sandbox::list_with()`](#sandboxlist_with). Keep the labels and limit unchanged when continuing with a cursor.
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">limit()</span>
+
+```rust
+limit(n)
+```
+
+Set a page size from 1 through 100
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">cursor()</span>
+
+```rust
+cursor(cursor)
+```
+
+Continue after a previous page's `next_cursor`
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">label()</span>
+
+```rust
+label(key, value)
+```
+
+Require one label; repeated calls are AND-matched
+
+#### <span className="msb-recv">list.</span><span className="msb-hn">labels()</span>
+
+```rust
+labels(iterable)
+```
+
+Add several AND-matched labels
+
+## SecretPatchBuilder
+
+<p className="msb-backref">Used by <a href="#sandboxmodificationbuilder-secret">secret()</a></p>
+
+Builder for one declarative secret change.
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-env">env()</span>
+
+```rust
+fn env(self, name: impl Into<String>) -> Self
+```
+
+Name the secret. This is the environment variable that exposes the placeholder inside the guest. **Required.**
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Secret name, usually the environment variable name.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-source">source()</span>
+
+```rust
+fn source(self, source: SecretSource) -> Self
+```
+
+Provide the secret material as a host-side [`SecretSource`](#secretsource) reference. The durable config records only the reference, and the value is resolved host-side when the change applies. Mutually exclusive with `value(...)`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>source</code><a className="msb-type" href="#secretsource">SecretSource</a></div>
+    <div className="msb-param-desc">Host-side reference for the secret material.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-value">value()</span>
+
+```rust
+fn value(self, value: impl Into<String>) -> Self
+```
+
+Provide the secret material as a raw value, for embedders that hold only a value. The value is zeroized on drop, redacted from `Debug`, and never enters the plan. Applying a value persists it into the durable config until a later source-based rotate migrates it to a reference, the same at-rest property as `secret_env()`. Mutually exclusive with `source(...)`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>value</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Raw secret value held by the embedding process.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-placeholder">placeholder()</span>
+
+```rust
+fn placeholder(self, placeholder: impl Into<String>) -> Self
+```
+
+Set the guest-visible placeholder. Placeholder changes cannot reach already-running processes, so they classify as `requires restart` on a running sandbox.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>placeholder</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Guest-visible placeholder string.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-allow">allow()</span>
+
+```rust
+fn allow(self, host: impl Into<String>) -> Self
+```
+
+Add an allowed host pattern, such as `api.example.com`, `*.example.org`, or `*`. A non-empty list replaces the secret's current allow-list; an empty list leaves it unchanged. A new secret needs at least one.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Allowed exact host, wildcard host pattern, or <code>*</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-substitution">substitution()</span>
+
+```rust
+fn substitution(self, value: SecretSubstitution) -> Self
+```
+
+Replace the enabled request locations for this secret. Omit this method to leave existing settings unchanged. At least one location must remain enabled. See [SecretSubstitution](/desktop/native/sdk/rust/secrets#secretsubstitution) for defaults and protocol limits.
+
+<span id="secretpatchbuilder-allow_passthrough_for" />
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-allow_placeholder_for">allow_placeholder_for()</span>
+
+```rust
+fn allow_placeholder_for(self, host: impl Into<String>) -> Self
+```
+
+Add a destination allowed to receive the unchanged placeholder where substitution does not apply. `allow_passthrough_for()` remains a deprecated alias. This does not grant access to the real secret.
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-violation_action">violation_action()</span>
+
+```rust
+fn violation_action(self, value: SecretViolationAction) -> Self
+```
+
+Set the per-secret blocking action. See [SecretViolationAction](/desktop/native/sdk/rust/secrets#secretviolationaction).
+
+#### <span className="msb-recv">secret.</span><span className="msb-hn" id="secretpatchbuilder-require_tls_identity">require_tls_identity()</span>
+
+```rust
+fn require_tls_identity(self, value: bool) -> Self
+```
+
+Set whether substitution requires a verified TLS identity. Omit this method to retain the existing setting.
+
+## Metrics reports
+
+### all_sandbox_metrics_reports_local()
+
+```rust
+async fn all_sandbox_metrics_reports_local(
+    local: &LocalContext,
+    include_exited: bool,
+) -> MicrosandboxResult<Vec<SandboxMetricsReport>>
+```
+
+Read local metrics joined with catalog context. Set `include_exited` to retain terminal samples until their registry slots are reused. Sandboxes removed from the catalog are always excluded. See [metrics behavior](/desktop/native/sandboxes/metrics).
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::{all_sandbox_metrics_reports_local, LocalContext};
+
+let local = LocalContext::lazy()?;
+
+// All sandboxes; pass true to include exited ones.
+let reports = all_sandbox_metrics_reports_local(&local, false).await?;
+for r in &reports {
+    println!("{} [{:?}] {:.2} cores of {:?}", r.name, r.state, r.metrics.cpu_percent / 100.0, r.cpus);
+}
+
+```
+
+</Accordion>
+
+### sandbox_metrics_report_local()
+
+```rust
+async fn sandbox_metrics_report_local(
+    local: &LocalContext,
+    name: &str,
+) -> MicrosandboxResult<Option<SandboxMetricsReport>>
+```
+
+Read one sandbox's report in any state, including exited sandboxes. Unlike [`metrics()`](#sb-metrics), this does not require a running sandbox. Returns `None` when the sandbox exists but has no registry slot, either because it was never sampled or the slot was reused. A missing sandbox returns `SandboxNotFound`.
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::{sandbox_metrics_report_local, LocalContext};
+
+let local = LocalContext::lazy()?;
+let report = sandbox_metrics_report_local(&local, "my-app").await?;
+```
+
+</Accordion>
+
+## Types
+
+### LogEntry
+
+<p className="msb-backref">Returned by <a href="#sb-logs">logs()</a></p>
+
+A single captured log entry returned by [`logs()`](#sb-logs).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| timestamp | `DateTime<Utc>` | Wall-clock capture time on the host |
+| source | [`LogSource`](#logsource) | Where the chunk came from |
+| session_id | `Option<u64>` | Relay-monotonic session id; `None` for `System` entries |
+| data | `Bytes` | The chunk's bytes (UTF-8 lossy decoded by default; raw bytes if `--raw` mode was used) |
+
+### LogLevel
+
+<p className="msb-backref">Used by <a href="#sandbox-log_level">log_level()</a></p>
+
+Sandbox process log verbosity.
+
+| Value | Description |
+|-------|-------------|
+| `Error` | Errors only |
+| `Warn` | Warnings and errors only |
+| `Info` | Info and higher |
+| `Debug` | Debug and higher |
+| `Trace` | Most verbose, all diagnostic output |
+
+### LogOptions
+
+<p className="msb-backref">Used by <a href="#sb-logs">logs()</a></p>
+
+Filters passed to [`logs()`](#sb-logs). All fields optional. `LogOptions::default()` returns everything for the default sources (`Stdout` + `Stderr` + `Output`).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| tail | `Option<usize>` | Show only the last N entries after other filters apply |
+| since | `Option<DateTime<Utc>>` | Inclusive lower bound on entry timestamp |
+| until | `Option<DateTime<Utc>>` | Exclusive upper bound on entry timestamp |
+| sources | `Vec<`[`LogSource`](#logsource)`>` | Sources to include. Empty = `[Stdout, Stderr, Output]` (the default user-program sources). Add `System` to merge runtime/kernel diagnostics. |
+
+### LogSource
+
+<p className="msb-backref">Used by <a href="#logentry">LogEntry.source</a> · <a href="#logoptions">LogOptions.sources</a></p>
+
+Tag indicating where a captured log entry came from.
+
+| Value | Description |
+|-------|-------------|
+| `Stdout` | Captured from a session's stdout (pipe mode; streams stayed separated) |
+| `Stderr` | Captured from a session's stderr (pipe mode) |
+| `Output` | Captured from a session running in pty mode. PTY allocation merges stdout and stderr at the kernel level inside the guest, so they arrive as a single stream, tagged `Output` rather than mislabeled as `Stdout`. |
+| `System` | Synthetic entry: lifecycle markers in `exec.log` plus runtime/kernel diagnostic lines merged in at read time when `System` is requested. |
+
+### SandboxPingResult
+
+<p className="msb-backref">Returned by <a href="#sb-ping">ping()</a> · <a href="#sandbox">Sandbox.ping()</a></p>
+
+Result of a successful agent reachability check.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| name | `String` | Sandbox name that was pinged |
+| latency | `Duration` | SDK-measured round-trip latency |
+
+### SandboxTouchResult
+
+<p className="msb-backref">Returned by <a href="#sb-touch">touch()</a> · <a href="#sandbox">Sandbox.touch()</a></p>
+
+Result of an explicit idle-timer refresh.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| name | `String` | Sandbox name that was touched |
+| activity_seq | `u64` | Agent activity sequence after the touch was recorded |
+
+### PullPolicy
+
+<p className="msb-backref">Used by <a href="#sandbox-pull_policy">pull_policy()</a></p>
+
+Controls when the SDK fetches an OCI image from the registry.
+
+| Value | Description |
+|-------|-------------|
+| `Always` | Pull the image every time, even if cached locally |
+| `IfMissing` | Pull only if the image is not already cached. This is the default. |
+| `Never` | Never pull; fail if the image is not cached locally |
+
+### RegistryAuth
+
+<p className="msb-backref">Used by <a href="#sandbox-registry">registry()</a></p>
+
+Credentials for authenticating to a private container registry.
+
+| Variant | Fields | Description |
+|---------|--------|-------------|
+| `Basic` | - `username: String` <br/> - `password: String` | Username and password authentication |
+
+### SandboxConfig
+
+<p className="msb-backref">Returned by <a href="#sb-config">config()</a> · <a href="#sandbox-build">build()</a></p>
+
+The full configuration of a sandbox. Obtained via [`config()`](#sb-config) or built via [`SandboxBuilder`](#sandboxbuilder). Contains all settings used to create the sandbox.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| cpus | `u8` | Number of virtual CPUs |
+| env | `Vec<(String, String)>` | Environment variables |
+| idle_timeout_secs | `Option<u64>` | Idle timeout |
+| image | `RootfsSource` | Root filesystem source (OCI, bind, or disk image) |
+| max_duration_secs | `Option<u64>` | Maximum lifetime |
+| max_cpus | `u8` | Boot-time maximum possible virtual CPUs |
+| max_memory_mib | `u32` | Boot-time maximum hotpluggable memory in MiB |
+| memory_mib | `u32` | Guest memory in MiB |
+| name | `String` | Sandbox name, up to 128 UTF-8 bytes |
+| patches | `Vec<Patch>` | Rootfs patches |
+| scripts | `Vec<(String, String)>` | Named scripts |
+| shell | `Option<String>` | Shell for `shell()` calls |
+| volumes | `Vec<VolumeMount>` | Volume mounts |
+| workdir | `Option<String>` | Default working directory |
+
+### SandboxPage
+
+One stable, newest-first page returned by [`Sandbox::list()`](#sandboxlist) or [`Sandbox::list_with()`](#sandboxlist_with).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `sandboxes` | `Vec<Sandbox>` | Unprepared Sandbox resources in this page |
+| `next_cursor` | `Option<String>` | Opaque continuation cursor, or `None` on the final page |
+
+### SandboxModificationPlan
+
+<p className="msb-backref">Returned by <a href="#modification-dry_run">dry_run()</a> · <a href="#modification-apply">apply()</a></p>
+
+Dry-run or apply plan for a sandbox modification. Values never appear in a plan: secret entries carry only guest-visible references.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| sandbox | `String` | Sandbox being modified |
+| status | `String` | Sandbox status used for classification (`"running"`, `"stopped"`, ...) |
+| applied | `bool` | Whether the changes were applied; `false` for dry runs |
+| policy | `ModificationPolicy` | Policy used to produce the plan: `NoRestart` (default), `NextStart`, or `Restart` |
+| changes | `Vec<`[`PlannedChange`](#plannedchange)`>` | Planned changes, one entry per field or secret |
+| conflicts | `Vec<ModificationConflict>` | Conflicts (`field` + `message`) that must be resolved before the patch can apply |
+| warnings | `Vec<ModificationWarning>` | Non-fatal warnings (`field` + `message`) about the patch or current runtime capabilities, e.g. the future-execs-only env caveat |
+| resize_status | `Vec<`[`ResourceResizeStatus`](#resourceresizestatus)`>` | Live resource resize outcomes, populated by `apply()` when a live change ran |
+
+### SecretSource
+
+<p className="msb-backref">Used by <a href="#secretpatchbuilder-source">SecretPatchBuilder.source()</a></p>
+
+Host-side source for secret material. The source is resolved when the modification applies, and plans only show guest-visible references.
+
+Import path: `microsandbox::sandbox::SecretSource`.
+
+| Variant | Field | Description |
+|---------|-------|-------------|
+| `Env` | `var: String` | Read the value from a host environment variable at apply time |
+| `Store` | `reference: String` | Read the value from the current host user's OS credential store at apply time |
+
+### PlannedChange
+
+<p className="msb-backref">Used by <a href="#sandboxmodificationplan">SandboxModificationPlan.changes</a></p>
+
+One planned modification entry. This enum has a `Config` variant for ordinary configuration fields and a `Secret` variant for secret changes.
+
+| Variant | Type | Description |
+|---------|------|-------------|
+| `Config` | [`ConfigPlannedChange`](#configplannedchange) | Ordinary config change |
+| `Secret` | [`SecretPlannedChange`](#secretplannedchange) | Secret change. Values are omitted by construction; references are guest-visible only |
+
+### ConfigPlannedChange
+
+<p className="msb-backref">Variant of <a href="#plannedchange">PlannedChange::Config</a></p>
+
+Ordinary configuration change in a modification plan.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| field | `String` | Config field being changed |
+| change | `ChangeKind` | `Added`, `Updated`, or `Removed` |
+| before | `Option<String>` | Previous safe visible state |
+| after | `Option<String>` | New safe visible state |
+| disposition | [`ModificationDisposition`](#modificationdisposition) | When or whether the change can take effect |
+| reason | `Option<String>` | Human-readable reason for the classification, when useful |
+
+### SecretPlannedChange
+
+<p className="msb-backref">Variant of <a href="#plannedchange">PlannedChange::Secret</a></p>
+
+Secret change in a modification plan. Values are omitted by construction; `before_ref` and `after_ref` are guest-visible references.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| field | `String` | Always `"secret"` |
+| name | `String` | Stable secret identity, usually the environment variable name |
+| change | `SecretChangeKind` | `Added`, `Rotated`, `Removed`, `Renamed`, `HostsUpdated`, or `PlaceholderUpdated` |
+| before_ref | `Option<String>` | Previous guest-visible reference or placeholder |
+| after_ref | `Option<String>` | New guest-visible reference or placeholder |
+| disposition | [`ModificationDisposition`](#modificationdisposition) | When or whether the change can take effect |
+| allow_hosts | `Vec<String>` | Allowed hosts after the requested change |
+| reason | `Option<String>` | Human-readable reason for the classification, when useful |
+
+### ModificationDisposition
+
+<p className="msb-backref">Used by <a href="#configplannedchange">ConfigPlannedChange.disposition</a> · <a href="#secretplannedchange">SecretPlannedChange.disposition</a></p>
+
+When or whether a planned change can take effect. Serializes as the quoted strings below.
+
+| Value | Description |
+|-------|-------------|
+| `Live` (`"live"`) | Applies to the running VM now |
+| `NextStart` (`"next start"`) | Persists to the desired config and applies the next time the sandbox starts |
+| `RequiresRestart` (`"requires restart"`) | Needs a restart before it can take effect; `apply()` refuses it unless the [`restart()`](#modification-restart) policy is selected |
+| `Unsupported` (`"unsupported"`) | Cannot be changed by `modify` |
+
+### ResourceResizeStatus
+
+<p className="msb-backref">Used by <a href="#sandboxmodificationplan">SandboxModificationPlan.resize_status</a></p>
+
+Resource status for a live resize. The immediate modification result reports `Accepted`; its existing requested, actual and enforced quantities do not establish operation-bound guest completion. In particular, plugged memory can still be offline, and memory above a shrink target does not mean the shrink finished.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| resource | `ResourceKind` | `Cpus` or `Memory` |
+| requested | `String` | Requested value |
+| actual | `String` | Actual value observed in the guest/runtime |
+| enforced | `String` | Host/VMM-enforced value |
+| state | `ResourceConvergenceState` | Convergence state, see below |
+
+| State | Description |
+|-------|-------------|
+| `Accepted` | The runtime accepted the request |
+| `Converging` | The guest and VMM are still converging on the requested state |
+| `Applied` | Guest completion has been confirmed for the operation; not produced by the immediate target acknowledgement |
+| `GuestRefused` | The guest would not cooperate; the host enforces the new limit anyway |
+| `Failed` | The resize failed |
+
+### SandboxStopResult
+
+Observed terminal sandbox state returned by [`wait_until_stopped()`](#sb-wait_until_stopped).
+
+| Field | Type | Description |
+|-------|------|-------------|
+| name | `String` | Sandbox name |
+| status | [`SandboxStatus`](#sandboxstatus) | Terminal status that was observed |
+| exit_code | `Option<i32>` | Process exit code when available from an owned child process |
+| signal | `Option<i32>` | Terminating signal when available from an owned child process |
+| observed_at | `DateTime<Utc>` | When the terminal state was observed |
+| source | `Option<String>` | Description of the observation source |
+
+### SandboxMetrics
+
+<p className="msb-backref">Returned by <a href="#sb-metrics">metrics()</a> · <a href="#sb-metrics_stream">metrics_stream()</a></p>
+
+Point-in-time resource usage snapshot.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| cpu_percent | `f32` | CPU usage as a percentage |
+| disk_read_bytes | `u64` | Total bytes read from disk since boot |
+| disk_write_bytes | `u64` | Total bytes written to disk since boot |
+| memory_bytes | `u64` | Current memory usage in bytes |
+| memory_limit_bytes | `u64` | Memory limit in bytes |
+| net_rx_bytes | `u64` | Total bytes received over the network since boot |
+| net_tx_bytes | `u64` | Total bytes sent over the network since boot |
+| upper_used_bytes | `Option<u64>` | Guest-visible OCI upper filesystem used bytes when the protected reporter is available and fresh |
+| upper_free_bytes | `Option<u64>` | Guest-visible OCI upper filesystem free bytes when the protected reporter is available and fresh |
+| upper_host_allocated_bytes | `Option<u64>` | Host-allocated bytes for the writable OCI upper image when available |
+| timestamp | `DateTime<Utc>` | When this measurement was taken |
+| uptime | `Duration` | Time since the sandbox was created |
+
+### SandboxMetricsReport
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Sandbox name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sandbox_id</code><span className="msb-type">i32</span></div>
+    <div className="msb-param-desc">Catalog sandbox ID.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>run_id</code><span className="msb-type">i32</span></div>
+    <div className="msb-param-desc">Catalog run ID that produced the sample.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>state</code><span className="msb-type">SandboxMetricsState</span></div>
+    <div className="msb-param-desc">Report state; see <a href="#sandboxmetricsstate">SandboxMetricsState</a>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cpus</code><span className="msb-type">Option&lt;u32&gt;</span></div>
+    <div className="msb-param-desc">vCPUs from the active catalog configuration, when resolvable.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>metrics</code><span className="msb-type">SandboxMetrics</span></div>
+    <div className="msb-param-desc">Metrics sample. Its memory limit comes from live sizing, falling back to the active configuration when unavailable, so live resizes are reflected.</div>
+  </div>
+</div>
+
+### SandboxMetricsState
+
+#### Running
+
+The runtime owns its slot, is alive, and its sample is fresh.
+
+#### Stalled
+
+The runtime is alive, but no sample has arrived within three sampling intervals.
+
+#### Exited
+
+The preserved terminal sample of a stopped sandbox; this is not a live reading.
+
+### SandboxStatus
+
+<p className="msb-backref">Used by <a href="#sandbox">Sandbox.status()</a></p>
+
+| Value | Description |
+|-------|-------------|
+| `Created` | Persisted resource exists but has not started |
+| `Starting` | Runtime is booting and the guest agent is not ready yet |
+| `Running` | Guest agent is ready; `exec`, `shell`, and `fs` work |
+| `Draining` | Graceful shutdown in progress; existing commands finish and new ones are rejected |
+| `Paused` | VM is paused |
+| `Stopped` | VM shut down; configuration persisted; can be restarted |
+| `Crashed` | VM exited unexpectedly (kernel panic, OOM, etc.) |
+
+## Nested virtualization
+
+`nested_virt(enabled: bool)` controls nested virtualization for a local sandbox. Omit it to inherit configuration (off by default). See [nested VM snapshots](/desktop/native/sandboxes/snapshots#nested-vm-snapshots) for requirements.
+
+```rust
+use microsandbox::Sandbox;
+
+Sandbox::builder("nested").image("alpine").nested_virt(true).create().await?;
+```
+
+## Storage recovery
+
+#### <span className="msb-recv">Sandbox::</span><span className="msb-hn">recover_storage()</span>
+
+```rust
+async fn recover_storage(
+    name: &str,
+    options: StorageRecoveryOptions,
+) -> MicrosandboxResult<StorageRecovery>
+```
+
+Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/desktop/native/sdk/setup#inspect-legacy-storage). See [sandbox storage repair](/desktop/native/migrations/v0.7#sandbox-storage-migration) for maintenance requirements and recovery limits.
+
+<p className="msb-label">Options</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>selections</code><span className="msb-type">Vec&lt;StorageRecoverySelection&gt;</span></div>
+    <div className="msb-param-desc">Exact IDs from storage diagnosis, with <code>disk_id</code> and <code>candidate_id</code> strings. Leave empty to import or resume the validated current view.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>accept_selected_view</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Default <code>false</code>. Required for explicit selections, which may omit writes from other disk branches.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>legacy_writers_stopped</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Default <code>false</code>. On macOS, confirm that legacy VMs across all homes are stopped and new writers are prevented during recovery.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>StorageRecovery</code></div>
+    <div className="msb-param-desc"><code>name</code> (string) identifies the sandbox. <code>ready</code> (boolean) confirms protected storage is ready, and <code>originals_retained</code> (boolean) confirms the original disks were retained.</div>
+  </div>
+</div>
+
+## SandboxConfigInspection
+
+`name` is the name observed by this lookup. `unavailable` and `redacted` contain snake_case paths relative to `spec`, including in TypeScript. They identify information the backend cannot expose or deliberately withholds. This result cannot be used as creation input.
+
+`settings` is `SandboxInspectedSettings::Local(Box<SandboxSpec>)`. Use `runtime()` for shared execution settings, `local_spec()` for an optional complete local task spec.

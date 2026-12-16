@@ -1,0 +1,72 @@
+---
+title: "Configuration"
+sidebarTitle: "Configuration"
+description: "Configure Cloud connections in Rust."
+---
+
+[Set the API key](/cloud/quickstart#set-your-api-key) before loading the context from the environment.
+
+## RemoteContext
+
+### new() / with_url()
+
+```rust
+fn new(api_key: impl Into<String>) -> MicrosandboxResult<Self>;
+fn with_url(url: impl Into<String>, api_key: impl Into<String>) -> MicrosandboxResult<Self>;
+```
+
+`new(api_key)` uses `MSB_API_URL` or the hosted endpoint. Use `with_url(url, api_key)` to specify both.
+
+### builder()
+
+```rust
+fn builder() -> RemoteContextBuilder;
+```
+
+Configure a remote endpoint, credentials and transport options. The builder’s synchronous `build()` validates and captures its settings. Resource requests happen through its collections or `Resource::ctx(&context)`.
+
+<Accordion title="Example">
+```rust
+use microsandbox::{Context, RemoteContext};
+
+let context = RemoteContext::builder()
+    .url("https://api.example.com")
+    .api_key(std::env::var("MSB_API_KEY")?)
+    .build()?;
+let sandbox = context.sandboxes().builder("worker").image("python").create().await?;
+```
+</Accordion>
+
+### to_builder()
+
+```rust
+fn to_builder(&self) -> RemoteContextBuilder;
+```
+
+Return a builder initialized from captured endpoint, credentials, compute type, transport options and configuration. Building creates an independent context without rereading profiles, environment or configuration files. Existing resources retain their original context. A supplied custom HTTP client keeps its transport settings; the context API key controls Authorization. See [derivation examples](/cloud/connect#deriving-a-remote-context).
+
+<Accordion title="Example">
+```rust
+let other = remote.to_builder().api_key(other_key).build()?;
+```
+</Accordion>
+
+## RemoteContextBuilder
+
+### compute_type()
+
+```rust
+fn compute_type(self, compute_type: ComputeType) -> Self
+```
+
+Choose `Shared` or `Performance` for new sandboxes and snapshot restores. Omission uses the server default. Existing sandboxes keep their type. See [compute types](/cloud/pricing#choose-a-compute-type).
+
+<Accordion title="Example">
+```rust
+use microsandbox::{ComputeType, RemoteContext};
+
+let remote = RemoteContext::builder()
+    .compute_type(ComputeType::Performance)
+    .build()?;
+```
+</Accordion>

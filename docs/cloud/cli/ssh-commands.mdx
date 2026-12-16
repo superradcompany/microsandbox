@@ -1,0 +1,16 @@
+---
+title: "SSH commands"
+sidebarTitle: "SSH"
+description: "Open a session or run a single command on a running sandbox."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) and replace `workshop` with the name of your sandbox.
+
+## msb ssh
+
+```bash
+msb ssh workshop
+msb ssh workshop -- uname -a
+```
+
+The first form opens a shell. Exit that shell to return to your terminal. The second form prints the kernel version and closes the connection. Neither form stops the sandbox.

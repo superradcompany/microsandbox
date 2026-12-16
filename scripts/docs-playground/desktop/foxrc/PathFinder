@@ -1,0 +1,16 @@
+[PathFinder Settings]
+width=676
+height=368
+dirwidth=150
+toolbar=0
+statusbar=0
+locationbar=1
+terminal=terminal
+# FOX ICONLIST_BIG_ICONS | ICONLIST_COLUMNS
+iconview=50331648
+x=120
+y=122
+
+# The dock opens /root. Seed the first entry so Back works after one visit.
+[Visited Directories]
+0=/root

@@ -1,0 +1,41 @@
+---
+title: Suspend a browser sandbox
+sidebarTitle: Suspend and resume
+description: Save VM memory in the browser, release the RAM, and resume the session later.
+---
+
+Use the [preview browser SDK](/web/quickstart) and a browser that supports the Origin Private File System (OPFS). Your site can read this storage again on the same device and origin. Clearing site data can delete it.
+
+## Save a session
+
+This example writes a file to the VM’s temporary filesystem, saves the VM’s memory, then resumes it. Use a new session ID if you already have one called `lesson-1`.
+
+```typescript
+import { OpfsSnapshotStore, Sandbox } from "@microsandbox/wasm";
+
+const store = await OpfsSnapshotStore.open();
+const build = () => Sandbox.builder("lesson").image("alpine");
+const sb = await build().create();
+
+try {
+  await sb.fs().write("/tmp/progress", "step 2");
+  await sb.suspend(store, "lesson-1");
+} finally {
+  await sb.stop();
+}
+
+const resumed = await build().resume(store, "lesson-1");
+try {
+  console.log(await resumed.fs().readToString("/tmp/progress"));
+} finally {
+  await resumed.stop();
+}
+```
+
+The console should print `step 2`. A successful `suspend` releases the original VM’s RAM. Use the new sandbox object after resuming.
+
+## What you need to keep
+
+Use the same image when you resume. If you supplied a writable disk or a shared directory, keep its contents separately and reconnect it when rebuilding the sandbox.
+
+When you’re done with the saved session, call `await store.remove("lesson-1")`. This removes the saved memory from browser storage.

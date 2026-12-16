@@ -1,0 +1,73 @@
+---
+title: "Networking"
+sidebarTitle: "Networking"
+description: "Configure outgoing requests and secret injection with the Ruby SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) before calling the SDK.
+
+## Creation options
+
+Use these keywords with `Sandbox.create`, `Sandbox.connect_or_create`, or `Sandbox.with`. They are not separate Ruby builder methods.
+
+### network
+
+Use `:none` to disable networking, or a hash containing both `allowed_hosts` and `allowed_ports`.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>allowed_hosts</code><span className="msb-type">Array&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Allowed destination hosts.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>allowed_ports</code><span className="msb-type">Array&lt;Integer&gt;</span></div>
+    <div className="msb-param-desc">Allowed destination ports. Both host and port restrictions must match.</div>
+  </div>
+</div>
+
+<Accordion title="Example">
+
+```ruby
+sandbox = Microsandbox::Sandbox.create(
+  "worker",
+  image: "alpine",
+  network: { allowed_hosts: ["api.example.com"], allowed_ports: [443] }
+)
+```
+
+</Accordion>
+
+### secrets
+
+An array of hashes. Each entry requires all three string fields below. Unknown keys raise `ArgumentError`. Ruby does not expose per-location substitution, violation-action, or passthrough-policy configuration.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Guest environment variable receiving the secret placeholder.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>value</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Secret value to substitute into permitted requests.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>allowed_host</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Destination host allowed to receive the secret.</div>
+  </div>
+</div>
+
+<Accordion title="Example">
+
+```ruby
+sandbox = Microsandbox::Sandbox.create(
+  "worker",
+  image: "alpine",
+  secrets: [{ env: "API_TOKEN", value: ENV.fetch("API_TOKEN"), allowed_host: "api.example.com" }]
+)
+```
+
+</Accordion>

@@ -1,0 +1,159 @@
+---
+title: "Execution"
+sidebarTitle: "Execution"
+description: "Run a program and read its output with the Go SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Go application. Pass arguments separately to the executable. Use a shell for redirection or pipelines. A nonzero exit status comes from the guest. Check standard error before retrying. [Run a command](/cloud/commands).
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Exec()</span>
+
+```go
+func (s *Sandbox) Exec(ctx context.Context, cmd string, args []string, opts ...ExecOption) (*ExecOutput, error)
+```
+
+Run a command in the sandbox and return its collected output. Blocks until the command exits. The returned error is non-nil only on transport or runtime failures; a non-zero exit code is reported via `ExecOutput.ExitCode`, not as an error.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">Shell()</span>
+
+```go
+func (s *Sandbox) Shell(ctx context.Context, command string, opts ...ExecOption) (*ExecOutput, error)
+```
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ExecStream()</span>
+
+```go
+func (s *Sandbox) ExecStream(ctx context.Context, cmd string, args []string, opts ...ExecOption) (*ExecHandle, error)
+```
+
+Start a streaming exec session and return an `*ExecHandle`. The handle MUST be closed with `Close` when the stream is no longer needed. Nonblocking: the handle returns immediately and the stream starts in the background.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ShellStream()</span>
+
+```go
+func (s *Sandbox) ShellStream(ctx context.Context, command string, opts ...ExecOption) (*ExecHandle, error)
+```
+
+## ExecHandle
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">TakeStdin()</span>
+
+```go
+func (h *ExecHandle) TakeStdin() *ExecSink
+```
+
+Return the stdin sink for this exec session. Single-take: returns `nil` if the session was not started with `WithExecStdinPipe`, or if `TakeStdin` was already called on this handle (matching the Node and Python SDKs). The caller is responsible for closing the sink when done writing; closing the sink without closing the exec handle is fine, they own different Rust-side resources.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">Recv()</span>
+
+```go
+func (h *ExecHandle) Recv(ctx context.Context) (*ExecEvent, error)
+```
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">Collect()</span>
+
+```go
+func (h *ExecHandle) Collect(ctx context.Context) (*ExecOutput, error)
+```
+
+Drain the stream, accumulate all output, and return it as an `*ExecOutput`. Equivalent to calling `Recv` in a loop and assembling the result. The handle should be closed after `Collect` returns.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">Wait()</span>
+
+```go
+func (h *ExecHandle) Wait(ctx context.Context) (int, error)
+```
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">Kill()</span>
+
+```go
+func (h *ExecHandle) Kill(ctx context.Context) error
+```
+
+Send SIGKILL to the running process.
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">Signal()</span>
+
+```go
+func (h *ExecHandle) Signal(ctx context.Context, signal int) error
+```
+
+Send a Unix signal to the running process. Pass values from `syscall` (e.g. `int(syscall.SIGTERM)`).
+
+#### <span className="msb-recv">h.</span><span className="msb-hn">Close()</span>
+
+```go
+func (h *ExecHandle) Close() error
+```
+
+Release the Rust-side exec handle. Does not kill the running process; call `Signal` or `Kill` first if you need to terminate it. Safe to call after `ExecEventDone` has been received.
+
+## ExecOutput
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">Stdout()</span>
+
+```go
+func (e *ExecOutput) Stdout() string
+```
+
+Captured standard output as a string.
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">StdoutBytes()</span>
+
+```go
+func (e *ExecOutput) StdoutBytes() []byte
+```
+
+Captured standard output as raw bytes. Use when the output may not be valid UTF-8.
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">Stderr()</span>
+
+```go
+func (e *ExecOutput) Stderr() string
+```
+
+Captured standard error as a string.
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">StderrBytes()</span>
+
+```go
+func (e *ExecOutput) StderrBytes() []byte
+```
+
+Captured standard error as raw bytes.
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">ExitCode()</span>
+
+```go
+func (e *ExecOutput) ExitCode() int
+```
+
+The process's exit code, or `-1` if the guest did not report one (e.g. the process was killed by a signal).
+
+#### <span className="msb-recv">out.</span><span className="msb-hn">Success()</span>
+
+```go
+func (e *ExecOutput) Success() bool
+```
+
+Reports whether the command exited with code `0`.
+
+## ExecSink
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">Write()</span>
+
+```go
+func (sk *ExecSink) Write(p []byte) (int, error)
+```
+
+Send data to the process stdin. Implements `io.Writer`. The write completes once the guest accepts the data, so it waits while the command is slow to read; for a command that also produces output, read output concurrently to avoid blocking each other. Uses `context.Background()` internally, there is no way to cancel a stuck write through this method alone. An empty write does nothing. Call `Close` when done writing; in pipe mode it sends EOF.
+
+#### <span className="msb-recv">sink.</span><span className="msb-hn">Close()</span>
+
+```go
+func (sk *ExecSink) Close() error
+```
+
+Close the stdin sink. In non-TTY pipe mode this sends EOF to the process. In TTY mode it prevents further writes through this sink, but the guest PTY remains open; send the terminal's EOF control character (usually `\x04` in canonical mode) when the interactive program needs one. Implements `io.Closer`.

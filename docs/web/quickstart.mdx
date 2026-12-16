@@ -1,0 +1,117 @@
+---
+title: Run Linux in a browser tab
+sidebarTitle: Quickstart
+description: Start Alpine Linux in a Web Worker and print the kernel name in your browser console.
+keywords: ["WebAssembly", "browser SDK", "Vite", "Next.js"]
+---
+
+Linux runs on the visitor’s device. The SDK starts a Linux VM in a Web Worker. Your page sends commands to the guest agent and reads back their output. For this preview, build the browser SDK from the Microsandbox source tree.
+
+<a href="/playground" className="msb-invite not-prose">
+  <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="m4 5 7 7-7 7m9 0h7" />
+  </svg>
+  <span>Try Linux in your browser</span>
+  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M4 12h16m-6-6 6 6-6 6" />
+  </svg>
+</a>
+
+## Prepare the browser SDK
+
+Use Node.js 24 or later to build the package. The guest needs a static Linux arm64 build of `agentd`, the program that receives commands in the VM.
+
+<Accordion title="Build from the source tree">
+  Use the [Microsandbox source tree with Wasm support](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd). Run these commands from the repository root in Bash or Zsh.
+
+  Use a static arm64 Linux guest agent from the same preview build. Put it in `build/agentd`. Check the architecture with `file build/agentd`. The output should identify a statically linked aarch64 ELF binary.
+
+  Build the shared clients first. When you install the SDK dependencies, npm also installs Wakrun, the Wasm runtime.
+
+  ```bash
+  npm --prefix packages ci
+  npm --prefix packages run build
+
+  npm --prefix packages/wasm ci
+  npm --prefix packages/wasm run build
+  ```
+
+  If `build/agentd` already contains the arm64 guest binary, stage it with the command below. Otherwise, pass the absolute path to your arm64 binary after `--`.
+
+  ```bash
+  npm --prefix packages/wasm run prepare:assets
+  ```
+
+  From your web app, install the built package by its local path. Replace the path with the location of your checkout.
+
+  ```bash
+  npm install /path/to/microsandbox/packages/wasm
+  ```
+</Accordion>
+
+## Configure your app
+
+Add the plugin to your existing configuration. It keeps the Wasm assets available to the worker and sets headers for shared memory.
+
+<CodeGroup>
+```typescript vite.config.ts
+import { defineConfig } from "vite";
+import { microsandboxVitePlugin } from "@microsandbox/wasm/vite";
+
+export default defineConfig({
+  plugins: [microsandboxVitePlugin()],
+});
+```
+
+```javascript next.config.mjs
+import { withMicrosandbox } from "@microsandbox/wasm/next";
+
+export default withMicrosandbox({});
+```
+</CodeGroup>
+
+## Run a command
+
+In Vite, put this code in your app’s entry module. In Next.js, put the function in a Client Component and replace the last line with a call from a button’s click handler.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+async function runLinux() {
+  const sb = await Sandbox.builder("demo").image("alpine").create();
+
+  try {
+    const result = await sb.exec("uname", ["-s"]);
+    console.log(result.stdout().trim());
+  } finally {
+    await sb.stop();
+  }
+}
+
+await runLinux();
+```
+
+Open the browser console. You should see `Linux`. The browser fetches the Alpine filesystem image and starts the kernel in a Web Worker. The `finally` block shuts down the VM when the command finishes.
+
+To add a terminal, import `attachXterm` from `@microsandbox/wasm/xterm`. Call `attachXterm(sb, term)` with your running sandbox and an xterm.js terminal. Keep the sandbox running until the user leaves the session.
+
+## How the playground runs Linux
+
+Open the [desktop](/playground#desktop) and run `uname -sm` in Terminal. The shell runs inside the same Linux guest as the windows you see.
+
+The playground creates its own Web Worker, then calls `Sandbox.builder("playground")` inside it. It sets `.worker(false)` because the VM already runs off the main thread. This lets the worker pass in a live disk and read the [framebuffer](/web/sdk/typescript/sandbox#sandboxdisplay) directly.
+
+## If the VM won’t start
+
+Check the Network panel for failed requests for `agentd-aarch64`, the Wasm kernel, or the Alpine image. The default image loader uses HTTP range requests. If your server can’t serve ranges, [choose a different image source](/web/files#choose-an-image).
+
+Multiple virtual CPUs require shared memory. Check `window.crossOriginIsolated` and `typeof SharedArrayBuffer` in the browser console. If you serve a production build separately from Vite, make sure the deployed page also sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`.
+
+Next, [read and write a file](/web/files).
+
+## Keep working in the browser
+
+- [Cache the image](/web/files) to avoid downloading it on every visit.
+- [Save a snapshot](/web/sdk/typescript/snapshots) to resume the session after a reload.
+- [Connect a terminal](/web/sdk/typescript/terminal) to send input and show output in the page.
+- [Enable guest networking](/web/sdk/typescript/networking) if the program needs to reach an external service.

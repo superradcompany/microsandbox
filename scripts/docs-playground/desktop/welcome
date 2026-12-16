@@ -1,0 +1,19 @@
+#!/bin/sh
+# Show live guest details only in the first terminal. Use half blocks so the
+# mark keeps its proportions in xterm's tall character cells.
+release=$(cat /etc/alpine-release)
+kernel=$(uname -sr)
+arch=$(uname -m)
+memory=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+touch /tmp/desktop-ready
+printf '\033[1;35m      ▄█▄            \033[0;1mmicrosandbox\033[0m\n'
+printf '\033[1;35m     ██ ▀▀█▄▄        \033[0m\n'
+printf '\033[1;35m    ██     ▀▀██▄     OS       \033[0mAlpine Linux %s\n' "$release"
+printf '\033[1;35m   █▀ ████    ▄█▀    Kernel   \033[0m%s\n' "$kernel"
+printf '\033[1;35m ▄█▀  ████   ▄█      Arch     \033[0m%s\n' "$arch"
+printf '\033[1;35m  ▀██▄      ██       Memory   \033[0m%s MiB\n' "$memory"
+printf '\033[1;35m     ▀▀█▄▄ ██        \033[0m\n'
+printf '\033[1;35m         ▀█▀         \033[0m\n\n'
+ls
+if [ -x /opt/msb-shell/bin/zsh ]; then exec /opt/msb-shell/bin/zsh -di; fi
+exec sh -i

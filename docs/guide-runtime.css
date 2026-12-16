@@ -1,0 +1,39 @@
+/* The same sidebar is mounted again in Mintlify's mobile drawer. */
+#navigation-items [data-msb-alternate],
+#pagination > a[data-msb-end],
+#pagination:has(a[data-msb-end]):not(:has(a:not([data-msb-end], [data-msb-other-platform]))) { display: none; }
+#pagination:has([data-msb-end]) > a { max-width: calc(50% - .375rem); }
+
+#header .eyebrow[data-msb-scope]::after {
+  content: " · " attr(data-msb-scope);
+  white-space: pre;
+}
+#content-area > #header:has(+ #msb-guide-switch) { margin-bottom: .7rem; }
+#msb-guide-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 clamp(.9rem, 3vw, 1.5rem);
+  border-bottom: 1px solid var(--msb-code-border);
+  margin-bottom: 1.5rem;
+}
+#msb-guide-switch a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.8rem;
+  font-size: .9rem;
+  font-weight: 500;
+  color: inherit;
+  opacity: .74;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  text-decoration: none;
+}
+#msb-guide-switch a:is(:hover, :focus-visible, [aria-current]) {
+  color: var(--msb-code-header-text);
+  opacity: 1;
+}
+#msb-guide-switch a[aria-current] { border-bottom-color: currentColor; }
+#msb-guide-switch a:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}

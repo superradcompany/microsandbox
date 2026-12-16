@@ -1,58 +1,31 @@
-body {
-  font-size: 12px;
-}
-
-/* ----------------------------------------------------------------------------
- * Agent example sidebar icons: Mintlify renders custom page icons as images,
- * which bypasses the gray idle / violet selected colors used by built-in icon
- * masks. Reuse each official brand mark as a mask so it follows the same
- * interaction states as the rest of the sidebar.
- * -------------------------------------------------------------------------- */
-nav[aria-label="Pages"] a > div:has(> img[src*="/images/recipes/agents/"]) {
-  width: 1rem;
-  background-color: #9ca3af;
-  -webkit-mask-image: var(--msb-agent-icon);
-  -webkit-mask-position: center;
-  -webkit-mask-repeat: no-repeat;
-  -webkit-mask-size: 1rem 1rem;
-  mask-image: var(--msb-agent-icon);
-  mask-position: center;
-  mask-repeat: no-repeat;
-  mask-size: 1rem 1rem;
-}
-
-.dark nav[aria-label="Pages"] a > div:has(> img[src*="/images/recipes/agents/"]) {
-  background-color: #6b7280;
-}
-
-nav[aria-label="Pages"] a[aria-current="page"] > div:has(> img[src*="/images/recipes/agents/"]) {
-  background-color: #bf84fe;
-}
-
-nav[aria-label="Pages"] img[src*="/images/recipes/agents/"] {
+/* Hide the whole icon slot on page links, including images and icons from
+   generated release notes. SDK languages and disclosure arrows are buttons. */
+#navigation-items a > div:first-child:has(> :is(svg, img)[aria-hidden="true"]) {
   display: none;
 }
 
-nav[aria-label="Pages"] a > div:has(> img[src*="/claude-code.svg"]) { --msb-agent-icon: url("/images/recipes/agents/claude-code.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/codex.svg"]) { --msb-agent-icon: url("/images/recipes/agents/codex.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/opencode.svg"]) { --msb-agent-icon: url("/images/recipes/agents/opencode.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/openclaw.svg"]) { --msb-agent-icon: url("/images/recipes/agents/openclaw.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/goose.svg"]) { --msb-agent-icon: url("/images/recipes/agents/goose.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/gemini-cli.svg"]) { --msb-agent-icon: url("/images/recipes/agents/gemini-cli.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/hermes-agent.svg"]) { --msb-agent-icon: url("/images/recipes/agents/hermes-agent.svg"); }
-nav[aria-label="Pages"] a > div:has(> img[src*="/pi.svg"]) { --msb-agent-icon: url("/images/recipes/agents/pi.svg"); }
+/* Keep short pages aligned with long ones on systems with a scrollbar gutter. */
+html {
+  scrollbar-gutter: stable;
+}
 
-/* ----------------------------------------------------------------------------
- * Content width: Mintlify caps #content-area at max-w-xl (36rem) and sets its
- * width to `calc(100% - 28rem)`, centered with mx-auto, so on wide screens the
- * content is a narrow column with large dead zones. The TOC column to its right
- * is only 19rem wide (#table-of-contents-layout, with its own pl-10 gap), so
- * that 28rem reserve leaves ~9rem unused. Restore the wider-but-bounded 72rem
- * content max and reserve only 20rem on the right, so tables and code get room
- * without prose stretching indefinitely on very wide screens.
- * -------------------------------------------------------------------------- */
-@media (min-width: 1280px) {
-  #content-area { max-width: 72rem !important; width: calc(100% - 20rem) !important; }
+@media (min-width: 1024px) {
+  /* Allow two lines for the summary. Longer headings can still grow naturally. */
+  #content-area > #header {
+    min-height: 8.5rem;
+  }
+
+  /* Keep quickstart titles on one line as the outline appears at 1280px. */
+  #header #page-title {
+    font-size: clamp(2rem, 2.5vw, 2.25rem);
+    line-height: 2.5rem;
+  }
+
+  /* Don't anchor the new menu to an item from the previous section. */
+  #sidebar-content > div {
+    overflow-anchor: none;
+    scroll-behavior: auto;
+  }
 }
 
 /*
@@ -63,11 +36,11 @@ nav[aria-label="Pages"] a > div:has(> img[src*="/pi.svg"]) { --msb-agent-icon: u
  */
 
 :root {
-  --msb-code-surface: #fdfbff;
-  --msb-code-surface-strong: #faf5ff;
-  --msb-code-border: rgba(109, 75, 196, 0.16);
-  --msb-code-header: #f6efff;
-  --msb-code-header-hover: #f0e4ff;
+  --msb-code-surface: #fcfcfd;
+  --msb-code-surface-strong: #f7f7f9;
+  --msb-code-border: rgba(40, 37, 60, 0.13);
+  --msb-code-header: #f4f4f7;
+  --msb-code-header-hover: #ededf2;
   --msb-code-header-text: #5f3caf;
   --msb-code-control-surface: rgba(246, 239, 255, 0.22);
   --msb-code-control-surface-hover: rgba(240, 228, 255, 0.38);
@@ -81,11 +54,11 @@ nav[aria-label="Pages"] a > div:has(> img[src*="/pi.svg"]) { --msb-agent-icon: u
 }
 
 .dark {
-  --msb-code-surface: #171221;
-  --msb-code-surface-strong: #1b1428;
-  --msb-code-border: rgba(191, 132, 254, 0.24);
-  --msb-code-header: #211832;
-  --msb-code-header-hover: #2a1d40;
+  --msb-code-surface: #161619;
+  --msb-code-surface-strong: #1b1b20;
+  --msb-code-border: rgba(189, 189, 212, 0.18);
+  --msb-code-header: #1e1e24;
+  --msb-code-header-hover: #292931;
   --msb-code-header-text: #d8c0ff;
   --msb-code-control-surface: rgba(33, 24, 50, 0.22);
   --msb-code-control-surface-hover: rgba(42, 29, 64, 0.38);
@@ -98,220 +71,20 @@ nav[aria-label="Pages"] a > div:has(> img[src*="/pi.svg"]) { --msb-agent-icon: u
   --msb-code-fade-45: rgba(11, 12, 14, 0.34);
 }
 
-/* Compact platform preflight: one grouped strip keeps host requirements
- * visible without giving short facts the visual weight of full cards or a
- * page-width comparison table. */
-.msb-platform-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1px;
-  overflow: hidden;
-  margin: 0.75rem 0 1.5rem;
-  border: 1px solid rgba(109, 75, 196, 0.16);
-  border-radius: 0.75rem;
-  background: rgba(109, 75, 196, 0.16);
+/* Mintlify reformats multiline MDX and converts punctuation in prose.
+ * Keep each output line literal so indentation, JSON quotes and flags survive. */
+.msb-output {
+  display: block;
+  margin: 1rem 0;
+  padding: 0.125rem 0 0.125rem 1rem;
+  border-inline-start: 2px solid var(--msb-code-border);
+  font: 0.875rem/1.65 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-.msb-platform-strip-three {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.msb-platform-item {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 0.625rem;
-  padding: 0.7rem 0.8rem;
-  color: inherit;
-  background: #fff;
-  text-decoration: none;
-}
-
-.msb-platform-icon {
-  display: grid;
-  flex: 0 0 1.25rem;
-  width: 1.25rem;
-  place-items: center;
-  color: #a770ef;
-}
-
-.msb-platform-copy {
-  display: grid;
-  min-width: 0;
-  line-height: 1.2;
-}
-
-.msb-platform-copy strong {
-  font-size: 0.84rem;
-  font-weight: 650;
-}
-
-.msb-platform-copy > span {
-  overflow: hidden;
-  margin-top: 0.18rem;
-  font-size: 0.72rem;
-  opacity: 0.65;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.msb-platform-link:hover {
-  background: #faf5ff;
-}
-
-.msb-platform-link {
-  border-bottom: 0 !important;
-}
-
-.msb-platform-link:focus-visible {
-  outline: 2px solid #a770ef;
-  outline-offset: -2px;
-}
-
-.dark .msb-platform-strip {
-  border-color: rgba(191, 132, 254, 0.2);
-  background: rgba(191, 132, 254, 0.2);
-}
-
-.dark .msb-platform-item {
-  background: #111014;
-}
-
-.dark .msb-platform-link:hover {
-  background: #1b1428;
-}
-
-@media (max-width: 760px) {
-  .msb-platform-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-
-@media (max-width: 420px) {
-  .msb-platform-strip { grid-template-columns: 1fr; }
-}
-
-/* Introduction handoff to the task-guide library. */
-.msb-examples-cta {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 0.9rem;
-  margin: 1.25rem 0 2rem;
-  padding: 0.9rem 1rem;
-  border: 1px solid var(--msb-code-border) !important;
-  border-radius: 0.9rem;
-  color: inherit;
-  background: linear-gradient(135deg, rgba(167, 112, 239, 0.09), rgba(167, 112, 239, 0.025) 62%, transparent);
-  box-shadow: 0 1px 2px rgba(49, 31, 83, 0.04);
-  font-weight: 400;
-  text-decoration: none;
-  transition: border-color 90ms ease-out, box-shadow 90ms ease-out;
-}
-
-.msb-examples-cta:hover {
-  border-color: var(--msb-interactive-accent) !important;
-  box-shadow: 0 3px 10px rgba(78, 45, 132, 0.07);
-}
-
-.msb-examples-cta:focus-visible {
-  outline: 2px solid #a770ef;
-  outline-offset: 3px;
-}
-
-.msb-examples-cta-icon {
-  display: grid;
-  width: 2.35rem;
-  height: 2.35rem;
-  place-items: center;
-  border: 1px solid rgba(109, 75, 196, 0.18);
-  border-radius: 0.7rem;
-  color: #8f5cda;
-  background: rgba(255, 255, 255, 0.72);
-}
-
-.msb-examples-cta-copy {
-  display: grid;
-  min-width: 0;
-  line-height: 1.25;
-}
-
-.msb-examples-cta-label {
-  margin-bottom: 0.15rem;
-  color: #8f5cda;
-  font-size: 0.65rem;
-  font-weight: 650;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-}
-
-.msb-examples-cta-title {
-  font-size: 0.93rem;
-  font-weight: 500;
-}
-
-.msb-examples-cta-copy > span:last-child {
-  overflow: hidden;
-  margin-top: 0.2rem;
-  font-size: 0.78rem;
-  font-weight: 400;
-  opacity: 0.68;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.msb-examples-cta-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  color: #7b4bc2;
-  font-size: 0.78rem;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.msb-examples-cta:hover .msb-examples-cta-action {
-  color: #62349f;
-}
-
-.dark .msb-examples-cta {
-  background: linear-gradient(135deg, rgba(191, 132, 254, 0.12), rgba(191, 132, 254, 0.035) 62%, transparent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-}
-
-.dark .msb-examples-cta:hover {
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.24);
-}
-
-.dark .msb-examples-cta-icon {
-  border-color: rgba(191, 132, 254, 0.24);
-  color: #c9a4ff;
-  background: rgba(27, 20, 40, 0.82);
-}
-
-.dark .msb-examples-cta-label,
-.dark .msb-examples-cta-action {
-  color: #c9a4ff;
-}
-
-.dark .msb-examples-cta:hover .msb-examples-cta-action {
-  color: #dfc9ff;
-}
-
-@media (max-width: 640px) {
-  .msb-examples-cta {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .msb-examples-cta-copy > span:last-child {
-    white-space: normal;
-  }
-
-  .msb-examples-cta-action {
-    grid-column: 2;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .msb-examples-cta { transition: none; }
+.msb-output > span {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* our links shouldn't get Mintlify's prose underline-border */
@@ -498,12 +271,59 @@ html.dark body .code-block-background[data-component-part="code-block-root"] {
   color: var(--msb-code-header-text) !important;
 }
 
+/* The Mint theme puts the chevrons inside the links. Keep the empty half
+ * of the first and last page transparent, and make the entire link tappable. */
 #pagination {
-  background-color: var(--msb-code-surface-strong) !important;
+  gap: .75rem;
+  align-items: stretch;
+  padding: 0;
 }
 
-#pagination a:hover > div:first-child {
-  box-shadow: 0 0 0 1px var(--msb-interactive-accent) !important;
+#pagination > a {
+  flex: 1 1 0;
+  min-height: 3rem;
+  padding: .8rem 1rem;
+  border: 1px solid var(--msb-code-border);
+  border-radius: .65rem;
+}
+
+/* The directory has no single next platform. At a section boundary keep
+   the remaining link on its usual side, as on the last page of a tab. */
+#content-area:has(.msb-examples .msb-versions) #pagination,
+#pagination > a[data-msb-other-platform] { display: none; }
+#pagination > a:only-child, #pagination:has([data-msb-other-platform]) > a {
+  max-width: calc(50% - .375rem);
+}
+
+#pagination > a[rel="next"] {
+  margin-left: auto;
+  justify-content: flex-end;
+  text-align: right;
+}
+
+#pagination > a > div {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#pagination > a > div::before {
+  display: block;
+  font-size: .75rem;
+  font-weight: 400;
+  color: var(--msb-code-header-text);
+}
+
+#pagination [rel="prev"] > div::before { content: "Previous"; }
+#pagination [rel="next"] > div::before { content: "Next"; }
+
+#pagination > a:is(:hover, :focus-visible) {
+  background: var(--msb-code-surface-strong);
+  border-color: var(--msb-interactive-accent);
+}
+
+@media (max-width: 480px) {
+  #pagination > a { padding: .65rem; gap: .5rem; }
+  #pagination > a:only-child, #pagination:has([data-msb-other-platform]) > a { max-width: 100%; }
 }
 
 /* Groups share the same surface, border, and divider color as their rows. */
@@ -615,7 +435,7 @@ details.accordion:has(.code-block):not(.msb-accordion-group *, .accordion-group 
   font-weight: 600;
   letter-spacing: 0.02em;
   color: #5f3caf;
-  background: #f6efff;
+  background: #f4f4f7;
   border: 1px solid rgba(109, 75, 196, 0.25);
 }
 
@@ -838,106 +658,6 @@ span:has(> .msb-pill) {
   isolation: isolate;
 }
 
-/* Compact grouped links for the guide overview. */
-.msb-guides-grid {
-  column-count: 2;
-  column-gap: 2.5rem;
-  margin: 1.5rem 0 2rem;
-}
-
-/* Keep each topic together while columns fill independently, top to bottom. */
-.msb-guide-group {
-  break-inside: avoid;
-  margin-bottom: 2rem;
-}
-
-.msb-guide-group h2 {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  margin: 0 0 0.65rem !important;
-  padding: 0 0 0.7rem;
-  border-bottom: 1px solid var(--msb-code-border);
-  font-size: 0.95rem;
-  font-weight: 600;
-  line-height: 1.5;
-}
-
-.msb-guide-heading {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.6rem;
-}
-
-.msb-guide-heading > *:first-child {
-  flex-shrink: 0;
-}
-
-.msb-guides-overview .msb-guide-group ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.msb-guides-overview .msb-guide-group li {
-  margin: 0;
-  padding: 0;
-}
-
-.msb-guide-group li::before {
-  display: none;
-}
-
-.msb-guide-group li a {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.45rem 0;
-  border-bottom: 0 !important;
-  color: inherit;
-  font-size: 0.875rem;
-  font-weight: 400;
-  line-height: 1.5;
-  text-decoration: none;
-}
-
-.msb-guide-group li a > :last-child {
-  flex-shrink: 0;
-  opacity: 0.55;
-}
-
-.msb-guide-group li a:hover {
-  color: var(--msb-code-header-text);
-}
-
-.msb-guide-group a:focus-visible {
-  outline: 2px solid var(--msb-code-header-text);
-  outline-offset: 3px;
-  border-radius: 0.25rem;
-}
-
-/* Give the overview the space otherwise reserved for a TOC. */
-body:has(.msb-guides-overview) #table-of-contents-layout {
-  display: none;
-}
-
-@media (min-width: 1280px) {
-  .msb-guides-grid {
-    column-count: 3;
-    column-gap: 1.75rem;
-  }
-
-  #content-area:has(.msb-guides-overview) {
-    width: 100% !important;
-    max-width: 72rem !important;
-  }
-}
-
-@media (max-width: 760px) {
-  .msb-guides-grid { column-count: 1; }
-}
-
 /* Show moved-command links only to readers following an old bookmark. */
 .msb-moved-command { display: none; }
 .msb-moved-command:target { display: block; margin: 1rem 0; }
@@ -969,4 +689,60 @@ body:has(.msb-guides-overview) #table-of-contents-layout {
   height: 2rem;
   margin: 0;
   border-radius: 50%;
+}
+
+/* Keep the top bar text-only. Mintlify still owns the Desktop menu,
+   its focus ring, keyboard controls and expanded state. */
+#navbar button.nav-tabs-item[aria-haspopup="menu"] > div > svg:has(use[href$="-ChevronRight"]) {
+  display: none;
+}
+
+/* The two Desktop runtimes need room for the one-line descriptions. */
+[role="menu"]:has(> .nav-dropdown-item[href^="/desktop/"]) {
+  width: min(20rem, calc(100vw - 1.5rem));
+  padding: .375rem;
+  border-radius: .875rem;
+  box-shadow: 0 8px 28px rgb(20 14 35 / .1), 0 2px 6px rgb(20 14 35 / .04);
+}
+.nav-dropdown-item[href^="/desktop/"] {
+  gap: .875rem;
+  padding: .75rem;
+  border-radius: .5rem;
+}
+.nav-dropdown-item[href^="/desktop/"] > img {
+  width: 2rem;
+  height: 2rem;
+  image-rendering: pixelated;
+}
+.nav-dropdown-item[href^="/desktop/"] > div {
+  gap: .1rem;
+}
+.nav-dropdown-item[href^="/desktop/"] > div > span:first-child {
+  color: #211e29;
+  font-weight: 600;
+}
+.dark .nav-dropdown-item[href^="/desktop/"] > div > span:first-child {
+  color: #f4f2f7;
+}
+.nav-dropdown-item[href^="/desktop/"][aria-current] {
+  background: rgb(136 81 201 / .085);
+}
+.nav-dropdown-item[href^="/desktop/"][aria-current]::after {
+  content: "";
+  width: .75rem;
+  height: .4rem;
+  border: solid currentColor;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-2px) rotate(-45deg);
+}
+
+/* Separate platform docs from Guide, Enterprise and Playground. */
+#navbar .nav-tabs-item[href="/guide"] { margin-left: 1rem; }
+#navbar .nav-tabs-item[href="/guide"]::before {
+  content: "";
+  position: absolute;
+  left: -1.25rem;
+  height: 1rem;
+  border-left: 1px solid currentColor;
+  opacity: .3;
 }

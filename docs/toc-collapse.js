@@ -88,7 +88,38 @@
     });
   };
 
+  // Mintlify reuses the scroll container across tabs. Reset it before the
+  // first paint of a new section, without scrolling within a section or
+  // overriding Mintlify's handling of deep links and history navigation.
+  let firstPage;
+  const syncSidebar = () => {
+    const first = document.querySelector("#sidebar #navigation-items a[href]");
+    if (!first || first.pathname === firstPage) return;
+
+    const previous = firstPage;
+    firstPage = first.pathname;
+    if (!previous || !first.matches('[aria-current="page"]')) return;
+
+    const viewport = first.closest("#sidebar-content > div");
+    if (viewport?.scrollTop) viewport.scrollTop = 0;
+  };
+
+  // Mintlify paginates the whole Guide tab in order. A reader at the end of
+  // a platform's guides should not land on another platform's first page.
+  const syncPagination = () => {
+    const pagination = document.getElementById("pagination");
+    if (!pagination) return;
+    const platform = location.pathname.match(/^\/(?:desktop\/(?:native|wasm)|mobile|web|cloud)\//)?.[0];
+    for (const link of pagination.querySelectorAll("a[rel]")) {
+      const otherPlatform = platform && !link.pathname.startsWith(platform) && link.pathname !== "/guide";
+      link.toggleAttribute("data-msb-other-platform", Boolean(otherPlatform));
+    }
+  };
+
   const enhance = () => {
+    syncSidebar();
+    syncPagination();
+
     const content = document.getElementById(CONTENT_ID);
     if (!content) return;
 

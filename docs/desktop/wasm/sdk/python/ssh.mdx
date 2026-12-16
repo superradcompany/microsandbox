@@ -1,0 +1,449 @@
+---
+title: SSH
+"og:title": Python SDK SSH reference
+description: Open sandbox SSH sessions and transfer files over SFTP with the Python SDK.
+keywords: ["Python SDK", "Python ssh", "microsandbox ssh"]
+---
+
+See [SSH](/desktop/wasm/sandboxes/ssh) for client sessions, server endpoints, and file transfer workflows.
+
+[Managed inactivity timeouts](/desktop/wasm/configuration#ssh) take precedence over all timeout options below, including disabling the timeout. This applies to local sessions using the sandbox backend's retained configuration.
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ssh()</span>
+
+```python
+def ssh() -> SandboxSshOps
+```
+
+<Accordion title="Example">
+
+```python
+client = await sb.ssh().open_client()
+```
+
+</Accordion>
+
+Return the SSH namespace for this sandbox. The namespace holds the SSH client and server helpers; nothing connects until you call [`open_client()`](#ssh-open_client) or [`prepare_server()`](#ssh-prepare_server). This method is synchronous; the helpers it returns are async.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sandboxsshops">SandboxSshOps</a></div>
+    <div className="msb-param-desc">SSH namespace for this sandbox.</div>
+  </div>
+</div>
+
+## SandboxSshOps
+
+<p className="msb-backref">Returned by <a href="#sb-ssh">sb.ssh()</a></p>
+
+SSH operations for a sandbox.
+
+The idle SSH helper does not start a sandbox or take ownership of shutdown. Creating a client or prepared server endpoint starts or connects to the sandbox and keeps using that run. Commands and SFTP on that endpoint reuse the same run. After you release the original sandbox handles, the helper returns an error. Explicit stop can interrupt active sessions.
+
+#### <span className="msb-recv">ssh.</span><span className="msb-hn">open_client()</span>
+
+```python
+async def open_client(
+    *,
+    user: str = "root",
+    term: str | None = None,
+    sftp: bool = True,
+    inactivity_timeout: float | timedelta | None = None,
+) -> SshClient
+```
+
+<Accordion title="Example">
+
+```python
+client = await sb.ssh().open_client(user="app", term="xterm-256color")
+out = await client.exec("uname -a")
+```
+
+</Accordion>
+
+Connect a native in-process SSH client to this sandbox. Generates an ephemeral client and host key pair, stands up an internal server bound to an in-memory stream, and authenticates over public key.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>user</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">SSH login user. Default <code>"root"</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>term</code><span className="msb-type">str | None</span></div>
+    <div className="msb-param-desc">Terminal name for interactive sessions. Defaults to <code>$TERM</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sftp</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Enable or disable SFTP on the internal server. Default <code>True</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>inactivity_timeout</code><span className="msb-type">float | timedelta | None</span></div>
+    <div className="msb-param-desc">Disconnect after this many seconds without SSH traffic. <code>0</code> disables the timeout; <code>None</code> inherits the global setting.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sshclient">SshClient</a></div>
+    <div className="msb-param-desc">Connected SSH client session.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">ssh.</span><span className="msb-hn">prepare_server()</span>
+
+```python
+async def prepare_server(
+    *,
+    host_key_path: str | os.PathLike[str] | None = None,
+    authorized_keys_path: str | os.PathLike[str] | None = None,
+    user: str | None = None,
+    sftp: bool = True,
+    inactivity_timeout: float | timedelta | None = None,
+) -> SshServer
+```
+
+<Accordion title="Example">
+
+```python
+server = await sb.ssh().prepare_server(
+    authorized_keys_path="/home/me/.ssh/authorized_keys",
+    user="app",
+    sftp=False,
+)
+await server.serve_connection()
+```
+
+</Accordion>
+
+Prepare a reusable SSH server endpoint for this sandbox. Loads or creates the host key and resolves authorized keys, falling back to the default authorized-keys file when no path is given. The returned [`SshServer`](#sshserver) serves one connection over this process's stdin/stdout.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>host_key_path</code><span className="msb-type">str | os.PathLike[str] | None</span></div>
+    <div className="msb-param-desc">Override the host private key path.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>authorized_keys_path</code><span className="msb-type">str | os.PathLike[str] | None</span></div>
+    <div className="msb-param-desc">Override the authorized-keys path.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>user</code><span className="msb-type">str | None</span></div>
+    <div className="msb-param-desc">Override the guest user used for exec requests.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sftp</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Enable or disable SFTP. Default <code>True</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>inactivity_timeout</code><span className="msb-type">float | timedelta | None</span></div>
+    <div className="msb-param-desc">Disconnect after this many seconds without SSH traffic. <code>0</code> disables the timeout; <code>None</code> inherits the global setting.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sshserver">SshServer</a></div>
+    <div className="msb-param-desc">Reusable SSH server endpoint.</div>
+  </div>
+</div>
+
+## SshClient
+
+<p className="msb-backref">Returned by <a href="#ssh-open_client">ssh.open_client()</a></p>
+
+Native in-process SSH client session.
+
+A connected, native in-process SSH client session, obtained from [`ssh.open_client()`](#ssh-open_client).
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">exec()</span>
+
+```python
+async def exec(command: str, *, tty: bool = False) -> SshOutput
+```
+
+<Accordion title="Example">
+
+```python
+out = await client.exec("echo hello")
+print(f"exit {out.status}: {out.stdout_text}")
+```
+
+</Accordion>
+
+Run an SSH exec request and collect stdout, stderr, and the exit status. The command runs through the sandbox's configured shell. When `tty=True` a PTY is allocated and stderr is folded into stdout.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>command</code><span className="msb-type">str</span></div>
+    <div className="msb-param-desc">Command string sent through SSH.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>tty</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Request a PTY for the exec channel. Default <code>False</code>.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sshoutput">SshOutput</a></div>
+    <div className="msb-param-desc">Captured output and exit status.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">attach()</span>
+
+```python
+async def attach(
+    *,
+    term: str | None = None,
+    detach_keys: str | None = None,
+) -> int
+```
+
+<Accordion title="Example">
+
+```python
+code = await client.attach(term="xterm-256color", detach_keys="ctrl-p,ctrl-q")
+print(f"shell exited with {code}")
+```
+
+</Accordion>
+
+Attach the local terminal to an interactive SSH shell. Requests a PTY sized to the current terminal, puts the terminal into raw mode, forwards keystrokes, and returns when the shell exits or the detach key sequence is typed.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>term</code><span className="msb-type">str | None</span></div>
+    <div className="msb-param-desc">Terminal name for the shell. Defaults to <code>$TERM</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>detach_keys</code><span className="msb-type">str | None</span></div>
+    <div className="msb-param-desc">Detach key sequence, e.g. <code>"ctrl-p,ctrl-q"</code>.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Shell exit code. Known SSH signals return <code>128 +</code> the Linux signal number (for example, <code>143</code> for <code>TERM</code>); unknown signal names return <code>128</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">sftp()</span>
+
+```python
+async def sftp() -> SftpClient
+```
+
+<Accordion title="Example">
+
+```python
+sftp = await client.sftp()
+await sftp.write("/tmp/hello.txt", b"hi")
+data = await sftp.read("/tmp/hello.txt")
+```
+
+</Accordion>
+
+Open an SFTP client session over this SSH connection. Requests the `sftp` subsystem and returns a high-level session for reading, writing, and listing files inside the guest.
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#sftpclient">SftpClient</a></div>
+    <div className="msb-param-desc">SFTP client session.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">close()</span>
+
+```python
+async def close() -> None
+```
+
+<Accordion title="Example">
+
+```python
+await client.close()
+```
+
+</Accordion>
+
+Close this native SSH client session. Sends a disconnect and aborts the internal server task.
+
+## SshServer
+
+<p className="msb-backref">Returned by <a href="#ssh-prepare_server">ssh.prepare_server()</a></p>
+
+Reusable SSH server endpoint for a sandbox.
+
+A reusable SSH server endpoint for a sandbox, obtained from [`ssh.prepare_server()`](#ssh-prepare_server).
+
+#### <span className="msb-recv">server.</span><span className="msb-hn">serve_connection()</span>
+
+```python
+async def serve_connection() -> None
+```
+
+<Accordion title="Example">
+
+```python
+server = await sb.ssh().prepare_server()
+await server.serve_connection()
+```
+
+</Accordion>
+
+Serve one SSH transport over this process's stdin/stdout. Runs the SSH handshake and session loop to completion, returning when the connection closes. Use this to bridge an SSH connection over the parent process's standard streams.
+
+#### <span className="msb-recv">server.</span><span className="msb-hn">close()</span>
+
+```python
+def close() -> None
+```
+
+<Accordion title="Example">
+
+```python
+server.close()
+```
+
+</Accordion>
+
+Release this prepared server endpoint. This method is synchronous.
+
+## SftpClient
+
+<p className="msb-backref">Returned by <a href="#client-sftp">client.sftp()</a></p>
+
+High-level SFTP client session over an SSH connection. All methods are async.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">read()</span>
+
+```python
+read(path)
+```
+
+Read a file into memory.
+
+<p className="msb-label">Returns</p>
+
+`bytes`
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">write()</span>
+
+```python
+write(path, data)
+```
+
+Write a file, creating or truncating it.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">mkdir()</span>
+
+```python
+mkdir(path)
+```
+
+Create a directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">remove_file()</span>
+
+```python
+remove_file(path)
+```
+
+Remove a file.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">remove_dir()</span>
+
+```python
+remove_dir(path)
+```
+
+Remove an empty directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">rename()</span>
+
+```python
+rename(old_path, new_path)
+```
+
+Rename a file or directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">real_path()</span>
+
+```python
+real_path(path)
+```
+
+Resolve a path to its canonical absolute form.
+
+<p className="msb-label">Returns</p>
+
+`str`
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">read_link()</span>
+
+```python
+read_link(path)
+```
+
+Read a symlink target.
+
+<p className="msb-label">Returns</p>
+
+`str`
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">symlink()</span>
+
+```python
+symlink(target, link_path)
+```
+
+Create a symlink.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">close()</span>
+
+```python
+close()
+```
+
+Close the SFTP session.
+
+## Types
+
+### SshOutput
+
+<p className="msb-backref">Returned by <a href="#client-exec">client.exec()</a></p>
+
+Output from an SSH exec request.
+
+| Property | Type | Description |
+|----------|------|-------------|
+| status | `int` | Exit status code. |
+| success | `bool` | Whether the command exited successfully. |
+| stdout_text | `str` | Stdout as UTF-8 text. |
+| stderr_text | `str` | Stderr as UTF-8 text. |
+| stdout_bytes | `bytes` | Stdout as raw bytes. |
+| stderr_bytes | `bytes` | Stderr as raw bytes. |

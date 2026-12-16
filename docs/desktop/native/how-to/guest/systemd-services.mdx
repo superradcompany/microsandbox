@@ -1,0 +1,109 @@
+---
+title: Run services with systemd
+sidebarTitle: systemd
+description: Start Debian with systemd as PID 1, check a service, and run Nginx.
+icon: "gear"
+---
+
+Use this setup when your application manages services with `systemctl`. The `--init auto` flag starts the image’s init system as PID 1. Without it, the microsandbox agent runs as PID 1.
+
+## Use systemd
+
+<Steps>
+<Step title="Start Debian">
+
+Run this on your machine. It opens a shell in the sandbox.
+
+<CodeGroup>
+```bash macOS & Linux
+msb run --local ghcr.io/superradcompany/debian-systemd:12 \
+  --memory 1G --cpus 2 \
+  --init auto \
+  -- bash
+```
+
+```powershell Windows
+msb run --local ghcr.io/superradcompany/debian-systemd:12 `
+  --memory 1G --cpus 2 `
+  --init auto `
+  -- bash
+```
+</CodeGroup>
+
+This [Debian image](https://github.com/superradcompany/guest-images) includes systemd. For other images, see [how the runtime chooses an init system](/desktop/native/sandboxes/bootstrap#custom-init-system).
+
+</Step>
+
+<Step title="Check systemd in the sandbox">
+
+In the sandbox shell, check which process has PID 1.
+
+```bash
+cat /proc/1/comm
+```
+
+If it prints `systemd`, the handoff worked. Check the system state next.
+
+```bash
+systemctl --no-pager status
+```
+
+Look for `State: running`. During boot, you may see `State: starting` or `Failed to connect to bus`. Wait a few seconds and try again. If the state is `degraded`, run `systemctl --failed` to see which units failed.
+
+<Accordion title="Example output">
+
+Your hostname and unit count may differ.
+
+<div className="msb-output">
+  <span>{`● msb-654ae61e`}</span>
+  <span>{`    State: running`}</span>
+  <span>{`    Units: 156 loaded (incl. loaded aliases)`}</span>
+  <span>{`     Jobs: 0 queued`}</span>
+  <span>{`   Failed: 0 units`}</span>
+</div>
+
+</Accordion>
+
+</Step>
+
+<Step title="Check the journal service">
+
+```bash
+systemctl --no-pager status systemd-journald
+```
+
+Look for `Active: active (running)`. The rest of that line tells you when the service started.
+
+</Step>
+
+<Step title="Start Nginx">
+
+Install Nginx and the HTTP client you’ll use to test it.
+
+```bash
+apt-get update && apt-get install -y nginx curl
+```
+
+Start Nginx and enable it for future boots.
+
+```bash
+systemctl enable --now nginx
+```
+
+Request the default page from inside the sandbox.
+
+```bash
+curl -fsS http://127.0.0.1/ | head -n 1
+```
+
+The first line of the default Debian Nginx page is `<!DOCTYPE html>`.
+
+</Step>
+</Steps>
+
+## Notes
+
+- **Image choice.** Check that the image includes the init system you want to run. Minimal images such as `alpine` and `python:3.13-slim` don’t include systemd.
+- **Memory.** The example gives Debian 1 GiB. Increase `--memory` if your services need more.
+
+- **Other init systems.** Pass an absolute path to `--init` to select a specific init binary.

@@ -1,0 +1,27 @@
+---
+title: "v0.7.16"
+sidebarTitle: "v0.7.16"
+description: "Release notes for the local CLI, SDKs, and runtime."
+icon: "bolt"
+---
+
+November 18, 2026 · [GitHub release](https://github.com/superradcompany/microsandbox/releases/tag/v0.7.16) · [All changes](https://github.com/superradcompany/microsandbox/compare/v0.7.15...v0.7.16)
+
+## Security fixes
+
+- Host-managed files use owner-only permissions and clear inherited ACLs. Existing files can be tightened with [permission repair](/desktop/native/migrations/v0.7#repair-file-permissions).
+- Guest extended-attribute operations are limited to ordinary user attributes, excluding reserved Microsandbox and OverlayFS namespaces, host ACLs, and security labels.
+- The public network policy blocks access to host and local-network addresses over global IPv6.
+- DNS rebind protection checks local-discovery names, reverse lookups, and response metadata against the allowed network policy.
+
+## Fixes
+
+- The network stack revalidates SNI DNS bindings when a connection reconnects.
+- Guest bulk-cleanup bursts no longer stop the guest.
+- libkrun and multigrain firmware were updated.
+- Rust 1.100 toolchain checks and the port test build were repaired.
+- Release builds can fall back to an Ubuntu package mirror when the primary mirror is unavailable.
+
+## Upgrade notes
+
+Restart local sandboxes with the updated runtime to apply guest and network fixes. Updating binaries alone does not tighten permissions on existing files; follow [permission repair](/desktop/native/migrations/v0.7#repair-file-permissions). Keep the runtime and firmware from the same release bundle.

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1120" viewBox="0 0 1800 1120">
+  <defs>
+    <linearGradient id="sky" x1="0" y1=".8" x2=".92" y2=".16">
+      <stop stop-color="#321774"/><stop offset=".38" stop-color="#643de2"/><stop offset=".7" stop-color="#9a65f4"/><stop offset="1" stop-color="#ffb8ce"/>
+    </linearGradient>
+    <radialGradient id="pearl" cx=".72" cy=".48" r=".44">
+      <stop stop-color="#fffbd1"/><stop offset=".35" stop-color="#ffc39d"/><stop offset="1" stop-color="#ff97a4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="coral" x1=".26" y1=".78" x2=".89" y2=".28">
+      <stop stop-color="#5b19af"/><stop offset=".42" stop-color="#d63791"/><stop offset=".72" stop-color="#ff6666"/><stop offset="1" stop-color="#ffb38c"/>
+    </linearGradient>
+    <linearGradient id="petal" x1=".78" y1=".06" x2=".53" y2=".92">
+      <stop stop-color="#ffd1ac"/><stop offset=".14" stop-color="#ff8e9e"/><stop offset=".45" stop-color="#d7359f"/><stop offset=".8" stop-color="#7033ad"/><stop offset="1" stop-color="#38278e"/>
+    </linearGradient>
+    <linearGradient id="iris" x1=".29" y1=".85" x2=".67" y2=".31">
+      <stop stop-color="#14286d"/><stop offset=".38" stop-color="#3934b8"/><stop offset=".82" stop-color="#823fdd"/><stop offset="1" stop-color="#ca89fa"/>
+    </linearGradient>
+    <linearGradient id="ocean" x1=".24" y1=".81" x2=".84" y2=".32">
+      <stop stop-color="#18194a"/><stop offset=".38" stop-color="#272593"/><stop offset=".72" stop-color="#3c55e8"/><stop offset="1" stop-color="#6aa6ff"/>
+    </linearGradient>
+    <linearGradient id="deep" x1=".52" y1=".65" x2=".91" y2=".17">
+      <stop stop-color="#101341"/><stop offset=".58" stop-color="#222389"/><stop offset="1" stop-color="#4641c1"/>
+    </linearGradient>
+    <radialGradient id="flare" cx="0" cy=".92" r=".65">
+      <stop stop-color="#107aec"/><stop offset=".46" stop-color="#394dd8" stop-opacity=".63"/><stop offset="1" stop-color="#291790" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h1800v1120H0z"/>
+  <path fill="url(#pearl)" d="M0 0h1800v1120H0z"/>
+  <path fill="url(#coral)" d="M0 410C620 117 937 880 1423 309Q1658 30 1800 35V1120H0Z"/>
+  <path fill="url(#petal)" d="M0 662C669 360 950 854 1360 426C1512 266 1637 149 1800 160V1120H0Z"/>
+  <path fill="url(#iris)" d="M0 245C489 352 638 841 1127 677C1393 587 1533 226 1800 226V1120H0Z"/>
+  <path fill="url(#ocean)" d="M0 485C385 239 633 1092 1231 743C1483 596 1593 384 1800 312V1120H0Z"/>
+  <path fill="url(#deep)" d="M0 755C416 395 723 1192 1379 792C1569 676 1659 519 1800 465V1120H0Z"/>
+  <path fill="url(#flare)" d="M0 0h1800v1120H0z"/>
+</svg>

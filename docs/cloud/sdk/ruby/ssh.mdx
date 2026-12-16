@@ -1,0 +1,17 @@
+---
+title: "SSH"
+sidebarTitle: "SSH"
+description: "Open a native SSH session through the sandbox connection with the Ruby SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your Ruby application. Use a running sandbox. Closing a session leaves the sandbox available for another connection. See [opening a shell](/cloud/sandboxes/ssh).
+
+## Sandbox
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">ssh_exec()</span>
+
+```ruby
+sandbox.ssh_exec(command, **options) # => Hash
+```
+
+Start or connect to the sandbox, run a command over SSH, and collect its output. The active session keeps using that run; explicit stop can interrupt it. Managed settings take precedence over the supplied timeout. Ruby does not expose interactive SSH or SFTP sessions.

@@ -1,0 +1,246 @@
+---
+title: "Sandbox"
+sidebarTitle: "Sandbox"
+description: "Create a sandbox, inspect its state, or stop a running workload with the Ruby SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) before creating a sandbox. See [Lifecycle](/cloud/sandboxes/lifecycle) for storage and cleanup.
+
+## Sandbox
+
+#### <span className="msb-recv">Microsandbox::Sandbox.</span><span className="msb-hn">create()</span>
+
+```ruby
+Microsandbox::Sandbox.create(name, **options) # => Sandbox
+```
+
+Create and start a sandbox. An existing name is an error unless replacement is requested. See Networking for network, proxy, and secret options.
+
+#### <span className="msb-recv">Microsandbox::Sandbox.</span><span className="msb-hn">builder()</span>
+
+```ruby
+Microsandbox::Sandbox.builder(name) # => SandboxBuilder
+```
+
+Create a chainable sandbox builder.
+
+#### <span className="msb-recv">Microsandbox::Sandbox.</span><span className="msb-hn">start()</span>
+
+```ruby
+Microsandbox::Sandbox.start(name, detached: false) # => Sandbox
+```
+
+Start an existing sandbox.
+
+#### <span className="msb-recv">Microsandbox::Sandbox.</span><span className="msb-hn">get_running()</span>
+
+```ruby
+Microsandbox::Sandbox.get_running(name) # => Sandbox
+```
+
+Get an existing sandbox and connect to its run, starting it when stopped. A missing sandbox is an error; this never creates one. Unlike explicit start, an already-running sandbox succeeds. If the name is replaced during preparation, the operation fails instead of targeting the replacement.
+
+#### <span className="msb-recv">Microsandbox::Sandbox.</span><span className="msb-hn">get()</span>
+
+```ruby
+Microsandbox::Sandbox.get(name) # => Sandbox
+```
+
+Look up an existing sandbox without starting it or connecting to its guest. The result is the same Sandbox type returned by creation. Guest execution prepares it automatically, while inspection remains non-starting. A missing or replaced resource is an error.
+
+#### <span className="msb-recv">Microsandbox::Sandbox.</span><span className="msb-hn">list()</span>
+
+```ruby
+Microsandbox::Sandbox.list(**options) # => Hash
+```
+
+List sandboxes with optional pagination and label filtering.
+
+#### <span className="msb-recv">Microsandbox::Sandbox.</span><span className="msb-hn">remove()</span>
+
+```ruby
+Microsandbox::Sandbox.remove(name) # => nil
+```
+
+#### <span className="msb-recv">Microsandbox::Sandbox.</span><span className="msb-hn">connect_or_create()</span>
+
+```ruby
+Microsandbox::Sandbox.connect_or_create(name, **options) # => Sandbox
+```
+
+Reuse or create the sandbox with this name. The method connects when it is running, waits while it is starting, starts it when it is created, stopped, or crashed, and creates it only when the name is unused. Options apply only to a new sandbox, and concurrent callers reuse the same sandbox. Replace options are rejected because they request a different sandbox.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">name</span>
+
+```ruby
+sandbox.name # => String
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">status</span>
+
+```ruby
+sandbox.status # => Symbol
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">last_failure_message</span>
+
+```ruby
+sandbox.last_failure_message # => String | nil
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">wait_until_stopped()</span>
+
+```ruby
+sandbox.wait_until_stopped # => Hash
+```
+
+Wait for termination without a built-in timeout.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">stop()</span>
+
+```ruby
+sandbox.stop # => nil
+sandbox.stop(timeout: 30) # Existing optional bounded form
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">stop_with_timeout()</span>
+
+```ruby
+sandbox.stop_with_timeout(seconds) # => nil
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">request_stop()</span>
+
+```ruby
+sandbox.request_stop # => nil
+```
+
+Send the graceful shutdown request without waiting for termination or scheduling a force-kill. Pair with `wait_until_stopped` to observe completion.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">id</span>
+
+```ruby
+sandbox.id # => String
+```
+
+Opaque stable identity of the persisted sandbox. It remains unchanged across stop and restart and changes when a removed name is recreated. Use it for equality, logging, and correlation; do not parse it.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">wait_for_status()</span>
+
+```ruby
+sandbox.wait_for_status(status) # => nil
+```
+
+Returns completion only and never starts the sandbox. The existing resource remains usable; call `info` for a fresh observation afterward. The observed status may change after this wait completes.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">restart()</span>
+
+```ruby
+sandbox.restart(force: false, timeout: nil, detached: false) # => Sandbox
+```
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">destroy()</span>
+
+```ruby
+sandbox.destroy(force: false, timeout: nil) # => nil
+```
+
+Stop and remove this exact sandbox. Defaults to graceful shutdown with the SDK's ten-second timeout. Identity checks refuse to delete a same-name replacement.
+
+## SandboxBuilder
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">image()</span>
+
+```ruby
+builder.image(value) # => SandboxBuilder
+```
+
+OCI image reference.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">cpus()</span>
+
+```ruby
+builder.cpus(value) # => SandboxBuilder
+```
+
+Initial virtual CPU count.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">memory()</span>
+
+```ruby
+builder.memory(value) # => SandboxBuilder
+```
+
+Initial memory in MiB.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">env()</span>
+
+```ruby
+builder.env(key, value) # => SandboxBuilder
+```
+
+Environment variables with string keys and values.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">workdir()</span>
+
+```ruby
+builder.workdir(value) # => SandboxBuilder
+```
+
+Guest working directory.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">shell()</span>
+
+```ruby
+builder.shell(value) # => SandboxBuilder
+```
+
+Shell used for shell commands.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">user()</span>
+
+```ruby
+builder.user(value) # => SandboxBuilder
+```
+
+Guest user.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">ephemeral()</span>
+
+```ruby
+builder.ephemeral(value) # => SandboxBuilder
+```
+
+Remove sandbox state when its lifecycle ends.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">entrypoint()</span>
+
+```ruby
+builder.entrypoint(value) # => SandboxBuilder
+```
+
+Override the image entrypoint; creation does not execute it.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">label()</span>
+
+```ruby
+builder.label(key, value) # => SandboxBuilder
+```
+
+Add a label.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span>
+
+```ruby
+builder.create # => Sandbox
+```
+
+Create and start the configured sandbox. This consumes the builder; it cannot be reused.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">connect_or_create()</span>
+
+```ruby
+Microsandbox::Sandbox.builder(name).connect_or_create # => Sandbox
+```
+
+Create or reuse the configured sandbox, with the same behavior as `Microsandbox::Sandbox.connect_or_create`. This consumes the builder.

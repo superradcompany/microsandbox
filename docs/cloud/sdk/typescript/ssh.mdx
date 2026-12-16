@@ -1,0 +1,85 @@
+---
+title: "SSH"
+sidebarTitle: "SSH"
+description: "Open a native SSH session through the sandbox connection with the TypeScript SDK."
+---
+
+[Select Cloud](/cloud/connect#switch-to-cloud) in the environment that runs your TypeScript application. Use a running sandbox. Closing a session leaves the sandbox available for another connection. See [opening a shell](/cloud/sandboxes/ssh).
+
+## SandboxSshOps
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ssh()</span>
+
+```typescript
+ssh(): SandboxSshOps
+```
+
+Return the SSH namespace for this sandbox. The returned object exposes `openClient()` and `prepareServer()`.
+
+## SshClient
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">exec()</span>
+
+```typescript
+exec(command: string, opts?: SshExecOptions): Promise<SshOutput>
+```
+
+Run an SSH exec request and collect stdout, stderr, and the exit status.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">sftp()</span>
+
+```typescript
+sftp(): Promise<SftpClient>
+```
+
+Open an SFTP session over this SSH connection for file transfer and remote filesystem operations.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">close()</span>
+
+```typescript
+close(): Promise<void>
+```
+
+Close the native SSH client session.
+
+## SftpClient
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">read()</span>
+
+```typescript
+read(path: string): Promise<Buffer>
+```
+
+Read a remote file into memory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">write()</span>
+
+```typescript
+write(path: string, data: Buffer): Promise<void>
+```
+
+Create or truncate a remote file and write the given bytes.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">mkdir()</span>
+
+```typescript
+mkdir(path: string): Promise<void>
+```
+
+Create a remote directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">rename()</span>
+
+```typescript
+rename(oldPath: string, newPath: string): Promise<void>
+```
+
+Rename or move a remote file or directory.
+
+#### <span className="msb-recv">sftp.</span><span className="msb-hn">close()</span>
+
+```typescript
+close(): Promise<void>
+```
+
+Close the SFTP session.

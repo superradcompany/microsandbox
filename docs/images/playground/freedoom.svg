@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 112" shape-rendering="crispEdges">
+  <!-- A tabletop cabinet with a tiny sunset over the canyon. -->
+  <path fill="#e3603b" opacity=".22" d="M18 101h124v4H18zM29 105h98v2H29z"/>
+  <path fill="#32192a" d="M37 6h86v3h4v17h-3v36h4v5h4v5h4v15h-5v14h-4v3H33v-3h-4V87h-5V72h4v-5h4v-5h4V26h-3V9h4z"/>
+  <path fill="#b84332" d="M36 10h88v13H36zM39 25h82v42H39zM27 74h106v10H27zM32 87h96v12H32z"/>
+  <path fill="#ff8550" d="M36 10h88v3H36zM39 26h4v37h-4zM117 26h4v37h-4zM32 87h96v3H32z"/>
+  <path fill="#3b1d31" d="M42 12h76v9H42zM43 24h74v41H43zM60 88h40v12H60z"/>
+  <path fill="#ffae57" d="M46 14h16v2H46zM49 17h13v2H49zM98 14h16v2H98zM98 17h13v2H98z"/>
+  <path fill="#fff1be" d="M69 14h6v2h-3v3h-3zM77 14h6v5h-6zM85 14h6v5h-3v-3h-3z"/>
+  <path fill="#672135" d="M47 27h66v34H47z"/>
+  <path fill="#e55830" d="M50 31h60v27H50z"/>
+  <path fill="#ff9a44" d="M50 37h60v20H50z"/>
+  <path fill="#ffeb96" d="M76 34h8v2h2v3h2v9H72v-9h2v-3h2z"/>
+  <path fill="#bb372a" d="M50 36h8v4h7v3h8v4h14v-5h7v-5h7v-3h9v24H50z"/>
+  <path fill="#38132b" d="M50 31h5v19h4V38h3v-6h3v6h3v11h5v4h13v-4h6V36h3v-5h3v5h3v12h4V31h5v27H50z"/>
+  <path fill="#ff6d35" d="M64 41h2v6h-2zM95 41h2v6h-2zM78 50h5v3h4v2h5v3H72v-2h5v-2h3v-2h-2z"/>
+  <path fill="#fb7041" d="M36 63h88v4h4v4h4v3H28v-3h4v-4h4z"/>
+  <path fill="#ffd07b" d="M28 73h104v3H28zM30 77h3v5h-3zM65 91h4v5h-4zM89 91h4v5h-4z"/>
+  <path fill="#3b1d31" d="M43 69h16v3H43zM49 60h4v9h-4zM89 68h10v4H89zM104 66h10v4h-10zM46 56h10v8H46z"/>
+  <path fill="#fe4642" d="M47 55h8v7h-8zM90 66h8v4h-8z"/>
+  <path fill="#ffe893" d="M48 56h4v2h-4zM105 64h8v4h-8zM37 92h15v2H37zM108 92h15v2h-15z"/>
+  <path fill="#7e2535" d="M33 97h27v3H33zM100 97h27v3h-27z"/>
+</svg>

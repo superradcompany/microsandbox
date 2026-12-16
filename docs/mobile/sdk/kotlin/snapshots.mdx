@@ -1,0 +1,42 @@
+---
+title: "Snapshots"
+description: "Save a running sandbox and resume it later in Android."
+---
+
+## Suspend and resume across app lifecycle
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+
+```kotlin
+suspend fun suspend(snapshotId: String): SuspendResult
+suspend fun resume(snapshotId: String): Sandbox
+```
+
+Persist guest memory to your app's `snapshotDir` (`<filesDir>/msb-snapshots` by default) and release RAM when backgrounding, then resume later without cold-booting.
+
+<Accordion title="Example">
+
+```kotlin
+sb.suspend("primary")
+
+val resumed = Sandbox.builder("workspace")
+    .image("alpine")
+    .memory(256.MiB)
+    .resume("primary")
+```
+
+</Accordion>
+
+## Live snapshots and forking
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```kotlin
+suspend fun snapshot(group: String): SnapshotCreateResult
+fun restoreFrom(snapshot: Snapshot): RestoreBuilder
+suspend fun fork(newName: String): Sandbox
+```
+
+Capture a live checkpoint while the parent keeps running, restore with overrides (`.name(...)`, `.hostname(...)`, `.workdir(...)`, `.env(...)`, `.disableNetwork()`, `.networkPolicy(...)`), or fork in one step.
+
+Manage checkpoints with `Snapshot.list()`, `Snapshot.get(name)`, and `Snapshot.remove(name)`.
