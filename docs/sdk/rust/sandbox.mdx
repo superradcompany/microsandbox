@@ -1873,6 +1873,26 @@ Allow every secret's unchanged placeholder on `host` when it cannot be substitut
   </div>
 </div>
 
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">allow_secret_placeholders_for_hosts()</span>
+
+```rust
+fn allow_secret_placeholders_for_hosts(
+    self,
+    hosts: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Self
+```
+
+Allow every secret's unchanged placeholder on each host in `hosts` in order. Delegates to [`NetworkBuilder::allow_secret_placeholders_for_hosts()`](/sdk/rust/networking#network-allow_secret_placeholders_for_hosts). An empty iterator leaves the existing host list unchanged.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>hosts</code><span className="msb-type">impl IntoIterator&lt;Item = impl AsRef&lt;str&gt;&gt;</span></div>
+    <div className="msb-param-desc">Exact hostnames, <code>*.example.com</code> wildcards, or <code>*</code>.</div>
+  </div>
+</div>
+
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">secret_env()</span>
 
 ```rust

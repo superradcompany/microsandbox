@@ -1703,8 +1703,9 @@ fn apply_network(
     }
 
     // Sandbox-wide secret placeholder hosts. Repeated hosts stay additive.
-    for host in &net.allow_secret_placeholders_for {
-        builder = builder.network(|n| n.allow_secret_placeholders_for(host));
+    if !net.allow_secret_placeholders_for.is_empty() {
+        let hosts = &net.allow_secret_placeholders_for;
+        builder = builder.network(|n| n.allow_secret_placeholders_for_hosts(hosts));
     }
 
     // Ports nested inside network object.

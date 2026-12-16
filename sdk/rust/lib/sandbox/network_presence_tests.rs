@@ -303,6 +303,29 @@ fn fluent_policy_selection_clears_uncertainty_but_other_network_edits_do_not() {
     }
 }
 
+#[cfg(feature = "net")]
+#[test]
+fn adding_global_placeholder_hosts_does_not_certify_historical_secret_policy() {
+    let historical: SandboxConfig =
+        serde_json::from_value(explicit_entries_without_policy()).unwrap();
+    for rebuilt in [
+        SandboxBuilder::from(historical.clone())
+            .network(|network| network.allow_secret_placeholders_for("api.anthropic.com"))
+            .finish(None, None)
+            .unwrap(),
+        SandboxBuilder::from(historical.clone())
+            .network(|network| network.allow_secret_placeholders_for_hosts(["*.anthropic.com"]))
+            .finish(None, None)
+            .unwrap(),
+        SandboxBuilder::from(historical)
+            .allow_secret_placeholders_for("api.anthropic.com")
+            .finish(None, None)
+            .unwrap(),
+    ] {
+        assert!(unknown(&project(&raw(&rebuilt)).secrets));
+    }
+}
+
 #[test]
 fn historical_policy_replacement_does_not_inherit_destination_uncertainty() {
     let known: SandboxConfig = serde_json::from_value(raw(&declared())).unwrap();

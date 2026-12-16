@@ -1365,6 +1365,18 @@ impl SandboxBuilder {
         self.network(move |n| n.allow_secret_placeholders_for(host))
     }
 
+    /// Allow every secret's unchanged placeholder on each host in `hosts`.
+    ///
+    /// Delegates to the network builder, preserving order. An empty iterator
+    /// leaves the existing host list unchanged.
+    #[cfg(feature = "net")]
+    pub fn allow_secret_placeholders_for_hosts(
+        self,
+        hosts: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        self.network(move |n| n.allow_secret_placeholders_for_hosts(hosts))
+    }
+
     /// Shorthand: add a secret with env var, value, and allowed host.
     ///
     /// Placeholder is auto-generated as `$MSB_<env_var>`.
@@ -3809,24 +3821,18 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[test]
-    fn sandbox_builder_sets_global_secret_placeholder_hosts_and_presence() {
-        let builder =
-            SandboxBuilder::new("secrets").allow_secret_placeholders_for("api.anthropic.com");
+    fn sandbox_builder_sets_global_secret_placeholder_hosts() {
+        let builder = SandboxBuilder::new("secrets")
+            .allow_secret_placeholders_for("api.anthropic.com")
+            .allow_secret_placeholders_for_hosts(["*.anthropic.com"]);
 
         let network = builder.local_network_config().unwrap();
         assert_eq!(
             network.secrets.passthrough_hosts,
-            Some(vec![microsandbox_types::HostPattern::Exact(
-                "api.anthropic.com".into()
-            )])
-        );
-        assert!(
-            !builder
-                .config
-                .field_presence
-                .as_ref()
-                .expect("explicit placeholder hosts must declare secret policy")
-                .secret_policy_was_unrecorded()
+            Some(vec![
+                microsandbox_types::HostPattern::Exact("api.anthropic.com".into()),
+                microsandbox_types::HostPattern::Wildcard("*.anthropic.com".into()),
+            ])
         );
     }
 

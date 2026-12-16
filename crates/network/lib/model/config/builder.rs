@@ -425,13 +425,28 @@ impl NetworkBuilder {
     /// additive. This is the sandbox-wide default: per-secret
     /// [`SecretBuilder::allow_placeholder_for`] adds another host, while a
     /// per-secret [`SecretBuilder::violation_action`] overrides this default.
+    /// Adding hosts does not declare an explicit secret policy action.
     pub fn allow_secret_placeholders_for(mut self, host: impl AsRef<str>) -> Self {
         self.config
             .secrets
             .passthrough_hosts
             .get_or_insert_with(Vec::new)
             .push(HostPattern::parse(host.as_ref()));
-        self.secret_policy_override = true;
+        self
+    }
+
+    /// Allow every secret's unchanged placeholder on each host in `hosts`.
+    ///
+    /// Equivalent to calling [`Self::allow_secret_placeholders_for`] for each
+    /// host, preserving order. An empty iterator leaves the existing host list
+    /// unchanged.
+    pub fn allow_secret_placeholders_for_hosts(
+        mut self,
+        hosts: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        for host in hosts {
+            self = self.allow_secret_placeholders_for(host);
+        }
         self
     }
 
@@ -1347,8 +1362,7 @@ mod tests {
     fn network_builder_sets_global_secret_placeholder_hosts() {
         let cfg = NetworkBuilder::new()
             .allow_secret_placeholders_for("api.anthropic.com")
-            .allow_secret_placeholders_for("*.anthropic.com")
-            .allow_secret_placeholders_for("*")
+            .allow_secret_placeholders_for_hosts(["*.anthropic.com", "*"])
             .build()
             .unwrap();
 
@@ -1360,6 +1374,16 @@ mod tests {
                 HostPattern::Any,
             ])
         );
+    }
+
+    #[test]
+    fn network_builder_empty_secret_placeholder_host_collection_stays_absent() {
+        let cfg = NetworkBuilder::new()
+            .allow_secret_placeholders_for_hosts(std::iter::empty::<&str>())
+            .build()
+            .unwrap();
+
+        assert_eq!(cfg.secrets.passthrough_hosts, None);
     }
 
     #[test]
