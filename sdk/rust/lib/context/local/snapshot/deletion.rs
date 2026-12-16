@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(windows)]
 use cap_primitives::fs::_WindowsByHandle;
@@ -23,6 +24,13 @@ use crate::sandbox::validate_sandbox_name;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const MEMORY_CACHE_EVICT_BATCH_LIMIT: usize = 8;
+const MEMORY_CACHE_EVICT_MAX_RETRIES: usize = 3;
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -32,6 +40,12 @@ pub(crate) enum StoreCleanup {
     Finished,
     /// A source transition or capture publication still owns the stopped store.
     Deferred,
+}
+
+enum EvictBatchOutcome {
+    Abort,
+    Refresh(Vec<snapshot::Model>),
+    Evicted,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -344,12 +358,33 @@ fn filter_referenced_memory_ids(
     true
 }
 
+async fn has_home_private_memory_cache(local: &LocalContext) -> bool {
+    let Some(override_dir) = local.config().paths.cache.clone() else {
+        return true;
+    };
+    let default_dir = local.config().home().join(microsandbox_utils::CACHE_SUBDIR);
+    if override_dir == default_dir {
+        return true;
+    }
+    tokio::task::spawn_blocking(move || {
+        matches!(
+            (
+                std::fs::canonicalize(&override_dir),
+                std::fs::canonicalize(&default_dir),
+            ),
+            (Ok(left), Ok(right)) if left == right
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Best-effort eviction of cached `.ram` files that no remaining cataloged checkpoint references.
 pub(super) async fn evict_unreferenced_memory_cache(
     local: &LocalContext,
     mut candidates: BTreeSet<microsandbox_image::checkpoint::ObjectId>,
 ) {
-    if candidates.is_empty() {
+    if candidates.is_empty() || !has_home_private_memory_cache(local).await {
         return;
     }
     let cache_root = local.memory_cache_dir();
@@ -377,12 +412,23 @@ pub(super) async fn evict_unreferenced_memory_cache(
             return;
         }
     };
-    let Some((candidates, checked)) = (match tokio::task::spawn_blocking(move || {
+    let open_root = cache_root.clone();
+    let Some((mut candidates, mut checked, cache)) = (match tokio::task::spawn_blocking(move || {
         let mut checked = BTreeSet::new();
         if !filter_referenced_memory_ids(&initial_rows, &mut candidates, &mut checked) {
             return None;
         }
-        Some((candidates, checked))
+        if !open_root.join("snapshots").exists() {
+            return None;
+        }
+        let cache = match microsandbox_runtime::checkpoint::MemoryCache::open(&open_root) {
+            Ok(cache) => Arc::new(cache),
+            Err(error) => {
+                tracing::warn!(%error, "could not open memory cache for eviction");
+                return None;
+            }
+        };
+        Some((candidates, checked, cache))
     })
     .await
     {
@@ -395,36 +441,38 @@ pub(super) async fn evict_unreferenced_memory_cache(
         return;
     };
 
-    if let Err(error) = pools
-        .write()
-        .transaction_immediate(|txn| {
-            let candidates = candidates.clone();
-            let checked = checked.clone();
-            let cache_root = cache_root.clone();
-            async move {
-                let current_rows = snapshot::Entity::find()
-                    .filter(snapshot::Column::StateKind.eq("checkpoint"))
-                    .all(&txn)
-                    .await?;
-                let result = tokio::task::spawn_blocking(move || {
-                    let mut candidates = candidates;
-                    let mut checked = checked;
-                    if !filter_referenced_memory_ids(&current_rows, &mut candidates, &mut checked) {
-                        return;
+    let mut retries = 0usize;
+    while !candidates.is_empty() {
+        let batch: Vec<_> = candidates
+            .iter()
+            .take(MEMORY_CACHE_EVICT_BATCH_LIMIT)
+            .cloned()
+            .collect();
+        let outcome = match pools
+            .write()
+            .transaction_immediate(|txn| {
+                let batch = batch.clone();
+                let checked = checked.clone();
+                let cache = Arc::clone(&cache);
+                async move {
+                    let current_rows = snapshot::Entity::find()
+                        .filter(snapshot::Column::StateKind.eq("checkpoint"))
+                        .all(&txn)
+                        .await?;
+                    let mut unseen = Vec::new();
+                    for row in current_rows {
+                        if row.availability == "publishing" {
+                            return Ok::<_, MicrosandboxError>((txn, EvictBatchOutcome::Abort));
+                        }
+                        if !checked.contains(&(row.artifact_path.clone(), row.digest.clone())) {
+                            unseen.push(row);
+                        }
                     }
-                    if !cache_root.join("snapshots").exists() {
-                        return;
+                    if !unseen.is_empty() {
+                        return Ok((txn, EvictBatchOutcome::Refresh(unseen)));
                     }
-                    let cache =
-                        match microsandbox_runtime::checkpoint::MemoryCache::open(&cache_root) {
-                            Ok(cache) => cache,
-                            Err(error) => {
-                                tracing::warn!(%error, "could not open memory cache for eviction");
-                                return;
-                            }
-                        };
-                    for memory_id in candidates {
-                        if let Err(error) = cache.evict(&memory_id) {
+                    for memory_id in &batch {
+                        if let Err(error) = cache.evict(memory_id) {
                             tracing::warn!(
                                 %error,
                                 memory_id = %memory_id,
@@ -432,22 +480,59 @@ pub(super) async fn evict_unreferenced_memory_cache(
                             );
                         }
                     }
-                })
-                .await;
-                if let Err(error) = result {
-                    tracing::warn!(%error, "memory cache eviction task failed");
+                    Ok((txn, EvictBatchOutcome::Evicted))
                 }
-                Ok::<_, MicrosandboxError>((txn, ()))
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize catalog check for memory cache eviction");
+                return;
             }
-        })
-        .await
-    {
-        tracing::warn!(%error, "could not serialize catalog check for memory cache eviction");
+        };
+        match outcome {
+            EvictBatchOutcome::Abort => return,
+            EvictBatchOutcome::Evicted => {
+                for memory_id in &batch {
+                    candidates.remove(memory_id);
+                }
+            }
+            EvictBatchOutcome::Refresh(unseen) => {
+                retries += 1;
+                if retries > MEMORY_CACHE_EVICT_MAX_RETRIES {
+                    return;
+                }
+                let Some((next_candidates, next_checked)) =
+                    (match tokio::task::spawn_blocking(move || {
+                        if !filter_referenced_memory_ids(&unseen, &mut candidates, &mut checked) {
+                            return None;
+                        }
+                        Some((candidates, checked))
+                    })
+                    .await
+                    {
+                        Ok(filtered) => filtered,
+                        Err(error) => {
+                            tracing::warn!(%error, "memory cache eviction refresh task failed");
+                            return;
+                        }
+                    })
+                else {
+                    return;
+                };
+                candidates = next_candidates;
+                checked = next_checked;
+            }
+        }
     }
 }
 
 /// Evict any cached snapshot `.ram` entries left unreferenced after a pinned child exits.
 pub(crate) async fn evict_orphaned_snapshot_memory_cache(local: &LocalContext) {
+    if !has_home_private_memory_cache(local).await {
+        return;
+    }
     let snapshots_cache = local.memory_cache_dir().join("snapshots");
     let candidates = match tokio::task::spawn_blocking(move || {
         match std::fs::symlink_metadata(&snapshots_cache) {

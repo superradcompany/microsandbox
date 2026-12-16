@@ -2736,4 +2736,54 @@ mod tests {
         assert!(cache.evict(&memory_id).unwrap());
         assert!(cached_ram_files(&local).is_empty());
     }
+
+    #[tokio::test]
+    async fn removing_checkpoint_in_shared_cache_dir_preserves_other_homes_cached_memory() {
+        let shared_cache = tempfile::tempdir().unwrap();
+        let home_a = tempfile::tempdir().unwrap();
+        let home_b = tempfile::tempdir().unwrap();
+        let local_a = crate::test_support::local_backend_builder(home_a.path())
+            .cache_dir(shared_cache.path())
+            .build()
+            .unwrap();
+        let local_b = crate::test_support::local_backend_builder(home_b.path())
+            .cache_dir(shared_cache.path())
+            .build()
+            .unwrap();
+
+        let descriptor_a = manifest(931, None);
+        let artifact_a = install(&local_a, "shared-a", "base", &descriptor_a).await;
+        install_cached_checkpoint_memory(&local_a, &artifact_a, 0x33);
+        index_upsert(
+            &local_a,
+            &artifact_a,
+            &descriptor_a.digest().unwrap(),
+            &descriptor_a,
+        )
+        .await
+        .unwrap();
+
+        let descriptor_b = manifest(932, None);
+        let artifact_b = install(&local_b, "shared-b", "base", &descriptor_b).await;
+        install_cached_checkpoint_memory(&local_b, &artifact_b, 0x44);
+        index_upsert(
+            &local_b,
+            &artifact_b,
+            &descriptor_b.digest().unwrap(),
+            &descriptor_b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_ram_files(&local_a).len(), 2);
+
+        remove_snapshot(&local_a, artifact_a.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        super::super::deletion::evict_orphaned_snapshot_memory_cache(&local_a).await;
+        assert_eq!(
+            cached_ram_files(&local_b).len(),
+            2,
+            "automatic eviction must not delete entries from an external shared cache_dir"
+        );
+    }
 }
