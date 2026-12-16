@@ -43,6 +43,8 @@ pub(crate) struct RestoreResources {
     pub nested_virt: Option<bool>,
     /// Captured agent advertisement; its policy remains authoritative on memory restore.
     pub agent_ready: Option<Ready>,
+    /// Protocol generation spoken by the captured guest agent.
+    pub agent_protocol_generation: Option<u8>,
     /// Guest restore-hostname protocol version advertised at original boot.
     pub restore_hostname_version: Option<u8>,
 }
@@ -62,6 +64,7 @@ impl RestoreResources {
         }
         self.portable_defaults_applied = false;
         self.agent_ready = None;
+        self.agent_protocol_generation = None;
         self.restore_hostname_version = None;
         self.nested_virt = None;
     }
@@ -88,7 +91,13 @@ impl RestoreResources {
                 MicrosandboxError::SnapshotIntegrity(format!("invalid captured Ready: {error}"))
             })?;
 
+        let protocol_generation = agent
+            .binding
+            .get("protocol_generation")
+            .and_then(|value| value.parse::<u8>().ok());
+
         self.agent_ready = Some(ready.public);
+        self.agent_protocol_generation = protocol_generation;
         self.restore_hostname_version = ready.restore_hostname_version;
         Ok(())
     }
@@ -148,7 +157,9 @@ impl RestoreResources {
         }
         if self.agent_ready.is_some()
             && requested.spec.runtime.hostname.is_some()
-            && self.restore_hostname_version != Some(1)
+            && (self.agent_protocol_generation.is_none_or(|generation| {
+                generation < microsandbox_protocol::message::RESTORE_HOSTNAME_PROTOCOL_VERSION
+            }) || self.restore_hostname_version != Some(1))
         {
             return Err(crate::MicrosandboxError::InvalidConfig(
                 "restored guest cannot replace its hostname before thaw; recreate the full snapshot with an updated agent or restore without a hostname".into(),

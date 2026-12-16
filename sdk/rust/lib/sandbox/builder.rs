@@ -2677,11 +2677,20 @@ impl SandboxBuilder {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network dns: {err}"))
             })?;
             if let Some(limiter) = &sandbox.spec.network.rate_limiter {
-                limiter.validate().map_err(|err| {
-                    crate::MicrosandboxError::InvalidConfig(format!(
-                        "invalid network rate_limiter: {err}"
-                    ))
-                })?;
+                if let Some(egress) = &limiter.egress {
+                    egress.validate().map_err(|err| {
+                        crate::MicrosandboxError::InvalidConfig(format!(
+                            "invalid network rate_limiter: {err}"
+                        ))
+                    })?;
+                }
+                if let Some(ingress) = &limiter.ingress {
+                    ingress.validate().map_err(|err| {
+                        crate::MicrosandboxError::InvalidConfig(format!(
+                            "invalid network rate_limiter: {err}"
+                        ))
+                    })?;
+                }
             }
         }
 

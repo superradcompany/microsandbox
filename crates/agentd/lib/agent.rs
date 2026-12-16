@@ -2952,11 +2952,17 @@ async fn handle_message_with_charge(
                 return Ok(());
             };
             if let Some(hostname) = request.hostname.as_deref() {
-                let invalid = if request.mode == WorkloadThawMode::Continue {
-                    Some("hostname replacement requires a restore thaw".to_string())
-                } else {
-                    validate_restore_hostname(hostname).err()
-                };
+                let invalid =
+                    if msg.v < microsandbox_protocol::message::RESTORE_HOSTNAME_PROTOCOL_VERSION {
+                        Some(format!(
+                            "restore hostname requires protocol generation {}",
+                            microsandbox_protocol::message::RESTORE_HOSTNAME_PROTOCOL_VERSION
+                        ))
+                    } else if request.mode == WorkloadThawMode::Continue {
+                        Some("hostname replacement requires a restore thaw".to_string())
+                    } else {
+                        validate_restore_hostname(hostname).err()
+                    };
                 if let Some(reason) = invalid {
                     encode_workload_error(
                         &msg,
