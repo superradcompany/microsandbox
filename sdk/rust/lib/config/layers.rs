@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 use super::{
     GlobalConfig, GlobalConfigPatch, OciSandboxDefaultsPatch, PatchesConfig, PathsConfigPatch,
     persistence::ManagedConfig,
-    registry::{RegistryMirror, RegistrySettingsPatch},
+    registry::{MirrorLocation, RegistryMirror, RegistrySettingsPatch},
 };
 use crate::context::{ContextKind, ContextSelectionSource};
 use crate::host_file::HostFilePolicy;
@@ -467,15 +467,39 @@ impl BackendConfig {
     }
 
     /// Resolve the mirrors configured for `hostname`, each with its own host's auth policy.
+    ///
+    /// A managed mirror list replaces the user's list for the registry even when the two
+    /// name Docker Hub differently, and a managed TLS requirement on a mirror's host
+    /// overrides an `http://` mirror location.
     pub(crate) fn registry_mirrors(
         &self,
         hostname: &str,
     ) -> MicrosandboxResult<Vec<RegistryMirror>> {
         let config = self.resolved_config();
-        let locations = config.registry_mirror_locations(hostname)?;
+
+        // The merged map keeps both spellings of Docker Hub as separate keys, so the
+        // managed list is looked up first rather than trusting key-level replacement.
+        let managed_locations = match self.managed.registries.get_mirrors() {
+            Some(mirrors) => MirrorLocation::lookup(mirrors, hostname)?,
+            None => None,
+        };
+        let locations = match managed_locations {
+            Some(locations) => locations,
+            None => config.registry_mirror_locations(hostname)?,
+        };
         let mut mirrors = Vec::with_capacity(locations.len());
 
         for location in locations {
+            let requires_tls =
+                RegistrySettingsPatch::managed_requires_tls(&self.managed, &location.registry);
+            if location.insecure && requires_tls {
+                tracing::warn!(
+                    registry = hostname,
+                    mirror = %location.registry,
+                    "managed config requires TLS for this registry mirror; ignoring its http scheme"
+                );
+            }
+
             let auth = self
                 .registry_layers(&location.registry)
                 .build()
@@ -487,7 +511,7 @@ impl BackendConfig {
                 registry: location.registry,
                 repository_prefix: location.repository_prefix,
                 auth,
-                insecure: location.insecure,
+                insecure: location.insecure && !requires_tls,
             });
         }
 

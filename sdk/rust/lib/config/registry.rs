@@ -228,23 +228,9 @@ impl GlobalConfig {
         &self,
         hostname: &str,
     ) -> MicrosandboxResult<Vec<MirrorLocation>> {
-        let aliases: &[&str] = if DOCKER_HUB_ALIASES.contains(&hostname) {
-            &DOCKER_HUB_ALIASES
-        } else {
-            &[hostname]
-        };
+        let locations = MirrorLocation::lookup(&self.registries.mirrors, hostname)?;
 
-        let configured = aliases
-            .iter()
-            .find_map(|alias| self.registries.mirrors.get(*alias));
-        let Some(configured) = configured else {
-            return Ok(Vec::new());
-        };
-
-        configured
-            .iter()
-            .map(|location| MirrorLocation::parse(hostname, location))
-            .collect()
+        Ok(locations.unwrap_or_default())
     }
 
     /// Resolve registry authentication for a given hostname.
@@ -301,6 +287,33 @@ impl GlobalConfig {
 }
 
 impl MirrorLocation {
+    /// Parse the mirrors `mirrors` lists for a registry hostname.
+    ///
+    /// Docker Hub is matched under any of its usual names. Returns `None` when `mirrors`
+    /// says nothing about the registry, which differs from an explicitly empty list.
+    pub(crate) fn lookup(
+        mirrors: &HashMap<String, Vec<String>>,
+        hostname: &str,
+    ) -> MicrosandboxResult<Option<Vec<Self>>> {
+        let aliases: &[&str] = if DOCKER_HUB_ALIASES.contains(&hostname) {
+            &DOCKER_HUB_ALIASES
+        } else {
+            &[hostname]
+        };
+
+        let configured = aliases.iter().find_map(|alias| mirrors.get(*alias));
+        let Some(configured) = configured else {
+            return Ok(None);
+        };
+
+        let mut locations = Vec::with_capacity(configured.len());
+        for location in configured {
+            locations.push(Self::parse(hostname, location)?);
+        }
+
+        Ok(Some(locations))
+    }
+
     /// Split `[scheme://]host[:port][/path]` into a host, repository prefix, and protocol.
     fn parse(upstream: &str, location: &str) -> MicrosandboxResult<Self> {
         let invalid = |reason: &str| {
@@ -532,6 +545,16 @@ impl RegistrySettingsPatch {
             patch.insecure_mut(insecure);
         }
         patch
+    }
+
+    /// Whether managed config explicitly requires TLS for `hostname`.
+    pub(crate) fn managed_requires_tls(global: &GlobalConfigPatch, hostname: &str) -> bool {
+        let host = global
+            .registries
+            .get_hosts()
+            .and_then(|hosts| hosts.get(hostname));
+
+        host.and_then(|host| host.insecure) == Some(false)
     }
 
     /// Explicit managed auth, including null, suppresses ambient and per-call credentials.
@@ -1631,6 +1654,57 @@ mod tests {
 
         assert!(unaffected.is_empty());
         assert!(matches!(error, MicrosandboxError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn managed_mirrors_replace_user_mirrors_across_docker_hub_aliases() {
+        let user = r#"{"registries":{"mirrors":{"docker.io":["https://user-mirror.example"]}}}"#;
+        let replaced = BackendConfig::new(
+            serde_json::from_str(user).unwrap(),
+            serde_json::from_str(
+                r#"{"registries":{"mirrors":{
+                "registry-1.docker.io":["https://corp-mirror.example/hub"]
+            }}}"#,
+            )
+            .unwrap(),
+        );
+        let cleared = BackendConfig::new(
+            serde_json::from_str(user).unwrap(),
+            serde_json::from_str(r#"{"registries":{"mirrors":{"index.docker.io":[]}}}"#).unwrap(),
+        );
+
+        let replaced_mirrors = replaced.registry_mirrors("docker.io").unwrap();
+        let cleared_mirrors = cleared.registry_mirrors("docker.io").unwrap();
+
+        assert_eq!(replaced_mirrors.len(), 1);
+        assert_eq!(replaced_mirrors[0].registry, "corp-mirror.example");
+        assert_eq!(replaced_mirrors[0].repository_prefix, "hub");
+        assert!(cleared_mirrors.is_empty());
+    }
+
+    #[test]
+    fn managed_tls_requirement_overrides_an_http_mirror_location() {
+        let user = r#"{"registries":{"mirrors":{
+            "docker.io":["http://harbor.example/hub", "http://other.example"]
+        }}}"#;
+        let managed = r#"{"registries":{"hosts":{"harbor.example":{"insecure":false}}}}"#;
+        let layers = BackendConfig::new(
+            serde_json::from_str(user).unwrap(),
+            serde_json::from_str(managed).unwrap(),
+        );
+
+        let mirrors = layers.registry_mirrors("docker.io").unwrap();
+        let config = RegistryConfig {
+            auth: RegistryAuth::Anonymous,
+            ca_certs: Vec::new(),
+            insecure_registries: Vec::new(),
+            mirrors: Vec::new(),
+        }
+        .with_mirrors(mirrors);
+
+        assert!(!config.mirrors[0].insecure);
+        assert!(config.mirrors[1].insecure);
+        assert_eq!(config.insecure_registries, ["other.example"]);
     }
 
     #[tokio::test]

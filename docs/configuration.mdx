@@ -535,7 +535,7 @@ Each mirror is `[scheme://]host[:port][/path]`. The path is prepended to the ima
 
 A mirror host uses its own [`registries.hosts`](#registries-hosts) entry and the same [credential lookup](#auth-resolution-order) as any other registry. Credentials passed for a single pull apply only to the registry named by the image. `registries.ca_certs` applies to mirrors too.
 
-Docker Hub mirrors may be keyed as `docker.io`, `index.docker.io`, or `registry-1.docker.io`. A managed list replaces the user list for the same registry and leaves other registries' mirrors in place.
+Docker Hub mirrors may be keyed as `docker.io`, `index.docker.io`, or `registry-1.docker.io`. A managed list replaces the user list for the same registry, including when the two use different Docker Hub names and when the managed list is empty, and leaves other registries' mirrors in place. A managed `insecure: false` on a mirror's host takes precedence over an `http://` mirror location, so that mirror is reached over HTTPS.
 
 ### Auth resolution order
 

@@ -65,6 +65,11 @@ impl Layer {
         self.tar_path.clone()
     }
 
+    /// Whether bytes from an earlier, unfinished download would be resumed.
+    pub(crate) fn has_partial_download(&self) -> bool {
+        std::fs::metadata(&self.part_path).is_ok_and(|metadata| metadata.len() > 0)
+    }
+
     /// Download the layer blob to the cache.
     ///
     /// Uses cross-process `flock()` to prevent races. Supports resumption

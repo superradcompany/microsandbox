@@ -2092,7 +2092,12 @@ async fn download_layer_from_sources(
             .store_auth_if_needed(source.reference.resolve_registry(), &source.auth)
             .await;
 
-        let downloaded = layer
+        // A resumed download appends to bytes another source may have written. Those
+        // bytes are unverified until the whole blob is hashed, so a digest mismatch after
+        // a resume says nothing about this source: the failed attempt discards the
+        // partial file, and the source is asked again from the first byte.
+        let resumed = !force && layer.has_partial_download();
+        let mut downloaded = layer
             .download(
                 client,
                 &source.reference,
@@ -2103,6 +2108,19 @@ async fn download_layer_from_sources(
                 source.retry,
             )
             .await;
+        if resumed && matches!(downloaded, Err(ImageError::DigestMismatch { .. })) {
+            downloaded = layer
+                .download(
+                    client,
+                    &source.reference,
+                    expected_size,
+                    force,
+                    progress,
+                    layer_index,
+                    source.retry,
+                )
+                .await;
+        }
 
         match downloaded {
             Ok(()) => return Ok(()),
@@ -2467,14 +2485,38 @@ mod tests {
                         let path = request.split_whitespace().nth(1).unwrap_or("").to_owned();
                         recorded.lock().unwrap().push(path.clone());
 
+                        // `Range: bytes=N-` resumes a blob, as real registries allow.
+                        let range_start = request.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if !name.eq_ignore_ascii_case("range") {
+                                return None;
+                            }
+                            let start = value.trim().strip_prefix("bytes=")?.split('-').next()?;
+                            start.parse::<usize>().ok()
+                        });
+
                         let route = routes.iter().find(|(route, _, _)| *route == path);
-                        let (status, content_type, body) = match route {
-                            Some((_, content_type, body)) => ("200 OK", *content_type, &body[..]),
-                            None if path == "/v2/" => ("200 OK", "application/json", &b"{}"[..]),
-                            None => (missing_status, "text/plain", &b""[..]),
+                        let (status, content_type, body, content_range) = match route {
+                            Some((_, content_type, body)) => match range_start {
+                                Some(start) if start < body.len() => (
+                                    "206 Partial Content",
+                                    *content_type,
+                                    &body[start..],
+                                    format!(
+                                        "content-range: bytes {start}-{}/{}\r\n",
+                                        body.len() - 1,
+                                        body.len()
+                                    ),
+                                ),
+                                _ => ("200 OK", *content_type, &body[..], String::new()),
+                            },
+                            None if path == "/v2/" => {
+                                ("200 OK", "application/json", &b"{}"[..], String::new())
+                            }
+                            None => (missing_status, "text/plain", &b""[..], String::new()),
                         };
                         let head = format!(
-                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n\
+                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n{content_range}\
                              content-length: {}\r\nconnection: close\r\n\r\n",
                             body.len()
                         );
@@ -2709,6 +2751,47 @@ mod tests {
 
         assert!(mirror.requested(&format!("/v2/hub/library/app/blobs/{digest}")));
         assert_eq!(std::fs::read(layer.tar_path_ref()).unwrap(), blob);
+    }
+
+    #[tokio::test]
+    async fn layer_download_restarts_when_another_source_left_corrupt_partial_bytes() {
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let blob = b"genuine layer bytes served in full".to_vec();
+        let digest = sha256_digest(&blob);
+        let mirror = FakeRegistry::start(Vec::new()).await;
+        let upstream = FakeRegistry::start(vec![(
+            format!("/v2/library/app/blobs/{digest}"),
+            "application/octet-stream",
+            blob.clone(),
+        )])
+        .await;
+        let registry = mirrored_registry(cache.clone(), &upstream, &mirror);
+        let reference: oci_client::Reference = format!("{}/library/app:1", upstream.address)
+            .parse()
+            .unwrap();
+        let sources = registry.pull_sources(&reference);
+        let layer = Layer::new(parse_digest(&digest), &cache);
+        // What a source leaves behind when it sends wrong bytes and then disconnects.
+        std::fs::write(cache.part_path(&parse_digest(&digest)), b"corrupt prefix").unwrap();
+
+        download_layer_from_sources(
+            &layer,
+            &registry.client,
+            &sources,
+            Some(blob.len() as u64),
+            false,
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(layer.tar_path_ref()).unwrap(), blob);
+        assert_eq!(
+            upstream.request_count(&format!("/v2/library/app/blobs/{digest}")),
+            2
+        );
     }
 
     #[test]
