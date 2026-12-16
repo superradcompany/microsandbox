@@ -35,9 +35,44 @@
 
 .msb-catalog-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 1.2rem;
+  gap: .75rem 1rem;
   color: var(--example-muted);
+}
+.msb-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+}
+.msb-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 2.1rem;
+  padding: 0 .72rem;
+  border-radius: 999px;
+  border: 1px solid var(--example-border);
+  background: transparent;
+  color: var(--example-muted);
+  font: 500 .8rem/1 inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.msb-filter-chip:hover {
+  color: inherit;
+  border-color: color-mix(in srgb, var(--example-accent) 45%, var(--example-border));
+}
+.msb-filter-chip[aria-pressed="true"] {
+  color: var(--example-accent);
+  border-color: color-mix(in srgb, var(--example-accent) 50%, transparent);
+  background: color-mix(in srgb, var(--example-accent) 10%, transparent);
+  font-weight: 600;
+}
+.msb-filter-chip:focus-visible {
+  outline: 2px solid #9256db;
+  outline-offset: 2px;
 }
 .msb-catalog-bar label {
   display: flex;
@@ -48,7 +83,7 @@
   font-size: .875rem;
 }
 .msb-catalog-bar label:has(input[type=search]) {
-  flex: 1;
+  flex: 1 1 15rem;
   min-width: 0;
   padding: 0 .75rem;
   border: 1px solid var(--example-border);

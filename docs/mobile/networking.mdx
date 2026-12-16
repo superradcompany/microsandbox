@@ -1,0 +1,97 @@
+---
+title: Networking
+description: Control which destinations a sandbox can reach from an iOS or Android app.
+---
+
+Use a network policy to limit sandbox traffic to the hosts your app needs. By default, the SDK allows outbound connections to public destinations. The Swift and Kotlin SDKs enforce the policy in the native app, outside the Linux guest. Flutter uses the same native integration on iOS and Android. Android apps need `android.permission.INTERNET` for outbound access.
+
+These examples use the preview mobile SDK and its matching WebView runtime bundle. See [SDK setup](/mobile/sdk-setup) for app integration.
+
+## Allow one host
+
+This sandbox allows outbound TCP on port 443 to `api.github.com`. Other outbound destinations are denied.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let githubOnly = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.tcp().port(443).allowDomain("api.github.com") }
+
+let sandbox = try await Sandbox.builder("api-client")
+    .image("alpine")
+    .network { $0.policy(githubOnly) }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.NetworkPolicy
+import dev.microsandbox.Sandbox
+
+val githubOnly = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { tcp().port(443).allowDomain("api.github.com") }
+
+val sandbox = Sandbox.builder("api-client")
+    .image("alpine")
+    .network { policy(githubOnly) }
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final githubOnly = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress((rule) => rule.tcp().port(443).allowDomain('api.github.com'));
+
+final sandbox = await Sandbox.builder('api-client')
+    .image('alpine')
+    .network((network) => network.policy(githubOnly))
+    .create();
+```
+</CodeGroup>
+
+From a shell in the sandbox, try both destinations. The first request should succeed and the second should fail.
+
+```bash
+wget -T 10 -O /dev/null https://api.github.com/
+wget -T 10 -O /dev/null https://example.org/
+```
+
+## Run offline
+
+Call `disableNetwork()` on the sandbox builder before creating it. Guest applications can still use loopback to talk to services inside the same guest.
+
+## Connect the app to a guest server
+
+Publish a TCP port so your app can reach a server running inside the guest. If your server listens on the guest network interface at port 8080, add this to the sandbox builder before creating it.
+
+<CodeGroup>
+```swift Swift
+builder.port(18080, 8080)
+```
+
+```kotlin Kotlin
+builder.port(18080, 8080)
+```
+
+```dart Dart
+builder.network((network) => network.port(18080, 8080));
+```
+</CodeGroup>
+
+Connect to `127.0.0.1:18080` from the device. The default listener binds to the device's loopback interface. The guest service must listen on the guest network interface or on all guest interfaces.
+
+## Configure DNS or an outbound proxy
+
+The Swift and Kotlin network builders can set custom DNS resolvers with `dns()` and an HTTP CONNECT, SOCKS4, or SOCKS5 upstream with `proxy()`. The same builders expose `rateLimiter()` for traffic limits and `tls()` for HTTPS inspection settings. Flutter's Dart builder exposes network policy, TCP ports, secrets, and host CA trust.
+
+<Accordion title="Networking in a custom WebView">
+
+The [standalone WebView sample](/mobile/bridge#network) uses a basic bridge for outbound TCP and DNS. Your native app controls the destinations it accepts. Use the SDK-managed runtime for sandbox network policies and [secret substitution](/mobile/secrets).
+
+</Accordion>
+
+Builder reference for [Swift](/mobile/sdk/swift/networking), [Kotlin](/mobile/sdk/kotlin/networking), and [Dart](/mobile/sdk/dart/networking). See [Networking across platforms](/getting-started/networking) to compare environments.

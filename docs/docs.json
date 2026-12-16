@@ -20,15 +20,16 @@
   "navbar": {
     "links": [
       {
-        "label": "Dashboard",
-        "href": "https://dashboard.microsandbox.dev"
-      },
-      {
         "label": "GitHub",
         "icon": "github",
         "href": "https://github.com/superradcompany/microsandbox"
       }
-    ]
+    ],
+    "primary": {
+      "type": "button",
+      "label": "Dashboard",
+      "href": "https://dashboard.microsandbox.dev"
+    }
   },
   "interaction": {
     "drilldown": false
@@ -42,6 +43,13 @@
             "group": "Get started",
             "pages": [
               "getting-started/introduction"
+            ]
+          },
+          {
+            "group": "Concepts",
+            "pages": [
+              "getting-started/networking",
+              "getting-started/secrets"
             ]
           }
         ]
@@ -58,10 +66,10 @@
                 "group": "Native VM",
                 "pages": [
                   "desktop/native/quickstart",
+                  "desktop/native/getting-started/quickstart",
                   "desktop/native/commands",
                   "desktop/native/files",
                   "desktop/native/snapshots",
-                  "desktop/native/getting-started/quickstart",
                   "desktop/native/getting-started/agents"
                 ]
               },
@@ -121,7 +129,7 @@
                     "pages": [
                       {
                         "group": "TypeScript",
-                        "icon": "js",
+                        "icon": "/images/icons/typescript.svg",
                         "expanded": false,
                         "pages": [
                           "desktop/native/sdk/typescript/sandbox",
@@ -215,7 +223,7 @@
                       },
                       {
                         "group": "Swift",
-                        "icon": "apple",
+                        "icon": "/images/icons/swift.svg",
                         "expanded": false,
                         "pages": [
                           "desktop/native/sdk/swift/sandbox",
@@ -228,7 +236,7 @@
                       },
                       {
                         "group": "Kotlin",
-                        "icon": "android",
+                        "icon": "/images/icons/kotlin.svg",
                         "expanded": false,
                         "pages": [
                           "desktop/native/sdk/kotlin/sandbox",
@@ -241,7 +249,7 @@
                       },
                       {
                         "group": "Dart",
-                        "icon": "mobile-screen",
+                        "icon": "/images/icons/dart.svg",
                         "expanded": false,
                         "pages": [
                           "desktop/native/sdk/dart/sandbox",
@@ -305,117 +313,6 @@
                     "expanded": false
                   }
                 ]
-              },
-              {
-                "group": "Updates",
-                "pages": [
-                  {
-                    "group": "Release notes",
-                    "expanded": false,
-                    "pages": [
-                      "desktop/native/changelog/v0.8.0",
-                      {
-                        "group": "v0.7",
-                        "expanded": false,
-                        "pages": [
-                          "desktop/native/changelog/v0.7.16",
-                          "desktop/native/changelog/v0.7.15",
-                          "desktop/native/changelog/v0.7.14",
-                          "desktop/native/changelog/v0.7.13",
-                          "desktop/native/changelog/v0.7.12",
-                          "desktop/native/changelog/v0.7.11",
-                          "desktop/native/changelog/v0.7.10",
-                          "desktop/native/changelog/v0.7.9",
-                          "desktop/native/changelog/v0.7.8",
-                          "desktop/native/changelog/v0.7.7",
-                          "desktop/native/changelog/v0.7.6",
-                          "desktop/native/changelog/v0.7.5",
-                          "desktop/native/changelog/v0.7.4",
-                          "desktop/native/changelog/v0.7.3",
-                          "desktop/native/changelog/v0.7.2",
-                          "desktop/native/changelog/v0.7.1",
-                          "desktop/native/changelog/v0.7.0"
-                        ]
-                      },
-                      {
-                        "group": "Past updates",
-                        "pages": [
-                          {
-                            "group": "September 2026",
-                            "expanded": false,
-                            "pages": [
-                              "desktop/native/changelog/2026-09-25",
-                              "desktop/native/changelog/2026-09-11",
-                              "desktop/native/changelog/2026-09-04"
-                            ]
-                          },
-                          {
-                            "group": "August 2026",
-                            "expanded": false,
-                            "pages": [
-                              "desktop/native/changelog/2026-08-28",
-                              "desktop/native/changelog/2026-08-26",
-                              "desktop/native/changelog/2026-08-21",
-                              "desktop/native/changelog/2026-08-14",
-                              "desktop/native/changelog/2026-08-07"
-                            ]
-                          },
-                          {
-                            "group": "July 2026",
-                            "expanded": false,
-                            "pages": [
-                              "desktop/native/changelog/2026-07-31",
-                              "desktop/native/changelog/2026-07-24",
-                              "desktop/native/changelog/2026-07-17",
-                              "desktop/native/changelog/2026-07-10",
-                              "desktop/native/changelog/2026-07-05"
-                            ]
-                          },
-                          {
-                            "group": "June 2026",
-                            "expanded": false,
-                            "pages": [
-                              "desktop/native/changelog/2026-06-26",
-                              "desktop/native/changelog/2026-06-19",
-                              "desktop/native/changelog/2026-06-12",
-                              "desktop/native/changelog/2026-06-05"
-                            ]
-                          },
-                          {
-                            "group": "May 2026",
-                            "expanded": false,
-                            "pages": [
-                              "desktop/native/changelog/2026-05-29",
-                              "desktop/native/changelog/2026-05-22",
-                              "desktop/native/changelog/2026-05-15",
-                              "desktop/native/changelog/2026-05-01"
-                            ]
-                          },
-                          {
-                            "group": "April 2026",
-                            "expanded": false,
-                            "pages": [
-                              "desktop/native/changelog/2026-04-24",
-                              "desktop/native/changelog/2026-04-17",
-                              "desktop/native/changelog/2026-04-10",
-                              "desktop/native/changelog/2026-04-03"
-                            ]
-                          }
-                        ],
-                        "expanded": false
-                      }
-                    ]
-                  },
-                  {
-                    "group": "Migration guides",
-                    "expanded": false,
-                    "pages": [
-                      "desktop/native/migrations/overview",
-                      "desktop/native/migrations/v0.8",
-                      "desktop/native/migrations/v0.7"
-                    ]
-                  }
-                ]
               }
             ]
           },
@@ -428,10 +325,10 @@
                 "group": "Wasm VM",
                 "pages": [
                   "desktop/wasm/quickstart",
+                  "desktop/wasm/getting-started/quickstart",
                   "desktop/wasm/commands",
                   "desktop/wasm/files",
                   "desktop/wasm/snapshots",
-                  "desktop/wasm/getting-started/quickstart",
                   "desktop/wasm/getting-started/agents"
                 ]
               },
@@ -489,7 +386,7 @@
                     "pages": [
                       {
                         "group": "TypeScript",
-                        "icon": "js",
+                        "icon": "/images/icons/typescript.svg",
                         "expanded": false,
                         "pages": [
                           "desktop/wasm/sdk/typescript/sandbox",
@@ -583,7 +480,7 @@
                       },
                       {
                         "group": "Swift",
-                        "icon": "apple",
+                        "icon": "/images/icons/swift.svg",
                         "expanded": false,
                         "pages": [
                           "desktop/wasm/sdk/swift/sandbox",
@@ -596,7 +493,7 @@
                       },
                       {
                         "group": "Kotlin",
-                        "icon": "android",
+                        "icon": "/images/icons/kotlin.svg",
                         "expanded": false,
                         "pages": [
                           "desktop/wasm/sdk/kotlin/sandbox",
@@ -609,7 +506,7 @@
                       },
                       {
                         "group": "Dart",
-                        "icon": "mobile-screen",
+                        "icon": "/images/icons/dart.svg",
                         "expanded": false,
                         "pages": [
                           "desktop/wasm/sdk/dart/sandbox",
@@ -641,26 +538,28 @@
               {
                 "group": "Manage your VM",
                 "pages": [
-                  "desktop/wasm/sandboxes/vm-backends",
                   {
-                    "group": "Operations",
+                    "group": "Runtime",
                     "pages": [
-                      "desktop/wasm/security/network",
-                      "desktop/wasm/security/secrets",
+                      "desktop/wasm/sandboxes/vm-backends",
                       "desktop/wasm/operations/configuration",
                       "desktop/wasm/observability/msb-metrics",
                       "desktop/wasm/sandboxes/optimization"
-                    ],
-                    "expanded": false
+                    ]
                   },
-                  "desktop/wasm/troubleshooting"
-                ]
-              },
-              {
-                "group": "Updates",
-                "pages": [
-                  "desktop/wasm/migrations/overview",
-                  "desktop/wasm/changelog/preview"
+                  {
+                    "group": "Security",
+                    "pages": [
+                      "desktop/wasm/security/network",
+                      "desktop/wasm/security/secrets"
+                    ]
+                  },
+                  {
+                    "group": "Troubleshooting",
+                    "pages": [
+                      "desktop/wasm/troubleshooting"
+                    ]
+                  }
                 ]
               }
             ]
@@ -673,25 +572,34 @@
           {
             "group": "Get started",
             "pages": [
-              "mobile/quickstart",
-              "mobile/sdk-setup",
-              "mobile/ios",
-              "mobile/android"
+              "mobile/sdk-setup"
             ]
           },
           {
-            "group": "App integration",
+            "group": "Guides",
             "pages": [
+              "mobile/lifecycle",
               "mobile/commands",
               "mobile/files",
               "mobile/snapshots",
+              "mobile/networking",
+              "mobile/secrets",
+              "mobile/logs-and-metrics"
+            ]
+          },
+          {
+            "group": "Custom WebViews",
+            "pages": [
+              "mobile/quickstart",
+              "mobile/ios",
+              "mobile/android",
+              "mobile/configuration",
               "mobile/bridge"
             ]
           },
           {
             "group": "Reference",
             "pages": [
-              "mobile/configuration",
               {
                 "group": "SDKs",
                 "pages": [
@@ -702,11 +610,11 @@
                       "mobile/sdk/typescript/execution",
                       "mobile/sdk/typescript/filesystem"
                     ],
-                    "icon": "js"
+                    "icon": "/images/icons/typescript.svg"
                   },
                   {
                     "group": "Swift",
-                    "icon": "apple",
+                    "icon": "/images/icons/swift.svg",
                     "expanded": false,
                     "pages": [
                       "mobile/sdk/swift/sandbox",
@@ -719,7 +627,7 @@
                   },
                   {
                     "group": "Kotlin",
-                    "icon": "android",
+                    "icon": "/images/icons/kotlin.svg",
                     "expanded": false,
                     "pages": [
                       "mobile/sdk/kotlin/sandbox",
@@ -732,7 +640,7 @@
                   },
                   {
                     "group": "Dart",
-                    "icon": "mobile-screen",
+                    "icon": "/images/icons/dart.svg",
                     "expanded": false,
                     "pages": [
                       "mobile/sdk/dart/sandbox",
@@ -752,13 +660,6 @@
             "group": "Help",
             "pages": [
               "mobile/troubleshooting"
-            ]
-          },
-          {
-            "group": "Updates",
-            "pages": [
-              "mobile/migrations/overview",
-              "mobile/changelog/preview"
             ]
           }
         ]
@@ -800,11 +701,11 @@
                       "web/sdk/typescript/networking",
                       "web/sdk/typescript/frameworks"
                     ],
-                    "icon": "js"
+                    "icon": "/images/icons/typescript.svg"
                   },
                   {
                     "group": "Dart",
-                    "icon": "mobile-screen",
+                    "icon": "/images/icons/dart.svg",
                     "expanded": false,
                     "pages": [
                       "web/sdk/dart/sandbox",
@@ -824,13 +725,6 @@
             "group": "Help",
             "pages": [
               "web/troubleshooting"
-            ]
-          },
-          {
-            "group": "Updates",
-            "pages": [
-              "web/migrations/overview",
-              "web/changelog/preview"
             ]
           }
         ]
@@ -897,7 +791,7 @@
                 "pages": [
                   {
                     "group": "TypeScript",
-                    "icon": "js",
+                    "icon": "/images/icons/typescript.svg",
                     "expanded": false,
                     "pages": [
                       "cloud/sdk/typescript/sandbox",
@@ -978,7 +872,7 @@
                   },
                   {
                     "group": "Swift",
-                    "icon": "apple",
+                    "icon": "/images/icons/swift.svg",
                     "expanded": false,
                     "pages": [
                       "cloud/sdk/swift/sandbox",
@@ -989,7 +883,7 @@
                   },
                   {
                     "group": "Kotlin",
-                    "icon": "android",
+                    "icon": "/images/icons/kotlin.svg",
                     "expanded": false,
                     "pages": [
                       "cloud/sdk/kotlin/sandbox",
@@ -1000,7 +894,7 @@
                   },
                   {
                     "group": "Dart",
-                    "icon": "mobile-screen",
+                    "icon": "/images/icons/dart.svg",
                     "expanded": false,
                     "pages": [
                       "cloud/sdk/dart/sandbox",
@@ -1053,34 +947,11 @@
             "pages": [
               "cloud/troubleshooting"
             ]
-          },
-          {
-            "group": "Updates",
-            "pages": [
-              {
-                "group": "Release notes",
-                "expanded": false,
-                "pages": [
-                  "cloud/changelog/v0.8.0",
-                  "cloud/changelog/v0.7.16",
-                  "cloud/changelog/2026-07-31",
-                  "cloud/changelog/2026-06-19"
-                ]
-              },
-              {
-                "group": "Migration guides",
-                "expanded": false,
-                "pages": [
-                  "cloud/migrations/overview",
-                  "cloud/migrations/v0.8"
-                ]
-              }
-            ]
           }
         ]
       },
       {
-        "tab": "Guide",
+        "tab": "Examples",
         "groups": [
           {
             "group": "Examples",
@@ -1218,6 +1089,115 @@
                   "desktop/wasm/how-to/metrics-backends/datadog"
                 ]
               }
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Changelog",
+        "groups": [
+          {
+            "group": "Releases",
+            "pages": [
+              "changelog/v0.8.0",
+              {
+                "group": "v0.7",
+                "expanded": false,
+                "pages": [
+                  "changelog/v0.7.16",
+                  "changelog/v0.7.15",
+                  "changelog/v0.7.14",
+                  "changelog/v0.7.13",
+                  "changelog/v0.7.12",
+                  "changelog/v0.7.11",
+                  "changelog/v0.7.10",
+                  "changelog/v0.7.9",
+                  "changelog/v0.7.8",
+                  "changelog/v0.7.7",
+                  "changelog/v0.7.6",
+                  "changelog/v0.7.5",
+                  "changelog/v0.7.4",
+                  "changelog/v0.7.3",
+                  "changelog/v0.7.2",
+                  "changelog/v0.7.1",
+                  "changelog/v0.7.0"
+                ]
+              },
+              {
+                "group": "Past updates",
+                "expanded": false,
+                "pages": [
+                  {
+                    "group": "September 2026",
+                    "expanded": false,
+                    "pages": [
+                      "changelog/2026-09-25",
+                      "changelog/2026-09-11",
+                      "changelog/2026-09-04"
+                    ]
+                  },
+                  {
+                    "group": "August 2026",
+                    "expanded": false,
+                    "pages": [
+                      "changelog/2026-08-28",
+                      "changelog/2026-08-26",
+                      "changelog/2026-08-21",
+                      "changelog/2026-08-14",
+                      "changelog/2026-08-07"
+                    ]
+                  },
+                  {
+                    "group": "July 2026",
+                    "expanded": false,
+                    "pages": [
+                      "changelog/2026-07-31",
+                      "changelog/2026-07-24",
+                      "changelog/2026-07-17",
+                      "changelog/2026-07-10",
+                      "changelog/2026-07-05"
+                    ]
+                  },
+                  {
+                    "group": "June 2026",
+                    "expanded": false,
+                    "pages": [
+                      "changelog/2026-06-26",
+                      "changelog/2026-06-19",
+                      "changelog/2026-06-12",
+                      "changelog/2026-06-05"
+                    ]
+                  },
+                  {
+                    "group": "May 2026",
+                    "expanded": false,
+                    "pages": [
+                      "changelog/2026-05-29",
+                      "changelog/2026-05-22",
+                      "changelog/2026-05-15",
+                      "changelog/2026-05-01"
+                    ]
+                  },
+                  {
+                    "group": "April 2026",
+                    "expanded": false,
+                    "pages": [
+                      "changelog/2026-04-24",
+                      "changelog/2026-04-17",
+                      "changelog/2026-04-10",
+                      "changelog/2026-04-03"
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "group": "Migration guides",
+            "pages": [
+              "migrations/overview",
+              "migrations/v0.8",
+              "migrations/v0.7"
             ]
           }
         ]
@@ -1535,23 +1515,23 @@
     },
     {
       "source": "/migrations/sdk-contexts",
-      "destination": "/desktop/native/migrations/v0.8#sdk-api-migration"
+      "destination": "/migrations/v0.8#sdk-api-migration"
     },
     {
       "source": "/migrations/sdk-distributions",
-      "destination": "/desktop/native/migrations/v0.8#sdk-distribution-migration"
+      "destination": "/migrations/v0.8#sdk-distribution-migration"
     },
     {
       "source": "/repairs/sandbox-storage",
-      "destination": "/desktop/native/migrations/v0.7#sandbox-storage-migration"
+      "destination": "/migrations/v0.7#sandbox-storage-migration"
     },
     {
       "source": "/repairs/file-permissions",
-      "destination": "/desktop/native/migrations/v0.7#repair-file-permissions"
+      "destination": "/migrations/v0.7#repair-file-permissions"
     },
     {
       "source": "/migrations/sandbox-storage",
-      "destination": "/desktop/native/migrations/v0.7#sandbox-storage-migration"
+      "destination": "/migrations/v0.7#sandbox-storage-migration"
     },
     {
       "source": "/configuration",
@@ -1560,18 +1540,6 @@
     {
       "source": "/enterprise",
       "destination": "/enterprise/overview"
-    },
-    {
-      "source": "/migrations/overview",
-      "destination": "/desktop/native/migrations/overview"
-    },
-    {
-      "source": "/migrations/v0.7",
-      "destination": "/desktop/native/migrations/v0.7"
-    },
-    {
-      "source": "/migrations/v0.8",
-      "destination": "/desktop/native/migrations/v0.8"
     },
     {
       "source": "/sandboxes/bootstrap",
@@ -1636,178 +1604,6 @@
     {
       "source": "/sandboxes/tuning",
       "destination": "/desktop/native/sandboxes/tuning"
-    },
-    {
-      "source": "/changelog/v0.7.11",
-      "destination": "/desktop/native/changelog/v0.7.11"
-    },
-    {
-      "source": "/changelog/2026-04-24",
-      "destination": "/desktop/native/changelog/2026-04-24"
-    },
-    {
-      "source": "/changelog/v0.7.10",
-      "destination": "/desktop/native/changelog/v0.7.10"
-    },
-    {
-      "source": "/changelog/v0.7.12",
-      "destination": "/desktop/native/changelog/v0.7.12"
-    },
-    {
-      "source": "/changelog/2026-08-26",
-      "destination": "/desktop/native/changelog/2026-08-26"
-    },
-    {
-      "source": "/changelog/v0.7.13",
-      "destination": "/desktop/native/changelog/v0.7.13"
-    },
-    {
-      "source": "/changelog/2026-06-26",
-      "destination": "/desktop/native/changelog/2026-06-26"
-    },
-    {
-      "source": "/changelog/v0.7.16",
-      "destination": "/desktop/native/changelog/v0.7.16"
-    },
-    {
-      "source": "/changelog/v0.7.14",
-      "destination": "/desktop/native/changelog/v0.7.14"
-    },
-    {
-      "source": "/changelog/2026-08-21",
-      "destination": "/desktop/native/changelog/2026-08-21"
-    },
-    {
-      "source": "/changelog/v0.8.0",
-      "destination": "/desktop/native/changelog/v0.8.0"
-    },
-    {
-      "source": "/changelog/2026-06-19",
-      "destination": "/desktop/native/changelog/2026-06-19"
-    },
-    {
-      "source": "/changelog/v0.7.15",
-      "destination": "/desktop/native/changelog/v0.7.15"
-    },
-    {
-      "source": "/changelog/v0.7.9",
-      "destination": "/desktop/native/changelog/v0.7.9"
-    },
-    {
-      "source": "/changelog/v0.7.8",
-      "destination": "/desktop/native/changelog/v0.7.8"
-    },
-    {
-      "source": "/changelog/2026-07-17",
-      "destination": "/desktop/native/changelog/2026-07-17"
-    },
-    {
-      "source": "/changelog/2026-09-04",
-      "destination": "/desktop/native/changelog/2026-09-04"
-    },
-    {
-      "source": "/changelog/2026-09-11",
-      "destination": "/desktop/native/changelog/2026-09-11"
-    },
-    {
-      "source": "/changelog/2026-07-10",
-      "destination": "/desktop/native/changelog/2026-07-10"
-    },
-    {
-      "source": "/changelog/2026-05-15",
-      "destination": "/desktop/native/changelog/2026-05-15"
-    },
-    {
-      "source": "/changelog/2026-05-01",
-      "destination": "/desktop/native/changelog/2026-05-01"
-    },
-    {
-      "source": "/changelog/2026-05-29",
-      "destination": "/desktop/native/changelog/2026-05-29"
-    },
-    {
-      "source": "/changelog/2026-07-05",
-      "destination": "/desktop/native/changelog/2026-07-05"
-    },
-    {
-      "source": "/changelog/v0.7.0",
-      "destination": "/desktop/native/changelog/v0.7.0"
-    },
-    {
-      "source": "/changelog/v0.7.1",
-      "destination": "/desktop/native/changelog/v0.7.1"
-    },
-    {
-      "source": "/changelog/2026-09-25",
-      "destination": "/desktop/native/changelog/2026-09-25"
-    },
-    {
-      "source": "/changelog/v0.7.3",
-      "destination": "/desktop/native/changelog/v0.7.3"
-    },
-    {
-      "source": "/changelog/v0.7.2",
-      "destination": "/desktop/native/changelog/v0.7.2"
-    },
-    {
-      "source": "/changelog/2026-07-31",
-      "destination": "/desktop/native/changelog/2026-07-31"
-    },
-    {
-      "source": "/changelog/v0.7.6",
-      "destination": "/desktop/native/changelog/v0.7.6"
-    },
-    {
-      "source": "/changelog/v0.7.7",
-      "destination": "/desktop/native/changelog/v0.7.7"
-    },
-    {
-      "source": "/changelog/2026-07-24",
-      "destination": "/desktop/native/changelog/2026-07-24"
-    },
-    {
-      "source": "/changelog/v0.7.5",
-      "destination": "/desktop/native/changelog/v0.7.5"
-    },
-    {
-      "source": "/changelog/2026-05-22",
-      "destination": "/desktop/native/changelog/2026-05-22"
-    },
-    {
-      "source": "/changelog/v0.7.4",
-      "destination": "/desktop/native/changelog/v0.7.4"
-    },
-    {
-      "source": "/changelog/2026-04-10",
-      "destination": "/desktop/native/changelog/2026-04-10"
-    },
-    {
-      "source": "/changelog/2026-08-07",
-      "destination": "/desktop/native/changelog/2026-08-07"
-    },
-    {
-      "source": "/changelog/2026-04-03",
-      "destination": "/desktop/native/changelog/2026-04-03"
-    },
-    {
-      "source": "/changelog/2026-04-17",
-      "destination": "/desktop/native/changelog/2026-04-17"
-    },
-    {
-      "source": "/changelog/2026-06-12",
-      "destination": "/desktop/native/changelog/2026-06-12"
-    },
-    {
-      "source": "/changelog/2026-08-14",
-      "destination": "/desktop/native/changelog/2026-08-14"
-    },
-    {
-      "source": "/changelog/2026-08-28",
-      "destination": "/desktop/native/changelog/2026-08-28"
-    },
-    {
-      "source": "/changelog/2026-06-05",
-      "destination": "/desktop/native/changelog/2026-06-05"
     },
     {
       "source": "/security/hardening",
@@ -2407,11 +2203,11 @@
     },
     {
       "source": "/vm/changelog",
-      "destination": "/desktop/native/changelog/v0.8.0"
+      "destination": "/changelog/v0.8.0"
     },
     {
       "source": "/vm/migrations",
-      "destination": "/desktop/native/migrations/overview"
+      "destination": "/migrations/overview"
     },
     {
       "source": "/cloud/sdk",
@@ -2423,11 +2219,11 @@
     },
     {
       "source": "/cloud/changelog",
-      "destination": "/cloud/changelog/v0.8.0"
+      "destination": "/changelog/v0.8.0"
     },
     {
       "source": "/cloud/migrations",
-      "destination": "/cloud/migrations/overview"
+      "destination": "/migrations/overview#cloud"
     },
     {
       "source": "/wasm/sdk",
@@ -2439,11 +2235,11 @@
     },
     {
       "source": "/wasm/changelog",
-      "destination": "/desktop/wasm/changelog/preview"
+      "destination": "/changelog/v0.8.0"
     },
     {
       "source": "/wasm/migrations",
-      "destination": "/desktop/wasm/migrations/overview"
+      "destination": "/migrations/overview#wasm-previews"
     },
     {
       "source": "/wasm/quickstart",
@@ -2459,175 +2255,175 @@
     },
     {
       "source": "/vm/changelog/2026-04-03",
-      "destination": "/desktop/native/changelog/2026-04-03"
+      "destination": "/changelog/2026-04-03"
     },
     {
       "source": "/vm/changelog/2026-04-10",
-      "destination": "/desktop/native/changelog/2026-04-10"
+      "destination": "/changelog/2026-04-10"
     },
     {
       "source": "/vm/changelog/2026-04-17",
-      "destination": "/desktop/native/changelog/2026-04-17"
+      "destination": "/changelog/2026-04-17"
     },
     {
       "source": "/vm/changelog/2026-04-24",
-      "destination": "/desktop/native/changelog/2026-04-24"
+      "destination": "/changelog/2026-04-24"
     },
     {
       "source": "/vm/changelog/2026-05-01",
-      "destination": "/desktop/native/changelog/2026-05-01"
+      "destination": "/changelog/2026-05-01"
     },
     {
       "source": "/vm/changelog/2026-05-15",
-      "destination": "/desktop/native/changelog/2026-05-15"
+      "destination": "/changelog/2026-05-15"
     },
     {
       "source": "/vm/changelog/2026-05-22",
-      "destination": "/desktop/native/changelog/2026-05-22"
+      "destination": "/changelog/2026-05-22"
     },
     {
       "source": "/vm/changelog/2026-05-29",
-      "destination": "/desktop/native/changelog/2026-05-29"
+      "destination": "/changelog/2026-05-29"
     },
     {
       "source": "/vm/changelog/2026-06-05",
-      "destination": "/desktop/native/changelog/2026-06-05"
+      "destination": "/changelog/2026-06-05"
     },
     {
       "source": "/vm/changelog/2026-06-12",
-      "destination": "/desktop/native/changelog/2026-06-12"
+      "destination": "/changelog/2026-06-12"
     },
     {
       "source": "/vm/changelog/2026-06-19",
-      "destination": "/desktop/native/changelog/2026-06-19"
+      "destination": "/changelog/2026-06-19"
     },
     {
       "source": "/vm/changelog/2026-06-26",
-      "destination": "/desktop/native/changelog/2026-06-26"
+      "destination": "/changelog/2026-06-26"
     },
     {
       "source": "/vm/changelog/2026-07-05",
-      "destination": "/desktop/native/changelog/2026-07-05"
+      "destination": "/changelog/2026-07-05"
     },
     {
       "source": "/vm/changelog/2026-07-10",
-      "destination": "/desktop/native/changelog/2026-07-10"
+      "destination": "/changelog/2026-07-10"
     },
     {
       "source": "/vm/changelog/2026-07-17",
-      "destination": "/desktop/native/changelog/2026-07-17"
+      "destination": "/changelog/2026-07-17"
     },
     {
       "source": "/vm/changelog/2026-07-24",
-      "destination": "/desktop/native/changelog/2026-07-24"
+      "destination": "/changelog/2026-07-24"
     },
     {
       "source": "/vm/changelog/2026-07-31",
-      "destination": "/desktop/native/changelog/2026-07-31"
+      "destination": "/changelog/2026-07-31"
     },
     {
       "source": "/vm/changelog/2026-08-07",
-      "destination": "/desktop/native/changelog/2026-08-07"
+      "destination": "/changelog/2026-08-07"
     },
     {
       "source": "/vm/changelog/2026-08-14",
-      "destination": "/desktop/native/changelog/2026-08-14"
+      "destination": "/changelog/2026-08-14"
     },
     {
       "source": "/vm/changelog/2026-08-21",
-      "destination": "/desktop/native/changelog/2026-08-21"
+      "destination": "/changelog/2026-08-21"
     },
     {
       "source": "/vm/changelog/2026-08-26",
-      "destination": "/desktop/native/changelog/2026-08-26"
+      "destination": "/changelog/2026-08-26"
     },
     {
       "source": "/vm/changelog/2026-08-28",
-      "destination": "/desktop/native/changelog/2026-08-28"
+      "destination": "/changelog/2026-08-28"
     },
     {
       "source": "/vm/changelog/2026-09-04",
-      "destination": "/desktop/native/changelog/2026-09-04"
+      "destination": "/changelog/2026-09-04"
     },
     {
       "source": "/vm/changelog/2026-09-11",
-      "destination": "/desktop/native/changelog/2026-09-11"
+      "destination": "/changelog/2026-09-11"
     },
     {
       "source": "/vm/changelog/2026-09-25",
-      "destination": "/desktop/native/changelog/2026-09-25"
+      "destination": "/changelog/2026-09-25"
     },
     {
       "source": "/vm/changelog/v0.7.0",
-      "destination": "/desktop/native/changelog/v0.7.0"
+      "destination": "/changelog/v0.7.0"
     },
     {
       "source": "/vm/changelog/v0.7.1",
-      "destination": "/desktop/native/changelog/v0.7.1"
+      "destination": "/changelog/v0.7.1"
     },
     {
       "source": "/vm/changelog/v0.7.10",
-      "destination": "/desktop/native/changelog/v0.7.10"
+      "destination": "/changelog/v0.7.10"
     },
     {
       "source": "/vm/changelog/v0.7.11",
-      "destination": "/desktop/native/changelog/v0.7.11"
+      "destination": "/changelog/v0.7.11"
     },
     {
       "source": "/vm/changelog/v0.7.12",
-      "destination": "/desktop/native/changelog/v0.7.12"
+      "destination": "/changelog/v0.7.12"
     },
     {
       "source": "/vm/changelog/v0.7.13",
-      "destination": "/desktop/native/changelog/v0.7.13"
+      "destination": "/changelog/v0.7.13"
     },
     {
       "source": "/vm/changelog/v0.7.14",
-      "destination": "/desktop/native/changelog/v0.7.14"
+      "destination": "/changelog/v0.7.14"
     },
     {
       "source": "/vm/changelog/v0.7.15",
-      "destination": "/desktop/native/changelog/v0.7.15"
+      "destination": "/changelog/v0.7.15"
     },
     {
       "source": "/vm/changelog/v0.7.16",
-      "destination": "/desktop/native/changelog/v0.7.16"
+      "destination": "/changelog/v0.7.16"
     },
     {
       "source": "/vm/changelog/v0.7.2",
-      "destination": "/desktop/native/changelog/v0.7.2"
+      "destination": "/changelog/v0.7.2"
     },
     {
       "source": "/vm/changelog/v0.7.3",
-      "destination": "/desktop/native/changelog/v0.7.3"
+      "destination": "/changelog/v0.7.3"
     },
     {
       "source": "/vm/changelog/v0.7.4",
-      "destination": "/desktop/native/changelog/v0.7.4"
+      "destination": "/changelog/v0.7.4"
     },
     {
       "source": "/vm/changelog/v0.7.5",
-      "destination": "/desktop/native/changelog/v0.7.5"
+      "destination": "/changelog/v0.7.5"
     },
     {
       "source": "/vm/changelog/v0.7.6",
-      "destination": "/desktop/native/changelog/v0.7.6"
+      "destination": "/changelog/v0.7.6"
     },
     {
       "source": "/vm/changelog/v0.7.7",
-      "destination": "/desktop/native/changelog/v0.7.7"
+      "destination": "/changelog/v0.7.7"
     },
     {
       "source": "/vm/changelog/v0.7.8",
-      "destination": "/desktop/native/changelog/v0.7.8"
+      "destination": "/changelog/v0.7.8"
     },
     {
       "source": "/vm/changelog/v0.7.9",
-      "destination": "/desktop/native/changelog/v0.7.9"
+      "destination": "/changelog/v0.7.9"
     },
     {
       "source": "/vm/changelog/v0.8.0",
-      "destination": "/desktop/native/changelog/v0.8.0"
+      "destination": "/changelog/v0.8.0"
     },
     {
       "source": "/vm/cli/configuration",
@@ -2891,15 +2687,15 @@
     },
     {
       "source": "/vm/migrations/overview",
-      "destination": "/desktop/native/migrations/overview"
+      "destination": "/migrations/overview"
     },
     {
       "source": "/vm/migrations/v0.7",
-      "destination": "/desktop/native/migrations/v0.7"
+      "destination": "/migrations/v0.7"
     },
     {
       "source": "/vm/migrations/v0.8",
-      "destination": "/desktop/native/migrations/v0.8"
+      "destination": "/migrations/v0.8"
     },
     {
       "source": "/vm/networking/dns",
@@ -3291,7 +3087,7 @@
     },
     {
       "source": "/wasm/changelog/preview",
-      "destination": "/desktop/wasm/changelog/preview"
+      "destination": "/changelog/v0.8.0"
     },
     {
       "source": "/wasm/cli/configuration",
@@ -3767,7 +3563,7 @@
     },
     {
       "source": "/wasm/migrations/overview",
-      "destination": "/desktop/wasm/migrations/overview"
+      "destination": "/migrations/overview#wasm-previews"
     },
     {
       "source": "/wasm/mobile",
@@ -3943,11 +3739,11 @@
     },
     {
       "source": "/desktop/native/migrations",
-      "destination": "/desktop/native/migrations/overview"
+      "destination": "/migrations/overview"
     },
     {
       "source": "/desktop/native/changelog",
-      "destination": "/desktop/native/changelog/v0.8.0"
+      "destination": "/changelog/v0.8.0"
     },
     {
       "source": "/desktop/wasm/sdk",
@@ -3959,11 +3755,11 @@
     },
     {
       "source": "/desktop/wasm/migrations",
-      "destination": "/desktop/wasm/migrations/overview"
+      "destination": "/migrations/overview#wasm-previews"
     },
     {
       "source": "/desktop/wasm/changelog",
-      "destination": "/desktop/wasm/changelog/preview"
+      "destination": "/changelog/v0.8.0"
     },
     {
       "source": "/sdk/typescript/browser/sandbox",
@@ -4092,6 +3888,238 @@
     {
       "source": "/operations/runtimes",
       "destination": "/desktop/native/sandboxes/vm-backends"
+    },
+    {
+      "source": "/desktop/native/migrations/overview",
+      "destination": "/migrations/overview"
+    },
+    {
+      "source": "/desktop/native/migrations/v0.7",
+      "destination": "/migrations/v0.7"
+    },
+    {
+      "source": "/desktop/native/migrations/v0.8",
+      "destination": "/migrations/v0.8"
+    },
+    {
+      "source": "/cloud/migrations/overview",
+      "destination": "/migrations/overview#cloud"
+    },
+    {
+      "source": "/cloud/migrations/v0.8",
+      "destination": "/migrations/v0.8#cloud-sdk-connections"
+    },
+    {
+      "source": "/desktop/wasm/migrations/overview",
+      "destination": "/migrations/overview#wasm-previews"
+    },
+    {
+      "source": "/mobile/migrations/overview",
+      "destination": "/migrations/overview#wasm-previews"
+    },
+    {
+      "source": "/web/migrations/overview",
+      "destination": "/migrations/overview#wasm-previews"
+    },
+    {
+      "source": "/cloud/changelog/v0.8.0",
+      "destination": "/changelog/v0.8.0#cloud"
+    },
+    {
+      "source": "/cloud/changelog/v0.7.16",
+      "destination": "/changelog/v0.7.16#cloud"
+    },
+    {
+      "source": "/cloud/changelog/2026-07-31",
+      "destination": "/changelog/2026-07-31#cloud"
+    },
+    {
+      "source": "/cloud/changelog/2026-06-19",
+      "destination": "/changelog/2026-06-19#cloud"
+    },
+    {
+      "source": "/desktop/wasm/changelog/preview",
+      "destination": "/changelog/v0.8.0"
+    },
+    {
+      "source": "/mobile/changelog/preview",
+      "destination": "/changelog/v0.8.0"
+    },
+    {
+      "source": "/web/changelog/preview",
+      "destination": "/changelog/v0.8.0"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-04-03",
+      "destination": "/changelog/2026-04-03"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-04-10",
+      "destination": "/changelog/2026-04-10"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-04-17",
+      "destination": "/changelog/2026-04-17"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-04-24",
+      "destination": "/changelog/2026-04-24"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-05-01",
+      "destination": "/changelog/2026-05-01"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-05-15",
+      "destination": "/changelog/2026-05-15"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-05-22",
+      "destination": "/changelog/2026-05-22"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-05-29",
+      "destination": "/changelog/2026-05-29"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-06-05",
+      "destination": "/changelog/2026-06-05"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-06-12",
+      "destination": "/changelog/2026-06-12"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-06-19",
+      "destination": "/changelog/2026-06-19"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-06-26",
+      "destination": "/changelog/2026-06-26"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-07-05",
+      "destination": "/changelog/2026-07-05"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-07-10",
+      "destination": "/changelog/2026-07-10"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-07-17",
+      "destination": "/changelog/2026-07-17"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-07-24",
+      "destination": "/changelog/2026-07-24"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-07-31",
+      "destination": "/changelog/2026-07-31"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-08-07",
+      "destination": "/changelog/2026-08-07"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-08-14",
+      "destination": "/changelog/2026-08-14"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-08-21",
+      "destination": "/changelog/2026-08-21"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-08-26",
+      "destination": "/changelog/2026-08-26"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-08-28",
+      "destination": "/changelog/2026-08-28"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-09-04",
+      "destination": "/changelog/2026-09-04"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-09-11",
+      "destination": "/changelog/2026-09-11"
+    },
+    {
+      "source": "/desktop/native/changelog/2026-09-25",
+      "destination": "/changelog/2026-09-25"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.0",
+      "destination": "/changelog/v0.7.0"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.1",
+      "destination": "/changelog/v0.7.1"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.10",
+      "destination": "/changelog/v0.7.10"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.11",
+      "destination": "/changelog/v0.7.11"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.12",
+      "destination": "/changelog/v0.7.12"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.13",
+      "destination": "/changelog/v0.7.13"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.14",
+      "destination": "/changelog/v0.7.14"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.15",
+      "destination": "/changelog/v0.7.15"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.16",
+      "destination": "/changelog/v0.7.16"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.2",
+      "destination": "/changelog/v0.7.2"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.3",
+      "destination": "/changelog/v0.7.3"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.4",
+      "destination": "/changelog/v0.7.4"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.5",
+      "destination": "/changelog/v0.7.5"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.6",
+      "destination": "/changelog/v0.7.6"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.7",
+      "destination": "/changelog/v0.7.7"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.8",
+      "destination": "/changelog/v0.7.8"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.7.9",
+      "destination": "/changelog/v0.7.9"
+    },
+    {
+      "source": "/desktop/native/changelog/v0.8.0",
+      "destination": "/changelog/v0.8.0"
     }
   ],
   "integrations": {

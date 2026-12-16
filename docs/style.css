@@ -1,7 +1,20 @@
-/* Hide the whole icon slot on page links, including images and icons from
-   generated release notes. SDK languages and disclosure arrows are buttons. */
+/* Hide the icon slot on generic leaf page links (e.g. generated release notes),
+   while keeping custom recipe marks visible inside the Examples sidebar. */
 #navigation-items a > div:first-child:has(> :is(svg, img)[aria-hidden="true"]) {
   display: none;
+}
+#navigation-items:has(a[href="/guide"]) a > div:first-child:has(> img[src^="/images/recipes/"]) {
+  display: flex;
+}
+
+/* Match custom monochrome SDK SVGs to Mintlify's sidebar icon tone in dark mode. */
+#navigation-items img[src^="/images/icons/"] {
+  width: 1rem;
+  height: 1rem;
+  object-fit: contain;
+}
+.dark #navigation-items img[src^="/images/icons/"] {
+  filter: brightness(1.45);
 }
 
 /* Keep short pages aligned with long ones on systems with a scrollbar gutter. */
@@ -10,11 +23,6 @@ html {
 }
 
 @media (min-width: 1024px) {
-  /* Allow two lines for the summary. Longer headings can still grow naturally. */
-  #content-area > #header {
-    min-height: 8.5rem;
-  }
-
   /* Keep quickstart titles on one line as the outline appears at 1280px. */
   #header #page-title {
     font-size: clamp(2rem, 2.5vw, 2.25rem);
@@ -26,6 +34,13 @@ html {
     overflow-anchor: none;
     scroll-behavior: auto;
   }
+}
+
+/* Empty legacy anchor spans at the top of a page shouldn't trigger prose's
+   non-first-child paragraph margin and leave a double gap below the header. */
+#content-area .mdx-content.prose > span[id]:empty:first-child + span[data-as="p"],
+#content-area .mdx-content.prose > span[id]:empty:first-child + p {
+  margin-top: 0;
 }
 
 /*
@@ -697,6 +712,76 @@ span:has(> .msb-pill) {
   display: none;
 }
 
+/* Persistent Desktop Native VM | Wasm VM runtime switch above the page title. */
+#header .eyebrow[data-msb-redundant-eyebrow] {
+  display: none;
+}
+#msb-desktop-switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+#msb-desktop-switch .msb-runtime-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--msb-code-border);
+  background: var(--msb-code-surface-strong);
+}
+#msb-desktop-switch .msb-runtime-pills a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.32rem 0.72rem;
+  border-radius: 0.44rem;
+  font-size: 0.82rem;
+  font-weight: 500;
+  line-height: 1.3;
+  color: #5c5968;
+  text-decoration: none;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.dark #msb-desktop-switch .msb-runtime-pills a {
+  color: #a9a6b8;
+}
+#msb-desktop-switch .msb-runtime-pills a:hover {
+  color: #211e29;
+}
+.dark #msb-desktop-switch .msb-runtime-pills a:hover {
+  color: #f4f2f7;
+}
+#msb-desktop-switch .msb-runtime-pills a[aria-current="page"] {
+  background: #ffffff;
+  color: var(--msb-code-header-text);
+  border-color: var(--msb-code-border);
+  box-shadow: 0 1px 2px rgb(20 14 35 / 0.06);
+  font-weight: 600;
+}
+.dark #msb-desktop-switch .msb-runtime-pills a[aria-current="page"] {
+  background: #24222f;
+  color: var(--msb-code-header-text);
+  border-color: rgba(191, 132, 254, 0.28);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+}
+#msb-desktop-switch .msb-runtime-pills img {
+  width: 0.95rem;
+  height: 0.95rem;
+  margin: 0;
+  image-rendering: pixelated;
+}
+#msb-desktop-switch .msb-runtime-note {
+  font-size: 0.78rem;
+  color: #716d7e;
+}
+.dark #msb-desktop-switch .msb-runtime-note {
+  color: #9e9aad;
+}
+
 /* The two Desktop runtimes need room for the one-line descriptions. */
 [role="menu"]:has(> .nav-dropdown-item[href^="/desktop/"]) {
   width: min(20rem, calc(100vw - 1.5rem));
@@ -736,7 +821,7 @@ span:has(> .msb-pill) {
   transform: translateY(-2px) rotate(-45deg);
 }
 
-/* Separate platform docs from Guide, Enterprise and Playground. */
+/* Separate platform docs from Examples, Changelog, Enterprise and Playground. */
 #navbar .nav-tabs-item[href="/guide"] { margin-left: 1rem; }
 #navbar .nav-tabs-item[href="/guide"]::before {
   content: "";

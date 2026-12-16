@@ -1,0 +1,28 @@
+---
+title: "Migrations"
+sidebarTitle: "Overview"
+description: "Find the changes and steps needed when upgrading microsandbox across releases."
+---
+
+When upgrading microsandbox, check the version guides below for changes that affect your SDK code, configuration, or existing sandboxes. Each guide explains what changes, what happens automatically, and what you need to do.
+
+<CardGroup cols={2}>
+  <Card title="v0.7 to v0.8" icon="arrow-right-arrow-left" href="/migrations/v0.8">
+    Update Desktop and Cloud SDK contexts, resource lookups, and snapshot workflows.
+  </Card>
+  <Card title="v0.6 to v0.7" icon="arrow-right-arrow-left" href="/migrations/v0.7">
+    Upgrade saved configurations and storage, and update secret, snapshot, and SDK usage.
+  </Card>
+</CardGroup>
+
+## Cloud
+
+Before updating a Cloud application, record which SDK version it uses and check for an explicit `MSB_API_URL` in your deployment. After following the [v0.8 migration guide](/migrations/v0.8#cloud-sdk-connections), confirm that lookups return sandboxes in the expected organization and run the [temporary sandbox example](/cloud/getting-started/quickstart) with your deployment environment.
+
+## Wasm previews
+
+While Desktop Wasm, Mobile, and Web runtimes are in preview, test each build against a copy of your data before upgrading:
+
+- **Desktop (Wasm VM)** — [Save a disk snapshot](/desktop/wasm/snapshots) and stop the VM before replacing the worker. Keep the old runtime available until you verify the new build, [install the updated worker](/desktop/wasm/quickstart#check-the-worker), and confirm `msb run --wasm alpine -- uname -s` prints `Linux`.
+- **Mobile** — Update the kernel, guest agent, and filesystem in the [app bundle](/mobile/quickstart#prepare-the-assets) together. Keep user files in the native workspace before switching builds, and test both upgrading an existing session and a clean installation.
+- **Web** — Let users export files they want to keep before deploying; memory snapshots depend on the kernel that saved them. [Build the SDK and stage the matching guest agent](/web/quickstart#prepare-the-browser-sdk), deploy the kernel, worker, and agent together, and test both fresh and returning browser caches.

@@ -80,7 +80,9 @@ print('exit: $exitCode');
 Future<Job> execDetached(String cmd, [List<String> args = const []])
 ```
 
-Start a detached background job and control it via `Job`:
+The preview mobile bridge starts the job but the Dart handle currently fails to recover its ID. Use [streaming execution](/mobile/commands#stream-output-or-open-a-terminal) to run a command you need to manage from Flutter.
+
+The `Job` methods are:
 
 | Method | Signature |
 |---|---|

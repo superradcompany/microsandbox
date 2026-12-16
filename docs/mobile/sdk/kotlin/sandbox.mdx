@@ -80,7 +80,7 @@ suspend fun metrics(): SandboxMetrics
 suspend fun logs(options: LogReadOptions = LogReadOptions()): List<LogEntry>
 ```
 
-Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+Inspect live metadata, lifecycle state, runtime counters, and recent guest console logs. See [Logs and metrics](/mobile/logs-and-metrics) for the available samples.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
 

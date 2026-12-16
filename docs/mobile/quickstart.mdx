@@ -4,7 +4,7 @@ sidebarTitle: Quickstart
 description: Run Linux inside an iOS or Android app and save the session when the app goes into the background.
 ---
 
-The app runs Linux on the device using a Wasm kernel inside a WebView. The [mobile example](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd/examples/mobile-unkernel) uses a shared web page. The iOS and Android hosts supply the files and native features the page needs.
+The app runs Linux on the device using a Wasm kernel inside a WebView. The [mobile example](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd/examples/mobile-wasm) uses a shared web page. The iOS and Android hosts supply the files and native features the page needs.
 
 Using Swift, Kotlin or Flutter directly? Start with [SDK setup](/mobile/sdk-setup). The steps below are for apps that host their own web page.
 
@@ -12,7 +12,7 @@ Using Swift, Kotlin or Flutter directly? Start with [SDK setup](/mobile/sdk-setu
 
 Bundle the web page with the Wasm kernel, an arm64 Linux build of `agentd`, and the Alpine filesystem image. The example expects `unkernel.wasm`, `agentd`, and `alpine.erofs` beside `index.html`.
 
-Build the web entry point in `examples/mobile-unkernel/web` with your app’s bundler. Keep the generated JavaScript and the three assets under the same URL origin. In the WebView, check that all three requests succeed before starting the VM.
+Build the web entry point in `examples/mobile-wasm/web` with your app’s bundler. Keep the generated JavaScript and the three assets under the same URL origin. In the WebView, check that all three requests succeed before starting the VM.
 
 ## Choose the host
 

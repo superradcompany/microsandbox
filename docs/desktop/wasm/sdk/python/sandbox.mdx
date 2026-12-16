@@ -1847,7 +1847,7 @@ Observed convergence state for an accepted live resize.
 async def config(self) -> SandboxConfigInspection: ...
 ```
 
-Fetch a fresh persisted observation without starting the sandbox. The typed dictionary contains `kind`, `name`, `spec`, `unavailable` and `redacted`. Read execution settings through `observed["spec"]["runtime"]`. Failed lookups raise instead of returning stale data. Persisted settings may require restart to apply. See [inspection result shapes](/desktop/wasm/migrations/overview).
+Fetch a fresh persisted observation without starting the sandbox. The typed dictionary contains `kind`, `name`, `spec`, `unavailable` and `redacted`. Read execution settings through `observed["spec"]["runtime"]`. Failed lookups raise instead of returning stale data. Persisted settings may require restart to apply. See [inspection result shapes](/migrations/overview#wasm-previews).
 
 ## SandboxMetrics
 
@@ -2041,7 +2041,7 @@ async def recover_storage(
 ) -> StorageRecovery
 ```
 
-Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/desktop/wasm/quickstart). See [sandbox storage repair](/desktop/wasm/migrations/overview) for maintenance requirements and recovery limits.
+Import or resume storage for a stopped local sandbox. Inspect it first with [storage diagnostics](/desktop/wasm/quickstart). See [sandbox storage repair](/migrations/overview#wasm-previews) for maintenance requirements and recovery limits.
 
 <p className="msb-label">Parameters</p>
 

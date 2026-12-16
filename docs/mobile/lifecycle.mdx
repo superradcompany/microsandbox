@@ -1,0 +1,67 @@
+---
+title: Sandbox lifecycle
+description: Choose when to boot, stop, suspend, or remove an on-device sandbox.
+---
+
+Create a sandbox when the user starts work. Destroy it when the session is finished. When the user needs to continue where they left off, [suspend and resume](/mobile/snapshots) to save the running guest to app storage.
+
+| Operation | What happens |
+| --- | --- |
+| `create()` | Boots a fresh guest. A running sandbox with the same name causes a conflict. |
+| `stop()` | Shuts down the guest. Copy out files or write them to an [app-owned folder](/mobile/files#keep-files-in-the-app) before stopping. |
+| `restart()` | Boots a fresh guest with the same configuration and returns its new handle. Available in Swift and Kotlin. In Flutter, destroy the current sandbox, then create a fresh one. |
+| `destroy()` | Stops the guest and removes it from the running app's sandbox registry. |
+| `suspend()` and `resume()` | Save guest state, stop the VM, then resume from the saved checkpoint. |
+
+## Finish a session
+
+After [setting up the SDK](/mobile/sdk-setup), run a command and release the sandbox when it finishes.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("session").image("alpine").create()
+do {
+    let output = try await sandbox.exec("uname", args: ["-s"])
+    print(output.stdout())
+} catch {
+    try? await sandbox.destroy()
+    throw error
+}
+try await sandbox.destroy()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("session").image("alpine").create()
+try {
+    println(sandbox.exec("uname", "-s").stdout())
+} finally {
+    sandbox.destroy()
+}
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('session').image('alpine').create();
+try {
+  final output = await sandbox.exec('uname', ['-s']);
+  print(output.stdout());
+} finally {
+  await sandbox.destroy();
+}
+```
+</CodeGroup>
+
+The app's WebView owns the sandbox registry. After an app process restart, use a saved checkpoint to recover the session. After a fresh boot, use an app-owned folder to recover files.
+
+## Choose an image and size the guest
+
+The preview runtime bundle includes `images/alpine.erofs` for `image("alpine")`. To ship your own guest filesystem, bundle a compatible arm64 EROFS image under `images/` and pass its filename to `image()`. Image names resolve against the WebView runtime's image directory.
+
+Use `env()` for ordinary guest environment variables, `workdir()` for the initial working directory, and `script()` to register a file you can run by name. Use [Secrets](/mobile/secrets) for credentials.
+
+Start with one vCPU and size memory for the job. Check [uptime and the configured memory limit](/mobile/logs-and-metrics#read-uptime-and-the-memory-limit) from the app. Test startup and suspend on the lowest-memory device you support.

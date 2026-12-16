@@ -1,12 +1,59 @@
 ---
-title: Run commands in a WebView
+title: Run commands
 sidebarTitle: Run commands
 description: Pass arguments to a Linux program and read the exit code, standard output, and error output.
 ---
 
-Open your WebView entry module and import the [bundled sandbox helper](/mobile/configuration#bundle-the-guest). Read the result in the WebView console.
+Use `exec()` for a command whose output you can read when it finishes. Use `shell()` when the command needs pipes, redirection, or variable expansion.
 
-## Run a program
+## Read the result
+
+Use the sandbox returned by [SDK setup](/mobile/sdk-setup). Check the exit code before using the output.
+
+<CodeGroup>
+```swift Swift
+let output = try await sandbox.exec("uname", args: ["-s"])
+print(output.code == 0 ? output.stdout() : output.stderr())
+```
+
+```kotlin Kotlin
+val output = sandbox.exec("uname", "-s")
+println(if (output.code == 0) output.stdout() else output.stderr())
+```
+
+```dart Dart
+final output = await sandbox.exec('uname', ['-s']);
+print(output.code == 0 ? output.stdout() : output.stderr());
+```
+</CodeGroup>
+
+## Stream output or open a terminal
+
+Use `execStream()` to receive stdout, stderr, and the exit status as events. For an interactive shell from your app UI, use `execStreamWith()` with a PTY. Forward the user's input to stdin and resize the PTY when the view changes.
+
+See the streaming examples for [Swift](/mobile/sdk/swift/execution), [Kotlin](/mobile/sdk/kotlin/execution), and [Dart](/mobile/sdk/dart/execution).
+
+## Run a background job
+
+In Swift and Kotlin, `execDetached()` starts a job and returns immediately. Keep the handle to check its status, wait for its exit code, or read its output. The job runs inside the guest while the VM is running. Use [suspend and resume](/mobile/snapshots) when the app moves through the device lifecycle.
+
+<CodeGroup>
+```swift Swift
+let job = try await sandbox.execDetached("sh", args: ["-c", "echo ready"])
+let exit = try await job.wait()
+print(exit.code)
+```
+
+```kotlin Kotlin
+val job = sandbox.execDetached("sh", "-c", "echo ready")
+val exit = job.wait()
+println(exit.code)
+```
+</CodeGroup>
+
+<Accordion title="Run commands in a custom WebView">
+
+Open your WebView entry module and import the [bundled sandbox helper](/mobile/configuration#bundle-the-guest). Read the result in the WebView console.
 
 ```typescript
 import { buildSandbox } from "./sandbox";
@@ -27,7 +74,7 @@ try {
 
 You should see the Alpine version. The VM stops when the `finally` block runs.
 
-## Run a shell script
+### Run a shell script
 
 Use `sb.shell()` for pipes and redirection. Try these lines inside the `try` block above.
 
@@ -37,3 +84,5 @@ console.log(output.stdout().trim());
 ```
 
 This prints `Linux`. For a long-running command, [stream its output](/mobile/sdk/typescript/execution#stream-output) as it arrives.
+
+</Accordion>

@@ -45,6 +45,7 @@
     if (!window.__msbPlayground) return;
     loading ??= import(window.__msbPlayground.base + "demos.mjs").then(module => {
       library = module;
+      refreshCatalog?.();
       sync();
     }, () => console.warn("Browser examples unavailable. Build the playground assets to enable them."));
   }
@@ -106,7 +107,7 @@
     return button;
   }
 
-  let directory;
+  let directory, refreshCatalog;
   function mountCatalog() {
     const catalog = document.getElementById("msb-examples");
     if (!catalog || catalog === directory) return;
@@ -133,29 +134,88 @@
             link.setAttribute("aria-label", labels[platform] + " · " + label);
           }
         }
-        return { row, pages, shortcut, text: normalize(text.join(" ")) };
+        const topic = pages[0]?.topic;
+        return { row, pages, shortcut, topic, text: normalize(text.join(" ")) };
       });
       return { section, entries };
     });
 
+    // Build platform & interactive-demo filter chips when multi-platform versions exist.
+    const bar = catalog.querySelector(".msb-catalog-bar");
+    const availablePlatforms = new Set(sections.flatMap(s => s.entries.flatMap(e => e.pages.map(p => p.platform))));
+    let activeFilter = "all";
+    const chipButtons = [];
+    let demoChip;
+    if (bar && availablePlatforms.size > 1 && !bar.querySelector(".msb-filter-chips")) {
+      const chips = document.createElement("div");
+      chips.className = "msb-filter-chips";
+      chips.setAttribute("role", "group");
+      chips.setAttribute("aria-label", "Filter by runtime");
+      const specs = [
+        { id: "all", label: "All" },
+        ...["native", "wasm", "cloud"].filter(id => availablePlatforms.has(id)).map(id => ({ id, label: labels[id] })),
+        { id: "demo", label: "Try in browser", hidden: true },
+      ];
+      for (const spec of specs) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "msb-filter-chip";
+        btn.dataset.filter = spec.id;
+        btn.setAttribute("aria-pressed", String(spec.id === "all"));
+        btn.textContent = spec.label;
+        if (spec.hidden) {
+          btn.hidden = true;
+          demoChip = btn;
+        }
+        btn.addEventListener("click", () => {
+          activeFilter = spec.id;
+          for (const other of chipButtons) {
+            other.setAttribute("aria-pressed", String(other.dataset.filter === activeFilter));
+          }
+          if (spec.id !== "all" && spec.id !== "demo") remember(spec.id);
+          filter();
+        });
+        chipButtons.push(btn);
+        chips.append(btn);
+      }
+      bar.append(chips);
+    }
+
     function filter() {
-      const terms = input.value.trim().split(/\s+/).map(normalize);
-      const runtime = terms.find(term => Object.hasOwn(labels, term));
+      if (demoChip && library?.demos?.length) {
+        demoChip.hidden = false;
+      }
+      const query = input.value.trim();
+      const terms = query ? query.split(/\s+/).map(normalize) : [];
+      const runtime =
+        (activeFilter !== "all" && activeFilter !== "demo" ? activeFilter : undefined) ??
+        terms.find(term => Object.hasOwn(labels, term));
       let count = 0;
       for (const { section, entries } of sections) {
         let matches = 0;
-        for (const { row, pages, shortcut, text } of entries) {
-          row.hidden = !terms.every(term => text.includes(term));
+        for (const { row, pages, shortcut, topic, text } of entries) {
+          const textMatch = terms.every(term => text.includes(term));
+          const chipMatch =
+            activeFilter === "all" ||
+            (activeFilter === "demo"
+              ? Boolean(topic && demoFor(topic))
+              : pages.some(p => p.platform === activeFilter));
+          row.hidden = !(textMatch && chipMatch);
           if (shortcut) shortcut.href = (pages.find(p => p.platform === runtime) ?? preferred(pages)).link.pathname;
           if (!row.hidden) matches++;
         }
         section.hidden = !matches;
         count += matches;
       }
-      status.textContent = !input.value.trim() ? "" : count ? count + (count === 1 ? " example" : " examples")
-        : "No matching examples. Try a tool or category name.";
+      status.textContent =
+        !query && activeFilter === "all"
+          ? ""
+          : count
+            ? count + (count === 1 ? " example" : " examples")
+            : "No matching examples. Try a different filter or keyword.";
     }
 
+    refreshCatalog = filter;
     input.value = searches.get(entryKey()) ?? "";
     input.addEventListener("input", () => {
       const key = entryKey();
@@ -165,6 +225,7 @@
       filter();
     });
     input.parentElement.hidden = false;
+    loadExamples();
     filter();
   }
 

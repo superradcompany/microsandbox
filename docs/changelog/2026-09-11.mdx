@@ -1,0 +1,36 @@
+---
+title: "Week of September 11, 2026"
+sidebarTitle: "Week of the 11th"
+description: "Release notes for the local CLI, SDKs, and runtime."
+icon: "bolt"
+---
+
+<div className="msb-platforms">
+  <span className="msb-pill msb-pill-desktop">Desktop</span>
+</div>
+
+<Tip>
+  **Released this week:** [v0.6.18](https://github.com/superradcompany/microsandbox/releases/tag/v0.6.18)
+</Tip>
+
+## New features
+
+**Strict hostname policy mode**
+
+Network policies can now fail closed when a hostname allow rule fires but microsandbox cannot inspect the request authority. In strict mode, hostname-based allows still work for plaintext HTTP and TLS-intercepted HTTPS. Non-intercepted HTTPS is denied when only a hostname rule would have allowed it. IP, CIDR, group, and default allows are unaffected. Strict mode is opt-in and enforced before the outbound TCP connection is dialed.
+
+```bash
+msb create alpine --name restricted-worker \
+  --net-default-egress deny \
+  --net-rule "allow@example.com:tcp:443" \
+  --net-strict
+```
+
+See [Hostname rules and HTTPS](/desktop/native/networking/overview#hostname-rules-and-https) and [`--net-strict`](/desktop/native/cli/sandbox-commands).
+
+**Other features**
+
+## Bug fixes
+
+- HTTP host policy checks now match the hostname that the policy allowed, closing a gap where a mismatched `Host` header could bypass a hostname-based allow rule.
+- `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` are now created during guest initialization alongside `/dev/fd`. Commands such as `printf 'echo hello\n' | bash /dev/stdin` work inside sandboxes, and existing entries are preserved when initialization runs again.

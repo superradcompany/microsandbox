@@ -1,10 +1,58 @@
 ---
-title: Work with files in a WebView
+title: Files and storage
 sidebarTitle: Files
-description: Choose which files can disappear with the VM and which ones belong in the app’s workspace.
+description: Read and write guest files, share a folder with the app, and choose when data should persist.
 ---
 
-## Write a temporary file
+Use `fs()` to read and write files inside the guest. Choose where to put each file based on how long it needs to live.
+
+| Location | Use it for | Lifetime |
+| --- | --- | --- |
+| Guest filesystem | Scratch files and installed tools | Save a checkpoint to resume with guest state. |
+| App-owned folder | User files that both the app and guest need | Files live in app storage across sandbox and app restarts. |
+| Named volume | Sharing files between sandboxes in the same WebView | The default volume is in memory and lasts until removal or WebView shutdown. |
+
+## Keep files in the app
+
+Create a `workspace` directory under the app's configured share root. Bind it to `/workspace` in the guest. Use a dedicated directory for the files you want the guest to access.
+
+For a known share root, configure `shareRootDirectory` in the [Swift engine](/mobile/sdk/swift/sandbox), `shareRootDir` in the [Kotlin engine](/mobile/sdk/kotlin/sandbox), or `shareRootDirectory` in `MicrosandboxFlutter.configure()` before creating the first sandbox.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("files")
+    .image("alpine")
+    .volume("/workspace") { $0.bind("workspace") }
+    .create()
+try await sandbox.fs().write("/workspace/note.txt", text: "hello from the sandbox")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("files")
+    .image("alpine")
+    .volume("/workspace") { bind("workspace") }
+    .create()
+sandbox.fs().write("/workspace/note.txt", "hello from the sandbox")
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('files')
+    .image('alpine')
+    .volume('/workspace', (volume) => volume.bind('workspace'))
+    .create();
+await sandbox.fs().writeString('/workspace/note.txt', 'hello from the sandbox');
+```
+</CodeGroup>
+
+Check for `note.txt` in the app's share directory. Add `readonly()` to the mount when the guest only needs to read bundled inputs. See the volume API for [Swift](/mobile/sdk/swift/volumes), [Kotlin](/mobile/sdk/kotlin/volumes), and [Dart](/mobile/sdk/dart/volumes).
+
+<Accordion title="Write a temporary file in a custom WebView">
 
 Use the [bundled sandbox helper](/mobile/configuration#bundle-the-guest) from your WebView entry module. The path `/tmp/note.txt` lives inside the guest.
 
@@ -22,8 +70,8 @@ try {
 
 The WebView console should print `hello from the app`. The guest loses this file when the VM stops.
 
-## Keep files in the app
+The [mobile example](/mobile/bridge#files) mounts an app-owned workspace at `/workspace`. Use the example's `buildSandbox` to test the native share.
 
-The [mobile example](/mobile/bridge#files) mounts a workspace at `/workspace`. With the native bridge connected, write to `/workspace/note.txt` and check the app’s workspace directory on the device. The helper above boots a VM without a mount. Use the example’s `buildSandbox` to test the share.
+</Accordion>
 
 [Save a session](/mobile/snapshots) if you need to keep running processes as well.

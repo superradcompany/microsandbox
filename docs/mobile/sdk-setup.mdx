@@ -4,24 +4,26 @@ sidebarTitle: "SDK setup"
 description: "Start a sandbox from Swift, Kotlin or Flutter. The kernel and filesystem run on the device."
 ---
 
+Use the mobile SDK and WebView bundle from the same [preview source tree](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd). The [bundle preparation script](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/sdk/swift/Examples/MicrosandboxDemo/prepare-bundle.sh) prepares the WebView assets for both platforms.
+
 <Tabs>
   <Tab title="iOS">
 
-Use the `Microsandbox` Swift package on iOS 16 or later.
+Use the `Microsandbox` Swift package on iOS 16 or later. The preview build needs `MicrosandboxFFI.xcframework` with an iOS slice in `sdk/swift`.
 
 ### Add the Swift package
 
-Add `Microsandbox` to your `Package.swift` or Xcode project dependencies:
+Add the preview checkout's `sdk/swift` folder to your `Package.swift` or as a local package in Xcode:
 
 ```swift Package.swift
 dependencies: [
-    .package(url: "https://github.com/superradcompany/microsandbox", from: "0.8.5"),
+    .package(name: "Microsandbox", path: "/path/to/microsandbox/sdk/swift"),
 ],
 targets: [
     .target(
         name: "MyApp",
         dependencies: [
-            .product(name: "Microsandbox", package: "microsandbox"),
+            .product(name: "Microsandbox", package: "Microsandbox"),
         ]
     ),
 ]
@@ -80,7 +82,7 @@ Run isolated Linux sandboxes inside Android apps (API 26+) with the Microsandbox
 
 ### Add the Gradle dependency
 
-Add the Android artifact to your app module's `build.gradle.kts`:
+With the Android preview artifact available in your Gradle repositories, add it to your app module's `build.gradle.kts`:
 
 ```kotlin build.gradle.kts
 dependencies {
@@ -144,10 +146,11 @@ Use `microsandbox_flutter` with Dart 3.5 or later in the 3.x series and Flutter 
 
 ```yaml pubspec.yaml
 dependencies:
-  microsandbox_flutter: ^0.8.5
+  microsandbox_flutter:
+    path: /path/to/microsandbox/sdk/flutter
 ```
 
-On iOS, add `WebViewBundle` to the app target. On Android, put the bundle in `android/app/src/main/assets/msb-runtime/`.
+The plugin also needs the matching native preview SDK for your target. On iOS, add `WebViewBundle` to the app target. On Android, put the bundle in `android/app/src/main/assets/msb-runtime/` and declare `android.permission.INTERNET` when the guest needs outbound access.
 
 ### Run your first sandbox
 
@@ -203,5 +206,9 @@ Call `await MicrosandboxFlutter.configure(...)` before creating the first sandbo
 </Tabs>
 
 ## SDK references
+
+See [Sandbox lifecycle](/mobile/lifecycle) for starting and stopping a session, [Files and storage](/mobile/files) for sharing data with the app, and [Networking](/mobile/networking) and [Secrets](/mobile/secrets) for calling APIs.
+
+If you supply your own WebView and page, start with the [custom WebView quickstart](/mobile/quickstart).
 
 [Swift](/mobile/sdk/swift/sandbox) · [Kotlin](/mobile/sdk/kotlin/sandbox) · [Dart](/mobile/sdk/dart/sandbox)

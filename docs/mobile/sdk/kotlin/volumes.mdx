@@ -11,7 +11,7 @@ description: "Keep files across sandbox sessions in Android."
 fun volume(guestPath: String, configure: MountBuilder.() -> Unit): SandboxBuilder
 ```
 
-Mount a folder under your app's `shareRootDir` (`<filesDir>/msb-shares` by default), a named volume (`named(...)`), or temporary memory storage (`tmpfs().size(...)`).
+Mount a folder under your app's `shareRootDir` (`<filesDir>/msb-shares` by default), a named volume (`named(...)`), or temporary memory storage (`tmpfs()`). See [Files and storage](/mobile/files) for persistence behavior.
 
 <Accordion title="Example">
 
@@ -20,7 +20,7 @@ val sb = Sandbox.builder("app")
     .image("alpine")
     .volume("/workspace") { bind("workspace") }
     .volume("/readonly") { bind("assets").readonly() }
-    .volume("/tmp/scratch") { tmpfs().size(64.MiB) }
+    .volume("/tmp/scratch") { tmpfs() }
     .create()
 ```
 

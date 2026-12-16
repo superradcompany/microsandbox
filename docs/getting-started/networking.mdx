@@ -1,0 +1,16 @@
+---
+title: Networking across platforms
+sidebarTitle: Networking
+description: Compare how sandboxes connect and where network policies are enforced.
+---
+
+A network policy controls which connections a sandbox can open or accept. Outbound rules can match a destination, protocol, and port. Inbound rules govern traffic coming into the sandbox. To restrict a guest to one API, start with a default-deny policy and allow that API's host and port.
+
+| Platform | How the guest connects | Setup |
+| --- | --- | --- |
+| Desktop | The local runtime handles guest traffic on your machine. | [Native VM](/desktop/native/networking/overview) · [Wasm VM](/desktop/wasm/networking/overview) |
+| Mobile | The iOS or Android app provides the network connection. The SDK-managed WebView uses the app's native networking engine to enforce policy. | [Mobile networking](/mobile/networking) |
+| Web | Guest sockets start offline. A browser app can connect them through a Wisp relay and apply policy in WebAssembly. | [Browser networking](/web/sdk/typescript/networking) |
+| Cloud | The hosted runtime handles guest traffic. Cloud Services provide a public URL for a guest port. | [Cloud networking](/cloud/networking/overview) |
+
+To control where a guest can use a credential, pair the network policy with a [secret's host list](/getting-started/secrets).

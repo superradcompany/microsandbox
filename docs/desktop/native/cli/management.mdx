@@ -75,7 +75,7 @@ msb self uninstall
 
 `msb self update` always targets the latest release; it does not accept a version argument. Use `msb self downgrade <version>` to move to a supported older release.
 
-Run downgrade from the newer CLI before replacing it: the older binary does not contain rollback steps for newer migrations. If you already installed an older binary and see `database schema is newer than this msb binary`, follow the [catalog recovery steps](/desktop/native/migrations/v0.7#database-schema-is-newer-than-this-msb-binary). [Snapshot groups can also block downgrade](/desktop/native/migrations/v0.7#snapshot-groups-can-block-downgrade).
+Run downgrade from the newer CLI before replacing it: the older binary does not contain rollback steps for newer migrations. If you already installed an older binary and see `database schema is newer than this msb binary`, follow the [catalog recovery steps](/migrations/v0.7#database-schema-is-newer-than-this-msb-binary). [Snapshot groups can also block downgrade](/migrations/v0.7#snapshot-groups-can-block-downgrade).
 
 Only one downgrade can run per installation. A second command fails immediately; wait for the first to finish or cancel it before retrying.
 
@@ -101,6 +101,6 @@ A temporary clone probe checks whether flat roots can use native copy-on-write. 
 
 Storage checks exit with `0` for ready or eligible storage, `2` for a blocker or incomplete migration, `3` when a sandbox could not be inspected, and `1` for a command-level failure. Results for running sandboxes are provisional.
 
-Run `msb self repair --sandbox app` in a terminal when the report calls for repair, or omit `--sandbox` to select multiple sandboxes. The picker hides verified-ready sandboxes by default; press `r` to show them. Repair imports supported storage without asking you to choose disk versions. On macOS and Linux, it can also [repair host file permissions](/desktop/native/migrations/v0.7#repair-file-permissions). It asks before stopping a blocking VM and reports each sandbox's result. Unresolved cases offer a diagnostic report to review and copy for the maintainers; nothing is uploaded automatically. Safety confirmations are interactive. For JSON output limits and macOS maintenance requirements, see [sandbox storage repair](/desktop/native/migrations/v0.7#sandbox-storage-migration).
+Run `msb self repair --sandbox app` in a terminal when the report calls for repair, or omit `--sandbox` to select multiple sandboxes. The picker hides verified-ready sandboxes by default; press `r` to show them. Repair imports supported storage without asking you to choose disk versions. On macOS and Linux, it can also [repair host file permissions](/migrations/v0.7#repair-file-permissions). It asks before stopping a blocking VM and reports each sandbox's result. Unresolved cases offer a diagnostic report to review and copy for the maintainers; nothing is uploaded automatically. Safety confirmations are interactive. For JSON output limits and macOS maintenance requirements, see [sandbox storage repair](/migrations/v0.7#sandbox-storage-migration).
 
 See [Performance](/desktop/native/sandboxes/optimization) for interpreting these checks, choosing sandbox-level policies, and preparing the host storage and virtualization environment.

@@ -1,9 +1,9 @@
 ---
 title: "Volumes"
-description: "Keep files across sandbox sessions in Flutter."
+description: "Share files between sandboxes in the same Flutter WebView."
 ---
 
-Pass the `WebViewBridgeEngine` for your app as `engine` in the calls below.
+Pass the `WebViewBridgeEngine` for your app as `engine` in the calls below. For storage that survives an app restart, see [Files and storage](/mobile/files#keep-files-in-the-app).
 
 ## Named volumes
 
@@ -20,9 +20,7 @@ Create a volume with `Volume.builder(name).create(engine)`, list existing volume
 <Accordion title="Example">
 
 ```dart
-final vol = await Volume.builder('workspace')
-    .quota(128.mib)
-    .create(engine);
+final vol = await Volume.builder('workspace').create(engine);
 
 final config = Sandbox.builder('app')
     .image('alpine')

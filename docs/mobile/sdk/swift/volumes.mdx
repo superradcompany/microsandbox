@@ -11,7 +11,7 @@ description: "Keep files across sandbox sessions in iOS."
 public func volume(_ guestPath: String, _ configure: (MountBuilder) -> MountBuilder) -> SandboxBuilder
 ```
 
-Mount a folder under your app's `shareRootDirectory` (`.bind(_:)`, optionally `.readonly()` / `.noexec()`), a named volume (`.named(_:)`), or temporary memory storage (`.tmpfs().size(_:)`).
+Mount a folder under your app's `shareRootDirectory` (`.bind(_:)`, optionally `.readonly()` / `.noexec()`), a named volume (`.named(_:)`), or temporary memory storage (`.tmpfs()`). See [Files and storage](/mobile/files) for persistence behavior.
 
 <Accordion title="Example">
 
@@ -20,7 +20,7 @@ let sb = try await Sandbox.builder("app")
     .image("alpine")
     .volume("/workspace") { $0.bind("workspace") }
     .volume("/readonly") { $0.bind("assets").readonly() }
-    .volume("/tmp/scratch") { $0.tmpfs().size(64.mib) }
+    .volume("/tmp/scratch") { $0.tmpfs() }
     .create()
 ```
 

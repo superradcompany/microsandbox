@@ -7,7 +7,7 @@ icon: "download"
 
 For a [local hardware VM](/desktop/native/quickstart), install `msb` and `libkrunfw` before you create the first sandbox. The setup helper reuses an existing installation or downloads a compatible pair. Call it once when your application starts.
 
-The helpers below come with the full SDKs. The smaller local packages require a separate runtime installation. See the [package guide](/desktop/native/migrations/v0.8#sdk-distribution-migration) for SDK options and Go’s FFI setup.
+The helpers below come with the full SDKs. The smaller local packages require a separate runtime installation. See the [package guide](/migrations/v0.8#sdk-distribution-migration) for SDK options and Go’s FFI setup.
 
 ## Set up the runtime
 
@@ -153,7 +153,7 @@ Storage diagnostics require an explicit list of sandbox names or an explicit who
 - **Go:** `DiagnoseStorage(ctx, config, selection)`; `RecoverStorage(ctx, name, options)`.
 - **Ruby:** `Microsandbox.diagnose_storage(names:, all_sandboxes:, home:)`; `Microsandbox::Sandbox.recover_storage(name, ...)`.
 
-Recovery never starts or stops a VM. macOS legacy recovery requires the explicit `legacy_writers_stopped` confirmation (`legacyWritersStopped` in TypeScript, `LegacyWritersStopped` in Go) under the maintenance conditions in the repair guide. Empty selections import or resume the validated current view; explicit candidate selection requires acknowledgement that it may omit later writes. See [sandbox storage repair](/desktop/native/migrations/v0.7#sandbox-storage-migration) for the CLI workflow and recovery limits.
+Recovery never starts or stops a VM. macOS legacy recovery requires the explicit `legacy_writers_stopped` confirmation (`legacyWritersStopped` in TypeScript, `LegacyWritersStopped` in Go) under the maintenance conditions in the repair guide. Empty selections import or resume the validated current view; explicit candidate selection requires acknowledgement that it may omit later writes. See [sandbox storage repair](/migrations/v0.7#sandbox-storage-migration) for the CLI workflow and recovery limits.
 
 ### Bring your own runtime
 
@@ -272,7 +272,7 @@ Ensure reuses an existing runtime before extracting the archive. Resolve only fi
 | Feature unsupported by an older runtime | Upgrade the selected runtime. Updating the SDK alone may leave it unchanged. |
 | Embedded archive unavailable | Use a native SDK built with embedding, or choose a directory, archive, or download source. |
 
-For existing installations, see the [v0.7 migration guide](/desktop/native/migrations/v0.7) before upgrading a shared database. Helper details are available below.
+For existing installations, see the [v0.7 migration guide](/migrations/v0.7) before upgrading a shared database. Helper details are available below.
 
 ## API reference
 
@@ -470,7 +470,7 @@ Install and ensure now return the selected runtime paths. Rust's four helper nam
 
 Use storage diagnostics when an older sandbox cannot start because its storage needs repair. Select the sandbox names or the whole home explicitly. Diagnostics report problems and space requirements without migrating data; results for running sandboxes are provisional.
 
-Recovery never starts or stops a VM. macOS legacy recovery requires explicit confirmation that legacy writers are stopped, under the maintenance conditions in the migration guide. Empty selections import or resume the validated current view; explicit candidate selection requires acknowledgement that it may omit later writes. See [sandbox storage migration](/desktop/native/migrations/v0.7) for the CLI workflow and recovery limits.
+Recovery never starts or stops a VM. macOS legacy recovery requires explicit confirmation that legacy writers are stopped, under the maintenance conditions in the migration guide. Empty selections import or resume the validated current view; explicit candidate selection requires acknowledgement that it may omit later writes. See [sandbox storage migration](/migrations/v0.7) for the CLI workflow and recovery limits.
 
 <CodeGroup>
 ```typescript TypeScript

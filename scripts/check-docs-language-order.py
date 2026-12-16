@@ -105,16 +105,21 @@ def check_navigation() -> List[str]:
                 registered.add(item)
                 if owner == "guide" and item != owner:
                     if not any(item.startswith(prefix + "/how-to/") for prefix in environments):
-                        failures.append(f"docs.json: only examples belong in Guide: {item}")
+                        failures.append(f"docs.json: only examples belong in Examples: {item}")
+                elif owner == "changelog":
+                    if not (item.startswith("changelog/") or item.startswith("migrations/")):
+                        failures.append(f"docs.json: only releases and migrations belong in Changelog: {item}")
                 elif owner in environments and item.startswith(owner + "/how-to/"):
-                    failures.append(f"docs.json: example belongs in Guide: {item}")
+                    failures.append(f"docs.json: example belongs in Examples: {item}")
+                elif owner in environments and (
+                    item.startswith(owner + "/changelog/") or item.startswith(owner + "/migrations/")
+                ):
+                    failures.append(f"docs.json: release or migration belongs in Changelog: {item}")
                 elif item != owner and not item.startswith(owner + "/"):
                     failures.append(f"docs.json: {item} is outside {owner}/")
                 continue
             if sdk_languages and not item.get("icon"):
                 failures.append(f"docs.json: missing SDK language icon for {item.get('group')}")
-            if "icon" in item and not sdk_languages:
-                failures.append(f"docs.json: unexpected sidebar icon on {item.get('group')}")
             if "openapi" in item:
                 if not item["openapi"]["directory"].startswith(owner + "/"):
                     failures.append(f"docs.json: API output is outside {owner}/")
@@ -127,15 +132,25 @@ def check_navigation() -> List[str]:
             visit(children, owner, item.get("group") == "SDKs")
 
     tabs = config["navigation"]["tabs"]
-    if [tab["tab"] for tab in tabs] != ["Start", "Desktop", "Mobile", "Web", "Cloud", "Guide", "Enterprise", "Playground"]:
+    if [tab["tab"] for tab in tabs] != [
+        "Start",
+        "Desktop",
+        "Mobile",
+        "Web",
+        "Cloud",
+        "Examples",
+        "Changelog",
+        "Enterprise",
+        "Playground",
+    ]:
         failures.append("docs.json: unexpected top-level navigation")
     for tab in tabs:
-        if tab["tab"] == "Guide":
+        if tab["tab"] == "Examples":
             groups = tab.get("groups", [])
             if [group["group"] for group in groups] != ["Examples"]:
-                failures.append("docs.json: Guide must contain only the Examples group")
+                failures.append("docs.json: Examples must contain only the Examples group")
             if not groups or groups[0].get("pages", [])[:1] != ["guide"]:
-                failures.append("docs.json: Guide must open the example list")
+                failures.append("docs.json: Examples must open the example list")
             for group in groups:
                 for item in group.get("pages", []):
                     if isinstance(item, dict) and item.get("group") in platforms:
@@ -148,6 +163,9 @@ def check_navigation() -> List[str]:
                         elif topic_groups.setdefault(topic(page), item["group"]) != item["group"]:
                             failures.append(f"docs.json: split topic {topic(page)} between sidebar groups")
             visit(groups, "guide")
+            continue
+        if tab["tab"] == "Changelog":
+            visit(tab.get("groups", []), "changelog")
             continue
         # Each Desktop option owns a separate set of references.
         if tab["tab"] == "Desktop":

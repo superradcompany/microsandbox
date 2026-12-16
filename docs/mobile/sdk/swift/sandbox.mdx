@@ -77,7 +77,7 @@ public func metrics() async throws -> SandboxMetrics
 public func logs(_ options: LogReadOptions = LogReadOptions()) async throws -> [LogEntry]
 ```
 
-Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+Inspect live metadata, lifecycle state, runtime counters, and recent guest console logs. See [Logs and metrics](/mobile/logs-and-metrics) for the available samples.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">setMemory()</span> / <span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
 

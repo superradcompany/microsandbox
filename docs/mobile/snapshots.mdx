@@ -1,10 +1,55 @@
 ---
-title: Save a WebView session
+title: Suspend and resume
 sidebarTitle: Suspend and resume
 description: Save the guest before the operating system reclaims the WebView.
 ---
 
+Use `suspend()` to save the guest's running state and release its memory. The SDK-managed WebView saves checkpoints to app-private disk storage. Resume with the same sandbox name, image, and checkpoint ID.
+
 ## Save a session
+
+This example starts an Alpine guest, saves it, then resumes it. Put the suspend call in your app's lifecycle handler and resume when the user returns.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("session").image("alpine").create()
+let checkpoint = try await sandbox.suspend(snapshotId: "primary")
+let resumed = try await Sandbox.builder("session").image("alpine")
+    .resume(snapshotId: checkpoint.snapshotId)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("session").image("alpine").create()
+sandbox.suspend("primary")
+val resumed = Sandbox.builder("session").image("alpine")
+    .resume("primary")
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('session').image('alpine').create();
+final checkpoint = await sandbox.suspend(snapshotId: 'primary');
+final resumed = await Sandbox.builder('session').image('alpine')
+    .resume(snapshotId: checkpoint.snapshotId);
+```
+</CodeGroup>
+
+## Handle backgrounding
+
+The native engines can attempt an automatic suspend when the app goes into the background. The operating system can interrupt that save. For a flow where the user needs to resume later, trigger a checkpoint while the app is active and wait for it to finish. Keep user files in an [app-owned folder](/mobile/files#keep-files-in-the-app).
+
+## Checkpoint or fork a running guest
+
+Use `snapshot(group)` for a checkpoint while leaving the guest running. Use `fork(newName)` to start a second guest from a checkpoint of the current one. App-owned folders and named volumes still point to the same backing storage. Use separate storage when both guests need independent copies of those files.
+
+See the snapshot references for [Swift](/mobile/sdk/swift/snapshots), [Kotlin](/mobile/sdk/kotlin/snapshots), and [Dart](/mobile/sdk/dart/snapshots).
+
+<Accordion title="Save a checkpoint in a custom WebView">
 
 Check that the view has access to the Origin Private File System (OPFS). Use the [bundled sandbox helper](/mobile/configuration#bundle-the-guest) to recreate the builder with the same guest files.
 
@@ -33,8 +78,8 @@ try {
 
 Check for `step 2` in the WebView console. When you finish testing, remove the snapshot with `await store.remove("lesson-1")`.
 
-## Handle backgrounding
-
-The [mobile example](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-unkernel/web/src/main.ts) uses `attachPageLifecycle` to request a save when the page leaves the foreground. Mobile operating systems can interrupt that save. Keep important files in the [native workspace](/mobile/files#keep-files-in-the-app) as you go.
+The [mobile example](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/web/src/main.ts) uses `attachPageLifecycle` to request a save when the page leaves the foreground. Mobile operating systems can interrupt that save. Keep important files in the [native workspace](/mobile/files#keep-files-in-the-app) as you go.
 
 If OPFS is unavailable, `MemorySnapshotStore` keeps a snapshot only while the page is alive. Test a complete app restart on a real device.
+
+</Accordion>

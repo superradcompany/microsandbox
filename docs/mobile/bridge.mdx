@@ -4,7 +4,7 @@ sidebarTitle: "Native bridge"
 description: "Pass file and network requests from Linux to the native app."
 ---
 
-The [sample page](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-unkernel/web/src/main.ts) looks for the iOS message handler or Android interface before boot. It wraps that transport in `NativeBridgeClient`.
+The [sample page](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/web/src/main.ts) looks for the iOS message handler or Android interface before boot. It wraps that transport in `NativeBridgeClient`.
 
 ## Files
 
@@ -13,6 +13,8 @@ Use `createNativeBridgeShare` to serve a directory from the app over 9P. Choose 
 ## Network
 
 Use `createNativeBridgeNet` for TCP connections and DNS lookups through the native app. Only enable the bridge for your bundled page. Limit the destinations the native host accepts to the ones the app needs.
+
+For SDK-managed WebViews, see [Networking](/mobile/networking) for native policy enforcement and [Secrets](/mobile/secrets) for credential substitution.
 
 ## Saving the session
 
