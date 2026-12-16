@@ -1599,11 +1599,21 @@ async fn apply_path_attrs(
     attrs: FsSetAttrs,
 ) -> Result<(), String> {
     if let Some(size) = attrs.size {
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .await
-            .map_err(|e| format!("open for truncate: {e}"))?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true);
+        if !follow_symlink {
+            // A symlink has no length of its own, so refuse instead of resizing
+            // its target. `O_NOFOLLOW` also prevents the path from changing
+            // into a symlink between a check and the open.
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(path).await.map_err(|e| {
+            if !follow_symlink && e.raw_os_error() == Some(libc::ELOOP) {
+                "resize on symlink without following is not supported".to_owned()
+            } else {
+                format!("open for truncate: {e}")
+            }
+        })?;
         file.set_len(size)
             .await
             .map_err(|e| format!("set_len: {e}"))?;
@@ -2352,6 +2362,48 @@ mod tests {
         let (resp, _) =
             read_file_inline(dangling.to_str().unwrap(), FS_INLINE_MAX_BYTES as u64).await;
         assert!(!resp.ok);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn path_resize_respects_follow_symlink() {
+        let dir = test_path("setstat-size-symlink");
+        std::fs::create_dir(&dir).unwrap();
+
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"original").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_str = link.to_string_lossy().into_owned();
+
+        // A symlink has no length of its own; without following, reject instead
+        // of truncating the target.
+        let err = apply_path_attrs(
+            &link_str,
+            false,
+            FsSetAttrs {
+                size: Some(0),
+                ..FsSetAttrs::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        // Following the link still resizes its target.
+        apply_path_attrs(
+            &link_str,
+            true,
+            FsSetAttrs {
+                size: Some(0),
+                ..FsSetAttrs::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

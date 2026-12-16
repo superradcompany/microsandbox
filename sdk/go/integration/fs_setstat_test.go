@@ -135,7 +135,8 @@ func TestFsSetStatHandleFields(t *testing.T) {
 }
 
 // TestFsSetStatFollowSymlink verifies followSymlink false changes the link
-// itself while true changes its target.
+// itself while true changes its target, and that resizing a symlink without
+// following is rejected.
 func TestFsSetStatFollowSymlink(t *testing.T) {
 	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
@@ -179,6 +180,20 @@ func TestFsSetStatFollowSymlink(t *testing.T) {
 	}
 	if got := targetStat.ModTime.Unix(); got != targetMod.Unix() {
 		t.Errorf("target ModTime = %d, want %d", got, targetMod.Unix())
+	}
+
+	// A symlink has no length of its own, so resizing without following must
+	// be refused rather than truncating the target.
+	size := uint64(0)
+	if err := fs.SetStat(ctx, link, false, microsandbox.FsSetAttrs{Size: &size}); err == nil {
+		t.Fatal("SetStat size on link without follow succeeded, want error")
+	}
+	targetStat, err = fs.Stat(ctx, target)
+	if err != nil {
+		t.Fatalf("Stat target after rejected resize: %v", err)
+	}
+	if got, want := targetStat.Size, int64(len("target")); got != want {
+		t.Errorf("target Size after rejected resize = %d, want %d", got, want)
 	}
 
 	entries, err := fs.List(ctx, dir)
