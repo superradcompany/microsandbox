@@ -968,6 +968,10 @@ struct NetworkOpts {
     /// Sandbox-wide secret violation action: "block", "block-and-log",
     /// "block-and-terminate".
     secret_violation_action: Option<String>,
+    /// Hosts that may receive a secret's placeholder unchanged. Accepts exact
+    /// hosts, `*.example.com`, and `*`.
+    #[serde(default)]
+    allow_secret_placeholders_for: Vec<String>,
     /// Trust the host's extra CA certificates inside the guest.
     trust_host_cas: Option<bool>,
     /// HTTP denial response settings.
@@ -1696,6 +1700,11 @@ fn apply_network(
     if let Some(ref violation) = net.secret_violation_action {
         let action = parse_violation_action(violation)?;
         builder = builder.network(move |n| n.secret_violation_action(action));
+    }
+
+    // Sandbox-wide secret placeholder hosts. Repeated hosts stay additive.
+    for host in &net.allow_secret_placeholders_for {
+        builder = builder.network(|n| n.allow_secret_placeholders_for(host));
     }
 
     // Ports nested inside network object.
@@ -8135,6 +8144,57 @@ mod tests {
         let config = builder.build().await.unwrap();
         assert_eq!(config.spec.network.tcp_accept_queue_size, Some(4096));
         assert_eq!(config.spec.network.max_inbound_tcp_connections, Some(0));
+    }
+
+    #[tokio::test]
+    async fn network_secret_placeholder_hosts_reach_the_sandbox_config() {
+        let net: super::NetworkOpts = serde_json::from_value(serde_json::json!({
+            "allow_secret_placeholders_for": [
+                "api.anthropic.com",
+                "*.anthropic.com",
+                "*"
+            ]
+        }))
+        .unwrap();
+        let builder = microsandbox::Sandbox::builder("secret-placeholders").image("alpine");
+        let Ok(builder) = super::apply_network(builder, &net) else {
+            panic!("apply_network rejected valid secret placeholder hosts");
+        };
+        let config = builder.build().await.unwrap();
+        let hosts = config
+            .spec
+            .network
+            .secrets
+            .and_then(|secrets| secrets.passthrough_hosts)
+            .expect("global hosts");
+
+        assert_eq!(
+            serde_json::to_value(&hosts).unwrap(),
+            serde_json::json!([
+                { "exact": "api.anthropic.com" },
+                { "wildcard": "*.anthropic.com" },
+                "any"
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn omitted_network_secret_placeholder_hosts_stay_absent() {
+        let net: super::NetworkOpts = serde_json::from_value(serde_json::json!({})).unwrap();
+        let builder = microsandbox::Sandbox::builder("secret-placeholders-empty").image("alpine");
+        let Ok(builder) = super::apply_network(builder, &net) else {
+            panic!("apply_network rejected omitted secret placeholder hosts");
+        };
+        let config = builder.build().await.unwrap();
+
+        assert_eq!(
+            config
+                .spec
+                .network
+                .secrets
+                .and_then(|secrets| secrets.passthrough_hosts),
+            None
+        );
     }
 
     #[tokio::test]

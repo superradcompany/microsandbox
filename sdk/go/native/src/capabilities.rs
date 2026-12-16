@@ -51,6 +51,12 @@ pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
     true
 }
 
+/// Capability marker for sandbox-wide secret placeholder hosts.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_network_secret_placeholder_hosts() -> bool {
+    true
+}
+
 /// Advertise enforcement of the snapshot import byte limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_snapshot_import_budget() {}

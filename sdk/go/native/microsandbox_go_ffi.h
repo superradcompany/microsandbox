@@ -1095,6 +1095,11 @@ bool msb_supports_exec_rlimits(void);
 bool msb_supports_sandbox_rlimits(void);
 
 /**
+ * Capability marker for sandbox-wide secret placeholder hosts.
+ */
+bool msb_supports_network_secret_placeholder_hosts(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
