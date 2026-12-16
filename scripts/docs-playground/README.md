@@ -141,8 +141,42 @@ Keep these files local. Restores share the captured VM’s boot ID and process s
 
 With the `python` image built, run `node scripts/docs-playground/opencode/mapping.mjs`. The probe reads separate offsets through an open descriptor and a memory mapping. It runs without a checkpoint first, then repeats across suspend and resume. On Wakrun 0.1.0 the second run fails the assertion for the old share. Look for `errno: 5` (I/O error) and `fault_exit: -7` (SIGBUS). The guest tmpfs control and a fresh open of the same shared path should both pass.
 
-## Hosting
+## Host the playground on R2
 
-The files under `docs/playground-assets/` are generated and ignored by Git. Build them before packaging the site or serve the generated directory at the same origin under `/playground-assets/`. Serve the `.mjs` modules with a JavaScript MIME type. Serve the generated `.gz` files as binary gzip files without applying an additional HTTP content encoding. The worker decompresses the responses itself. Deploy the modules and all generated images together so the worker’s byte counts match the payloads.
+Mintlify serves the docs. The playground and the guide demos load a single version of their JavaScript, fonts and Linux images from `https://assets.microsandbox.dev/playground/<release>/`. A local preview on `localhost`, `127.0.0.1` or `[::1]` always reads the generated files in `docs/playground-assets/`. Git ignores that directory.
 
-The guest agent and kernel must agree on the boot protocol. Test with the distribution build of the agent before publishing. The preview does not require dashboard credentials or a backend command endpoint.
+### Connect the domain once
+
+Use Wrangler 4 in the Cloudflare account that owns `microsandbox.dev`. Check the account with `wrangler whoami` and set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_ZONE_ID` to the account and zone IDs. Use a new bucket dedicated to public assets. Connecting the custom domain makes every object in the bucket publicly readable. Keep the private release bucket separate.
+
+```sh
+wrangler r2 bucket create microsandbox-assets
+wrangler r2 bucket cors set microsandbox-assets --file scripts/docs-playground/r2-cors.json
+wrangler r2 bucket domain add microsandbox-assets --domain assets.microsandbox.dev --zone-id "$CLOUDFLARE_ZONE_ID" --min-tls 1.2
+wrangler r2 bucket domain list microsandbox-assets
+```
+
+Wait for the domain and certificate to become active. The [custom domain](https://developers.cloudflare.com/r2/buckets/public-buckets/) serves the public files over HTTPS. The [CORS policy](https://developers.cloudflare.com/r2/buckets/cors/) permits browser reads from the docs and preview sites. Uploads require Cloudflare credentials. Leave public `r2.dev` access off.
+
+### Publish a build
+
+Build all images with the matching distribution guest agent, run the tests above and review the list of files first. The build records their SHA-256 hashes in `build/playground-release.json`. The release command refuses a partial build or files that changed after the build.
+
+```sh
+node scripts/docs-playground/release.mjs
+node scripts/docs-playground/check-hosting.mjs
+```
+
+The browser check uses Playwright with Chromium and serves both origins from local files. Set `MSB_BROWSER_CHANNEL=chrome` to use an installed Chrome. It loads the picker, starts Alpine, runs Redis and checks that three parallel VMs share one worker download.
+
+The following command uploads the listed files to a path derived from their hashes. It downloads each object through the custom domain and verifies its checksum, MIME type and CORS response. If a transfer fails, rerun the command. It skips existing uploads and still verifies every file. The browser worker decompresses the `.gz` files itself, so they must have the `application/gzip` type with no `Content-Encoding`.
+
+```sh
+node scripts/docs-playground/release.mjs --upload
+```
+
+Only after every file passes, set `release` in `docs/playground.js` to the printed ID. Run `node scripts/docs-playground/check-hosting.mjs --live` to exercise the pinned release through the public domain before deploying the docs. The test serves the local launchers in Chromium and fetches the workers, fonts and Linux images from R2.
+
+Check `/playground#alpine` and `/desktop/wasm/how-to/data/redis#try` in a hosted preview. Confirm that Alpine prints the Linux kernel version and Redis returns `Hello from Linux` after you press Enter. To check an existing upload again, run `node scripts/docs-playground/release.mjs --verify` from the same build.
+
+Keep the previous release available for open tabs and cached pages. To roll back, restore its ID in `docs/playground.js` and redeploy the docs. An empty ID uses same-origin files on every host.

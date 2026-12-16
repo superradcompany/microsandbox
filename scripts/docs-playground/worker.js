@@ -21,7 +21,7 @@ function progress(stage, loaded, total) {
 // Report wire bytes, not decompressed sizes. A proxy may omit Content-Length.
 async function download(name, label) {
   progress(label, completed, totalBytes);
-  const response = await fetch(new URL(name + ".gz", self.location.href));
+  const response = await fetch(new URL(name + ".gz", import.meta.url));
   if (!response.ok || !response.body) throw new Error(label + " failed (HTTP " + response.status + ")");
   let loaded = 0;
   const measured = response.body.pipeThrough(new TransformStream({

@@ -1,7 +1,19 @@
 (() => {
   // Mintlify swaps the article on navigation. Load xterm only while the playground is open.
   if (window.__msbPlayground) return;
-  window.__msbPlayground = true;
+  // Pin the launcher, worker and guest images together. A local Mintlify
+  // preview always uses the files produced by scripts/docs-playground/build.mjs.
+  const release = "e6e9f6559aa4f4e88e99eaf2";
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const base = release && !local
+    ? `https://assets.microsandbox.dev/playground/${release}/`
+    : "/playground-assets/";
+  window.__msbPlayground = { base };
+  for (const weight of [400, 700]) {
+    const source = `url("${base}maple-mono-${weight}.woff2") format("woff2")`;
+    document.fonts.add(new FontFace("Playground Maple Mono", source, { weight: String(weight), display: "swap" }));
+  }
+  window.dispatchEvent(new Event("msb-playground-ready"));
   let current;
   let dispose;
 
@@ -21,7 +33,7 @@
     const session = current = { root };
     root.textContent = "Opening playground…";
     try {
-      const { mount } = await import("/playground-assets/terminal.mjs");
+      const { mount } = await import(base + "terminal.mjs");
       if (session === current) dispose = mount(root);
     } catch {
       if (session !== current) return;

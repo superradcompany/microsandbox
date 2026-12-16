@@ -1,16 +1,3 @@
-@font-face {
-  font-family: "Playground Maple Mono";
-  src: url("/playground-assets/maple-mono-400.woff2") format("woff2");
-  font-weight: 400;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Playground Maple Mono";
-  src: url("/playground-assets/maple-mono-700.woff2") format("woff2");
-  font-weight: 700;
-  font-display: swap;
-}
-
 /* A custom Mintlify page gives the terminal the entire viewport below the
    global header. Only the picker and the terminal buffer scroll. */
 html:has(#msb-playground) { overflow: hidden; }

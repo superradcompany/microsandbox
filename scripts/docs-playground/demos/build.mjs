@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { recipes } from "./recipes.js";
 
-export function buildDemos({ root, sizes, compress, sdk }) {
+export function buildDemos({ root, sizes, compress, sdk, workerFlags }) {
   const images = {};
   // Keep optional workloads out of the distro picker. An absent image
   // removes every corresponding launch action, including direct links.
@@ -29,5 +29,5 @@ export function buildDemos({ root, sizes, compress, sdk }) {
     .map(name => readFileSync(require.resolve(name + "/LICENSE"), "utf8")).join("\n");
   bundle("workspace.js", "workspace.mjs", ["--loader:.css=text", "--banner:js=/*\n" + licenses + "\n*/"]);
   bundle("client.js", "demos.mjs", ["--external:./workspace.mjs", "--define:DEMO_IMAGES=" + JSON.stringify(images)]);
-  bundle("worker.js", "demo-worker.mjs", ["--loader:.py=text", "--inject:./scripts/docs-playground/worker-activity.js", "--alias:unkernel=" + sdk.resolve("unkernel/web")]);
+  bundle("worker.js", "demo-worker.mjs", [...workerFlags, "--alias:unkernel=" + sdk.resolve("unkernel/web")]);
 }

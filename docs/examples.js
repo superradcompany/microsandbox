@@ -41,7 +41,9 @@
   // Leave the ordinary MDX links and runtime switch usable on a docs-only
   // build. The optional module lists precisely the images built for this site.
   function loadExamples() {
-    loading ??= import("/playground-assets/demos.mjs").then(module => {
+    // Mintlify can load the site scripts in either order.
+    if (!window.__msbPlayground) return;
+    loading ??= import(window.__msbPlayground.base + "demos.mjs").then(module => {
       library = module;
       sync();
     }, () => console.warn("Browser examples unavailable. Build the playground assets to enable them."));
@@ -321,6 +323,7 @@
     mountExercise(path, demoFor(current?.topic));
   }
 
+  window.addEventListener("msb-playground-ready", sync, { once: true });
   window.addEventListener("hashchange", sync);
   window.addEventListener("popstate", sync);
   window.addEventListener("pageshow", sync);

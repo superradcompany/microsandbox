@@ -1,4 +1,5 @@
 import { watchSession } from "../activity.js";
+import { loadWorker } from "../worker-loader.js";
 import { mountDrive } from "../drive.js";
 import { available, recipes } from "./recipes.js";
 
@@ -57,8 +58,8 @@ async function assets(item, signal, update) {
 
 // File requests can overlap with output and keystrokes. Match replies by
 // sequence number and let the terminal stream flow independently.
-function vm(signal, progress, fail, activity) {
-  const worker = activity.track(new Worker(new URL("demo-worker.mjs", import.meta.url), { type: "module" }));
+function vm(signal, progress, fail, activity, createWorker) {
+  const worker = activity.track(createWorker());
   const pending = new Map();
   let seq = 0;
   function stop() {
@@ -151,13 +152,13 @@ export function mountDemo(host, item, backToPlayground) {
     draw(phase, loaded);
     clock = activity.every(() => draw(phase, loaded), 120);
     // The directory and the article's collapsed state never load xterm.
-    const [files, { mountWorkspace }] = await Promise.all([
-      assets(item, signal, progress), import("./workspace.mjs"),
+    const [files, { mountWorkspace }, createWorker] = await Promise.all([
+      assets(item, signal, progress), import("./workspace.mjs"), loadWorker("demo-worker.mjs", signal),
     ]);
     signal.throwIfAborted();
     progress("Booting Linux");
     const jobs = item.id === "parallel" ? item.value.split("\n").length : 1;
-    const workers = Array.from({ length: jobs }, () => vm(signal, progress, fail, activity));
+    const workers = Array.from({ length: jobs }, () => vm(signal, progress, fail, activity, createWorker));
     const buffers = [files.kernel.buffer, files.agentd.buffer, files.disk.buffer, files.terminal.buffer];
     if (files.archive) buffers.push(files.archive.buffer);
     const results = await Promise.all(workers.map((machine, index) =>

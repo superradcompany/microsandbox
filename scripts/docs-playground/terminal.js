@@ -1,5 +1,6 @@
 import { bindInterrupt } from "./terminal-keys.js";
 import { watchSession } from "./activity.js";
+import { loadWorker } from "./worker-loader.js";
 import { demos, mountDemo } from "./demos.mjs";
 import { mountDisplay } from "./desktop.js";
 import { mountDrive } from "./drive.js";
@@ -326,7 +327,9 @@ function mountView(view, previous, startupError, open) {
       if (!window.DecompressionStream || !window.WebAssembly) {
         throw new Error("This browser needs WebAssembly and gzip decompression to start Linux.");
       }
-      const session = worker = activity.track(new Worker("/playground-assets/worker.mjs", { type: "module" }));
+      const createWorker = await loadWorker("worker.mjs", controller.signal);
+      if (disposed) return;
+      const session = worker = activity.track(createWorker());
       function reveal(target) {
         if (session !== worker) return;
         activity.cancel(timer);
@@ -414,7 +417,7 @@ function mountView(view, previous, startupError, open) {
       };
       worker.postMessage({ type: "start", image, size: display?.size, cols: term.cols, rows: term.rows });
     } catch (error) {
-      backToImages(error.message);
+      if (!disposed) backToImages(error.message);
     }
   }
 

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { buildDemos } from "./demos/build.mjs";
 import { presets, readImage } from "./images.mjs";
+import { recordBuild } from "./release.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const out = resolve(root, "docs/playground-assets");
@@ -55,8 +56,15 @@ for (const [id, preset] of Object.entries(presets)) {
   console.log(preset.name, (bytes / 1e6).toFixed(1), "MB");
 }
 
+// A blob URL has no directory. Give relative URLs in both the SDK and guest
+// code the original worker URL while keeping native module URLs in local builds.
+const workerFlags = [
+  "--loader:.py=text", "--inject:./scripts/docs-playground/worker-activity.js",
+  "--banner:js=const msbWorkerURL = globalThis.__msbWorkerURL ?? import.meta.url;",
+  "--define:import.meta.url=msbWorkerURL",
+];
 execFileSync(process.env.ESBUILD || "esbuild", [
-  "scripts/docs-playground/worker.js", "--bundle", "--loader:.py=text", "--inject:./scripts/docs-playground/worker-activity.js", "--format=esm", "--platform=browser",
+  "scripts/docs-playground/worker.js", "--bundle", ...workerFlags, "--format=esm", "--platform=browser",
   "--define:IMAGES=" + JSON.stringify(choices),
   "--target=es2022", "--minify", "--outfile=docs/playground-assets/worker.mjs",
 ], { cwd: root, stdio: "inherit" });
@@ -102,4 +110,5 @@ if (choices.python) {
   ], { cwd: root, stdio: "inherit" });
 }
 
-buildDemos({ root, sizes, compress, sdk });
+buildDemos({ root, sizes, compress, sdk, workerFlags });
+recordBuild(sizes);
