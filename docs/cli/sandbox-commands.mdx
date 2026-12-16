@@ -889,22 +889,25 @@ The `s` field in JSON output identifies the source:
   If startup failed, logs include the failure stage and a troubleshooting hint.
 </Tip>
 
-## msb sandbox events
+<span id="msb-sandbox-events" />
 
-Read recorded events for one sandbox or for all sandboxes in the selected backend.
-Event streaming is available on local Linux and macOS hosts. Selecting cloud
-returns an unsupported-operation error.
+## msb events
+
+Read recorded events from every sandbox in the selected local home. Pass a
+sandbox name to read only its events. Event streaming is available on local
+Linux and macOS hosts. Selecting cloud returns an unsupported-operation error.
+The grouped form `msb sandbox events` is equivalent.
 Use `--record-events network` at creation to record network policy denials.
-See [Network policy events](/sandboxes/logs#network-policy-events).
+See [Network policy events](/sandboxes/events#network-policy-events).
 
 ```bash
-msb sandbox events web --follow
-msb sandbox events --all --category network --follow
-msb sandbox events --all --since 10m --json
+msb events web --follow
+msb events --category network --follow
+msb events --since 10m --json
 ```
 
 `--follow` replays retained events, then waits for new ones until you press
-Ctrl-C. With `--all`, it also discovers new sandboxes with recording enabled.
+Ctrl-C. With no name, it also discovers new sandboxes with recording enabled.
 The combined output can interleave entries from different sandboxes. Retained
 events can be read by name even after the sandbox has been deleted.
 Use `--category network` to view only network events. Repeat `--category` or
@@ -912,8 +915,8 @@ pass a comma-separated list to include multiple categories. Omit the filter to
 see every recorded category.
 
 Use `--since` with an RFC 3339 timestamp or a relative duration such as `10m`.
-`--from-cursor <cursor>` resumes a named sandbox after a retained event. Use
-the cursor from `--json` output.
+`--from-cursor <cursor>` resumes a named sandbox after a retained event. Pass
+the sandbox name and the cursor from `--json` output.
 `--json` emits one event per line. Filter on top-level fields such as
 `category`, `kind`, and `outcome`. Event-specific fields are in `details`.
 `run_id` is present when the runtime recorded it.

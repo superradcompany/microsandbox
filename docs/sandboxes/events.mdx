@@ -1,0 +1,189 @@
+---
+title: Events
+description: Record and read structured sandbox events on a local host.
+icon: "bolt"
+---
+
+Sandbox events are structured records you can replay or follow through the CLI
+and SDK. Network policy is the first category. Record and read events on local
+Linux and macOS sandboxes. Cloud returns an unsupported-operation error.
+
+```bash
+msb create alpine --name audit-demo --record-events network
+msb events audit-demo --follow
+```
+
+This records network policy denials at the default log level.
+
+## Read events
+
+Omit the sandbox name to read across the selected local Microsandbox home. Each JSON
+line identifies the sandbox, category, kind, and outcome. Event-specific fields
+are in `details`.
+
+```bash
+msb events --category network --follow --json
+```
+
+Omit `--follow` to replay retained events and exit. A live follower continues
+when retention removes older files. A saved cursor into an evicted file expires.
+See the [CLI reference](/cli/sandbox-commands#msb-events) for time filters,
+resuming a named stream with a cursor, and a JSON example.
+
+## Network policy events
+
+Enable recording in your sandbox YAML.
+
+```yaml
+events:
+  record: [network]
+```
+
+To record DNS denials and successful secret substitutions, use separate filters
+in sandbox YAML.
+
+```yaml
+events:
+  record:
+    - category: network
+      kind: dns
+      outcomes: [denied]
+    - category: network
+      kind: secret
+      outcomes: [substituted]
+```
+
+An event is recorded when it matches every field in any one filter. Omit
+`kind` to include every kind and `directions` to include both `ingress` and
+`egress`. An empty outcomes or directions list matches no events.
+
+| Kind | Recorded outcomes |
+| --- | --- |
+| `dns`, `connection` | `allowed`, `denied` |
+| `secret` | `substituted`, `blocked`, `blocked_and_logged`, `blocked_and_terminated`, `passthrough` |
+
+Omitting `outcomes` or selecting `denied` includes DNS and connection denials
+and the logged or terminating secret blocks. Select `blocked` explicitly to
+record silent secret blocks. `blocked_and_terminated` means the proxy requested
+termination. `passthrough` records a placeholder observed in an unchanged
+header of an inspected HTTP request under an explicit passthrough rule.
+It only covers request headers the proxy already inspects. It does not report
+opaque traffic, requests that bypass inspection, or placeholders in bodies or
+query strings.
+
+Omit `events.record` to inherit the local default from `sandbox_defaults.events.record`
+in `config.json`. Set `events.record` to `[]` or use `--no-record-events` to
+turn off recording for one sandbox. Administrators can enforce filters.
+[Managed configuration](/enterprise/managed-configuration#require-network-policy-event-recording)
+
+Records omit credential values, query values, and request bodies. A secret
+substitution identifies the environment variable and the field that received it.
+A successful substitution means the handler accepted the rewritten bytes for
+forwarding.
+
+Recording stays enabled across restarts with a supporting SDK and runtime.
+Older Microsandbox versions can restart the sandbox without recording.
+
+## Read events from the SDK
+
+Pass a list of categories to filter an SDK event stream. Omit the list or pass
+an empty list to read every recorded category.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sandbox = await Sandbox.builder("audit-demo")
+    .image("alpine")
+    .recordEvents(["network"])
+    .create();
+
+const events = await sandbox.eventStream({ categories: ["network"], follow: true });
+for await (const event of events) {
+    console.log(event.kind, event.outcome, event.details.destination);
+}
+```
+
+```rust Rust
+use futures::TryStreamExt;
+use microsandbox::{Sandbox, logs::{EventCategory, EventStreamOptions}};
+
+let sandbox = Sandbox::builder("audit-demo")
+    .image("alpine")
+    .record_events([EventCategory::Network])
+    .create()
+    .await?;
+
+let options = EventStreamOptions::new(Default::default(), None, true)
+    .categories([EventCategory::Network]);
+let mut events = sandbox.event_stream(&options).await?;
+while let Some(event) = events.try_next().await? {
+    println!("{} {}", event.kind(), event.outcome());
+}
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sandbox = await Sandbox.create(
+    "audit-demo", image="alpine", record_events=["network"]
+)
+events = await sandbox.event_stream(categories=["network"], follow=True)
+
+async for event in events:
+    print(event.kind, event.outcome, event.details["destination"])
+```
+
+```go Go
+sandbox, err := m.CreateSandbox(ctx, "audit-demo",
+    m.WithImage("alpine"), m.WithRecordEvents(m.EventCategoryNetwork),
+)
+if err != nil {
+    return err
+}
+
+events, err := sandbox.EventStream(ctx, m.EventStreamOptions{
+    Categories: []m.EventCategory{m.EventCategoryNetwork},
+    Follow: true,
+})
+if err != nil {
+    return err
+}
+defer events.Close()
+
+for {
+    event, err := events.Recv(ctx)
+    if err != nil || event == nil {
+        return err
+    }
+    fmt.Println(event.Kind, event.Outcome, event.Details.Destination)
+}
+```
+
+```ruby Ruby
+sandbox = Microsandbox::Sandbox.create("audit-demo", image: "alpine", record_events: [:network])
+sandbox.event_stream(categories: [:network], follow: true).each do |event|
+  puts "#{event.kind} #{event.outcome} #{event.details.fetch('destination')}"
+end
+```
+</CodeGroup>
+
+## Retention
+
+Recorded events remain available after a sandbox stops or is deleted, including
+when a secret violation terminates an ephemeral sandbox. The runtime stores
+events and launch labels in private per-run journals under `$MSB_HOME/events`.
+Each run keeps up to four files, each at most 10 MiB. The runtime clears expired
+closed files when recording starts or rotates to a new file. It removes the
+oldest closed files first when the journal needs space, and keeps each run's
+metadata until its last file is gone.
+
+Set the age and shared byte budget in [`events`](/configuration#events). If the
+open files leave too little room, the runtime reports a recording error and writes
+the event to the regular runtime log. Network policy enforcement continues. The
+runtime log can disappear when the sandbox is deleted.
+
+The home budget covers all journals in the selected local home. Treat reads
+without a sandbox name as a host operator interface on a shared worker. Tenant-facing
+collectors need to authorize access using trusted sandbox ownership metadata.
+Saved event labels provide context for ingestion.

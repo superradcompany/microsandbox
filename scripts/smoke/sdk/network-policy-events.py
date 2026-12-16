@@ -349,7 +349,6 @@ async def network_events_cli(*args, follow=False):
     flags = ["--follow"] if follow else []
     return await asyncio.create_subprocess_exec(
         os.environ["MSB_PATH"],
-        "sandbox",
         "events",
         "--json",
         *args,
@@ -473,7 +472,7 @@ async def check_ephemeral_policy_replay():
         violation, = [event for event in named if event["kind"] == "secret"]
         assert violation["outcome"] == "blocked_and_terminated"
         assert DUMMY_TOKEN not in json.dumps(violation)
-        assert [event for event in await replay_network_events("--all") if event["sandbox"] == name] == named
+        assert [event for event in await replay_network_events() if event["sandbox"] == name] == named
 
         dns = next(event for event in named if event["details"]["destination"] == DNS_MARKER)
         resumed = await replay_network_events(name, "--from-cursor", dns["cursor"])
@@ -484,7 +483,7 @@ async def check_ephemeral_policy_replay():
         ]
         assert [event.cursor for event in sdk_resumed] == [event["cursor"] for event in resumed]
 
-        follower = await network_events_cli("--all", follow=True)
+        follower = await network_events_cli(follow=True)
         try:
             async def find_violation():
                 async for line in follower.stdout:
@@ -542,7 +541,7 @@ async def check_cli_aggregation():
 
     async with sandbox("audit-first", network=network) as first:
         follower = await network_events_cli(
-            "--all", "--category", "network,network", "--category", "network", follow=True
+            "--category", "network,network", "--category", "network", follow=True
         )
         try:
             assert not (await lookup(first, before)).success
@@ -579,7 +578,7 @@ async def check_cli_aggregation():
                     cutoff = datetime.fromtimestamp(
                         (first_event["timestamp_ms"] + 1) / 1000, tz=timezone.utc
                     ).isoformat()
-                    combined = await replay_network_events("--all", "--since", cutoff)
+                    combined = await replay_network_events("--since", cutoff)
                     assert {
                         (event["sandbox"], event["details"]["destination"], event["run_id"])
                         for event in combined

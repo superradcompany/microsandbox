@@ -512,7 +512,7 @@ Stream captured entries from the same [log sources](/sandboxes/logs#sources) as 
 eventStream(opts?: EventStreamOptions): Promise<EventStream>
 ```
 
-Read [recorded sandbox events](/sandboxes/logs#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
 
 Options include `categories`, `since` or `fromCursor`, an exclusive `until`, and `follow` (default `false`). `categories` has type `readonly EventCategory[]`, where `EventCategory` is currently `"network"`.
 
@@ -1483,7 +1483,7 @@ Attach many labels at once.
 recordEvents(categories: EventCategory[]): this
 ```
 
-Use `["network"]` to record network policy denials. Omitting the setting inherits the local defaults. Pass an empty array to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/logs#network-policy-events)
+Use `["network"]` to record network policy denials. Omitting the setting inherits the local defaults. Pass an empty array to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/events#network-policy-events)
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">recordEventFilters()</span>
 
@@ -1494,7 +1494,7 @@ recordEventFilters(filters: readonly EventRecordingSelector[]): this
 Set filters for this sandbox. Each entry is `"network"` or a typed
 `NetworkEventFilter` object. Pass `[]` to disable recording. `RestoreBuilder`
 exposes the same method. The last recording setter wins before managed
-overrides apply. [Network policy events](/sandboxes/logs#network-policy-events)
+overrides apply. [Network policy events](/sandboxes/events#network-policy-events)
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">logLevel()</span>
 

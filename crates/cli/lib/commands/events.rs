@@ -1,4 +1,4 @@
-//! The `msb sandbox events` command.
+//! The `msb events` command.
 
 use std::io::{self, Write};
 
@@ -19,13 +19,8 @@ use super::{common, logs};
 /// Read recorded sandbox policy events.
 #[derive(Debug, Args)]
 pub struct EventsArgs {
-    /// Read events from one sandbox.
-    #[arg(required_unless_present = "all")]
+    /// Read one sandbox's events. Omit to read all sandbox events in the local home.
     name: Option<String>,
-
-    /// Read events across sandboxes in the selected backend.
-    #[arg(short, long, conflicts_with = "name")]
-    all: bool,
 
     /// Keep reading new events as they are recorded.
     #[arg(short, long)]
@@ -36,7 +31,7 @@ pub struct EventsArgs {
     since: Option<String>,
 
     /// Resume a named sandbox's event stream from an earlier event cursor.
-    #[arg(long, conflicts_with_all = ["all", "since"])]
+    #[arg(long, requires = "name", conflicts_with = "since")]
     from_cursor: Option<String>,
 
     /// Show events from these categories. Repeat or comma-separate them.
@@ -52,7 +47,7 @@ pub struct EventsArgs {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Execute the `msb sandbox events` command.
+/// Execute the `msb events` command.
 pub async fn run(args: EventsArgs) -> anyhow::Result<()> {
     let backend = common::selected_context()?;
     let start = match &args.from_cursor {

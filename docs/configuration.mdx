@@ -316,7 +316,7 @@ For workload effects, host requirements, filesystem expectations, and verificati
 | `outbound_proxy` | `null` | Default outbound HTTP CONNECT/SOCKS4/SOCKS5 proxy for local sandboxes. Uses the existing proxy object with `protocol`, `address` (`IP:port`), and optional authentication. See [managed proxy configuration](/enterprise/corporate-networking#route-sandbox-traffic). |
 | `metrics_sample_interval_ms` | `1000` | Runtime metrics sampling interval in milliseconds. Set to `0` to disable sampling. |
 | `disable_metrics_sample` | `false` | Force-disable metrics sampling regardless of `metrics_sample_interval_ms`. |
-| `events.record` | `[]` | Event recording selectors for new local Linux and macOS sandboxes. Use `["network"]` for network policy denials or [filter objects](/sandboxes/logs#network-policy-events) to select a kind, outcomes, or directions. |
+| `events.record` | `[]` | Event recording selectors for new local Linux and macOS sandboxes. Use `["network"]` for network policy denials or [filter objects](/sandboxes/events#network-policy-events) to select a kind, outcomes, or directions. |
 
 <Accordion title="Precedence, explicit clears, and backend differences">
 
@@ -543,7 +543,7 @@ For local pulls without managed `auth`, microsandbox resolves credentials in thi
 
 These settings apply to the event journal for the whole local Microsandbox home on Linux and macOS.
 Set `sandbox_defaults.events.record` to choose which events to record.
-[Network policy events](/sandboxes/logs#network-policy-events)
+[Network policy events](/sandboxes/events#network-policy-events)
 
 | Field | Default | Description |
 |-------|---------|-------------|

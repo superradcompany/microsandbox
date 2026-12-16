@@ -598,7 +598,7 @@ Wait for termination without a built-in timeout.
 sandbox.event_stream(categories: [], since: nil, from_cursor: nil, until: nil, follow: false) # => EventStream
 ```
 
-Read [recorded sandbox events](/sandboxes/logs#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
 
 Use strings or symbols such as `[:network]` for `categories`. Specify a `since` timestamp in RFC 3339 format or a `from_cursor` from a prior event. `until` is an exclusive RFC 3339 timestamp.
 
@@ -1350,7 +1350,7 @@ SOCKS proxy configuration; see the Networking reference.
 builder.record_events([:network]) # => SandboxBuilder
 ```
 
-Use `[:network]` to record network policy denials. `Sandbox.create` and snapshot `spawn_sandbox` also accept `record_events:`. Omit the setting to inherit local defaults, or pass `[]` to opt out of user defaults. Managed settings take precedence. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/logs#network-policy-events)
+Use `[:network]` to record network policy denials. `Sandbox.create` and snapshot `spawn_sandbox` also accept `record_events:`. Omit the setting to inherit local defaults, or pass `[]` to opt out of user defaults. Managed settings take precedence. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/events#network-policy-events)
 
 #### <span className="msb-recv">builder.</span><span className="msb-hn">record_event_filters()</span>
 
@@ -1361,7 +1361,7 @@ builder.record_event_filters([{category: :network, kind: :secret, outcomes: [:su
 Set recording filters for this sandbox. `Sandbox.create` and snapshot
 `spawn_sandbox` accept the same list as `record_event_filters:`. Pass an empty
 list to disable recording. Supply one recording keyword per call.
-[Network policy events](/sandboxes/logs#network-policy-events)
+[Network policy events](/sandboxes/events#network-policy-events)
 
 #### <span className="msb-recv">builder.</span><span className="msb-hn">quiet_logs()</span>
 

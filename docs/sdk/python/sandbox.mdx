@@ -82,7 +82,7 @@ Pass `record_event_filters: Sequence[EventRecordingSelector]` to configure one
 sandbox at creation or when calling `spawn_sandbox`. Each entry is `"network"`
 or a `NetworkEventFilter` mapping. Use an empty list to disable recording.
 Supply either `record_events` or `record_event_filters` in one call.
-[Network policy events](/sandboxes/logs#network-policy-events)
+[Network policy events](/sandboxes/events#network-policy-events)
 
 <Accordion title="Example">
 
@@ -1049,7 +1049,7 @@ async def event_stream(
 ) -> EventStream
 ```
 
-Read [recorded sandbox events](/sandboxes/logs#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
 
 Specify `since_ms` or `from_cursor` to select a start, and `until_ms` for an exclusive end. All timestamps are Unix milliseconds.
 

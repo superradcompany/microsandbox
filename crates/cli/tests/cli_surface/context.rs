@@ -267,8 +267,13 @@ fn explicit_flags_override_ambient_selection_without_exposing_credentials() {
 #[test]
 fn remote_sandbox_events_report_unsupported() {
     let dir = tempfile::tempdir().unwrap();
-    for selection in ["web", "--all"] {
-        let output = command(dir.path(), &["sandbox", "--remote", "events", selection])
+    for arguments in [
+        &["--remote", "events"][..],
+        &["--remote", "events", "web"],
+        &["sandbox", "--remote", "events"],
+        &["sandbox", "--remote", "events", "web"],
+    ] {
+        let output = command(dir.path(), arguments)
             .env("MSB_API_KEY", "fixture")
             .env("MSB_API_URL", "http://127.0.0.1:1")
             .output()

@@ -649,7 +649,7 @@ last applied limits, or the defaults for an unconfigured home. Older SDKs
 ignore the file settings and can drop them when saving user preferences.
 Current SDKs preserve the user's event settings.
 
-`msb sandbox events --json` has its own output version. Its `category` and
+`msb events --json` has its own output version. Its `category` and
 `kind` identify the event, and `details` contains their specific fields. CLI
 output versioning is independent of the runtime's stored record format.
 

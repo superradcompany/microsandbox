@@ -498,7 +498,7 @@ Stream resource metrics at a regular interval. Returns an async stream that yiel
 pub async fn event_stream(&self, opts: &EventStreamOptions) -> MicrosandboxResult<EventStream>
 ```
 
-Read recorded sandbox events on a local Linux or macOS host. Cloud sandboxes return `MicrosandboxError::Unsupported`. Omit the category filter or pass an empty list to read all recorded categories. [Network policy events](/sandboxes/logs#network-policy-events)
+Read recorded sandbox events on a local Linux or macOS host. Cloud sandboxes return `MicrosandboxError::Unsupported`. Omit the category filter or pass an empty list to read all recorded categories. [Network policy events](/sandboxes/events#network-policy-events)
 
 Set `categories` to the categories to include and `until` to an optional exclusive end time. `follow` defaults to `false`. Use `EventStreamStart::Beginning`, `EventStreamStart::Since(timestamp)`, or `EventStreamStart::From(cursor)` with a prior `EventCursor`.
 
@@ -1462,7 +1462,7 @@ Use `EventCategory::Network` to record network policy denials. Omitting the sett
 pub fn record_event_filters(self, selectors: impl IntoIterator<Item = EventRecordingSelector>) -> Self
 ```
 
-Record events that match any of the selectors. Use `EventRecordingFilter::Network` with `NetworkEventFilter` to select one optional `kind`, plus any `outcomes` and `directions`. `RestoreBuilder` exposes the same method. [Network policy events](/sandboxes/logs#network-policy-events)
+Record events that match any of the selectors. Use `EventRecordingFilter::Network` with `NetworkEventFilter` to select one optional `kind`, plus any `outcomes` and `directions`. `RestoreBuilder` exposes the same method. [Network policy events](/sandboxes/events#network-policy-events)
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">log_level()</span>
 
