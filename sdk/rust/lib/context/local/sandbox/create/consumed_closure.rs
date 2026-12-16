@@ -67,15 +67,18 @@ impl Drop for SweepRegistration {
 pub(super) async fn discard(sandboxes_dir: &Path, closure: &Path) -> MicrosandboxResult<()> {
     let sandboxes = sandboxes_dir.to_path_buf();
     let closure_path = closure.to_path_buf();
-    let retired = tokio::task::spawn_blocking(move || retire_or_remove(&sandboxes, &closure_path))
-        .await
-        .map_err(|error| {
-            MicrosandboxError::Runtime(format!("consumed checkpoint closure task: {error}"))
-        })??;
-    if let Some((key, gc_dir)) = retired {
-        schedule_sweep(key, sandboxes_dir.to_path_buf(), gc_dir);
-    }
-    Ok(())
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let retired = retire_or_remove(&sandboxes, &closure_path)?;
+        if let Some((key, gc_dir)) = retired {
+            schedule_sweep(&handle, key, sandboxes, gc_dir);
+        }
+        Ok::<(), MicrosandboxError>(())
+    })
+    .await
+    .map_err(|error| {
+        MicrosandboxError::Runtime(format!("consumed checkpoint closure task: {error}"))
+    })?
 }
 
 fn retire_or_remove(
@@ -118,7 +121,12 @@ fn retire(sandboxes_dir: &Path, closure: &Path) -> io::Result<Dir> {
     Ok(gc_dir)
 }
 
-fn schedule_sweep(key: PathBuf, sandboxes_dir: PathBuf, gc_dir: Dir) {
+fn schedule_sweep(
+    handle: &tokio::runtime::Handle,
+    key: PathBuf,
+    sandboxes_dir: PathBuf,
+    gc_dir: Dir,
+) {
     let mut active = ACTIVE_SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dirty) = active.get_mut(&key) {
         *dirty = true;
@@ -126,7 +134,7 @@ fn schedule_sweep(key: PathBuf, sandboxes_dir: PathBuf, gc_dir: Dir) {
     }
     active.insert(key.clone(), false);
     drop(active);
-    drop(tokio::task::spawn_blocking(move || {
+    drop(handle.spawn_blocking(move || {
         run_sweep_loop(key, sandboxes_dir, gc_dir);
     }));
 }

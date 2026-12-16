@@ -140,6 +140,13 @@ pub struct RetentionTerminal {
     source_sha256: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntrySync {
+    Now,
+    #[cfg(any(feature = "runner", test))]
+    WithNextPublication,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
@@ -500,13 +507,6 @@ fn read_private_json<T: serde::de::DeserializeOwned>(
 
 fn write_private_json(directory: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
     write_private_json_inner(directory, name, value, EntrySync::Now)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EntrySync {
-    Now,
-    #[cfg(any(feature = "runner", test))]
-    WithNextPublication,
 }
 
 fn write_private_json_inner(
