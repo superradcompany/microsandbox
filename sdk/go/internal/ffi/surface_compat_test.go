@@ -123,6 +123,15 @@ func TestSandboxRlimitsRefuseOlderNativeLibrary(t *testing.T) {
 	expectUnsupported(t, err)
 }
 
+func TestNetworkSecretPlaceholderHostsRefuseOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	opts := CreateOptions{Network: &NetworkOptions{
+		AllowSecretPlaceholdersFor: []string{"api.anthropic.com"},
+	}}
+	_, err := CreateSandbox(context.Background(), "placeholder-hosts-compat", opts)
+	expectUnsupported(t, err)
+}
+
 func TestSandboxRlimitsConnectOrCreateRejectedBeforeMarker(t *testing.T) {
 	requireOlderSurfaceLibrary(t)
 	opts := CreateOptions{Rlimits: []Rlimit{{Resource: "nofile", Soft: 1, Hard: 2}}}
@@ -162,6 +171,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireSandboxRlimits(); err != nil {
 		t.Errorf("sandbox rlimit marker missing: %v", err)
+	}
+	if err := library.requireNetworkSecretPlaceholderHosts(); err != nil {
+		t.Errorf("network secret placeholder hosts marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")

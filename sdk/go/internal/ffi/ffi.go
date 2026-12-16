@@ -1279,6 +1279,9 @@ bool provider_has_exec_rlimits(msb_library *library) {
 bool provider_has_sandbox_rlimits(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_sandbox_rlimits") != NULL;
 }
+bool provider_has_network_secret_placeholder_hosts(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_network_secret_placeholder_hosts") != NULL;
+}
 char *provider_call_execution_result(msb_library *library, uint64_t cancel, uint64_t handle, const char *op, const char *command, const char *options, uint8_t **output, size_t *len) {
     return library->ptr_msb_execution_result(cancel, handle, op, command, options, output, len);
 }
@@ -2298,27 +2301,28 @@ type HTTPConfig struct {
 
 // NetworkOptions is the JSON representation of the network config block.
 type NetworkOptions struct {
-	CustomPolicy             *CustomNetworkPolicy       `json:"custom_policy,omitempty"`
-	DNS                      *DNSOptions                `json:"dns,omitempty"`
-	DNSRebindProtection      *bool                      `json:"dns_rebind_protection,omitempty"`
-	DenyDomains              []string                   `json:"deny_domains,omitempty"`
-	DenyDomainSuffixes       []string                   `json:"deny_domain_suffixes,omitempty"`
-	TLS                      *TLSOptions                `json:"tls,omitempty"`
-	Strict                   *bool                      `json:"strict,omitempty"`
-	Ports                    map[uint16]uint16          `json:"ports,omitempty"`
-	PortBindings             []PortBindingOptions       `json:"port_bindings,omitempty"`
-	TCPAcceptQueueSize       *uint32                    `json:"tcp_accept_queue_size,omitempty"`
-	MaxInboundTCPConnections *uint                      `json:"max_inbound_tcp_connections,omitempty"`
-	IPv4Pool                 string                     `json:"ipv4_pool,omitempty"`
-	IPv6Pool                 string                     `json:"ipv6_pool,omitempty"`
-	NAT64Prefixes            []string                   `json:"nat64_prefixes,omitempty"`
-	MaxConnections           *uint                      `json:"max_connections,omitempty"`
-	MaxTCPConnections        *uint                      `json:"max_tcp_connections,omitempty"`
-	MaxUDPConnections        *uint                      `json:"max_udp_connections,omitempty"`
-	RateLimiter              *NetworkRateLimiterOptions `json:"rate_limiter,omitempty"`
-	SecretViolationAction    string                     `json:"secret_violation_action,omitempty"`
-	TrustHostCAs             *bool                      `json:"trust_host_cas,omitempty"`
-	HTTP                     *HTTPConfig                `json:"http,omitempty"`
+	CustomPolicy               *CustomNetworkPolicy       `json:"custom_policy,omitempty"`
+	DNS                        *DNSOptions                `json:"dns,omitempty"`
+	DNSRebindProtection        *bool                      `json:"dns_rebind_protection,omitempty"`
+	DenyDomains                []string                   `json:"deny_domains,omitempty"`
+	DenyDomainSuffixes         []string                   `json:"deny_domain_suffixes,omitempty"`
+	TLS                        *TLSOptions                `json:"tls,omitempty"`
+	Strict                     *bool                      `json:"strict,omitempty"`
+	Ports                      map[uint16]uint16          `json:"ports,omitempty"`
+	PortBindings               []PortBindingOptions       `json:"port_bindings,omitempty"`
+	TCPAcceptQueueSize         *uint32                    `json:"tcp_accept_queue_size,omitempty"`
+	MaxInboundTCPConnections   *uint                      `json:"max_inbound_tcp_connections,omitempty"`
+	IPv4Pool                   string                     `json:"ipv4_pool,omitempty"`
+	IPv6Pool                   string                     `json:"ipv6_pool,omitempty"`
+	NAT64Prefixes              []string                   `json:"nat64_prefixes,omitempty"`
+	MaxConnections             *uint                      `json:"max_connections,omitempty"`
+	MaxTCPConnections          *uint                      `json:"max_tcp_connections,omitempty"`
+	MaxUDPConnections          *uint                      `json:"max_udp_connections,omitempty"`
+	RateLimiter                *NetworkRateLimiterOptions `json:"rate_limiter,omitempty"`
+	SecretViolationAction      string                     `json:"secret_violation_action,omitempty"`
+	AllowSecretPlaceholdersFor []string                   `json:"allow_secret_placeholders_for,omitempty"`
+	TrustHostCAs               *bool                      `json:"trust_host_cas,omitempty"`
+	HTTP                       *HTTPConfig                `json:"http,omitempty"`
 }
 
 // RateLimiterOptions limits one traffic direction; a nil bucket leaves that
@@ -5809,6 +5813,20 @@ func (library *Library) requireSandboxRlimits() error {
 	return nil
 }
 
+func (library *Library) requireNetworkSecretPlaceholderHosts() error {
+	if !bool(C.provider_has_network_secret_placeholder_hosts(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "sandbox-wide secret placeholder hosts require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+func requiresNetworkSecretPlaceholderHosts(network *NetworkOptions) bool {
+	return network != nil && len(network.AllowSecretPlaceholdersFor) > 0
+}
+
 // RequireSandboxRlimits refuses sandbox-wide limits on a native library that
 // predates the capability marker. Creation-progress helpers probe it before
 // opening a progress handle.
@@ -5836,6 +5854,11 @@ func (library *Library) createSandbox(ctx context.Context, name string, opts Cre
 	}
 	if opts.MetricsSampleIntervalMs != nil || opts.DisableMetricsSample {
 		if err := library.requireMetricsSampleOptions(); err != nil {
+			return nil, err
+		}
+	}
+	if requiresNetworkSecretPlaceholderHosts(opts.Network) {
+		if err := library.requireNetworkSecretPlaceholderHosts(); err != nil {
 			return nil, err
 		}
 	}

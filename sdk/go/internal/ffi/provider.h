@@ -210,4 +210,5 @@ bool provider_has_metrics_sample_options(msb_library *library);
 bool provider_has_attach_rlimits(msb_library *library);
 bool provider_has_exec_rlimits(msb_library *library);
 bool provider_has_sandbox_rlimits(msb_library *library);
+bool provider_has_network_secret_placeholder_hosts(msb_library *library);
 char *provider_call_execution_result(msb_library *library, uint64_t cancel, uint64_t handle, const char *op, const char *command, const char *options, uint8_t **output, size_t *len);
