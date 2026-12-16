@@ -386,22 +386,24 @@ fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
                 let record = events.iter().find(|event| event.target == TARGET).unwrap();
                 let record: NetworkEventRecord =
                     serde_json::from_str(&record.fields["message"]).unwrap();
-                assert_eq!(record.outcome, NetworkEventOutcome::Denied);
                 assert_eq!(record.secret.unwrap().secret_env_var, "API_KEY");
                 let event = events.iter().find(|event| event.target != TARGET).unwrap();
-                let (level, action_name, message) = match action {
+                let (outcome, level, action_name, message) = match action {
                     SecretViolationAction::BlockAndLog => (
+                        NetworkEventOutcome::BlockedAndLogged,
                         Level::WARN,
                         "block-and-log",
                         "secret violation: placeholder detected where substitution or passthrough is not permitted",
                     ),
                     SecretViolationAction::BlockAndTerminate => (
+                        NetworkEventOutcome::BlockedAndTerminated,
                         Level::ERROR,
                         "block-and-terminate",
                         "secret violation: placeholder detected where substitution or passthrough is not permitted - terminating",
                     ),
                     SecretViolationAction::Block => unreachable!(),
                 };
+                assert_eq!(record.outcome, outcome);
                 assert_eq!(event.fields["message"], message);
                 assert_eq!(event.level, level);
                 assert_eq!(event.fields["action"], action_name);

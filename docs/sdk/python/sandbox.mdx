@@ -73,9 +73,10 @@ async def create(name: str, **kwargs) -> Sandbox
 ```
 
 For local sandboxes, `record_events: Sequence[Literal["network"]] | None`
-selects the categories to capture. Omit it to inherit local defaults or pass
+records network policy denials when set to `["network"]`. Omit it to inherit local defaults or pass
 `[]` to opt out of user defaults. Managed settings take precedence. Snapshot
-`spawn_sandbox` accepts the same keyword.
+`spawn_sandbox` accepts the same keyword. Set `sandbox_defaults.events.record`
+in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/logs#network-policy-events)
 
 <Accordion title="Example">
 

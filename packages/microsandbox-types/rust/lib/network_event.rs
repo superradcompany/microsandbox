@@ -80,6 +80,32 @@ pub enum NetworkEventOutcome {
     Denied,
     /// The secret handler accepted rewritten bytes for forwarding.
     Substituted,
+    /// A secret placeholder was blocked without a diagnostic log.
+    Blocked,
+    /// A secret placeholder was blocked and a violation was logged.
+    BlockedAndLogged,
+    /// A secret placeholder was blocked and sandbox termination was requested.
+    BlockedAndTerminated,
+    /// An observed secret placeholder was accepted for forwarding unchanged.
+    Passthrough,
+}
+
+/// Fields to match before publishing a network event.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct NetworkEventFilter {
+    /// Match this kind. Omission includes every kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<NetworkEventKind>,
+    /// Match any of these outcomes. Omission or `Denied` selects DNS and
+    /// connection denials and logged or terminating secret violations.
+    /// The silent `Blocked` outcome must be explicitly selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<Vec<NetworkEventOutcome>>,
+    /// Match any of these directions. Omission includes both directions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directions: Option<Vec<Direction>>,
 }
 
 /// Metadata for a secret policy event.
@@ -137,6 +163,42 @@ impl NetworkEventRecord {
     }
 }
 
+impl NetworkEventFilter {
+    /// Record denials by default, with no restriction on kind or direction.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the record satisfies every field of this filter.
+    pub fn matches(&self, record: &NetworkEventRecord) -> bool {
+        self.matches_decision(record.kind, record.outcome, record.direction)
+    }
+
+    /// Whether this filter selects a decision before its details are built.
+    pub fn matches_decision(
+        &self,
+        kind: NetworkEventKind,
+        outcome: NetworkEventOutcome,
+        direction: Direction,
+    ) -> bool {
+        let denial = matches!(
+            outcome,
+            NetworkEventOutcome::Denied
+                | NetworkEventOutcome::BlockedAndLogged
+                | NetworkEventOutcome::BlockedAndTerminated
+        );
+
+        self.kind.is_none_or(|selected| selected == kind)
+            && self.outcomes.as_ref().map_or(denial, |outcomes| {
+                outcomes.contains(&outcome)
+                    || (denial && outcomes.contains(&NetworkEventOutcome::Denied))
+            })
+            && self.directions.as_ref().is_none_or(|directions| {
+                directions.contains(&direction) || directions.contains(&Direction::Any)
+            })
+    }
+}
+
 impl NetworkEventSecret {
     /// Construct secret attribution from its identity and request location.
     pub fn new(secret_env_var: String, location: String) -> Self {
@@ -169,6 +231,10 @@ impl NetworkEventOutcome {
             Self::Allowed => "allowed",
             Self::Denied => "denied",
             Self::Substituted => "substituted",
+            Self::Blocked => "blocked",
+            Self::BlockedAndLogged => "blocked_and_logged",
+            Self::BlockedAndTerminated => "blocked_and_terminated",
+            Self::Passthrough => "passthrough",
         }
     }
 }
@@ -182,6 +248,31 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn only_explicit_filters_select_silent_blocks_or_passthrough() {
+        use NetworkEventKind::{Dns, Secret};
+        use NetworkEventOutcome::{
+            Blocked, BlockedAndLogged, BlockedAndTerminated, Denied, Passthrough,
+        };
+
+        let default = NetworkEventFilter::default();
+        assert!(default.matches_decision(Dns, Denied, Direction::Egress));
+        assert!(default.matches_decision(Secret, BlockedAndLogged, Direction::Egress));
+        assert!(default.matches_decision(Secret, BlockedAndTerminated, Direction::Egress));
+        assert!(!default.matches_decision(Secret, Blocked, Direction::Egress));
+        assert!(!default.matches_decision(Secret, Passthrough, Direction::Egress));
+
+        let selected: NetworkEventFilter = serde_json::from_str(
+            r#"{"kind":"secret","outcomes":["blocked","passthrough"],"directions":["egress"]}"#,
+        )
+        .unwrap();
+        assert!(selected.matches_decision(Secret, Blocked, Direction::Egress));
+        assert!(selected.matches_decision(Secret, Passthrough, Direction::Egress));
+        assert!(!selected.matches_decision(Secret, BlockedAndLogged, Direction::Egress));
+        assert!(!selected.matches_decision(Secret, Passthrough, Direction::Ingress));
+        assert!(!selected.matches_decision(Dns, Denied, Direction::Egress));
+    }
 
     #[test]
     fn stored_records_preserve_the_shared_event_contract() {

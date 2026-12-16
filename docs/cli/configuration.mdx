@@ -167,7 +167,8 @@ workdir: "/app"
 shell: "/bin/bash"
 user: "app"
 hostname: "api"
-record_events: [network]
+events:
+  record: [network]
 security: restricted       # default | restricted
 entrypoint: ["/usr/bin/tini", "--"]
 cmd: ["python", "app.py"]
@@ -184,9 +185,10 @@ init:
 
 `cmd` is the default workload for `msb run`. `msb create` stores it without launching it.
 
-`record_events` selects categories to record for local launches. Omit it to
-inherit the default or use `[]` to disable recording. See
-[Network policy events](/sandboxes/logs#network-policy-events).
+Set `events.record` to `[network]` to record network policy denials. Use filter
+objects to select a kind, outcomes, or directions. Omit `record` to inherit the
+local default or use `[]` to disable recording.
+[Network policy events](/sandboxes/logs#network-policy-events)
 
 ### Mounts
 

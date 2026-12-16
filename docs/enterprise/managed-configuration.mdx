@@ -84,15 +84,23 @@ An enforced `multi-tenant` [deployment profile](/networking/overview#deployment-
   "version": 1,
   "overrides": {
     "sandbox_defaults": {
-      "record_events": ["network"]
+      "events": {
+        "record": [
+          {"category": "network", "kind": "dns", "outcomes": ["denied"]},
+          {"category": "network", "kind": "secret", "outcomes": ["blocked_and_terminated", "passthrough"]}
+        ]
+      }
     }
   }
 }
 ```
 
-This setting takes precedence over sandbox YAML, CLI, and SDK options. A
-new CLI invocation or SDK context reads the managed file. Existing sandboxes
-pick up the setting when restarted through that CLI or context.
+This example records DNS denials, secret blocks that trigger sandbox termination,
+and observed secret passthrough. Use `["network"]` to record network denials
+and logged or terminating secret blocks. The managed list replaces sandbox YAML,
+CLI, and SDK options. A new CLI invocation or SDK context reads the managed
+file. Existing sandboxes pick up the setting when restarted through that CLI
+or context.
 Deploy CLI and SDK versions that support this setting before relying on it.
 A supporting CLI or SDK checks runtime support before starting a sandbox or
 stopping it for restart.

@@ -70,6 +70,10 @@ pub struct MachineArgs {
     #[arg(long, hide = true)]
     pub network_policy_events: bool,
 
+    /// Select the network events this process may record.
+    #[arg(long, hide = true, requires = "network_policy_events")]
+    pub network_policy_event_filters: Option<String>,
+
     /// Read end of the attached-parent watchdog pipe.
     #[cfg(unix)]
     #[arg(long = "parent-watch-fd", hide = true)]
@@ -822,6 +826,7 @@ mod tests {
             sandbox_id: 1,
             log_level: None,
             network_policy_events: false,
+            network_policy_event_filters: None,
             #[cfg(unix)]
             parent_watch_fd: None,
             #[cfg(unix)]

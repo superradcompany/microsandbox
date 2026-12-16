@@ -35,16 +35,20 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
 
   def test_recorded_network_events_include_dns_decisions
     omit("event recording requires Linux or macOS") if Gem.win_platform?
-    sandbox = create_sandbox("events", record_events: [:network])
-    host = "host.microsandbox.internal"
-    assert_true sandbox.exec("nslookup", ["-type=A", host]).success?
+    sandbox = create_sandbox(
+      "events",
+      record_events: [:network],
+      network: { allowed_hosts: ["example.com"], allowed_ports: [443] }
+    )
+    host = "denied.example.invalid"
+    assert_false sandbox.exec("nslookup", ["-type=A", host]).success?
 
     events = sandbox.event_stream(categories: ["network"])
     event = events.find { |entry| entry.kind == "dns" && entry.details["destination"] == host }
 
     assert_not_nil event
     assert_equal "network", event.category
-    assert_equal "allowed", event.outcome
+    assert_equal "denied", event.outcome
     assert_operator event.run_id, :>, 0
     assert_nil events.next
   ensure

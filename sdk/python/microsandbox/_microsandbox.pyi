@@ -902,7 +902,15 @@ class SandboxEvent:
     version: int
     category: Literal["network"]
     kind: Literal["dns", "connection", "secret"]
-    outcome: Literal["allowed", "denied", "substituted"]
+    outcome: Literal[
+        "allowed",
+        "denied",
+        "substituted",
+        "blocked",
+        "blocked_and_logged",
+        "blocked_and_terminated",
+        "passthrough",
+    ]
     sandbox: str
     run_id: int | None
     details: NetworkEventDetails

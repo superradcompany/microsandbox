@@ -27,6 +27,7 @@ use crate::config::{
     GlobalConfigPatch, OciSandboxDefaultsPatch, SandboxDefaultsPatch,
     layers::{BackendConfig, ConfigLayers, Overlay},
 };
+use crate::logs::NetworkEventRecording;
 
 use super::command_provenance::CommandProvenance;
 use super::environment_provenance::EnvironmentProvenance;
@@ -208,8 +209,12 @@ pub struct SandboxConfig {
     #[serde(skip)]
     pub(crate) creation_progress: Option<tokio::sync::mpsc::WeakSender<crate::CreationProgress>>,
     /// Record structured network policy events for this local sandbox.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) network_policy_events: bool,
+    #[serde(
+        default,
+        alias = "network_policy_events",
+        skip_serializing_if = "NetworkEventRecording::is_disabled"
+    )]
+    pub(crate) network_event_recording: NetworkEventRecording,
 
     /// Context-neutral sandbox task description shared across SDKs and services.
     #[serde(flatten)]
@@ -641,7 +646,7 @@ impl OciSandboxDefaultsPatch {
 impl SandboxConfig {
     /// Whether the sandbox is configured to record network policy events.
     pub fn records_network_policy_events(&self) -> bool {
-        self.network_policy_events
+        !self.network_event_recording.is_disabled()
     }
 
     /// Return the resolved OCI manifest digest pinned at sandbox creation, if any.
@@ -1550,7 +1555,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             http_defaults_implicit: None,
-            network_policy_events: false,
+            network_event_recording: NetworkEventRecording::default(),
             init_provenance: None,
             deferred_command_bindings: Default::default(),
             restored_exec_limits: None,

@@ -391,7 +391,7 @@ pub struct SandboxOpts {
     #[arg(long)]
     pub log_level: Option<String>,
 
-    /// Record events in these categories. Repeat or comma-separate them.
+    /// Record default events for each category. The network category records denials.
     #[arg(
         long,
         value_name = "CATEGORY",

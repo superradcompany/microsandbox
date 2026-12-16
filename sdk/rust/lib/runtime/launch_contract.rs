@@ -738,7 +738,7 @@ pub(crate) async fn validate_runtime_config(
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
-    let needs_feature_probe = needs_guard || config.network_policy_events;
+    let needs_feature_probe = needs_guard || config.records_network_policy_events();
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
@@ -782,7 +782,8 @@ pub(crate) async fn validate_runtime_config(
     contract
         .require_network_capabilities(&runtime.msb_path, &network)
         .await?;
-    validate_network_policy_events(&runtime.msb_path, config.network_policy_events).await?;
+    validate_network_policy_events(&runtime.msb_path, config.records_network_policy_events())
+        .await?;
     validate_exec_limits(&runtime.msb_path, config).await?;
     validate_guest_clock(&runtime.msb_path, config).await?;
     validate_fs_state_limit(&runtime.msb_path, global).await?;
@@ -1001,10 +1002,10 @@ pub(crate) async fn validate_network_policy_events(
 
     let supported = capabilities(path)
         .await
-        .is_ok_and(|advertisement| advertisement.network_policy_events);
+        .is_ok_and(|advertisement| advertisement.network_policy_event_filters);
     if !supported {
         return Err(MicrosandboxError::Runtime(upgrade_required(
-            "network policy event recording",
+            "network policy event recording filters",
         )));
     }
     Ok(())

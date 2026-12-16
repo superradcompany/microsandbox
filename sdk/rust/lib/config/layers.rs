@@ -18,6 +18,7 @@ use super::{
 };
 use crate::context::{ContextKind, ContextSelectionSource};
 use crate::host_file::HostFilePolicy;
+use crate::logs::NetworkEventRecording;
 use crate::sandbox::restore_resources::RestoreResources;
 #[cfg(feature = "ssh")]
 use crate::sandbox::ssh::SshTimeoutPatch;
@@ -33,8 +34,8 @@ use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfigPatch};
 pub(crate) struct BackendConfig {
     defaults: GlobalConfigPatch,
     managed: GlobalConfigPatch,
-    default_network_event_recording: Option<bool>,
-    managed_network_event_recording: Option<bool>,
+    default_network_event_recording: Option<NetworkEventRecording>,
+    managed_network_event_recording: Option<NetworkEventRecording>,
     #[cfg(any(all(feature = "local", unix), test))]
     event_retention: EventRetention,
     resolved: OnceLock<Arc<GlobalConfig>>,
@@ -452,15 +453,15 @@ impl BackendConfig {
     pub(crate) fn sandbox_layers(&self) -> ConfigLayers<SandboxConfigPatch> {
         let mut defaults = SandboxConfigPatch::from_defaults(&self.defaults);
         let mut managed = SandboxConfigPatch::from_managed(&self.managed);
-        defaults.network_policy_events = self.default_network_event_recording;
-        managed.network_policy_events = self.managed_network_event_recording;
+        defaults.network_event_recording = self.default_network_event_recording.clone();
+        managed.network_event_recording = self.managed_network_event_recording.clone();
         ConfigLayers::new(defaults, managed)
     }
 
     /// The enforced network event setting, if the administrator supplied one.
     #[cfg(feature = "local")]
-    pub(crate) fn managed_network_event_recording(&self) -> Option<bool> {
-        self.managed_network_event_recording
+    pub(crate) fn managed_network_event_recording(&self) -> Option<&NetworkEventRecording> {
+        self.managed_network_event_recording.as_ref()
     }
 
     /// Portable settings and caller overrides cannot weaken the administrator's profile.

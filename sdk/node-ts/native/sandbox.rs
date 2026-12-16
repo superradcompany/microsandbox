@@ -100,6 +100,9 @@ pub struct JsSandboxEvent {
     pub run_id: Option<i32>,
     pub category: String,
     pub kind: String,
+    #[napi(
+        ts_type = "\"allowed\" | \"denied\" | \"substituted\" | \"blocked\" | \"blocked_and_logged\" | \"blocked_and_terminated\" | \"passthrough\""
+    )]
     pub outcome: String,
     pub details: NetworkEventDetails,
     pub cursor: String,

@@ -324,11 +324,11 @@ impl LocalContext {
     ) -> MicrosandboxResult<(ProcessHandle, PathBuf)> {
         let effective = self.launch_network_event_recording(config);
         let mut overridden;
-        let config = if effective == config.network_policy_events {
+        let config = if effective == &config.network_event_recording {
             config
         } else {
             overridden = config.clone();
-            overridden.network_policy_events = effective;
+            overridden.network_event_recording = effective.clone();
             &overridden
         };
         let lifecycle_guard = match lifecycle_guard {
@@ -408,7 +408,7 @@ impl LocalContext {
         };
         launch_contract::validate_network_policy_events(
             &resolved_runtime.msb_path,
-            config.network_policy_events,
+            config.records_network_policy_events(),
         )
         .await?;
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
@@ -748,7 +748,7 @@ impl LocalContext {
         let mut cmd = Command::new(&msb_path);
         cmd.args(visible);
         #[cfg(unix)]
-        if config.network_policy_events {
+        if config.records_network_policy_events() {
             let retention = self.config_sources().event_retention();
             cmd.env(MAX_AGE_ENV, EventRetention::format_age(retention.max_age));
             cmd.env(MAX_BYTES_ENV, retention.max_bytes.to_string());
@@ -2703,8 +2703,10 @@ fn machine_cli_args(
         visible.push(OsString::from("--restore"));
     }
 
-    if config.network_policy_events {
+    if config.records_network_policy_events() {
         visible.push(OsString::from("--network-policy-events"));
+        visible.push(OsString::from("--network-policy-event-filters"));
+        visible.push(serde_json::to_string(&config.network_event_recording)?.into());
     }
 
     if let Some(log_level) = config.spec.runtime.log_level {

@@ -65,6 +65,7 @@ mod event_all;
 mod event_cursor;
 #[cfg(all(unix, feature = "local"))]
 mod event_journal;
+mod event_recording;
 #[cfg(feature = "local")]
 mod logger;
 mod parser;
@@ -79,11 +80,14 @@ pub use event::{
     NetworkEventSecret, SandboxEvent, SandboxEventData,
 };
 pub use event_cursor::{EventCursor, EventCursorParseError};
+pub(crate) use event_recording::NetworkEventRecording;
+pub use event_recording::{EventRecordingFilter, EventRecordingSelector};
 #[cfg(feature = "local")]
 pub use logger::{RegisteredSandboxLogger, SandboxLogger};
 pub use microsandbox_protocol::core::InitFailureReason;
 #[cfg(feature = "local")]
 pub use microsandbox_runtime::boot_error::{BootError, BootErrorStage};
+pub use microsandbox_types::network_event::NetworkEventFilter;
 pub use stream::{LogStreamOptions, LogStreamStart};
 #[cfg(not(feature = "local"))]
 pub use types::{BootError, BootErrorStage};

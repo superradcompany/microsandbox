@@ -1454,7 +1454,15 @@ Configure an explicit rootfs source. Use this for OCI-only settings such as the 
 pub fn record_events(self, categories: impl IntoIterator<Item = EventCategory>) -> Self
 ```
 
-Set the event categories to record. The available category is `EventCategory::Network`. Omitting the setting inherits the local defaults. Pass an empty list to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method.
+Use `EventCategory::Network` to record network policy denials. Omitting the setting inherits the local defaults. Pass an empty list to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method.
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">record_event_filters()</span>
+
+```rust
+pub fn record_event_filters(self, selectors: impl IntoIterator<Item = EventRecordingSelector>) -> Self
+```
+
+Record events that match any of the selectors. Use `EventRecordingFilter::Network` with `NetworkEventFilter` to select one optional `kind`, plus any `outcomes` and `directions`. `RestoreBuilder` exposes the same method. [Network policy events](/sandboxes/logs#network-policy-events)
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">log_level()</span>
 

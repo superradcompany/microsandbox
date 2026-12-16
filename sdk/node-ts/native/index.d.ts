@@ -453,7 +453,7 @@ export interface SandboxEvent {
   runId?: number
   category: string
   kind: string
-  outcome: string
+  outcome: "allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough"
   details: NetworkEventDetails
   cursor: string
   timestampMs: number

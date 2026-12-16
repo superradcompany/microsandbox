@@ -91,7 +91,7 @@ def udp_origin(port):
 
 
 @asynccontextmanager
-async def sandbox(name, *, record_events=True, **options):
+async def sandbox(name, *, record_events=None, **options):
     instance = await Sandbox.create(
         name,
         image=os.environ.get("MSB_TEST_IMAGE", "mirror.gcr.io/library/alpine:latest"),
@@ -260,7 +260,7 @@ async def check_network_rules(default):
     print(f"PASS default {default.value} with explicit rules: DNS, TCP/UDP egress and TCP ingress")
 
 
-async def check_secret(case, *, permitted=False, passthrough=False, violation=None):
+async def check_secret(case, *, permitted=False, passthrough=False, violation=None, record_events=None):
     secret = Secret.env(
         TOKEN_NAME,
         value=DUMMY_TOKEN,
@@ -275,6 +275,7 @@ async def check_secret(case, *, permitted=False, passthrough=False, violation=No
     )
     async with sandbox(
         f"secret-{case}",
+        record_events=record_events,
         network=Network(policy=policy),
         secrets=[secret],
         secret_violation_action=violation,
@@ -325,14 +326,19 @@ async def check_secret(case, *, permitted=False, passthrough=False, violation=No
                 assert substitution["details"]["field"] == "authorization"
                 assert substitution["details"]["path"] == "/credential"
                 assert DUMMY_TOKEN not in json.dumps(substitution)
-            elif not passthrough and violation in {
-                ViolationAction.BLOCK_AND_LOG,
-                ViolationAction.BLOCK_AND_TERMINATE,
-            }:
-                assert len(events) == 1 and events[0].outcome == "denied"
-                assert events[0].details["reason"] == violation.value
             else:
-                assert not events, case
+                expected = {
+                    ViolationAction.BLOCK: "blocked" if record_events is None else None,
+                    ViolationAction.BLOCK_AND_LOG: "blocked_and_logged",
+                    ViolationAction.BLOCK_AND_TERMINATE: "blocked_and_terminated",
+                }[violation]
+                if passthrough:
+                    expected = "passthrough"
+                assert [event.outcome for event in events] == ([expected] if expected else []), case
+                if expected:
+                    assert events[0].details["secret_env_var"] == TOKEN_NAME
+                if passthrough:
+                    assert events[0].details["path"] == "/credential"
     print(f"PASS secret {case}")
 
 
@@ -355,6 +361,65 @@ async def replay_network_events(*args):
     stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=15)
     assert process.returncode == 0, stderr.decode()
     return [json.loads(line) for line in stdout.splitlines()]
+
+
+async def check_recording_filters():
+    root = Path(os.environ["MSB_HOME"])
+    for name, selection, expected in (
+        ("filter-default", ["network"], {(DNS_MARKER, "denied")}),
+        (
+            "filter-dns",
+            [
+                {
+                    "category": "network",
+                    "kind": "dns",
+                    "directions": ["egress"],
+                    "outcomes": ["allowed"],
+                },
+                {"category": "network", "outcomes": ["denied"]},
+            ],
+            {(HOST, "allowed"), (DNS_MARKER, "denied")},
+        ),
+    ):
+        # JSON is valid YAML and avoids adding a Python YAML dependency.
+        config = root / f"{name}.yaml"
+        config.write_text(json.dumps(
+            {"events": {"record": selection}, "network": {"policy": "open", "deny": [DNS_MARKER]}}
+        ))
+        process = await asyncio.create_subprocess_exec(
+            os.environ["MSB_PATH"], "create", "--name", name, "--file", str(config),
+            os.environ.get("MSB_TEST_IMAGE", "mirror.gcr.io/library/alpine:latest"),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+        assert process.returncode == 0, stderr.decode()
+        instance = await Sandbox.get(name)
+        try:
+            # Exercise allowed DNS and connection decisions separately.
+            with origin() as (port, _):
+                assert (await fetch(instance, f"http://{HOST}:{port}/filter")).success
+            assert (await lookup(instance)).success
+            assert not (await lookup(instance, DNS_MARKER)).success
+            events = await replay_network_events(name)
+            assert all(event["kind"] == "dns" for event in events), events
+            decisions = {(event["details"]["destination"], event["outcome"]) for event in events}
+            assert decisions == expected, events
+
+            log = root / "sandboxes" / name / "logs" / "runtime.log"
+            prefix = "DEBUG microsandbox_network::policy_event: "
+            raw = [
+                json.loads(line.split(prefix, 1)[1])
+                for line in log.read_text().splitlines()
+                if prefix in line
+            ]
+            assert all(event["journaled"] for event in raw), raw
+            assert {(event["kind"], event["outcome"], event["destination"]) for event in raw} == {
+                (event["kind"], event["outcome"], event["details"]["destination"])
+                for event in events
+            }
+        finally:
+            await instance.destroy(force=True, timeout=15)
+    print("PASS recording filters for the journal and runtime log")
 
 
 async def check_ephemeral_policy_replay():
@@ -403,8 +468,7 @@ async def check_ephemeral_policy_replay():
         # Each replay starts only after runtime cleanup removed the sandbox.
         named = await replay_network_events(name)
         violation, = [event for event in named if event["kind"] == "secret"]
-        assert violation["outcome"] == "denied"
-        assert violation["details"]["reason"] == "block-and-terminate"
+        assert violation["outcome"] == "blocked_and_terminated"
         assert DUMMY_TOKEN not in json.dumps(violation)
         assert [event for event in await replay_network_events("--all") if event["sandbox"] == name] == named
 
@@ -547,6 +611,8 @@ async def main():
     await check_secret("passthrough", passthrough=True, violation=ViolationAction.BLOCK_AND_LOG)
     for action in ViolationAction:
         await check_secret(action.value, violation=action)
+    await check_secret("silent-block", violation=ViolationAction.BLOCK, record_events=True)
+    await check_recording_filters()
     await check_cli_aggregation()
     await check_ephemeral_policy_replay()
 
@@ -559,7 +625,16 @@ if __name__ == "__main__":
         root = Path(home).resolve()
         os.environ["MSB_HOME"] = str(root)
         config = root / "config.json"
-        config.write_text(json.dumps({"sandbox_defaults": {"record_events": ["network"]}}))
+        config.write_text(json.dumps({
+            "sandbox_defaults": {
+                "events": {
+                    "record": [
+                        {"category": "network", "outcomes": ["allowed", "denied", "substituted"]},
+                        {"category": "network", "kind": "secret", "outcomes": ["blocked", "passthrough"]},
+                    ]
+                }
+            }
+        }))
         os.environ["MSB_CONFIG_PATH"] = str(config)
         os.environ["MSB_BACKEND"] = "local"
         os.environ.pop("MSB_PROFILE", None)

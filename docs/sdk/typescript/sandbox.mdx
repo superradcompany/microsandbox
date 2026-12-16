@@ -1483,7 +1483,7 @@ Attach many labels at once.
 recordEvents(categories: EventCategory[]): this
 ```
 
-Set the event categories to record. The available category is `"network"`. Omitting the setting inherits the local defaults. Pass an empty array to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method.
+Use `["network"]` to record network policy denials. Omitting the setting inherits the local defaults. Pass an empty array to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/logs#network-policy-events)
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">logLevel()</span>
 

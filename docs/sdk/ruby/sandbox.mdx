@@ -1350,7 +1350,7 @@ SOCKS proxy configuration; see the Networking reference.
 builder.record_events([:network]) # => SandboxBuilder
 ```
 
-Set the event categories to record. `Sandbox.create` and snapshot `spawn_sandbox` also accept `record_events:`. Omit the setting to inherit local defaults, or pass `[]` to opt out of user defaults. Managed settings take precedence.
+Use `[:network]` to record network policy denials. `Sandbox.create` and snapshot `spawn_sandbox` also accept `record_events:`. Omit the setting to inherit local defaults, or pass `[]` to opt out of user defaults. Managed settings take precedence. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/logs#network-policy-events)
 
 #### <span className="msb-recv">builder.</span><span className="msb-hn">quiet_logs()</span>
 

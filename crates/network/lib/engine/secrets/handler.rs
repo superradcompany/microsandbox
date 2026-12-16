@@ -91,6 +91,8 @@ pub struct SecretsHandler {
     eligible_for_substitution: Vec<EligibleSecret>,
     /// Secret placeholders that should trigger an effective blocking action.
     ineligible_for_substitution: Vec<IneligibleSecret>,
+    /// Explicitly permitted placeholders selected for recording on inspected requests.
+    observed_passthrough: Vec<PassthroughSecret>,
     /// Whether this connection is TLS-intercepted (not bypass).
     tls_intercepted: bool,
     /// TLS SNI this handler was created for.
@@ -135,9 +137,9 @@ pub struct SecretsHandler {
     http1_response_allowed: bool,
     /// Set only by an actual HTTP/1 placeholder violation, not parse failures.
     http1_violation: bool,
-    /// Substitutions observed during the current top-level `substitute()` call.
+    /// Secret observations from the current top-level `substitute()` call.
     /// Published only when that call is forwarded (returns `Ok`).
-    pending_observations: Vec<SubstitutionObservation>,
+    pending_observations: Vec<SecretObservation>,
 }
 
 /// HTTP request framing state for the guest→server byte stream.
@@ -323,15 +325,16 @@ struct RequestSummary {
 
 /// A substitution performed by a helper, carrying the credential identity so the
 /// handler can record it once the enclosing call's forward decision is known.
-struct SubstitutionHit {
+struct SecretHit {
     env_var: String,
     location: RequestLocation,
     field: String,
 }
 
-/// A successful substitution awaiting the enclosing `substitute()` call's
+/// A successful secret decision awaiting the enclosing `substitute()` call's
 /// forward decision. Emitted only when that call returns `Ok`.
-struct SubstitutionObservation {
+struct SecretObservation {
+    outcome: NetworkEventOutcome,
     env_var: String,
     location: RequestLocation,
     field: String,
@@ -341,6 +344,11 @@ struct SubstitutionObservation {
     host: Option<String>,
     http2_stream_id: Option<u32>,
     http1_request: Option<u64>,
+}
+
+struct PassthroughSecret {
+    env_var: String,
+    placeholder: String,
 }
 
 /// Blocking action to take when an ineligible placeholder is detected.
@@ -386,10 +394,10 @@ enum PlaceholderMatchForm {
 //--------------------------------------------------------------------------------------------------
 
 impl EligibleSecret {
-    /// Build a [`SubstitutionHit`] carrying this secret's identity. Never
+    /// Build a [`SecretHit`] carrying this secret's identity. Never
     /// carries the resolved `value`.
-    fn hit(&self, location: RequestLocation, field: impl Into<String>) -> SubstitutionHit {
-        SubstitutionHit {
+    fn hit(&self, location: RequestLocation, field: impl Into<String>) -> SecretHit {
+        SecretHit {
             env_var: self.env_var.clone(),
             location,
             field: field.into(),
@@ -442,7 +450,7 @@ impl EligibleSecret {
         &self,
         headers: &str,
         original: Option<&str>,
-        hits: &mut Vec<SubstitutionHit>,
+        hits: &mut Vec<SecretHit>,
     ) -> String {
         let mut original_lines = original.unwrap_or_default().split("\r\n");
         let mut result = String::with_capacity(headers.len());
@@ -467,7 +475,7 @@ impl EligibleSecret {
         line: &str,
         is_request_line: bool,
         original_line: &str,
-        hits: &mut Vec<SubstitutionHit>,
+        hits: &mut Vec<SecretHit>,
     ) -> Option<String> {
         if is_request_line {
             if !self.substitute_query {
@@ -733,6 +741,9 @@ impl SecretsHandler {
     ) -> Self {
         let mut eligible_for_substitution = Vec::new();
         let mut ineligible_for_substitution = Vec::new();
+        let observe_passthrough =
+            POLICY_EVENTS.explicitly_records_secret(NetworkEventOutcome::Passthrough);
+        let mut observed_passthrough = Vec::new();
         let mut max_detection_window_len = 0;
         let mut max_body_placeholder_len = 0;
         let mut placeholder_limit_exceeded = false;
@@ -770,23 +781,28 @@ impl SecretsHandler {
                 }
             }
 
-            if secret
+            let per_secret_passthrough = secret
                 .passthrough_hosts
                 .iter()
-                .any(|pattern| host_pattern_allowed(pattern, sni, identity.as_ref()))
-            {
-                continue;
-            }
+                .any(|pattern| host_pattern_allowed(pattern, sni, identity.as_ref()));
 
             // A per-secret blocking action overrides the global passthrough default.
             // Per-secret passthrough falls back to the global policy off its hosts.
-            if secret.violation_action.is_none()
-                && config.passthrough_hosts.as_ref().is_some_and(|hosts| {
-                    hosts
-                        .iter()
-                        .any(|pattern| host_pattern_allowed(pattern, sni, identity.as_ref()))
-                })
-            {
+            let global_passthrough = || {
+                secret.violation_action.is_none()
+                    && config.passthrough_hosts.as_ref().is_some_and(|hosts| {
+                        hosts
+                            .iter()
+                            .any(|pattern| host_pattern_allowed(pattern, sni, identity.as_ref()))
+                    })
+            };
+            if per_secret_passthrough || global_passthrough() {
+                if observe_passthrough && !secret.placeholder.is_empty() {
+                    observed_passthrough.push(PassthroughSecret {
+                        env_var: secret.env_var.clone(),
+                        placeholder: secret.placeholder.clone(),
+                    });
+                }
                 continue;
             }
 
@@ -813,6 +829,7 @@ impl SecretsHandler {
         Self {
             eligible_for_substitution,
             ineligible_for_substitution,
+            observed_passthrough,
             tls_intercepted,
             sni: sni.to_string(),
             guest_dst: None,
@@ -839,22 +856,28 @@ impl SecretsHandler {
     /// protocol, request summary, and stream id.
     fn record_hits(
         &mut self,
-        hits: Vec<SubstitutionHit>,
+        hits: Vec<SecretHit>,
         protocol: RequestProtocol,
         summary: Option<&RequestSummary>,
         http2_stream_id: Option<u32>,
     ) {
         for hit in hits {
-            self.record_observation(hit, protocol, summary, http2_stream_id);
+            self.record_observation(
+                NetworkEventOutcome::Substituted,
+                hit,
+                protocol,
+                summary,
+                http2_stream_id,
+            );
         }
     }
 
-    /// Record a substitution, deduplicated on
-    /// the credential, field, and request within the current top-level
-    /// `substitute()` call. Published only when the call is forwarded.
+    /// Deduplicate on the outcome, credential, field, and request within the
+    /// current `substitute()` call. Publish only when the call is forwarded.
     fn record_observation(
         &mut self,
-        hit: SubstitutionHit,
+        outcome: NetworkEventOutcome,
+        hit: SecretHit,
         protocol: RequestProtocol,
         summary: Option<&RequestSummary>,
         http2_stream_id: Option<u32>,
@@ -863,7 +886,8 @@ impl SecretsHandler {
             matches!(protocol, RequestProtocol::Http1).then_some(self.http1_requests);
 
         if self.pending_observations.iter().any(|existing| {
-            existing.env_var == hit.env_var
+            existing.outcome == outcome
+                && existing.env_var == hit.env_var
                 && existing.location == hit.location
                 && existing.field == hit.field
                 && existing.http2_stream_id == http2_stream_id
@@ -872,7 +896,8 @@ impl SecretsHandler {
             return;
         }
 
-        self.pending_observations.push(SubstitutionObservation {
+        self.pending_observations.push(SecretObservation {
+            outcome,
             env_var: hit.env_var,
             location: hit.location,
             field: hit.field,
@@ -894,7 +919,73 @@ impl SecretsHandler {
         })
     }
 
-    /// Publish accepted substitutions without carrying rewritten HTTP data.
+    fn record_http1_passthrough(
+        &mut self,
+        original: &[u8],
+        forwarded: &[u8],
+        summary: &RequestSummary,
+    ) {
+        if self.observed_passthrough.is_empty() {
+            return;
+        }
+
+        let original = skip_leading_empty_http_lines(original);
+        let forwarded = skip_leading_empty_http_lines(forwarded);
+        let unchanged = original
+            .split(|byte| *byte == b'\n')
+            .skip(1)
+            .zip(forwarded.split(|byte| *byte == b'\n').skip(1))
+            .filter_map(|(before, after)| {
+                if before != after {
+                    return None;
+                }
+                let separator = before.iter().position(|byte| *byte == b':')?;
+                Some((&before[..separator], &before[separator + 1..]))
+            });
+        self.record_passthrough_headers(unchanged, summary, RequestProtocol::Http1, None);
+    }
+
+    fn record_passthrough_headers<'a>(
+        &mut self,
+        headers: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+        summary: &RequestSummary,
+        protocol: RequestProtocol,
+        stream_id: Option<u32>,
+    ) {
+        if !summary
+            .host
+            .as_deref()
+            .is_some_and(|host| authority_matches_sni(host, &self.sni))
+        {
+            return;
+        }
+
+        // Inspect only fields forwarded unchanged under an explicit placeholder
+        // permission. A substitution elsewhere in the request may coexist.
+        let mut hits = Vec::new();
+        for (name, value) in headers {
+            for secret in &self.observed_passthrough {
+                if contains_bytes(value, secret.placeholder.as_bytes()) {
+                    hits.push(SecretHit {
+                        env_var: secret.env_var.clone(),
+                        location: RequestLocation::Header,
+                        field: String::from_utf8_lossy(name).to_ascii_lowercase(),
+                    });
+                }
+            }
+        }
+        for hit in hits {
+            self.record_observation(
+                NetworkEventOutcome::Passthrough,
+                hit,
+                protocol,
+                Some(summary),
+                stream_id,
+            );
+        }
+    }
+
+    /// Publish accepted secret decisions without carrying header values.
     fn flush_observations(&self) {
         for observation in &self.pending_observations {
             POLICY_EVENTS.emit(|| {
@@ -908,7 +999,7 @@ impl SecretsHandler {
                 secret.http2_stream_id = observation.http2_stream_id;
 
                 let mut record = self.secret_event(
-                    NetworkEventOutcome::Substituted,
+                    observation.outcome,
                     observation.protocol,
                     observation.host.as_deref(),
                 );
@@ -982,7 +1073,7 @@ impl SecretsHandler {
     /// Returns the violation action if a placeholder is detected going to a
     /// disallowed host.
     ///
-    /// Publishes this call's successful-substitution records only when the
+    /// Publishes this call's accepted secret decisions only when the
     /// result is forwarded (`Ok`); a call that aborts on a violation emits none.
     pub fn substitute<'a>(
         &mut self,
@@ -1355,6 +1446,9 @@ impl SecretsHandler {
         }
 
         if self.eligible_for_substitution.is_empty() {
+            if let Some(summary) = &request_summary_for_hits {
+                self.record_http1_passthrough(header_bytes, header_bytes, summary);
+            }
             // No substitution needed; pass this request through and let the
             // recursive call handle the spillover (if any).
             return self.append_pipelined_spillover(data, this_request, spillover);
@@ -1363,7 +1457,7 @@ impl SecretsHandler {
         // Start with borrowed bytes; allocate only when a substitution is needed.
         let mut header_str = None;
         let mut body = None;
-        let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let mut hits: Vec<SecretHit> = Vec::new();
         // The pre-substitution header text is only needed to derive observation
         // field names, so compute it only when the observe target is enabled.
         let original_headers =
@@ -1407,6 +1501,12 @@ impl SecretsHandler {
             request_summary_for_hits.as_ref(),
             None,
         );
+        if let Some(summary) = &request_summary_for_hits {
+            let forwarded = header_str
+                .as_ref()
+                .map_or(header_bytes, |value| value.as_bytes());
+            self.record_http1_passthrough(header_bytes, forwarded, summary);
+        }
 
         let header_changed = header_str
             .as_ref()
@@ -1549,9 +1649,13 @@ impl SecretsHandler {
             HttpState::InChunkedBody { state }
         };
 
-        let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let mut hits: Vec<SecretHit> = Vec::new();
         let substituted = self.substitute_header_bytes(header_bytes, &mut hits);
         self.record_hits(hits, RequestProtocol::Http1, Some(&request_summary), None);
+        let forwarded = substituted
+            .as_ref()
+            .map_or(header_bytes, |value| value.as_bytes());
+        self.record_http1_passthrough(header_bytes, forwarded, &request_summary);
         if let Some(headers) = substituted {
             let mut output = Vec::with_capacity(headers.len() + body_part.len() + spillover.len());
             output.extend_from_slice(headers.as_bytes());
@@ -1601,9 +1705,13 @@ impl SecretsHandler {
         };
 
         let header_len = header_bytes.len();
-        let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let mut hits: Vec<SecretHit> = Vec::new();
         let header_out = self.substitute_header_bytes(header_bytes, &mut hits);
         self.record_hits(hits, RequestProtocol::Http1, Some(&request_summary), None);
+        let forwarded = header_out
+            .as_ref()
+            .map_or(header_bytes, |value| value.as_bytes());
+        self.record_http1_passthrough(header_bytes, forwarded, &request_summary);
         let mut output = Vec::with_capacity(
             header_out
                 .as_ref()
@@ -1797,7 +1905,9 @@ impl SecretsHandler {
         summary: &RequestSummary,
         stream_id: u32,
     ) {
-        let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let mut hits: Vec<SecretHit> = Vec::new();
+        let original_passthrough =
+            (!self.observed_passthrough.is_empty()).then(|| headers.to_vec());
 
         // Snapshot the original `:path` before any secret rewrites it, so the
         // query field name cannot carry a value an earlier secret substituted in.
@@ -1875,12 +1985,27 @@ impl SecretsHandler {
         }
 
         self.record_hits(hits, RequestProtocol::Http2, Some(summary), Some(stream_id));
+        if let Some(original) = original_passthrough {
+            let unchanged = original
+                .iter()
+                .zip(headers.iter())
+                .filter_map(|(before, after)| {
+                    (!before.0.starts_with(b":") && before == after)
+                        .then_some((before.0.as_slice(), before.1.as_slice()))
+                });
+            self.record_passthrough_headers(
+                unchanged,
+                summary,
+                RequestProtocol::Http2,
+                Some(stream_id),
+            );
+        }
     }
 
     fn substitute_header_bytes(
         &self,
         header_bytes: &[u8],
-        hits: &mut Vec<SubstitutionHit>,
+        hits: &mut Vec<SecretHit>,
     ) -> Option<String> {
         let original_headers =
             observations_enabled().then(|| String::from_utf8_lossy(header_bytes));
@@ -2030,6 +2155,7 @@ impl SecretsHandler {
                     {
                         let hit = secret.hit(RequestLocation::Body, "body");
                         self.record_observation(
+                            NetworkEventOutcome::Substituted,
                             hit,
                             RequestProtocol::Http1,
                             summary.as_ref(),
@@ -2075,18 +2201,19 @@ impl SecretsHandler {
     }
 
     fn log_violation(&self, report: &SecretViolationReport) {
-        if matches!(report.action, BlockingAction::Block) {
+        let outcome = match report.action {
+            BlockingAction::Block => NetworkEventOutcome::Blocked,
+            BlockingAction::BlockAndLog => NetworkEventOutcome::BlockedAndLogged,
+            BlockingAction::BlockAndTerminate => NetworkEventOutcome::BlockedAndTerminated,
+        };
+        if outcome == NetworkEventOutcome::Blocked
+            && !POLICY_EVENTS.explicitly_records_secret(outcome)
+        {
             return;
         }
 
         POLICY_EVENTS.emit(|| {
-            let mut record = self.secret_event(
-                NetworkEventOutcome::Denied,
-                report.protocol,
-                report.host.as_deref(),
-            );
-            record.reason = Some(report.action.to_string());
-
+            let mut record = self.secret_event(outcome, report.protocol, report.host.as_deref());
             let mut secret =
                 NetworkEventSecret::new(report.env_var.clone(), report.location.to_string());
             secret.method = report.method.clone();
@@ -8195,6 +8322,44 @@ mod tests {
     }
 
     #[test]
+    fn http2_passthrough_records_only_unchanged_regular_headers() {
+        let _guard = tracing::subscriber::set_default(EnableObservations);
+        let config = make_config(vec![make_secret("$KEY", "real-secret", "api.example.com")]);
+        let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+        handler.observed_passthrough = vec![PassthroughSecret {
+            env_var: "OTHER".into(),
+            placeholder: "$OTHER".into(),
+        }];
+
+        let summary = RequestSummary {
+            host: Some("api.example.com".into()),
+            ..Default::default()
+        };
+        let mut headers = vec![
+            (b":path".to_vec(), b"/?secret=$OTHER".to_vec()),
+            (b"x-changed".to_vec(), b"$KEY $OTHER".to_vec()),
+            (b"x-unchanged".to_vec(), b"$OTHER".to_vec()),
+        ];
+
+        handler.substitute_http2_headers(&mut headers, &summary, 5);
+
+        assert_eq!(headers[1].1, b"real-secret $OTHER");
+        assert_eq!(headers[2].1, b"$OTHER");
+        let outcomes: Vec<_> = handler
+            .pending_observations
+            .iter()
+            .map(|event| (event.outcome, event.field.as_str(), event.http2_stream_id))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (NetworkEventOutcome::Substituted, "x-changed", Some(5)),
+                (NetworkEventOutcome::Passthrough, "x-unchanged", Some(5)),
+            ]
+        );
+    }
+
+    #[test]
     fn http2_each_stream_reports_its_own_substitution() {
         let _guard = tracing::subscriber::set_default(EnableObservations);
         let mut secret = make_secret("$KEY", "real-secret", "api.example.com");
@@ -8292,7 +8457,7 @@ mod tests {
         let config = make_config(vec![first, second]);
         let mut handler = SecretsHandler::new(&config, "api.example.com", true);
 
-        let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let mut hits: Vec<SecretHit> = Vec::new();
         let substituted = handler.substitute_header_bytes(
             b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-$A-Key: $B\r\n\r\n",
             &mut hits,
@@ -8340,7 +8505,7 @@ mod tests {
         let config = make_config(vec![secret]);
         let handler = SecretsHandler::new(&config, "api.example.com", true);
 
-        let mut hits: Vec<SubstitutionHit> = Vec::new();
+        let mut hits: Vec<SecretHit> = Vec::new();
         let substituted = handler.substitute_header_bytes(
             b"GET /?key=$KEY HTTP/1.1\r\nHost: api.example.com\r\nX-Key: $KEY\r\n\r\n",
             &mut hits,

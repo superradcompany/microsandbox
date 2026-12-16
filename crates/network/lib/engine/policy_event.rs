@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use microsandbox_types::Direction;
 use microsandbox_types::network_event::{
-    NetworkEventKind, NetworkEventOutcome, NetworkEventRecord, TARGET,
+    NetworkEventFilter, NetworkEventKind, NetworkEventOutcome, NetworkEventRecord, TARGET,
 };
 use serde::Serialize;
 
@@ -21,6 +21,7 @@ use crate::policy::Protocol;
 pub static POLICY_EVENTS: PolicyEventPublisher = PolicyEventPublisher {
     run_id: OnceLock::new(),
     sink: OnceLock::new(),
+    filters: OnceLock::new(),
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -32,6 +33,7 @@ pub static POLICY_EVENTS: PolicyEventPublisher = PolicyEventPublisher {
 pub struct PolicyEventPublisher {
     run_id: OnceLock<i32>,
     sink: OnceLock<Box<PolicyEventSink>>,
+    filters: OnceLock<Vec<NetworkEventFilter>>,
 }
 
 type PolicyEventSink = dyn Fn(&NetworkEventRecord) -> io::Result<()> + Send + Sync;
@@ -49,6 +51,12 @@ struct TracedRecord<'a> {
 //--------------------------------------------------------------------------------------------------
 
 impl PolicyEventPublisher {
+    /// Set the recording filters for this runtime process before publishing events.
+    #[doc(hidden)]
+    pub fn set_filters(&self, filters: Vec<NetworkEventFilter>) {
+        let _ = self.filters.set(filters);
+    }
+
     /// Attribute events to the single VM run owned by the runtime subprocess.
     #[doc(hidden)]
     pub fn set_run_id(&self, run_id: i32) {
@@ -69,11 +77,25 @@ impl PolicyEventPublisher {
         tracing::enabled!(target: TARGET, tracing::Level::DEBUG)
     }
 
+    pub(crate) fn explicitly_records_secret(&self, outcome: NetworkEventOutcome) -> bool {
+        self.enabled()
+            && self.filters.get().is_some_and(|filters| {
+                filters.iter().any(|filter| {
+                    filter.matches_decision(NetworkEventKind::Secret, outcome, Direction::Egress)
+                })
+            })
+    }
+
     pub(crate) fn emit(&self, build: impl FnOnce() -> NetworkEventRecord) {
         if !self.enabled() {
             return;
         }
         let mut record = build();
+        if let Some(filters) = self.filters.get()
+            && !filters.iter().any(|filter| filter.matches(&record))
+        {
+            return;
+        }
         record.run_id = self.run_id.get().copied();
         let journaled = self.sink.get().is_some_and(|sink| match sink(&record) {
             Ok(()) => true,

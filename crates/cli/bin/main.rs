@@ -443,6 +443,24 @@ fn main() {
         Commands::Machine(args) => {
             let mut args = *args;
             args.legacy_launch = legacy_launch;
+            if let Some(filters) = args.network_policy_event_filters.take() {
+                #[cfg(all(unix, feature = "net"))]
+                match serde_json::from_str(&filters) {
+                    Ok(filters) => microsandbox_network::POLICY_EVENTS.set_filters(filters),
+                    Err(error) => {
+                        eprintln!("invalid network event recording filters: {error}");
+                        std::process::exit(2);
+                    }
+                }
+                #[cfg(not(all(unix, feature = "net")))]
+                {
+                    let _ = filters;
+                    eprintln!(
+                        "network event recording filters require a Unix runtime with networking"
+                    );
+                    std::process::exit(2);
+                }
+            }
             let sandbox_level = args
                 .log_level
                 .or(log_level)
@@ -822,6 +840,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         deferred_command_bindings: true,
         restored_exec_limits: true,
         network_policy_events: cfg!(all(unix, feature = "net")),
+        network_policy_event_filters: cfg!(all(unix, feature = "net")),
     }
 }
 

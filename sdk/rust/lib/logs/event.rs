@@ -1299,7 +1299,7 @@ mod tests {
         let runtime_log = log_dir.join("runtime.log");
         let fixtures: Vec<Value> =
             serde_json::from_str(include_str!("fixtures/sandbox-events-v1.json")).unwrap();
-        let [dns, secret, connection] = fixtures.as_slice() else {
+        let [dns, secret, connection, extra @ ..] = fixtures.as_slice() else {
             panic!("expected DNS, secret, and connection fixtures");
         };
         let log_line =
@@ -1372,6 +1372,18 @@ mod tests {
                 .parse::<super::super::LogCursor>()
                 .is_err()
         );
+        for fixture in extra {
+            let stored = serde_json::from_value(fixture["stored"].clone()).unwrap();
+            let projected = SandboxEvent::from_record(
+                "sbx".into(),
+                fixture["exported"]["timestamp_ms"].as_i64().unwrap(),
+                event.cursor,
+                stored,
+            )
+            .unwrap();
+            assert_exported(&projected, fixture);
+        }
+
         let opts = EventStreamOptions::new(EventStreamStart::From(cursor), None, false);
         let mut exhausted = local.event_stream("sbx", None, &opts, None).await.unwrap();
         assert!(exhausted.next().await.is_none());

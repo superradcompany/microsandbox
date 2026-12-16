@@ -978,7 +978,7 @@ impl SandboxRecord {
             let config = self.config()?;
             let recording = local.launch_network_event_recording(&config);
             local
-                .validate_event_recording_before_start(recording)
+                .validate_event_recording_before_start(!recording.is_disabled())
                 .await?;
         }
         Ok(())

@@ -154,18 +154,51 @@ For exact log APIs, see [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/
 
 ## Network policy events
 
-Record DNS and connection decisions, secret substitutions, and logged secret
-violations on a local Linux or macOS sandbox. Recording works at the default
-log level. Choose the categories to record in sandbox YAML or pass
-`--record-events network` at creation.
+Record network policy denials on a local Linux or macOS sandbox with
+`--record-events network` or the equivalent sandbox YAML. Recording works at
+the default log level.
 
 ```yaml
-record_events: [network]
+events:
+  record: [network]
 ```
 
-Omit `record_events` to use the local default. Set `record_events: []` or use
-`--no-record-events` to disable recording for one sandbox. Administrators can
-require recording with [managed configuration](/enterprise/managed-configuration#require-network-policy-event-recording).
+To record DNS denials and successful secret substitutions, use separate filters
+in sandbox YAML.
+
+```yaml
+events:
+  record:
+    - category: network
+      kind: dns
+      outcomes: [denied]
+    - category: network
+      kind: secret
+      outcomes: [substituted]
+```
+
+An event is recorded when it matches every field in any one filter. Omit
+`kind` to include every kind and `directions` to include both `ingress` and
+`egress`. An empty outcomes or directions list matches no events.
+
+| Kind | Recorded outcomes |
+| --- | --- |
+| `dns`, `connection` | `allowed`, `denied` |
+| `secret` | `substituted`, `blocked`, `blocked_and_logged`, `blocked_and_terminated`, `passthrough` |
+
+Omitting `outcomes` or selecting `denied` includes DNS and connection denials
+and the logged or terminating secret blocks. Select `blocked` explicitly to
+record silent secret blocks. `blocked_and_terminated` means the proxy requested
+termination. `passthrough` records a placeholder observed in an unchanged
+header of an inspected HTTP request under an explicit passthrough rule.
+It only covers request headers the proxy already inspects. It does not report
+opaque traffic, requests that bypass inspection, or placeholders in bodies or
+query strings.
+
+Omit `events.record` to inherit the local default from `sandbox_defaults.events.record`
+in `config.json`. Set `events.record` to `[]` or use `--no-record-events` to
+turn off recording for one sandbox. Administrators can enforce filters.
+[Managed configuration](/enterprise/managed-configuration#require-network-policy-event-recording)
 
 ```bash
 msb sandbox events --all --category network --follow

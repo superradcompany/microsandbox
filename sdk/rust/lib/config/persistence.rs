@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::GlobalConfigPatch;
-use crate::logs::EventCategory;
+use crate::logs::{EventRecordingSelector, NetworkEventRecording};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -51,8 +51,20 @@ struct EventRetentionPatch {
 
 #[derive(Default, Deserialize)]
 struct SandboxRecording {
-    #[serde(default, deserialize_with = "deserialize_categories")]
-    record_events: Option<Vec<EventCategory>>,
+    #[serde(default)]
+    events: SandboxEventSettings,
+    #[serde(
+        default,
+        rename = "record_events",
+        deserialize_with = "SandboxRecording::reject_flat_recording"
+    )]
+    _flat_recording: (),
+}
+
+#[derive(Default, Deserialize)]
+struct SandboxEventSettings {
+    #[serde(default, deserialize_with = "deserialize_recording_selectors")]
+    record: Option<Vec<EventRecordingSelector>>,
 }
 
 #[derive(Deserialize)]
@@ -114,18 +126,13 @@ impl GlobalConfigPatch {
             .as_object_mut()
             .expect("GlobalConfigPatch is an object")
             .insert("version".into(), 1.into());
-        if let Some(recording) = events.network_event_recording() {
+        if let Some(selectors) = &events.sandbox_defaults.events.record {
             let defaults = saved
                 .as_object_mut()
                 .expect("GlobalConfigPatch is an object")
                 .entry("sandbox_defaults")
                 .or_insert_with(|| Value::Object(Map::new()));
-            let categories = if recording {
-                vec![EventCategory::Network]
-            } else {
-                vec![]
-            };
-            defaults["record_events"] = serde_json::to_value(categories)?;
+            defaults["events"]["record"] = serde_json::to_value(selectors)?;
         }
         if let Some(retention) = raw.get("events") {
             saved["events"] = retention.clone();
@@ -246,11 +253,13 @@ impl ManagedConfig {
             )));
         }
         ignored.remove("overrides.events");
-        ignored.remove("overrides.sandbox_defaults.record_events");
+        ignored.remove("overrides.sandbox_defaults.events");
         let mut deserializer = serde_json::Deserializer::from_str(&raw);
         let events: ManagedEventSettings = serde_ignored::deserialize(&mut deserializer, |key| {
             let key = key.to_string();
-            if key.starts_with("overrides.events.") {
+            if key.starts_with("overrides.events.")
+                || key.starts_with("overrides.sandbox_defaults.events.")
+            {
                 ignored.insert(key);
             }
         })
@@ -336,11 +345,12 @@ impl ManagedConfig {
 }
 
 impl FileEventSettings {
-    pub(super) fn network_event_recording(&self) -> Option<bool> {
+    pub(super) fn network_event_recording(&self) -> Option<NetworkEventRecording> {
         self.sandbox_defaults
-            .record_events
+            .events
+            .record
             .as_ref()
-            .map(|categories| categories.contains(&EventCategory::Network))
+            .map(|selectors| NetworkEventRecording::from_selectors(selectors.iter().cloned()))
     }
 
     #[cfg(any(all(feature = "local", unix), test))]
@@ -358,6 +368,14 @@ impl FileEventSettings {
                 .or(self.events.max_bytes)
                 .unwrap_or(defaults.max_bytes),
         }
+    }
+}
+
+impl SandboxRecording {
+    fn reject_flat_recording<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+        Err(serde::de::Error::custom(
+            "sandbox_defaults.record_events has moved to sandbox_defaults.events.record",
+        ))
     }
 }
 
@@ -386,9 +404,9 @@ fn deserialize_event_bytes<'de, D: serde::Deserializer<'de>>(
     Ok(Some(bytes))
 }
 
-fn deserialize_categories<'de, D: serde::Deserializer<'de>>(
+fn deserialize_recording_selectors<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Vec<EventCategory>>, D::Error> {
+) -> Result<Option<Vec<EventRecordingSelector>>, D::Error> {
     Vec::deserialize(deserializer).map(Some)
 }
 
@@ -406,22 +424,26 @@ mod tests {
     fn saving_user_preferences_preserves_file_only_event_settings() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.json");
-        for (categories, recording) in [("[]", false), (r#"["network"]"#, true)] {
+        for selectors in [
+            "[]",
+            r#"["network"]"#,
+            r#"[{"category":"network","kind":"secret","outcomes":["blocked_and_terminated","passthrough"]}]"#,
+        ] {
             fs::write(
                 &path,
                 format!(
-                    r#"{{"sandbox_defaults":{{"record_events":{categories}}},"events":{{"max_age":"12h"}}}}"#
+                    r#"{{"sandbox_defaults":{{"events":{{"record":{selectors}}}}},"events":{{"max_age":"12h"}}}}"#
                 ),
             )
             .unwrap();
             let (patch, _) = GlobalConfigPatch::load_with_events(&path).unwrap();
             patch.save_to(&path).unwrap();
-            let (_, saved) = GlobalConfigPatch::load_with_events(&path).unwrap();
-            assert_eq!(saved.network_event_recording(), Some(recording));
+            let saved = GlobalConfigPatch::read_json(&path).unwrap();
             assert_eq!(
-                GlobalConfigPatch::read_json(&path).unwrap()["events"],
-                serde_json::json!({"max_age":"12h"})
+                saved["sandbox_defaults"]["events"]["record"],
+                serde_json::from_str::<Value>(selectors).unwrap()
             );
+            assert_eq!(saved["events"], serde_json::json!({"max_age":"12h"}));
         }
     }
 
@@ -441,6 +463,20 @@ mod tests {
             fs::write(&path, format!(r#"{{"overrides":{events}}}"#)).unwrap();
             assert!(ManagedConfig::load(Some(&path)).is_err(), "{events}");
         }
+    }
+
+    #[test]
+    fn user_and_managed_configs_reject_flat_recording() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let flat = r#"{"sandbox_defaults":{"record_events":["network"]}}"#;
+        fs::write(&path, flat).unwrap();
+        let error = GlobalConfigPatch::load_from(&path).unwrap_err();
+        assert!(error.to_string().contains("sandbox_defaults.events.record"));
+
+        fs::write(&path, format!(r#"{{"overrides":{flat}}}"#)).unwrap();
+        let error = ManagedConfig::load(Some(&path)).err().unwrap();
+        assert!(error.to_string().contains("sandbox_defaults.events.record"));
     }
 
     #[cfg(unix)]

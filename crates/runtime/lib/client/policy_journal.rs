@@ -8,7 +8,7 @@ use std::path::Path;
 
 use cap_primitives::fs::{self as cap_fs, DirBuilderExt, OpenOptionsExt};
 use chrono::Utc;
-use microsandbox_types::network_event::NetworkEventRecord;
+use microsandbox_types::network_event::{NetworkEventOutcome, NetworkEventRecord};
 use microsandbox_utils::event_retention::EventRetention;
 use microsandbox_utils::{private_file, process_lock};
 use serde::{Deserialize, Serialize};
@@ -379,7 +379,7 @@ impl Writer {
 
         let file = self.file.as_mut().expect("rotation opened the new segment");
         let result = file.write_all(&bytes).and_then(|()| {
-            if event.reason.as_deref() == Some("block-and-terminate") {
+            if event.outcome == NetworkEventOutcome::BlockedAndTerminated {
                 file.sync_data()
             } else {
                 Ok(())
@@ -630,7 +630,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use microsandbox_types::Direction;
-    use microsandbox_types::network_event::{NetworkEventKind, NetworkEventOutcome};
+    use microsandbox_types::network_event::NetworkEventKind;
 
     use super::*;
 

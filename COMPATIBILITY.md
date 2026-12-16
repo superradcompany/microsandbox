@@ -567,17 +567,36 @@ Operational artifacts are consumed across process boundaries and can influence l
 Heartbeat semantics are compatibility-sensitive: missing or stale data alone is not proof that a sandbox has died, while active sessions affect idle shutdown. Boot errors must remain available before agent readiness. Log schemas and rotation ordering must remain readable by current SDK consumers.
 
 Local network policy recording is an opt-in saved sandbox setting. Omission
-keeps recording off. A current SDK requires the `network_policy_events`
-advertisement before passing the dedicated runtime flag. Older SDKs can
-restart these sandboxes without recording, and a subsequent write of the
-saved configuration by an older SDK can drop the setting.
+keeps recording off. Older SDKs can restart these sandboxes without recording,
+and a subsequent write of the saved configuration by an older SDK can drop
+the setting.
 
-Public configuration accepts event categories through `record_events`. The
-saved sandbox still uses its existing network recording bit, and launch uses
-the same capability and internal flag. Ordinary defaults apply at creation.
+Public configuration accepts categories and recording filters through
+`events.record` in Sandboxfiles and `sandbox_defaults.events.record` in user
+and managed defaults. Earlier PR builds accepted the flat `record_events`
+key, which these config readers now reject. Each filter selects at most one
+`kind`. The `network`
+shorthand selects network denials and logged or terminating secret blocks.
+Silent secret blocks and observed passthrough require explicit outcomes. The SDK saves the
+resolved filter list in `network_event_recording`. It accepts the earlier PR
+build's saved boolean, with `true` retaining all outcomes and `false`
+disabling recording. Released older readers ignore the field and can restart
+without recording. Ordinary defaults apply at creation.
 Managed values also apply at start and restart without rewriting the sandbox's
 saved configuration. A supporting launcher checks the runtime before stopping
 a running sandbox for restart when recording is required.
+
+The launcher requires the additive `network_policy_event_filters` capability
+before sending the filter list through `--network-policy-event-filters`.
+An earlier PR runtime can advertise recording without supporting filters, so
+the launcher refuses to start a sandbox that requests them. A newer runtime
+continues to accept the original recording flag alone from earlier launchers.
+The publisher filters the record before writing either output.
+New secret records use distinct `blocked`, `blocked_and_logged`,
+`blocked_and_terminated`, and `passthrough` outcomes. Old PR journals still
+replay with their original `denied` outcome and action in `reason`. Earlier
+pre-release PR readers do not recognize the new outcome values. No released
+SDK or runtime exposed this event contract.
 
 Network policy records use one dedicated tracing target and versioned JSON
 messages in the existing host runtime log. The generic log line and its
@@ -595,8 +614,8 @@ Followers merge retained entries before switching to live delivery
 with the same readers. The reader still accepts the single-source formats.
 The Rust SDK uses `EventCursor` and `EventStreamStart` for event replay.
 The string encoding of all three event cursor forms is unchanged.
-Previous readers reject the event prefixes. The launch
-flag, capability, and public event JSON schema stay the same.
+Previous readers reject the event prefixes. The public event JSON schema stays
+the same.
 Network policy records can include an optional `run_id` assigned by the
 producer. Readers can replay earlier records without a run ID. The CLI omits
 the JSON field for those records rather than inferring a run from the current
