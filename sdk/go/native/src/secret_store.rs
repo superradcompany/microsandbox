@@ -15,15 +15,6 @@ use super::{FfiError, Handle, bytes, context, cstr, run_c};
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Resolve a context handle and reject a backend that cannot administer the host store.
-fn local_context(handle: Handle) -> Result<LocalContext, FfiError> {
-    let context = context::get(handle)?;
-    context
-        .as_local()
-        .cloned()
-        .ok_or_else(|| FfiError::from(MicrosandboxError::local_only(Operation::HostSecretStore)))
-}
-
 /// Return the bound context's host secret-store status as JSON.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_secret_store_status(
@@ -111,4 +102,13 @@ pub unsafe extern "C" fn msb_secret_store_remove(
             Ok(r#"{"ok":true}"#.to_owned())
         }))
     })
+}
+
+/// Resolve a context handle and reject a backend that cannot administer the host store.
+fn local_context(handle: Handle) -> Result<LocalContext, FfiError> {
+    let context = context::get(handle)?;
+    context
+        .as_local()
+        .cloned()
+        .ok_or_else(|| FfiError::from(MicrosandboxError::local_only(Operation::HostSecretStore)))
 }
