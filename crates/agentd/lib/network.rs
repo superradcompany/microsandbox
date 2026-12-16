@@ -589,6 +589,7 @@ mod linux {
         let staged_hosts = stage_etc_file("hosts", &hosts_contents)?;
         let previous_uts = unistd::gethostname().ok();
         let previous_hostname_file = fs::read("/etc/hostname").ok();
+        let previous_hosts_file = fs::read("/etc/hosts").ok();
         let staged_hostname = match stage_etc_file("hostname", &hostname_contents) {
             Ok(path) => path,
             Err(error) => {
@@ -607,6 +608,7 @@ mod linux {
             &staged_hostname,
             "/etc/hostname",
             hostname_contents.as_bytes(),
+            previous_hostname_file.as_deref(),
         ) {
             let _ = fs::remove_file(&staged_hosts);
             if let Some(prev) = previous_uts {
@@ -617,16 +619,19 @@ mod linux {
             )));
         }
 
-        if let Err(e) =
-            replace_or_write_mounted(&staged_hosts, "/etc/hosts", hosts_contents.as_bytes())
-        {
+        if let Err(e) = replace_or_write_mounted(
+            &staged_hosts,
+            "/etc/hosts",
+            hosts_contents.as_bytes(),
+            previous_hosts_file.as_deref(),
+        ) {
             if let Some(prev) = previous_uts {
                 let _ = unistd::sethostname(prev);
             }
             if let Some(prev_bytes) = previous_hostname_file
                 && let Ok(rollback) = stage_etc_bytes("hostname", &prev_bytes)
             {
-                let _ = replace_or_write_mounted(&rollback, "/etc/hostname", &prev_bytes);
+                let _ = replace_or_write_mounted(&rollback, "/etc/hostname", &prev_bytes, None);
             }
             return Err(AgentdError::Init(format!(
                 "failed to replace /etc/hosts: {e}"
@@ -640,18 +645,42 @@ mod linux {
         staged: &std::path::Path,
         target: &str,
         contents: &[u8],
+        previous: Option<&[u8]>,
     ) -> io::Result<()> {
         match fs::rename(staged, target) {
             Ok(()) => Ok(()),
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
                 let _ = fs::remove_file(staged);
-                fs::write(target, contents)
+                write_mounted_with_rollback(target, contents, previous)
             }
             Err(e) => {
                 let _ = fs::remove_file(staged);
                 Err(e)
             }
         }
+    }
+
+    fn write_mounted_with_rollback(
+        target: &str,
+        contents: &[u8],
+        previous: Option<&[u8]>,
+    ) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let mut file = fs::OpenOptions::new().write(true).open(target)?;
+        let result = file
+            .write_all(contents)
+            .and_then(|()| file.set_len(contents.len() as u64));
+        if let Err(error) = result {
+            if let Some(prev) = previous
+                && file.seek(SeekFrom::Start(0)).is_ok()
+                && file.write_all(prev).is_ok()
+            {
+                let _ = file.set_len(prev.len() as u64);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn stage_etc_file(label: &str, contents: &str) -> AgentdResult<std::path::PathBuf> {
