@@ -729,7 +729,6 @@ test("9P enforces active mount-root identity, /.msb workload references, and idl
   const idleDirRestore = await savedState(dirServer, EMPTY_REFS);
   const activeDirRestore = await savedState(dirServer, { runtime_share_referenced: false, active_mount_roots: [dirA.tag] });
   await assert.rejects(savedState(dirServer, null), /missing guest 9P active-reference evidence/);
-  const legacyDirRestore = await savedState(dirServer, null, { legacyAgent: true });
 
   const idleRemap = createMockVsock();
   const idleRemapClient = idleRemap.connectClient();
@@ -741,13 +740,7 @@ test("9P enforces active mount-root identity, /.msb workload references, and idl
   t.after(() => activeRemapClient.close());
   await assert.rejects(serveP9Exports(activeRemap.vsock, 564, [dirB], { restore: activeDirRestore }), P9IdentityError);
 
-  const legacyRemap = createMockVsock();
-  const legacyClient = legacyRemap.connectClient();
-  t.after(() => legacyClient.close());
-  await assert.rejects(serveP9Exports(legacyRemap.vsock, 564, [dirB], { restore: legacyDirRestore }), P9IdentityError);
-
-  // 2. Active workload reference to /.msb (or missing modern evidence) blocks capture;
-  // legacy non-p9_resume agents still allow cached tls/host-cas.pem dentries.
+  // 2. Active workload reference to /.msb or missing evidence blocks capture.
   const rtShare = { ...makeShare(t, false), tag: "msb_runtime" };
   const rtConn = createMockVsock();
   const rtServer = await serveP9Exports(rtConn.vsock, 564, [rtShare]);
@@ -771,7 +764,6 @@ test("9P enforces active mount-root identity, /.msb workload references, and idl
     w.u32(1); w.u32(2); w.u16(2); w.str("tls"); w.str("host-cas.pem");
   }))).type, Twalk + 1);
   await assert.rejects(savedState(rtServer, EMPTY_REFS), /guest-created file under \/\.msb/);
-  await savedState(rtServer, null, { legacyAgent: true });
 
   // 3. Single-file bind mount: idle remaps cleanly, active O_PATH/fd refuses replacement.
   const fA = join(dirA.host_path, "single");

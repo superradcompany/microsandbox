@@ -224,9 +224,13 @@ class ParitySmoke:
             raise AssertionError(f"unexpected exec output: {exec_out!r}")
 
         # 5. Logs: kernel.log + `msb logs --source system` + `msb logs --source stdout`.
+        # libkrun boots with quiet kernel loglevel by default (0-byte kernel.log on clean boot),
+        # while wasm emits early boot console lines into kernel.log.
         kernel_log = self.home / "sandboxes" / src / "logs" / "kernel.log"
-        if not kernel_log.is_file() or kernel_log.stat().st_size == 0:
-            raise AssertionError(f"expected non-empty kernel.log at {kernel_log}")
+        if not kernel_log.is_file():
+            raise AssertionError(f"expected kernel.log at {kernel_log}")
+        if backend == "wasm" and kernel_log.stat().st_size == 0:
+            raise AssertionError(f"expected non-empty kernel.log for wasm at {kernel_log}")
 
         sys_logs, _, _ = self.run("logs-system", "logs", src, "--source", "system")
         if not sys_logs or "sandbox started" not in sys_logs:

@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fs::File;
-use std::io::{self, Write};
+#[cfg(unix)]
+use std::io;
+use std::io::Write;
 use std::num::NonZero;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -73,6 +75,7 @@ use crate::backend::{NetFrameStreamBridge, UnkernelNetSpec};
 use crate::backend::{UnkernelBackend, UnkernelHostEndpoints, UnkernelShareSpec, VmBackendKind};
 #[cfg(windows)]
 use crate::bootstrap_fs::AgentBootstrapFs;
+use crate::checkpoint::RuntimeOwnedAdditionalDisk;
 #[cfg(windows)]
 use crate::console::AgentConsolePipeBridge;
 #[cfg(unix)]
@@ -103,8 +106,8 @@ use crate::writeback::WritebackPressureGuard;
 use crate::{RuntimeError, RuntimeResult};
 
 use super::control::{
-    UnkernelCaptureAuthority, UnkernelControlHandler, UnkernelDiskAuthority, UnkernelOwnedVolume,
-    UnkernelOwnedVolumeSource,
+    UnkernelCaptureAuthority, UnkernelControlHandler, UnkernelDiskAuthority, UnkernelExternalDisk,
+    UnkernelOwnedVolume, UnkernelOwnedVolumeSource,
 };
 use super::storage_observation::{MountedFilesystemInventory, MountedFilesystemKind};
 
@@ -127,9 +130,6 @@ const EXIT_REASON_STARTUP_COMMAND_FAILED: u8 = 7;
 
 /// Worker startup failure reserved by runner.mjs for a stale open 9P file.
 const UNKERNEL_P9_IDENTITY_ERROR: i32 = 78;
-
-/// Legacy agentd attempted to remount a share absent from the checkpoint.
-const UNKERNEL_MISSING_SHARE: i32 = 79;
 
 /// Bounds how long an existing VMM can retain an obsolete fair share after membership changes.
 const WRITEBACK_PRESSURE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -3284,12 +3284,6 @@ fn run_unkernel_backend(
 ) -> RuntimeResult<Infallible> {
     let restore = UnkernelBackend::resolve_restore(&config)?;
     let worker_launcher = UnkernelBackend::resolve_worker_launcher(config.sandboxes_dir.parent())?;
-    if restore
-        .as_ref()
-        .is_some_and(|image| image.requires_p9_restore)
-    {
-        worker_launcher.require_p9_restore()?;
-    }
 
     // Own staging across every fallible setup step, including network binding
     // and mount admission. Normal shutdown exits the process without unwinding.
@@ -3470,7 +3464,7 @@ fn run_unkernel_backend(
     let restored_actual_cpus = restore.as_ref().and_then(|image| image.actual_cpus);
     let restored_actual_memory_mib = restore.as_ref().and_then(|image| image.actual_memory_mib);
 
-    let mut plan = UnkernelBackend::new().translate(
+    let mut plan = UnkernelBackend::new().translate_admitted(
         &config,
         &UnkernelHostEndpoints {
             guest_dir: guest_dir.clone(),
@@ -3479,10 +3473,11 @@ fn run_unkernel_backend(
             bulk_sock: bulk_sock.clone(),
             net: net_spec,
             worker_control_sock: Some(worker_control_sock.clone()),
-            restore_snapshot: restore.map(|image| image.memory),
+            restore_snapshot: None,
             kernel_log: Some(config.log_dir.join("kernel.log")),
             dgram_bridge_sock,
         },
+        restore.as_ref(),
     )?;
     if let Some(cpus) = restored_live_cpus {
         plan.spec.cpus = cpus;
@@ -3497,16 +3492,6 @@ fn run_unkernel_backend(
                 .max(memory_mib),
         );
     }
-
-    let spec_path = staging_dir.join("launch-spec.json");
-    let spec_json = serde_json::to_vec_pretty(&plan.spec)
-        .map_err(|err| RuntimeError::Custom(format!("serialize wasm launch spec: {err}")))?;
-    std::fs::write(&spec_path, spec_json).map_err(|err| {
-        RuntimeError::Custom(format!(
-            "write wasm launch spec {}: {err}",
-            spec_path.display()
-        ))
-    })?;
 
     let worker_pid_atomic = Arc::new(AtomicU32::new(0));
     let shared_memory_limit_bytes = Arc::new(AtomicU64::new(
@@ -3534,18 +3519,7 @@ fn run_unkernel_backend(
             &config.vm.disks,
             &config.vm.bootstrap,
         );
-        let disk_guest_names = config
-            .vm
-            .disks
-            .iter()
-            .zip(
-                plan.spec
-                    .disks
-                    .iter()
-                    .skip(plan.spec.disks.len().saturating_sub(config.vm.disks.len())),
-            )
-            .map(|(disk, spec)| (disk.id.clone(), spec.guest_name.clone()))
-            .collect();
+        let disk_guest_names = plan.disk_guest_names.clone();
         let runtime_script_root = File::open(&guest_dir).ok();
 
         UnkernelCaptureAuthority {
@@ -3570,32 +3544,9 @@ fn run_unkernel_backend(
             .unwrap_or(&config.runtime_dir)
             .join("checkpoints");
         let disk_authority = {
-            // Identify the writable root/upper disk slot (`wda` for flat/block root,
-            // `wdb` for OCI erofs+upper).
-            let root_guest_name = if config.vm.rootfs_vmdk.is_some() {
-                plan.spec
-                    .disks
-                    .get(1)
-                    .filter(|d| !d.readonly)
-                    .map(|d| d.guest_name.clone())
-            } else {
-                plan.spec
-                    .disks
-                    .first()
-                    .filter(|d| !d.readonly)
-                    .map(|d| d.guest_name.clone())
-            };
+            let root_guest_name = plan.root_guest_name.clone();
             let disk_guest_name_for = |disk: &DiskMountSpec| -> Option<String> {
-                let target_head = disk
-                    .layers
-                    .last()
-                    .map(|layer| layer.path.as_path())
-                    .unwrap_or(disk.host.as_path());
-                plan.spec
-                    .disks
-                    .iter()
-                    .find(|d| d.path == target_head || d.path == disk.host)
-                    .map(|d| d.guest_name.clone())
+                plan.disk_guest_names.get(&disk.id).cloned()
             };
             let owned_mounts = config
                 .vm
@@ -3689,6 +3640,106 @@ fn run_unkernel_backend(
                             .or_else(|| Some(d.path.clone()))
                     })
             });
+            let mut external_disks = Vec::new();
+            let mut unmanaged_disks = Vec::new();
+            for disk in config.vm.disks.iter().filter(|d| !d.lifecycle_owned) {
+                let label = config
+                    .vm
+                    .bootstrap
+                    .disk_mounts
+                    .iter()
+                    .find(|m| m.id == disk.id)
+                    .map(|m| m.guest_path.clone())
+                    .unwrap_or_else(|| disk.id.clone());
+                if !disk.snapshot_owned {
+                    unmanaged_disks.push(label);
+                    continue;
+                }
+                if !RuntimeOwnedAdditionalDisk::supports_independent_provider(disk) {
+                    if restore.is_some() {
+                        return Err(RuntimeError::Custom(format!(
+                            "restored managed disk {} ({label}) is incompatible with independent snapshot capture",
+                            disk.id
+                        )));
+                    }
+                    tracing::warn!(
+                        "wasm full snapshot provider unavailable for disk {} ({label}): unsupported id or format",
+                        disk.id
+                    );
+                    unmanaged_disks.push(label);
+                    continue;
+                }
+                let mut opened = RuntimeOwnedAdditionalDisk::open_independent(
+                    std::slice::from_ref(disk),
+                    &config.vm.bootstrap,
+                )
+                .map_err(|err| {
+                    RuntimeError::Custom(format!("admit managed disk {} ({label}): {err}", disk.id))
+                })?;
+                let provider = opened.remove(&disk.id).ok_or_else(|| {
+                    RuntimeError::Custom(format!(
+                        "managed disk {} ({label}) failed to produce a pinned provider",
+                        disk.id
+                    ))
+                })?;
+                let guest_name = disk_guest_name_for(disk).ok_or_else(|| {
+                    RuntimeError::Custom(format!(
+                        "managed disk {} has no matching kwblk slot",
+                        disk.id
+                    ))
+                })?;
+                let mount = config
+                    .vm
+                    .bootstrap
+                    .disk_mounts
+                    .iter()
+                    .find(|m| m.id == disk.id)
+                    .ok_or_else(|| {
+                        RuntimeError::Custom(format!(
+                            "managed disk {} has no matching bootstrap mount",
+                            disk.id
+                        ))
+                    })?;
+                let slot = plan
+                    .spec
+                    .disks
+                    .iter_mut()
+                    .find(|slot| slot.guest_name == guest_name)
+                    .ok_or_else(|| {
+                        RuntimeError::Custom(format!("missing managed disk slot {guest_name}"))
+                    })?;
+                let capacity = provider.pinned_capacity().map_err(RuntimeError::Custom)?;
+                if slot.size_bytes.is_some_and(|expected| expected != capacity)
+                    || slot.layers.len() > 1
+                {
+                    return Err(RuntimeError::Custom(format!(
+                        "managed disk {} differs from the captured standalone slot",
+                        disk.id
+                    )));
+                }
+                slot.size_bytes = Some(capacity);
+                plan.spec
+                    .disk_identities
+                    .insert(guest_name.clone(), provider.worker_identity());
+                external_disks.push(UnkernelExternalDisk {
+                    guest_name,
+                    guest_path: mount.guest_path.clone(),
+                    mount_flags: mount.flags,
+                    provider,
+                });
+            }
+            let unavailable_disks: Vec<String> = plan
+                .unavailable_disk_slots
+                .iter()
+                .map(|slot| {
+                    tracing::warn!(
+                        device_id = %slot.device_id,
+                        guest_path = %slot.guest_path,
+                        "restored wasm sandbox without host backing for external disk; guest I/O will return EIO"
+                    );
+                    slot.guest_path.clone()
+                })
+                .collect();
             UnkernelDiskAuthority {
                 sandboxes_dir: config.sandboxes_dir.clone(),
                 source_name: config.sandbox_name.clone(),
@@ -3700,12 +3751,17 @@ fn run_unkernel_backend(
                 disks: Mutex::new(plan.spec.disks.clone()),
                 owned_mounts,
                 owned_volumes,
+                external_disks: Mutex::new(external_disks),
+                unmanaged_disks,
+                unavailable_disks,
                 generation: AtomicU64::new(
                     crate::checkpoint::root_disk_generation(&config.runtime_dir)
                         .map_err(RuntimeError::Custom)?,
                 ),
             }
         };
+
+        worker_launcher.require_capabilities(&plan.spec)?;
 
         let mut branch_resources = Vec::new();
         let bindings = crate::checkpoint::external_mount_bindings(
@@ -3750,6 +3806,15 @@ fn run_unkernel_backend(
                 } else if let Some((id, _)) = external.get_mut(tag) {
                     id.clone_from(&saved.device_id);
                 }
+            }
+            for slot in &plan.unavailable_disk_slots {
+                warnings.push(ExternalMountWarning {
+                    guest_path: slot.guest_path.clone(),
+                    reason:
+                        "no trusted destination disk backing is available; block I/O returns EIO"
+                            .into(),
+                    stale_inodes: Vec::new(),
+                });
             }
             crate::checkpoint::publish_mount_warnings(&config.runtime_dir, &warnings)
                 .map_err(RuntimeError::Custom)?;
@@ -3897,6 +3962,16 @@ fn run_unkernel_backend(
         (control_bridge, bulk_bridge)
     };
 
+    let spec_path = staging_dir.join("launch-spec.json");
+    let spec_json = serde_json::to_vec_pretty(&plan.spec)
+        .map_err(|err| RuntimeError::Custom(format!("serialize wasm launch spec: {err}")))?;
+    std::fs::write(&spec_path, spec_json).map_err(|err| {
+        RuntimeError::Custom(format!(
+            "write wasm launch spec {}: {err}",
+            spec_path.display()
+        ))
+    })?;
+
     startup_progress(StartupProgress::phase(StartupPhase::Activating));
 
     let mut worker_child = worker_launcher.spawn(&spec_path)?;
@@ -3905,7 +3980,7 @@ fn run_unkernel_backend(
     #[cfg(unix)]
     let exit_handle = UnkernelExitHandle::new(worker_pid as libc::pid_t);
     #[cfg(windows)]
-    let exit_handle = UnkernelExitHandle::new(worker_control_sock);
+    let exit_handle = UnkernelExitHandle::new(worker_control_sock.clone());
 
     let unkernel_metrics_spec = match (config.metrics_sample_interval_ms, metrics_writer.clone()) {
         (Some(interval_ms), Some(writer)) => {
@@ -4229,9 +4304,6 @@ fn run_unkernel_backend(
         let error = match (plan.spec.restore_snapshot.is_some(), exit_code) {
             (true, UNKERNEL_P9_IDENTITY_ERROR) => RuntimeError::Custom(
                 "cannot restore open 9P file descriptor: file identity changed or missing".into(),
-            ),
-            (true, UNKERNEL_MISSING_SHARE) => RuntimeError::Custom(
-                "cannot reconstruct external mount: the older wasm checkpoint omitted its binding. Capture again with an updated runtime".into(),
             ),
             _ => RuntimeError::Custom(format!(
                 "wasm worker exited before guest became ready (exit code {exit_code})"
@@ -5443,6 +5515,7 @@ mod custom_backend_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::VmConfig;
     use super::{
         AGENT_BULK_QUEUE_SIZE, AGENT_CONTROL_QUEUE_SIZE, AgentTransportProfile, ConsoleSharedState,
         HostPermissions, StatVirtualization, agent_kernel_cmdline, agent_primary_queue_size,
@@ -5454,7 +5527,7 @@ mod tests {
     #[cfg(unix)]
     use super::{
         BOOTSTRAP_ROOTFS_DIR, BindIdentityMapRegistration, PARENT_WATCH_DETACH,
-        ParentWatchdogSignal, TrampolineRootfsGuard, bind_identity_map_for_mount,
+        ParentWatchdogSignal, TrampolineRootfsGuard, VmBackendKind, bind_identity_map_for_mount,
         bootstrap_trampoline_backend, read_parent_watchdog_signal, remove_trampoline_rootfs_dirs,
         trampoline_rootfs_cleanup_on_exit,
     };
@@ -5462,7 +5535,6 @@ mod tests {
         DiskMountSpec, UpperLayerSpec, UpperSpec, prepare_runtime_restore_namespace,
         recover_owned_disk_layers, validate_disk_mount_layers, validate_upper_layers,
     };
-    use super::{VmBackendKind, VmConfig};
     #[cfg(feature = "net")]
     use super::{add_secret_env, to_krun_network_rate_limiters};
 

@@ -13,7 +13,7 @@ use std::io::Write;
 use microsandbox_db::DbWriteConnection;
 use microsandbox_protocol::control::ConfigurationCaptureReceipt;
 use microsandbox_protocol::init_observation::InitObservation;
-use microsandbox_types::{ExecLimits, VolumeMount};
+use microsandbox_types::ExecLimits;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -365,37 +365,6 @@ impl CapturedConfiguration {
             return Err(invalid("configuration capture digest mismatch"));
         }
         Self::decode(&bytes, checkpoint_id, capture_root)
-    }
-
-    /// Find guest paths omitted by early wasm checkpoint writers. These local
-    /// records lack a portable receipt digest, so they may only veto a restore.
-    /// Never return host bindings or use this lookup to grant access.
-    pub fn local_external_mount_paths(
-        sandbox_directory: &Path,
-        checkpoint_id: &str,
-        capture_root: &str,
-    ) -> io::Result<Vec<String>> {
-        require_directory(sandbox_directory)?;
-        let bytes = Self::read_bytes(sandbox_directory, checkpoint_id)?;
-        let record = Self::decode(&bytes, checkpoint_id, capture_root)?;
-        let Some(mounts) = record
-            .source
-            .and_then(|source| source.source)
-            .and_then(|mut config| config.get_mut("mounts").map(serde_json::Value::take))
-        else {
-            return Ok(Vec::new());
-        };
-        let mounts: Vec<VolumeMount> = serde_json::from_value(mounts)
-            .map_err(|_| invalid("invalid captured mount inventory"))?;
-        Ok(mounts
-            .into_iter()
-            .filter_map(|mount| match mount {
-                VolumeMount::Bind { guest, .. }
-                | VolumeMount::Named { guest, .. }
-                | VolumeMount::DiskImage { guest, .. } => Some(guest),
-                VolumeMount::Owned { .. } | VolumeMount::Tmpfs { .. } => None,
-            })
-            .collect())
     }
 
     fn read_bytes(sandbox_directory: &Path, checkpoint_id: &str) -> io::Result<Vec<u8>> {
@@ -804,8 +773,6 @@ fn require_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use microsandbox_types::{HostPermissions, StatVirtualization};
-
     use super::*;
     use crate::retention::{
         CapturedScriptBacking, CapturedScriptDirectory, MountedFilesystem, MountedFilesystemKind,
@@ -1058,39 +1025,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn legacy_mount_check_only_reports_guest_paths_from_the_matching_capture() {
-        let home = tempfile::tempdir().unwrap();
-        let mut source = source();
-        let mount = VolumeMount::Bind {
-            host: PathBuf::from("/private/source"),
-            guest: "/mnt".into(),
-            options: Default::default(),
-            stat_virtualization: StatVirtualization::Strict,
-            host_permissions: HostPermissions::Private,
-            follow_root_symlinks: false,
-            quota_mib: None,
-        };
-        source.source = Some(serde_json::json!({"mounts": [mount]}));
-        PreparedConfigurationReceipt::prepare(
-            home.path(),
-            "checkpoint_one",
-            "full:root",
-            Some(&source),
-            None,
-            None,
-            None,
-        )
-        .unwrap()
-        .publish();
-
-        let paths =
-            |id, root| CapturedConfiguration::local_external_mount_paths(home.path(), id, root);
-        assert_eq!(paths("checkpoint_one", "full:root").unwrap(), ["/mnt"]);
-        assert!(paths("checkpoint_one", "full:other").is_err());
-        assert!(paths("../checkpoint_one", "full:root").is_err());
     }
 
     #[test]

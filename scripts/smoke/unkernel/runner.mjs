@@ -10,11 +10,13 @@ import { createConnection, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { VsockHost, createKernel, decodeSnapshot, encodeSnapshot, openDisk, openDistroDisk } from "unkernel";
+import { F_RO, VsockHost, createKernel, decodeSnapshot, encodeSnapshot, openDisk, openDistroDisk } from "unkernel";
 
 import { openQcow2Disk } from "../../../packages/wasm/dist/node.js";
 import { buildAgentdInitrd } from "./initrd.mjs";
+import { openManagedDisk } from "./managed-disk.mjs";
 import { P9IdentityError, serveP9Exports } from "./p9.mjs";
+import { readRestoreMemory } from "./restore-memory.mjs";
 import { openVmdkExtentDisk } from "./vmdk.mjs";
 
 const decoder = new TextDecoder();
@@ -171,7 +173,7 @@ async function connectFramedNetDevice(netSpec) {
 /**
  * Pipe one guest `AF_VSOCK` connection bidirectionally to a host Unix stream socket.
  */
-function bridgeVsockToUnix(conn, sockPath, label, onFirstData) {
+function bridgeVsockToUnix(conn, sockPath, label) {
   const sock = createConnection(sockPath);
   const reader = conn.readable.getReader();
   const writer = conn.writable.getWriter();
@@ -193,8 +195,6 @@ function bridgeVsockToUnix(conn, sockPath, label, onFirstData) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value || value.length === 0) continue;
-        onFirstData?.();
-        onFirstData = undefined;
         if (!sock.write(value)) {
           await new Promise((resolve, reject) => {
             sock.once("drain", resolve);
@@ -238,7 +238,7 @@ function bridgeVsockToUnix(conn, sockPath, label, onFirstData) {
   });
 }
 
-function listenAndBridge(vsock, port, sockPath, label, singleShot = false, onFirstData) {
+function listenAndBridge(vsock, port, sockPath, label, singleShot = false) {
   const listener = vsock.listen(port);
   let closed = false;
 
@@ -251,7 +251,7 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false, onFir
         break;
       }
       if (!conn) break;
-      bridgeVsockToUnix(conn, sockPath, label, onFirstData);
+      bridgeVsockToUnix(conn, sockPath, label);
       if (singleShot) break;
     }
   })();
@@ -266,6 +266,35 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false, onFir
 }
 
 /**
+ * Error-serving block device used during relaxed checkpoint restore
+ * (`--allow-missing-resources`) when an external managed disk is intentionally
+ * omitted. Preserves the captured `kwblk` slot capacity and read-only flag
+ * while failing guest data operations with `-EIO` (or `-EROFS` for writes on
+ * read-only slots) and keeping administrative flush/close safe for shutdown.
+ */
+function createErrorBlockDevice(size, readOnly) {
+  if (!Number.isSafeInteger(size) || size <= 0 || size % 512 !== 0) {
+    throw new Error(`invalid unavailable block device size: ${size}`);
+  }
+  const fail = () => {
+    throw new Error("backing disk unavailable");
+  };
+  return {
+    size,
+    blockSize: 512,
+    flags: readOnly ? F_RO : 0,
+    readOnly: Boolean(readOnly),
+    read: fail,
+    write: fail,
+    flush: fail,
+    discard: fail,
+    writeZeroes: fail,
+    async adminFlush() {},
+    async close() {},
+  };
+}
+
+/**
  * Create a mutable `BlockDevice` proxy attached to `unkernel`'s `kwblk` driver
  * so host control operations (`flush_disks`, `rebind_disk` for disk
  * checkpoints, live compaction, and root-disk grow) can flush or atomically
@@ -273,10 +302,12 @@ function listenAndBridge(vsock, port, sockPath, label, singleShot = false, onFir
  * `snapshotState`, `snapshotSeal`, `directRead`, and every other `BlockDevice`
  * contract expected by `unkernel`.
  */
-function createSwappableBlockDevice(initial, guestName) {
+function createSwappableBlockDevice(initial, guestName, opts = {}) {
   let current = initial;
   let pending;
   let fenced = false;
+  const unavailable = Boolean(opts.unavailable);
+  const rebindable = opts.rebindable !== false && !unavailable;
   const io = new Set(["read", "write", "flush", "discard", "writeZeroes"]);
   const slotIdentity = () => ({
     name: guestName,
@@ -285,13 +316,19 @@ function createSwappableBlockDevice(initial, guestName) {
     stamp: "",
   });
   const control = {
+    unavailable,
     async flush() {
+      if (unavailable) {
+        await current.adminFlush?.();
+        return;
+      }
       await current.flush?.();
     },
     fence() {
       fenced = true;
     },
     async swap(spec, resize, publish, refresh) {
+      if (!rebindable) throw new Error(`disk ${guestName} cannot be rebound`);
       if (fenced) throw new Error("disk publication decision lost");
       if (pending) throw new Error("disk rebind already in progress");
       const previous = current;
@@ -324,7 +361,9 @@ function createSwappableBlockDevice(initial, guestName) {
       }
     },
     async close() {
-      await current?.flush?.();
+      if (!unavailable) {
+        await current?.flush?.();
+      }
       await Promise.resolve().then(() => current?.close?.()).catch(() => {});
     },
     get size() {
@@ -382,6 +421,13 @@ function createSwappableBlockDevice(initial, guestName) {
 }
 
 async function openSpecDisk(disk) {
+  if (disk.unavailable) {
+    if ((typeof disk.path === "string" && disk.path.length > 0) || (Array.isArray(disk.layers) && disk.layers.length > 0)) {
+      throw new Error(`unavailable disk ${disk.guest_name ?? ""} must not carry host backing`);
+    }
+    return createErrorBlockDevice(disk.size_bytes, Boolean(disk.readonly));
+  }
+
   const layers =
     Array.isArray(disk.layers) && disk.layers.length > 0
       ? disk.layers
@@ -407,6 +453,12 @@ async function openSpecDisk(disk) {
       } else {
         current = await openDisk(layer.path);
       }
+    }
+    if (disk.size_bytes != null && current?.size !== disk.size_bytes) {
+      throw new Error(`restored disk ${disk.guest_name} capacity mismatch`);
+    }
+    if (!Number.isSafeInteger(current?.size) || current.size <= 0 || current.size % 512 !== 0) {
+      throw new Error(`disk ${disk.guest_name ?? disk.path} has invalid size ${current?.size}`);
     }
   } catch (error) {
     await Promise.resolve().then(() => current?.close?.()).catch(() => {});
@@ -489,9 +541,7 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket, decision,
       const save = async (snap, deadline) => {
         const signal = deadline ? AbortSignal.any([deadline, cancelled.signal]) : cancelled.signal;
         signal.throwIfAborted();
-        snap.devices.vsock.msbP9 = p9Server.save(req.active_host_shares ?? null, {
-          legacyAgent: Boolean(req.legacy_agent),
-        });
+        snap.devices.vsock.msbP9 = p9Server.save(req.active_host_shares ?? null);
         const encoded = encodeSnapshot(snap);
         savedBytes = encoded.length;
         try {
@@ -514,8 +564,14 @@ async function handleWorkerControlLine(line, vm, diskRegistry, socket, decision,
             hold: async () => {
               // The originating stream owns the hold. EOF and capture failures
               // always continue the source. Only a completed park may stop it.
+              const diskSizes = {};
+              const identities = {};
+              for (const [guestName, entry] of diskRegistry.entries()) {
+                diskSizes[guestName] = entry.control.size;
+                if (entry.identity) identities[guestName] = entry.identity;
+              }
               const result = decision();
-              reply({ ok: true, bytes: savedBytes, held: true });
+              reply({ ok: true, bytes: savedBytes, held: true, disk_sizes: diskSizes, disk_identities: identities });
               const action = await result;
               if (action !== "commit") await rm(req.path, { force: true }).catch(() => {});
               return action === "commit" && req.stop ? "stop" : "continue";
@@ -693,7 +749,12 @@ async function loadBundledKernel(wantMemory64 = false) {
 async function main() {
   const specPath = process.argv[2];
   if (specPath === "--capabilities") {
-    console.log(JSON.stringify({ p9_state_restore: true }));
+    console.log(JSON.stringify({
+      p9_state_restore: true,
+      managed_disk_identity: true,
+      unavailable_block_device: true,
+      verified_restore_memory: true,
+    }));
     return;
   }
   if (!specPath) {
@@ -707,7 +768,7 @@ async function main() {
   let restore;
   if (isRestore) {
     try {
-      restore = decodeSnapshot(new Uint8Array(await readFile(spec.restore_snapshot)));
+      restore = decodeSnapshot(await readRestoreMemory(spec));
     } catch (err) {
       if (err instanceof Error && err.constructor === Error && err.message === "not an unkernel snapshot") {
         throw new Error("not a wasm snapshot");
@@ -723,13 +784,19 @@ async function main() {
       typeof diskSpec.guest_name === "string" && diskSpec.guest_name.length > 0
         ? diskSpec.guest_name
         : `wd${String.fromCharCode(97 + idx)}`;
+    const expected = spec.disk_identities?.[guestName];
+    const managed = expected ? await openManagedDisk(diskSpec, expected) : undefined;
     const { device, control } = createSwappableBlockDevice(
-      await openSpecDisk(diskSpec),
+      managed?.device ?? await openSpecDisk(diskSpec),
       guestName,
+      {
+        unavailable: Boolean(diskSpec.unavailable),
+        rebindable: diskSpec.rebindable !== false,
+      },
     );
     disks.push(device);
     if (typeof diskSpec.guest_name === "string") {
-      diskRegistry.set(diskSpec.guest_name, { control, index: idx });
+      diskRegistry.set(diskSpec.guest_name, { control, index: idx, identity: managed?.identity });
     }
   }
 
@@ -757,15 +824,9 @@ async function main() {
   const vsock = new VsockHost({
     send: (packet) => device ? device.deliver(packet) : pendingPackets.push(packet),
   });
-  // Version 1 agents remount before sending Ready, but only log a failed
-  // remount. An imported snapshot may have no source-local capture receipt.
-  let remounting = isRestore && !restore?.devices?.vsock?.msbP9;
   const p9Server = await serveP9Exports(vsock, spec.p9_port ?? 564, spec.shares ?? [], {
     stateLimitBytes: spec.fs_state_limit_bytes,
     restore: restore?.devices?.vsock?.msbP9,
-    onMissingShare() {
-      if (remounting) process.exit(79);
-    },
   });
   const vm = await createKernel({
     vsock: { raw: {
@@ -826,7 +887,6 @@ async function main() {
     spec.control_sock,
     "control",
     false,
-    () => { remounting = false; },
   );
   cleanups.push(() => controlBridge.close());
 

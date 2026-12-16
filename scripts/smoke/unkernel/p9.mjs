@@ -72,11 +72,10 @@ const FID_BASE_STATE_BYTES = 256;
 const HANDLE_STATE_BYTES = 512;
 const RUNTIME_DIRECTORIES = new Set(["", "scripts", "tls", "rootfs", "rootfs/lower", "rootfs/upperfs"]);
 const RUNTIME_FILES = new Set(["heartbeat.json", "heartbeat.tmp"]);
-const LEGACY_RUNTIME_FILES = new Set(["heartbeat.json", "heartbeat.tmp", "tls/ca.pem", "tls/host-cas.pem"]);
 
-function isAllowedRuntimePath(rel, isDirectory, legacyAgent = false) {
+function isAllowedRuntimePath(rel, isDirectory) {
   if (isDirectory) return RUNTIME_DIRECTORIES.has(rel);
-  return (legacyAgent ? LEGACY_RUNTIME_FILES : RUNTIME_FILES).has(rel);
+  return RUNTIME_FILES.has(rel);
 }
 
 function statKind(st) {
@@ -284,18 +283,18 @@ class HostShare {
   }
 
   // The worker saves all quiescent connections synchronously at one VM cut.
-  captureIdentity(entry, activeRefs = null, { legacyAgent = false } = {}) {
+  captureIdentity(entry, activeRefs = null) {
     if (activeRefs?.observation_failed) {
       throw new Error("cannot capture memory: guest 9P active-reference observation failed");
     }
-    if (!activeRefs && !legacyAgent) {
+    if (!activeRefs) {
       throw new Error("cannot capture memory: missing guest 9P active-reference evidence");
     }
-    const activeMountRoots = activeRefs ? new Set(activeRefs.active_mount_roots ?? []) : null;
+    const activeMountRoots = new Set(activeRefs.active_mount_roots ?? []);
     // The runtime namespace is rebuilt, not copied. Agentd drains heartbeat
     // writes before capture, so its cached names and mount root have no handle.
     if (this.spec.tag === "msb_runtime") {
-      if (activeRefs?.runtime_share_referenced) {
+      if (activeRefs.runtime_share_referenced) {
         throw new Error("cannot capture a workload reference under /.msb: close files and leave directories under /.msb before taking a full snapshot or forking");
       }
       const rel = entry.parts.join("/");
@@ -305,7 +304,7 @@ class HostShare {
       if (entry.openDirectory && !RUNTIME_DIRECTORIES.has(rel)) {
         throw new Error("cannot capture an open directory under /.msb: close it before taking a full snapshot or forking");
       }
-      if (!isAllowedRuntimePath(rel, entry.isDirectory, legacyAgent)) {
+      if (!isAllowedRuntimePath(rel, entry.isDirectory)) {
         const kind = entry.isDirectory ? "directory" : "file";
         throw new Error(`cannot capture a guest-created ${kind} under /.msb: leave and remove it before taking a full snapshot or forking`);
       }
@@ -352,9 +351,7 @@ class HostShare {
       return undefined;
     }
     if (!this.spec.private_copy && !this.isSingleFile() && entry.parts.length === 0) {
-      // Fail closed when guest active-reference evidence is absent so a timed-out
-      // or omitted observation can never let an active mount root be remapped.
-      if (!activeMountRoots || activeMountRoots.has(this.spec.tag)) {
+      if (activeMountRoots.has(this.spec.tag)) {
         const error = "cannot preserve 9P mount root identity: directory unlinked, moved or replaced";
         try {
           const named = lstatSync(this.rootRealPath, { bigint: true });
@@ -371,7 +368,7 @@ class HostShare {
       return undefined;
     }
     if (!this.spec.private_copy && entry.parts.length > 0) {
-      if (this.isSingleFile() && activeMountRoots && !activeMountRoots.has(this.spec.tag)) {
+      if (this.isSingleFile() && !activeMountRoots.has(this.spec.tag)) {
         // The single-file bind mount pins this walked fid even when no workload
         // process holds the file open or via O_PATH/mmap. Allow idle remapping.
         return { idleBind: true };
@@ -704,7 +701,7 @@ async function handleConnection(conn, sharesByTag, stateTracker, sessions, fids 
       const state = conn.saveState();
       return typeof state === "string" ? state : "";
     },
-    save(activeRefs = null, options = {}) {
+    save(activeRefs = null) {
       const connection = conn.saveState();
       if (typeof connection === "string") throw new Error(connection);
       return {
@@ -714,7 +711,7 @@ async function handleConnection(conn, sharesByTag, stateTracker, sessions, fids 
           flags: entry.handle || entry.share.isUnavailable() ? entry.flags : undefined,
           openDirectory: entry.openDirectory || undefined,
           isDirectory: entry.isDirectory || undefined,
-          identity: entry.share.captureIdentity(entry, activeRefs, options),
+          identity: entry.share.captureIdentity(entry, activeRefs),
           entries: entry.dirEntries?.map(({ name, dtype, qid }) => ({
             name, dtype, qid: { ...qid, path: qid.path.toString() },
           })),
@@ -758,10 +755,7 @@ async function handleConnection(conn, sharesByTag, stateTracker, sessions, fids 
           const _uname = r.str();
           const aname = r.str();
           const share = sharesByTag.get(aname);
-          if (!share) {
-            stateTracker.onMissingShare?.();
-            return replyError(tag, ENOENT);
-          }
+          if (!share) return replyError(tag, ENOENT);
           const info = await share.statParts([]);
           const entry = {
             share,
@@ -1293,7 +1287,6 @@ export async function serveP9Exports(vsock, p9Port, shareSpecs, options = {}) {
 
   const rawLimit = Number(options?.stateLimitBytes);
   const stateTracker = {
-    onMissingShare: options.onMissingShare,
     limitBytes:
       Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : DEFAULT_FS_STATE_LIMIT_BYTES,
     usedBytes: 0,
@@ -1342,10 +1335,10 @@ export async function serveP9Exports(vsock, p9Port, shareSpecs, options = {}) {
       }
       return "";
     },
-    save(activeRefs = null, options = {}) {
+    save(activeRefs = null) {
       const reason = this.snapshotBusy();
       if (reason) throw new Error(reason);
-      return Array.from(sessions, (session) => session.save(activeRefs, options));
+      return Array.from(sessions, (session) => session.save(activeRefs));
     },
     get stateBytesUsed() {
       return stateTracker.usedBytes;

@@ -108,19 +108,46 @@ function run(cmd, args, opts = {}) {
   execFileSync(cmd, args, { stdio: "inherit", ...opts });
 }
 
+function quoteCmdArg(arg) {
+  const escaped = String(arg).replace(/"/g, '""');
+  return /[\s"&|<>^()!]/.test(escaped) ? `"${escaped}"` : escaped;
+}
+
+function runNpmTool(tool, args, opts = {}) {
+  if (process.platform === "win32") {
+    const bundledCli = join(
+      dirname(process.execPath),
+      "node_modules",
+      "npm",
+      "bin",
+      `${tool}-cli.js`,
+    );
+    if (existsSync(bundledCli)) {
+      run(process.execPath, [bundledCli, ...args], opts);
+      return;
+    }
+    const comspec = process.env.ComSpec || "cmd.exe";
+    const commandLine = [quoteCmdArg(`${tool}.cmd`), ...args.map(quoteCmdArg)].join(" ");
+    execFileSync(comspec, ["/d", "/s", "/c", `"${commandLine}"`], {
+      stdio: "inherit",
+      windowsVerbatimArguments: true,
+      ...opts,
+    });
+    return;
+  }
+  run(tool, args, opts);
+}
+
 function ensureRuntimeBuilt() {
   const runtimeDir = resolve(repoRoot, "packages/wasm");
-  const runtimeDist = join(runtimeDir, "dist/node.js");
-  if (!existsSync(runtimeDist)) {
-    console.log("==> Building @microsandbox/wasm...");
-    run("npm", ["run", "build"], { cwd: runtimeDir });
-  }
+  console.log("==> Building @microsandbox/wasm...");
+  runNpmTool("npm", ["run", "build"], { cwd: runtimeDir });
 }
 
 function bundleRunner(outfile) {
   const entryPath = resolve(repoRoot, "scripts/smoke/unkernel/runner.mjs");
   console.log("==> Bundling wasm runner...");
-  run(
+  runNpmTool(
     "npx",
     [
       "--yes",

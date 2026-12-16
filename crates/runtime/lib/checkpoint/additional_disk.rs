@@ -2,13 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use microsandbox_image::checkpoint::{
-    CompactLayer, DiskGenerationManifest, DiskLayerRef, compact_layer_capacity,
-    sparse_file_integrity, validate_standalone_qcow2,
+    DiskGenerationManifest, DiskLayerRef, sparse_file_integrity, validate_standalone_qcow2,
 };
 use microsandbox_protocol::bootstrap::GuestBootstrap;
 
@@ -22,7 +21,7 @@ use crate::vm::DiskMountSpec;
 
 /// The launcher keeps the managed volume's disk lock for the VM lifetime. This provider retains
 /// the source inode too, and only copies it after the virtio worker has drained and flushed.
-pub(super) struct RuntimeOwnedAdditionalDisk {
+pub(crate) struct RuntimeOwnedAdditionalDisk {
     /// Only lifecycle-owned disks may replace their backend and authoritative journal.
     owned: Option<RuntimeOwnedDisk>,
     device_id: String,
@@ -53,8 +52,41 @@ impl RuntimeOwnedAdditionalDisk {
         bootstrap: &GuestBootstrap,
         runtime_dir: &Path,
     ) -> Result<BTreeMap<String, Self>, String> {
+        Self::open_filtered(disks, bootstrap, Some(runtime_dir))
+    }
+
+    /// Open independent (`snapshot_owned && !lifecycle_owned`) additional disk providers for
+    /// backends that manage lifecycle-owned disks separately (such as `wasm`).
+    pub(crate) fn open_independent(
+        disks: &[DiskMountSpec],
+        bootstrap: &GuestBootstrap,
+    ) -> Result<BTreeMap<String, Self>, String> {
+        Self::open_filtered(disks, bootstrap, None)
+    }
+
+    /// Whether an independent (`snapshot_owned && !lifecycle_owned`) disk has a portable ID and
+    /// supported standalone image format for handle-pinned capture and worker identity checks.
+    pub(crate) fn supports_independent_provider(disk: &DiskMountSpec) -> bool {
+        disk.snapshot_owned
+            && !disk.lifecycle_owned
+            && portable_id(&disk.id)
+            && !matches!(disk.id.as_str(), "vda" | "vdb")
+            && matches!(
+                disk.format,
+                msb_krun::DiskImageFormat::Raw | msb_krun::DiskImageFormat::Qcow2
+            )
+    }
+
+    fn open_filtered(
+        disks: &[DiskMountSpec],
+        bootstrap: &GuestBootstrap,
+        runtime_dir: Option<&Path>,
+    ) -> Result<BTreeMap<String, Self>, String> {
         let mut providers = BTreeMap::new();
-        for disk in disks.iter().filter(|disk| disk.snapshot_owned) {
+        for disk in disks
+            .iter()
+            .filter(|disk| disk.snapshot_owned && (runtime_dir.is_some() || !disk.lifecycle_owned))
+        {
             if !portable_id(&disk.id) || matches!(disk.id.as_str(), "vda" | "vdb") {
                 return Err("managed additional disk has an invalid or reserved device id".into());
             }
@@ -89,10 +121,15 @@ impl RuntimeOwnedAdditionalDisk {
                     disk.id
                 ));
             }
-            let owned = disk
-                .lifecycle_owned
-                .then(|| RuntimeOwnedDisk::open(runtime_dir, &disk.id, &disk.host, disk.readonly))
-                .transpose()?;
+            let owned = match runtime_dir {
+                Some(dir) if disk.lifecycle_owned => Some(RuntimeOwnedDisk::open(
+                    dir,
+                    &disk.id,
+                    &disk.host,
+                    disk.readonly,
+                )?),
+                _ => None,
+            };
             // disk.raw is a stable launch binding, not necessarily the active file after restore
             // or compaction. Retain a real head handle without reopening a retired raw path.
             let selected = owned
@@ -142,8 +179,75 @@ impl RuntimeOwnedAdditionalDisk {
         Ok(providers)
     }
 
-    pub(super) fn binding(&self) -> &BTreeMap<String, String> {
+    pub(crate) fn binding(&self) -> &BTreeMap<String, String> {
         &self.binding
+    }
+
+    pub(crate) fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub(crate) fn readonly(&self) -> bool {
+        self.readonly
+    }
+
+    pub(crate) fn fstype(&self) -> Option<&str> {
+        self.binding.get("fstype").map(String::as_str)
+    }
+
+    /// Decimal strings preserve the full file index across JavaScript's integer boundary.
+    pub(crate) fn worker_identity(&self) -> [String; 2] {
+        [self.identity.0.to_string(), self.identity.1.to_string()]
+    }
+
+    pub(crate) fn pinned_capacity(&self) -> Result<u64, String> {
+        let mut file = &self.file;
+        if self.format == "raw" {
+            return file
+                .metadata()
+                .map(|m| m.len())
+                .map_err(|err| err.to_string());
+        }
+
+        validate_standalone_qcow2(file)
+            .map_err(|error| format!("validate managed disk {}: {error}", self.device_id))?;
+        let mut size = [0; 8];
+        file.seek(io::SeekFrom::Start(24))
+            .and_then(|_| file.read_exact(&mut size))
+            .map_err(|err| format!("read managed disk {} capacity: {err}", self.device_id))?;
+        Ok(u64::from_be_bytes(size))
+    }
+
+    /// Verify source file identity and standalone qcow2 format before mutating root/pause state.
+    pub(crate) fn preflight_independent(&self) -> Result<u64, String> {
+        let before = SourceStamp::read(&self.file).map_err(|error| error.to_string())?;
+        if before.identity != self.identity
+            || SourceStamp::read(&File::open(&self.source).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?
+                != before
+        {
+            return Err(format!(
+                "managed additional disk {} path no longer names its owned file",
+                self.device_id
+            ));
+        }
+        self.pinned_capacity()
+    }
+
+    /// Copy and seal an independent managed disk while the guest and worker are quiesced.
+    pub(crate) fn seal_independent(
+        &mut self,
+        checkpoint_root: &Path,
+        pause_generation: u64,
+        virtual_size: u64,
+        record_integrity: bool,
+    ) -> Result<DiskGenerationManifest, String> {
+        self.seal(
+            checkpoint_root,
+            pause_generation,
+            virtual_size,
+            record_integrity,
+        )
     }
 
     pub(super) fn owned_mut(&mut self) -> Option<&mut RuntimeOwnedDisk> {
@@ -163,20 +267,13 @@ impl RuntimeOwnedAdditionalDisk {
             // capture policy below applies to copied external/named disks, not that journal.
             return owned.rollover(vm, runtime, checkpoint_root, pause_generation);
         }
-        self.capture_copy(
-            vm,
-            runtime,
-            checkpoint_root,
-            pause_generation,
-            record_integrity,
-        )
-        .map_err(RootDiskRolloverError::pre_rebind)
+        self.capture_copy(vm, checkpoint_root, pause_generation, record_integrity)
+            .map_err(RootDiskRolloverError::pre_rebind)
     }
 
     fn capture_copy(
         &mut self,
         vm: &msb_krun::VmControl,
-        runtime: &tokio::runtime::Handle,
         checkpoint_root: &Path,
         pause_generation: u64,
         record_integrity: bool,
@@ -203,7 +300,6 @@ impl RuntimeOwnedAdditionalDisk {
             .ok_or_else(|| "additional disk capacity overflows bytes".to_string())?;
         let device_state = state.encode().map_err(|error| error.to_string())?;
         let manifest = self.seal(
-            runtime,
             checkpoint_root,
             pause_generation,
             virtual_size,
@@ -217,7 +313,6 @@ impl RuntimeOwnedAdditionalDisk {
 
     fn seal(
         &mut self,
-        runtime: &tokio::runtime::Handle,
         checkpoint_root: &Path,
         pause_generation: u64,
         virtual_size: u64,
@@ -228,30 +323,7 @@ impl RuntimeOwnedAdditionalDisk {
             .checked_add(1)
             .ok_or_else(|| "additional disk generation exhausted".to_string())?;
         let before = SourceStamp::read(&self.file).map_err(|error| error.to_string())?;
-        if before.identity != self.identity
-            || SourceStamp::read(&File::open(&self.source).map_err(|error| error.to_string())?)
-                .map_err(|error| error.to_string())?
-                != before
-        {
-            return Err("managed additional disk path no longer names its owned file".into());
-        }
-        // Deny implicit backing/data-file opens. Copying just the qcow2 head of an ambient chain
-        // would produce an incomplete snapshot even if its guest-visible size happened to match.
-        if self.format == "qcow2" {
-            validate_standalone_qcow2(&self.file)
-                .map_err(|error| format!("validate managed disk {}: {error}", self.device_id))?;
-        }
-        let capacity = runtime
-            .block_on(compact_layer_capacity(CompactLayer {
-                path: self.source.clone(),
-                qcow2: self.format == "qcow2",
-            }))
-            .map_err(|error| {
-                format!(
-                    "validate standalone managed disk {}: {error}",
-                    self.device_id
-                )
-            })?;
+        let capacity = self.preflight_independent()?;
         if capacity == 0 || capacity != virtual_size {
             return Err(format!(
                 "managed disk {} capacity differs from captured device state",
@@ -266,9 +338,19 @@ impl RuntimeOwnedAdditionalDisk {
         microsandbox_utils::private_file::harden_existing_directory(staging.path())
             .map_err(|error| error.to_string())?;
         let staged = staging.path().join(format!("disk.{}", self.format));
+        let staged_file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&staged)
+            .map_err(|error| error.to_string())?;
         let (file_bytes, strategy) =
-            microsandbox_utils::copy::fast_copy_with_strategy(&self.source, &staged)
+            microsandbox_utils::copy::copy_file_handles(&self.file, &staged_file)
                 .map_err(|error| format!("copy managed disk {}: {error}", self.device_id))?;
+        if self.format == "qcow2" {
+            validate_standalone_qcow2(&staged_file)
+                .map_err(|error| format!("validate staged disk {}: {error}", self.device_id))?;
+        }
         let integrity = record_integrity
             .then(|| {
                 sparse_file_integrity(&staged)
@@ -282,11 +364,7 @@ impl RuntimeOwnedAdditionalDisk {
         {
             return Err("managed additional disk changed while its worker was quiesced".into());
         }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&staged)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| error.to_string())?;
+        drop(staged_file);
         #[cfg(unix)]
         microsandbox_utils::private_file::harden_existing_file(&staged)
             .map_err(|error| error.to_string())?;
@@ -522,11 +600,8 @@ mod tests {
         writer.sync_all().unwrap();
         let (disk, bootstrap) = fixture(&path, msb_krun::DiskImageFormat::Raw);
         let mut provider = provider(disk, &bootstrap);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let first_root = dir.path().join("first");
-        let first = provider
-            .seal(runtime.handle(), &first_root, 7, 1024 * 1024, true)
-            .unwrap();
+        let first = provider.seal(&first_root, 7, 1024 * 1024, true).unwrap();
         let first_path = layer(&first_root, &first);
         let first_bytes = std::fs::read(&first_path).unwrap();
         assert_eq!(&first_bytes[..16], b"first generation");
@@ -540,9 +615,7 @@ mod tests {
         writer.write_all(b"other generation").unwrap();
         writer.sync_all().unwrap();
         let second_root = dir.path().join("second");
-        let second = provider
-            .seal(runtime.handle(), &second_root, 8, 1024 * 1024, true)
-            .unwrap();
+        let second = provider.seal(&second_root, 8, 1024 * 1024, true).unwrap();
         assert_eq!(first.generation, 1);
         assert_eq!(second.generation, 2);
         assert_eq!(first.volume_id, second.volume_id);
@@ -567,29 +640,32 @@ mod tests {
         std::fs::write(&path, [0u8; 4096]).unwrap();
         let (disk, bootstrap) = fixture(&path, msb_krun::DiskImageFormat::Raw);
         let mut provider = provider(disk, &bootstrap);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let target = dir.path().join("snapshot");
-        assert!(
-            provider
-                .seal(runtime.handle(), &target, 1, 8192, true)
-                .is_err()
-        );
+        assert!(provider.seal(&target, 1, 8192, true).is_err());
         assert!(!target.exists());
         assert_eq!(provider.generation, 0);
+        let identity = provider.worker_identity();
         std::fs::rename(&path, dir.path().join("original.raw")).unwrap();
         std::fs::write(&path, [0u8; 4096]).unwrap();
-        assert!(
-            provider
-                .seal(runtime.handle(), &target, 1, 4096, true)
-                .is_err()
+        let replacement = SourceStamp::read(&File::open(&path).unwrap()).unwrap();
+        assert_ne!(
+            identity,
+            [
+                replacement.identity.0.to_string(),
+                replacement.identity.1.to_string()
+            ]
         );
+        assert_eq!(provider.worker_identity(), identity);
+        assert!(provider.seal(&target, 1, 4096, true).is_err());
         assert!(!target.exists());
         assert_eq!(provider.generation, 0);
     }
 
     #[test]
     fn qcow2_capture_requires_complete_standalone_storage() {
-        use microsandbox_image::checkpoint::{create_qcow2_overlay, materialize_compact_prefix};
+        use microsandbox_image::checkpoint::{
+            CompactLayer, create_qcow2_overlay, materialize_compact_prefix,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base.raw");
@@ -602,9 +678,7 @@ mod tests {
         let (disk, bootstrap) = fixture(&overlay, msb_krun::DiskImageFormat::Qcow2);
         let mut invalid = provider(disk, &bootstrap);
         let refused = dir.path().join("refused");
-        let error = invalid
-            .seal(runtime.handle(), &refused, 1, 131072, true)
-            .unwrap_err();
+        let error = invalid.seal(&refused, 1, 131072, true).unwrap_err();
         assert!(error.contains("backing file"));
         assert!(!refused.exists());
 
@@ -620,10 +694,9 @@ mod tests {
             .unwrap();
         let (disk, bootstrap) = fixture(&standalone, msb_krun::DiskImageFormat::Qcow2);
         let mut valid = provider(disk, &bootstrap);
+        assert_eq!(valid.pinned_capacity().unwrap(), 131072);
         let captured = dir.path().join("captured");
-        let generation = valid
-            .seal(runtime.handle(), &captured, 2, 131072, true)
-            .unwrap();
+        let generation = valid.seal(&captured, 2, 131072, true).unwrap();
         assert_eq!(
             std::fs::read(layer(&captured, &generation)).unwrap(),
             std::fs::read(&standalone).unwrap()
@@ -638,5 +711,50 @@ mod tests {
         file.seek(io::SeekFrom::Start(72)).unwrap();
         file.write_all(&(1u64 << 2).to_be_bytes()).unwrap();
         assert!(validate_standalone_qcow2(&File::open(&standalone).unwrap()).is_err());
+    }
+
+    #[test]
+    fn independent_provider_eligibility_and_missing_file_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_path = dir.path().join("named.raw");
+        std::fs::write(&disk_path, vec![0u8; 4096]).unwrap();
+
+        let (mut disk, bootstrap) = fixture(&disk_path, msb_krun::DiskImageFormat::Raw);
+        assert!(RuntimeOwnedAdditionalDisk::supports_independent_provider(
+            &disk
+        ));
+
+        disk.id = "data.v1".into();
+        assert!(!RuntimeOwnedAdditionalDisk::supports_independent_provider(
+            &disk
+        ));
+        disk.id = "vda".into();
+        assert!(!RuntimeOwnedAdditionalDisk::supports_independent_provider(
+            &disk
+        ));
+        disk.id = "disk-0".into();
+        disk.format = msb_krun::DiskImageFormat::Vmdk;
+        assert!(!RuntimeOwnedAdditionalDisk::supports_independent_provider(
+            &disk
+        ));
+
+        let (mut missing, _) = fixture(
+            &dir.path().join("missing.raw"),
+            msb_krun::DiskImageFormat::Raw,
+        );
+        assert!(RuntimeOwnedAdditionalDisk::supports_independent_provider(
+            &missing
+        ));
+        assert!(
+            RuntimeOwnedAdditionalDisk::open_independent(
+                std::slice::from_ref(&missing),
+                &bootstrap
+            )
+            .is_err()
+        );
+        missing.snapshot_owned = false;
+        assert!(!RuntimeOwnedAdditionalDisk::supports_independent_provider(
+            &missing
+        ));
     }
 }

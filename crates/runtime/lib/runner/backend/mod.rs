@@ -123,9 +123,9 @@ pub use unkernel::VsockDgramStreamBridge;
 pub use unkernel::{
     ENV_UNKERNEL_AGENTD, ENV_UNKERNEL_BIN, ENV_UNKERNEL_NODE, ENV_UNKERNEL_RESTORE,
     ENV_UNKERNEL_RUNNER, UNKERNEL_CHECKPOINT_MANIFEST, UNKERNEL_CHECKPOINT_MEMORY, UnkernelBackend,
-    UnkernelCheckpointManifest, UnkernelDiskLayerSpec, UnkernelDiskSpec, UnkernelHostEndpoints,
-    UnkernelLaunchPlan, UnkernelLaunchSpec, UnkernelNetSpec, UnkernelShareSpec, UnkernelVsockRoute,
-    UnkernelWorkerLauncher,
+    UnkernelCheckpointManifest, UnkernelDiskLayerSpec, UnkernelDiskSpec, UnkernelDiskTopologyEntry,
+    UnkernelHostEndpoints, UnkernelLaunchPlan, UnkernelLaunchSpec, UnkernelNetSpec,
+    UnkernelShareSpec, UnkernelVsockRoute, UnkernelWorkerLauncher,
 };
 
 //--------------------------------------------------------------------------------------------------

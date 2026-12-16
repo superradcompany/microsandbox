@@ -76,16 +76,6 @@ pub(crate) struct InputGate {
 //--------------------------------------------------------------------------------------------------
 
 impl WorkloadControl {
-    pub(crate) fn guest_supports_p9_resume(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ready
-            .as_ref()
-            .and_then(|(_, ready)| ready.p9_resume_version)
-            .is_some()
-    }
-
     pub(crate) fn new() -> Arc<Self> {
         let (tx, rx) = mpsc::channel(PRIVATE_QUEUE_CAPACITY);
         Arc::new(Self {

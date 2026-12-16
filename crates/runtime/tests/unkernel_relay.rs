@@ -72,7 +72,7 @@ fn fetch_alpine_erofs(smoke_dir: &Path) -> PathBuf {
         .args([
             "--input-type=module",
             "-e",
-            "import { fetchDistro } from 'unkernel'; console.log(await fetchDistro('alpine'));",
+            "import { fetchDistro } from 'unkernel'; console.log(await fetchDistro('alpine', { releaseUrl: process.env.UNKERNEL_RELEASE_URL || 'https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/' }));",
         ])
         .output()
         .expect("invoke node to fetch Alpine EROFS distro");

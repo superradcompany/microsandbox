@@ -1,16 +1,11 @@
 //! Resolve external checkpoint bindings against explicit or source-local authorization.
 
 use std::collections::BTreeSet;
-use std::io;
 
-use microsandbox_image::checkpoint::{
-    CheckpointClosure, CheckpointManifest, ObjectId, ResourceDescriptor,
-};
-use microsandbox_image::snapshot::CheckpointSnapshotState;
+use microsandbox_image::checkpoint::{CheckpointClosure, ObjectId, ResourceDescriptor};
 use microsandbox_protocol::bootstrap::BootstrapDirMount;
 use microsandbox_runtime::{
     checkpoint::ExternalMountAuthorization, launch::ExternalMountRestoreBinding,
-    retention::CapturedConfiguration,
 };
 use microsandbox_types::{
     ExternalMountRestorePolicy, VolumeKind, VolumeMount, canonical_guest_mount_path,
@@ -114,44 +109,11 @@ pub(crate) fn require_captured_mounts(
         let guest = canonical_guest_mount_path(path)?;
         if !recorded.contains(&guest) {
             return Err(integrity(format!(
-                "cannot reconstruct external mount {guest}: the source runtime omitted its checkpoint binding. Restart the source with an updated wasm runtime and capture again"
+                "cannot reconstruct external mount {guest}: the checkpoint omitted its binding"
             )));
         }
     }
     Ok(())
-}
-
-fn records_mount_sync_status(resources: &[ResourceDescriptor]) -> bool {
-    resources.iter().any(|resource| {
-        resource.id == "guest:agentd" && resource.binding.contains_key("external_mounts_synced")
-    })
-}
-
-/// Early wasm full snapshots only recorded the source mount list in a private
-/// receipt. Match the exact capture, never the current config of a reused name.
-pub(crate) fn check_legacy_wasm_mounts(
-    local: &LocalContext,
-    manifest: &Manifest,
-    state: &CheckpointSnapshotState,
-    checkpoint: &CheckpointManifest,
-) -> MicrosandboxResult<()> {
-    if !checkpoint.devices.is_empty() || records_mount_sync_status(&checkpoint.resources) {
-        return Ok(());
-    }
-    let Some(source) = manifest.capture.source_lineage.as_deref() else {
-        return Ok(());
-    };
-    microsandbox_types::validate_sandbox_name(source).map_err(integrity)?;
-    let paths = match CapturedConfiguration::local_external_mount_paths(
-        &local.sandboxes_dir().join(source),
-        &state.checkpoint_id,
-        &format!("full:{}", state.checkpoint_root),
-    ) {
-        Ok(paths) => paths,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(integrity(error)),
-    };
-    require_captured_mounts(&paths, &checkpoint.resources)
 }
 
 /// Require a destination mapping for each guest path unless the restore opted out.
@@ -209,11 +171,6 @@ pub(crate) async fn resolve_external_mounts(
             .map_err(integrity)?
             .resources
     };
-    // An explicit destination cannot supply identity or writeback evidence
-    // that a legacy source omitted, even when its private receipt is gone.
-    if !records_mount_sync_status(&resources) {
-        require_captured_mounts(&wasm_source_mounts(config), &resources)?;
-    }
     let mut bindings = Vec::new();
     let mut missing = BTreeSet::new();
     let mut unavailable_disks = std::collections::BTreeMap::new();

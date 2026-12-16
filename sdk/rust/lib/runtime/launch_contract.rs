@@ -16,7 +16,7 @@ use std::{
 
 #[cfg(feature = "net")]
 use microsandbox_network::policy::{Action, Destination, Direction};
-use microsandbox_protocol::bootstrap::*;
+use microsandbox_protocol::{AGENT_BACKEND_WASM, bootstrap::*};
 use microsandbox_runtime::launch::{LaunchCapabilities, LaunchConfig};
 #[cfg(feature = "net")]
 use microsandbox_types::HttpDenyResponseFormat;
@@ -35,7 +35,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::runtime::launch_input::{legacy_cwd, legacy_env, unsupported};
 #[cfg(feature = "embed-binaries")]
 use crate::setup::{InstallOptions, InstallSource};
-use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig, config::GlobalConfig};
+use crate::{
+    MicrosandboxError, MicrosandboxResult, SandboxConfig,
+    config::GlobalConfig,
+    error::{Operation, UnsupportedReason},
+};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -779,6 +783,7 @@ pub(crate) async fn validate_runtime_config(
         .await?;
     validate_exec_limits(&runtime.msb_path, config).await?;
     validate_guest_clock(&runtime.msb_path, config).await?;
+    validate_wasm_runtime(&runtime.msb_path, config).await?;
     validate_fs_state_limit(&runtime.msb_path, global).await?;
     #[cfg(feature = "net")]
     validate_multi_tenant_config(&runtime.msb_path, config, global).await?;
@@ -1008,6 +1013,55 @@ pub(crate) async fn validate_guest_clock(
         return Err(MicrosandboxError::unsupported(
             crate::error::Operation::SandboxStart,
             crate::error::UnsupportedReason::NotAvailable(upgrade_required("runtime.guest_clock")),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject unsupported wasm creation before pulling or materializing an OCI image.
+pub(crate) async fn validate_oci_runtime(
+    global: &GlobalConfig,
+    backend: &str,
+) -> MicrosandboxResult<()> {
+    if backend != AGENT_BACKEND_WASM {
+        return Ok(());
+    }
+
+    #[cfg(feature = "embed-binaries")]
+    let runtime = crate::setup::ensure_runtime_for_backend(
+        global,
+        Some(backend),
+        InstallOptions {
+            source: InstallSource::EmbeddedArchive,
+            ..Default::default()
+        },
+    )
+    .await?;
+    #[cfg(not(feature = "embed-binaries"))]
+    let runtime = crate::setup::resolve_runtime_for_backend(global, Some(backend))?;
+    require_wasm_runtime(&runtime.msb_path).await
+}
+
+/// Probe wasm runtime support only when the sandbox selects the `wasm` backend.
+/// Older `msb` binaries ignore `MSB_RUNTIME=wasm` and would silently boot `libkrun` instead.
+pub(crate) async fn validate_wasm_runtime(
+    path: &Path,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<()> {
+    if config.effective_vm_backend() != AGENT_BACKEND_WASM {
+        return Ok(());
+    }
+    require_wasm_runtime(path).await
+}
+
+async fn require_wasm_runtime(path: &Path) -> MicrosandboxResult<()> {
+    let supported = capabilities(path).await.ok().is_some_and(|capabilities| {
+        capabilities.protocols.contains(&2) && capabilities.wasm_runtime
+    });
+    if !supported {
+        return Err(MicrosandboxError::unsupported(
+            Operation::SandboxStart,
+            UnsupportedReason::NotAvailable(upgrade_required("the wasm runtime backend")),
         ));
     }
     Ok(())
@@ -2089,6 +2143,67 @@ mod tests {
         validate_guest_clock(&path, &config).await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oci_preflight_only_probes_resolved_wasm() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut global = GlobalConfig::default();
+        global.paths.msb = Some(script(
+            dir.path(),
+            "old-msb",
+            r#"touch "$0.probed"; echo '{"protocols":[2]}'"#,
+        ));
+        let marker = dir.path().join("old-msb.probed");
+
+        validate_oci_runtime(&global, microsandbox_protocol::AGENT_BACKEND_VM)
+            .await
+            .unwrap();
+        assert!(!marker.exists());
+        let error = validate_oci_runtime(&global, AGENT_BACKEND_WASM)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("wasm runtime backend"));
+        assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wasm_runtime_requires_an_explicit_runtime_capability() {
+        use microsandbox_protocol::AGENT_BACKEND_VM;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SandboxConfig::default();
+
+        // Default (`None`) and explicit `vm` must avoid probing, including on older runtimes.
+        for backend in [None, Some(AGENT_BACKEND_VM.to_string())] {
+            config.vm_backend = backend;
+            validate_wasm_runtime(&dir.path().join("no-probe"), &config)
+                .await
+                .unwrap();
+        }
+
+        config.vm_backend = Some(AGENT_BACKEND_WASM.to_string());
+        for response in [
+            "exit 1",
+            r#"printf '%s' '{"protocols":[2,1],"protected_guest_state":true}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"wasm_runtime":false}'"#,
+            r#"printf '%s' '{"protocols":[1],"wasm_runtime":true}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"wasm_runtime":"true"}'"#,
+        ] {
+            let path = script(dir.path(), "unsupported-wasm", response);
+            let error = validate_wasm_runtime(&path, &config).await.unwrap_err();
+            assert!(matches!(error, MicrosandboxError::Unsupported { .. }));
+            assert!(error.to_string().contains("wasm runtime backend"));
+        }
+
+        let path = script(
+            dir.path(),
+            "supports-wasm",
+            r#"printf '%s' '{"protocols":[2,1],"wasm_runtime":true}'"#,
+        );
+        validate_wasm_runtime(&path, &config).await.unwrap();
+    }
+
     #[cfg(all(unix, feature = "net"))]
     #[tokio::test]
     async fn multi_tenant_nameservers_require_an_explicit_runtime_capability() {
@@ -2303,6 +2418,7 @@ mod tests {
             "multi_tenant": true,
             "deferred_command_bindings": true,
             "restored_exec_limits": true,
+            "wasm_runtime": true,
         }))
         .unwrap()
     }
@@ -2358,9 +2474,14 @@ mod tests {
 
         let mut config = SandboxConfig::default();
         config.spec.runtime.guest_clock = Some(microsandbox_types::GuestClockPolicy::Off);
+        config.vm_backend = Some(AGENT_BACKEND_WASM.to_string());
         check(
             "validate_guest_clock",
             validate_guest_clock(&path, &config).await.is_ok(),
+        );
+        check(
+            "validate_wasm_runtime",
+            validate_wasm_runtime(&path, &config).await.is_ok(),
         );
 
         let mut global = GlobalConfig::default();
@@ -2456,9 +2577,14 @@ mod tests {
 
         let mut config = SandboxConfig::default();
         config.spec.runtime.guest_clock = Some(microsandbox_types::GuestClockPolicy::Off);
+        config.vm_backend = Some(AGENT_BACKEND_WASM.to_string());
         check(
             "validate_guest_clock",
             validate_guest_clock(&own, &config).await.is_ok(),
+        );
+        check(
+            "validate_wasm_runtime",
+            validate_wasm_runtime(&own, &config).await.is_ok(),
         );
 
         let mut global = GlobalConfig::default();

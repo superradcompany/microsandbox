@@ -237,6 +237,7 @@ impl LocalContext {
                 options.vm_backend.as_ref().and_then(Option::as_deref),
                 self.config(),
             )?;
+            launch_contract::validate_oci_runtime(self.config(), early_runtime.runtime).await?;
             let target_platform = target_oci_platform(Some(early_runtime.runtime));
             resolved_image = Some(
                 self.resolve_oci_image_for_create_with_platform(
@@ -3352,6 +3353,53 @@ mod tests {
             "{error}"
         );
         assert!(backend.inner.db.get().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_contract_rejects_unsupported_wasm_before_fresh_oci_cache_access() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::Builder::new()
+            .prefix("msb-oci")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let runtime = home.path().join("msb");
+        fs::write(
+            &runtime,
+            r#"#!/bin/sh
+echo '{"protocols":[2],"protected_guest_state":true}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({"paths":{"msb":runtime}}).to_string(),
+        )
+        .unwrap();
+        let backend = Arc::new(
+            crate::test_support::local_backend_builder(home.path())
+                .build()
+                .unwrap(),
+        );
+        let cache = home.path().join("isolated-image-cache");
+        let builder = SandboxBuilder::new("unsupported-wasm")
+            .runtime("wasm")
+            .image("missing.invalid/image:latest")
+            .registry(|registry| registry.cache_dir(&cache))
+            .pull_policy(PullPolicy::Never);
+
+        let error = backend
+            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None)
+            .await
+            .err()
+            .expect("old runtime must fail before image resolution");
+        assert!(
+            error.to_string().contains("wasm runtime backend"),
+            "{error}"
+        );
+        assert!(!cache.exists());
     }
 
     #[tokio::test]

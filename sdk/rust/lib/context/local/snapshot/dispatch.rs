@@ -188,12 +188,6 @@ impl LocalContext {
             )
             .map_err(|error| crate::MicrosandboxError::SnapshotIntegrity(error.to_string()))?;
 
-            crate::sandbox::check_legacy_wasm_mounts(
-                self,
-                &materialized.manifest,
-                state,
-                closure.checkpoint(),
-            )?;
             crate::sandbox::apply_checkpoint_restore_constraints(
                 config,
                 state,

@@ -2007,6 +2007,10 @@ jobs:
           npm --prefix scripts/smoke/unkernel install --no-audit --no-fund
           node scripts/build-unkernel-worker.mjs --bundle-dir build/wasm --agentd build/agentd-aarch64/agentd
 
+      - name: Test wasm worker contracts
+        run: |
+          node --test scripts/smoke/unkernel/p9.test.mjs scripts/smoke/unkernel/managed-disk.test.mjs scripts/smoke/unkernel/restore-memory.test.mjs
+
       - name: Download Linux msb artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

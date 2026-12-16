@@ -17,6 +17,7 @@ use microsandbox_image::checkpoint::{
 };
 use microsandbox_types::DiskCompactionResult;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "runner")]
 use tokio::runtime::Handle;
 
 #[cfg(feature = "runner")]

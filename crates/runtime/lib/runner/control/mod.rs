@@ -27,8 +27,8 @@ pub use handler::ControlContext;
 pub use server::spawn_control_listener;
 pub(crate) use server::spawn_control_listener_with_handler;
 pub(crate) use unkernel::{
-    UnkernelCaptureAuthority, UnkernelControlHandler, UnkernelDiskAuthority, UnkernelOwnedVolume,
-    UnkernelOwnedVolumeSource,
+    UnkernelCaptureAuthority, UnkernelControlHandler, UnkernelDiskAuthority, UnkernelExternalDisk,
+    UnkernelOwnedVolume, UnkernelOwnedVolumeSource,
 };
 
 mod executor;

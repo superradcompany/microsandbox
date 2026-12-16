@@ -962,7 +962,7 @@ mod tests {
         assert!(engine.should_intercept(Some("api.allowed.test"), 443));
         assert!(!engine.should_intercept(Some("api.allowed.test"), 80));
 
-        let shared = Arc::new(SharedState::new(0));
+        let shared = Arc::new(SharedState::new(1));
         shared.set_gateway_ips(Some(Ipv4Addr::new(10, 0, 2, 2)), None);
         shared.set_http_config(HttpConfig::default());
         let allowed_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));

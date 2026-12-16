@@ -5,25 +5,30 @@
 //! worker, while keeping [`crate::relay::AgentRelay`] and all host services
 //! unchanged by bridging `AF_VSOCK` streams into [`crate::console::ConsoleSharedState`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
-use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read as _, Write};
 #[cfg(all(unix, feature = "net"))]
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::net::{UnixDatagram as StdUnixDatagram, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-#[cfg(any(unix, feature = "net"))]
 use std::sync::Arc;
 #[cfg(feature = "net")]
 use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use microsandbox_image::checkpoint::{CheckpointManifest, LocalObjectStore, ObjectId};
+use microsandbox_image::checkpoint::{
+    CheckpointClosure, LocalObjectStore, MemoryExtentContent, ObjectId, validate_standalone_qcow2,
+};
 use microsandbox_protocol::bootstrap::{
-    BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapSecurityProfile, GuestBootstrap,
+    BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapMountFlags, BootstrapSecurityProfile,
+    GuestBootstrap,
 };
 use microsandbox_protocol::core::{
     CoreError, WorkloadFailureDisposition, WorkloadFreeze, WorkloadFrozen, WorkloadThaw,
@@ -45,6 +50,7 @@ use msb_krun::DiskImageFormat;
 #[cfg(feature = "net")]
 use msb_krun::backends::net::{NetBackend, ReadError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 #[cfg(any(unix, feature = "net"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(all(unix, feature = "net"))]
@@ -58,13 +64,21 @@ use tokio::task::JoinHandle;
 
 use super::super::workload_control::InputGate;
 use super::{VmBackend, VmBackendKind};
+use crate::checkpoint::LocalBranchState;
 use crate::console::ConsoleSharedState;
+use crate::launch::CheckpointRestoreConfig;
 use crate::vm::{AgentTransportProfile, Config, UpperLayerSpec, VmConfig};
 use crate::{RuntimeError, RuntimeResult};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
+
+/// Maximum wall-clock duration allowed for `msb-wasm-worker --capabilities`.
+const WORKER_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum stdout bytes accepted from `msb-wasm-worker --capabilities`.
+const WORKER_CAPABILITY_PROBE_MAX_BYTES: u64 = 16 * 1024;
 
 /// Environment override pointing to a standalone bundled wasm worker executable
 /// (for example a Node SEA or Bun single-file executable requiring no external Node).
@@ -204,6 +218,18 @@ pub struct UnkernelLaunchPlan {
 
     /// Rewritten guest bootstrap frame pushed into `ConsoleSharedState` before boot.
     pub bootstrap: GuestBootstrap,
+
+    /// Assigned `kwblk` guest device name (`wda` or `wdb`) of the writable root/upper disk,
+    /// if one is attached (`None` for OCI `tmpfs` upper or read-only roots).
+    pub root_guest_name: Option<String>,
+
+    /// Explicit mapping from Microsandbox disk ID (`DiskMountSpec.id`) to assigned `kwblk`
+    /// guest device name (`wdc`, `wdd`, ...) for every attached additional disk.
+    pub disk_guest_names: BTreeMap<String, String>,
+
+    /// Captured additional disk slots instantiated as error-serving placeholders under relaxed
+    /// checkpoint restore (`--allow-missing-resources`).
+    pub unavailable_disk_slots: Vec<UnkernelDiskTopologyEntry>,
 }
 
 /// Serializable JSON launch contract consumed by the `unkernel` host worker (`runner.mjs`).
@@ -231,6 +257,10 @@ pub struct UnkernelLaunchSpec {
 
     /// Ordered `kwblk` disks exposed as `/dev/wda`, `/dev/wdb`, ...
     pub disks: Vec<UnkernelDiskSpec>,
+
+    /// Pinned device and file index by independent managed guest slot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disk_identities: BTreeMap<String, [String; 2]>,
 
     /// Named 9P2000.L host shares served on `AF_VSOCK` port `p9_port` by `aname`.
     pub shares: Vec<UnkernelShareSpec>,
@@ -268,6 +298,14 @@ pub struct UnkernelLaunchSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_snapshot: Option<PathBuf>,
 
+    /// Exact encoded length admitted from the execution manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_memory_bytes: Option<u64>,
+
+    /// Lowercase SHA-256 of the encoded bytes the worker must decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_memory_sha256: Option<String>,
+
     /// Optional host path where guest kernel console output (`hvc0`) is appended (`kernel.log`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_log: Option<PathBuf>,
@@ -283,11 +321,12 @@ pub struct UnkernelLaunchSpec {
     pub fs_state_limit_bytes: Option<u64>,
 }
 
-/// Validated memory path with its optional guest freeze owner.
+/// Admitted execution state shared by worker launch, disk translation and reconnect.
 pub(crate) struct UnkernelRestore {
+    manifest: Option<UnkernelCheckpointManifest>,
     pub(crate) memory: PathBuf,
+    memory_sha256: Option<String>,
     pub(crate) frozen_attempt: Option<String>,
-    pub(crate) requires_p9_restore: bool,
     pub(crate) live_cpus: Option<u8>,
     pub(crate) live_memory_mib: Option<u32>,
     pub(crate) actual_cpus: Option<u8>,
@@ -301,6 +340,38 @@ pub(crate) struct WorkerCapacityState {
     pub(crate) memory_mib: Option<u64>,
 }
 
+/// Persisted slot topology for one additional (non-root) block device captured in a wasm
+/// checkpoint or local branch. Contains no host paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnkernelDiskTopologyEntry {
+    /// Stable Microsandbox device identifier (`DiskMountSpec.id`).
+    pub device_id: String,
+
+    /// Assigned `kwblk` guest device name (`wdc`, `wdd`, ...).
+    pub guest_name: String,
+
+    /// Canonical guest mount path (`/mnt/data`, ...).
+    pub guest_path: String,
+
+    /// Exact virtual capacity in bytes observed at capture time (non-zero, 512-byte aligned).
+    pub capacity_bytes: u64,
+
+    /// Whether the block device was attached read-only.
+    pub readonly: bool,
+
+    /// Whether the disk is sandbox-owned (`lifecycle_owned`) rather than an independent managed disk.
+    #[serde(default)]
+    pub lifecycle_owned: bool,
+
+    /// Guest filesystem type (`ext4`, ...), if specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fstype: Option<String>,
+
+    /// Captured guest mount flags (`readonly`, `noexec`, `nosuid`, `nodev`).
+    #[serde(default)]
+    pub mount_flags: BootstrapMountFlags,
+}
+
 /// On-disk metadata manifest written alongside `unkernel-memory.bin` inside an
 /// `unkernel` checkpoint directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,14 +379,13 @@ pub struct UnkernelCheckpointManifest {
     /// Always `"wasm"`; distinguishes from `vm` checkpoints.
     pub backend: String,
 
-    /// Version 2 requires activation of a frozen workload.
+    /// Canonical wasm checkpoint manifest schema version (`1`).
     pub version: u32,
 
     /// Checkpoint identifier.
     pub checkpoint_id: String,
 
     /// The captured workload still owns the checkpoint freeze at reconnect.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workload_frozen: bool,
 
     /// A resident pause may own a different latch than the capture identifier.
@@ -350,6 +420,9 @@ pub struct UnkernelCheckpointManifest {
     /// (may exceed requested `live_memory_mib` if boot ballooning fell short).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_memory_mib: Option<u32>,
+
+    /// Ordered additional (non-root) block devices captured at the snapshot boundary.
+    pub disks: Vec<UnkernelDiskTopologyEntry>,
 }
 
 /// One layer in a block device dependency chain (ordered oldest base to active head).
@@ -380,6 +453,20 @@ pub struct UnkernelDiskSpec {
     /// Optional complete ordered oldest-to-head layer chain (for multi-layer `qcow2` overlays).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<UnkernelDiskLayerSpec>,
+
+    /// When true, this slot is an error-serving placeholder (`--allow-missing-resources`)
+    /// with no host backing path or layer chain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unavailable: bool,
+
+    /// Expected virtual size in bytes for restored or pinned slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+
+    /// Whether the worker may atomically rebind (`stage_disk`/`rebind_disk`) this slot.
+    /// External/independent disks and unavailable slots set this to `false`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub rebindable: bool,
 }
 
 /// One named host share served over 9P2000.L on `AF_VSOCK`.
@@ -506,6 +593,16 @@ impl UnkernelBackend {
         config: &Config,
         endpoints: &UnkernelHostEndpoints,
     ) -> RuntimeResult<UnkernelLaunchPlan> {
+        let restore = Self::resolve_restore(config)?;
+        self.translate_admitted(config, endpoints, restore.as_ref())
+    }
+
+    pub(crate) fn translate_admitted(
+        &self,
+        config: &Config,
+        endpoints: &UnkernelHostEndpoints,
+        restore: Option<&UnkernelRestore>,
+    ) -> RuntimeResult<UnkernelLaunchPlan> {
         self.validate(config)?;
 
         let mut disks = Vec::new();
@@ -514,34 +611,64 @@ impl UnkernelBackend {
         bootstrap.secret_env_keys.get_or_insert_with(Vec::new);
 
         // 1. Assemble rootfs block devices in deterministic `/dev/wda`, `/dev/wdb` order.
-        translate_rootfs_disks(&config.vm, &mut disks, &mut bootstrap)?;
+        let root_guest_name = translate_rootfs_disks(&config.vm, &mut disks, &mut bootstrap)?;
 
         // 2. Append extra user disk mounts as `/dev/wdc`..`/dev/wdp` and rewrite their
         //    bootstrap `id` fields so `agentd`'s `UnkernelBackend` resolves them directly.
-        let mut disk_id_map = HashMap::new();
-        for disk in &config.vm.disks {
-            let guest_name = kwblk_name(disks.len())?;
-            let (path, format, layers) = if disk.layers.is_empty() {
-                (
-                    disk.host.clone(),
-                    disk_format_str(disk.format).to_owned(),
-                    Vec::new(),
-                )
-            } else {
-                translate_layer_chain(&disk.layers)?
-            };
-            disks.push(UnkernelDiskSpec {
-                guest_name: guest_name.clone(),
-                path,
-                format,
-                readonly: disk.readonly,
-                layers,
-            });
-            disk_id_map.insert(disk.id.clone(), guest_name);
+        //    Use the same execution state that supplied the memory and freeze owner.
+        let restore_snapshot = restore
+            .map(|image| image.memory.clone())
+            .or_else(|| endpoints.restore_snapshot.clone());
+        let mut disk_guest_names = BTreeMap::new();
+        let mut unavailable_disk_slots = Vec::new();
+        let empty_unavailable = BTreeMap::new();
+        if let Some(manifest) = restore.and_then(|image| image.manifest.as_ref()) {
+            let unavailable_disks = config
+                .vm
+                .checkpoint_restore
+                .as_ref()
+                .map_or(&empty_unavailable, |request| &request.unavailable_disks);
+            translate_restored_additional_disks(
+                &config.vm,
+                unavailable_disks,
+                manifest,
+                &mut disks,
+                &mut disk_guest_names,
+                &mut unavailable_disk_slots,
+            )?;
+        } else if restore_snapshot.is_some() && !config.vm.disks.is_empty() {
+            return Err(RuntimeError::Custom(
+                "cannot restore raw wasm snapshot with additional block disks without a checkpoint manifest"
+                    .into(),
+            ));
+        } else {
+            for disk in &config.vm.disks {
+                let guest_name = kwblk_name(disks.len())?;
+                let (path, format, layers) = if disk.layers.is_empty() {
+                    (
+                        disk.host.clone(),
+                        disk_format_str(disk.format).to_owned(),
+                        Vec::new(),
+                    )
+                } else {
+                    translate_layer_chain(&disk.layers)?
+                };
+                disks.push(UnkernelDiskSpec {
+                    guest_name: guest_name.clone(),
+                    path,
+                    format,
+                    readonly: disk.readonly,
+                    layers,
+                    unavailable: false,
+                    size_bytes: None,
+                    rebindable: disk.lifecycle_owned,
+                });
+                disk_guest_names.insert(disk.id.clone(), guest_name);
+            }
         }
 
         for mount in &mut bootstrap.disk_mounts {
-            if let Some(mapped) = disk_id_map.get(&mount.id) {
+            if let Some(mapped) = disk_guest_names.get(&mount.id) {
                 mount.id = mapped.clone();
             }
         }
@@ -708,11 +835,6 @@ impl UnkernelBackend {
             })
             .collect();
 
-        let restore_snapshot = match endpoints.restore_snapshot.clone() {
-            Some(path) => Some(path),
-            None => Self::resolve_restore_snapshot(config)?,
-        };
-
         let boot_cpus = config.vm.vcpus;
         let max_cpus = config.vm.max_cpus.max(boot_cpus);
         let boot_memory_mib = config.vm.memory_mib;
@@ -735,6 +857,7 @@ impl UnkernelBackend {
             memory_mib: boot_memory_mib,
             max_memory_mib: Some(max_memory_mib),
             disks,
+            disk_identities: BTreeMap::new(),
             shares,
             control_port: AGENT_VSOCK_CONTROL_PORT_DEFAULT,
             control_sock: endpoints.control_sock.clone(),
@@ -745,12 +868,22 @@ impl UnkernelBackend {
             net: endpoints.net.clone(),
             worker_control_sock: endpoints.worker_control_sock.clone(),
             restore_snapshot,
+            restore_memory_bytes: restore
+                .and_then(|r| r.manifest.as_ref())
+                .map(|m| m.memory_bytes),
+            restore_memory_sha256: restore.and_then(|r| r.memory_sha256.clone()),
             kernel_log: endpoints.kernel_log.clone(),
             dgram_bridge_sock: endpoints.dgram_bridge_sock.clone(),
             fs_state_limit_bytes: Some(config.vm.fs_state_limit() as u64),
         };
 
-        Ok(UnkernelLaunchPlan { spec, bootstrap })
+        Ok(UnkernelLaunchPlan {
+            spec,
+            bootstrap,
+            root_guest_name,
+            disk_guest_names,
+            unavailable_disk_slots,
+        })
     }
 
     /// Resolve a static `aarch64` `agentd` binary for `unkernel`, verifying its ELF machine header.
@@ -836,20 +969,33 @@ impl UnkernelBackend {
     /// Resolve memory and its freeze owner together from the same execution state.
     pub(crate) fn resolve_restore(config: &Config) -> RuntimeResult<Option<UnkernelRestore>> {
         if let Some(restore) = &config.vm.checkpoint_restore {
-            return resolve_unkernel_checkpoint_dir(&restore.closure).map(Some);
+            return resolve_unkernel_checkpoint_dir(
+                &restore.closure,
+                Some(restore),
+                config.vm.memory_cache_dir.as_deref(),
+                config.vm.fs_state_limit(),
+            )
+            .map(Some);
         }
         if let Ok(raw) = env::var(ENV_UNKERNEL_RESTORE)
             && !raw.trim().is_empty()
         {
             let path = PathBuf::from(raw.trim());
             if path.is_dir() {
-                return resolve_unkernel_checkpoint_dir(&path).map(Some);
+                return resolve_unkernel_checkpoint_dir(
+                    &path,
+                    None,
+                    config.vm.memory_cache_dir.as_deref(),
+                    config.vm.fs_state_limit(),
+                )
+                .map(Some);
             }
             if path.is_file() {
                 return Ok(Some(UnkernelRestore {
+                    manifest: None,
                     memory: path,
+                    memory_sha256: None,
                     frozen_attempt: None,
-                    requires_p9_restore: true,
                     live_cpus: None,
                     live_memory_mib: None,
                     actual_cpus: None,
@@ -1099,7 +1245,6 @@ impl UnkernelBackend {
             }
         };
 
-        let guest_p9_resume = workload.guest_supports_p9_resume();
         let capture_result: Result<u64, String> = async {
             if active_host_shares
                 .as_ref()
@@ -1111,44 +1256,25 @@ impl UnkernelBackend {
                         .into(),
                 );
             }
-            if guest_p9_resume && active_host_shares.is_none() {
+            if active_host_shares.is_none() {
                 return Err(
                     "cannot capture memory without guest 9P active-reference evidence; \
                      retry or restart the sandbox"
                         .into(),
                 );
             }
-            if !external_mount_tags.is_empty() {
-                if !synced {
-                    if guest_p9_resume || active_host_shares.is_some() {
-                        return Err(
-                            "cannot capture memory: guest failed to sync mounted 9P filesystem(s)"
-                                .into(),
-                        );
-                    }
-                    return Err(
-                        "cannot capture memory without guest acknowledgement of 9P mount sync. \
-                         Upgrade agentd if needed and restart the sandbox before capture"
-                            .into(),
-                    );
-                }
-                if active_host_shares.is_none() {
-                    return Err(
-                        "cannot capture memory without guest 9P active-reference evidence; \
-                         retry or restart the sandbox"
-                            .into(),
-                    );
-                }
+            if !external_mount_tags.is_empty() && !synced {
+                return Err(
+                    "cannot capture memory: guest failed to sync mounted 9P filesystem(s)".into(),
+                );
             }
 
-            let legacy_agent = !guest_p9_resume && active_host_shares.is_none();
             let sock = worker_control_sock.to_path_buf();
             let request = serde_json::json!({
                 "op": "snapshot",
                 "path": output_path,
                 "stop": stop,
                 "active_host_shares": active_host_shares,
-                "legacy_agent": legacy_agent,
             });
             tokio::task::spawn_blocking(move || {
                 Self::request_worker_flush_disks(&sock)?;
@@ -1216,7 +1342,7 @@ impl UnkernelBackend {
     }
 
     /// Query the running `unkernel` worker's current effective online vCPUs and
-    /// effective guest memory in MiB (best-effort on older workers).
+    /// effective guest memory in MiB.
     pub(crate) fn request_worker_state(
         worker_control_sock: &Path,
     ) -> RuntimeResult<WorkerCapacityState> {
@@ -1447,27 +1573,121 @@ impl UnkernelWorkerLauncher {
         }
     }
 
-    /// Probe without handing the worker a launch spec. An old worker can boot
-    /// the checkpoint and report ready even after resetting every 9P stream.
-    pub(crate) fn require_p9_restore(&self) -> RuntimeResult<()> {
-        let output = self
-            .command()
-            .arg("--capabilities")
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|err| RuntimeError::Custom(format!("probe wasm worker: {err}")))?;
-        let capabilities = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok();
-        if !output.status.success()
-            || capabilities
-                .as_ref()
-                .and_then(|value| value.get("p9_state_restore"))
-                != Some(&serde_json::Value::Bool(true))
-        {
-            return Err(RuntimeError::Custom(
-                "incompatible wasm worker: upgrade the worker to restore saved 9P state".into(),
-            ));
+    /// Check only the contracts used by this launch, before activating the worker.
+    pub(crate) fn require_capabilities(&self, spec: &UnkernelLaunchSpec) -> RuntimeResult<()> {
+        self.require_capabilities_with_timeout(spec, WORKER_CAPABILITY_PROBE_TIMEOUT)
+    }
+
+    fn require_capabilities_with_timeout(
+        &self,
+        spec: &UnkernelLaunchSpec,
+        timeout: Duration,
+    ) -> RuntimeResult<()> {
+        let required = [
+            ("p9_state_restore", spec.restore_snapshot.is_some()),
+            (
+                "verified_restore_memory",
+                spec.restore_memory_bytes.is_some() || spec.restore_memory_sha256.is_some(),
+            ),
+            ("managed_disk_identity", !spec.disk_identities.is_empty()),
+            (
+                "unavailable_block_device",
+                spec.disks.iter().any(|disk| disk.unavailable),
+            ),
+        ];
+        if !required.iter().any(|(_, needed)| *needed) {
+            return Ok(());
+        }
+
+        let incompatible = |reason: &str| {
+            RuntimeError::Custom(format!(
+                "incompatible wasm worker ({reason}), upgrade or reinstall it with `msb self runtime install wasm`"
+            ))
+        };
+        let stdout = self
+            .run_capabilities_probe(timeout)
+            .map_err(|reason| incompatible(&reason))?;
+        let capabilities: serde_json::Value = serde_json::from_slice(&stdout)
+            .map_err(|_| incompatible("invalid --capabilities response"))?;
+        for (name, needed) in required {
+            if needed && capabilities.get(name).and_then(serde_json::Value::as_bool) != Some(true) {
+                return Err(incompatible(&format!("missing {name}")));
+            }
         }
         Ok(())
+    }
+
+    fn run_capabilities_probe(&self, timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut child = self
+            .command()
+            .arg("--capabilities")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("--capabilities failed: {err}"))?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("--capabilities stdout unavailable".into());
+        };
+        let (tx, rx) = std_mpsc::channel();
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let exceeded_flag = Arc::clone(&exceeded);
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = stdout
+                .take(WORKER_CAPABILITY_PROBE_MAX_BYTES + 1)
+                .read_to_end(&mut buf);
+            if buf.len() as u64 > WORKER_CAPABILITY_PROBE_MAX_BYTES {
+                exceeded_flag.store(true, Ordering::Release);
+            }
+            let _ = tx.send(res.map(|_| buf));
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if exceeded.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("--capabilities output exceeds limit".into());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("--capabilities timed out".into());
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("--capabilities wait failed: {err}"));
+                }
+            }
+        };
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let bytes = match rx.recv_timeout(remaining) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => return Err(format!("--capabilities read failed: {err}")),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                return Err("--capabilities timed out".into());
+            }
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("--capabilities reader failed".into());
+            }
+        };
+        if bytes.len() as u64 > WORKER_CAPABILITY_PROBE_MAX_BYTES {
+            return Err("--capabilities output exceeds limit".into());
+        }
+        if !status.success() {
+            return Err("--capabilities failed".into());
+        }
+        Ok(bytes)
     }
 
     /// Spawn the resolved worker process for `spec_path`.
@@ -1831,10 +2051,6 @@ impl VmBackend for UnkernelBackend {
             ));
         }
 
-        if let Some(restore) = &vm.checkpoint_restore {
-            resolve_unkernel_checkpoint_dir(&restore.closure)?;
-        }
-
         let effective_max_cpus = vm.max_cpus.max(vm.vcpus);
         if vm.vcpus == 0 || effective_max_cpus > UNKERNEL_MAX_CPUS {
             return Err(RuntimeError::Custom(format!(
@@ -1919,7 +2135,11 @@ impl VmBackend for UnkernelBackend {
         ) + usize::from(
             vm.rootfs_upper.is_some() || vm.rootfs_upper_spec.is_some(),
         );
-        if root_disk_count + vm.disks.len() > UNKERNEL_MAX_DISKS {
+        let unavailable_disk_count = vm
+            .checkpoint_restore
+            .as_ref()
+            .map_or(0, |restore| restore.unavailable_disks.len());
+        if root_disk_count + vm.disks.len() + unavailable_disk_count > UNKERNEL_MAX_DISKS {
             return Err(RuntimeError::Custom(format!(
                 "wasm runtime supports at most {UNKERNEL_MAX_DISKS} total block devices"
             )));
@@ -1935,6 +2155,14 @@ impl VmBackend for UnkernelBackend {
 
 const fn default_stream_socket_type() -> VsockSocketType {
     VsockSocketType::Stream
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn resolve_unkernel_aslr(security_profile: BootstrapSecurityProfile) -> RuntimeResult<bool> {
@@ -2197,79 +2425,156 @@ fn validate_snapshot_attempt_id(attempt_id: &str) -> RuntimeResult<()> {
     Ok(())
 }
 
-fn resolve_unkernel_checkpoint_dir(dir: &Path) -> RuntimeResult<UnkernelRestore> {
-    let manifest = read_unkernel_manifest(dir)?;
-    let memory = resolve_unkernel_manifest_memory(dir, &manifest)?;
-    Ok(UnkernelRestore {
-        memory,
-        // Both v2 (saved 9P state) and v1 (missing-share remount guard, exit 79)
-        // require the updated worker before activating a memory restore.
-        requires_p9_restore: true,
-        frozen_attempt: (manifest.version == 2 || manifest.workload_frozen)
-            .then(|| manifest.freeze_attempt.unwrap_or(manifest.checkpoint_id)),
-        live_cpus: manifest.live_cpus.filter(|&n| n > 0),
-        live_memory_mib: manifest.live_memory_mib.filter(|&m| m > 0),
-        actual_cpus: manifest.actual_cpus.filter(|&n| n > 0),
-        actual_memory_mib: manifest.actual_memory_mib.filter(|&m| m > 0),
-    })
-}
-
-fn read_unkernel_manifest(dir: &Path) -> RuntimeResult<UnkernelCheckpointManifest> {
-    let manifest_path = dir.join(UNKERNEL_CHECKPOINT_MANIFEST);
-    if manifest_path.is_file() {
-        let raw = fs::read_to_string(&manifest_path).map_err(|err| {
-            RuntimeError::Custom(format!(
-                "read wasm checkpoint manifest {}: {err}",
-                manifest_path.display()
-            ))
-        })?;
-        let manifest: UnkernelCheckpointManifest = serde_json::from_str(&raw).map_err(|err| {
-            RuntimeError::Custom(format!(
-                "parse wasm checkpoint manifest {}: {err}",
-                manifest_path.display()
-            ))
-        })?;
-        return Ok(manifest);
-    }
-
-    // Full snapshots published through `CheckpointClosure` store the `UnkernelCheckpointManifest`
-    // as the content-addressed `execution_state` object and the encoded VM snapshot under `objects/`.
-    let canonical_manifest = dir.join("checkpoint.json");
-    if canonical_manifest.is_file() {
-        let raw = fs::read(&canonical_manifest).map_err(|err| {
-            RuntimeError::Custom(format!(
-                "read checkpoint manifest {}: {err}",
-                canonical_manifest.display()
-            ))
-        })?;
-        let checkpoint = CheckpointManifest::from_bytes(&raw)
-            .map_err(|err| RuntimeError::Custom(format!("parse checkpoint manifest: {err}")))?;
-        let store = LocalObjectStore::open(dir)
-            .map_err(|err| RuntimeError::Custom(format!("open checkpoint object store: {err}")))?;
-        let exec_bytes =
-            fs::read(store.object_path(&checkpoint.execution_state)).map_err(|err| {
-                RuntimeError::Custom(format!("read checkpoint execution state: {err}"))
-            })?;
-        if let Ok(manifest) = serde_json::from_slice::<UnkernelCheckpointManifest>(&exec_bytes) {
-            return Ok(manifest);
-        }
-    }
-
-    Err(RuntimeError::Custom(
-        "wasm runtime cannot restore a vm full checkpoint (use --runtime vm)".into(),
-    ))
-}
-
-fn resolve_unkernel_manifest_memory(
+fn resolve_unkernel_checkpoint_dir(
     dir: &Path,
-    manifest: &UnkernelCheckpointManifest,
-) -> RuntimeResult<PathBuf> {
-    if manifest.backend != AGENT_BACKEND_WASM || !matches!(manifest.version, 1 | 2) {
+    request: Option<&CheckpointRestoreConfig>,
+    memory_cache: Option<&Path>,
+    fs_state_limit: usize,
+) -> RuntimeResult<UnkernelRestore> {
+    let manifest = read_unkernel_manifest(dir, request, memory_cache, fs_state_limit)?;
+    if manifest.backend != AGENT_BACKEND_WASM || manifest.version != 1 {
         return Err(RuntimeError::Custom(format!(
             "unsupported wasm checkpoint manifest (backend={}, version={})",
             manifest.backend, manifest.version
         )));
     }
+    match (manifest.workload_frozen, manifest.freeze_attempt.as_deref()) {
+        (true, Some(owner)) => validate_snapshot_attempt_id(owner)?,
+        (false, None) => {}
+        _ => {
+            return Err(RuntimeError::Custom(
+                "wasm checkpoint freeze_attempt disagrees with workload_frozen".into(),
+            ));
+        }
+    }
+    let (memory, memory_sha256) = resolve_unkernel_manifest_memory(dir, &manifest)?;
+    Ok(UnkernelRestore {
+        memory,
+        memory_sha256: Some(memory_sha256),
+        frozen_attempt: manifest.freeze_attempt.clone(),
+        live_cpus: manifest.live_cpus.filter(|&n| n > 0),
+        live_memory_mib: manifest.live_memory_mib.filter(|&m| m > 0),
+        actual_cpus: manifest.actual_cpus.filter(|&n| n > 0),
+        actual_memory_mib: manifest.actual_memory_mib.filter(|&m| m > 0),
+        manifest: Some(manifest),
+    })
+}
+
+fn read_unkernel_manifest(
+    dir: &Path,
+    request: Option<&CheckpointRestoreConfig>,
+    memory_cache: Option<&Path>,
+    fs_state_limit: usize,
+) -> RuntimeResult<UnkernelCheckpointManifest> {
+    let decode = |bytes: &[u8]| {
+        serde_json::from_slice::<UnkernelCheckpointManifest>(bytes).map_err(|err| {
+            RuntimeError::Custom(format!(
+                "invalid wasm execution state (use --runtime vm for vm checkpoints): {err}"
+            ))
+        })
+    };
+    let sidecar = || {
+        fs::read(dir.join(UNKERNEL_CHECKPOINT_MANIFEST))
+            .map_err(|err| RuntimeError::Custom(format!("read wasm checkpoint manifest: {err}")))
+    };
+
+    // Only explicit development restores may discover the format from directory contents.
+    if request.map_or_else(|| dir.join("checkpoint.json").exists(), |r| !r.local_branch) {
+        let expected = request
+            .map(|r| ObjectId::new(&r.checkpoint_root))
+            .transpose()
+            .map_err(|err| RuntimeError::Custom(format!("invalid checkpoint root: {err}")))?;
+        let closure =
+            CheckpointClosure::open(dir, expected.as_ref(), fs_state_limit).map_err(|err| {
+                RuntimeError::Custom(format!("validate wasm checkpoint closure: {err}"))
+            })?;
+        let checkpoint = closure.checkpoint();
+        let bytes = closure
+            .read_object(&checkpoint.execution_state, 16 * 1024 * 1024)
+            .map_err(|err| RuntimeError::Custom(format!("read wasm execution state: {err}")))?;
+        let manifest = decode(&bytes)?;
+        if request.is_some_and(|r| r.checkpoint_id != checkpoint.checkpoint_id)
+            || manifest.checkpoint_id != checkpoint.checkpoint_id
+        {
+            return Err(RuntimeError::Custom("wasm checkpoint ID mismatch".into()));
+        }
+        let [extent] = closure.memory().extents.as_slice() else {
+            return Err(RuntimeError::Custom(
+                "expected one wasm memory extent".into(),
+            ));
+        };
+        if !matches!(&extent.content, MemoryExtentContent::Object(content)
+            if content.object_offset == 0 && content.object.as_str() == manifest.memory_file)
+            || extent.start != 0
+            || extent.length != manifest.memory_bytes
+        {
+            return Err(RuntimeError::Custom(
+                "wasm memory object disagrees with checkpoint".into(),
+            ));
+        }
+        closure
+            .verify_memory_objects()
+            .map_err(|err| RuntimeError::Custom(format!("verify wasm memory: {err}")))?;
+        return Ok(manifest);
+    }
+
+    if request.is_some() || dir.join("branch.json").exists() {
+        let branch = LocalBranchState::open(dir)
+            .map_err(|err| RuntimeError::Custom(format!("validate wasm branch: {err}")))?;
+        let bytes = sidecar()?;
+        let digest = ObjectId::from_bytes(&bytes)
+            .map_err(|err| RuntimeError::Custom(format!("hash wasm branch manifest: {err}")))?;
+        if digest != branch.execution_state {
+            return Err(RuntimeError::Custom(
+                "wasm branch execution state digest mismatch".into(),
+            ));
+        }
+        let manifest = decode(&bytes)?;
+        if request.is_some_and(|r| r.checkpoint_id != branch.id)
+            || manifest.checkpoint_id != branch.id
+        {
+            return Err(RuntimeError::Custom("wasm branch ID mismatch".into()));
+        }
+        if manifest.memory_file != UNKERNEL_CHECKPOINT_MEMORY {
+            return Err(RuntimeError::Custom(
+                "invalid wasm branch memory filename".into(),
+            ));
+        }
+        // The cache backing may have been copied into the closure. Never open a
+        // path supplied by branch.json or assume the two files share an inode.
+        let memory = &branch.memory;
+        let cache_name = memory
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".ram"))
+            .and_then(|name| name.rsplit_once('-'));
+        let cache_path = memory.path.parent().is_some_and(|parent| {
+            parent.ends_with("branches")
+                && memory_cache.is_none_or(|root| parent == root.join("branches"))
+        }) && matches!(cache_name, Some((id, page)) if id == branch.id
+            && page.parse::<u64>().is_ok_and(u64::is_power_of_two));
+        if (memory.path != dir.join(UNKERNEL_CHECKPOINT_MEMORY) && !cache_path)
+            || request.is_some_and(|r| r.memory_descriptor)
+            || memory.memfd_lease.is_some()
+            || memory.generation != branch.pause_generation
+            || memory.topology != 1
+            || !matches!(memory.regions.as_slice(), [region] if region.guest_address == 0
+                && region.file_offset == 0 && region.length == manifest.memory_bytes)
+        {
+            return Err(RuntimeError::Custom(
+                "wasm branch memory handoff mismatch".into(),
+            ));
+        }
+        return Ok(manifest);
+    }
+    decode(&sidecar()?)
+}
+
+fn resolve_unkernel_manifest_memory(
+    dir: &Path,
+    manifest: &UnkernelCheckpointManifest,
+) -> RuntimeResult<(PathBuf, String)> {
     if manifest.memory_file.starts_with("sha256:") {
         let id = ObjectId::new(&manifest.memory_file)
             .map_err(|err| RuntimeError::Custom(format!("invalid wasm memory object id: {err}")))?;
@@ -2282,7 +2587,7 @@ fn resolve_unkernel_manifest_memory(
                 object_path.display()
             )));
         }
-        return Ok(object_path);
+        return Ok((object_path, id.hex().to_owned()));
     }
     if manifest.memory_file.contains('/')
         || manifest.memory_file.contains('\\')
@@ -2294,13 +2599,55 @@ fn resolve_unkernel_manifest_memory(
         )));
     }
     let memory_path = dir.join(&manifest.memory_file);
-    if !memory_path.is_file() {
-        return Err(RuntimeError::Custom(format!(
-            "wasm checkpoint is missing memory snapshot {}",
-            memory_path.display()
-        )));
+    let digest = hash_restore_memory(&memory_path, manifest.memory_bytes)
+        .map_err(|err| RuntimeError::Custom(format!("verify wasm restore memory: {err}")))?;
+    Ok((memory_path, digest))
+}
+
+fn hash_restore_memory(path: &Path, expected: u64) -> io::Result<String> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    Ok(memory_path)
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("unexpected memory reparse point"));
+        }
+    }
+    if !metadata.is_file() || metadata.len() != expected || expected == 0 {
+        return Err(io::Error::other("memory file type or length mismatch"));
+    }
+
+    let mut hash = Sha256::new();
+    let mut reader = BufReader::with_capacity(128 * 1024, file.take(expected.saturating_add(1)));
+    let mut length = 0;
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        let count = bytes.len();
+        hash.update(bytes);
+        length += count as u64;
+        reader.consume(count);
+    }
+    if length != expected {
+        return Err(io::Error::other("memory length changed during admission"));
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn resolved_node_executable() -> String {
@@ -2352,11 +2699,240 @@ fn translate_layer_chain(
     ))
 }
 
+fn disk_virtual_capacity(path: &Path, format: &str, standalone: bool) -> RuntimeResult<u64> {
+    let mut file = File::open(path).map_err(|err| {
+        RuntimeError::Custom(format!(
+            "open restored disk {} to validate capacity: {err}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        RuntimeError::Custom(format!("stat restored disk {}: {err}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(RuntimeError::Custom(format!(
+            "restored disk {} is not a regular file",
+            path.display()
+        )));
+    }
+    let capacity = match format {
+        "raw" => meta.len(),
+        "qcow2" => {
+            let mut header = [0u8; 32];
+            file.read_exact(&mut header).map_err(|err| {
+                RuntimeError::Custom(format!("read qcow2 header of {}: {err}", path.display()))
+            })?;
+            if standalone {
+                validate_standalone_qcow2(&file).map_err(|err| {
+                    RuntimeError::Custom(format!(
+                        "validate standalone restored disk {}: {err}",
+                        path.display()
+                    ))
+                })?;
+            }
+            if &header[0..4] != b"QFI\xfb" {
+                return Err(RuntimeError::Custom(format!(
+                    "restored disk {} is not a valid qcow2 image",
+                    path.display()
+                )));
+            }
+            let version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+            if !matches!(version, 2 | 3) {
+                return Err(RuntimeError::Custom(format!(
+                    "restored qcow2 disk {} has unsupported version {version}",
+                    path.display()
+                )));
+            }
+            u64::from_be_bytes([
+                header[24], header[25], header[26], header[27], header[28], header[29], header[30],
+                header[31],
+            ])
+        }
+        other => {
+            return Err(RuntimeError::Custom(format!(
+                "unsupported restored disk format '{other}' for {}",
+                path.display()
+            )));
+        }
+    };
+    if capacity == 0 || !capacity.is_multiple_of(512) {
+        return Err(RuntimeError::Custom(format!(
+            "restored disk {} has invalid virtual capacity {capacity} bytes",
+            path.display()
+        )));
+    }
+    Ok(capacity)
+}
+
+fn translate_restored_additional_disks(
+    vm: &VmConfig,
+    unavailable_disks: &BTreeMap<String, String>,
+    manifest: &UnkernelCheckpointManifest,
+    disks: &mut Vec<UnkernelDiskSpec>,
+    disk_guest_names: &mut BTreeMap<String, String>,
+    unavailable_disk_slots: &mut Vec<UnkernelDiskTopologyEntry>,
+) -> RuntimeResult<()> {
+    let root_count = disks.len();
+    if root_count + manifest.disks.len() > UNKERNEL_MAX_DISKS {
+        return Err(RuntimeError::Custom(format!(
+            "wasm checkpoint disk topology exceeds {UNKERNEL_MAX_DISKS} block devices"
+        )));
+    }
+
+    // Validate captured topology entries before matching destination disks.
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    for (idx, entry) in manifest.disks.iter().enumerate() {
+        let expected_slot = kwblk_name(root_count + idx)?;
+        if entry.device_id.is_empty()
+            || !entry.guest_path.starts_with('/')
+            || entry.guest_path == "/"
+            || entry.guest_name != expected_slot
+            || entry.capacity_bytes == 0
+            || !entry.capacity_bytes.is_multiple_of(512)
+            || !seen_ids.insert(entry.device_id.as_str())
+            || !seen_paths.insert(entry.guest_path.as_str())
+        {
+            return Err(RuntimeError::Custom(format!(
+                "invalid wasm checkpoint disk topology entry for slot {} ({})",
+                entry.guest_name, entry.device_id
+            )));
+        }
+    }
+
+    // Index destination disks by stable device ID and reject duplicates or uncaptured extras.
+    let mut dest_by_id = HashMap::with_capacity(vm.disks.len());
+    for disk in &vm.disks {
+        if !seen_ids.contains(disk.id.as_str()) {
+            return Err(RuntimeError::Custom(format!(
+                "restore supplied disk '{}' which was not present in the captured wasm topology",
+                disk.id
+            )));
+        }
+        if dest_by_id.insert(disk.id.as_str(), disk).is_some() {
+            return Err(RuntimeError::Custom(format!(
+                "duplicate destination disk id '{}'",
+                disk.id
+            )));
+        }
+    }
+
+    for (device_id, guest_path) in unavailable_disks {
+        if !seen_ids.contains(device_id.as_str()) {
+            return Err(RuntimeError::Custom(format!(
+                "restore marked unknown disk '{device_id}' ({guest_path}) unavailable"
+            )));
+        }
+        if dest_by_id.contains_key(device_id.as_str()) {
+            return Err(RuntimeError::Custom(format!(
+                "restore marked disk '{device_id}' both present and unavailable"
+            )));
+        }
+    }
+
+    // Reconstruct every additional disk strictly in captured slot order.
+    for entry in &manifest.disks {
+        if let Some(disk) = dest_by_id.remove(entry.device_id.as_str()) {
+            if disk.lifecycle_owned != entry.lifecycle_owned {
+                return Err(RuntimeError::Custom(format!(
+                    "restore disk '{}' ownership mismatch (captured lifecycle_owned={}, destination={})",
+                    entry.device_id, entry.lifecycle_owned, disk.lifecycle_owned
+                )));
+            }
+            if disk.readonly != entry.readonly {
+                return Err(RuntimeError::Custom(format!(
+                    "restore disk '{}' ({}) read-only mode mismatch (captured={}, destination={})",
+                    entry.device_id, entry.guest_path, entry.readonly, disk.readonly
+                )));
+            }
+            let mounts: Vec<_> = vm
+                .bootstrap
+                .disk_mounts
+                .iter()
+                .filter(|m| m.id == entry.device_id)
+                .collect();
+            if mounts.len() != 1 {
+                return Err(RuntimeError::Custom(format!(
+                    "restore disk '{}' requires exactly one guest mount binding",
+                    entry.device_id
+                )));
+            }
+            let mount = mounts[0];
+            if mount.guest_path != entry.guest_path
+                || mount.fstype != entry.fstype
+                || mount.flags != entry.mount_flags
+            {
+                return Err(RuntimeError::Custom(format!(
+                    "restore disk '{}' ({}) mount options or fstype disagree with captured topology",
+                    entry.device_id, entry.guest_path
+                )));
+            }
+
+            let (path, format, layers) = if disk.layers.is_empty() {
+                (
+                    disk.host.clone(),
+                    disk_format_str(disk.format).to_owned(),
+                    Vec::new(),
+                )
+            } else {
+                translate_layer_chain(&disk.layers)?
+            };
+            let actual_capacity =
+                disk_virtual_capacity(&path, &format, !disk.lifecycle_owned || layers.len() <= 1)?;
+            if actual_capacity != entry.capacity_bytes {
+                return Err(RuntimeError::Custom(format!(
+                    "restore disk '{}' ({}) virtual capacity {} bytes disagrees with captured {} bytes",
+                    entry.device_id, entry.guest_path, actual_capacity, entry.capacity_bytes
+                )));
+            }
+
+            disks.push(UnkernelDiskSpec {
+                guest_name: entry.guest_name.clone(),
+                path,
+                format,
+                readonly: disk.readonly,
+                layers,
+                unavailable: false,
+                size_bytes: Some(entry.capacity_bytes),
+                rebindable: disk.lifecycle_owned,
+            });
+            disk_guest_names.insert(disk.id.clone(), entry.guest_name.clone());
+        } else if !entry.lifecycle_owned
+            && let Some(unavailable_path) = unavailable_disks.get(&entry.device_id)
+        {
+            if unavailable_path != &entry.guest_path {
+                return Err(RuntimeError::Custom(format!(
+                    "unavailable disk '{}' guest path '{}' disagrees with captured '{}'",
+                    entry.device_id, unavailable_path, entry.guest_path
+                )));
+            }
+            disks.push(UnkernelDiskSpec {
+                guest_name: entry.guest_name.clone(),
+                path: PathBuf::new(),
+                format: "unavailable".to_owned(),
+                readonly: entry.readonly,
+                layers: Vec::new(),
+                unavailable: true,
+                size_bytes: Some(entry.capacity_bytes),
+                rebindable: false,
+            });
+            unavailable_disk_slots.push(entry.clone());
+        } else {
+            return Err(RuntimeError::Custom(format!(
+                "restore is missing required backing for disk '{}' ({})",
+                entry.device_id, entry.guest_path
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 fn translate_rootfs_disks(
     vm: &VmConfig,
     disks: &mut Vec<UnkernelDiskSpec>,
     bootstrap: &mut GuestBootstrap,
-) -> RuntimeResult<()> {
+) -> RuntimeResult<Option<String>> {
     if let Some(vmdk_path) = &vm.rootfs_vmdk {
         let lower_name = kwblk_name(disks.len())?;
         disks.push(UnkernelDiskSpec {
@@ -2365,18 +2941,28 @@ fn translate_rootfs_disks(
             format: "vmdk".to_owned(),
             readonly: true,
             layers: Vec::new(),
+            unavailable: false,
+            size_bytes: None,
+            rebindable: false,
         });
 
         let upper_spec = resolve_upper_disk(vm)?;
+        let mut writable_root = None;
         let upper = match upper_spec {
             Some((upper_path, upper_fmt, upper_layers, upper_ro)) => {
                 let upper_name = kwblk_name(disks.len())?;
+                if !upper_ro {
+                    writable_root = Some(upper_name.clone());
+                }
                 disks.push(UnkernelDiskSpec {
                     guest_name: upper_name.clone(),
                     path: upper_path,
                     format: upper_fmt,
                     readonly: upper_ro,
                     layers: upper_layers,
+                    unavailable: false,
+                    size_bytes: None,
+                    rebindable: !upper_ro,
                 });
                 let fstype = match &bootstrap.block_root {
                     Some(BootstrapBlockRoot::OciErofs {
@@ -2405,7 +2991,7 @@ fn translate_rootfs_disks(
             lower: format!("/dev/{lower_name}"),
             upper,
         });
-        return Ok(());
+        return Ok(writable_root);
     }
 
     let root_disk = if let Some(spec) = &vm.rootfs_disk_spec {
@@ -2421,14 +3007,21 @@ fn translate_rootfs_disks(
         })
     };
 
+    let mut writable_root = None;
     if let Some((path, format, layers, readonly)) = root_disk {
         let root_name = kwblk_name(disks.len())?;
+        if !readonly {
+            writable_root = Some(root_name.clone());
+        }
         disks.push(UnkernelDiskSpec {
             guest_name: root_name.clone(),
             path,
             format,
             readonly,
             layers,
+            unavailable: false,
+            size_bytes: None,
+            rebindable: !readonly,
         });
         let dev = format!("/dev/{root_name}");
         match &mut bootstrap.block_root {
@@ -2441,12 +3034,18 @@ fn translate_rootfs_disks(
                     resolve_upper_disk(vm)?
                 {
                     let upper_name = kwblk_name(disks.len())?;
+                    if !upper_ro {
+                        writable_root = Some(upper_name.clone());
+                    }
                     disks.push(UnkernelDiskSpec {
                         guest_name: upper_name.clone(),
                         path: upper_path,
                         format: upper_fmt,
                         readonly: upper_ro,
                         layers: upper_layers,
+                        unavailable: false,
+                        size_bytes: None,
+                        rebindable: !upper_ro,
                     });
                     if let BootstrapBlockRootUpper::Device { device, .. } = upper {
                         *device = format!("/dev/{upper_name}");
@@ -2462,7 +3061,7 @@ fn translate_rootfs_disks(
         }
     }
 
-    Ok(())
+    Ok(writable_root)
 }
 
 type ResolvedUpperDisk = (PathBuf, String, Vec<UnkernelDiskLayerSpec>, bool);
@@ -2550,27 +3149,32 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::{Context, Waker};
 
+    use microsandbox_image::checkpoint::{
+        CaptureIntent, CheckpointGeometry, CheckpointManifest, ContentRef, LocalObjectStore,
+        MemoryCaptureMode, MemoryExtent, MemoryManifest, ObjectId,
+    };
     #[cfg(feature = "net")]
     use microsandbox_network::config::MultiTenantConfig;
     use microsandbox_protocol::bootstrap::{
-        BootstrapDiskMount, BootstrapIpv4, BootstrapIpv6, BootstrapNetwork,
+        BootstrapDiskMount, BootstrapIpv4, BootstrapIpv6, BootstrapMountFlags, BootstrapNetwork,
     };
     use microsandbox_types::VsockRouteSpec;
 
+    use crate::checkpoint::{CachedMemoryRegion, LocalMemory};
     use crate::ipc::SandboxLifecycleGuard;
-    use crate::launch::FileMountConfig;
+    use crate::launch::{CheckpointRestoreConfig, FileMountConfig};
     use crate::vm::{DiskMountSpec, UpperSpec};
 
     use super::*;
 
     #[test]
-    fn restore_distinguishes_legacy_and_frozen_execution_state() {
+    fn restore_resolves_canonical_manifest_version_and_freeze_attempt() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(UNKERNEL_CHECKPOINT_MEMORY), b"memory").unwrap();
         let mut manifest = serde_json::json!({
             "backend": AGENT_BACKEND_WASM, "version": 1, "checkpoint_id": "capture",
             "memory_file": UNKERNEL_CHECKPOINT_MEMORY, "memory_bytes": 6,
-            "cpus": 1, "memory_mib": 256,
+            "cpus": 1, "memory_mib": 256, "disks": [], "workload_frozen": false,
         });
         let resolve = |state: &serde_json::Value| {
             fs::write(
@@ -2578,23 +3182,153 @@ mod tests {
                 state.to_string(),
             )
             .unwrap();
-            resolve_unkernel_checkpoint_dir(dir.path())
-                .map(|restore| (restore.frozen_attempt, restore.requires_p9_restore))
+            resolve_unkernel_checkpoint_dir(dir.path(), None, None, 0)
+                .map(|restore| restore.frozen_attempt)
         };
 
-        assert_eq!(resolve(&manifest).unwrap(), (None, true));
+        assert_eq!(resolve(&manifest).unwrap(), None);
+        for field in ["workload_frozen", "disks"] {
+            let mut missing = manifest.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(resolve(&missing).is_err());
+        }
+        manifest["freeze_attempt"] = "stray".into();
+        assert!(resolve(&manifest).is_err());
         manifest["workload_frozen"] = true.into();
-        assert_eq!(resolve(&manifest).unwrap(), (Some("capture".into()), true));
-        manifest["version"] = 2.into();
+        for invalid in [
+            serde_json::Value::Null,
+            "".into(),
+            "bad id".into(),
+            "a".repeat(129).into(),
+        ] {
+            manifest["freeze_attempt"] = invalid;
+            assert!(resolve(&manifest).is_err());
+        }
         manifest["freeze_attempt"] = "pause".into();
-        assert_eq!(resolve(&manifest).unwrap(), (Some("pause".into()), true));
-        manifest["version"] = 3.into();
+        assert_eq!(resolve(&manifest).unwrap(), Some("pause".into()));
+        manifest["version"] = 2.into();
         assert!(
             resolve(&manifest)
                 .unwrap_err()
                 .to_string()
-                .contains("version=3")
+                .contains("version=2")
         );
+    }
+
+    #[test]
+    fn canonical_branch_requires_the_requested_branch_and_execution_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join(UNKERNEL_CHECKPOINT_MEMORY);
+        fs::write(&memory, b"memory").unwrap();
+        let state = serde_json::json!({
+            "backend": AGENT_BACKEND_WASM, "version": 1, "checkpoint_id": "branch-a",
+            "memory_file": UNKERNEL_CHECKPOINT_MEMORY, "memory_bytes": 6,
+            "cpus": 1, "memory_mib": 256, "disks": [], "workload_frozen": false,
+        })
+        .to_string();
+        fs::write(dir.path().join(UNKERNEL_CHECKPOINT_MANIFEST), &state).unwrap();
+        let mut request = CheckpointRestoreConfig {
+            local_branch: true,
+            closure: dir.path().into(),
+            checkpoint_id: "branch-a".into(),
+            ..Default::default()
+        };
+        let resolve = |request: &CheckpointRestoreConfig| {
+            resolve_unkernel_checkpoint_dir(dir.path(), Some(request), Some(dir.path()), 0)
+        };
+        assert!(resolve(&request).is_err());
+
+        let mut branch = LocalBranchState {
+            id: "branch-a".into(),
+            architecture: std::env::consts::ARCH.into(),
+            pause_generation: 1,
+            execution_state: ObjectId::from_bytes(state.as_bytes()).unwrap(),
+            devices: vec![],
+            resources: vec![],
+            disks: vec![],
+            owned_volumes: vec![],
+            memory: LocalMemory {
+                path: memory.clone(),
+                memfd_lease: None,
+                regions: vec![CachedMemoryRegion {
+                    guest_address: 0,
+                    file_offset: 0,
+                    length: 6,
+                }],
+                generation: 1,
+                topology: 1,
+            },
+            vcpus: 1,
+            max_cpus: 1,
+            memory_mib: 256,
+            max_memory_mib: 256,
+        };
+        let write_branch = |branch: &LocalBranchState| {
+            fs::write(
+                dir.path().join("branch.json"),
+                serde_json::to_vec(branch).unwrap(),
+            )
+            .unwrap()
+        };
+        write_branch(&branch);
+        let admitted = resolve(&request).unwrap();
+        assert_eq!(admitted.memory, memory);
+        assert_eq!(
+            admitted.memory_sha256.as_deref(),
+            Some(ObjectId::from_bytes(b"memory").unwrap().hex())
+        );
+
+        branch.memory.path = dir.path().join("other/branches/branch-a-4096.ram");
+        write_branch(&branch);
+        assert!(resolve(&request).is_err());
+        branch.memory.path = dir.path().join("branches/branch-a-4096.ram");
+        write_branch(&branch);
+        assert!(resolve(&request).is_ok());
+        branch.memory.regions[0].length = 5;
+        write_branch(&branch);
+        assert!(resolve(&request).is_err());
+        branch.memory.regions[0].length = 6;
+        write_branch(&branch);
+        fs::write(&memory, b"short").unwrap();
+        assert!(resolve(&request).is_err());
+        fs::remove_file(&memory).unwrap();
+        fs::create_dir(&memory).unwrap();
+        assert!(resolve(&request).is_err());
+        fs::remove_dir(&memory).unwrap();
+        #[cfg(unix)]
+        {
+            let other = dir.path().join("other");
+            fs::write(&other, b"memory").unwrap();
+            std::os::unix::fs::symlink(other, &memory).unwrap();
+            assert!(resolve(&request).is_err());
+            fs::remove_file(&memory).unwrap();
+        }
+        fs::write(&memory, b"memory").unwrap();
+        request.checkpoint_id = "branch-b".into();
+        assert!(resolve(&request).is_err());
+        branch.id = request.checkpoint_id.clone();
+        write_branch(&branch);
+        assert!(resolve(&request).is_err());
+    }
+
+    #[test]
+    fn standalone_restore_rejects_qcow2_backing_but_explicit_chains_allow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.raw");
+        let head = dir.path().join("head.qcow2");
+        fs::write(&base, [0; 4096]).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(microsandbox_image::checkpoint::create_qcow2_overlay(
+                &head, 4096, &base, "raw",
+            ))
+            .unwrap();
+
+        assert!(
+            disk_virtual_capacity(&head, "qcow2", true)
+                .is_err_and(|err| err.to_string().contains("backing file"))
+        );
+        assert_eq!(disk_virtual_capacity(&head, "qcow2", false).unwrap(), 4096);
     }
 
     fn minimal_config(dir: &Path) -> Config {
@@ -2720,6 +3454,98 @@ mod tests {
             kernel_log: None,
             dgram_bridge_sock: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_requires_only_used_capabilities_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = UnkernelBackend::new()
+            .translate(&minimal_config(dir.path()), &endpoints())
+            .unwrap()
+            .spec;
+        let script = dir.path().join("probe.sh");
+        let launcher = UnkernelWorkerLauncher::NodeScript {
+            node: "/bin/sh".into(),
+            script: script.clone(),
+        };
+        launcher.require_capabilities(&spec).unwrap();
+        let probe = |spec: &UnkernelLaunchSpec, response: &str, status: i32| {
+            fs::write(
+                &script,
+                format!(
+                    r#"[ "$1" = "--capabilities" ] || exit 2
+echo '{response}'
+exit {status}
+"#
+                ),
+            )
+            .unwrap();
+            launcher.require_capabilities(spec)
+        };
+
+        spec.restore_snapshot = Some("raw".into());
+        for bad in ["", "invalid", "{}", r#"{"p9_state_restore":"true"}"#] {
+            let err = probe(&spec, bad, 0).unwrap_err();
+            assert!(err.to_string().contains("msb self runtime install wasm"));
+        }
+        let p9 = r#"{"p9_state_restore":true}"#;
+        assert!(probe(&spec, p9, 1).is_err());
+        probe(&spec, p9, 0).unwrap();
+        spec.restore_memory_bytes = Some(6);
+        assert!(
+            probe(&spec, p9, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("verified_restore_memory")
+        );
+        spec.disk_identities
+            .insert("wdc".into(), ["1".into(), "2".into()]);
+        spec.disks[0].unavailable = true;
+        let mut all = serde_json::json!({"p9_state_restore":true, "verified_restore_memory":true,
+            "managed_disk_identity":true, "unavailable_block_device":true});
+        probe(&spec, &all.to_string(), 0).unwrap();
+        for name in ["managed_disk_identity", "unavailable_block_device"] {
+            all[name] = false.into();
+            assert!(
+                probe(&spec, &all.to_string(), 0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(name)
+            );
+            all[name] = true.into();
+        }
+
+        // A stalled worker must be terminated and reaped at the deadline.
+        fs::write(&script, "exec sleep 10\n").unwrap();
+        let started = Instant::now();
+        let err = launcher
+            .require_capabilities_with_timeout(&spec, Duration::from_millis(120))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "probe hung past deadline: {:?}",
+            started.elapsed()
+        );
+
+        // A descendant holding stdout open after the direct child exits must still hit the deadline.
+        fs::write(&script, "sleep 2 &\nexit 0\n").unwrap();
+        let started = Instant::now();
+        let err = launcher
+            .require_capabilities_with_timeout(&spec, Duration::from_millis(120))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "probe hung after child exit: {:?}",
+            started.elapsed()
+        );
+
+        // Oversized capability output must fail closed rather than buffering unbounded stdout.
+        fs::write(&script, "head -c 20000 /dev/zero | tr '\\0' 'a'\n").unwrap();
+        let err = launcher.require_capabilities(&spec).unwrap_err();
+        assert!(err.to_string().contains("exceeds limit"), "{err}");
     }
 
     #[test]
@@ -3241,5 +4067,555 @@ mod tests {
             shared.workload_control.admit(false, 1).unwrap(),
             "confirmed recovery thaw must release gate without fencing"
         );
+    }
+
+    #[test]
+    fn tmpfs_upper_with_external_disk_keeps_root_guest_name_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("lower.vmdk");
+        let ext = dir.path().join("ext.raw");
+        fs::write(&lower, vec![0u8; 4096]).unwrap();
+        fs::write(&ext, vec![0u8; 8192]).unwrap();
+
+        let mut config = minimal_config(dir.path());
+        config.vm.rootfs_vmdk = Some(lower);
+        config.vm.rootfs_upper = None;
+        config.vm.rootfs_upper_spec = None;
+        config.vm.disks = vec![DiskMountSpec {
+            id: "disk_ext".into(),
+            host: ext,
+            layers: Vec::new(),
+            guest: "/mnt/data".into(),
+            format: DiskImageFormat::Raw,
+            fstype: Some("ext4".into()),
+            readonly: false,
+            snapshot_owned: true,
+            lifecycle_owned: false,
+        }];
+        config.vm.bootstrap = GuestBootstrap {
+            disk_mounts: vec![BootstrapDiskMount {
+                id: "disk_ext".into(),
+                guest_path: "/mnt/data".into(),
+                fstype: Some("ext4".into()),
+                flags: Default::default(),
+            }],
+            ..GuestBootstrap::default()
+        };
+
+        let backend = UnkernelBackend::new();
+        let plan = backend.translate(&config, &endpoints()).unwrap();
+        assert_eq!(plan.root_guest_name, None);
+        assert_eq!(
+            plan.disk_guest_names.get("disk_ext").map(String::as_str),
+            Some("wdb")
+        );
+        assert_eq!(plan.spec.disks.len(), 2);
+        assert_eq!(plan.spec.disks[0].guest_name, "wda");
+        assert!(plan.spec.disks[0].readonly);
+        assert_eq!(plan.spec.disks[1].guest_name, "wdb");
+        assert!(!plan.spec.disks[1].readonly);
+    }
+
+    #[test]
+    fn restored_additional_disk_topology_preserves_slot_order_and_rejects_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("lower.vmdk");
+        let upper = dir.path().join("upper.ext4");
+        let disk_a = dir.path().join("named_a.raw");
+        let disk_b = dir.path().join("owned_b.raw");
+        let disk_small = dir.path().join("small.raw");
+        let disk_large = dir.path().join("large.raw");
+        fs::write(&lower, vec![0u8; 4096]).unwrap();
+        fs::write(&upper, vec![0u8; 4096]).unwrap();
+        fs::write(&disk_a, vec![0u8; 16384]).unwrap();
+        fs::write(&disk_b, vec![0u8; 16384]).unwrap();
+        fs::write(&disk_small, vec![0u8; 8192]).unwrap();
+        fs::write(&disk_large, vec![0u8; 32768]).unwrap();
+
+        let closure = dir.path().join("closure");
+        fs::create_dir_all(&closure).unwrap();
+        fs::write(closure.join(UNKERNEL_CHECKPOINT_MEMORY), b"memory").unwrap();
+
+        let store = LocalObjectStore::open(&closure).unwrap();
+        let memory = store.put_bytes(b"memory").unwrap();
+        let manifest = UnkernelCheckpointManifest {
+            backend: AGENT_BACKEND_WASM.into(),
+            version: 1,
+            checkpoint_id: "cp-topo".into(),
+            memory_file: memory.to_string(),
+            memory_bytes: 6,
+            cpus: 1,
+            memory_mib: 256,
+            live_cpus: None,
+            live_memory_mib: None,
+            actual_cpus: None,
+            actual_memory_mib: None,
+            workload_frozen: true,
+            freeze_attempt: Some("cp-topo".into()),
+            disks: vec![
+                UnkernelDiskTopologyEntry {
+                    device_id: "named_a".into(),
+                    guest_name: "wdc".into(),
+                    guest_path: "/mnt/a".into(),
+                    capacity_bytes: 16384,
+                    readonly: false,
+                    lifecycle_owned: false,
+                    fstype: Some("ext4".into()),
+                    mount_flags: BootstrapMountFlags::default(),
+                },
+                UnkernelDiskTopologyEntry {
+                    device_id: "owned_b".into(),
+                    guest_name: "wdd".into(),
+                    guest_path: "/mnt/b".into(),
+                    capacity_bytes: 16384,
+                    readonly: false,
+                    lifecycle_owned: true,
+                    fstype: Some("ext4".into()),
+                    mount_flags: BootstrapMountFlags::default(),
+                },
+            ],
+        };
+        let exec_id = store
+            .put_bytes(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        let memory_manifest = MemoryManifest {
+            schema: "microsandbox.memory/1".into(),
+            architecture: std::env::consts::ARCH.into(),
+            guest_page_size: 4096,
+            topology_generation: 1,
+            generation: 1,
+            capture_mode: MemoryCaptureMode::Full,
+            pause_generation: 0,
+            extents: vec![MemoryExtent {
+                start: 0,
+                length: 6,
+                content: MemoryExtentContent::Object(ContentRef {
+                    object: memory.clone(),
+                    object_offset: 0,
+                }),
+            }],
+        };
+        let mem_id = store
+            .put_bytes(&memory_manifest.to_canonical_bytes().unwrap())
+            .unwrap();
+        let checkpoint = CheckpointManifest {
+            schema: "microsandbox.checkpoint/1".into(),
+            checkpoint_id: "cp-topo".into(),
+            capture_intent: CaptureIntent::FullSnapshot,
+            architecture: std::env::consts::ARCH.into(),
+            geometry: CheckpointGeometry {
+                vcpus: 1,
+                max_vcpus: 1,
+                memory_mib: 256,
+                max_memory_mib: 256,
+            },
+            pause_generation: 0,
+            execution_state: exec_id.clone(),
+            memory: mem_id,
+            disks: Vec::new(),
+            owned_volumes: Vec::new(),
+            devices: Vec::new(),
+            resources: Vec::new(),
+            requires: Vec::new(),
+        };
+        fs::write(
+            closure.join("checkpoint.json"),
+            checkpoint.to_canonical_bytes().unwrap(),
+        )
+        .unwrap();
+        // A tampered loose sidecar must be ignored in favor of checkpoint.json's execution_state.
+        fs::write(
+            closure.join(UNKERNEL_CHECKPOINT_MANIFEST),
+            r#"{"backend":"wasm","version":99}"#,
+        )
+        .unwrap();
+
+        let make_config = |disks: Vec<DiskMountSpec>,
+                           mounts: Vec<BootstrapDiskMount>,
+                           unavailable: BTreeMap<String, String>| {
+            let mut config = minimal_config(dir.path());
+            config.vm.rootfs_vmdk = Some(lower.clone());
+            config.vm.rootfs_upper = Some(upper.clone());
+            config.vm.rootfs_upper_spec = None;
+            config.vm.mounts.clear();
+            config.vm.file_mounts.clear();
+            config.vm.disks = disks;
+            config.vm.bootstrap = GuestBootstrap {
+                disk_mounts: mounts,
+                ..GuestBootstrap::default()
+            };
+            config.vm.checkpoint_restore = Some(CheckpointRestoreConfig {
+                closure: closure.clone(),
+                checkpoint_root: ObjectId::from_bytes(&checkpoint.to_canonical_bytes().unwrap())
+                    .unwrap()
+                    .to_string(),
+                checkpoint_id: "cp-topo".into(),
+                memory_descriptor: false,
+                local_branch: false,
+                forked: false,
+                network_gateway_mac: None,
+                external_mount_policy: Default::default(),
+                external_mounts: Vec::new(),
+                unavailable_disks: unavailable,
+            });
+            config
+        };
+
+        let spec_a = |path: PathBuf, ro: bool, owned: bool| DiskMountSpec {
+            id: "named_a".into(),
+            host: path,
+            layers: Vec::new(),
+            guest: "/mnt/a".into(),
+            format: DiskImageFormat::Raw,
+            fstype: Some("ext4".into()),
+            readonly: ro,
+            snapshot_owned: true,
+            lifecycle_owned: owned,
+        };
+        let spec_b = |path: PathBuf, ro: bool, owned: bool| DiskMountSpec {
+            id: "owned_b".into(),
+            host: path,
+            layers: Vec::new(),
+            guest: "/mnt/b".into(),
+            format: DiskImageFormat::Raw,
+            fstype: Some("ext4".into()),
+            readonly: ro,
+            snapshot_owned: true,
+            lifecycle_owned: owned,
+        };
+        let mount_a = |fstype: &str, flags: BootstrapMountFlags| BootstrapDiskMount {
+            id: "named_a".into(),
+            guest_path: "/mnt/a".into(),
+            fstype: Some(fstype.into()),
+            flags,
+        };
+        let mount_b = || BootstrapDiskMount {
+            id: "owned_b".into(),
+            guest_path: "/mnt/b".into(),
+            fstype: Some("ext4".into()),
+            flags: BootstrapMountFlags::default(),
+        };
+
+        let backend = UnkernelBackend::new();
+
+        // 1. Reversed launch order (owned_b before named_a) still binds captured slots wdc/wdd.
+        let reversed = make_config(
+            vec![
+                spec_b(disk_b.clone(), false, true),
+                spec_a(disk_a.clone(), false, false),
+            ],
+            vec![mount_b(), mount_a("ext4", BootstrapMountFlags::default())],
+            BTreeMap::new(),
+        );
+        let mut wrong = make_config(vec![], vec![], BTreeMap::new());
+        wrong.vm.checkpoint_restore.as_mut().unwrap().checkpoint_id = "different".into();
+        assert!(UnkernelBackend::resolve_restore(&wrong).is_err());
+        let request = wrong.vm.checkpoint_restore.as_mut().unwrap();
+        request.checkpoint_id = checkpoint.checkpoint_id.clone();
+        request.checkpoint_root = ObjectId::from_bytes(b"different root").unwrap().to_string();
+        assert!(UnkernelBackend::resolve_restore(&wrong).is_err());
+
+        let admitted = UnkernelBackend::resolve_restore(&reversed)
+            .unwrap()
+            .unwrap();
+        let root_path = closure.join("checkpoint.json");
+        fs::remove_file(&root_path).unwrap();
+        fs::write(
+            closure.join(UNKERNEL_CHECKPOINT_MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(UnkernelBackend::resolve_restore(&reversed).is_err());
+        let plan = backend
+            .translate_admitted(&reversed, &endpoints(), Some(&admitted))
+            .unwrap();
+        assert_eq!(plan.spec.restore_snapshot, Some(admitted.memory));
+        assert_eq!(plan.spec.restore_memory_bytes, Some(6));
+        assert_eq!(
+            plan.spec.restore_memory_sha256.as_deref(),
+            Some(memory.hex())
+        );
+        assert_eq!(plan.spec.disks[2].size_bytes, Some(16384));
+        fs::write(root_path, checkpoint.to_canonical_bytes().unwrap()).unwrap();
+        let plan = backend.translate(&reversed, &endpoints()).unwrap();
+        assert_eq!(plan.root_guest_name.as_deref(), Some("wdb"));
+        assert_eq!(
+            plan.disk_guest_names.get("named_a").map(String::as_str),
+            Some("wdc")
+        );
+        assert_eq!(
+            plan.disk_guest_names.get("owned_b").map(String::as_str),
+            Some("wdd")
+        );
+        assert_eq!(plan.spec.disks[2].guest_name, "wdc");
+        assert_eq!(plan.spec.disks[2].path, disk_a);
+        assert!(!plan.spec.disks[2].rebindable);
+        assert_eq!(plan.spec.disks[3].guest_name, "wdd");
+        assert_eq!(plan.spec.disks[3].path, disk_b);
+        assert!(plan.spec.disks[3].rebindable);
+
+        // 2. Relaxed unavailable external disk emits an unavailable ErrorBlockDevice placeholder.
+        let relaxed = make_config(
+            vec![spec_b(disk_b.clone(), false, true)],
+            vec![mount_b()],
+            BTreeMap::from([("named_a".into(), "/mnt/a".into())]),
+        );
+        let plan = backend.translate(&relaxed, &endpoints()).unwrap();
+        assert_eq!(plan.spec.disks[2].guest_name, "wdc");
+        assert!(plan.spec.disks[2].unavailable);
+        assert_eq!(plan.spec.disks[2].size_bytes, Some(16384));
+        assert!(plan.spec.disks[2].path.as_os_str().is_empty());
+        assert!(!plan.spec.disks[2].rebindable);
+        assert_eq!(plan.unavailable_disk_slots.len(), 1);
+        assert_eq!(plan.unavailable_disk_slots[0].device_id, "named_a");
+        assert_eq!(plan.unavailable_disk_slots[0].guest_path, "/mnt/a");
+        assert_eq!(plan.spec.disks[3].guest_name, "wdd");
+        assert!(!plan.spec.disks[3].unavailable);
+
+        // 3. Mismatched capacity (smaller & larger), readonly, ownership, fstype, flags, extra, missing.
+        let noexec_flags = BootstrapMountFlags {
+            noexec: true,
+            ..BootstrapMountFlags::default()
+        };
+        for (label, cfg) in [
+            (
+                "smaller capacity",
+                make_config(
+                    vec![
+                        spec_a(disk_small, false, false),
+                        spec_b(disk_b.clone(), false, true),
+                    ],
+                    vec![mount_a("ext4", BootstrapMountFlags::default()), mount_b()],
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "larger capacity",
+                make_config(
+                    vec![
+                        spec_a(disk_large, false, false),
+                        spec_b(disk_b.clone(), false, true),
+                    ],
+                    vec![mount_a("ext4", BootstrapMountFlags::default()), mount_b()],
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "readonly mismatch",
+                make_config(
+                    vec![
+                        spec_a(disk_a.clone(), true, false),
+                        spec_b(disk_b.clone(), false, true),
+                    ],
+                    vec![mount_a("ext4", BootstrapMountFlags::default()), mount_b()],
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "ownership mismatch",
+                make_config(
+                    vec![
+                        spec_a(disk_a.clone(), false, true),
+                        spec_b(disk_b.clone(), false, true),
+                    ],
+                    vec![mount_a("ext4", BootstrapMountFlags::default()), mount_b()],
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "fstype mismatch",
+                make_config(
+                    vec![
+                        spec_a(disk_a.clone(), false, false),
+                        spec_b(disk_b.clone(), false, true),
+                    ],
+                    vec![mount_a("xfs", BootstrapMountFlags::default()), mount_b()],
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "mount flags mismatch",
+                make_config(
+                    vec![
+                        spec_a(disk_a.clone(), false, false),
+                        spec_b(disk_b.clone(), false, true),
+                    ],
+                    vec![mount_a("ext4", noexec_flags), mount_b()],
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "missing required disk",
+                make_config(
+                    vec![spec_b(disk_b.clone(), false, true)],
+                    vec![mount_b()],
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "extra uncaptured disk",
+                make_config(
+                    vec![
+                        spec_a(disk_a.clone(), false, false),
+                        spec_b(disk_b.clone(), false, true),
+                        DiskMountSpec {
+                            id: "extra_c".into(),
+                            host: disk_a,
+                            layers: Vec::new(),
+                            guest: "/mnt/c".into(),
+                            format: DiskImageFormat::Raw,
+                            fstype: Some("ext4".into()),
+                            readonly: false,
+                            snapshot_owned: true,
+                            lifecycle_owned: false,
+                        },
+                    ],
+                    vec![mount_a("ext4", BootstrapMountFlags::default()), mount_b()],
+                    BTreeMap::new(),
+                ),
+            ),
+        ] {
+            let err = backend.translate(&cfg, &endpoints()).expect_err(label);
+            assert!(!err.to_string().is_empty(), "{label} must return an error");
+        }
+
+        // 4. Raw snapshot restore (without checkpoint manifest) refuses additional disks.
+        let mut raw_restore_cfg = minimal_config(dir.path());
+        raw_restore_cfg.vm.rootfs_vmdk = Some(lower.clone());
+        raw_restore_cfg.vm.rootfs_upper = Some(upper.clone());
+        raw_restore_cfg.vm.disks = vec![spec_b(disk_b.clone(), false, true)];
+        let mut raw_endpoints = endpoints();
+        raw_endpoints.restore_snapshot = Some(closure.join(UNKERNEL_CHECKPOINT_MEMORY));
+        let err = backend
+            .translate(&raw_restore_cfg, &raw_endpoints)
+            .expect_err("raw restore with extra disks must fail");
+        assert!(err.to_string().contains("checkpoint manifest"));
+
+        // The memory object can have the expected size but the wrong contents.
+        fs::write(store.object_path(&memory), b"edited").unwrap();
+        let err = backend
+            .translate(&reversed, &endpoints())
+            .expect_err("tampered memory");
+        assert!(err.to_string().contains("digest mismatch"));
+        fs::write(store.object_path(&memory), b"memory").unwrap();
+
+        // 5. Tampered execution_state object fails digest verification against checkpoint.json.
+        fs::write(
+            store.object_path(&exec_id),
+            r#"{"backend":"wasm","version":1,"checkpoint_id":"tampered","memory_file":"memory.snap","memory_bytes":6,"cpus":1,"memory_mib":256,"disks":[]}"#,
+        )
+        .unwrap();
+        let err = backend
+            .translate(&reversed, &endpoints())
+            .expect_err("tampered execution_state object must fail digest verification");
+        assert!(err.to_string().contains("digest mismatch"));
+    }
+
+    #[test]
+    fn env_restore_validates_directory_topology_and_rejects_raw_with_extra_disks() {
+        const CHILD_GUARD: &str = "MSB_TEST_ENV_RESTORE_CHILD";
+        if env::var_os(CHILD_GUARD).is_none() {
+            let exe = env::current_exe().unwrap();
+            let status = Command::new(exe)
+                .args([
+                    "--exact",
+                    "runner::backend::unkernel::tests::env_restore_validates_directory_topology_and_rejects_raw_with_extra_disks",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_GUARD, "1")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "isolated env-restore test subprocess failed"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let lower = dir.path().join("lower.vmdk");
+        let upper = dir.path().join("upper.ext4");
+        let extra = dir.path().join("extra.raw");
+        let raw_snap = dir.path().join("raw.snap");
+        fs::write(&lower, vec![0u8; 4096]).unwrap();
+        fs::write(&upper, vec![0u8; 4096]).unwrap();
+        fs::write(&extra, vec![0u8; 16384]).unwrap();
+        fs::write(&raw_snap, b"raw-memory").unwrap();
+
+        let mut cfg = minimal_config(dir.path());
+        cfg.vm.rootfs_vmdk = Some(lower);
+        cfg.vm.rootfs_upper = Some(upper);
+        cfg.vm.mounts.clear();
+        cfg.vm.file_mounts.clear();
+        cfg.vm.disks = vec![DiskMountSpec {
+            id: "extra".into(),
+            host: extra,
+            layers: Vec::new(),
+            guest: "/mnt/extra".into(),
+            format: DiskImageFormat::Raw,
+            fstype: Some("ext4".into()),
+            readonly: false,
+            snapshot_owned: true,
+            lifecycle_owned: false,
+        }];
+        cfg.vm.bootstrap = GuestBootstrap {
+            disk_mounts: vec![BootstrapDiskMount {
+                id: "extra".into(),
+                guest_path: "/mnt/extra".into(),
+                fstype: Some("ext4".into()),
+                flags: BootstrapMountFlags::default(),
+            }],
+            ..GuestBootstrap::default()
+        };
+
+        let backend = UnkernelBackend::new();
+        // SAFETY: isolated single-threaded child test process.
+        unsafe { env::set_var(ENV_UNKERNEL_RESTORE, &raw_snap) };
+        let err = backend
+            .translate(&cfg, &endpoints())
+            .expect_err("MSB_WASM_RESTORE raw file with extra disks must fail");
+        assert!(err.to_string().contains("checkpoint manifest"));
+
+        let cp_dir = dir.path().join("cp");
+        fs::create_dir_all(&cp_dir).unwrap();
+        fs::write(cp_dir.join(UNKERNEL_CHECKPOINT_MEMORY), b"memory").unwrap();
+        let manifest = UnkernelCheckpointManifest {
+            backend: AGENT_BACKEND_WASM.into(),
+            version: 1,
+            checkpoint_id: "cp-env".into(),
+            memory_file: UNKERNEL_CHECKPOINT_MEMORY.into(),
+            memory_bytes: 6,
+            cpus: 1,
+            memory_mib: 256,
+            live_cpus: None,
+            live_memory_mib: None,
+            actual_cpus: None,
+            actual_memory_mib: None,
+            workload_frozen: true,
+            freeze_attempt: Some("cp-env".into()),
+            disks: vec![UnkernelDiskTopologyEntry {
+                device_id: "extra".into(),
+                guest_name: "wdc".into(),
+                guest_path: "/mnt/extra".into(),
+                capacity_bytes: 8192,
+                readonly: false,
+                lifecycle_owned: false,
+                fstype: Some("ext4".into()),
+                mount_flags: BootstrapMountFlags::default(),
+            }],
+        };
+        fs::write(
+            cp_dir.join(UNKERNEL_CHECKPOINT_MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        // SAFETY: isolated single-threaded child test process.
+        unsafe { env::set_var(ENV_UNKERNEL_RESTORE, &cp_dir) };
+        let err = backend
+            .translate(&cfg, &endpoints())
+            .expect_err("MSB_WASM_RESTORE dir must reject mismatched disk capacity");
+        assert!(err.to_string().contains("virtual capacity"));
+        // SAFETY: isolated single-threaded child test process.
+        unsafe { env::remove_var(ENV_UNKERNEL_RESTORE) };
     }
 }

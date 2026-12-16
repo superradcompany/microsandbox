@@ -7176,9 +7176,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let ClientWriteData::Inline(delivered) = write_rx.recv().await.unwrap().data else {
-                panic!("expected terminal response");
-            };
+            let delivered = write_rx.recv().await.unwrap().data;
+            let delivered = delivered.inline().expect("expected terminal response");
             assert_eq!(delivered.as_ref(), terminal);
 
             // The SDK writer may have already sent this before its reader observes the failure.
@@ -7481,9 +7480,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let ClientWriteData::Inline(bytes) = &rejected.data else {
-                panic!("pause rejection must use the bounded control lane");
-            };
+            let bytes = rejected
+                .data
+                .inline()
+                .expect("pause rejection must use the bounded control lane");
             let response = decode_frame(bytes).unwrap();
             assert_eq!(response.id, id_start);
             assert_eq!(response.t, MessageType::CoreError);
@@ -8602,10 +8602,8 @@ mod tests {
                 }
                 expected.push(unrelated);
                 for frame in expected {
-                    let ClientWriteData::Inline(delivered) = write_rx.recv().await.unwrap().data
-                    else {
-                        panic!("expected an ordinary frame");
-                    };
+                    let delivered = write_rx.recv().await.unwrap().data;
+                    let delivered = delivered.inline().expect("expected an ordinary frame");
                     assert_eq!(delivered.as_ref(), frame.as_slice());
                 }
                 if pending_finish {
@@ -8616,11 +8614,8 @@ mod tests {
                     bulk_shared.tx_ring.push(wire).unwrap();
                     bulk_shared.tx_wake.wake();
                     for frame in [raw, finish, terminal] {
-                        let ClientWriteData::Inline(delivered) =
-                            write_rx.recv().await.unwrap().data
-                        else {
-                            panic!("expected an ordinary frame");
-                        };
+                        let delivered = write_rx.recv().await.unwrap().data;
+                        let delivered = delivered.inline().expect("expected an ordinary frame");
                         assert_eq!(delivered.as_ref(), frame.as_slice());
                     }
                 }
@@ -8992,9 +8987,10 @@ mod tests {
             .expect("combined reader stalled")
             .expect("combined client writer stopped");
 
-        let ClientWriteData::Inline(output) = output.data else {
-            panic!("combined control output unexpectedly used the local bulk path");
-        };
+        let output = output
+            .data
+            .inline()
+            .expect("combined control output unexpectedly used the local bulk path");
         assert_eq!(output.as_ref(), frame);
 
         // Non-execution payloads remain opaque to routing, including a payload only the
@@ -9007,9 +9003,7 @@ mod tests {
             .await
             .unwrap()
             .expect("opaque traffic terminated the shared reader");
-        let ClientWriteData::Inline(forwarded) = forwarded.data else {
-            panic!("expected inline forwarding");
-        };
+        let forwarded = forwarded.data.inline().expect("expected inline forwarding");
         assert_eq!(forwarded.as_ref(), opaque);
         reader.abort();
     }
@@ -12016,9 +12010,7 @@ mod tests {
             // Both requests have the same guest environment. Only one declares its origin.
             client.write_all(&send(10, &payload)).await.unwrap();
             let rejection = responses.recv().await.unwrap();
-            let ClientWriteData::Inline(bytes) = &rejection.data else {
-                panic!("expected exec terminal")
-            };
+            let bytes = rejection.data.inline().expect("expected exec terminal");
             let terminal = decode_frame(bytes).unwrap();
             assert_eq!(terminal.id, 10);
             assert_eq!(terminal.t, MessageType::ExecFailed);
@@ -12478,9 +12470,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let ClientWriteData::Inline(bytes) = &rejected.data else {
-                panic!("pause rejection must use control lane");
-            };
+            let bytes = rejected
+                .data
+                .inline()
+                .expect("pause rejection must use control lane");
             let response = decode_frame(bytes).unwrap();
             assert_eq!(response.id, id_start + offset);
             assert_eq!(response.t, MessageType::CoreError);

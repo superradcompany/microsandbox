@@ -43,6 +43,8 @@ mod tls_storage;
 #[doc(hidden)]
 pub use tls_storage::remove_sandbox_identity;
 
+#[cfg(feature = "runner")]
+pub(crate) use additional_disk::RuntimeOwnedAdditionalDisk;
 pub use cache_storage::{
     MemoryCacheEntry, MemoryCacheKind, MemoryCacheReport, MemoryCacheState, MemoryPruneOptions,
     MemoryPruneSession, inspect_memory_cache, prune_memory_cache,

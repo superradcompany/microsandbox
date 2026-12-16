@@ -8,8 +8,10 @@ use microsandbox_types::{
     DiskCompactionDiskResult, DiskCompactionResult, DiskCompactionTarget, OwnedVolumeStorage,
     VolumeMount,
 };
+#[cfg(feature = "runner")]
 use tokio::runtime::Handle;
 
+#[cfg(feature = "runner")]
 use super::RuntimeOwnedRootLayer;
 #[cfg(feature = "runner")]
 use super::disk::RootDiskRolloverError as Failure;

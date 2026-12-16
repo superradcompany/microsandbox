@@ -532,7 +532,7 @@ impl WasmNetworkSession {
             .map_err(|err| err.to_string())?;
         let cfg = resolved.config();
 
-        let shared = Arc::new(SharedState::new(0));
+        let shared = Arc::new(SharedState::new(1));
         shared.set_gateway_ips(Some(DEFAULT_GATEWAY_IPV4), None);
         shared.set_http_config(cfg.http.clone());
         if !cfg.nat64_prefixes.is_empty() {

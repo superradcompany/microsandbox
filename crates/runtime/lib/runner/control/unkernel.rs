@@ -59,10 +59,11 @@ use tokio::runtime::Handle;
 use super::handler::{Handler, Reply, Response};
 use crate::backend::{
     UNKERNEL_CHECKPOINT_MANIFEST, UNKERNEL_CHECKPOINT_MEMORY, UnkernelBackend,
-    UnkernelCheckpointManifest, UnkernelDiskLayerSpec, UnkernelDiskSpec,
+    UnkernelCheckpointManifest, UnkernelDiskLayerSpec, UnkernelDiskSpec, UnkernelDiskTopologyEntry,
 };
 use crate::checkpoint::{
-    CachedMemoryRegion, LocalBranchState, LocalMemory, RootDiskRolloverError, WorkerCompaction,
+    CachedMemoryRegion, LocalBranchState, LocalMemory, RootDiskRolloverError,
+    RuntimeOwnedAdditionalDisk, WorkerCompaction,
 };
 use crate::retention::{
     ConfigurationCaptureContext, ConfigurationCaptureObservation, FrozenAllocation, FrozenCapacity,
@@ -113,6 +114,19 @@ pub(crate) struct UnkernelOwnedVolume {
     pub(crate) source: UnkernelOwnedVolumeSource,
 }
 
+/// External managed (`snapshot_owned && !lifecycle_owned`) block disk registered for
+/// independent copy capture during full checkpoints and local branches.
+pub(crate) struct UnkernelExternalDisk {
+    /// Assigned `kwblk` guest device name (`wdc`, `wdd`, ...).
+    pub(crate) guest_name: String,
+    /// Canonical guest mount path (`/mnt/diskvol`).
+    pub(crate) guest_path: String,
+    /// Captured guest mount flags (`readonly`, `noexec`, `nosuid`, `nodev`).
+    pub(crate) mount_flags: BootstrapMountFlags,
+    /// Shared standalone-copy provider retaining the pinned host file handle and identity.
+    pub(crate) provider: RuntimeOwnedAdditionalDisk,
+}
+
 /// Live disk-chain authority for `unkernel` sandboxes, coordinating disk
 /// checkpoints, direct local branches, monotonic root-disk growth, and
 /// live multi-layer `qcow2` compaction through `worker-control.sock`.
@@ -135,6 +149,14 @@ pub(crate) struct UnkernelDiskAuthority {
     pub(crate) owned_mounts: Vec<(String, String)>,
     /// Sandbox-owned directory and disk volumes captured on checkpoints and branches.
     pub(crate) owned_volumes: Vec<UnkernelOwnedVolume>,
+    /// Independent managed block disks (`snapshot_owned && !lifecycle_owned`) captured by copy.
+    pub(crate) external_disks: Mutex<Vec<UnkernelExternalDisk>>,
+    /// Unmanaged additional disks (arbitrary `--mount-disk` host images or unsupported formats)
+    /// that may run normally but must refuse full capture and branch.
+    pub(crate) unmanaged_disks: Vec<String>,
+    /// Unavailable additional disks restored under `--allow-missing-resources` that must refuse
+    /// subsequent full capture and branch.
+    pub(crate) unavailable_disks: Vec<String>,
     pub(crate) generation: AtomicU64,
 }
 
@@ -159,6 +181,7 @@ struct CapturedSnapshotState {
     bytes: u64,
     disks: Vec<DiskGenerationManifest>,
     owned_volumes: Vec<OwnedVolumeCapture>,
+    disk_topology: Vec<UnkernelDiskTopologyEntry>,
     pause_generation: u64,
     available_mounts_synced: bool,
 }
@@ -429,6 +452,18 @@ impl UnkernelControlHandler {
                         });
                     }
                 }
+            }
+            for ext in &*disk_auth
+                .external_disks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                resources.push(ResourceDescriptor {
+                    id: format!("block:{}", ext.provider.device_id()),
+                    kind: "block".into(),
+                    treatment: ResourceTreatment::Reconnect,
+                    binding: ext.provider.binding().clone(),
+                });
             }
         }
         resources
@@ -768,6 +803,7 @@ impl UnkernelControlHandler {
                     bytes,
                     disks,
                     owned_volumes,
+                    disk_topology,
                     pause_generation,
                     available_mounts_synced,
                 } = captured;
@@ -821,7 +857,7 @@ impl UnkernelControlHandler {
                 let actual_memory_mib = self.actual_memory_mib_u32();
                 let uk_manifest = UnkernelCheckpointManifest {
                     backend: AGENT_BACKEND_WASM.to_owned(),
-                    version: if freeze_attempt.is_some() { 2 } else { 1 },
+                    version: 1,
                     workload_frozen: freeze_attempt.is_some(),
                     freeze_attempt,
                     checkpoint_id: checkpoint_id.clone(),
@@ -833,6 +869,7 @@ impl UnkernelControlHandler {
                     live_memory_mib: Some(live_memory_mib),
                     actual_cpus: Some(actual_cpus),
                     actual_memory_mib: Some(actual_memory_mib),
+                    disks: disk_topology,
                 };
                 let execution_id = serde_json::to_vec_pretty(&uk_manifest)
                     .map_err(|e| e.to_string())
@@ -1009,7 +1046,7 @@ impl UnkernelControlHandler {
                 return Self::check_pause_coverage(freeze, required);
             }
             let attempt = format!("pause-{:032x}", rand::random::<u128>());
-            let freeze = self.freeze_guest(&attempt, required)?;
+            let freeze = self.freeze_guest(&attempt, required, false)?;
             if let Err(err) = self.signal_worker_stop() {
                 self.thaw_guest(&freeze)?;
                 return Err(err);
@@ -1124,13 +1161,31 @@ impl UnkernelControlHandler {
     ) -> Result<(T, Option<String>), String> {
         let disk_only = memory.is_none();
         let required = policy.unwrap_or_default().requires_writeback(disk_only);
+        // Refuse ineligible or degraded block disks before freezing the guest.
+        if !disk_only && let Some(auth) = &self.disk_authority {
+            if !auth.unmanaged_disks.is_empty() {
+                return Err(format!(
+                    "cannot capture full checkpoint: additional block disk(s) {} do not have immutable snapshot providers",
+                    auth.unmanaged_disks.join(", ")
+                ));
+            }
+            if !auth.unavailable_disks.is_empty() {
+                return Err(format!(
+                    "cannot capture full checkpoint: unavailable block disk(s) {} lack host backing",
+                    auth.unavailable_disks.join(", ")
+                ));
+            }
+            for ext in &*auth
+                .external_disks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
+                ext.provider.preflight_independent()?;
+            }
+        }
         let capture = |freeze: &GuestFreeze| {
             // A memory restore needs a clean cut for every present directory,
             // including when reusing a resident pause or skipping block writeback.
-            let guest_p9_resume = self
-                .workload_control
-                .as_ref()
-                .is_some_and(|w| w.guest_supports_p9_resume());
             if !disk_only
                 && freeze
                     .active_host_shares
@@ -1143,7 +1198,8 @@ impl UnkernelControlHandler {
                         .into(),
                 );
             }
-            if !disk_only && guest_p9_resume && freeze.active_host_shares.is_none() {
+            if !disk_only && self.workload_control.is_some() && freeze.active_host_shares.is_none()
+            {
                 return Err(
                     "cannot capture memory without guest 9P active-reference evidence; \
                      retry or restart the sandbox"
@@ -1152,15 +1208,8 @@ impl UnkernelControlHandler {
             }
             if !disk_only && self.available_mount_tags().next().is_some() {
                 if !freeze.synced {
-                    if guest_p9_resume || freeze.active_host_shares.is_some() {
-                        return Err(
-                            "cannot capture memory: guest failed to sync mounted 9P filesystem(s)"
-                                .into(),
-                        );
-                    }
                     return Err(
-                        "cannot capture memory without guest acknowledgement of 9P mount sync. \
-                         Upgrade agentd if needed and restart the sandbox before capture"
+                        "cannot capture memory: guest failed to sync mounted 9P filesystem(s)"
                             .into(),
                     );
                 }
@@ -1243,7 +1292,6 @@ impl UnkernelControlHandler {
                             "path": staged,
                             "stop": false,
                             "active_host_shares": freeze.active_host_shares,
-                            "legacy_agent": !guest_p9_resume && freeze.active_host_shares.is_none(),
                         }),
                     )?;
                     fs::rename(&staged, path).map_err(|e| format!("publish worker memory: {e}"))?;
@@ -1257,9 +1305,42 @@ impl UnkernelControlHandler {
                         .ok_or("missing snapshot length")?,
                     None => 0,
                 };
+                let hold_disk_sizes: BTreeMap<String, u64> = hold
+                    .as_ref()
+                    .and_then(|h| h.reply.get("disk_sizes"))
+                    .and_then(|v| v.as_object())
+                    .map(|map| {
+                        map.iter()
+                            .filter_map(|(k, v)| v.as_u64().map(|sz| (k.clone(), sz)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut disks = Vec::new();
                 let mut owned_volumes = Vec::new();
+                let mut disk_topology = Vec::new();
                 let pause_generation = if let Some(auth) = &self.disk_authority {
+                    // Require proof from the held worker before rolling over any owned disks.
+                    if !disk_only {
+                        let external = auth
+                            .external_disks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for disk in external.iter() {
+                            let identity = hold
+                                .as_ref()
+                                .and_then(|h| h.reply.get("disk_identities"))
+                                .and_then(|ids| ids.get(&disk.guest_name));
+                            if identity != Some(&serde_json::json!(disk.provider.worker_identity()))
+                                || hold_disk_sizes.get(&disk.guest_name)
+                                    != Some(&disk.provider.pinned_capacity()?)
+                            {
+                                return Err(format!(
+                                    "worker file identity or capacity mismatch for managed disk {}",
+                                    disk.guest_name
+                                ));
+                            }
+                        }
+                    }
                     let generation = if auth.root_guest_name.is_some() {
                         let (root, generation) = Self::rollover_and_stage_root_disk(
                             worker,
@@ -1276,7 +1357,83 @@ impl UnkernelControlHandler {
                     let (owned, manifests) =
                         Self::capture_owned_volumes(worker, auth, dir, generation)?;
                     owned_volumes = owned;
+                    if !disk_only {
+                        for volume in &auth.owned_volumes {
+                            if let UnkernelOwnedVolumeSource::Disk {
+                                guest_name,
+                                readonly,
+                                ..
+                            } = &volume.source
+                            {
+                                let capacity_bytes = manifests
+                                    .iter()
+                                    .find(|m| m.device_id == volume.mount_id)
+                                    .and_then(|m| m.layers.last().map(|l| l.virtual_size))
+                                    .or_else(|| hold_disk_sizes.get(guest_name).copied())
+                                    .or_else(|| disk_sizes.get(guest_name).copied())
+                                    .filter(|&sz| sz > 0 && sz.is_multiple_of(512))
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "missing valid virtual capacity for owned disk {} ({guest_name})",
+                                            volume.mount_id
+                                        )
+                                    })?;
+                                disk_topology.push(UnkernelDiskTopologyEntry {
+                                    device_id: volume.mount_id.clone(),
+                                    guest_name: guest_name.clone(),
+                                    guest_path: volume.mount.guest.clone(),
+                                    capacity_bytes,
+                                    readonly: *readonly,
+                                    lifecycle_owned: true,
+                                    fstype: Some("ext4".to_owned()),
+                                    mount_flags: BootstrapMountFlags {
+                                        readonly: volume.mount.options.readonly,
+                                        noexec: volume.mount.options.noexec,
+                                        nosuid: volume.mount.options.nosuid,
+                                        nodev: volume.mount.options.nodev,
+                                    },
+                                });
+                            }
+                        }
+                    }
                     disks.extend(manifests);
+                    if !disk_only {
+                        let mut external_guard = auth
+                            .external_disks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        for ext in external_guard.iter_mut() {
+                            let virtual_size = hold_disk_sizes
+                                .get(&ext.guest_name)
+                                .copied()
+                                .filter(|&sz| sz > 0 && sz.is_multiple_of(512))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "worker omitted valid capacity for managed disk {} ({})",
+                                        ext.provider.device_id(),
+                                        ext.guest_name
+                                    )
+                                })?;
+                            let manifest = ext.provider.seal_independent(
+                                dir,
+                                generation,
+                                virtual_size,
+                                record_integrity,
+                            )?;
+                            disks.push(manifest);
+                            disk_topology.push(UnkernelDiskTopologyEntry {
+                                device_id: ext.provider.device_id().to_owned(),
+                                guest_name: ext.guest_name.clone(),
+                                guest_path: ext.guest_path.clone(),
+                                capacity_bytes: virtual_size,
+                                readonly: ext.provider.readonly(),
+                                lifecycle_owned: false,
+                                fstype: ext.provider.fstype().map(str::to_owned),
+                                mount_flags: ext.mount_flags,
+                            });
+                        }
+                        disk_topology.sort_by(|a, b| a.guest_name.cmp(&b.guest_name));
+                    }
                     generation
                 } else {
                     1
@@ -1286,6 +1443,7 @@ impl UnkernelControlHandler {
                     bytes,
                     disks,
                     owned_volumes,
+                    disk_topology,
                     pause_generation,
                     available_mounts_synced: freeze.synced,
                 })
@@ -1312,7 +1470,7 @@ impl UnkernelControlHandler {
             };
         }
 
-        let freeze = self.freeze_guest(attempt, required)?;
+        let freeze = self.freeze_guest(attempt, required, disk_only)?;
         let result = capture(&freeze);
         let recovery_error = self.thaw_guest(&freeze).err();
         match (result, recovery_error) {
@@ -1343,7 +1501,12 @@ impl UnkernelControlHandler {
             )
     }
 
-    fn freeze_guest(&self, attempt: &str, required: bool) -> Result<GuestFreeze, String> {
+    fn freeze_guest(
+        &self,
+        attempt: &str,
+        required: bool,
+        disk_only: bool,
+    ) -> Result<GuestFreeze, String> {
         if attempt.is_empty()
             || attempt.len() > 128
             || !attempt.bytes().all(|byte| byte.is_ascii_graphic())
@@ -1351,6 +1514,15 @@ impl UnkernelControlHandler {
             return Err(
                 "freeze attempt id must be 1-128 printable ASCII bytes without spaces".into(),
             );
+        }
+        if required
+            && !disk_only
+            && self
+                .disk_authority
+                .as_ref()
+                .is_some_and(|auth| !auth.unavailable_disks.is_empty())
+        {
+            return Err("required guest flush cannot sync an unavailable external disk".into());
         }
         if required && self.has_unavailable_mount() {
             return Err("required guest flush cannot sync an unavailable external mount".into());
@@ -1377,6 +1549,16 @@ impl UnkernelControlHandler {
             for volume in &auth.owned_volumes {
                 if matches!(volume.source, UnkernelOwnedVolumeSource::Disk { .. }) {
                     selectors.push(format!("path:{}", volume.mount.guest));
+                }
+            }
+            // Disk-only capture excludes independent external disks; only flush them on full capture/pause.
+            if !disk_only {
+                for ext in &*auth
+                    .external_disks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
+                    selectors.push(format!("path:{}", ext.guest_path));
                 }
             }
         }
@@ -1771,6 +1953,9 @@ impl UnkernelControlHandler {
             format: "qcow2".into(),
             readonly: false,
             layers: next_layers,
+            unavailable: false,
+            size_bytes: None,
+            rebindable: true,
         };
 
         Self::publish_root(
@@ -1937,6 +2122,9 @@ impl UnkernelControlHandler {
                                 format: l.format.clone(),
                             })
                             .collect(),
+                        unavailable: false,
+                        size_bytes: None,
+                        rebindable: true,
                     };
                     Self::publish_disk(worker_sock, slot, &spec, true, || prepared.publish())
                         .map_err(|err| format!("rebind owned disk {}: {err}", volume.mount_id))?;
@@ -2054,6 +2242,7 @@ impl UnkernelControlHandler {
             bytes,
             disks,
             owned_volumes,
+            disk_topology,
             pause_generation,
             available_mounts_synced,
         } = match capture_result {
@@ -2098,7 +2287,7 @@ impl UnkernelControlHandler {
         let actual_memory_mib = self.actual_memory_mib_u32();
         let manifest = UnkernelCheckpointManifest {
             backend: AGENT_BACKEND_WASM.to_owned(),
-            version: if freeze_attempt.is_some() { 2 } else { 1 },
+            version: 1,
             workload_frozen: freeze_attempt.is_some(),
             freeze_attempt,
             checkpoint_id: request.branch_id.clone(),
@@ -2110,6 +2299,7 @@ impl UnkernelControlHandler {
             live_memory_mib: Some(live_memory_mib),
             actual_cpus: Some(actual_cpus),
             actual_memory_mib: Some(actual_memory_mib),
+            disks: disk_topology,
         };
         let manifest_bytes = match serde_json::to_vec_pretty(&manifest) {
             Ok(b) => b,
@@ -2399,6 +2589,9 @@ impl UnkernelControlHandler {
                     format: "qcow2".into(),
                     readonly: false,
                     layers: next_layers,
+                    unavailable: false,
+                    size_bytes: None,
+                    rebindable: true,
                 }
             };
 
@@ -2663,6 +2856,9 @@ impl UnkernelControlHandler {
                         format: layer.format,
                     })
                     .collect(),
+                unavailable: false,
+                size_bytes: None,
+                rebindable: true,
             };
             let pause_started = Instant::now();
             let was_paused = paused_guard.is_some();
@@ -3137,12 +3333,20 @@ fn windows_suspend_or_resume_process(pid: u32, suspend: bool) -> Result<(), Stri
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
 
+    use microsandbox_protocol::bootstrap::{
+        BootstrapDiskMount, BootstrapMountFlags, GuestBootstrap,
+    };
     use microsandbox_protocol::restore_transport::GuestFrozen;
+    use msb_krun::DiskImageFormat;
     use tokio::runtime::{Builder, Runtime};
+
+    use crate::checkpoint::RuntimeOwnedAdditionalDisk;
+    use crate::vm::DiskMountSpec;
 
     use super::*;
 
@@ -3180,7 +3384,7 @@ mod tests {
         assert!(handler.available_mount_tags().next().is_none());
         assert!(
             handler
-                .freeze_guest("required", true)
+                .freeze_guest("required", true, false)
                 .is_err_and(|err| err.contains("unavailable"))
         );
         for synced in [false, true] {
@@ -3347,9 +3551,15 @@ mod tests {
                 format: "raw".into(),
                 readonly: false,
                 layers: Vec::new(),
+                unavailable: false,
+                size_bytes: None,
+                rebindable: true,
             }]),
             owned_mounts: Vec::new(),
             owned_volumes: Vec::new(),
+            external_disks: Mutex::new(Vec::new()),
+            unmanaged_disks: Vec::new(),
+            unavailable_disks: Vec::new(),
             generation: AtomicU64::new(0),
         };
 
@@ -3735,6 +3945,9 @@ mod tests {
                         path: root_raw,
                         format: "raw".into(),
                     }],
+                    unavailable: false,
+                    size_bytes: None,
+                    rebindable: true,
                 },
                 UnkernelDiskSpec {
                     guest_name: "wdb".into(),
@@ -3745,6 +3958,9 @@ mod tests {
                         path: owned_disk_raw.clone(),
                         format: "raw".into(),
                     }],
+                    unavailable: false,
+                    size_bytes: None,
+                    rebindable: true,
                 },
             ]),
             owned_mounts: vec![("/data-disk".into(), "wdb".into())],
@@ -3766,6 +3982,9 @@ mod tests {
                     },
                 },
             ],
+            external_disks: Mutex::new(Vec::new()),
+            unmanaged_disks: Vec::new(),
+            unavailable_disks: Vec::new(),
             generation: AtomicU64::new(0),
         };
 
@@ -3906,7 +4125,7 @@ mod tests {
             None,
             false,
         );
-        assert!(refused.is_err_and(|err| err.contains("Upgrade agentd")));
+        assert!(refused.is_err_and(|err| err.contains("active-reference evidence")));
         assert!(!dir.path().join("old-memory").exists());
         assert!(!workload.gated());
 
@@ -4403,6 +4622,9 @@ mod tests {
             generation: AtomicU64::new(0),
             owned_volumes: Vec::new(),
             owned_mounts: Vec::new(),
+            external_disks: Mutex::new(Vec::new()),
+            unmanaged_disks: Vec::new(),
+            unavailable_disks: Vec::new(),
         };
 
         let handler = UnkernelControlHandler::new(
@@ -4650,5 +4872,446 @@ mod tests {
         drop(worker2);
         drop(handler);
         drop(worker);
+    }
+
+    #[test]
+    fn full_checkpoint_captures_managed_external_disk_and_refuses_unmanaged_or_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandboxes_dir = dir.path().join("sandboxes");
+        let source_dir = sandboxes_dir.join("src-ext");
+        let runtime_dir = source_dir.join("runtime");
+        let checkpoints_dir = source_dir.join("checkpoints");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::create_dir_all(&checkpoints_dir).unwrap();
+
+        let root_disk = source_dir.join("upper.ext4");
+        let ext_disk = source_dir.join("named_vol.ext4");
+        fs::write(&root_disk, vec![0xAAu8; 8192]).unwrap();
+        fs::write(&ext_disk, vec![0xBBu8; 16384]).unwrap();
+
+        let metadata = fs::metadata(&ext_disk).unwrap();
+        let identity = [metadata.dev().to_string(), metadata.ino().to_string()];
+        let mismatch = Arc::new(AtomicBool::new(true));
+        let worker_mismatch = mismatch.clone();
+        let worker_sock = dir.path().join("worker.sock");
+        let listener = UnixListener::bind(&worker_sock).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut decisions = Vec::new();
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                match req["op"].as_str().unwrap_or("") {
+                    "flush_disks" => {
+                        let _ = writeln!(
+                            writer,
+                            r#"{{"ok":true,"sizes":{{"wdb":8192,"wdc":16384}},"cpus":1,"memory_mib":256}}"#
+                        );
+                    }
+                    "hold_snapshot" => {
+                        let dest = PathBuf::from(req["path"].as_str().unwrap());
+                        fs::write(&dest, b"wasm-memory").unwrap();
+                        let opened = if worker_mismatch.load(Ordering::Acquire) {
+                            ["wrong".into(), "inode".into()]
+                        } else {
+                            identity.clone()
+                        };
+                        let reply = serde_json::json!({
+                            "ok": true, "bytes": 11, "held": true,
+                            "disk_sizes": {"wdb": 8192, "wdc": 16384},
+                            "disk_identities": {"wdc": opened},
+                        });
+                        let _ = writeln!(writer, "{reply}");
+                        decisions.push(std::thread::spawn(move || {
+                            let mut action = String::new();
+                            let _ = reader.read_line(&mut action);
+                            let _ = writeln!(writer, r#"{{"ok":true}}"#);
+                        }));
+                    }
+                    "stage_disk" => {
+                        let _ = writeln!(writer, r#"{{"ok":true,"held":true,"size":8192}}"#);
+                        decisions.push(std::thread::spawn(move || {
+                            let mut action = String::new();
+                            let _ = reader.read_line(&mut action);
+                            let _ = writeln!(writer, r#"{{"ok":true}}"#);
+                        }));
+                    }
+                    other => {
+                        let _ = writeln!(writer, r#"{{"ok":false,"error":"unexpected {other}"}}"#);
+                    }
+                }
+            }
+            for decision in decisions {
+                decision.join().unwrap();
+            }
+        });
+
+        let rt = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let workload = WorkloadControl::new();
+        let guest = Arc::clone(&workload);
+        let mut writes = guest.start();
+        let seen_selectors = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen_clone = Arc::clone(&seen_selectors);
+        rt.spawn(async move {
+            loop {
+                let changed = guest.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                guest.park(false);
+                tokio::select! {
+                    _ = changed => continue,
+                    write = writes.recv() => {
+                        let Some(write) = write else { break };
+                        let req = microsandbox_protocol::codec::decode_message_frame(&write.0).unwrap();
+                        let reply = match req.t {
+                            MessageType::WorkloadFreeze => {
+                                let freeze = req.payload::<WorkloadFreeze>().unwrap();
+                                seen_clone.lock().unwrap().push(freeze.external_mount_tags.clone());
+                                Message::with_payload(
+                                    MessageType::WorkloadFrozen,
+                                    req.id,
+                                    &GuestFrozen {
+                                        frozen: WorkloadFrozen {
+                                            external_mounts_synced: true,
+                                            attempt_id: freeze.attempt_id,
+                                            guest_bulk_bytes_target: 0,
+                                            input_credit: Default::default(),
+                                        },
+                                        frozen_resources: None,
+                                        active_host_shares: Some(ActiveHostShareRefs::default()),
+                                    },
+                                )
+                            }
+                            MessageType::WorkloadThaw => Message::with_payload(
+                                MessageType::WorkloadThawed,
+                                req.id,
+                                &WorkloadThawed {
+                                    attempt_id: req.payload::<WorkloadThaw>().unwrap().attempt_id,
+                                },
+                            ),
+                            _ => panic!("unexpected message"),
+                        };
+                        guest.reply(reply.unwrap()).unwrap();
+                    }
+                }
+            }
+        });
+
+        let ext_spec = DiskMountSpec {
+            id: "named_vol".into(),
+            host: ext_disk.clone(),
+            layers: Vec::new(),
+            guest: "/mnt/data".into(),
+            format: DiskImageFormat::Raw,
+            fstype: Some("ext4".into()),
+            readonly: false,
+            snapshot_owned: true,
+            lifecycle_owned: false,
+        };
+        let ext_bootstrap = GuestBootstrap {
+            disk_mounts: vec![BootstrapDiskMount {
+                id: "named_vol".into(),
+                guest_path: "/mnt/data".into(),
+                fstype: Some("ext4".into()),
+                flags: BootstrapMountFlags::default(),
+            }],
+            ..GuestBootstrap::default()
+        };
+        let opened = RuntimeOwnedAdditionalDisk::open_independent(
+            std::slice::from_ref(&ext_spec),
+            &ext_bootstrap,
+        )
+        .unwrap();
+        assert_eq!(opened.len(), 1);
+        let (_, provider) = opened.into_iter().next().unwrap();
+
+        let disk_auth = UnkernelDiskAuthority {
+            sandboxes_dir: sandboxes_dir.clone(),
+            source_name: "src-ext".into(),
+            runtime_dir: runtime_dir.clone(),
+            agent_sock: None,
+            launch_base: Some(root_disk.clone()),
+            tokio_handle: rt.handle().clone(),
+            root_guest_name: Some("wdb".into()),
+            disks: Mutex::new(vec![
+                UnkernelDiskSpec {
+                    guest_name: "wdb".into(),
+                    path: root_disk.clone(),
+                    format: "raw".into(),
+                    readonly: false,
+                    layers: vec![UnkernelDiskLayerSpec {
+                        path: root_disk.clone(),
+                        format: "raw".into(),
+                    }],
+                    unavailable: false,
+                    size_bytes: None,
+                    rebindable: true,
+                },
+                UnkernelDiskSpec {
+                    guest_name: "wdc".into(),
+                    path: ext_disk.clone(),
+                    format: "raw".into(),
+                    readonly: false,
+                    layers: vec![UnkernelDiskLayerSpec {
+                        path: ext_disk,
+                        format: "raw".into(),
+                    }],
+                    unavailable: false,
+                    size_bytes: None,
+                    rebindable: false,
+                },
+            ]),
+            owned_mounts: Vec::new(),
+            owned_volumes: Vec::new(),
+            external_disks: Mutex::new(vec![UnkernelExternalDisk {
+                guest_name: "wdc".into(),
+                guest_path: "/mnt/data".into(),
+                mount_flags: BootstrapMountFlags::default(),
+                provider,
+            }]),
+            unmanaged_disks: Vec::new(),
+            unavailable_disks: Vec::new(),
+            generation: AtomicU64::new(0),
+        };
+
+        let handler = UnkernelControlHandler::new(
+            1,
+            2,
+            256,
+            512,
+            Arc::new(AtomicU64::new(256 << 20)),
+            "boot-ext-1".into(),
+            checkpoints_dir.clone(),
+            Some(worker_sock.clone()),
+            Arc::new(AtomicU32::new(std::process::id())),
+            None,
+            Some(disk_auth),
+            Some(Arc::clone(&workload)),
+            Vec::new(),
+            #[cfg(feature = "net")]
+            None,
+        );
+
+        let capture = |id: &str| {
+            handler
+                .handle(
+                    ControlOperation::CheckpointCreate(CheckpointCreate {
+                        intent: CheckpointCaptureIntent::FullSnapshot,
+                        retain_configuration: None,
+                        retain_configuration_block_capacity: None,
+                        retain_configuration_exec_limits: None,
+                        retain_configuration_freeze_resources: None,
+                        retain_configuration_storage: None,
+                        guest_flush: Some(microsandbox_types::GuestFlush::Required),
+                        record_integrity: true,
+                        checkpoint_id: id.into(),
+                    }),
+                    1,
+                )
+                .framed
+        };
+
+        // Equal capacities cannot authorize copying a different file from the worker's.
+        assert!(
+            matches!(capture("wrong-inode"), Reply::Error(err) if err.message.contains("identity"))
+        );
+        assert!(!checkpoints_dir.join("wrong-inode").exists());
+        mismatch.store(false, Ordering::Release);
+
+        // Full capture preserves integrity, topology and required writeback.
+        match capture("ext-full-cp") {
+            Reply::Checkpoint(res) => {
+                let cp = res.checkpoint.expect("checkpoint state");
+                let manifest: CheckpointManifest =
+                    serde_json::from_slice(&fs::read(cp.path.join("checkpoint.json")).unwrap())
+                        .unwrap();
+                let store = LocalObjectStore::open(&cp.path).unwrap();
+                let disk_manifests: Vec<DiskGenerationManifest> = manifest
+                    .disks
+                    .iter()
+                    .map(|id| {
+                        serde_json::from_slice(&fs::read(store.object_path(id)).unwrap()).unwrap()
+                    })
+                    .collect();
+                let ext_entry = disk_manifests
+                    .iter()
+                    .find(|d| d.device_id == "named_vol")
+                    .expect("external disk manifest entry");
+                assert_eq!(ext_entry.layers[0].virtual_size, 16384);
+                assert!(
+                    ext_entry
+                        .layers
+                        .iter()
+                        .all(|layer| layer.integrity_root.is_some())
+                );
+                assert!(manifest.resources.iter().any(|r| {
+                    r.id == "block:named_vol"
+                        && r.binding.get("managed_disk").map(String::as_str) == Some("true")
+                        && r.binding.get("guest_path").map(String::as_str) == Some("/mnt/data")
+                        && !r.binding.contains_key("lifecycle_owned")
+                }));
+                let exec: UnkernelCheckpointManifest = serde_json::from_slice(
+                    &fs::read(store.object_path(&manifest.execution_state)).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(exec.version, 1);
+                assert_eq!(exec.disks.len(), 1);
+                assert_eq!(exec.disks[0].device_id, "named_vol");
+                assert_eq!(exec.disks[0].guest_name, "wdc");
+                assert_eq!(exec.disks[0].capacity_bytes, 16384);
+                assert!(!exec.disks[0].lifecycle_owned);
+            }
+            Reply::Error(err) => panic!("expected full checkpoint reply, got error: {err:?}"),
+            _ => panic!("expected full checkpoint reply"),
+        }
+        assert!(
+            seen_selectors
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains(&"path:/mnt/data".to_string())
+        );
+
+        // 2. Disk-only checkpoint excludes the independent external disk and does not flush it.
+        match handler
+            .handle(
+                ControlOperation::DiskCheckpointCreate(DiskCheckpointCreate {
+                    retain_configuration: None,
+                    retain_configuration_block_capacity: None,
+                    retain_configuration_exec_limits: None,
+                    retain_configuration_freeze_resources: None,
+                    retain_configuration_storage: None,
+                    guest_flush: Some(microsandbox_types::GuestFlush::Required),
+                    checkpoint_id: "ext-disk-cp".into(),
+                }),
+                2,
+            )
+            .framed
+        {
+            Reply::DiskCheckpoint(state) => {
+                let dm: DiskGenerationManifest = serde_json::from_slice(
+                    &fs::read(state.path.join("disk-generation.json")).unwrap(),
+                )
+                .unwrap();
+                assert_ne!(dm.device_id, "named_vol");
+            }
+            Reply::Error(err) => panic!("expected disk-only checkpoint reply, got error: {err:?}"),
+            _ => panic!("expected disk-only checkpoint reply"),
+        }
+        assert!(
+            !seen_selectors
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .contains(&"path:/mnt/data".to_string()),
+            "disk-only required flush must not include independent external disks"
+        );
+
+        // 3. Unmanaged (--mount-disk) and unavailable restored disks refuse full capture before freeze.
+        for (unmanaged, unavailable, expected) in [
+            (
+                vec!["raw_img".into()],
+                Vec::new(),
+                "do not have immutable snapshot providers",
+            ),
+            (Vec::new(), vec!["/mnt/missing".into()], "lack host backing"),
+        ] {
+            let blocked_auth = UnkernelDiskAuthority {
+                sandboxes_dir: sandboxes_dir.clone(),
+                source_name: "src-ext".into(),
+                runtime_dir: runtime_dir.clone(),
+                agent_sock: None,
+                launch_base: Some(root_disk.clone()),
+                tokio_handle: rt.handle().clone(),
+                root_guest_name: Some("wdb".into()),
+                disks: Mutex::new(vec![UnkernelDiskSpec {
+                    guest_name: "wdb".into(),
+                    path: root_disk.clone(),
+                    format: "raw".into(),
+                    readonly: false,
+                    layers: vec![UnkernelDiskLayerSpec {
+                        path: root_disk.clone(),
+                        format: "raw".into(),
+                    }],
+                    unavailable: false,
+                    size_bytes: None,
+                    rebindable: true,
+                }]),
+                owned_mounts: Vec::new(),
+                owned_volumes: Vec::new(),
+                external_disks: Mutex::new(Vec::new()),
+                unmanaged_disks: unmanaged,
+                unavailable_disks: unavailable,
+                generation: AtomicU64::new(0),
+            };
+            let blocked = UnkernelControlHandler::new(
+                1,
+                2,
+                256,
+                512,
+                Arc::new(AtomicU64::new(256 << 20)),
+                "boot-blocked".into(),
+                checkpoints_dir.clone(),
+                Some(worker_sock.clone()),
+                Arc::new(AtomicU32::new(std::process::id())),
+                None,
+                Some(blocked_auth),
+                Some(Arc::clone(&workload)),
+                Vec::new(),
+                #[cfg(feature = "net")]
+                None,
+            );
+            if expected == "lack host backing" {
+                assert!(
+                    blocked
+                        .freeze_guest("required-pause", true, false)
+                        .is_err_and(|err| err.contains("unavailable external disk"))
+                );
+            }
+            let freezes_before = seen_selectors.lock().unwrap().len();
+            match blocked
+                .handle(
+                    ControlOperation::CheckpointCreate(CheckpointCreate {
+                        intent: CheckpointCaptureIntent::FullSnapshot,
+                        retain_configuration: None,
+                        retain_configuration_block_capacity: None,
+                        retain_configuration_exec_limits: None,
+                        retain_configuration_freeze_resources: None,
+                        retain_configuration_storage: None,
+                        guest_flush: None,
+                        record_integrity: false,
+                        checkpoint_id: "blocked-cp".into(),
+                    }),
+                    3,
+                )
+                .framed
+            {
+                Reply::Error(err) => assert!(
+                    err.message.contains(expected),
+                    "expected `{expected}`, got `{}`",
+                    err.message
+                ),
+                _ => panic!("expected refusal"),
+            }
+            assert_eq!(
+                seen_selectors.lock().unwrap().len(),
+                freezes_before,
+                "ineligible disk must fail before freezing guest"
+            );
+        }
+
+        drop(handler);
+        drop(UnixStream::connect(&worker_sock).unwrap());
+        worker.join().unwrap();
     }
 }

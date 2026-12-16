@@ -57,7 +57,11 @@ async function main() {
   console.log(`      initrd built: ${(initrd.length / (1024 * 1024)).toFixed(2)} MiB`);
 
   console.log("[2/5] Fetching/opening Alpine aarch64 EROFS image");
-  const distroPath = await fetchDistro("alpine");
+  const distroPath = await fetchDistro("alpine", {
+    releaseUrl:
+      process.env.UNKERNEL_RELEASE_URL ||
+      "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c/",
+  });
   const distroDisk = await openDistroDisk(distroPath);
 
   console.log("[3/5] Booting unkernel with agentd as PID 1 (backend=unkernel)");

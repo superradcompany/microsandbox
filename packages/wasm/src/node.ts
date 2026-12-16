@@ -329,6 +329,11 @@ export class NodeFdStorage implements RandomAccessStorage {
     this.length = fs.fstatSync(this.fd).size;
   }
 
+  /** Inspect the open backing file without resolving its path again. */
+  stat(): fs.BigIntStats {
+    return fs.fstatSync(this.fd, { bigint: true });
+  }
+
   get size(): number {
     return this.length;
   }
