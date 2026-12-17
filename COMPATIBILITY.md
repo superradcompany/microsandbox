@@ -665,6 +665,8 @@ Adding `passthrough_hosts` to the public Rust `SecretsConfig` and `CloudSecretsC
 
 The populated global-passthrough fixture is hand-extended from captured v0.6.18 configurations, with inherited, blocking-override, and per-entry passthrough policies. It exercises persistence and cloud round trips, runtime projection, and downgrade without claiming another released-runtime capture.
 
+The SDK creation options for sandbox-wide placeholder passthrough populate the existing `SecretsConfig.passthrough_hosts` field. Grouped secret defaults also use the existing `violation_action` field. Local launches and Cloud requests use their existing encodings and preserve per-secret overrides. The Go native creation JSON adds an optional `allow_secret_placeholders_for` list. Older Go callers omit it, and new callers that supply hosts check the native capability before dispatch or opening a creation progress handle. The Go action uses the existing `network.secret_violation_action` field, including with older native libraries.
+
 The shared cloud decoder accepts both previous and current secret field names. Cloud must adopt the updated types/runtime to support both deployed contracts; changing the SDK alone is insufficient. The cloud contract retains optional global `passthrough_hosts` through serialization and domain conversion, so later secret additions inherit the default. Per-secret blocking overrides still take precedence.
 
 ## Compatibility code organization

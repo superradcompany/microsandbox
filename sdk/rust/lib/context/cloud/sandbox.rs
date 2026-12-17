@@ -2821,9 +2821,10 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[tokio::test]
-    async fn cloud_create_request_accepts_tls_enabled_by_secret_helper() {
+    async fn cloud_create_request_preserves_secret_passthrough_defaults() {
         let config = SandboxBuilder::new("agent-1")
             .image("python:3.12")
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"))
             .secret_env("API_KEY", "secret", "api.example.com")
             .build()
             .await
@@ -2831,14 +2832,12 @@ mod tests {
 
         let req = CloudCreateBody::try_from(config).unwrap();
 
+        let secrets = req.spec.sandbox_spec().network.secrets.as_ref().unwrap();
+        assert_eq!(secrets.entries.len(), 1);
+        let hosts = serde_json::to_value(&secrets.passthrough_hosts).unwrap();
         assert_eq!(
-            req.spec
-                .sandbox_spec()
-                .network
-                .secrets
-                .as_ref()
-                .map(|secrets| secrets.entries.len()),
-            Some(1),
+            hosts,
+            serde_json::json!([{ "type": "exact", "value": "api.anthropic.com" }])
         );
     }
 

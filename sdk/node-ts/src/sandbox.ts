@@ -392,6 +392,9 @@ export class Sandbox implements AsyncDisposable {
 
   /** @internal Wrap native terminals without changing the builder's destination. */
   static fromNativeBuilder(name: string, nb: InstanceType<typeof napi.SandboxBuilder>): SandboxBuilder {
+    if (typeof nb.secrets !== "function") {
+      nb.secrets = () => { throw new UnsupportedError("sandbox-wide secret defaults require an updated native SDK"); };
+    }
     const origCreate = nb.create.bind(nb);
     const origConnectOrCreate = nb.connectOrCreate.bind(nb);
     const origCreateWithPP = nb.createWithPullProgress.bind(nb);

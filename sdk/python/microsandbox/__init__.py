@@ -250,6 +250,7 @@ from microsandbox.types import (
     ScopedVerifyUpstream,
     Secret,
     SecretChangeKind,
+    SecretDefaults,
     SecretEntry,
     SecretModifySpec,
     SecretPlannedChange,
@@ -439,6 +440,7 @@ __all__ = [
     "TokenBucket",
     # Secrets & TLS
     "Secret",
+    "SecretDefaults",
     "SecretEntry",
     "SecretSubstitution",
     "ScopedUpstreamCACert",

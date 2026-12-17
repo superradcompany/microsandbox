@@ -1082,6 +1082,48 @@ describe("Published TCP configuration", () => {
   });
 });
 
+describe("SandboxBuilder secret defaults", () => {
+  it("keeps sandbox-wide passthrough separate from individual secrets", async () => {
+    const config = await Sandbox.builder("secret-defaults")
+      .image("alpine")
+      .secrets(s => s.allowPlaceholdersFor("api.anthropic.com"))
+      .secret(s => s.env("API_TOKEN").value("test-token").allow("api.example.com"))
+      .secrets(s => s.allowPlaceholdersFor("*.models.example"))
+      .build();
+
+    expect(config.network).toMatchObject({
+      secrets: {
+        passthroughHosts: [{ exact: "api.anthropic.com" }, { wildcard: "*.models.example" }],
+        secrets: [{ envVar: "API_TOKEN", allowedHosts: [{ exact: "api.example.com" }] }],
+      },
+    });
+  });
+
+  it("keeps the existing defaults if a later callback throws", async () => {
+    const builder = Sandbox.builder("secret-defaults-error").image("alpine")
+      .secrets(s => s.allowPlaceholdersFor("api.anthropic.com"));
+    expect(() => builder.secrets(s => {
+      s.allowPlaceholdersFor("discard.example");
+      throw new Error("callback failed");
+    })).toThrow("callback failed");
+    const config = await builder.build();
+    expect(config.network).toHaveProperty("secrets.passthroughHosts", [{ exact: "api.anthropic.com" }]);
+  });
+
+  it("applies the two blocking action setters in call order", async () => {
+    const builder = () => Sandbox.builder("secret-default-action").image("alpine")
+      .network(n => n.secretViolationAction("block"))
+      .secrets(s => s.allowPlaceholdersFor("api.anthropic.com").violationAction("block-and-terminate"));
+
+    const config = await builder().build();
+    expect(config.network).toHaveProperty("secrets.violationAction", "block-and-terminate");
+
+    const updated = await builder().network(n => n.secretViolationAction("block-and-log")).build();
+    expect(updated.network).toHaveProperty("secrets.violationAction", "block-and-log");
+    expect(updated.network).toHaveProperty("secrets.passthroughHosts", [{ exact: "api.anthropic.com" }]);
+  });
+});
+
 describe("NetworkBuilder HTTP denial messages", () => {
   it("defaults to JSON and preserves explicit opt-outs across callbacks", () => {
     expect(new NetworkBuilder().build().http.denyResponse).toBe(true);

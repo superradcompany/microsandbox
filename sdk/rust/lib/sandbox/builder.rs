@@ -11,7 +11,7 @@ use std::time::Duration;
 #[cfg(feature = "local")]
 use microsandbox_image::{PullProgressSender, snapshot::SnapshotRootDisk};
 #[cfg(feature = "net")]
-use microsandbox_network::builder::{NetworkBuilder, SecretBuilder};
+use microsandbox_network::builder::{NetworkBuilder, SecretBuilder, SecretsBuilder};
 #[cfg(feature = "net")]
 use microsandbox_network::policy::Rule;
 #[cfg(feature = "net")]
@@ -1307,6 +1307,18 @@ impl SandboxBuilder {
                 self
             }
         }
+    }
+
+    /// Configure sandbox-wide secret defaults.
+    ///
+    /// ```ignore
+    /// .secrets(|s| s
+    ///     .allow_placeholders_for("api.anthropic.com")
+    ///     .violation_action(SecretViolationAction::BlockAndLog))
+    /// ```
+    #[cfg(feature = "net")]
+    pub fn secrets(self, f: impl FnOnce(SecretsBuilder) -> SecretsBuilder) -> Self {
+        self.network(|network| network.secrets(f))
     }
 
     /// Add a materialized secret entry.
@@ -3775,6 +3787,63 @@ mod tests {
             let dns = restored.local_network_config().unwrap().dns;
             assert_eq!(dns.rebind_protection, expected);
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secrets_builder_retains_global_passthrough_and_per_secret_policy() {
+        let builder = SandboxBuilder::new("secrets")
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"))
+            .secret(|s| {
+                s.env("GITHUB_TOKEN")
+                    .value("test-token")
+                    .allow("api.github.com")
+                    .allow_placeholder_for("logs.example")
+            })
+            .secrets(|s| s.passthrough_hosts(["*.models.example"]));
+
+        assert!(builder.build_error.is_none());
+        let network = builder.local_network_config().unwrap();
+        assert!(network.tls.enabled);
+        assert_eq!(
+            network.secrets.passthrough_hosts,
+            Some(vec![
+                HostPattern::Exact("api.anthropic.com".into()),
+                HostPattern::Wildcard("*.models.example".into()),
+            ])
+        );
+        assert_eq!(network.secrets.violation_action, Default::default());
+        let secret = &network.secrets.secrets[0];
+        assert_eq!(
+            secret.allowed_hosts,
+            [HostPattern::Exact("api.github.com".into())]
+        );
+        assert_eq!(
+            secret.passthrough_hosts,
+            [HostPattern::Exact("logs.example".into())]
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secrets_builder_and_existing_violation_setters_apply_in_order() {
+        use microsandbox_types::SecretViolationAction::{Block, BlockAndLog, BlockAndTerminate};
+
+        let builder = SandboxBuilder::new("secrets")
+            .secret_violation_action(Block)
+            .secrets(|s| s.violation_action(BlockAndTerminate))
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"));
+
+        let network = builder.local_network_config().unwrap();
+        assert_eq!(network.secrets.violation_action, BlockAndTerminate);
+
+        let builder = builder.network(|n| n.secret_violation_action(BlockAndLog));
+        let network = builder.local_network_config().unwrap();
+        assert_eq!(network.secrets.violation_action, BlockAndLog);
+        assert_eq!(
+            network.secrets.passthrough_hosts,
+            Some(vec![HostPattern::Exact("api.anthropic.com".into())]),
+        );
     }
 
     #[cfg(feature = "net")]
