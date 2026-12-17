@@ -2962,15 +2962,6 @@ fn apply_network_opts(
 
 // --- Parsing helpers ---
 
-/// Parse `n` and multiply by `unit` seconds, rejecting overflow instead of
-/// wrapping (release) or panicking (debug).
-fn scale_secs(s: &str, n: &str, unit: u64) -> anyhow::Result<u64> {
-    n.trim()
-        .parse::<u64>()?
-        .checked_mul(unit)
-        .ok_or_else(|| anyhow::anyhow!("duration {s:?} is too large"))
-}
-
 /// Parse a duration string (e.g., "30s", "5m", "1h") into seconds.
 pub fn parse_duration_secs(s: &str) -> anyhow::Result<u64> {
     let s = s.trim();
@@ -3001,6 +2992,15 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
     } else {
         Ok(std::time::Duration::from_secs(s.parse::<u64>()?))
     }
+}
+
+/// Parse `n` and multiply by `unit` seconds, rejecting overflow instead of
+/// wrapping (release) or panicking (debug).
+fn scale_secs(s: &str, n: &str, unit: u64) -> anyhow::Result<u64> {
+    n.trim()
+        .parse::<u64>()?
+        .checked_mul(unit)
+        .ok_or_else(|| anyhow::anyhow!("duration {s:?} is too large"))
 }
 
 /// Parsed values of one direction's `--net-{egress,ingress}-*` rate limit flags.
