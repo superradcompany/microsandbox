@@ -633,8 +633,9 @@ the sandbox catalog. The journal stays outside the guest export and survives
 sandbox deletion. The runtime reserves queue space for the first terminating
 violation and waits for its journal write and sync before requesting teardown.
 If a write fails, the runtime reports it and enforcement continues. When the
-queue fills, other events fall back to the runtime log. Ordinary shutdown
-allows a bounded drain of the remaining journal queue.
+queue fills, other events fall back to the runtime log. Once VM exit is
+underway, the exit observer bounds the drain of all queued events, including
+when an independent shutdown races a pending violation.
 
 The host journal applies `events.max_age` and `events.max_bytes` after layering
 local and managed configuration. The launcher passes the resolved values in

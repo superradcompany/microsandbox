@@ -1114,11 +1114,6 @@ fn run(
             use sea_orm::QueryFilter;
             use sea_orm::sea_query::Expr;
 
-            #[cfg(all(unix, feature = "net"))]
-            if let Some(recording) = &exit_policy_recording {
-                rt_handle.block_on(recording.finish());
-            }
-
             let reason_tag = exit_reason_for_observer.load(std::sync::atomic::Ordering::SeqCst);
             let panicked = observed_exit
                 .get()
@@ -1129,6 +1124,11 @@ fn run(
             let reason = termination_reason(reason_tag, exit_code, panicked);
 
             rt_handle.block_on(async {
+                #[cfg(all(unix, feature = "net"))]
+                if let Some(recording) = &exit_policy_recording {
+                    recording.finish().await;
+                }
+
                 let now = chrono::Utc::now().naive_utc();
 
                 // Preserve catalog provenance before terminal_sandbox_update clears it. This

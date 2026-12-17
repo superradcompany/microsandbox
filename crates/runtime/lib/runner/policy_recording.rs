@@ -209,17 +209,15 @@ impl PolicyRecording {
         });
     }
 
-    /// Stop accepting journal work and wait for queued writes before teardown.
+    /// Give the journal time to drain once the VM has already begun exiting.
     pub(super) async fn finish(&self) {
         {
             let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.sender.take();
             queue.termination_slot.take();
         }
-        self.wait_for_terminating_write().await;
-
-        // Ordinary events get a bounded drain. A stalled writer must not delay
-        // unrelated shutdowns.
+        // Policy-triggered termination waits for its event before requesting
+        // exit. An independent shutdown can get here during that wait.
         let mut worker = self.worker.clone();
         let done = async { while worker.changed().await.is_ok() {} };
         if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, done)
@@ -349,6 +347,20 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // An independent exit can finish its drain window while the policy
+        // termination request is still waiting on the journal.
+        tokio::time::timeout(
+            SHUTDOWN_DRAIN_TIMEOUT + Duration::from_secs(2),
+            recording.finish(),
+        )
+        .await
+        .expect("the exit observer must not wait indefinitely for the terminating write");
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
         drop(lock);
         tokio::time::timeout(Duration::from_secs(5), stopped)
             .await
