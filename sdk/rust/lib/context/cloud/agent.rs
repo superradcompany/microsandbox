@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use microsandbox_types::CloudErrorBody;
+use tokio::net::TcpStream;
 use tokio_tungstenite::{
-    connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
         Error as WsError,
         client::IntoClientRequest,
+        handshake::client::{Request as WsRequest, Response as WsResponse},
         http::{
             HeaderValue as WsHeaderValue,
             header::{AUTHORIZATION as WS_AUTHORIZATION, USER_AGENT as WS_USER_AGENT},
@@ -175,17 +177,9 @@ impl Context for RemoteContext {
 /// Open the cloud agent WebSocket with `TCP_NODELAY` (`disable_nagle = true`) so
 /// small CBOR handshake, exec, and filesystem frames do not stall on Nagle + delayed ACK.
 async fn connect_cloud_agent_ws(
-    request: tokio_tungstenite::tungstenite::handshake::client::Request,
-    connector: tokio_tungstenite::Connector,
-) -> Result<
-    (
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        tokio_tungstenite::tungstenite::handshake::client::Response,
-    ),
-    WsError,
-> {
+    request: WsRequest,
+    connector: Connector,
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, WsResponse), WsError> {
     connect_async_tls_with_config(request, None, true, Some(connector)).await
 }
 
@@ -214,9 +208,11 @@ fn cloud_agent_ws_error(sandbox_id: &str, error: WsError) -> MicrosandboxError {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
     use super::*;
     use tokio::net::TcpListener;
-    use tokio_tungstenite::{MaybeTlsStream, accept_async};
+    use tokio_tungstenite::accept_async;
 
     #[tokio::test]
     async fn cloud_agent_ws_disables_nagle() {
@@ -225,7 +221,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let _ws = accept_async(tcp).await.unwrap();
-            std::future::pending::<()>().await;
+            pending::<()>().await;
         });
 
         let request = format!("ws://{addr}/v1/sandboxes/sb-1/agent")
