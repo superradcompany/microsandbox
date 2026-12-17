@@ -3,7 +3,7 @@ title: "Networking"
 description: "Control which addresses the guest can reach in Flutter Web."
 ---
 
-The [browser networking settings](/web/sdk/typescript/networking) determine which connections can leave the tab. A policy can restrict those connections.
+Browser sandboxes start **offline by default** for guest sockets. A Dart `NetworkPolicy` restricts outbound traffic once the browser host has connected the guest through a Wisp relay. A policy alone cannot grant network access to an offline tab. See [Wisp networking](/web/networking) and the [Browser Networking reference](/web/sdk/typescript/networking) for setting up the browser-side relay.
 
 ## Disable networking
 

@@ -112,6 +112,38 @@ sb = Microsandbox::Sandbox.create(
 # the restricted security-profile option shown in the other tabs.
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .user("1000:1000")
+    .security(.restricted)
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .user("1000:1000")
+    .security(SecurityProfile.RESTRICTED)
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('python')
+      .user('1000:1000')
+      .security('restricted')
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create python --name worker --user 1000:1000 --security restricted
 ```

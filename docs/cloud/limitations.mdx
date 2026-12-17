@@ -1,17 +1,32 @@
 ---
 title: "Plan and resource limits"
 sidebarTitle: "Resource limits"
-description: "Choose the storage, access, and monitoring options for a workload."
+description: "Supported options, rejected local settings, and storage, networking, and observability limits on Cloud."
 ---
 
-## Storage
+## Storage and snapshots
 
-Use a [temporary sandbox](/cloud/quickstart) for a single job. To keep a sandbox after it stops, choose a [plan with persistent storage](/cloud/pricing). Stop it before [saving a disk snapshot](/cloud/snapshots). Create [named volumes](/cloud/sandboxes/volumes) before mounting them. Quotas use whole GiB.
+Use a [temporary sandbox](/cloud/quickstart) for a single job. To keep a sandbox after it stops, choose a [plan with persistent storage](/cloud/pricing). Stop a sandbox before [saving a disk snapshot](/cloud/sandboxes/lifecycle). Create [named volumes](/cloud/sandboxes/volumes) before mounting them; quotas use whole GiB.
+
+Cloud snapshots are **disk-only**. Full memory checkpoints, live forks, local archive restore flags, and local resource-inheritance overrides are not supported on Cloud.
 
 ## Changing a running sandbox
 
-Choose memory, CPUs and mounts when you create the sandbox. To change them, start a replacement. You can rotate a secret’s value, update allowed hosts, or remove a secret while the sandbox runs. Schedule other [secret changes](/cloud/sandboxes/secrets) for the next start.
+Choose memory, CPUs, and mounts when you create the sandbox. To change them, start a replacement. You can rotate a secret’s value, update allowed hosts, or remove a secret while the sandbox runs. Schedule other [secret changes](/cloud/sandboxes/secrets) for the next start.
 
-## Access and logs
+## Access, logs, and metrics
 
-Use a [Service](/cloud/sandboxes/services) for a public HTTPS address. For an interactive shell use [SSH](/cloud/sandboxes/ssh). Save a copy of the [live output](/cloud/monitoring) in your own logging system when you need to read it later.
+- Use a [Service](/cloud/sandboxes/services) for a public HTTPS address, or [SSH](/cloud/sandboxes/ssh) for an interactive shell.
+- **Logs:** Live log following is supported (with restrictions on tail and time-range options). Bounded historical log reads return an unsupported-operation error. Retain a copy of the [live stream](/cloud/monitoring) in your own logging system when you need history after a stop.
+- **Metrics:** SDK `metrics()` and `metrics_stream()` return local-only errors on Cloud. Use the Cloud dashboard or REST API for hosted metrics.
+
+## Settings rejected by Cloud
+
+Because Cloud manages the underlying hypervisor and network perimeter, local host controls are rejected during validation:
+
+| Category | Unsupported on Cloud |
+| --- | --- |
+| **Runtime & compute** | Local runtime selection (`--wasm` / `--vm`), nested virtualization, local CPU/memory ceilings, and host CPU affinity |
+| **Images & storage** | Custom registry CA bundles, local image caches, inline named-volume creation, sandbox-owned local storage, non-managed root disks, and host bind mounts |
+| **Networking** | Direct host port mappings, custom DNS resolvers, host CA trust, network rate limiting, custom NAT64 prefixes, outbound proxies, HTTP deny responses, inbound TCP tuning, and vsock |
+| **Secrets & telemetry** | Store-backed secret sources and local metrics sampling overrides |

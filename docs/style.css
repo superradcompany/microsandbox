@@ -216,16 +216,22 @@ h2 + .msb-member-group { margin-top: 1.5rem; }
 .msb-backref a { font-family: var(--font-mono, monospace); font-size: 12.5px; text-decoration: none; }
 
 /* ----------------------------------------------------------------------------
- * Tables: prose cells wrap, capped at a readable width, while code spans stay
- * on one line so tokens like Vec<(String, String)> never break mid-token. The
- * element directly wrapping each table is still a scroll boundary, so a table
- * that is genuinely wider than the prose column (several code-heavy columns)
- * scrolls instead of being crammed.
+ * Tables: allow horizontal scroll when tables have wider reference content so
+ * description columns stay readable instead of cramping vertically. Code spans
+ * stay on one line so tokens never break mid-token.
  * -------------------------------------------------------------------------- */
+[aria-label="Scrollable table"] {
+  overflow-x: auto;
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
+}
 :has(> table) { overflow-x: auto; max-width: 100%; }
 table { table-layout: auto; }
 table th, table td { vertical-align: top; }
-table td { max-width: 48ch; }
+table th { white-space: nowrap; }
+[aria-label="Scrollable table"] table td { min-width: 9rem; max-width: 56ch; }
+[aria-label="Scrollable table"] table td:first-child { min-width: 8rem; }
+[aria-label="Scrollable table"] table tr:has(> td:nth-child(3)) > td:last-child { min-width: 24rem; }
 table th code, table td code { white-space: nowrap; }
 
 /* ----------------------------------------------------------------------------
@@ -712,20 +718,16 @@ span:has(> .msb-pill) {
   display: none;
 }
 
-/* Persistent Desktop Native VM | Wasm VM runtime switch above the page title. */
-#header .eyebrow[data-msb-redundant-eyebrow] {
-  display: none;
-}
+/* Persistent Desktop Native VM | Wasm VM runtime switch at the top of the left sidebar. */
 #msb-desktop-switch {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 1rem;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0 0 1.25rem 0;
 }
 #msb-desktop-switch .msb-runtime-pills {
-  display: inline-flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.2rem;
   padding: 0.2rem;
   border-radius: 0.6rem;
@@ -735,12 +737,14 @@ span:has(> .msb-pill) {
 #msb-desktop-switch .msb-runtime-pills a {
   display: inline-flex;
   align-items: center;
-  gap: 0.42rem;
-  padding: 0.32rem 0.72rem;
+  justify-content: center;
+  gap: 0.38rem;
+  padding: 0.34rem 0.5rem;
   border-radius: 0.44rem;
-  font-size: 0.82rem;
+  font-size: 0.78rem;
   font-weight: 500;
   line-height: 1.3;
+  white-space: nowrap;
   color: #5c5968;
   text-decoration: none;
   border: 1px solid transparent;
@@ -769,13 +773,15 @@ span:has(> .msb-pill) {
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
 }
 #msb-desktop-switch .msb-runtime-pills img {
-  width: 0.95rem;
-  height: 0.95rem;
+  width: 0.9rem;
+  height: 0.9rem;
   margin: 0;
   image-rendering: pixelated;
+  flex-shrink: 0;
 }
 #msb-desktop-switch .msb-runtime-note {
-  font-size: 0.78rem;
+  font-size: 0.74rem;
+  padding-left: 0.25rem;
   color: #716d7e;
 }
 .dark #msb-desktop-switch .msb-runtime-note {
@@ -819,6 +825,55 @@ span:has(> .msb-pill) {
   border: solid currentColor;
   border-width: 0 0 2px 2px;
   transform: translateY(-2px) rotate(-45deg);
+}
+
+/* Capabilities matrix: centered icon cells with tooltip affordances and zero overflow. */
+.msb-cap-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.4rem;
+  margin: 0.25rem 0 1.25rem;
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+.msb-cap-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.msb-cap-table table {
+  width: 100%;
+  table-layout: fixed;
+}
+.msb-cap-table th:first-child,
+.msb-cap-table td:first-child {
+  width: 30%;
+  min-width: 0;
+  max-width: none;
+}
+.msb-cap-table th:not(:first-child),
+.msb-cap-table td:not(:first-child) {
+  width: 14%;
+  min-width: 0;
+  max-width: none;
+  text-align: center;
+  white-space: nowrap;
+}
+.msb-cap-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.2rem;
+  border-radius: 9999px;
+  cursor: help;
+}
+.msb-cap-icon:focus-visible {
+  outline: 2px solid var(--msb-code-header-text);
+  outline-offset: 2px;
+}
+span:has(> .msb-cap-icon) {
+  text-decoration: none !important;
+  border-bottom: 0 !important;
 }
 
 /* Separate platform docs from Examples, Changelog, Enterprise and Playground. */

@@ -1,13 +1,13 @@
 ---
 title: Microsandbox SDKs
 sidebarTitle: Overview
-"og:title": Microsandbox SDKs for TypeScript, Rust, Python, Go, and Ruby
-description: Install a microsandbox SDK, create your first microVM sandbox, and find API references for TypeScript, Rust, Python, Go, and Ruby.
-keywords: ["microsandbox SDK", "Python SDK", "TypeScript SDK", "Rust SDK", "Go SDK"]
+"og:title": Microsandbox SDKs for TypeScript, Rust, Python, Go, Ruby, Swift, Kotlin, and Dart
+description: Install a microsandbox SDK, create your first microVM sandbox, and find API references for TypeScript, Rust, Python, Go, Ruby, Swift, Kotlin, and Dart.
+keywords: ["microsandbox SDK", "Python SDK", "TypeScript SDK", "Rust SDK", "Go SDK", "Ruby SDK", "Swift SDK", "Kotlin SDK", "Dart SDK"]
 icon: "play"
 ---
 
-[Run your first command](/desktop/native/getting-started/quickstart) or choose a language below.
+[Run your first command](/desktop/native/quickstart) or choose a language below.
 
 ## Installation
 
@@ -30,6 +30,20 @@ go get github.com/superradcompany/microsandbox/sdk/go
 
 ```bash Ruby
 gem install microsandbox
+```
+
+```swift Swift
+// Package.swift
+.package(url: "https://github.com/superradcompany/microsandbox.git", from: "0.8.5")
+```
+
+```kotlin Kotlin
+// build.gradle.kts
+implementation("dev.microsandbox:microsandbox:0.8.5")
+```
+
+```bash Dart
+dart pub add microsandbox
 ```
 </CodeGroup>
 
@@ -146,6 +160,58 @@ end
 Microsandbox::Sandbox.remove("hello")
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("hello")
+    .image("python")
+    .create()
+
+let output = try await sb.exec("python", args: ["-c", "print('Hello, World!')"])
+print("Output:", output.stdout())
+
+try await sb.destroy()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.*
+
+val sb = Sandbox.builder("hello")
+    .image("python")
+    .create()
+
+try {
+    val output = sb.exec("python", "-c", "print('Hello, World!')")
+    println("Output: ${output.stdout()}")
+} finally {
+    sb.destroy()
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('hello')
+      .image('python')
+      .build();
+  context.client.createSandbox(config);
+  try {
+    final output = context.client.exec(
+      'hello',
+      'python',
+      ['-c', "print('Hello, World!')"],
+    );
+    print('Output: ${output.stdout()}');
+  } finally {
+    context.client.destroySandbox('hello');
+  }
+} finally {
+  context.close();
+}
+```
+
 </CodeGroup>
 
 ## Capture the configured destination
@@ -210,5 +276,8 @@ Choose the SDK for your language:
 - [Python SDK](/desktop/native/sdk/python/sandbox)
 - [Go SDK](/desktop/native/sdk/go/sandbox)
 - [Ruby SDK](/desktop/native/sdk/ruby/sandbox)
+- [Swift SDK](/desktop/native/sdk/swift/sandbox)
+- [Kotlin SDK](/desktop/native/sdk/kotlin/sandbox)
+- [Dart SDK](/desktop/native/sdk/dart/sandbox)
 
 For low-level protocol integrations, see the Agent Client references for [TypeScript](/desktop/native/sdk/typescript/agent-client), [Rust](/desktop/native/sdk/rust/agent-client), [Python](/desktop/native/sdk/python/agent-client), and [Go](/desktop/native/sdk/go/agent-client). See also [error handling](/desktop/native/sdk/errors).

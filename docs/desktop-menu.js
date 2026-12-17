@@ -1,30 +1,92 @@
-// Mintlify links both Desktop menu items to their respective quickstarts.
-// Keep the reader on the same topic where both runtimes have a guide, and
-// render a persistent Native VM / Wasm VM switch below the header on Desktop pages.
+// Keep Desktop navigation direct: clicking the Desktop tab goes straight to
+// the active (or last-visited) Desktop runtime instead of opening a dropdown,
+// and the sidebar switcher toggles Native VM / Wasm VM on the same topic.
 (() => {
   const desktop = /^\/desktop\/(native|wasm)\/(.+?)\/?$/;
+  const STORAGE_KEY = "msb:desktop-runtime";
   const runtimes = [
     { id: "native", label: "Native VM", icon: "/images/native.svg" },
     { id: "wasm", label: "Wasm VM", icon: "/images/wasm.svg" },
   ];
 
-  // Mintlify synthesizes hover on the trigger and on the portaled popup from
-  // mouseover/out. Leave click, touch, focus and keyboard events to its menu.
-  function desktopMenu(element) {
+  function getSavedRuntime() {
+    try {
+      const saved = sessionStorage.getItem(STORAGE_KEY);
+      if (saved === "native" || saved === "wasm") return saved;
+    } catch {}
+    return "native";
+  }
+
+  function saveRuntime(runtime) {
+    if (runtime !== "native" && runtime !== "wasm") return;
+    try {
+      sessionStorage.setItem(STORAGE_KEY, runtime);
+    } catch {}
+  }
+
+  function desktopTrigger(element) {
     const trigger = element?.closest?.('#navbar button.nav-tabs-item[aria-haspopup="menu"]');
-    if (trigger?.textContent.trim() === "Desktop") return trigger;
+    return trigger?.textContent.trim() === "Desktop" ? trigger : null;
+  }
+
+  function desktopMenu(element) {
+    const trigger = desktopTrigger(element);
+    if (trigger) return trigger;
     const popup = element?.closest?.('[role="menu"]');
     return popup?.querySelector('.nav-dropdown-item[href^="/desktop/"]') ? popup : null;
   }
 
+  // Prevent Mintlify from opening the Desktop dropdown on hover or click;
+  // navigate directly to the Desktop quickstart instead.
   function skipHover(event) {
     const from = desktopMenu(event.target);
     const to = desktopMenu(event.relatedTarget);
     if (from !== to && (from || to)) event.stopPropagation();
   }
 
+  function openDesktopDirect(event) {
+    const trigger = desktopTrigger(event.target);
+    if (!trigger) return;
+
+    if (event.type === "keydown") {
+      if (event.key !== "Enter" && event.key !== " ") {
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+    } else if (event.type === "pointerdown" || event.type === "mousedown") {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    } else if (event.type === "click") {
+      if (event.button !== 0) return;
+    }
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    const current = location.pathname.match(desktop);
+    const runtime = current ? current[1] : getSavedRuntime();
+    const dest = `/desktop/${runtime}/quickstart`;
+
+    if (event.metaKey || event.ctrlKey) {
+      window.open(dest, "_blank", "noopener");
+      return;
+    }
+
+    if (location.pathname.replace(/\/$/, "") !== dest) {
+      window.location.assign(dest);
+    }
+  }
+
   document.addEventListener("mouseover", skipHover, true);
   document.addEventListener("mouseout", skipHover, true);
+  for (const type of ["pointerdown", "mousedown", "click", "keydown"]) {
+    document.addEventListener(type, openDesktopDirect, true);
+  }
 
   function sharedTopic(topic) {
     // Runtime-specific setup, releases, and troubleshooting have no counterpart.
@@ -73,17 +135,17 @@
 
     if (!isDesktopDoc) {
       existing?.remove();
-      document.querySelector("#header .eyebrow[data-msb-redundant-eyebrow]")?.removeAttribute("data-msb-redundant-eyebrow");
       lastPath = path;
       return;
     }
 
-    const header = document.getElementById("header");
-    if (!header) return;
-    if (existing?.dataset.page === path) return;
+    const navItems = document.getElementById("navigation-items");
+    if (!navItems) return;
+    if (existing?.dataset.page === path && existing.nextElementSibling === navItems) return;
     existing?.remove();
 
     const [, activeRuntime, topic] = match;
+    saveRuntime(activeRuntime);
     const isShared = sharedTopic(topic);
 
     const nav = document.createElement("nav");
@@ -123,12 +185,7 @@
       nav.append(note);
     }
 
-    header.before(nav);
-    const eyebrow = header.querySelector(".eyebrow");
-    if (eyebrow) {
-      const label = eyebrow.textContent?.trim();
-      eyebrow.toggleAttribute("data-msb-redundant-eyebrow", label === "Native VM" || label === "Wasm VM");
-    }
+    navItems.before(nav);
     lastPath = path;
   }
 
@@ -138,7 +195,8 @@
   const observer = new MutationObserver(() => {
     const path = location.pathname.replace(/\/$/, "");
     const existing = document.getElementById("msb-desktop-switch");
-    if (path !== lastPath || (path.match(desktop) && !existing && document.getElementById("header"))) {
+    const navItems = document.getElementById("navigation-items");
+    if (path !== lastPath || (path.match(desktop) && navItems && existing?.nextElementSibling !== navItems)) {
       syncDesktopSwitch();
     }
   });

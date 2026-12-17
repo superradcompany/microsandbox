@@ -6,7 +6,7 @@ icon: "magnifying-glass"
 
 microsandbox handles DNS queries on the host instead of letting the guest contact a resolver directly. This makes domain rules and DNS rebinding protection possible.
 
-The DNS configuration examples use TypeScript, Rust, Python, Go, and the CLI. Ruby does not expose domain-block rules or nameserver overrides.
+The DNS configuration examples use TypeScript, Rust, Python, Go, Swift, Kotlin, and the CLI. Ruby and Dart do not expose domain-block rules or nameserver overrides.
 
 ## DNS as egress
 
@@ -84,6 +84,39 @@ sb, err := m.CreateSandbox(ctx, "safe-agent",
 )
 ```
 
+```swift Swift
+import Microsandbox
+
+let policy = NetworkPolicy.builder()
+    .defaultAllow()
+    .egress {
+        $0.denyDomain("malware.example.com")
+            .denyDomainSuffix(".tracking.com")
+    }
+
+let sb = try await Sandbox.builder("safe-agent")
+    .image("python")
+    .network { $0.policy(policy) }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("safe-agent")
+    .image("python")
+    .network {
+        policy {
+            defaultAllow()
+            egress {
+                denyDomain("malware.example.com")
+                denyDomainSuffix(".tracking.com")
+            }
+        }
+    }
+    .create()
+```
+
 ```bash CLI
 msb create python --name safe-agent --net-default allow \
   --net-rule "deny@malware.example.com,deny@*.tracking.com"
@@ -156,6 +189,34 @@ sb, err := m.CreateSandbox(ctx, "safe-agent",
 )
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("safe-agent")
+    .image("python")
+    .network {
+        $0.dns {
+            $0.nameservers(["1.1.1.1", "1.0.0.1"])
+                .queryTimeoutMs(3_000)
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("safe-agent")
+    .image("python")
+    .network {
+        dns {
+            nameservers("1.1.1.1", "1.0.0.1")
+            queryTimeoutMs(3_000)
+        }
+    }
+    .create()
+```
+
 ```bash CLI
 msb create python --name safe-agent \
   --dns-nameserver 1.1.1.1 \
@@ -193,7 +254,7 @@ An application that connects directly to a hard-coded IP without an allowed SNI 
 
 ## Reference
 
-For exact DNS and network APIs, see [TypeScript](/desktop/wasm/sdk/typescript/networking#dnsbuilder), [Rust](/desktop/wasm/sdk/rust/networking#dnsbuilder), [Python](/desktop/wasm/sdk/python/networking#dnsconfig), or [Go](/desktop/wasm/sdk/go/networking#dnsconfig). For CLI fields and flags, see [Sandbox configuration](/desktop/wasm/cli/configuration#network) and [Sandbox commands](/desktop/wasm/cli/sandbox-commands).
+For exact DNS and network APIs, see [TypeScript](/desktop/wasm/sdk/typescript/networking#dnsbuilder), [Rust](/desktop/wasm/sdk/rust/networking#dnsbuilder), [Python](/desktop/wasm/sdk/python/networking#dnsconfig), [Go](/desktop/wasm/sdk/go/networking#dnsconfig), [Swift](/desktop/wasm/sdk/swift/networking), or [Kotlin](/desktop/wasm/sdk/kotlin/networking). For CLI fields and flags, see [Sandbox configuration](/desktop/wasm/cli/configuration#network) and [Sandbox commands](/desktop/wasm/cli/sandbox-commands).
 
 ## Related
 

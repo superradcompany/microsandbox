@@ -1,14 +1,14 @@
 ---
-title: Run your first cloud sandbox
+title: Quickstart
 sidebarTitle: Quickstart
-description: Use an API key to run Alpine Linux on Microsandbox Cloud.
+description: Use an API key to boot a Linux sandbox and run commands on our cloud from the CLI or an SDK.
 ---
 
-[Create an API key](https://dashboard.microsandbox.dev/api-keys) in your organization. You can run this example on the Free plan.
+[Create an API key](https://dashboard.microsandbox.dev/api-keys) in your organization. You can run these examples on the Free plan.
 
 ## Set your API key
 
-Keep the key in your shell or on your application server. Don’t put it in browser code.
+Keep the key in your shell or on your application server. Do not put it in browser code.
 
 <CodeGroup>
 ```bash Bash
@@ -26,40 +26,188 @@ $env:MSB_API_KEY = Read-Host "API key" -MaskInput
 ```
 </CodeGroup>
 
-Paste your key at the prompt. Keep this terminal open for the next step.
+Paste your key at the prompt and keep this terminal open. To default all SDK and CLI commands to our cloud, also follow [Connect](/cloud/connect#switch-to-cloud).
 
-## Run a command
+<span id="install-microsandbox" />
 
-Use the [CLI](/cloud/cli/overview#install) or install the [TypeScript SDK](/cloud/sdk/overview#installation) on your server.
+## Install the CLI or an SDK
+
+Install the CLI:
 
 <CodeGroup>
-```bash CLI
-msb run --remote alpine -- uname -s
+```bash macOS & Linux
+curl -fsSL https://install.microsandbox.dev | sh
 ```
 
-```typescript TypeScript
-import { Sandbox } from "microsandbox";
-
-const sb = await Sandbox.remote().builder("first-run")
-  .image("alpine")
-  .ephemeral(true)
-  .create();
-
-try {
-  const result = await sb.exec("uname", ["-s"]);
-  console.log(result.stdout().trim());
-} finally {
-  await sb.stop();
-}
+```powershell Windows
+irm https://install.microsandbox.dev/windows | iex
 ```
 </CodeGroup>
 
-Both examples print `Linux`, the name of the kernel inside the sandbox.
+Or install an SDK for your language:
 
-Cloud removes the temporary sandbox when it stops. Your default connection stays the same.
+<CodeGroup>
+```bash TypeScript
+npm install microsandbox
+```
 
-## How do I know it ran in the cloud?
+```bash Rust
+cargo add microsandbox
+cargo add tokio --features macros,rt-multi-thread
+```
 
-The key identifies your organization. `--remote` or `Sandbox.remote()` selects the remote service. By default, that service is Microsandbox Cloud. If you previously set `MSB_API_URL` for a different server, [check your connection settings](/cloud/connect#another-endpoint).
+```bash Python
+pip install microsandbox
+```
 
-[Run more commands](/cloud/commands) or [save a connection](/cloud/connect#save-a-connection) for future sessions.
+```bash Go
+go get github.com/superradcompany/microsandbox/sdk/go
+```
+
+```bash Ruby
+gem install microsandbox
+```
+
+```swift Swift
+// Package.swift
+.package(url: "https://github.com/superradcompany/microsandbox.git", from: "0.8.5")
+```
+
+```kotlin Kotlin
+// build.gradle.kts
+implementation("dev.microsandbox:microsandbox:0.8.5")
+```
+
+```bash Dart
+dart pub add microsandbox
+```
+</CodeGroup>
+
+<span id="run-your-first-sandbox" />
+
+## Run your first sandbox
+
+Boot a temporary Linux sandbox on our cloud, run a command, and stop it when finished.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote().builder("hello")
+    .image("python")
+    .memory(512)
+    .ephemeral(true)
+    .create();
+
+try {
+    const output = await sb.exec("python", ["-c", "print('Hello from Linux!')"]);
+    console.log(output.stdout().trimEnd());
+} finally {
+    await sb.stop();
+}
+```
+
+```rust Rust
+use std::error::Error;
+
+use microsandbox::Sandbox;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let sb = Sandbox::remote().builder("hello")
+        .image("python")
+        .memory(512)
+        .ephemeral(true)
+        .create()
+        .await?;
+
+    let output = sb.exec("python", ["-c", "print('Hello from Linux!')"]).await?;
+    print!("{}", output.stdout()?);
+
+    sb.stop().await?;
+    Ok(())
+}
+```
+
+```python Python
+import asyncio
+from microsandbox import Sandbox
+
+async def main():
+    sb = await Sandbox.create(
+        "hello",
+        image="python",
+        memory=512,
+        ephemeral=True,
+    )
+
+    try:
+        output = await sb.exec("python", ["-c", "print('Hello from Linux!')"])
+        print(output.stdout_text, end="")
+    finally:
+        await sb.stop()
+
+asyncio.run(main())
+```
+
+```go Go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+func main() {
+    if err := run(context.Background()); err != nil {
+        log.Fatal(err)
+    }
+}
+
+func run(ctx context.Context) error {
+    sb, err := m.CreateSandbox(ctx, "hello",
+        m.WithImage("python"),
+        m.WithMemory(512),
+        m.WithEphemeral(true),
+    )
+    if err != nil {
+        return err
+    }
+    defer func() {
+        _ = sb.Stop(ctx)
+    }()
+
+    output, err := sb.Exec(ctx, "python", []string{"-c", "print('Hello from Linux!')"})
+    if err != nil {
+        return err
+    }
+    fmt.Print(output.Stdout())
+    return nil
+}
+```
+
+```ruby Ruby
+require "microsandbox"
+
+Microsandbox::Sandbox.with("hello", image: "python", memory: 512, ephemeral: true) do |sandbox|
+  output = sandbox.exec("python", ["-c", "print('Hello from Linux!')"])
+  puts output.stdout
+end
+```
+
+```bash CLI
+msb run --remote python -- python3 -c "print('Hello from Linux!')"
+```
+</CodeGroup>
+
+The example prints `Hello from Linux!` and removes the temporary sandbox when it stops. `--remote` and `Sandbox.remote()` select our cloud explicitly. If you previously set `MSB_API_URL` for a different server, check [Connect](/cloud/connect#another-endpoint).
+
+## Next steps
+
+- [Connect](/cloud/connect#save-a-connection): save a profile for future sessions.
+- [Lifecycle](/cloud/sandboxes/lifecycle): manage persistent sandboxes.
+- [Services](/cloud/sandboxes/services): publish a guest port on HTTPS.
+- [SDK reference](/cloud/sdk/overview#reference): look up methods for your language.

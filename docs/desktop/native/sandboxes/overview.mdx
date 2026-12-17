@@ -41,6 +41,30 @@ sb, err := m.CreateSandbox(ctx, "worker", m.WithImage("python"))
 sb = Microsandbox::Sandbox.create("worker", image: "python")
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .create()
+```
+
+```dart Dart
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('python')
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create python --name worker
 ```
@@ -109,6 +133,45 @@ sb = Microsandbox::Sandbox.create(
   labels: { "user.id" => "alice" }
 )
 # Ruby does not expose the tmpfs mount option shown in the other tabs.
+```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .memory(1024.mib)
+    .cpus(2)
+    .env("DEBUG", "true")
+    .label("user.id", "alice")
+    .volume("/tmp/scratch") { $0.tmpfs().size(100.mib) }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .memory(1024.MiB)
+    .cpus(2)
+    .env("DEBUG", "true")
+    .label("user.id", "alice")
+    .volume("/tmp/scratch") { tmpfs().size(100.MiB) }
+    .create()
+```
+
+```dart Dart
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('python')
+      .memory(1024.mib)
+      .cpus(2)
+      .env('DEBUG', 'true')
+      .label('user.id', 'alice')
+      .volume('/tmp/scratch', (m) => m.tmpfs().size(100.mib))
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
 ```
 
 ```bash CLI
@@ -189,6 +252,33 @@ image = "python" # Or "./my-rootfs" or "./alpine.qcow2".
 sb = Microsandbox::Sandbox.create("worker", image: image)
 ```
 
+```swift Swift
+import Microsandbox
+
+let image = "python" // Or "./my-rootfs" or "./alpine.qcow2".
+let sb = try await Sandbox.builder("worker").image(image).create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val image = "python" // Or "./my-rootfs" or "./alpine.qcow2".
+val sb = Sandbox.builder("worker").image(image).create()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  const image = 'python'; // Or './my-rootfs' or './alpine.qcow2'.
+  final config = Sandbox.builder('worker').image(image).build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create python --name worker
 ```
@@ -249,6 +339,33 @@ sb, err := m.CreateSandbox(ctx, "worker",
 sb = Microsandbox::Sandbox.create("worker", image: "python", replace: true)
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .replace()
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .replace()
+    .create()
+```
+
+```dart Dart
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('python')
+      .replace()
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create --replace python --name worker
 ```
@@ -258,7 +375,7 @@ When replacing a running sandbox, microsandbox attempts graceful shutdown before
 
 ## Reference
 
-For the complete sandbox API, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), or [Ruby](/desktop/native/sdk/ruby/sandbox).
+For the complete sandbox API, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), [Ruby](/desktop/native/sdk/ruby/sandbox), [Swift](/desktop/native/sdk/swift/sandbox), [Kotlin](/desktop/native/sdk/kotlin/sandbox), or [Dart](/desktop/native/sdk/dart/sandbox).
 
 ## Where to go next
 

@@ -1,7 +1,7 @@
 ---
 title: Run Linux in a browser tab
 sidebarTitle: Quickstart
-description: Start Alpine Linux in a Web Worker and print the kernel name in your browser console.
+description: Boot a Linux image in a Web Worker and run commands from your browser console.
 keywords: ["WebAssembly", "browser SDK", "Vite", "Next.js"]
 ---
 
@@ -22,7 +22,7 @@ Linux runs on the visitor’s device. The SDK starts a Linux VM in a Web Worker.
 Use Node.js 24 or later to build the package. The guest needs a static Linux arm64 build of `agentd`, the program that receives commands in the VM.
 
 <Accordion title="Build from the source tree">
-  Use the [Microsandbox source tree with Wasm support](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd). Run these commands from the repository root in Bash or Zsh.
+  Use the [Wasm preview branch](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd). Run these commands from the repository root in Bash or Zsh.
 
   Use a static arm64 Linux guest agent from the same preview build. Put it in `build/agentd`. Check the architecture with `file build/agentd`. The output should identify a statically linked aarch64 ELF binary.
 
@@ -103,15 +103,13 @@ The playground creates its own Web Worker, then calls `Sandbox.builder("playgrou
 
 ## If the VM won’t start
 
-Check the Network panel for failed requests for `agentd-aarch64`, the Wasm kernel, or the Alpine image. The default image loader uses HTTP range requests. If your server can’t serve ranges, [choose a different image source](/web/files#choose-an-image).
+Check the Network panel for failed requests for `agentd-aarch64`, the Wasm kernel, or the Alpine image. The default image loader uses HTTP range requests. If your server can’t serve ranges, pick another [image source](/web/files#choose-an-image).
 
 Multiple virtual CPUs require shared memory. Check `window.crossOriginIsolated` and `typeof SharedArrayBuffer` in the browser console. If you serve a production build separately from Vite, make sure the deployed page also sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`.
 
-Next, [read and write a file](/web/files).
+## Next steps
 
-## Keep working in the browser
-
-- [Cache the image](/web/files) to avoid downloading it on every visit.
-- [Save a snapshot](/web/sdk/typescript/snapshots) to resume the session after a reload.
-- [Connect a terminal](/web/sdk/typescript/terminal) to send input and show output in the page.
-- [Enable guest networking](/web/sdk/typescript/networking) if the program needs to reach an external service.
+- [Files](/web/files): read, write, and cache images between visits.
+- [Snapshots](/web/sdk/typescript/snapshots): save and resume after a reload.
+- [Terminal](/web/sdk/typescript/terminal): connect an interactive xterm.js terminal.
+- [Networking](/web/sdk/typescript/networking): allow guest access to external services.

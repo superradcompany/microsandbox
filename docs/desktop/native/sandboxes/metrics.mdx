@@ -44,6 +44,17 @@ metrics = sb.metrics.to_h
 puts format("CPU: %.1f%%, Mem: %d MB",
   metrics.fetch("cpu_percent"), metrics.fetch("memory_bytes") / 1024 / 1024)
 ```
+
+```swift Swift
+let metrics = try await sb.metrics()
+let memMB = metrics.memoryBytes / 1024 / 1024
+print("CPU: \(metrics.cpuPercent)%, Mem: \(memMB) MB")
+```
+
+```kotlin Kotlin
+val metrics = sb.metrics()
+println("CPU: ${"%.1f".format(metrics.cpuPercent)}%, Mem: ${metrics.memoryBytes / 1024 / 1024} MB")
+```
 </CodeGroup>
 
 ## Streaming
@@ -135,7 +146,7 @@ Reports distinguish a fresh sample, a live runtime that has missed three samplin
 
 ## Reference
 
-For exact per-sandbox metrics APIs, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), or [Ruby](/desktop/native/sdk/ruby/sandbox). For local reports and fleet snapshots, see [`msb metrics`](/desktop/native/cli/sandbox-commands#msb-metrics).
+For exact per-sandbox metrics APIs, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), [Ruby](/desktop/native/sdk/ruby/sandbox), [Swift](/desktop/native/sdk/swift/sandbox), or [Kotlin](/desktop/native/sdk/kotlin/sandbox). For local reports and fleet snapshots, see [`msb metrics`](/desktop/native/cli/sandbox-commands#msb-metrics).
 
 ## Upgrading with running sandboxes
 

@@ -63,6 +63,11 @@ if err != nil {
     return err
 }
 ```
+
+```bash CLI
+msb df
+msb prune --dry-run
+```
 </CodeGroup>
 
 The SDKs expose aggregate reports and ownership checks. Prune reports retain per-file errors alongside successful removals; inspect the report's entries.

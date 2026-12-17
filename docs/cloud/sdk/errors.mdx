@@ -6,11 +6,11 @@ description: "Distinguish a failed command from a failed request."
 
 ## Command errors
 
-Check the process exit status and read the standard error stream before you close the sandbox. A process that exits with an error can still produce useful files. [Read the files](/cloud/files) while the VM is running.
+Check the process exit status and read the standard error stream before you close the sandbox. A process that exits with an error can still produce useful files. [Read the files](/cloud/sandboxes/volumes) while the VM is running.
 
 ## Timeouts
 
-A stop can complete on the server after the client stops waiting. Check the sandbox status before retrying. For a Service, [check the target](/cloud/sandboxes/services#when-a-change-fails). For a snapshot, [check the operation](/cloud/snapshots#check-the-result).
+A stop can complete on the server after the client stops waiting. Check the sandbox status before retrying. For a Service, [check the target](/cloud/sandboxes/services#when-a-change-fails). For a snapshot, [check the operation](/cloud/sandboxes/lifecycle#check-the-result).
 
 ## Cleanup
 
@@ -20,7 +20,9 @@ Use a `finally` block or your language’s cleanup mechanism to stop a temporary
 
 Service create, update, enable, disable, and remove each send one request and never retry. Some invalid values fail before any request is sent.
 
-A missing Service, an unavailable slug, and a missing target sandbox have their own errors. Other refusals, and changes whose outcome is unknown, raise a Service error with one of these reasons: `service_quota_exceeded`, `sandbox_service_limit_exceeded`, `service_conflict`, `service_detached`, `target_unreachable`, `sandbox_not_running`, `service_changes_paused`, or `outcome_unknown`. `target_unreachable` and `service_changes_paused` carry a retry delay when the response sets `Retry-After`. Any other refusal uses the `other` reason and keeps the raw error code, HTTP status, and message. The [TypeScript](/cloud/sdk/typescript/services#serviceerror), [Rust](/cloud/sdk/rust/services#serviceerror), [Python](/cloud/sdk/python/services#serviceerror), [Go](/cloud/sdk/go/services#serviceerror), and [Ruby](/cloud/sdk/ruby/services#serviceerror) references give each reason's name and what to do.
+A missing Service, an unavailable slug, and a missing target sandbox have their own errors. Other refusals and unknown-outcome changes raise a Service error with a reason code (`service_quota_exceeded`, `sandbox_service_limit_exceeded`, `service_conflict`, `service_detached`, `target_unreachable`, `sandbox_not_running`, `service_changes_paused`, or `outcome_unknown`).
+
+`target_unreachable` and `service_changes_paused` carry a retry delay when the response sets `Retry-After`. Any other refusal uses `other` and preserves the raw error code, HTTP status, and message. See [Reference](#reference) for language-specific Service error names and handling.
 
 Every Microsandbox error from a Service change carries a change state. Errors where nothing could have changed, such as invalid values, refusals, missing resources, and unavailable slugs, report `unchanged`; other failures report `unknown`.
 
@@ -99,3 +101,7 @@ end
 </CodeGroup>
 
 Every reason except outcome unknown means nothing changed. A call cancelled after its request is sent can also leave the outcome unknown; get the Service to check.
+
+## Reference
+
+For Service error types and reason names, see [TypeScript](/cloud/sdk/typescript/services#serviceerror), [Rust](/cloud/sdk/rust/services#serviceerror), [Python](/cloud/sdk/python/services#serviceerror), [Go](/cloud/sdk/go/services#serviceerror), or [Ruby](/cloud/sdk/ruby/services#serviceerror).

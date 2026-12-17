@@ -47,8 +47,6 @@ The native engines can attempt an automatic suspend when the app goes into the b
 
 Use `snapshot(group)` for a checkpoint while leaving the guest running. Use `fork(newName)` to start a second guest from a checkpoint of the current one. App-owned folders and named volumes still point to the same backing storage. Use separate storage when both guests need independent copies of those files.
 
-See the snapshot references for [Swift](/mobile/sdk/swift/snapshots), [Kotlin](/mobile/sdk/kotlin/snapshots), and [Dart](/mobile/sdk/dart/snapshots).
-
 <Accordion title="Save a checkpoint in a custom WebView">
 
 Check that the view has access to the Origin Private File System (OPFS). Use the [bundled sandbox helper](/mobile/configuration#bundle-the-guest) to recreate the builder with the same guest files.
@@ -83,3 +81,7 @@ The [mobile example](https://github.com/superradcompany/microsandbox/blob/feat/u
 If OPFS is unavailable, `MemorySnapshotStore` keeps a snapshot only while the page is alive. Test a complete app restart on a real device.
 
 </Accordion>
+
+## Reference
+
+For snapshot APIs, see [Swift](/mobile/sdk/swift/snapshots), [Kotlin](/mobile/sdk/kotlin/snapshots), or [Dart](/mobile/sdk/dart/snapshots).

@@ -67,6 +67,24 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("proxied")
+    .image("python")
+    .proxy { $0.socks5("127.0.0.1:1080") }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("proxied")
+    .image("python")
+    .proxy { socks5("127.0.0.1:1080") }
+    .create()
+```
+
 ```bash CLI
 msb create python --name proxied --proxy socks5://127.0.0.1:1080
 ```
@@ -118,6 +136,14 @@ proxy = Microsandbox::OutboundProxy.http_connect("127.0.0.1:3128")
 sandbox = Microsandbox::Sandbox.create("proxied", image: "alpine", proxy: proxy)
 ```
 
+```swift Swift
+.proxy { $0.httpConnect("127.0.0.1:3128") }
+```
+
+```kotlin Kotlin
+.proxy { httpConnect("127.0.0.1:3128") }
+```
+
 ```bash CLI
 msb run alpine --proxy http://127.0.0.1:3128
 ```
@@ -149,6 +175,14 @@ m.WithProxy(m.SOCKS4Proxy(
 
 ```ruby Ruby
 proxy = Microsandbox::OutboundProxy.socks4("127.0.0.1:1080").user_id("sandbox")
+```
+
+```swift Swift
+.proxy { $0.socks4("127.0.0.1:1080").userId("sandbox") }
+```
+
+```kotlin Kotlin
+.proxy { socks4("127.0.0.1:1080").userId("sandbox") }
 ```
 
 ```bash CLI
@@ -203,6 +237,20 @@ proxy = Microsandbox::OutboundProxy.socks5("127.0.0.1:1080").credentials(
   "sandbox",
   Microsandbox::SecretSource.env("SOCKS5_PASSWORD")
 )
+```
+
+```swift Swift
+.proxy {
+    $0.socks5("127.0.0.1:1080")
+        .credentials("sandbox", password: .env("SOCKS5_PASSWORD"))
+}
+```
+
+```kotlin Kotlin
+.proxy {
+    socks5("127.0.0.1:1080")
+        .credentials("sandbox", ProxyPasswordEnv.env("SOCKS5_PASSWORD"))
+}
 ```
 
 ```bash CLI
@@ -322,6 +370,20 @@ proxy = Microsandbox::OutboundProxy.http_connect("127.0.0.1:3128").credentials(
 )
 ```
 
+```swift Swift
+.proxy {
+    $0.httpConnect("127.0.0.1:3128")
+        .credentials("sandbox", password: .env("HTTP_CONNECT_PASSWORD"))
+}
+```
+
+```kotlin Kotlin
+.proxy {
+    httpConnect("127.0.0.1:3128")
+        .credentials("sandbox", ProxyPasswordEnv.env("HTTP_CONNECT_PASSWORD"))
+}
+```
+
 ```bash CLI
 msb run alpine \
   --proxy http://127.0.0.1:3128 \
@@ -410,7 +472,7 @@ msb run alpine \
 
 ## Reference
 
-For exact proxy APIs, see [TypeScript](/desktop/wasm/sdk/typescript/proxies), [Rust](/desktop/wasm/sdk/rust/proxies), [Python](/desktop/wasm/sdk/python/proxies), [Go](/desktop/wasm/sdk/go/proxies), or [Ruby](/desktop/wasm/sdk/ruby/networking#outboundproxy). For CLI flags, see [Sandbox commands](/desktop/wasm/cli/sandbox-commands#outbound-proxy).
+For exact proxy APIs, see [TypeScript](/desktop/wasm/sdk/typescript/proxies), [Rust](/desktop/wasm/sdk/rust/proxies), [Python](/desktop/wasm/sdk/python/proxies), [Go](/desktop/wasm/sdk/go/proxies), [Ruby](/desktop/wasm/sdk/ruby/networking#outboundproxy), [Swift](/desktop/wasm/sdk/swift/networking), or [Kotlin](/desktop/wasm/sdk/kotlin/networking). For CLI flags, see [Sandbox commands](/desktop/wasm/cli/sandbox-commands#outbound-proxy).
 
 ## Related
 

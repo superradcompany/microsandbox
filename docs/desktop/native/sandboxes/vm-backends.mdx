@@ -64,6 +64,19 @@ val sb = Sandbox.builder("worker")
     .create()
 ```
 
+```dart Dart
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('alpine')
+      .runtime('vm')
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create --vm alpine --name worker
 ```

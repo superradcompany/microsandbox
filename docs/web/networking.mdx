@@ -1,0 +1,38 @@
+---
+title: Wisp networking
+sidebarTitle: Networking
+description: Connect browser sandboxes through a Wisp relay and apply policies, TLS inspection, DNS, proxies, and secrets in WebAssembly.
+---
+
+Browser sandboxes start **offline by default** for guest sockets because browser tabs cannot open raw TCP or UDP connections directly. Fetching runtime and `.erofs` image assets over HTTP works independently of guest networking.
+
+## Connect through a Wisp relay
+
+Point `.net(...)` at a Wisp WebSocket relay server to allow outbound guest TCP and UDP traffic:
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("online")
+  .image("alpine")
+  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
+  .create();
+```
+
+## Policies, TLS, DNS, proxies, and secrets
+
+When you configure a `NetworkPolicy`, inline TLS inspection, HTTPS secret substitution, pinned DNS nameservers, rate or connection limits, or an HTTP CONNECT / SOCKS proxy alongside a Wisp relay, Microsandbox automatically converts the inline Wisp configuration and runs the shared networking engine in WebAssembly on the main thread.
+
+```typescript
+const sb = await Sandbox.builder("api-agent")
+  .image("alpine")
+  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
+  .secret((s) => s.env("OPENAI_API_KEY").value(apiKey).allow("api.openai.com"))
+  .create();
+```
+
+<Note>
+In compatible browsers, the SDK automatically selects a Web Worker unless an option requires the main thread. Passing `worker: true` explicitly imposes extra restrictions: callbacks, custom block devices, and the full main-thread network policy engine cannot run inside a worker (raw `NetSpec` does not enforce the full policy stack unless wrapped through the inline Wisp path on the main thread).
+</Note>
+
+See the [Browser Networking reference](/web/sdk/typescript/networking) for the complete TypeScript API, or [Flutter Web](/web/flutter) when configuring networking from a Dart web host.

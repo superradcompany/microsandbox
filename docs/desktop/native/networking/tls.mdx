@@ -16,29 +16,9 @@ When interception is enabled, microsandbox:
 3. Creates a certificate for each intercepted host.
 4. Opens a separate verified TLS connection to the upstream server.
 
-Creating a local sandbox with interception enabled generates a dedicated CA unless you supply one. The private key stays in host storage. The guest receives the public certificate at `/.msb/tls/ca.pem`. Existing sandboxes that use the shared CA at `~/.microsandbox/tls/ca.{crt,key}` continue to use it. If you supplied a CA, keep its certificate and key available at the configured paths.
+Creating a local sandbox with interception enabled generates a dedicated CA unless you supply one. The private key stays in host storage. The guest receives the public certificate at `/.msb/tls/ca.pem`. Existing sandboxes that use the shared CA at `~/.microsandbox/tls/ca.{crt,key}` continue to use it. If you supplied a CA, keep its certificate and key available at the configured paths. To move a full snapshot with a dedicated CA to another machine, see [transferring a dedicated TLS CA](/desktop/native/sandboxes/snapshots#transfer-tls-ca).
 
 For new local sandboxes, relative paths to upstream CA certificates and interception CA certificate/key files are resolved when the sandbox is created and saved as absolute paths. Starting the same sandbox from another working directory does not select different TLS files. Existing saved sandboxes with relative TLS paths retain their previous resolution behavior. They remain usable without recreation, and restart does not rewrite their saved paths.
-
-## Moving a full snapshot to another machine
-
-An installed full checkpoint can retain a dedicated sandbox CA. Its signing key is sealed with a wrapping key in the source microsandbox home and bound to the captured checkpoint. Back up the checkpoint with an age recipient before removing that home or its wrapping key. A plaintext export omits signing keys.
-
-To transfer a dedicated CA, export to the destination’s age X25519 public key. On the destination, import with the matching private identity file and restore the imported group.
-
-```bash
-msb snapshot export backend --checkpoint ready --with-image --recipient "$AGE_RECIPIENT" --output backend.msb
-msb snapshot import imported --file backend.msb --identity ./receiver.key
-msb snapshot restore imported --name backend-copy
-```
-
-The destination seals the imported credential under its own wrapping key. If the group already contains a plaintext copy of that checkpoint, importing its encrypted backup attaches the verified signer in the same transaction as the rest of the batch. Repeating the import preserves the installed signer. A signer-only import keeps the current head selection unless you explicitly pass `--set-head`. A holder of a matching age identity can recover the sandbox signing key from the backup. Keep recipient identities private. A source that uses a custom or historical machine-wide CA requires a matching signer supplied separately. Full restore also requires compatible guest architecture and runtime support. Configure destination network policy and upstream certificate trust for the new host.
-
-## Connections after a full restore or fork
-
-A full snapshot includes guest memory. The host proxy and upstream server each hold connection state outside the guest. On a supported guest, full restore and fork close inherited external TCP connections before the restored workloads resume. Applications can then open fresh connections. An older guest produces a warning and an existing read may wait for its application timeout.
-
-A server might already have processed a request when the snapshot was taken. Microsandbox does not replay it. For a request such as a payment or a job submission, check its outcome or use the service’s idempotency mechanism before retrying. An ordinary pause and resume of the same VM does not trigger this reset.
 
 ## Enabling interception
 
@@ -85,6 +65,24 @@ sb, err := m.CreateSandbox(ctx, "worker",
 require "microsandbox"
 
 sb = Microsandbox::Sandbox.create("worker", image: "python", intercept_tls: true)
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .interceptTls()
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .interceptTls()
+    .create()
 ```
 
 ```bash CLI
@@ -183,6 +181,38 @@ puts setup.stdout
 sb.detach
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("app")
+    .image("ubuntu:24.04")
+    .interceptTls()
+    .create()
+
+try await sb.fs().copyFromHost(hostPath: "./msb-trust.sh", guestPath: "/msb-trust.sh")
+
+let setup = try await sb.shell("sh /msb-trust.sh all")
+if !setup.success {
+    throw MicrosandboxError.execFailed(setup.stderr())
+}
+print(setup.stdout())
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("app")
+    .image("ubuntu:24.04")
+    .interceptTls()
+    .create()
+
+sb.fs().copyFromHost("./msb-trust.sh", "/msb-trust.sh")
+
+val setup = sb.shell("sh /msb-trust.sh all")
+if (!setup.success) error(setup.stderr())
+print(setup.stdout())
+```
+
 ```bash CLI
 msb create ubuntu:24.04 --name app \
   --tls-intercept \
@@ -244,6 +274,24 @@ sb, err := m.CreateSandbox(ctx, "worker",
         TLS: &m.TLSConfig{InterceptedPorts: []uint16{443, 8442}},
     }),
 )
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .network { $0.tls { $0.interceptedPorts([443, 8442]) } }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .network { tls { interceptedPorts(listOf(443, 8442)) } }
+    .create()
 ```
 
 ```yaml YAML
@@ -310,6 +358,34 @@ sb, err := m.CreateSandbox(ctx, "worker",
         },
     }),
 )
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .network {
+        $0.tls {
+            $0.bypass("pinned-api.example.com")
+                .bypass("*.gov")
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .network {
+        tls {
+            bypass("pinned-api.example.com")
+            bypass("*.gov")
+        }
+    }
+    .create()
 ```
 
 ```bash CLI
@@ -396,6 +472,28 @@ if err != nil {
 }
 ```
 
+```swift Swift
+import Microsandbox
+
+// Adds a CA trusted for all intercepted upstreams.
+// Per-host CA and verification overrides are not yet forwarded on Desktop.
+let sb = try await Sandbox.builder("agent")
+    .image("python")
+    .network { $0.tls { $0.upstreamCaCert("/etc/ssl/corp-root.pem") } }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+// Adds a CA trusted for all intercepted upstreams.
+// Per-host CA and verification overrides are not yet forwarded on Desktop.
+val sb = Sandbox.builder("agent")
+    .image("python")
+    .network { tls { upstreamCaCert("/etc/ssl/corp-root.pem") } }
+    .create()
+```
+
 ```bash CLI
 msb create python --name agent \
   --tls-intercept \
@@ -460,6 +558,35 @@ sb, err := m.CreateSandbox(ctx, "devbox",
 )
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("devbox")
+    .image("alpine")
+    .network { $0.trustHostCAs(true) }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("devbox")
+    .image("alpine")
+    .network { trustHostCAs(true) }
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('devbox')
+      .image('alpine')
+      .network((n) => n.trustHostCAs(true))
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb run alpine --trust-host-cas -- apk update
 ```
@@ -473,7 +600,7 @@ Host CA trust can be used alongside TLS inspection. Enable both when connections
 
 ## Reference
 
-For exact TLS and network APIs, see [TypeScript](/desktop/native/sdk/typescript/networking#tlsbuilder), [Rust](/desktop/native/sdk/rust/networking#tlsbuilder), [Python](/desktop/native/sdk/python/networking#tlsconfig), or [Go](/desktop/native/sdk/go/networking#tlsconfig). For CLI fields and flags, see [Sandbox configuration](/desktop/native/cli/configuration#network) and [Sandbox commands](/desktop/native/cli/sandbox-commands).
+For exact TLS and network APIs, see [TypeScript](/desktop/native/sdk/typescript/networking#tlsbuilder), [Rust](/desktop/native/sdk/rust/networking#tlsbuilder), [Python](/desktop/native/sdk/python/networking#tlsconfig), [Go](/desktop/native/sdk/go/networking#tlsconfig), [Swift](/desktop/native/sdk/swift/networking), or [Kotlin](/desktop/native/sdk/kotlin/networking). For CLI fields and flags, see [Sandbox configuration](/desktop/native/cli/configuration#network) and [Sandbox commands](/desktop/native/cli/sandbox-commands).
 
 ## Related
 

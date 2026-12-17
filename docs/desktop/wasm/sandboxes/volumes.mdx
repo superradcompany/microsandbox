@@ -72,6 +72,38 @@ sb, err := m.CreateSandbox(ctx, "dev",
 )
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("dev")
+    .image("python")
+    .volume("/app/src") { $0.bind("./src").readonly() }
+    .volume("/app/data") { $0.bind("./data") }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("dev")
+    .image("python")
+    .volume("/app/src") { bind("./src"); readonly() }
+    .volume("/app/data") { bind("./data") }
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+final config = Sandbox.builder('dev')
+    .image('python')
+    .volume('/app/src', (m) => m.bind('./src').readonly())
+    .volume('/app/data', (m) => m.bind('./data'))
+    .build();
+context.client.createSandbox(config);
+```
+
 ```bash CLI
 msb create python --name dev \
   --mount-dir ./src:/app/src:ro,noexec \
@@ -188,6 +220,18 @@ cache, err := m.CreateVolume(ctx, "pip-cache")
 cache = Microsandbox::Volume.builder("pip-cache").directory.create
 ```
 
+```swift Swift
+import Microsandbox
+
+let cache = try await Volume.builder("pip-cache").create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Volume
+
+val cache = Volume.builder("pip-cache").create()
+```
+
 ```bash CLI
 msb volume create pip-cache
 ```
@@ -235,6 +279,24 @@ docker_data = Microsandbox::Volume.builder("docker-data")
   .create
 ```
 
+```swift Swift
+let dockerData = try await Volume.builder("docker-data")
+    .kind(.disk)
+    .size(20.gib)
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.GiB
+import dev.microsandbox.Volume
+import dev.microsandbox.VolumeKind
+
+val dockerData = Volume.builder("docker-data")
+    .kind(VolumeKind.DISK)
+    .size(20.GiB)
+    .create()
+```
+
 ```bash CLI
 msb volume create docker-data --kind disk --size 20G
 ```
@@ -275,6 +337,28 @@ sb, err := m.CreateSandbox(ctx, "worker",
         "/root/.cache/pip": m.Mount.Named(cache.Name(), m.MountOptions{}),
     }),
 )
+```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .volume("/root/.cache/pip") { $0.named(cache.name) }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .volume("/root/.cache/pip") { named(cache.name) }
+    .create()
+```
+
+```dart Dart
+final config = Sandbox.builder('worker')
+    .image('python')
+    .volume('/root/.cache/pip', (m) => m.named('pip-cache'))
+    .build();
+context.client.createSandbox(config);
 ```
 
 ```bash CLI
@@ -324,6 +408,14 @@ fmt.Println(volumes)
 volumes = Microsandbox::Volume.list
 ```
 
+```swift Swift
+let volumes = try await Volume.list()
+```
+
+```kotlin Kotlin
+val volumes = Volume.list()
+```
+
 ```bash CLI
 msb volume ls
 ```
@@ -353,6 +445,14 @@ if err != nil { return err }
 
 ```ruby Ruby
 Microsandbox::Volume.remove("old-cache")
+```
+
+```swift Swift
+try await Volume.remove("old-cache")
+```
+
+```kotlin Kotlin
+Volume.remove("old-cache")
 ```
 
 ```bash CLI
@@ -450,6 +550,36 @@ sb, err := m.CreateSandbox(ctx, "worker",
 )
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("worker")
+    .image("alpine")
+    .volume("/tmp/scratch") { $0.tmpfs().size(100.mib) }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("worker")
+    .image("alpine")
+    .volume("/tmp/scratch") { tmpfs(); size(100.MiB) }
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+final config = Sandbox.builder('worker')
+    .image('alpine')
+    .volume('/tmp/scratch', (m) => m.tmpfs().size(100.mib))
+    .build();
+context.client.createSandbox(config);
+```
+
 ```bash CLI
 msb create alpine --name worker \
   --tmpfs /tmp/scratch:100:noexec
@@ -478,16 +608,31 @@ Both IDs are required together and may range from `0` through `4294967295`. Moun
 
 ### CLI syntax and flags
 
-Most CLI mount flags use `SOURCE:DEST[:OPTIONS]`; `--mount-owned` only needs `DEST[:OPTIONS]`. The `:` before `OPTIONS` starts the option block, and commas separate options inside that block.
+Pass options after a colon (`:`), separated by commas. Every flag accepts the common access flags: `ro`, `rw`, `noexec`, `nosuid`, and `nodev`.
 
-| Flag | Source | Options |
-|------|--------|---------|
-| `--mount-dir` | Host directory | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `stat-virt=strict\|relaxed\|off`, `host-perms=private\|mirror`, `quota=<size>`, paired `uid=<N>,gid=<N>` |
-| `--mount-file` | Host file | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `stat-virt=strict\|relaxed\|off`, `host-perms=private\|mirror`, `quota=<size>`, paired `uid=<N>,gid=<N>` |
-| `--mount-named` | Named volume | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `kind=dir\|disk`, `size=<size>` for `kind=disk`, `quota=<size>` for directory volumes; directory-backed named volumes also support `stat-virt=strict\|relaxed\|off`, `host-perms=private\|mirror`, paired `uid=<N>,gid=<N>` |
-| `--mount-disk` | Host disk image | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `format=raw\|qcow2\|vmdk`, `fstype=<type>` |
-| `--mount-owned` | Guest path | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `kind=dir\|disk`; disks require `size=<size>`; directories accept `quota=<size>`, `stat-virt=strict\|relaxed\|off`, `host-perms=private\|mirror`, paired `uid=<N>,gid=<N>` |
-| `--tmpfs` | Guest path | `ro`, `rw`, `noexec`, `nosuid`, `nodev`; size may be passed as `PATH:SIZE[:OPTIONS]` |
+| Flag | Syntax | Additional options |
+|------|--------|--------------------|
+| `--mount-dir` | `HOST_DIR:DEST[:OPTIONS]` | Directory options |
+| `--mount-file` | `HOST_FILE:DEST[:OPTIONS]` | Directory options |
+| `--mount-named` | `NAME:DEST[:OPTIONS]` | `kind`, `size` (disk), directory options (`kind=dir`) |
+| `--mount-owned` | `DEST[:OPTIONS]` | `kind`, `size` (required for disk), directory options (`kind=dir`) |
+| `--mount-disk` | `IMAGE:DEST[:OPTIONS]` | `format`, `fstype` |
+| `--tmpfs` | `DEST[:SIZE[:OPTIONS]]` | Optional size before options |
+
+<Accordion title="Option values">
+
+| Option | Values | Applies to |
+|--------|--------|------------|
+| `kind` | `dir`, `disk` | `--mount-named`, `--mount-owned` |
+| `size` | `<size>` (for example `10G`) | Disk-backed `--mount-named` and `--mount-owned` |
+| `format` | `raw`, `qcow2`, `vmdk` | `--mount-disk` |
+| `fstype` | Filesystem type (for example `ext4`) | `--mount-disk` |
+| `quota` | `<size>` | Directory options |
+| `stat-virt` | `strict`, `relaxed`, `off` | Directory options |
+| `host-perms` | `private`, `mirror` | Directory options |
+| `uid`, `gid` | Paired `uid=<N>,gid=<N>` | Directory options |
+
+</Accordion>
 
 ## Combining mounts
 
@@ -578,6 +723,34 @@ if err != nil {
 }
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("full")
+    .image("python")
+    .volume("/app/src") { $0.bind("./src").readonly() }
+    .volume("/root/.cache/pip") { $0.named("pip-cache") }
+    .volume("/tmp") { $0.tmpfs().size(1.gib) }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("full")
+    .image("python")
+    .volume("/app/src") { bind("./src"); readonly() }
+    .volume("/root/.cache/pip") { named("pip-cache") }
+    .volume("/tmp") { tmpfs(); size(1.GiB) }
+    .create()
+```
+
+```dart Dart
+final config = Sandbox.builder('full')
+    .image('python')
+    .volume('/app/src', (m) => m.bind('./src').readonly())
+    .volume('/root/.cache/pip', (m) => m.named('pip-cache'))
+    .volume('/tmp', (m) => m.tmpfs().size(1.gib))
+    .build();
+context.client.createSandbox(config);
+```
+
 ```bash CLI
 msb create python --name full \
   --mount-dir ./src:/app/src:ro,noexec \
@@ -590,4 +763,4 @@ msb create python --name full \
 
 ## Reference
 
-For exact volume APIs, see [TypeScript](/desktop/wasm/sdk/typescript/volumes), [Rust](/desktop/wasm/sdk/rust/volumes), [Python](/desktop/wasm/sdk/python/volumes), [Go](/desktop/wasm/sdk/go/volumes), or [Ruby](/desktop/wasm/sdk/ruby/volumes). For local volume management, see [Volume commands](/desktop/wasm/cli/volume-commands).
+For exact volume APIs, see [TypeScript](/desktop/wasm/sdk/typescript/volumes), [Rust](/desktop/wasm/sdk/rust/volumes), [Python](/desktop/wasm/sdk/python/volumes), [Go](/desktop/wasm/sdk/go/volumes), [Ruby](/desktop/wasm/sdk/ruby/volumes), [Swift](/desktop/wasm/sdk/swift/volumes), or [Kotlin](/desktop/wasm/sdk/kotlin/volumes). For local volume management, see [Volume commands](/desktop/wasm/cli/volume-commands).

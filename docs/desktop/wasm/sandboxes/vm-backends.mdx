@@ -64,6 +64,19 @@ val sb = Sandbox.builder("worker")
     .create()
 ```
 
+```dart Dart
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('alpine')
+      .runtime('wasm')
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create --wasm alpine --name worker
 ```
@@ -82,6 +95,18 @@ msb list
 The first command shows which runtimes are installed, how they’re packaged, and which one is the default. `msb doctor` checks whether they can run. Look for the `RUNTIME` column in `msb list` or `msb ps`, or check the `runtime` field in `msb inspect worker --format json`.
 
 A disk snapshot contains the filesystem. A full checkpoint also includes memory and must use the runtime that created it. A live fork keeps the parent’s runtime.
+
+## Supported and rejected options
+
+| Feature | Wasm VM behavior |
+| --- | --- |
+| **Live CPU & memory resize** | Supported conditionally based on installed worker capabilities. |
+| **Restricted security profile** | Enforces guest ASLR and mount restrictions inside the Wasm guest (distinct from Native VM host-side confinement). |
+| **IPv6 configuration** | Backend validates IPv6 routes and computes IPv6 TCP/UDP/ICMPv6 checksums. |
+| **Nested virtualization** | Explicitly rejected at validation. |
+| **Non-default transparent huge pages** | Explicitly rejected at validation. |
+| **Custom in-process virtiofs & non-stream vsock on non-Unix** | Explicitly rejected at validation. |
+| **vCPU affinity, NUMA & block writeback** | Not enforced on the Wasm worker (Native VM only). |
 
 <span id="sdk-contexts" />
 

@@ -1,0 +1,145 @@
+---
+title: Background jobs
+sidebarTitle: Background jobs
+description: Run detached commands that survive disconnects, stream logs, reattach, and control lifecycle
+---
+
+Use a background job for a command that should keep running after you disconnect. The local sandbox must already be running. Starting a job returns an ID you can use to inspect progress, stream logs, send signals, or reconnect later.
+
+Stopping the sandbox stops its jobs, and restarting never reruns them. Finish active jobs before taking a full snapshot or forking; pause and resume remain supported.
+
+## Start a background job
+
+<CodeGroup>
+```typescript TypeScript
+const job = await sb.execDetachedWith("sh", (e) => e
+    .args(["-c", "echo started; sleep 60; echo done"])
+    .stdinNull());
+console.log(job.id);
+const result = await job.wait();
+const output = await job.logs();
+```
+
+```rust Rust
+use microsandbox::sandbox::jobs::JobLogOptions;
+
+let job = sb.exec_detached_with("sh", |e| e
+    .args(["-c", "echo started; sleep 60; echo done"])
+    .stdin_null()).await?;
+println!("{}", job.id());
+let result = job.wait().await?;
+let output = job.logs(&JobLogOptions::default()).await?;
+```
+
+```python Python
+from microsandbox import Stdin
+
+job = await sb.exec_detached(
+    "sh", ["-c", "echo started; sleep 60; echo done"], stdin=Stdin.null(),
+)
+print(job.id)
+result = await job.wait()
+output = await job.logs()
+```
+
+```go Go
+job, err := sb.ExecDetached(ctx, "sh",
+    []string{"-c", "echo started; sleep 60; echo done"}, m.WithExecStdinNull(),
+)
+if err != nil {
+    return err
+}
+defer job.Close()
+fmt.Println(job.ID())
+result, err := job.Wait(ctx)
+if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+job = sb.exec_detached("sh", ["-c", "echo started; sleep 60; echo done"], stdin: :null)
+puts job.id
+result = job.wait
+output = job.logs
+```
+
+```swift Swift
+let job = try await sb.execDetachedWith("sh") {
+    $0.args(["-c", "echo started; sleep 60; echo done"])
+        .stdinNull()
+}
+print(job.id)
+let result = try await job.wait()
+let output = try await job.logs()
+```
+
+```kotlin Kotlin
+val job = sb.execDetachedWith("sh") {
+    args("-c", "echo started; sleep 60; echo done")
+    stdinNull()
+}
+println(job.id)
+val result = job.wait()
+val output = job.logs()
+```
+
+```bash CLI
+msb create --wasm alpine --name worker
+job=$(msb exec -d --no-stdin worker -- sh -c 'echo started; sleep 60; echo done')
+msb logs worker --job "$job" --follow
+msb wait worker --job "$job"
+```
+</CodeGroup>
+
+## Manage jobs
+
+| Command | Purpose |
+| --- | --- |
+| `msb jobs <sandbox>` | List active jobs; `--all` includes retained history |
+| `msb logs <sandbox> --job ID` | Read output; add `--follow` to stream it |
+| `msb inspect <sandbox> --job ID` | Show command, state, input mode, and exit result |
+| `msb attach <sandbox> --job ID` | Reconnect; `Ctrl-]` detaches without stopping the job |
+| `msb wait <sandbox> --job ID` | Wait for exit; `--timeout 30s` limits the wait, not the job |
+| `msb signal <sandbox> --job ID --signal TERM` | Send a Linux signal to the process group |
+| `msb kill <sandbox> --job ID` | Request `SIGKILL`; use `wait` to confirm exit |
+| `msb eof <sandbox> --job ID` | Close pipe input permanently; use `Ctrl-D` for a terminal |
+
+Job IDs belong to one sandbox and are separate from process IDs. Without `--job`, `logs`, `inspect`, and `wait` refer to the sandbox itself. All commands also support the `msb sandbox ...` form.
+
+## Input and interactive shells
+
+`--no-stdin` sends EOF and disables automatic terminal allocation. Otherwise, input stays open for a later attachment. `--tty` forces a terminal; `--no-tty` uses pipes. Detached launch never reads your terminal's input and cannot be combined with `--stream`.
+
+```bash
+shell_job=$(msb exec -d --tty worker -- sh)
+msb attach worker --job "$shell_job"
+# Press Ctrl-] to detach, then attach again with the same job ID.
+```
+
+- One attachment can write at a time; others can attach with `--read-only`. Detaching or reaching local input EOF leaves guest input open, and an abrupt disconnect releases input ownership within 30 seconds.
+- Terminal output combines stdout and stderr as `output`; pipes keep them separate.
+- A terminal job completes when its tracked process exits and queued output drains. Background children holding the terminal open do not keep the job running, and explicit job signals target the job's process group. Run independently managed work as a separate job.
+
+## History and limits
+
+Job metadata and captured output remain available after disconnect or sandbox shutdown. After a runtime restart, a job without a confirmed exit is marked `lost`.
+
+- Up to 32 active jobs and 256 retained histories per sandbox.
+- Two 512 KiB output segments per job. Reading pruned output reports a cursor-gap error.
+- After 65,536 job admissions, restart the sandbox to launch more.
+
+Use `--limit N` and `--cursor ID` to page through `jobs`. `jobs`, `inspect`, and `wait` accept `--format json`. Logs retain their usual tail, time, source, and format options.
+
+If output storage fails, capture stops permanently for that job while previously saved output stays readable and the process continues. Inspect the job for the cutoff.
+
+## Timeouts and interrupted input
+
+- **Timeouts and launch errors:** Execution timeouts still apply after you disconnect. Older runtimes and unsupported backends reject job launch before dispatch. If launch confirmation is lost, the error includes a job ID; inspect it before retrying to avoid starting the command twice.
+- **Paused sandboxes and signals:** While paused, you can inspect or wait for jobs, though waiting does not resume them and signals take effect after resume. Full input buffers do not block signals or deadlines.
+- **Detach lookahead:** `Ctrl-]` stays responsive while input is blocked, with up to 1 MiB of buffered lookahead. Detaching waits up to 2 seconds for earlier input to be accepted, restores your terminal, and leaves the job running.
+- **Dropped input:** `input_not_flushed` means some input was dropped or could not be confirmed. Do not resend it automatically, as the job may already have received it. A graceful sandbox stop interrupts queued input while preserving filesystem ordering.
+
+## Reference
+
+For exact job APIs and types, see [TypeScript](/desktop/wasm/sdk/typescript/execution), [Rust](/desktop/wasm/sdk/rust/execution), [Python](/desktop/wasm/sdk/python/execution), [Go](/desktop/wasm/sdk/go/execution), [Ruby](/desktop/wasm/sdk/ruby/sandbox), [Swift](/desktop/wasm/sdk/swift/execution), or [Kotlin](/desktop/wasm/sdk/kotlin/execution). For CLI flags, see [Sandbox commands](/desktop/wasm/cli/sandbox-commands).

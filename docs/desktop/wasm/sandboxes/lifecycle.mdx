@@ -38,6 +38,23 @@ sb, err := m.CreateSandbox(ctx, "worker", m.WithImage("python"))
 sb = Microsandbox::Sandbox.create("worker", image: "python")
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .create()
+```
+
+```dart Dart
+final config = Sandbox.builder('worker').image('python').build();
+context.client.createSandbox(config);
+```
+
 ```bash CLI
 msb create python --name worker
 ```
@@ -92,7 +109,7 @@ Stopping shuts down the sandbox and its processes while keeping its configuratio
 
 `stop()` waits for graceful shutdown with no default timeout. Use your SDK's stop-with-timeout method to limit the wait. A timeout returns an error without force-killing; the shutdown may still finish later. Resume a paused sandbox before stopping it.
 
-See the SDK references for timeout options and cancellation rules: [TypeScript](/desktop/wasm/sdk/typescript/sandbox), [Rust](/desktop/wasm/sdk/rust/sandbox), [Python](/desktop/wasm/sdk/python/sandbox), [Go](/desktop/wasm/sdk/go/sandbox), or [Ruby](/desktop/wasm/sdk/ruby/sandbox). Cancelling a wait does not disable automatic cleanup or [lifetime limits](#automatic-lifecycle-policies).
+See your [SDK reference](#reference) for timeout options and cancellation rules. Cancelling a wait does not disable automatic cleanup or [lifetime limits](#automatic-lifecycle-policies).
 
 <CodeGroup>
 ```typescript TypeScript
@@ -125,6 +142,24 @@ sb.stop
 sb = Microsandbox::Sandbox.start("worker")
 ```
 
+```swift Swift
+try await sb.stop()
+
+let restarted = try await Sandbox.start("worker")
+```
+
+```kotlin Kotlin
+sb.stop()
+
+val restarted = Sandbox.start("worker")
+```
+
+```dart Dart
+context.client.stopSandbox('worker');
+
+context.client.startSandbox('worker');
+```
+
 ```bash CLI
 msb stop worker
 msb start worker
@@ -136,6 +171,14 @@ Use `restart` to stop and start in one operation. If the sandbox is already stop
 <CodeGroup>
 ```bash CLI
 msb restart worker
+```
+
+```swift Swift
+let restarted = try await sb.restart()
+```
+
+```kotlin Kotlin
+val restarted = sb.restart()
 ```
 </CodeGroup>
 
@@ -191,6 +234,20 @@ sb = Microsandbox::Sandbox.connect_or_create(
   memory: 1024
 )
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .memory(1024.mib)
+    .connectOrCreate()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .memory(1024.MiB)
+    .connectOrCreate()
+```
 </CodeGroup>
 
 <Warning>
@@ -233,6 +290,21 @@ output, err := sb.Shell(ctx, "echo ready")
 ```ruby Ruby
 sb = Microsandbox::Sandbox.get("worker")
 output = sb.shell("echo ready")
+```
+
+```swift Swift
+let sb = try await Sandbox.get("worker")
+let output = try await sb.shell("echo ready")
+```
+
+```kotlin Kotlin
+val sb = Sandbox.get("worker")
+val output = sb.shell("echo ready")
+```
+
+```dart Dart
+context.client.getSandbox('worker');
+final output = context.client.shell('worker', 'echo ready');
 ```
 </CodeGroup>
 
@@ -376,6 +448,35 @@ handle = Microsandbox::Sandbox.get("worker")
 puts handle.status
 ```
 
+```swift Swift
+let page = try await Sandbox.list()
+for info in page.items {
+    print("\(info.name): \(info.status.rawValue)")
+}
+
+let handle = try await Sandbox.get("worker")
+print(try await handle.status().rawValue)
+```
+
+```kotlin Kotlin
+val page = Sandbox.list()
+for (info in page.items) {
+    println("${info.name}: ${info.status}")
+}
+
+val handle = Sandbox.get("worker")
+println(handle.status())
+```
+
+```dart Dart
+final page = context.client.listSandboxes();
+for (final info in (page['items'] as List)) {
+  print("${info['name']}: ${info['status']}");
+}
+
+print(context.client.sandboxStatus('worker'));
+```
+
 ```bash CLI
 msb ls
 msb ps worker
@@ -408,7 +509,7 @@ result = sb.wait_until_stopped
 ```
 </CodeGroup>
 
-To wait for a specific lifecycle state, use the status-wait method in your SDK: [TypeScript](/desktop/wasm/sdk/typescript/sandbox#sandbox-waitforstatus), [Rust](/desktop/wasm/sdk/rust/sandbox#sb-wait_for_status), [Python](/desktop/wasm/sdk/python/sandbox#sb-wait_for_status), [Go](/desktop/wasm/sdk/go/sandbox#sb-waitforstatus), or [Ruby](/desktop/wasm/sdk/ruby/sandbox#sandbox-wait_for_status). These methods have no built-in timeout; the references explain cancellation limits and how to bound the wait.
+To wait for a specific lifecycle state, use your SDK's status-wait method (see [Reference](#reference)). These methods have no built-in timeout; check your SDK reference for cancellation limits and how to bound the wait.
 
 ## Change configuration
 
@@ -433,6 +534,14 @@ plan = await sb.modify(cpus=4, memory=4096)
 
 ```go Go
 plan, err := sb.Modify(ctx, m.ModifyOptions{CPUs: 4, MemoryMiB: 4096})
+```
+
+```swift Swift
+let plan = try await sb.modify(ModifyOptions(cpus: 4, memory: 4096.mib))
+```
+
+```kotlin Kotlin
+val plan = sb.modify(ModifyOptions(cpus = 4, memory = 4096.MiB))
 ```
 
 ```bash CLI
@@ -489,6 +598,20 @@ ping = sb.ping
 puts "agent reachable in #{ping.fetch("latency_ms")} ms"
 
 sb.touch
+```
+
+```swift Swift
+let ping = try await sb.ping()
+print("agent reachable in \(ping.latencyMs) ms")
+
+_ = try await sb.touch()
+```
+
+```kotlin Kotlin
+val ping = sb.ping()
+println("agent reachable in ${ping.latencyMs} ms")
+
+sb.touch()
 ```
 
 ```bash CLI
@@ -550,6 +673,18 @@ err := sb.Destroy(ctx)
 ```ruby Ruby
 sb.destroy
 ```
+
+```swift Swift
+try await sb.destroy()
+```
+
+```kotlin Kotlin
+sb.destroy()
+```
+
+```dart Dart
+context.client.destroySandbox('worker');
+```
 </CodeGroup>
 
 Use `remove` when the sandbox is already stopped and you want to delete it by name.
@@ -573,6 +708,18 @@ err := m.RemoveSandbox(ctx, "worker")
 
 ```ruby Ruby
 Microsandbox::Sandbox.remove("worker")
+```
+
+```swift Swift
+try await Sandbox.remove("worker")
+```
+
+```kotlin Kotlin
+Sandbox.remove("worker")
+```
+
+```dart Dart
+context.client.removeSandbox('worker');
 ```
 
 ```bash CLI
@@ -654,6 +801,22 @@ sb = Microsandbox::Sandbox.create(
   max_duration: 3600,
   idle_timeout: 300
 )
+```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .maxDurationSeconds(3600)
+    .idleTimeoutSeconds(300)
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .maxDurationSeconds(3600)
+    .idleTimeoutSeconds(300)
+    .create()
 ```
 </CodeGroup>
 
@@ -737,4 +900,4 @@ Use [`msb logs`](/desktop/wasm/cli/sandbox-commands#msb-logs) or the SDK `logs()
 
 ## Reference
 
-For exact lifecycle APIs, see [TypeScript](/desktop/wasm/sdk/typescript/sandbox), [Rust](/desktop/wasm/sdk/rust/sandbox), [Python](/desktop/wasm/sdk/python/sandbox), [Go](/desktop/wasm/sdk/go/sandbox), or [Ruby](/desktop/wasm/sdk/ruby/sandbox).
+For exact lifecycle APIs, see [TypeScript](/desktop/wasm/sdk/typescript/sandbox), [Rust](/desktop/wasm/sdk/rust/sandbox), [Python](/desktop/wasm/sdk/python/sandbox), [Go](/desktop/wasm/sdk/go/sandbox), [Ruby](/desktop/wasm/sdk/ruby/sandbox), [Swift](/desktop/wasm/sdk/swift/sandbox), [Kotlin](/desktop/wasm/sdk/kotlin/sandbox), or [Dart](/desktop/wasm/sdk/dart/sandbox).

@@ -1,69 +1,155 @@
 ---
 title: Filesystem
-description: Read and write files inside a running sandbox
-keywords: ["sandbox filesystem", "read files", "write files", "file operations"]
+description: Read, write, copy, stream, and manage files inside a sandbox
+keywords: ["sandbox filesystem", "read files", "write files", "file operations", "msb copy"]
 icon: "folder-open"
 ---
 
-The filesystem API lets you read, write, and manage files inside a sandbox without mounting volumes or SSH. It uses the same channel as command execution, so it doesn't touch the sandbox's network.
+The filesystem API lets you read, write, copy, stream, and manage files inside a sandbox without mounting a volume or configuring SSH. It runs over the same host-to-guest agent channel as command execution, so it works even when networking is disabled.
 
-Handy for pushing generated code into a sandbox, pulling back results, or inspecting logs without having to pre-mount a shared directory.
+- **All guest paths are absolute** (for example `/app/config.json`). Parent directories must exist before writing a file.
+- **Stopped sandboxes start on demand** for filesystem calls and `msb copy`, just like `exec`.
 
-## Write a file
+| Approach | Best for |
+| --- | --- |
+| **Filesystem API & `msb copy`** | Sending generated code, pulling build artifacts, inspecting logs, or editing individual files |
+| [Volumes](/desktop/native/sandboxes/volumes) | Live shared directories, large workspaces, or persistent data across sandboxes |
+| [SFTP](/desktop/native/sandboxes/ssh#sftp) | Standard SSH file clients and editor integrations |
+
+## Read and write files
+
+Write creates a file if missing and overwrites it if present. Use the raw bytes methods for binary payloads such as images or archives.
 
 <CodeGroup>
 ```typescript TypeScript
 await sb.fs().write("/app/config.json", '{"debug": true}');
+
+const text = await sb.fs().readToString("/app/config.json");
+const raw = await sb.fs().read("/app/logo.png");
 ```
 
 ```rust Rust
 sb.fs().write("/app/config.json", r#"{"debug": true}"#).await?;
+
+let text = sb.fs().read_to_string("/app/config.json").await?;
+let raw = sb.fs().read("/app/logo.png").await?;
 ```
 
 ```python Python
 await sb.fs.write("/app/config.json", b'{"debug": true}')
+
+text = await sb.fs.read_text("/app/config.json")
+raw = await sb.fs.read("/app/logo.png")
 ```
 
 ```go Go
 err := sb.FS().WriteString(ctx, "/app/config.json", `{"debug": true}`)
+
+text, err := sb.FS().ReadString(ctx, "/app/config.json")
+raw, err := sb.FS().Read(ctx, "/app/logo.png")
 ```
 
 ```ruby Ruby
 sb.fs.write("/app/config.json", '{"debug": true}')
+
+text = sb.fs.read("/app/config.json").force_encoding(Encoding::UTF_8)
+raw = sb.fs.read("/app/logo.png")
+```
+
+```swift Swift
+try await sb.fs().write("/app/config.json", text: #"{"debug": true}"#)
+
+let text = try await sb.fs().readToString("/app/config.json")
+let raw = try await sb.fs().read("/app/logo.png")
+```
+
+```kotlin Kotlin
+sb.fs().write("/app/config.json", """{"debug": true}""")
+
+val text = sb.fs().readToString("/app/config.json")
+val raw = sb.fs().read("/app/logo.png")
+```
+
+```dart Dart
+import 'dart:convert';
+import 'dart:typed_data';
+
+context.client.fsWrite(
+  'worker',
+  '/app/config.json',
+  Uint8List.fromList(utf8.encode('{"debug": true}')),
+);
+
+final text = utf8.decode(context.client.fsRead('worker', '/app/config.json'));
+final raw = context.client.fsRead('worker', '/app/logo.png');
 ```
 </CodeGroup>
 
-## Read a file
+## Copy between host and sandbox
+
+Transfer files in either direction in a single call. The CLI also supports copying within a sandbox or directly between two sandboxes.
 
 <CodeGroup>
 ```typescript TypeScript
-const content = await sb.fs().readToString("/app/config.json");
+await sb.fs().copyFromHost("./local-file.txt", "/app/input.txt");
+await sb.fs().copyToHost("/app/output.txt", "./output.txt");
 ```
 
 ```rust Rust
-let content = sb.fs().read_to_string("/app/config.json").await?;
+sb.fs().copy_from_host("./local-file.txt", "/app/input.txt").await?;
+sb.fs().copy_to_host("/app/output.txt", "./output.txt").await?;
 ```
 
 ```python Python
-content = await sb.fs.read_text("/app/config.json")
+await sb.fs.copy_from_host("./local-file.txt", "/app/input.txt")
+await sb.fs.copy_to_host("/app/output.txt", "./output.txt")
 ```
 
 ```go Go
-content, err := sb.FS().ReadString(ctx, "/app/config.json")
+err := sb.FS().CopyFromHost(ctx, "./local-file.txt", "/app/input.txt")
+err = sb.FS().CopyToHost(ctx, "/app/output.txt", "./output.txt")
 ```
 
 ```ruby Ruby
-content = sb.fs.read("/app/config.json").force_encoding(Encoding::UTF_8)
+sb.fs.copy_from_host("./local-file.txt", "/app/input.txt")
+sb.fs.copy_to_host("/app/output.txt", "./output.txt")
+```
+
+```swift Swift
+try await sb.fs().copyFromHost(hostPath: "./local-file.txt", guestPath: "/app/input.txt")
+try await sb.fs().copyToHost(guestPath: "/app/output.txt", hostPath: "./output.txt")
+```
+
+```kotlin Kotlin
+sb.fs().copyFromHost("./local-file.txt", "/app/input.txt")
+sb.fs().copyToHost("/app/output.txt", "./output.txt")
+```
+
+```bash CLI
+# Host to sandbox and sandbox to host
+msb copy ./local-file.txt worker:/app/input.txt
+msb copy worker:/app/output.txt ./output.txt
+
+# Within a sandbox or between two sandboxes
+msb copy worker:/app/a.txt worker:/app/b.txt
+msb copy worker:/app/a.txt other:/app/a.txt
 ```
 </CodeGroup>
 
-## List a directory
+## List and inspect
+
+List directory entries, check whether a path exists, or inspect file metadata (`kind`, `size`, `mode`, timestamps).
 
 <CodeGroup>
 ```typescript TypeScript
 const entries = await sb.fs().list("/app");
 for (const entry of entries) {
-    console.log(`${entry.path}: ${entry.kind}`);
+  console.log(`${entry.path}: ${entry.kind}`);
+}
+
+if (await sb.fs().exists("/app/config.json")) {
+  const meta = await sb.fs().stat("/app/config.json");
+  console.log(meta.size, meta.mode);
 }
 ```
 
@@ -72,12 +158,21 @@ let entries = sb.fs().list("/app").await?;
 for entry in entries {
     println!("{}: {:?}", entry.path, entry.kind);
 }
+
+if sb.fs().exists("/app/config.json").await? {
+    let meta = sb.fs().stat("/app/config.json").await?;
+    println!("{} {:o}", meta.size, meta.mode);
+}
 ```
 
 ```python Python
 entries = await sb.fs.list("/app")
 for entry in entries:
     print(f"{entry.path}: {entry.kind}")
+
+if await sb.fs.exists("/app/config.json"):
+    meta = await sb.fs.stat("/app/config.json")
+    print(meta.size, meta.mode)
 ```
 
 ```go Go
@@ -85,41 +180,171 @@ entries, err := sb.FS().List(ctx, "/app")
 for _, entry := range entries {
     fmt.Printf("%s: %s\n", entry.Path, entry.Kind)
 }
+
+ok, err := sb.FS().Exists(ctx, "/app/config.json")
+if ok {
+    meta, err := sb.FS().Stat(ctx, "/app/config.json")
+    fmt.Println(meta.Size, meta.Mode)
+}
 ```
 
 ```ruby Ruby
 sb.fs.list("/app").each do |entry|
   puts "#{entry.fetch("path")}: #{entry.fetch("kind")}"
 end
+
+if sb.fs.exists?("/app/config.json")
+  meta = sb.fs.stat("/app/config.json")
+  puts "#{meta.fetch("size")} #{meta.fetch("mode")}"
+end
+```
+
+```swift Swift
+let entries = try await sb.fs().list("/app")
+for entry in entries {
+    print("\(entry.path): \(entry.kind)")
+}
+
+if try await sb.fs().exists("/app/config.json") {
+    let meta = try await sb.fs().stat("/app/config.json")
+    print(meta.size, meta.mode)
+}
+```
+
+```kotlin Kotlin
+val entries = sb.fs().list("/app")
+for (entry in entries) {
+    println("${entry.path}: ${entry.kind}")
+}
+
+if (sb.fs().exists("/app/config.json")) {
+    val meta = sb.fs().stat("/app/config.json")
+    println("${meta.size} ${meta.mode}")
+}
+```
+
+```dart Dart
+final entries = context.client.fsList('worker', '/app');
+for (final entry in entries) {
+  print('${entry['path']}: ${entry['kind']}');
+}
+```
+</CodeGroup>
+
+## Create, move, and delete
+
+Create directories, copy or rename files inside the guest, and remove files or directories.
+
+<CodeGroup>
+```typescript TypeScript
+const fs = sb.fs();
+await fs.mkdir("/app/out");
+await fs.copy("/app/config.json", "/app/out/config.json");
+await fs.rename("/app/out/config.json", "/app/out/app.json");
+await fs.remove("/app/out/app.json");
+await fs.removeDir("/app/out");
+```
+
+```rust Rust
+let fs = sb.fs();
+fs.mkdir("/app/out").await?;
+fs.copy("/app/config.json", "/app/out/config.json").await?;
+fs.rename("/app/out/config.json", "/app/out/app.json").await?;
+fs.remove("/app/out/app.json").await?;
+fs.remove_dir("/app/out").await?;
+```
+
+```python Python
+await sb.fs.mkdir("/app/out")
+await sb.fs.copy("/app/config.json", "/app/out/config.json")
+await sb.fs.rename("/app/out/config.json", "/app/out/app.json")
+await sb.fs.remove("/app/out/app.json")
+await sb.fs.remove_dir("/app/out")
+```
+
+```go Go
+fs := sb.FS()
+_ = fs.Mkdir(ctx, "/app/out")
+_ = fs.Copy(ctx, "/app/config.json", "/app/out/config.json")
+_ = fs.Rename(ctx, "/app/out/config.json", "/app/out/app.json")
+_ = fs.Remove(ctx, "/app/out/app.json")
+_ = fs.RemoveDir(ctx, "/app/out")
+```
+
+```ruby Ruby
+fs = sb.fs
+fs.mkdir("/app/out")
+fs.copy("/app/config.json", "/app/out/config.json")
+fs.rename("/app/out/config.json", "/app/out/app.json")
+fs.remove("/app/out/app.json")
+fs.remove_dir("/app/out")
+```
+
+```swift Swift
+let fs = sb.fs()
+try await fs.mkdir("/app/out")
+try await fs.copy(from: "/app/config.json", to: "/app/out/config.json")
+try await fs.rename(from: "/app/out/config.json", to: "/app/out/app.json")
+try await fs.remove("/app/out/app.json")
+try await fs.removeDir("/app/out")
+```
+
+```kotlin Kotlin
+val fs = sb.fs()
+fs.mkdir("/app/out")
+fs.copy("/app/config.json", "/app/out/config.json")
+fs.rename("/app/out/config.json", "/app/out/app.json")
+fs.remove("/app/out/app.json")
+fs.removeDir("/app/out")
 ```
 </CodeGroup>
 
 ## Stream large files
 
-For files too large to fit in memory, use streaming. Data is transferred in chunks of approximately 3 MiB each.
+For files too large to buffer in memory, stream reads and writes in chunks (around 3 MiB per chunk). Always close write streams to flush and finalize the file.
 
 <CodeGroup>
 ```typescript TypeScript
+// Stream a large file out of the sandbox
 const stream = await sb.fs().readStream("/app/data.bin");
 for await (const chunk of stream) {
-    processChunk(chunk); // chunk is a Uint8Array
+  processChunk(chunk); // Uint8Array
 }
+
+// Stream a large file into the sandbox
+await using sink = await sb.fs().writeStream("/app/out.bin");
+await sink.write(firstChunk);
+await sink.write(secondChunk);
 ```
 
 ```rust Rust
+// Stream a large file out of the sandbox
 let mut stream = sb.fs().read_stream("/app/data.bin").await?;
 while let Some(chunk) = stream.recv().await? {
     process(&chunk);
 }
+
+// Stream a large file into the sandbox
+let sink = sb.fs().write_stream("/app/out.bin").await?;
+sink.write(&first_chunk).await?;
+sink.write(&second_chunk).await?;
+sink.close().await?;
 ```
 
 ```python Python
+# Stream a large file out of the sandbox
 stream = await sb.fs.read_stream("/app/data.bin")
 async for chunk in stream:
     process(chunk)
+
+# Stream a large file into the sandbox
+async with await sb.fs.write_stream("/app/out.bin") as sink:
+    await sink.write(first_chunk)
+    await sink.write(second_chunk)
 ```
 
 ```go Go
+// Stream a large file out of the sandbox
 stream, err := sb.FS().ReadStream(ctx, "/app/data.bin")
 for {
     chunk, err := stream.Recv(ctx)
@@ -131,40 +356,21 @@ for {
     }
     process(chunk)
 }
-```
 
-</CodeGroup>
-
-## Copy from host
-
-Copy a file from the host machine into the sandbox in a single call.
-
-<CodeGroup>
-```typescript TypeScript
-await sb.fs().copyFromHost("./local-file.txt", "/app/remote-file.txt");
-```
-
-```rust Rust
-sb.fs().copy_from_host("./local-file.txt", "/app/remote-file.txt").await?;
-```
-
-```python Python
-await sb.fs.copy_from_host("./local-file.txt", "/app/remote-file.txt")
-```
-
-```go Go
-err := sb.FS().CopyFromHost(ctx, "./local-file.txt", "/app/remote-file.txt")
-```
-
-```ruby Ruby
-sb.fs.copy_from_host("./local-file.txt", "/app/remote-file.txt")
+// Stream a large file into the sandbox
+ws, err := sb.FS().WriteStream(ctx, "/app/out.bin")
+if err != nil {
+    return err
+}
+if _, err := ws.Write(firstChunk); err != nil {
+    return err
+}
+if err := ws.Close(ctx); err != nil {
+    return err
+}
 ```
 </CodeGroup>
-
-<Tip>
-  If you need to transfer many files at once, consider using a [bind-mounted volume](/desktop/native/sandboxes/volumes) instead. Volumes give the guest direct filesystem access, whereas the filesystem API transfers each file individually. For bulk operations, volumes are significantly faster.
-</Tip>
 
 ## Reference
 
-For exact filesystem APIs, see [TypeScript](/desktop/native/sdk/typescript/filesystem), [Rust](/desktop/native/sdk/rust/filesystem), [Python](/desktop/native/sdk/python/filesystem), [Go](/desktop/native/sdk/go/filesystem), or [Ruby](/desktop/native/sdk/ruby/filesystem). For host-to-sandbox copies, see [`msb copy`](/desktop/native/cli/sandbox-commands#msb-copy).
+For exact filesystem APIs, see [TypeScript](/desktop/native/sdk/typescript/filesystem), [Rust](/desktop/native/sdk/rust/filesystem), [Python](/desktop/native/sdk/python/filesystem), [Go](/desktop/native/sdk/go/filesystem), [Ruby](/desktop/native/sdk/ruby/filesystem), [Swift](/desktop/native/sdk/swift/filesystem), or [Kotlin](/desktop/native/sdk/kotlin/filesystem). For CLI transfers, see [`msb copy`](/desktop/native/cli/sandbox-commands#msb-copy).

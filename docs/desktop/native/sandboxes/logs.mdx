@@ -51,6 +51,16 @@ entries, err := handle.Logs(ctx, m.LogOptions{})
 sb = Microsandbox::Sandbox.get("web")
 entries = sb.logs
 ```
+
+```swift Swift
+let handle = try await Sandbox.get("web")
+let entries = try await handle.logs()
+```
+
+```kotlin Kotlin
+val handle = Sandbox.get("web")
+val entries = handle.logs()
+```
 </CodeGroup>
 
 Use log options to filter at read time:
@@ -89,6 +99,14 @@ recent, err := handle.Logs(ctx, m.LogOptions{
 
 ```ruby Ruby
 recent = sb.logs(tail: 50, sources: [:stdout, :stderr])
+```
+
+```swift Swift
+let recent = try await handle.logs(LogReadOptions(tail: 50))
+```
+
+```kotlin Kotlin
+val recent = handle.logs(LogReadOptions(tail = 50))
 ```
 </CodeGroup>
 
@@ -140,4 +158,4 @@ Sandbox logs live under `<sandbox-dir>/logs/`:
 
 ## Reference
 
-For exact log APIs, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), or [Ruby](/desktop/native/sdk/ruby/sandbox). For local log retrieval and follow mode, see [`msb logs`](/desktop/native/cli/sandbox-commands#msb-logs).
+For exact log APIs, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), [Ruby](/desktop/native/sdk/ruby/sandbox), [Swift](/desktop/native/sdk/swift/sandbox), or [Kotlin](/desktop/native/sdk/kotlin/sandbox). For local log retrieval and follow mode, see [`msb logs`](/desktop/native/cli/sandbox-commands#msb-logs).

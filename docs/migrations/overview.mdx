@@ -17,12 +17,12 @@ When upgrading microsandbox, check the version guides below for changes that aff
 
 ## Cloud
 
-Before updating a Cloud application, record which SDK version it uses and check for an explicit `MSB_API_URL` in your deployment. After following the [v0.8 migration guide](/migrations/v0.8#cloud-sdk-connections), confirm that lookups return sandboxes in the expected organization and run the [temporary sandbox example](/cloud/getting-started/quickstart) with your deployment environment.
+Before updating a Cloud application, record which SDK version it uses and check for an explicit `MSB_API_URL` in your deployment. After following the [v0.8 migration guide](/migrations/v0.8#cloud-sdk-connections), confirm that lookups return sandboxes in the expected organization and run the [temporary sandbox example](/cloud/quickstart) with your deployment environment.
 
 ## Wasm previews
 
 While Desktop Wasm, Mobile, and Web runtimes are in preview, test each build against a copy of your data before upgrading:
 
-- **Desktop (Wasm VM)** — [Save a disk snapshot](/desktop/wasm/snapshots) and stop the VM before replacing the worker. Keep the old runtime available until you verify the new build, [install the updated worker](/desktop/wasm/quickstart#check-the-worker), and confirm `msb run --wasm alpine -- uname -s` prints `Linux`.
-- **Mobile** — Update the kernel, guest agent, and filesystem in the [app bundle](/mobile/quickstart#prepare-the-assets) together. Keep user files in the native workspace before switching builds, and test both upgrading an existing session and a clean installation.
-- **Web** — Let users export files they want to keep before deploying; memory snapshots depend on the kernel that saved them. [Build the SDK and stage the matching guest agent](/web/quickstart#prepare-the-browser-sdk), deploy the kernel, worker, and agent together, and test both fresh and returning browser caches.
+- **Desktop (Wasm VM):** Save a [disk snapshot](/desktop/wasm/sandboxes/snapshots) and stop the VM before replacing the worker. Keep the old runtime available until you verify the new build, [install the worker](/desktop/wasm/quickstart#check-the-worker), and confirm `msb run --wasm alpine -- uname -s` prints `Linux`.
+- **Mobile:** Update the kernel, guest agent, and filesystem in the [app bundle](/mobile/quickstart#prepare-the-assets) together. Keep user files in the native workspace before switching builds, and test both upgrading an existing session and a clean installation.
+- **Web:** Let users export files they want to keep before deploying; memory snapshots depend on the kernel that saved them. Prepare the [browser SDK](/web/quickstart#prepare-the-browser-sdk), deploy the kernel, worker, and agent together, and test both fresh and returning browser caches.

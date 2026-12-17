@@ -15,7 +15,7 @@ suspend fun execWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): Exe
 suspend fun shell(script: String): ExecOutput
 ```
 
-Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
+Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes()`, `stderrBytes()`).
 
 <Accordion title="Example">
 
@@ -24,7 +24,7 @@ val out = sb.execWith("sh") {
     args("-c", "echo \$MSG")
     cwd("/tmp")
     env("MSG", "hello")
-    timeoutMs(5_000)
+    timeoutMilliseconds(5_000)
 }
 println(out.stdout())
 ```

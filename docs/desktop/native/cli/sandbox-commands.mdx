@@ -712,7 +712,10 @@ Env and workdir changes on a running sandbox apply to commands started afterward
 
 <Accordion title="Secret updates, substitution, and passthrough">
 
-`--secret` reads the same-named host environment variable; inline values are rejected. Options are `query`, `body`, `no-headers`, `headers=[FIELD,...]` (substitute only in those header fields; `headers=*` restores all headers, `*` cannot be combined with named fields, and `headers=` cannot be combined with `no-headers`), and `passthrough=HOST` or `passthrough=[HOST,...]`. Restrict `headers` to the credential header the API reads, since substituting in every header lets a reflecting endpoint return the secret to the guest. Without `query`, `body`, `no-headers`, or `headers=`, modify keeps the secret's current substitution rule. Any of them replaces the whole rule, and unstated locations reset to defaults, so `query` alone re-enables every header. Repeated declarations merge. See [secret updates](/desktop/native/sandboxes/secrets#update-secrets).
+- `--secret` reads the matching host environment variable; inline values are rejected.
+- Supported options: `query`, `body`, `no-headers`, `headers=[FIELD,...]` (`headers=*` restores all headers; `*` cannot combine with named fields, and `headers=` cannot combine with `no-headers`), and `passthrough=HOST` or `passthrough=[HOST,...]`.
+- Restrict `headers` to the credential header the API expects so a reflecting endpoint cannot return the secret to the guest.
+- Omitting location options keeps the secret's existing rule. Passing any location option replaces the entire rule and resets omitted locations to defaults (for example, `query` alone re-enables all headers). Repeated declarations merge. See [secret updates](/desktop/native/sandboxes/secrets#update-secrets).
 
 </Accordion>
 
@@ -779,7 +782,7 @@ msb exec devbox -- ls -la /app
 
 <span id="managed-exec-jobs" />
 
-Use `--detach` to keep a command running after you disconnect. It requires a running local sandbox and prints a job ID after startup is confirmed. See [background jobs](/desktop/native/sandboxes/commands#managed-jobs) for logs, reattachment, and lifecycle details.
+Use `--detach` to keep a command running after you disconnect. It requires a running local sandbox and prints a job ID after startup is confirmed. See [background jobs](/desktop/native/sandboxes/jobs) for logs, reattachment, and lifecycle details.
 
 | Flag | Description |
 |------|-------------|

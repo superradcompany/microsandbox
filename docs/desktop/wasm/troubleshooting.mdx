@@ -1,13 +1,67 @@
 ---
 title: Troubleshoot the Wasm worker
 sidebarTitle: Troubleshooting
-description: Check the part of startup that failed before changing the VM settings.
+description: Diagnose Wasm worker installation, capability, startup, and snapshot issues.
 ---
 
-## The CLI can’t find a worker
+Start with `msb doctor` and `msb self runtime list` to verify that the CLI can locate and run the Wasm worker.
 
-Run `msb self runtime list` in the same shell as the failing command. [Install the worker](/desktop/wasm/quickstart#check-the-worker) if it’s missing. For a source build, check that the guest agent is a static arm64 Linux binary and `node --version` reports version 24 or later.
+## The CLI cannot find a worker
+
+Run `msb self runtime list` in the same shell as the failing command. If `wasm` is missing, [install the worker](/desktop/wasm/quickstart#install-the-wasm-runtime):
+
+```bash
+msb self runtime install wasm
+msb doctor
+```
+
+For a source build, verify that `node --version` is 24 or later and `build/agentd` is a static `aarch64` Linux binary.
+
+## Worker capability or version mismatch
+
+If `msb` reports that the installed `msb-wasm-worker` is missing a required capability (such as `p9_state_restore`, `managed_disk_identity`, or `unavailable_block_device`), the worker binary in `$MSB_HOME` is older than your `msb` binary.
+
+Reinstall the matching worker bundle and re-check:
+
+```bash
+msb self runtime install wasm
+msb doctor
+```
 
 ## The VM starts with the wrong runtime
 
-Use `--wasm` when you create the sandbox. Existing names retain the runtime they were created with. Use a fresh name to [check the worker](/desktop/wasm/quickstart#check-the-worker).
+Existing sandbox names keep the runtime they were created with. To switch to Wasm, pass `--wasm` (or `.runtime("wasm")` in an SDK) with a fresh sandbox name, or set Wasm as the default for new sandboxes with `msb self runtime default wasm`.
+
+## Memory of 4 GiB or more fails to start
+
+Setting `memory` or `max_memory` to `4096` MiB or higher requires the `memory64` Wasm kernel. Keep `memory` and `max_memory` below 4 GiB unless the `memory64` kernel is installed.
+
+## Configuration option rejected at startup
+
+The Wasm runtime fails closed on options that only apply to hardware hypervisors or exceed worker limits:
+
+- **Rejected options:** `nested_virt`, non-default `thp`, custom in-process `virtiofs`, and non-stream vsock on non-Unix hosts.
+- **Worker limits:** up to 16 vCPUs and up to 16 block devices (including the root disk).
+
+See [Wasm runtime](/desktop/wasm/sandboxes/vm-backends) for the full list of supported and rejected options.
+
+## Full snapshot restore fails on host mounts
+
+Full snapshots record the host mounts that were attached at capture time. If a mounted host directory was moved, removed, or replaced:
+
+- Restore the original host directory path before restoring the snapshot.
+- Pass `--allow-missing-resources` if the workload can continue with missing 9P host shares marked unavailable.
+- Restore with `--disk-only` if you only need the saved filesystem without resuming memory state.
+
+## Root disk growth fails on a running sandbox
+
+The Wasm kernel needs a restart to see a larger root disk. Pass `--next-start` to defer growth until the next boot, or `--restart` to apply it immediately. See [Grow the root disk](/desktop/wasm/sandboxes/tuning#root-disk-growth).
+
+## Inspect logs and state
+
+When a guest process exits unexpectedly or fails to boot, inspect the sandbox metadata and logs:
+
+```bash
+msb inspect <sandbox>
+msb logs <sandbox> --tail 100
+```

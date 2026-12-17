@@ -58,6 +58,31 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .label("app", "engine")
+    .label("user.id", "alice")
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .label("app", "engine")
+    .label("user.id", "alice")
+    .create()
+```
+
+```dart Dart
+final config = Sandbox.builder('worker')
+    .image('python')
+    .label('app', 'engine')
+    .label('user.id', 'alice')
+    .build();
+context.client.createSandbox(config);
+```
+
 ```bash CLI
 msb create python --name worker \
   --label app=engine \
@@ -157,4 +182,4 @@ High-cardinality labels can increase the number of metric series your backend st
 
 ## Reference
 
-For exact label and sandbox-selection APIs, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), or [Ruby](/desktop/native/sdk/ruby/sandbox). For label-aware fleet commands, see [Sandbox commands](/desktop/native/cli/sandbox-commands).
+For exact label and sandbox-selection APIs, see [TypeScript](/desktop/native/sdk/typescript/sandbox), [Rust](/desktop/native/sdk/rust/sandbox), [Python](/desktop/native/sdk/python/sandbox), [Go](/desktop/native/sdk/go/sandbox), [Ruby](/desktop/native/sdk/ruby/sandbox), [Swift](/desktop/native/sdk/swift/sandbox), [Kotlin](/desktop/native/sdk/kotlin/sandbox), or [Dart](/desktop/native/sdk/dart/sandbox). For label-aware fleet commands, see [Sandbox commands](/desktop/native/cli/sandbox-commands).

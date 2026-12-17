@@ -29,9 +29,7 @@ print(output.code == 0 ? output.stdout() : output.stderr());
 
 ## Stream output or open a terminal
 
-Use `execStream()` to receive stdout, stderr, and the exit status as events. For an interactive shell from your app UI, use `execStreamWith()` with a PTY. Forward the user's input to stdin and resize the PTY when the view changes.
-
-See the streaming examples for [Swift](/mobile/sdk/swift/execution), [Kotlin](/mobile/sdk/kotlin/execution), and [Dart](/mobile/sdk/dart/execution).
+Use `execStream()` to receive stdout, stderr, and the exit status as events. For an interactive shell from your app UI, use `execStreamWith()` with a PTY. Forward the user's input to stdin and resize the PTY when the view changes. See [Reference](#reference) for streaming examples.
 
 ## Run a background job
 
@@ -86,3 +84,7 @@ console.log(output.stdout().trim());
 This prints `Linux`. For a long-running command, [stream its output](/mobile/sdk/typescript/execution#stream-output) as it arrives.
 
 </Accordion>
+
+## Reference
+
+For streaming and execution APIs, see [Swift](/mobile/sdk/swift/execution), [Kotlin](/mobile/sdk/kotlin/execution), or [Dart](/mobile/sdk/dart/execution).

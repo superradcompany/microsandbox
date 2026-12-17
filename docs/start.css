@@ -8,17 +8,14 @@
   --pink: #ae3166;
   color: #1c1a22;
   container-type: inline-size;
-  width: min(76rem, 92%);
-  /* Mintlify's anchor offset leaves room for the navbar and a little breathing
-     space below the picker. Short screens can scroll the full page. */
-  min-height: calc(100svh - var(--scroll-mt, 152px));
+  width: 100%;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  align-content: center;
-  margin-inline: auto;
-  padding-block: 2rem;
+  align-content: start;
+  margin: 0.5rem auto 4.5rem;
+  padding-block: 0;
   font-size: 1rem;
-  line-height: 1.55;
+  line-height: 1.5;
 }
 .dark .msb-start {
   --line: #34343c;
@@ -31,7 +28,7 @@
   color: #f6f5f8;
 }
 .msb-start h1 {
-  margin: 0 0 clamp(1.75rem, 6vh, 4rem);
+  margin: 0 0 0.85rem;
   color: inherit;
   font-size: clamp(1.85rem, 4cqw, 2.65rem);
   line-height: 1.15;
@@ -39,6 +36,15 @@
   letter-spacing: -.04em;
   text-wrap: balance;
   text-align: center;
+}
+.msb-intro-lead {
+  max-width: 44rem;
+  margin: 0 auto clamp(1.5rem, 4vh, 2.5rem);
+  text-align: center;
+  color: var(--copy);
+  font-size: 1.02rem;
+  line-height: 1.6;
+  text-wrap: balance;
 }
 .msb-start a {
   color: inherit;
@@ -66,8 +72,8 @@
 .msb-choice:nth-child(n + 3) { border-top: 1px solid var(--line); }
 .msb-scene {
   display: block;
-  height: clamp(6.5rem, 13cqw, 8.5rem);
-  background: var(--scene) center / auto 94% no-repeat,
+  height: clamp(4.25rem, 9cqw, 5.75rem);
+  background: var(--scene) center / auto 90% no-repeat,
               radial-gradient(var(--dots) .85px, transparent 1px) center / 11px 11px;
   mask-image: linear-gradient(black 86%, transparent);
 }
@@ -76,17 +82,17 @@
   flex: 1;
   flex-direction: column;
   text-align: center;
-  padding: .6rem clamp(1rem, 2.75cqw, 1.65rem) 1.35rem;
+  padding: .45rem clamp(.85rem, 2.25cqw, 1.35rem) .95rem;
 }
 .msb-copy .msb-choice-title {
-  font-size: 1.25rem;
+  font-size: 1.12rem;
   line-height: 1.25;
   font-weight: 600;
   letter-spacing: -.025em;
 }
 .msb-copy > span:not(.msb-choice-title) {
-  margin: .35rem 0 .75rem;
-  font-size: .94rem;
+  margin: .25rem 0 .55rem;
+  font-size: .9rem;
   color: var(--copy);
   text-wrap: balance;
 }
@@ -112,9 +118,9 @@
 @container (min-width: 68rem) {
   .msb-choices { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .msb-choice + .msb-choice { border: 0; border-left: 1px solid var(--line); }
-  .msb-copy { padding: .75rem 1.35rem 1.65rem; }
+  .msb-copy { padding: .55rem 1.1rem 1.15rem; }
   .msb-links { column-gap: 1rem; }
-  .msb-scene { height: 10rem; }
+  .msb-scene { height: 6.25rem; }
 }
 @container (max-width: 580px) {
   .msb-scene { height: clamp(5rem, 24cqw, 7rem); }
@@ -140,8 +146,8 @@
   align-items: center;
   gap: .75rem;
   width: min(100%, 26rem);
-  margin: 2rem auto;
-  padding: .85rem 1rem;
+  margin: 1.35rem auto 0;
+  padding: .75rem 1rem;
   overflow: hidden;
   background: var(--tint);
   border: 1px solid var(--edge);
@@ -168,16 +174,12 @@
   #content .msb-invite span { font-size: .9rem; }
 }
 
-/* Mintlify routes / to its first visible tab. Keep the introduction registered
-   there and use the wordmark as its only link in the desktop navigation. */
-#navbar .nav-tabs-item[href="/getting-started/introduction"] { display: none; }
-
-/* Custom pages have no article hierarchy. Keep the navigation drawer accessible
-   on phones without repeating the page title in a breadcrumb. */
-body:has(.msb-start, #msb-playground) #navbar button:has(use[href$="-Menu"]) > div + div {
+/* Custom full-screen pages have no article hierarchy. Keep the navigation drawer
+   accessible on phones without repeating the page title in a breadcrumb. */
+body:has(#msb-playground) #navbar button:has(use[href$="-Menu"]) > div + div {
   display: none;
 }
-body:has(.msb-start, #msb-playground) #navbar button:has(use[href$="-Menu"]) .sr-only {
+body:has(#msb-playground) #navbar button:has(use[href$="-Menu"]) .sr-only {
   position: static;
   width: auto;
   height: auto;
@@ -185,7 +187,7 @@ body:has(.msb-start, #msb-playground) #navbar button:has(use[href$="-Menu"]) .sr
   clip: auto;
   clip-path: none;
 }
-body:has(.msb-start, #msb-playground) #navbar button:has(use[href$="-Menu"]) > div:first-child {
+body:has(#msb-playground) #navbar button:has(use[href$="-Menu"]) > div:first-child {
   display: flex;
   align-items: center;
   flex-direction: row-reverse;

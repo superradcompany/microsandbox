@@ -122,6 +122,78 @@ rescue Microsandbox::Error => error
   warn error.message
 end
 ```
+
+```swift Swift
+// Catch MicrosandboxError and switch on its typed code.
+import Microsandbox
+
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .connectOrCreate()
+
+do {
+    let output = try await sb.exec("python", args: ["script.py"])
+    if !output.success {
+        print("Exit \(output.code): \(output.stderr())")
+    }
+} catch let err as MicrosandboxError {
+    switch err.code {
+    case .execTimeout:
+        print("Timed out: \(err.message)")
+    case .runtime:
+        print("Runtime: \(err.message)")
+    default:
+        throw err
+    }
+}
+```
+
+```kotlin Kotlin
+// Catch dedicated MicrosandboxException subclasses.
+import dev.microsandbox.*
+
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .connectOrCreate()
+
+try {
+    val output = sb.exec("python", "script.py")
+    if (!output.success) {
+        System.err.println("Exit ${output.code}: ${output.stderr()}")
+    }
+} catch (e: ExecTimeoutException) {
+    System.err.println("Timed out: ${e.message}")
+} catch (e: SandboxRuntimeException) {
+    System.err.println("Runtime: ${e.message}")
+}
+```
+
+```dart Dart
+// Catch MicrosandboxException and inspect e.code.
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker').image('python').build();
+  context.client.createSandbox(config);
+
+  final output = context.client.exec('worker', 'python', ['script.py']);
+  if (!output.success) {
+    print('Exit ${output.code}: ${output.stderr()}');
+  }
+} on MicrosandboxException catch (e) {
+  switch (e.code) {
+    case MicrosandboxErrorCode.execTimeout:
+      print('Timed out: ${e.message}');
+    case MicrosandboxErrorCode.runtime:
+      print('Runtime: ${e.message}');
+    default:
+      rethrow;
+  }
+} finally {
+  context.close();
+}
+```
 </CodeGroup>
 
 ## Spawn-time exec failures
@@ -217,6 +289,45 @@ rescue Microsandbox::Error => e
   warn "Program could not be started: #{e.message}"
 end
 ```
+
+```swift Swift
+import Microsandbox
+
+do {
+    let output = try await sb.exec("nonexistent")
+    // If the program ran, check output.success and output.code.
+    _ = output
+} catch let err as MicrosandboxError where err.code == .execFailed {
+    print("Program could not be started: \(err.message)")
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ExecFailedException
+
+try {
+    val output = sb.exec("nonexistent")
+    // If the program ran, check output.success and output.code.
+} catch (e: ExecFailedException) {
+    System.err.println("Program could not be started: ${e.message}")
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+try {
+  final output = context.client.exec('worker', 'nonexistent');
+  // If the program ran, check output.success and output.code.
+  print(output.code);
+} on MicrosandboxException catch (e) {
+  if (e.code == MicrosandboxErrorCode.execFailed) {
+    print('Program could not be started: ${e.message}');
+  } else {
+    rethrow;
+  }
+}
+```
 </CodeGroup>
 
 <Accordion title="Structured spawn-failure details">
@@ -281,6 +392,46 @@ begin
 rescue Microsandbox::SandboxAlreadyExistsError
   warn "sandbox already exists; use connect_or_create to reuse it or replace: true to recreate it"
 end
+```
+
+```swift Swift
+import Microsandbox
+
+do {
+    let sb = try await Sandbox.builder("worker").image("alpine").create()
+    _ = sb
+} catch let err as MicrosandboxError where err.code == .sandboxAlreadyExists {
+    print("sandbox already exists; use connectOrCreate() or pass replace()")
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+import dev.microsandbox.SandboxAlreadyExistsException
+
+try {
+    val sb = Sandbox.builder("worker").image("alpine").create()
+} catch (e: SandboxAlreadyExistsException) {
+    System.err.println("sandbox already exists; use connectOrCreate() or pass replace()")
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker').image('alpine').build();
+  context.client.createSandbox(config);
+} on MicrosandboxException catch (e) {
+  if (e.code == MicrosandboxErrorCode.sandboxAlreadyExists) {
+    print('sandbox already exists; pass replace() to recreate it');
+  } else {
+    rethrow;
+  }
+} finally {
+  context.close();
+}
 ```
 </CodeGroup>
 
@@ -405,6 +556,51 @@ rescue Microsandbox::Error => e
   warn "Sandbox failed to start: #{e.message}"
 end
 ```
+
+```swift Swift
+import Microsandbox
+
+do {
+    let sb = try await Sandbox.builder("svc").image("alpine").create()
+    _ = sb
+} catch let err as MicrosandboxError where err.code == .bootStart {
+    print("Sandbox failed to start: \(err.message)")
+} catch let err as MicrosandboxError {
+    print("Sandbox creation error (\(err.code.rawValue)): \(err.message)")
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.BootStartException
+import dev.microsandbox.MicrosandboxException
+import dev.microsandbox.Sandbox
+
+try {
+    val sb = Sandbox.builder("svc").image("alpine").create()
+} catch (e: BootStartException) {
+    System.err.println("Sandbox failed to start: ${e.message}")
+} catch (e: MicrosandboxException) {
+    System.err.println("Sandbox creation error (${e.code}): ${e.message}")
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('svc').image('alpine').build();
+  context.client.createSandbox(config);
+} on MicrosandboxException catch (e) {
+  if (e.code == MicrosandboxErrorCode.bootStart) {
+    print('Sandbox failed to start: ${e.message}');
+  } else {
+    print('Sandbox creation error (${e.code.wireCode}): ${e.message}');
+  }
+} finally {
+  context.close();
+}
+```
 </CodeGroup>
 
 Startup errors include guest initialization failures, such as a user missing from the image.
@@ -476,5 +672,70 @@ Microsandbox::Sandbox.with("temp", image: "python", replace: true) do |sandbox|
   output = sandbox.exec("python", ["-c", "print('hello')"])
   puts output.stdout
 end
+```
+
+```swift Swift
+import Microsandbox
+
+func runTemporary() async throws -> String {
+    let sb = try await Sandbox.builder("temp")
+        .image("python")
+        .replace()
+        .create()
+
+    do {
+        let output = try await sb.exec("python", args: ["-c", "print('hello')"])
+        try await sb.stop()
+        return output.stdout()
+    } catch {
+        try? await sb.stop()
+        throw error
+    }
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.*
+
+suspend fun runTemporary(): String {
+    val sb = Sandbox.builder("temp")
+        .image("python")
+        .replace()
+        .create()
+
+    try {
+        val output = sb.exec("python", "-c", "print('hello')")
+        return output.stdout()
+    } finally {
+        sb.stop()
+    }
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+String runTemporary() {
+  final context = LocalContext();
+  try {
+    final config = Sandbox.builder('temp')
+        .image('python')
+        .replace()
+        .build();
+    context.client.createSandbox(config);
+    try {
+      final output = context.client.exec(
+        'temp',
+        'python',
+        ['-c', "print('hello')"],
+      );
+      return output.stdout();
+    } finally {
+      context.client.stopSandbox('temp');
+    }
+  } finally {
+    context.close();
+  }
+}
 ```
 </CodeGroup>

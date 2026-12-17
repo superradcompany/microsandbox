@@ -1281,7 +1281,7 @@ Another startup error. Inspect `errno`, `message`, and `stage` for details.
 
 ## Managed jobs
 
-Run and reconnect to background commands. See [Background jobs](/desktop/native/sandboxes/commands#background-jobs) for lifecycle, retention, and runtime limits.
+Run and reconnect to background commands. See [Background jobs](/desktop/native/sandboxes/jobs) for lifecycle, retention, and runtime limits.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">exec_detached()</span>
 
@@ -1483,7 +1483,7 @@ Release the attachment. Detaching or dropping it leaves the job and its input op
 async fn interact_terminal(&self) -> JobResult<Option<i32>>
 ```
 
-Connect the host terminal, handle resizing, and restore raw mode on exit. Requires terminal stdin. Returns an exit code on completion or `None` on detach. See [interrupted input](/desktop/native/sandboxes/commands#background-jobs) for Ctrl-], the 1 MiB lookahead limit, two-second drain, and `input_not_flushed` errors.
+Connect the host terminal, handle resizing, and restore raw mode on exit. Requires terminal stdin. Returns an exit code on completion or `None` on detach. See [interrupted input](/desktop/native/sandboxes/jobs#timeouts-and-interrupted-input) for Ctrl-], the 1 MiB lookahead limit, two-second drain, and `input_not_flushed` errors.
 
 ### JobListBuilder
 

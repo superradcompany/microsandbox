@@ -52,6 +52,39 @@ sb, err := m.CreateSandbox(ctx, "isolated",
 sb = Microsandbox::Sandbox.create("isolated", image: "python", network: :none)
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("isolated")
+    .image("python")
+    .disableNetwork()
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("isolated")
+    .image("python")
+    .disableNetwork()
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('isolated')
+      .image('python')
+      .disableNetwork()
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create python --name isolated --no-net
 ```
@@ -252,6 +285,37 @@ sb, err := m.CreateSandbox(ctx, "restricted-worker",
 )
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("restricted-worker")
+    .image("alpine")
+    .network {
+        $0.policy(
+            NetworkPolicy.builder()
+                .defaultDeny()
+                .egress { $0.tcp().port(443).allowPublic() }
+                .egress { $0.udp().tcp().port(53).allowHost() }
+        )
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("restricted-worker")
+    .image("alpine")
+    .network {
+        policy {
+            defaultDeny()
+            egress { tcp().port(443).allowPublic() }
+            egress { udp().tcp().port(53).allowHost() }
+        }
+    }
+    .create()
+```
+
 ```bash CLI
 msb create alpine --name restricted-worker \
   --net-default-egress deny \
@@ -305,6 +369,24 @@ sb, err := m.CreateSandbox(ctx, "translated",
         NAT64Prefixes: []string{"64:ff9b::/96", "64:ff9b:1::/96"},
     }),
 )
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("translated")
+    .image("python")
+    .network { $0.nat64Prefix("64:ff9b:1::/96") }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("translated")
+    .image("python")
+    .network { nat64Prefix("64:ff9b:1::/96") }
+    .create()
 ```
 
 ```bash CLI
@@ -392,6 +474,37 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
+```swift Swift
+import Microsandbox
+
+let policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.tcp().port(443).allowDomain("github.com") }
+    .egress { $0.udp().tcp().port(53).allowHost() }
+
+let sb = try await Sandbox.builder("github-only")
+    .image("python")
+    .network { $0.policy(policy) }
+    .interceptTls()
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.NetworkPolicy
+import dev.microsandbox.Sandbox
+
+val policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { tcp().port(443).allowDomain("github.com") }
+    .egress { udp().tcp().port(53).allowHost() }
+
+val sb = Sandbox.builder("github-only")
+    .image("python")
+    .network { policy(policy) }
+    .interceptTls()
+    .create()
+```
+
 ```bash CLI
 msb create python --name github-only \
   --net-default-egress deny \
@@ -451,6 +564,39 @@ sb, err := m.CreateSandbox(ctx, "api",
     m.WithImage("python"),
     m.WithPorts(map[uint16]uint16{8080: 80}),
 )
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("api")
+    .image("python")
+    .port(8080, 80)
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("api")
+    .image("python")
+    .port(8080, 80)
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('api')
+      .image('python')
+      .network((n) => n.port(8080, 80))
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
 ```
 
 ```bash CLI
@@ -536,6 +682,40 @@ sb, err := m.CreateSandbox(ctx, "throttled",
         },
     }),
 )
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("throttled")
+    .image("python")
+    .network {
+        $0.rateLimiter {
+            $0.egress {
+                $0.bandwidth(1_048_576, 1_000)
+                    .bandwidthBurst(524_288)
+                    .ops(1_000, 1_000)
+            }
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("throttled")
+    .image("python")
+    .network {
+        rateLimiter {
+            egress {
+                bandwidth(1_048_576, 1_000)
+                bandwidthBurst(524_288)
+                ops(1_000, 1_000)
+            }
+        }
+    }
+    .create()
 ```
 
 ```bash CLI
@@ -648,6 +828,38 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("agent")
+    .image("python")
+    .network {
+        $0.policy(policy)
+            .tls { $0 }
+            .http {
+                $0.denyResponse(true)
+                    .denyResponseFormat(.json)
+                    .networkDenyMessage("Ask the user for network access.")
+                    .secretDenyMessage("Ask the user to review secret access.")
+            }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("agent")
+    .image("python")
+    .network {
+        policy(policy)
+        tls()
+        http {
+            denyResponse(true)
+            denyResponseFormat(DenyResponseFormat.JSON)
+            networkDenyMessage("Ask the user for network access.")
+            secretDenyMessage("Ask the user to review secret access.")
+        }
+    }
+    .create()
+```
+
 ```yaml Sandboxfile
 network:
   policy: none
@@ -744,6 +956,35 @@ sb, err := m.CreateSandbox(ctx, "devbox",
 )
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("devbox")
+    .image("python")
+    .network {
+        $0.policy(
+            NetworkPolicy.builder()
+                .defaultDeny()
+                .egress { $0.allowPublic().allowHost() }
+        )
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("devbox")
+    .image("python")
+    .network {
+        policy {
+            defaultDeny()
+            egress { allowPublic().allowHost() }
+        }
+    }
+    .create()
+```
+
 ```bash CLI
 msb create python --name devbox --net "public,host"
 ```
@@ -753,7 +994,7 @@ Guest `127.0.0.1` is inside the sandbox, not the host.
 
 ## Reference
 
-For exact APIs, see [TypeScript](/desktop/wasm/sdk/typescript/networking), [Rust](/desktop/wasm/sdk/rust/networking), [Python](/desktop/wasm/sdk/python/networking), [Go](/desktop/wasm/sdk/go/networking), or [Ruby](/desktop/wasm/sdk/ruby/networking). For flags and configuration, see [Sandbox commands](/desktop/wasm/cli/sandbox-commands#network-profiles) and [Sandbox configuration](/desktop/wasm/cli/configuration#network).
+For exact APIs, see [TypeScript](/desktop/wasm/sdk/typescript/networking), [Rust](/desktop/wasm/sdk/rust/networking), [Python](/desktop/wasm/sdk/python/networking), [Go](/desktop/wasm/sdk/go/networking), [Ruby](/desktop/wasm/sdk/ruby/networking), [Swift](/desktop/wasm/sdk/swift/networking), or [Kotlin](/desktop/wasm/sdk/kotlin/networking). For flags and configuration, see [Sandbox commands](/desktop/wasm/cli/sandbox-commands#network-profiles) and [Sandbox configuration](/desktop/wasm/cli/configuration#network).
 
 ## Next
 

@@ -1,13 +1,13 @@
 ---
 title: Local Wasm SDKs
 sidebarTitle: Overview
-"og:title": Local Wasm SDKs for TypeScript, Rust, Python, Go, and Ruby
-description: Install a microsandbox SDK, create your first Linux sandbox, and find API references for TypeScript, Rust, Python, Go, and Ruby.
-keywords: ["microsandbox SDK", "Python SDK", "TypeScript SDK", "Rust SDK", "Go SDK"]
+"og:title": Local Wasm SDKs for TypeScript, Rust, Python, Go, Ruby, Swift, Kotlin, and Dart
+description: Install a microsandbox SDK, create your first Linux sandbox, and find API references for TypeScript, Rust, Python, Go, Ruby, Swift, Kotlin, and Dart.
+keywords: ["microsandbox SDK", "Python SDK", "TypeScript SDK", "Rust SDK", "Go SDK", "Ruby SDK", "Swift SDK", "Kotlin SDK", "Dart SDK"]
 icon: "play"
 ---
 
-These SDKs control the Wasm worker on this machine. [Run your first command](/desktop/wasm/getting-started/quickstart) or choose a language below.
+These SDKs control the Wasm worker on this machine. [Run your first command](/desktop/wasm/quickstart) or choose a language below.
 
 ## Installation
 
@@ -30,6 +30,20 @@ go get github.com/superradcompany/microsandbox/sdk/go
 
 ```bash Ruby
 gem install microsandbox
+```
+
+```swift Swift
+// Package.swift
+.package(url: "https://github.com/superradcompany/microsandbox.git", from: "0.8.5")
+```
+
+```kotlin Kotlin
+// build.gradle.kts
+implementation("dev.microsandbox:microsandbox:0.8.5")
+```
+
+```bash Dart
+dart pub add microsandbox
 ```
 </CodeGroup>
 
@@ -146,6 +160,58 @@ end
 Microsandbox::Sandbox.remove("hello")
 ```
 
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("hello")
+    .image("python")
+    .create()
+
+let output = try await sb.exec("python", args: ["-c", "print('Hello, World!')"])
+print("Output:", output.stdout())
+
+try await sb.destroy()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.*
+
+val sb = Sandbox.builder("hello")
+    .image("python")
+    .create()
+
+try {
+    val output = sb.exec("python", "-c", "print('Hello, World!')")
+    println("Output: ${output.stdout()}")
+} finally {
+    sb.destroy()
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('hello')
+      .image('python')
+      .build();
+  context.client.createSandbox(config);
+  try {
+    final output = context.client.exec(
+      'hello',
+      'python',
+      ['-c', "print('Hello, World!')"],
+    );
+    print('Output: ${output.stdout()}');
+  } finally {
+    context.client.destroySandbox('hello');
+  }
+} finally {
+  context.close();
+}
+```
+
 </CodeGroup>
 
 ## Capture the configured destination
@@ -210,5 +276,8 @@ Choose the SDK for your language:
 - [Python SDK](/desktop/wasm/sdk/python/sandbox)
 - [Go SDK](/desktop/wasm/sdk/go/sandbox)
 - [Ruby SDK](/desktop/wasm/sdk/ruby/sandbox)
+- [Swift SDK](/desktop/wasm/sdk/swift/sandbox)
+- [Kotlin SDK](/desktop/wasm/sdk/kotlin/sandbox)
+- [Dart SDK](/desktop/wasm/sdk/dart/sandbox)
 
 For low-level protocol integrations, see the Agent Client references for [TypeScript](/desktop/wasm/sdk/typescript/agent-client), [Rust](/desktop/wasm/sdk/rust/agent-client), [Python](/desktop/wasm/sdk/python/agent-client), and [Go](/desktop/wasm/sdk/go/agent-client). See also [error handling](/desktop/wasm/sdk/errors).

@@ -45,7 +45,7 @@ This page covers continuous export with `msb-metrics`.
 ### Install
 
 `msb-metrics` is not included with the
-[main `msb` installer](/desktop/wasm/getting-started/quickstart). Download it from the
+[main `msb` installer](/desktop/wasm/quickstart). Download it from the
 [latest release](https://github.com/superradcompany/microsandbox/releases/latest)
 and place it on your `PATH`.
 
@@ -114,16 +114,16 @@ End-to-end setup walkthroughs live in [Guides](/desktop/wasm/how-to/overview#obs
 
 ### Sandbox metrics
 
-Metrics use the `microsandbox.*` namespace. The table shows only the suffix.
+Metrics use the `microsandbox.*` namespace. The table shows only the suffix. The Wasm sampler measures worker-process CPU time and host RSS; guest-internal `memory.total` and `memory.available` metrics remain unset (`N/A` in stdout, omitted in OTLP).
 
 | Suffix | Unit | Description |
 | --- | --- | --- |
-| `cpu.utilization` | `1` | vCPU-seconds per wall-second. A fully used 2-vCPU sandbox reports `2.0`. |
-| `memory.usage` | `By` | Confirmed configured allocation minus fresh guest-reported available memory. |
+| `cpu.utilization` | `1` | Worker-process CPU-seconds per wall-second. |
+| `memory.usage` | `By` | Confirmed configured allocation minus guest-reported available memory (unset when guest stats are unavailable). |
 | `memory.limit` | `By` | Last confirmed configured allocation, initially the boot allocation. Pending resize requests do not advance it. |
-| `memory.total` | `By` | Fresh guest-reported usable memory capacity; this can be smaller than the configured allocation. |
-| `memory.available` | `By` | Fresh guest-reported memory available for workloads. |
-| `memory.host_resident` | `By` | Host-resident memory backing the guest, when the VMM can report it. |
+| `memory.total` | `By` | Unset on the Wasm worker (`N/A` in stdout, omitted in OTLP). |
+| `memory.available` | `By` | Unset on the Wasm worker (`N/A` in stdout, omitted in OTLP). |
+| `memory.host_resident` | `By` | Worker-process host RSS backing the guest. |
 | `disk.bytes_read` | `By` | Cumulative bytes read by the sandbox process. |
 | `disk.bytes_written` | `By` | Cumulative bytes written. |
 | `network.bytes_received` | `By` | Cumulative bytes from runtime to guest. |

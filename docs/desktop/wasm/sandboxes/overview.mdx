@@ -11,7 +11,7 @@ Each sandbox has its own Linux kernel, filesystem, and network stack. You can ru
 
 ## Create a sandbox
 
-Before creating a sandbox, [select Wasm in the shell that runs your application](/desktop/wasm/quickstart#set-the-runtime-for-this-shell).
+Before creating a sandbox, [select Wasm](/desktop/wasm/quickstart#set-the-runtime-for-this-shell) in the shell that runs your application.
 
 At minimum, a sandbox needs a name and an image. Everything else has defaults: 1 vCPU, 512 MiB memory, public-only networking, and `/bin/sh` as the default shell.
 
@@ -39,6 +39,30 @@ sb, err := m.CreateSandbox(ctx, "worker", m.WithImage("python"))
 
 ```ruby Ruby
 sb = Microsandbox::Sandbox.create("worker", image: "python")
+```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .create()
+```
+
+```dart Dart
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('python')
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
 ```
 
 ```bash CLI
@@ -111,6 +135,45 @@ sb = Microsandbox::Sandbox.create(
 # Ruby does not expose the tmpfs mount option shown in the other tabs.
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .memory(1024.mib)
+    .cpus(2)
+    .env("DEBUG", "true")
+    .label("user.id", "alice")
+    .volume("/tmp/scratch") { $0.tmpfs().size(100.mib) }
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .memory(1024.MiB)
+    .cpus(2)
+    .env("DEBUG", "true")
+    .label("user.id", "alice")
+    .volume("/tmp/scratch") { tmpfs().size(100.MiB) }
+    .create()
+```
+
+```dart Dart
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('python')
+      .memory(1024.mib)
+      .cpus(2)
+      .env('DEBUG', 'true')
+      .label('user.id', 'alice')
+      .volume('/tmp/scratch', (m) => m.tmpfs().size(100.mib))
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create python --name worker \
   -c 2 \
@@ -128,7 +191,6 @@ msb create python --name worker \
 | `max_cpus` | same as `cpus` | Boot-time maximum possible virtual CPUs |
 | `memory` | `512` | Guest memory limit in MiB |
 | `max_memory` | same as `memory` | Boot-time maximum hotpluggable memory in MiB |
-
 | `guest_clock` | `sync` | Follow host time (`sync`) or stop host clock updates after boot (`off`). Local Rust SDK and CLI only |
 | `workdir` | image default | Default working directory for commands (an absolute path) |
 | `shell` | `/bin/sh` | Shell used by `shell()` calls |
@@ -187,6 +249,33 @@ if err != nil {
 ```ruby Ruby
 image = "python" # Or "./my-rootfs" or "./alpine.qcow2".
 sb = Microsandbox::Sandbox.create("worker", image: image)
+```
+
+```swift Swift
+import Microsandbox
+
+let image = "python" // Or "./my-rootfs" or "./alpine.qcow2".
+let sb = try await Sandbox.builder("worker").image(image).create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val image = "python" // Or "./my-rootfs" or "./alpine.qcow2".
+val sb = Sandbox.builder("worker").image(image).create()
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  const image = 'python'; // Or './my-rootfs' or './alpine.qcow2'.
+  final config = Sandbox.builder('worker').image(image).build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
 ```
 
 ```bash CLI
@@ -249,6 +338,33 @@ sb, err := m.CreateSandbox(ctx, "worker",
 sb = Microsandbox::Sandbox.create("worker", image: "python", replace: true)
 ```
 
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("python")
+    .replace()
+    .create()
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("python")
+    .replace()
+    .create()
+```
+
+```dart Dart
+final context = LocalContext();
+try {
+  final config = Sandbox.builder('worker')
+      .image('python')
+      .replace()
+      .build();
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb create --replace python --name worker
 ```
@@ -258,7 +374,7 @@ When replacing a running sandbox, microsandbox attempts graceful shutdown before
 
 ## Reference
 
-For the complete sandbox API, see [TypeScript](/desktop/wasm/sdk/typescript/sandbox), [Rust](/desktop/wasm/sdk/rust/sandbox), [Python](/desktop/wasm/sdk/python/sandbox), [Go](/desktop/wasm/sdk/go/sandbox), or [Ruby](/desktop/wasm/sdk/ruby/sandbox).
+For the complete sandbox API, see [TypeScript](/desktop/wasm/sdk/typescript/sandbox), [Rust](/desktop/wasm/sdk/rust/sandbox), [Python](/desktop/wasm/sdk/python/sandbox), [Go](/desktop/wasm/sdk/go/sandbox), [Ruby](/desktop/wasm/sdk/ruby/sandbox), [Swift](/desktop/wasm/sdk/swift/sandbox), [Kotlin](/desktop/wasm/sdk/kotlin/sandbox), or [Dart](/desktop/wasm/sdk/dart/sandbox).
 
 ## Where to go next
 

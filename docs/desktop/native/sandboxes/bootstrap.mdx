@@ -143,6 +143,40 @@ sb = Microsandbox::Sandbox.create(
 sb.shell("setup")
 output = sb.shell("start")
 ```
+
+```swift Swift
+let sb = try await Sandbox.builder("worker")
+    .image("ubuntu")
+    .script("setup", "#!/bin/bash\napt-get update && apt-get install -y python3 curl")
+    .script("start", "#!/bin/bash\nexec python3 /app/main.py")
+    .create()
+
+_ = try await sb.shell("setup")
+let output = try await sb.shell("start")
+```
+
+```kotlin Kotlin
+val sb = Sandbox.builder("worker")
+    .image("ubuntu")
+    .script("setup", "#!/bin/bash\napt-get update && apt-get install -y python3 curl")
+    .script("start", "#!/bin/bash\nexec python3 /app/main.py")
+    .create()
+
+sb.shell("setup")
+val output = sb.shell("start")
+```
+
+```dart Dart
+final config = Sandbox.builder('worker')
+    .image('ubuntu')
+    .script('setup', '#!/bin/bash\napt-get update && apt-get install -y python3 curl')
+    .script('start', '#!/bin/bash\nexec python3 /app/main.py')
+    .build();
+context.client.createSandbox(config);
+
+context.client.shell('worker', 'setup');
+final output = context.client.shell('worker', 'start');
+```
 </CodeGroup>
 
 ## Patches

@@ -74,6 +74,22 @@ baseline.exec("pip", ["install", "requests"])
 baseline.stop
 ```
 
+```swift Swift
+let baseline = try await Sandbox.get("baseline")
+
+_ = try await baseline.exec("pip", args: ["install", "requests"])
+
+try await baseline.stop()
+```
+
+```kotlin Kotlin
+val baseline = Sandbox.get("baseline")
+
+baseline.exec("pip", listOf("install", "requests"))
+
+baseline.stop()
+```
+
 ```bash CLI
 msb exec baseline -- pip install requests
 msb stop baseline
@@ -134,6 +150,30 @@ created = baseline.snapshot("baseline", initial_checkpoint: "ready")
 snapshot = created.checkpoint
 ```
 
+```swift Swift
+import Microsandbox
+
+let baseline = try await Sandbox.get("baseline")
+
+let created = try await baseline.snapshotWith(
+    "baseline",
+    options: SnapshotCaptureOptions(name: "ready", full: false)
+)
+let snapshot = created.snapshot
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val baseline = Sandbox.get("baseline")
+
+val created = baseline.snapshotWith("baseline") {
+    name("ready")
+    full(false)
+}
+val snapshot = created.snapshot
+```
+
 ```bash CLI
 msb snap create baseline --sandbox baseline --name ready
 ```
@@ -168,6 +208,18 @@ if err != nil {
 
 ```ruby Ruby
 worker = snapshot.spawn_sandbox(name: "worker")
+```
+
+```swift Swift
+let worker = try await Sandbox.restoreFrom(snapshot)
+    .name("worker")
+    .restore()
+```
+
+```kotlin Kotlin
+val worker = Sandbox.restoreFrom(snapshot)
+    .name("worker")
+    .restore()
 ```
 
 ```bash CLI
@@ -233,6 +285,28 @@ created = source.snapshot("worker", initial_checkpoint: "snap", full: true)
 checkpoint = created.checkpoint
 ```
 
+```swift Swift
+import Microsandbox
+
+let source = try await Sandbox.get("worker")
+let created = try await source.snapshotWith(
+    "worker",
+    options: SnapshotCaptureOptions(name: "snap", full: true)
+)
+let checkpoint = created.snapshot
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val source = Sandbox.get("worker")
+val created = source.snapshotWith("worker") {
+    name("snap")
+    full(true)
+}
+val checkpoint = created.snapshot
+```
+
 ```bash CLI
 msb snap create worker --sandbox worker --name snap --full
 ```
@@ -266,6 +340,18 @@ if err != nil { return err }
 resumed = checkpoint.spawn_sandbox(name: "resumed")
 ```
 
+```swift Swift
+let resumed = try await Sandbox.restoreFrom(checkpoint)
+    .name("resumed")
+    .restore()
+```
+
+```kotlin Kotlin
+val resumed = Sandbox.restoreFrom(checkpoint)
+    .name("resumed")
+    .restore()
+```
+
 ```bash CLI
 msb create --from-snapshot worker --checkpoint snap --name resumed
 ```
@@ -277,6 +363,14 @@ msb create --from-snapshot worker --checkpoint snap --name resumed
 - **Compatibility:** Use a compatible runtime and guest kernel. CPU and memory settings, including maximums, must match the capture.
 - **Connections:** Reconnect clients and application connections. Microsandbox does not capture host-side connections or transfers, and does not replay buffered process output.
 - **Mounts:** Owned volumes are private to each child. Host bindings need explicit authorization; see [mount behavior](#mount-behavior).
+
+<Accordion title="Connections after a full restore or fork">
+
+A full snapshot includes guest memory. The host proxy and upstream server each hold connection state outside the guest. On a supported guest, full restore and fork close inherited external TCP connections before the restored workloads resume. Applications can then open fresh connections. An older guest produces a warning and an existing read may wait for its application timeout.
+
+A server might already have processed a request when the snapshot was taken. Microsandbox does not replay it. For a request such as a payment or a job submission, check its outcome or use the service’s idempotency mechanism before retrying. An ordinary pause and resume of the same VM does not trigger this reset.
+
+</Accordion>
 
 <Accordion title="Capture or restore fails">
 
@@ -389,6 +483,20 @@ rebooted, err := checkpoint.SpawnSandbox(ctx, "rebooted",
 if err != nil { return err }
 ```
 
+```swift Swift
+let rebooted = try await Sandbox.restoreFrom(checkpoint)
+    .name("rebooted")
+    .diskOnly()
+    .restore()
+```
+
+```kotlin Kotlin
+val rebooted = Sandbox.restoreFrom(checkpoint)
+    .name("rebooted")
+    .diskOnly()
+    .restore()
+```
+
 ```bash CLI
 msb create --from-snapshot worker --checkpoint snap --name rebooted --disk-only
 ```
@@ -496,6 +604,32 @@ snapshot, err := m.CreateSnapshot(ctx, m.SnapshotCreateOptions{
 if err != nil { return err }
 ```
 
+```swift Swift
+import Microsandbox
+
+let source = try await Sandbox.get("worker")
+let created = try await source.snapshotWith(
+    "worker",
+    options: SnapshotCaptureOptions(
+        name: "ready",
+        full: true,
+        guestFlush: .required
+    )
+)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.GuestFlushMode
+import dev.microsandbox.Sandbox
+
+val source = Sandbox.get("worker")
+val created = source.snapshotWith("worker") {
+    name("ready")
+    full(true)
+    guestFlush(GuestFlushMode.REQUIRED)
+}
+```
+
 ```bash CLI
 msb snap create worker --sandbox worker --name ready --full --guest-flush required
 ```
@@ -551,6 +685,18 @@ if err != nil { return err }
 
 experiment, err := source.Fork(ctx, "experiment")
 if err != nil { return err }
+```
+
+```swift Swift
+let source = try await Sandbox.get("worker")
+
+let experiment = try await source.fork("experiment")
+```
+
+```kotlin Kotlin
+val source = Sandbox.get("worker")
+
+val experiment = source.fork("experiment")
 ```
 
 ```bash CLI
@@ -952,6 +1098,20 @@ saved = Microsandbox::Checkpoint.open("baseline:ready")
 puts saved.digest
 ```
 
+```swift Swift
+let snapshots = try await Snapshot.list()
+
+let saved = try await Snapshot.get("baseline")
+print(saved.name)
+```
+
+```kotlin Kotlin
+val snapshots = Snapshot.list()
+
+val saved = Snapshot.get("baseline")
+println(saved.name)
+```
+
 ```bash CLI
 msb snap ls
 msb snap ls baseline
@@ -983,6 +1143,14 @@ if err != nil { return err }
 
 ```ruby Ruby
 Microsandbox::Checkpoint.remove("baseline:ready")
+```
+
+```swift Swift
+try await Snapshot.remove("baseline")
+```
+
+```kotlin Kotlin
+Snapshot.remove("baseline")
 ```
 
 ```bash CLI
@@ -1221,6 +1389,26 @@ msb create --from-snapshot ./ready.msb --name worker
 </CodeGroup>
 
 The archive keeps its type: disk boots fresh; full resumes execution. Existing `.tar` and `.tar.zst` archives also work. Full compatibility and owned-directory platform restrictions still apply.
+
+<span id="transfer-tls-ca" />
+
+<Accordion title="Transferring a dedicated sandbox TLS CA">
+
+An installed full checkpoint can retain a dedicated sandbox CA. Its signing key is sealed with a wrapping key in the source microsandbox home and bound to the captured checkpoint. Back up the checkpoint with an age recipient before removing that home or its wrapping key. A plaintext export omits signing keys.
+
+To transfer a dedicated CA, export to the destination’s age X25519 public key. On the destination, import with the matching private identity file and restore the imported group.
+
+```bash
+msb snapshot export backend --checkpoint ready --with-image --recipient "$AGE_RECIPIENT" --output backend.msb
+msb snapshot import imported --file backend.msb --identity ./receiver.key
+msb snapshot restore imported --name backend-copy
+```
+
+- The destination re-seals the imported credential under its own wrapping key. If the group already has a plaintext copy of that checkpoint, importing the encrypted backup attaches the signer in the same transaction; repeating the import keeps the installed signer, and a signer-only import leaves head unchanged unless `--set-head` is passed.
+- Anyone with a matching age identity can recover the sandbox signing key from the backup, so keep recipient identities private.
+- Sources using a custom or machine-wide CA require supplying that signer separately. Full restore also requires compatible guest architecture, runtime support, and destination network/upstream CA configuration.
+
+</Accordion>
 
 ### Import archives
 
@@ -1666,7 +1854,6 @@ msb fork worker --name child --integrity
 
 | Problem | What to check |
 | --- | --- |
-
 | Full restore rejects resource settings | Keep the captured CPU and memory settings, or restore with `--disk-only`. A full snapshot with a tmpfs root must resume execution. |
 | A restored app loses its connection | Reconnect clients and retry application connections; live host connections are not captured. |
 | Capture fails after saving a snapshot | Inspect the saved snapshot before retrying. The error may mean capture succeeded but the source could not resume. |
@@ -1676,5 +1863,5 @@ msb fork worker --name child --integrity
 
 See each SDK reference for setup, imports, optional controls, and result fields.
 
-- **SDKs:** [TypeScript](/desktop/wasm/sdk/typescript/snapshots), [Rust](/desktop/wasm/sdk/rust/snapshots), [Python](/desktop/wasm/sdk/python/snapshots), [Go](/desktop/wasm/sdk/go/snapshots), and [Ruby](/desktop/wasm/sdk/ruby/snapshots).
+- **SDKs:** [TypeScript](/desktop/wasm/sdk/typescript/snapshots), [Rust](/desktop/wasm/sdk/rust/snapshots), [Python](/desktop/wasm/sdk/python/snapshots), [Go](/desktop/wasm/sdk/go/snapshots), [Ruby](/desktop/wasm/sdk/ruby/snapshots), [Swift](/desktop/wasm/sdk/swift/snapshots), and [Kotlin](/desktop/wasm/sdk/kotlin/snapshots).
 - **CLI:** Use `msb snap --help` for checkpoint management and `msb create --help` for sandbox creation.

@@ -24,17 +24,19 @@ RemoteContext.fromProfile(name: String): RemoteContext
 
 ## Manage the sandbox
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span>
 
 ```kotlin
 suspend fun info(): SandboxInfo
 suspend fun status(): SandboxStatus
 fun config(): SandboxConfig
-suspend fun metrics(): SandboxMetrics
-suspend fun logs(options: LogReadOptions = LogReadOptions()): List<LogEntry>
 ```
 
-Inspect live metadata, lifecycle state, CPU/memory metrics, and captured logs.
+Inspect live metadata, lifecycle state, and persisted configuration.
+
+<Note>
+Bounded historical `logs()` and SDK `metrics()` / `metricsStream()` are not supported on Cloud and return unsupported or local-only errors. Stream live output while the sandbox runs, or view metrics through the Cloud dashboard and REST API. See [Cloud monitoring](/cloud/monitoring).
+</Note>
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
 

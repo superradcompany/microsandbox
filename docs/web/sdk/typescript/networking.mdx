@@ -50,7 +50,7 @@ const sb = await Sandbox.builder("online")
 ```
 
 <Note>
-Configuring `NetworkPolicy`, TLS inspection, HTTPS secrets, pinned DNS nameservers, rate limiting, connection limits, HTTP 403 deny responses, or outbound proxies (HTTP CONNECT, SOCKS4, SOCKS5 TCP and UDP) with a Wisp relay automatically runs the shared networking engine inside WebAssembly on the main thread (compatible with default `worker: false`; explicit `worker: true` requires an unwrapped `NetSpec`).
+Configuring `NetworkPolicy`, TLS inspection, HTTPS secrets, pinned DNS nameservers, rate limiting, connection limits, HTTP 403 deny responses, or outbound proxies (HTTP CONNECT, SOCKS4, SOCKS5 TCP and UDP) with a Wisp relay automatically converts the inline Wisp configuration and runs the shared networking engine in WebAssembly on the main thread. In compatible browsers, the SDK automatically selects a Web Worker when options allow it; passing explicit `worker: true` requires an unwrapped `NetSpec` and cannot run the full main-thread network policy engine or callbacks.
 </Note>
 
 ## TLS inspection and secrets

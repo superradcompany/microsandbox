@@ -1002,7 +1002,7 @@ type RlimitResource =
 execDetached(cmd: string, args?: CommandArgs): Promise<Job>
 ```
 
-Start a runtime-owned command and return after guest startup. Defaults to pipes with stdin retained. Requires a supporting local runtime. Dropping the handle does not stop the job; stopping the sandbox does. See [background jobs](/desktop/native/sandboxes/commands#managed-jobs) for lifecycle and limits.
+Start a runtime-owned command and return after guest startup. Defaults to pipes with stdin retained. Requires a supporting local runtime. Dropping the handle does not stop the job; stopping the sandbox does. See [background jobs](/desktop/native/sandboxes/jobs) for lifecycle and limits.
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">execDetachedWith()</span>
 

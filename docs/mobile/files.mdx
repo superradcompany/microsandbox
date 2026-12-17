@@ -50,7 +50,7 @@ await sandbox.fs().writeString('/workspace/note.txt', 'hello from the sandbox');
 ```
 </CodeGroup>
 
-Check for `note.txt` in the app's share directory. Add `readonly()` to the mount when the guest only needs to read bundled inputs. See the volume API for [Swift](/mobile/sdk/swift/volumes), [Kotlin](/mobile/sdk/kotlin/volumes), and [Dart](/mobile/sdk/dart/volumes).
+Check for `note.txt` in the app's share directory. Add `readonly()` to the mount when the guest only needs to read bundled inputs.
 
 <Accordion title="Write a temporary file in a custom WebView">
 
@@ -75,3 +75,7 @@ The [mobile example](/mobile/bridge#files) mounts an app-owned workspace at `/wo
 </Accordion>
 
 [Save a session](/mobile/snapshots) if you need to keep running processes as well.
+
+## Reference
+
+For volume and mount APIs, see [Swift](/mobile/sdk/swift/volumes), [Kotlin](/mobile/sdk/kotlin/volumes), or [Dart](/mobile/sdk/dart/volumes).

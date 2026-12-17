@@ -28,7 +28,6 @@ let policy = NetworkPolicy.builder()
     .defaultDeny()
     .egress { $0.tcp().port(443).allowDomain("api.example.com") }
     .egress { $0.tcp().port(443).allowDomainSuffix("alpinelinux.org") }
-    .build()
 
 let sb = try await Sandbox.builder("restricted")
     .runtime(.wasm)

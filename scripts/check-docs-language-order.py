@@ -83,7 +83,7 @@ def check_navigation() -> List[str]:
     }
     environments = set(platforms.values())
     sections = {
-        "Start": "getting-started",
+        "Overview": "getting-started",
         **platforms,
         "Enterprise": "enterprise",
         "Playground": "playground",
@@ -133,7 +133,7 @@ def check_navigation() -> List[str]:
 
     tabs = config["navigation"]["tabs"]
     if [tab["tab"] for tab in tabs] != [
-        "Start",
+        "Overview",
         "Desktop",
         "Mobile",
         "Web",

@@ -94,7 +94,11 @@ metrics(): Promise<SandboxMetrics>
 metricsStream(intervalMs?: number): Promise<MetricsStream>
 ```
 
-Fetch point-in-time or periodic CPU, memory, and uptime metrics.
+Fetch point-in-time or periodic sandbox metrics.
+
+<Note>
+In the browser and WebView Wasm runtime, `cpuPercent` and `vcpuTimeNs` return `0`, and `memoryBytes` reports the configured `memoryLimitBytes` rather than live guest RSS. `uptimeMs` and available worker disk/network counters report actual values. Use your browser or platform profiler to measure real CPU and memory consumption.
+</Note>
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">logs()</span> / <span className="msb-hn">logStream()</span>
 

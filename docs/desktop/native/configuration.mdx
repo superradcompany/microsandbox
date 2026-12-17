@@ -5,14 +5,13 @@ description: Configure microsandbox defaults for the CLI and SDKs using the shar
 icon: "gear"
 ---
 
-For guidance on choosing between global configuration, sandbox YAML, CLI
-arguments, and SDK inputs, start with [Configuration](/desktop/native/operations/configuration).
+For choosing between global configuration, Sandboxfile YAML, CLI flags, and SDK options, see [Configuration](/desktop/native/operations/configuration).
 
-microsandbox reads user configuration from `~/.microsandbox/config.json`, or `MSB_CONFIG_PATH` when set. All fields are optional. A missing file or empty JSON object adds no user overrides; defaults and managed settings still apply.
+Microsandbox reads user configuration from `~/.microsandbox/config.json` (or `MSB_CONFIG_PATH`). Every field is optional; a missing file or `{}` adds no user overrides.
 
 ## Reference example
 
-Set only the values you want to override. For example, give new sandboxes two CPUs and 1 GiB of memory:
+Set only what you want to override. For example, default new sandboxes to 2 vCPUs and 1 GiB of memory:
 
 <CodeGroup>
 ```json JSON
@@ -25,11 +24,9 @@ Set only the values you want to override. For example, give new sandboxes two CP
 ```
 </CodeGroup>
 
-<Accordion title="How relative paths are resolved">
+<Accordion title="Relative path resolution">
 
-Relative host paths stored in this file resolve from the file's directory, including `home`, `paths.*`, and `registries.ca_certs`. For example, `/etc/microsandbox/config.json` containing `"ca_certs": "./company.pem"` selects `/etc/microsandbox/company.pem`, regardless of the caller's working directory. This intentionally replaces the previous working-directory-relative interpretation.
-
-Use an absolute path to keep a location elsewhere. Programmatic SDK paths and environment defaults are captured relative to the caller's working directory when the backend is constructed. Guest paths, such as `sandbox_defaults.workdir`, are unaffected.
+Relative host paths in this file (`home`, `paths.*`, `registries.ca_certs`) resolve against the config file's directory, not your current working directory. Guest paths like `sandbox_defaults.workdir` are unaffected.
 
 </Accordion>
 
@@ -130,40 +127,36 @@ Use an absolute path to keep a location elsewhere. Programmatic SDK paths and en
 
 <Accordion title="Schema version">
 
-Newly saved user files include `"version": 1`. An omitted version defaults to `1`; invalid or unsupported versions are rejected.
-
-For reading and saving configuration programmatically, see the [Rust configuration reference](/desktop/native/sdk/rust/configuration#globalconfigpatch).
+Newly saved files include `"version": 1`. An omitted version defaults to `1`; unsupported versions are rejected. See [GlobalConfigPatch](/desktop/native/sdk/rust/configuration#globalconfigpatch) for programmatic updates.
 
 </Accordion>
 
 ## Managed configuration
 
-Administrators can enforce these same fields using a protected `managed.json` file with the shape `{ "version": 1, "overrides": { ... } }`. Supplied managed values take precedence over ordinary user settings and CLI/SDK options. The user and managed files have independent schema versions, each defaulting to `1` when omitted. Managed values are not automatically saved into the user file.
-
-See [Managed deployment](/enterprise/managed-configuration) for deployment, precedence, clearing, and updates. This page remains the reference for individual fields and accepted values.
+Administrators can enforce these same fields via a protected `managed.json` file (`{ "version": 1, "overrides": { ... } }`). Managed values override user settings and CLI/SDK flags. See [Managed deployment](/enterprise/managed-configuration).
 
 ## Top-level fields
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `home` | `~/.microsandbox` | Root directory for all microsandbox data |
-| `log_level` | `null` (silent) | Log level for sandbox processes: `error`, `warn`, `info`, `debug`, `trace` |
-| `deployment_profile` | `null` | Authoritative local host-runtime isolation profile: `single-tenant` or `multi-tenant` |
+| `log_level` | `null` (silent) | Sandbox process log level: `error`, `warn`, `info`, `debug`, `trace` |
+| `deployment_profile` | `null` | Host isolation floor: `single-tenant` or `multi-tenant` |
 | `database` | [reference](#database) | Database connection settings |
-| `paths` | [reference](#paths) | Path overrides for binaries and directories |
-| `sandbox_defaults` | [reference](#sandbox_defaults) | Defaults applied to new sandboxes, subject to backend support |
-| `runtime` | [reference](#runtime) | Host runtime performance policy |
-| `registries` | [reference](#registries) | Container registry authentication |
+| `paths` | [reference](#paths) | Path overrides for binaries and data directories |
+| `sandbox_defaults` | [reference](#sandbox_defaults) | Defaults applied to new sandboxes |
+| `runtime` | [reference](#runtime) | Host runtime safety, staging, placement, and writeback policies |
+| `registries` | [reference](#registries) | Container registry auth and CA certificates |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
-| `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
-| `active_profile` | `null` | Default [backend profile](#profiles) name |
-| `allowed_backends` | `null` | Permitted backends: `["local"]`; `null` leaves the selection unrestricted and an empty list is invalid |
+| `snapshots` | [reference](#snapshots) | Snapshot state limits and copy behavior |
+| `active_profile` | `null` | Default [profile](#profiles) name |
+| `allowed_backends` | `null` | Permitted backends (e.g. `["local"]`); `null` allows any, `[]` is invalid |
 | `profiles` | [reference](#profiles) | Named [profiles](#profiles) |
 
 ## `deployment_profile`
 
-Set `deployment_profile` when the local host must enforce one deployment policy for every sandbox:
+Enforce one isolation policy across every sandbox on this host:
 
 <CodeGroup>
 ```json JSON
@@ -173,93 +166,77 @@ Set `deployment_profile` when the local host must enforce one deployment policy 
 ```
 </CodeGroup>
 
-`single-tenant` preserves the network configuration requested by each sandbox. `multi-tenant` applies the host-runtime isolation floor for shared infrastructure. This setting applies on create and restart. Per-sandbox CLI or SDK options cannot weaken or replace it. A [programmatic backend override](/desktop/native/sdk/rust/configuration#deployment_profile) takes precedence over the user file. When the field is absent or `null`, each sandbox selects its own profile and defaults to `single-tenant`.
-
-The parser also accepts the internal wire spellings `single_tenant` and `multi_tenant` for compatibility, but the kebab-case values above are canonical in this human-edited file.
+- `single-tenant` (default when omitted) preserves each sandbox's requested network settings.
+- `multi-tenant` enforces host-runtime isolation defaults (strict host files, patch staging, copied snapshot files, and operator DNS) on create and restart; per-sandbox flags cannot weaken it.
+- Programmatic [backend overrides](/desktop/native/sdk/rust/configuration#deployment_profile) take precedence over the user file.
 
 ## `database`
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `url` | `null` | Database URL. Uses SQLite under `home` when null |
+| `url` | `null` | Database URL; defaults to SQLite under `home` |
 | `max_connections` | `5` | Maximum connection pool size |
-| `connect_timeout_secs` | `30` | Timeout when acquiring a database connection from the pool |
-| `busy_timeout_secs` | `5` | How long SQLite waits for a write lock before returning an error |
+| `connect_timeout_secs` | `30` | Connection acquisition timeout |
+| `busy_timeout_secs` | `5` | SQLite write-lock wait timeout |
 
 ## `paths`
 
-All path fields are optional. Runtime pairs resolve from environment overrides, SDK-provided paths, explicit configuration, then the install under `home`. Other unset paths resolve relative to `home`; runtime resolution does not search `PATH` or debug build directories.
-
-On Windows, the default `home` is `%USERPROFILE%\.microsandbox`. JSON strings can use escaped backslashes such as `"C:\\Users\\you\\.microsandbox\\lib\\libkrunfw.dll"` or forward slashes such as `"C:/Users/you/.microsandbox/lib/libkrunfw.dll"`.
+All path fields are optional and resolve relative to `home` when unset. Runtime pairs resolve in order: environment overrides, SDK-provided paths, this file, then under `home` (never `PATH`). On Windows, `home` defaults to `%USERPROFILE%\.microsandbox` and JSON paths accept forward slashes or escaped backslashes.
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `msb` | `{home}/bin/msb` | `msb` binary. Configure a matching `libkrunfw` path; when omitted, resolution can use a library adjacent to this executable. An incomplete pair fails closed. |
-| `libkrunfw` | `{home}/lib/libkrunfw` | Matching libkrunfw shared library (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows). Set this together with `msb`. |
-| `agentd` | embedded when enabled | Linux guest Agentd executable. Normal release builds embed it in `msb`; custom builds without `embed-binaries` must provide this field or `MSB_AGENTD_PATH`. The environment variable takes precedence, and an explicitly configured missing or invalid file fails closed. |
+| `msb` | `{home}/bin/msb` | `msb` binary (pair with matching `libkrunfw`; incomplete pairs fail closed) |
+| `libkrunfw` | `{home}/lib/libkrunfw` | Matching `libkrunfw` shared library (`.so`, `.dylib`, `.dll`) |
+| `agentd` | embedded | Guest agent binary; required only for custom builds without `embed-binaries` (`MSB_AGENTD_PATH` takes precedence) |
 | `cache` | `{home}/cache` | Image layer cache |
 | `sandboxes` | `{home}/sandboxes` | Per-sandbox state |
 | `volumes` | `{home}/volumes` | Named volumes |
 | `snapshots` | `{home}/snapshots` | Snapshot artifacts |
 | `logs` | `{home}/logs` | Sandbox logs |
-| `secrets` | `{home}/secrets` | Secrets. Registry secrets live under `secrets/registries/` |
-
-Runtime path settings are captured during local backend construction, with managed paths taking precedence. Existing backend handles keep their settings until replaced.
+| `secrets` | `{home}/secrets` | Secrets (`secrets/registries/` for registry tokens) |
 
 <span id="rust-sdk-path-helpers" />
 
-For programmatic access, see the [Rust configuration reference](/desktop/native/sdk/rust/configuration#runtime-paths).
+Path settings are captured when constructing a local backend. For programmatic access, see [Runtime paths](/desktop/native/sdk/rust/configuration#runtime-paths).
 
 ## `ssh`
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `inactivity_timeout_secs` | `600` | Disconnect an SSH session after this many seconds without SSH traffic. Set to `0` to disable. |
+| `inactivity_timeout_secs` | `600` | Disconnect idle host-side SSH sessions after N seconds (`0` disables) |
 
-The timeout applies to host-side SSH sessions created by `msb ssh`, `msb ssh serve`, and the SDK, for both local sandboxes. SSH traffic resets the timer. This setting is separate from a sandbox lifecycle idle timeout: disconnecting SSH does not stop the sandbox, and sandbox activity policy does not change the SSH timeout.
-
-<Accordion title="SSH precedence and configuration lifetime">
-
-Explicit CLI or SDK options override the user-configured value; a managed timeout takes precedence over both. The setting is resolved when a client or server endpoint is prepared using the backend's saved settings, so file changes do not alter existing connections. Programmatic local backends can [override the persisted timeout](/desktop/native/sdk/rust/configuration#ssh_inactivity_timeout_secs).
-
-</Accordion>
+Applies to `msb ssh`, `msb ssh serve`, and SDK SSH sessions. Separate from sandbox `idle_timeout` (disconnecting SSH does not stop the sandbox). Explicit CLI/SDK flags override this file; managed values override both.
 
 ## `sandbox_defaults`
 
-Defaults applied to sandboxes unless overridden per-sandbox.
-
-For workload effects, host requirements, filesystem expectations, and verification steps for these settings, see [Performance](/desktop/native/sandboxes/optimization).
+Defaults applied to new sandboxes unless overridden per sandbox. See [Performance](/desktop/native/sandboxes/optimization) for tuning guidance.
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `cpus` | `1` | Number of vCPUs |
-| `memory_mib` | `512` | Guest memory in MiB |
+| `cpus` | `1` | Default vCPUs |
+| `memory_mib` | `512` | Default guest memory in MiB |
 | `cpu_placement` | `"inherit"` | Host vCPU placement: `inherit`, `auto`, `spread`, or `compact` |
-| `placement_profile` | `null` | Name of a host-defined entry in `runtime.placement_profiles` |
-| `nested_virt` | unset | Enable nested virtualization for local sandboxes. Off by default. Requires host support and guest KVM. |
+| `placement_profile` | `null` | Named entry in `runtime.placement_profiles` |
+| `nested_virt` | `false` | Enable nested virtualization (requires host support and guest KVM) |
 | `thp` | `"madvise"` | Guest transparent huge-page policy: `always`, `madvise`, or `never` |
-| `oci` | [reference](#sandbox_defaults-oci) | Defaults for OCI-rooted sandboxes |
-| `shell` | `"/bin/sh"` | Shell for interactive sessions and scripts |
-| `workdir` | `null` | Working directory inside the sandbox |
-| `outbound_proxy` | `null` | Default outbound HTTP CONNECT/SOCKS4/SOCKS5 proxy for local sandboxes. Uses the existing proxy object with `protocol`, `address` (`IP:port`), and optional authentication. See [managed proxy configuration](/enterprise/corporate-networking#route-sandbox-traffic). |
-| `metrics_sample_interval_ms` | `1000` | Runtime metrics sampling interval in milliseconds. Set to `0` to disable sampling. |
-| `disable_metrics_sample` | `false` | Force-disable metrics sampling regardless of `metrics_sample_interval_ms`. |
+| `oci` | [reference](#sandbox_defaults-oci) | Root disk defaults for OCI images |
+| `shell` | `"/bin/sh"` | Default shell for `shell()` and scripts |
+| `workdir` | `null` | Default working directory inside the guest |
+| `outbound_proxy` | `null` | Default outbound HTTP CONNECT, SOCKS4, or SOCKS5 proxy |
+| `metrics_sample_interval_ms` | `1000` | Metrics sampling interval in ms (`0` disables) |
+| `disable_metrics_sample` | `false` | Force-disable metrics sampling |
 
-<Accordion title="Precedence, explicit clears, and backend differences">
+<Accordion title="Precedence and explicit clears">
 
-Explicit CLI or SDK options win over `config.json`, and managed overrides take precedence over both. File changes apply after constructing a new backend or starting a new CLI invocation; they do not rewrite existing sandboxes.
+Resolution order: built-in defaults < image defaults < `config.json` < CLI/SDK flags < managed overrides. Changes apply to new CLI invocations or new backend handles and never rewrite existing sandboxes.
 
-Local creation resolves built-in defaults < image defaults < `config.json` < CLI/SDK patches < managed overrides after image metadata is available.
-
-For local `workdir`, omission inherits the lower layer and explicit `null` clears it, including an image working directory. Local CPU and memory maxima remain explicit when supplied; otherwise they follow the final size. A maximum that differs from the final size is rejected.
+For `workdir`, omitting inherits the lower layer while explicit `null` clears it (including image `WORKDIR`).
 
 </Accordion>
 
-<Accordion title="Proxy credentials and managed overrides">
+<Accordion title="Default outbound proxy example">
 
-An ordinary `outbound_proxy` default can be overridden per sandbox. A managed value takes precedence over CLI/SDK proxy options; managed `null` clears them.
-
-The whole proxy object is replaced, including credentials. SOCKS4 accepts an optional `user_id`. SOCKS5 and HTTP CONNECT accept `credentials` containing `username` and `password: { "kind": "env", "var": "PROXY_PASSWORD" }`, for example:
+`outbound_proxy` accepts `protocol` (`http_connect`, `socks4`, `socks5`), `address` (`IP:port`), and optional `credentials` (env-var password only) or `user_id` (SOCKS4):
 
 ```json
 {
@@ -276,88 +253,73 @@ The whole proxy object is replaced, including credentials. SOCKS4 accepts an opt
 }
 ```
 
-Only an environment `password` source is supported, and the variable name is stored instead of the password. HTTP CONNECT also accepts an empty `username` for token-only authentication; SOCKS5 requires 1–255 byte usernames. Passwords are resolved at sandbox startup.
-
-Proxy defaults do not enable disabled networking or route host downloads.
+A managed `outbound_proxy` replaces per-sandbox proxy flags; managed `null` clears them. Proxy defaults do not enable disabled networking or route host image downloads.
 
 </Accordion>
-
-Enable nesting by default for local sandboxes:
-
-```json
-{
-  "sandbox_defaults": {
-    "nested_virt": true
-  }
-}
-```
-
-Per-sandbox settings override this user default; managed overrides take precedence. See [nested VM snapshots](/desktop/native/sandboxes/snapshots#nested-vm-snapshots) for host requirements and restore limits.
 
 ### `sandbox_defaults.oci`
 
-Defaults applied only when the sandbox rootfs is an OCI image.
-
-User OCI defaults apply to local creation.
+Root-disk defaults for OCI-backed sandboxes.
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `root_disk` | `null` | Default OCI root disk using the same tagged shape as the SDK: `managed`, `tmpfs`, or `flat`. A missing value preserves the managed layered root. User-owned `disk-image` defaults are rejected because they would share one writable image across sandboxes. |
-| `upper_size_mib` | `null` | Deprecated managed-layered size shorthand. When both this field and `root_disk` are absent, the resolved managed size is 4096 MiB. |
+| `root_disk` | `null` | Default OCI root layout: `managed`, `tmpfs`, or `flat` (`null` keeps managed layered root) |
+| `upper_size_mib` | `null` | Deprecated shorthand for managed root size (defaults to `4096` MiB when both are unset) |
 
-`root_disk` and `upper_size_mib` are mutually exclusive. For a portable flat default, use `clone: "auto"`; it attempts a native reflink and safely falls back to a sparse copy. Use `clone: "reflink"` only when failure is preferable to copying on a host filesystem without reflink support.
-
-When the root-disk default is flat, both `msb pull IMAGE` and `msb load` prepare a reusable flat root. Pass `--materialize layered|flat|all` to either command to override the configured layout.
+- `root_disk` and `upper_size_mib` are mutually exclusive; `disk-image` defaults are rejected so sandboxes cannot share one writable disk.
+- For `flat`, use `clone: "auto"` to attempt a reflink and fall back to a sparse copy (or `"reflink"` to fail when unsupported). `msb pull` and `msb load` materialize the configured layout unless overridden with `--materialize layered|flat|all`.
 
 ## `runtime`
 
+Host-side file safety, patch staging, CPU/NUMA topology, and buffered disk writeback policies.
+
 | Field | Default | Description |
 |-------|---------|-------------|
-| `strict_host_files` | `false` | Reject symlinks when the SDK opens sandbox log files and disk-image locks. Enabled automatically on Unix when `deployment_profile` is `"multi-tenant"`. Paths beneath `home` are anchored at `home` so OS symlinks above `home` (such as `/var` on macOS) remain valid. Unix only. |
-| `patches` | `{ "stage": false, ... }` | Host-copy patch staging and resource-limit policy. Enabled automatically on Unix when `deployment_profile` is `"multi-tenant"`. When `stage` is `true`, host-copy patches are staged before applying the batch, rejecting special files and any symlink in a copy source path (including parent directories such as `/tmp`, `/var`, and `/etc` on macOS). Limits default to `max_bytes: 67108864` (64 MiB), `max_entries: 4096`, `max_depth: 32`, and `max_concurrent_batches: 2` per backend; set any limit to `null` to disable that cap independently. Unix only; Linux (kernel 5.6+ with `/proc`) pins inodes with `O_PATH` before opening, whereas macOS lacks `O_PATH` so a concurrent rename can briefly open a swapped special file with `O_NONBLOCK` before rejecting it. |
-| `block_writeback` | `{ "mode": "auto" }` | Buffered host writeback containment and live pressure sharing on Linux. Pool pressure never rejects sandbox creation; unconfigured `auto` is a no-op on other hosts. |
-| `placement_profiles` | `{}` | Host-owned named CPU and NUMA placement profiles selectable by sandboxes |
+| `strict_host_files` | `false` | Reject symlinks and `..` when opening sandbox logs and disk-image locks (Unix only; auto-enabled in `multi-tenant`) |
+| `patches` | `{ "stage": false }` | Stage host-copy patches before applying, rejecting symlinks/special files and enforcing size/entry caps (Unix only; auto-enabled in `multi-tenant`) |
+| `placement_profiles` | `{}` | Named host CPU and NUMA placement profiles selectable by sandboxes |
+| `block_writeback` | `{ "mode": "auto" }` | Linux host writeback bounds and fair-share dirty-credit pooling (no-op on other hosts when `auto`) |
 
 ### `runtime.strict_host_files`
 
-When enabled, the SDK refuses to follow a symlink anywhere in these host paths, and the paths cannot contain `..`. Existing symlinked paths keep working while it is off. Setting it on a non-Unix host fails backend construction.
+When enabled on Unix, the SDK rejects symlinks and `..` when opening sandbox logs (`exec.log`, `runtime.log`, `kernel.log`) and launch locks on disk images, writable OCI roots, disk mounts, and disk volumes. Paths under `home` are anchored at `home` so OS symlinks above it (such as `/var` on macOS) stay valid.
 
-- Reads of a sandbox's `exec.log`, `runtime.log`, and `kernel.log`, including rotated `exec.log` and `runtime.log` files.
-- The lock opened at launch on each disk-image root filesystem, writable OCI root disk, disk-image mount, and disk volume.
+### `runtime.patches`
 
-<Accordion title="Coverage limits and older releases">
+When `stage` is `true`, host-copy patches are copied into a staging area before applying, rejecting special files and any symlink in a source path (including `/tmp`, `/var`, `/etc` on macOS).
 
-The setting applies only to those opens. The runtime opens each disk image again by path when the VM starts and follows symlinks, so a path changed after the lock is taken is not detected. Boot-error records, directory mounts, and other host files are read without it.
-
-Releases without this setting ignore it. They also drop unknown fields when they save `config.json`, for example while updating registry credentials, which turns the setting off for every release. A [managed](/enterprise/managed-configuration) value is never rewritten this way, though older releases still do not enforce it.
-
-</Accordion>
+| Field | Default | Description |
+|-------|---------|-------------|
+| `stage` | `false` | Enable patch staging and source validation |
+| `max_bytes` | `67108864` (64 MiB) | Maximum total staged bytes per batch (`null` disables) |
+| `max_entries` | `4096` | Maximum staged entries per batch (`null` disables) |
+| `max_depth` | `32` | Maximum directory nesting depth (`null` disables) |
+| `max_concurrent_batches` | `2` | Maximum concurrent staging batches per backend (`null` disables) |
 
 ### `runtime.placement_profiles`
 
-Placement profiles let an operator define safe host topology policy once while callers select it by name. `numa.mode` is `prefer_single`, `strict_single`, or `inherit`; `memory.mode` is `follow_cpu` or `inherit`.
+Define reusable host topology policies once and select them by name via `placement_profile`.
 
-This release does not enable multi-node guest placement. `prefer_single` falls back to inherited host NUMA behavior when one node cannot fit. `strict_single` fails clearly because it is an explicit guarantee.
+- `numa.mode`: `prefer_single` (falls back to inherited NUMA if one node cannot fit), `strict_single` (fails if one node cannot fit), or `inherit`.
+- `memory.mode`: `follow_cpu` (requires [managed CPU placement](/desktop/native/sandboxes/optimization#policies)) or `inherit`.
 
-<Accordion title="Platform behavior and placement fallbacks">
+<Accordion title="OS behavior and fallbacks">
 
-`follow_cpu` requires [managed CPU placement](/desktop/native/sandboxes/optimization#policies); it cannot use inherited placement. Linux prefers the selected node for ordinary profiles and allows memory to spill elsewhere under pressure; `strict_single` uses a required binding instead. If CPUs span nodes, capacity is already insufficient, or the kernel rejects a best-effort affinity or memory-policy syscall, an ordinary profile starts with inherited memory placement.
-
-Windows keeps ordinary memory inherited because its preferred-node allocation cannot be undone if a later vCPU affinity attempt falls back; `strict_single` can still request required preferred-node allocation. Windows checks current boot-time availability, but does not expose equivalent per-node total capacity for a hard future-growth promise.
-
-macOS inherits ordinary CPU and memory scheduling for non-strict profiles because it has no equivalent hard-affinity API.
+- **Linux:** `prefer_single` prefers the selected node and allows spill under pressure; `strict_single` requires node binding.
+- **Windows:** Non-strict profiles keep inherited memory placement; `strict_single` requests preferred-node allocation based on boot-time availability.
+- **macOS:** Non-strict profiles inherit OS scheduling because macOS has no equivalent hard-affinity API.
 
 </Accordion>
 
 ### `runtime.block_writeback`
 
+Controls Linux buffered writeback limits and cross-sandbox pressure sharing.
+
 | Field | Modes | Default | Description |
 |-------|-------|---------|-------------|
-| `mode` | all | `"auto"` | `auto` gives each eligible disk a measured 1536 MiB maximum and shares the aggregate pool when the host is busy, `fixed` requires an explicit maximum, and `off` disables both the VMM bound and host-global pressure coordination. |
-| `per_disk_mib` | `fixed` | required | Explicit maximum for each eligible writable raw disk. The boot-time maximum is at least 128 MiB; the live fair share may fall below it under aggregate pressure. This field is rejected in `auto` and `off` modes. |
-| `pool_mib` | `auto`, `fixed` | `null` | Optional aggregate dirty-credit pressure-pool override. `null` derives the pool as the lower of 10% of physical RAM and a conservative estimate of Linux's dirty-background threshold, using the exact byte threshold when configured or the ratio applied to current `MemAvailable`. This field is rejected in `off` mode. |
-
-Use a fixed policy only when representative measurements justify a different per-disk window:
+| `mode` | all | `"auto"` | `auto` caps each disk at 1536 MiB and shares the pool under pressure; `fixed` uses an explicit cap; `off` disables bounds |
+| `per_disk_mib` | `fixed` | required | Per-disk writeback cap in MiB (minimum `128`; rejected in `auto`/`off`) |
+| `pool_mib` | `auto`, `fixed` | `null` | Aggregate dirty-credit pool override (`null` derives from physical RAM and Linux dirty-background threshold; rejected in `off`) |
 
 <CodeGroup>
 ```json JSON
@@ -373,26 +335,18 @@ Use a fixed policy only when representative measurements justify a different per
 ```
 </CodeGroup>
 
-<Accordion title="Pool sharing and live writeback behavior">
-
-`pool_mib` is a live pressure budget, not eagerly allocated RAM. Every eligible writable disk in the same `MSB_HOME` receives a weighted max-min fair share. Disks with a smaller configured maximum keep that smaller value, and the remaining pool is divided equally across the rest. Creating another sandbox never fails merely because this pool is full.
-
-Existing VMMs observe membership changes within 250 ms. If a disk already owns more dirty data than its new share, libkrun retires accounted ranges and pauses later writes until it converges below the target. A guest write already reserved before the target changed completes safely. `fixed` and an explicitly pooled `auto` policy are unsupported on other hosts.
-
-</Accordion>
-
-See the [performance guide](/desktop/native/sandboxes/optimization) for choosing and measuring runtime settings.
+`pool_mib` is a live fair-share budget (not eagerly allocated RAM) and never rejects new sandbox creation. See [Performance](/desktop/native/sandboxes/optimization) for measurement guidance.
 
 ## `registries`
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `ca_certs` | `null` | Path to a PEM file with additional CA root certificates trusted for registry pulls |
-| `hosts` | `{}` | Per-registry settings keyed by registry hostname |
+| `ca_certs` | `null` | PEM file of additional CA roots trusted for registry pulls |
+| `hosts` | `{}` | Per-registry TLS and auth settings keyed by hostname |
 
 ### `registries.hosts`
 
-A map of registry hostnames to settings. Each host entry can mark the registry as insecure (plain HTTP) and can include an `auth` entry. Each auth entry specifies a username and exactly **one** credential source.
+Each host entry accepts `insecure` (`true` for plain HTTP) and an optional `auth` object (`username` plus **one** of `store: "keyring"`, `password_env`, or `secret_name`).
 
 <CodeGroup>
 ```json JSON
@@ -400,17 +354,11 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
   "registries": {
     "hosts": {
       "ghcr.io": {
-        "auth": {
-          "username": "octocat",
-          "store": "keyring"
-        }
+        "auth": { "username": "octocat", "store": "keyring" }
       },
       "localhost:5050": {
         "insecure": true,
-        "auth": {
-          "username": "dev",
-          "password_env": "LOCAL_REGISTRY_TOKEN"
-        }
+        "auth": { "username": "dev", "password_env": "LOCAL_REGISTRY_TOKEN" }
       }
     }
   }
@@ -418,68 +366,48 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 ```
 </CodeGroup>
 
-#### Host entry fields
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `insecure` | No | Use plain HTTP instead of HTTPS for this registry |
-| `auth` | No | Authentication entry for this registry |
-
-#### Auth entry fields
-
-| Field | Required | Description |
-|-------|----------|-------------|
+| Auth field | Required | Description |
+|------------|----------|-------------|
 | `username` | Yes | Registry username |
-| `store` | No | Credential store. Only `"keyring"` is supported (macOS Keychain, Windows Credential Manager, Linux Secret Service) |
-| `password_env` | No | Environment variable containing the password or token |
-| `secret_name` | No | Filename under `{home}/secrets/registries/` containing the password or token |
-
-<Note>
-  Exactly one of `store`, `password_env`, or `secret_name` must be set per entry. Setting none or more than one is an error.
-</Note>
+| `store` | One of 3 | OS credential store (`"keyring"`) |
+| `password_env` | One of 3 | Host environment variable holding the password/token |
+| `secret_name` | One of 3 | Filename under `{home}/secrets/registries/` |
 
 ### Auth resolution order
 
-<Accordion title="Managed registry credentials and certificates">
+Without a managed `auth` override, local pulls check credentials in this order:
 
-Managed registry hosts merge by field. Setting `insecure: false` enforces TLS while preserving employee credentials. Omitted `auth` keeps the normal credential lookup and CLI/SDK credentials; explicit `auth: null` forces anonymous access. A managed `auth` object replaces credentials, including explicit CLI/SDK credentials. A managed `registries.ca_certs` path replaces user and per-call certificates; `null` clears them. Without a managed certificate setting, per-call certificates append to user certificates.
+1. Explicit SDK auth on the sandbox builder
+2. OS keyring (`msb registry login`)
+3. `registries.hosts.<host>.auth` in `config.json`
+4. `~/.docker/config.json` credential helpers
+5. Anonymous
+
+<Accordion title="Managed registry overrides">
+
+Managed host entries merge per field: `insecure: false` enforces TLS while keeping user credentials; omitted `auth` keeps normal lookup; `auth: null` forces anonymous access; a managed `auth` replaces all other credentials. Managed `ca_certs` replaces user/call certificates (`null` clears them).
 
 </Accordion>
-
-For local pulls without managed `auth`, microsandbox resolves credentials in this order, including when a managed host entry only sets TLS options:
-
-1. **Explicit SDK auth** via `.registry(|r| r.auth(...))` on the sandbox builder
-2. **OS keyring** entries created by `msb registry login`
-3. **Config file** `registries.hosts.<host>.auth` entries in `config.json`
-4. **Docker config** `~/.docker/config.json` credential helpers
-5. **Anonymous** (no authentication)
 
 ## `metrics`
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `capacity` | `0` | Number of slots reserved in the live metrics shared-memory registry. `0` uses the built-in default. Stop all sandboxes for the same home before changing this value. |
+| `capacity` | `0` | Shared-memory metrics registry slots (`0` uses built-in default; stop all sandboxes for this home before changing) |
 
 ## `snapshots`
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `max_filesystem_state_mib` | `4` | Largest virtio-fs backend state, in MiB, that one filesystem device can carry through a full snapshot. Valid values are `1` through `4095`. |
-| `copy_files` | `false` | Give files that new snapshots, restored sandboxes, and branched sandboxes keep their own inodes instead of hardlinks. Enabled automatically when `deployment_profile` is `"multi-tenant"`. Copies preserve sparse extents and may use reflinks. Files copied instead of hardlinked by this setting are owner-only on Linux and macOS. |
+| `max_filesystem_state_mib` | `4` | Max saved filesystem state per device in a full snapshot (`1` to `4095` MiB) |
+| `copy_files` | `false` | Copy snapshot/restored files onto separate inodes instead of hardlinking (auto-enabled in `multi-tenant`) |
 
-With `copy_files` enabled, the files a new artifact or sandbox keeps do not share inodes with their source. This can increase storage use and copy time. Temporary handoff files for a live branch stay hardlinked to the source sandbox until the branch is created. The default keeps hardlink optimizations. It does not change snapshot formats or eager memory restore, and it does not remove hardlinks already present in existing artifacts.
-
-This limit applies per filesystem device during capture, verification, export, import, restore, and live forks.
-
-After changing it, restart running sandboxes to update their capture limit. Host snapshot checks use the new limit immediately, so lowering it can reject captures from sandboxes still using a larger limit.
-
-When reading snapshots, allow enough space for each device's saved state. The reader does not need to match the capture host's maximum. A smaller limit rejects oversized state before making changes.
-
-Before raising it, consider memory use, especially when restoring imported snapshots. Raise it only for snapshots you trust.
+- Changing `max_filesystem_state_mib` takes effect on host admission immediately; restart running sandboxes to update their capture budget. Only raise it for snapshots you trust.
+- `copy_files` increases storage use and copy time in exchange for inode isolation (copies preserve sparse extents and may use reflinks; existing artifacts keep their hardlinks).
 
 ## `dns`
 
-Multi-tenant sandboxes use the operator's `dns.nameservers` list. Set a nonempty list of resolver IP addresses, queried on port 53.
+Operator DNS resolvers used in `multi-tenant` mode (queried on port 53; ignored in `single-tenant` mode):
 
 ```json
 {
@@ -490,15 +418,11 @@ Multi-tenant sandboxes use the operator's `dns.nameservers` list. Set a nonempty
 }
 ```
 
-Choose resolvers that cannot answer private infrastructure names. An omitted or null list uses `1.1.1.1` and `1.0.0.1` on supporting runtimes. An explicit list requires runtime support. Older runtimes use host DNS when the list is omitted.
-
-Single-tenant sandboxes use their existing per-sandbox DNS configuration and overlay precedence. The operator's list applies only in multi-tenant mode.
-
-Restart multi-tenant sandboxes after changing the list.
+Choose resolvers that cannot answer private infrastructure names. Omitting `dns.nameservers` defaults to `1.1.1.1` and `1.0.0.1`. Restart multi-tenant sandboxes after changing the list.
 
 ## `profiles`
 
-Use a named profile to run commands on this computer. Set `active_profile` to the profile name and set `kind` to `local`.
+Select a named local profile with `active_profile`:
 
 ```json
 {

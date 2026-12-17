@@ -9,10 +9,16 @@ description: "Capture and fork a running sandbox with Swift in a local Wasm VM."
 
 ```swift
 public func snapshot(_ group: String) async throws -> SnapshotCreateResult
-public static func restoreFrom(_ snapshot: Snapshot) -> RestoreBuilder
+public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
 public func fork(_ newName: String) async throws -> Sandbox
 ```
 
 Capture a live checkpoint while the parent keeps running, restore with overrides (`.name(_:)`, `.hostname(_:)`, `.workdir(_:)`, `.env(_:_:)`, `.disableNetwork()`, `.networkPolicy(_:)`), or fork in one step.
+
+```swift
+let restored = try await Sandbox.restoreFrom(snap)
+    .name("worker-restored")
+    .restore()
+```
 
 Manage checkpoints with `Snapshot.list()`, `Snapshot.get(_:)`, and `Snapshot.remove(_:)`.

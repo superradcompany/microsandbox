@@ -71,12 +71,12 @@ Scoped files contain one group of settings without its wrapper key. Unrelated fi
 | Flag | Accepted fields |
 | --- | --- |
 | `--file PATH`, `--conf PATH` | Any sandbox configuration field |
-| `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `proxy`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size` |
-| `--resource-conf PATH` | `cpus`, `memory`, `max_duration`, `idle_timeout`, `rlimits` |
-| `--runtime-conf PATH` | `workdir`, `shell`, `user`, `hostname`, `security`, `entrypoint`, `cmd`, `env`, `labels`, `init` |
-| `--fs-conf PATH` | `mounts`, `patch_files`, `patches` |
-| `--secret-conf PATH` | A map of secret names to secret definitions |
-| `--script-conf PATH` | A map of script names to shell snippets |
+| `--net-conf PATH` | [Network](#network) fields (policy, ports, DNS, TLS, proxy, limits) |
+| `--resource-conf PATH` | [Resources and lifecycle](#resources-and-lifecycle) fields (CPU, memory, timeouts, rlimits) |
+| `--runtime-conf PATH` | [Runtime](#runtime) fields (workdir, shell, user, env, labels, entrypoint, init) |
+| `--fs-conf PATH` | [Mounts](#mounts) and [rootfs patches](#rootfs-patches) (`mounts`, `patch_files`, `patches`) |
+| `--secret-conf PATH` | [Secrets](#secrets) map of secret names to definitions |
+| `--script-conf PATH` | [Scripts](#scripts) map of script names to shell snippets |
 
 For example, `--net-conf` expects this unwrapped document:
 

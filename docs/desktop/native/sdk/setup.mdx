@@ -50,6 +50,27 @@ require "microsandbox"
 
 Microsandbox.install unless Microsandbox.installed?
 ```
+
+```swift Swift
+import Microsandbox
+
+let runtime = try await ensureRuntime()
+print(runtime.msbPath ?? "", runtime.libkrunfwPath ?? "")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ensureRuntime
+
+val runtime = ensureRuntime()
+println("${runtime.msbPath} ${runtime.libkrunfwPath}")
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final runtime = await ensureRuntime();
+print('${runtime.msbPath} ${runtime.libkrunfwPath}');
+```
 </CodeGroup>
 
 The default installation directory is `~/.microsandbox` (`%USERPROFILE%\.microsandbox` on Windows). Keep `msb` and `libkrunfw` from the same runtime bundle.
@@ -117,6 +138,31 @@ Microsandbox.install   # Install using the default source and options.
 Microsandbox.install unless Microsandbox.installed?
 # Ruby does not expose resolve or per-call installation options.
 ```
+
+```swift Swift
+import Microsandbox
+
+try await ensureRuntime() // Reuse or install if missing.
+isRuntimeInstalled()      // Check availability; returns a Bool.
+// Swift does not expose resolveRuntime or per-call installRuntime options.
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ensureRuntime
+import dev.microsandbox.isRuntimeInstalled
+
+ensureRuntime()      // Reuse or install if missing.
+isRuntimeInstalled() // Check availability; returns a Boolean.
+// Kotlin does not expose resolveRuntime or per-call installRuntime options.
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+await ensureRuntime(); // Reuse or install if missing.
+isRuntimeInstalled();  // Check availability; returns a bool.
+// Dart does not expose resolveRuntime or per-call installRuntime options.
+```
 </CodeGroup>
 
 Ensure does not repair incomplete installations or ignore invalid explicit paths.
@@ -157,7 +203,7 @@ Recovery never starts or stops a VM. macOS legacy recovery requires the explicit
 
 ### Bring your own runtime
 
-Use an existing `msb` executable and its matching `libkrunfw` library instead of downloading a runtime at application startup. Install the pair with the [CLI installer](/desktop/native/getting-started/quickstart), or provision it yourself.
+Use an existing `msb` executable and its matching `libkrunfw` library instead of downloading a runtime at application startup. Install the pair with the [CLI installer](/desktop/native/quickstart), or provision it yourself.
 
 Set both paths before starting your application. Replace these example paths with your installation:
 

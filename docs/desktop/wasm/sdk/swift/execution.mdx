@@ -15,7 +15,7 @@ public func execWith(_ cmd: String, _ configure: (ExecOptionsBuilder) -> ExecOpt
 public func shell(_ script: String) async throws -> ExecOutput
 ```
 
-Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutData`, `stderrData`).
+Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
 
 <Accordion title="Example">
 
@@ -61,7 +61,7 @@ let stream = try await sb.execStreamWith("sh") {
 if let stdin = await stream.takeStdin() {
     try await stdin.write("uname -a\nexit\n")
 }
-for try await event in stream.events {
+for try await event in stream {
     if case let .stdout(data) = event, let text = String(data: data, encoding: .utf8) {
         print(text, terminator: "")
     }

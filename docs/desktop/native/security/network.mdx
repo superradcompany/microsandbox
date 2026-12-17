@@ -83,6 +83,19 @@ network := &m.NetworkConfig{
 }
 ```
 
+```swift Swift
+let policy = NetworkPolicy.builder()
+    .defaultAllow()
+    .egress { $0.denyMeta() }
+```
+
+```kotlin Kotlin
+val policy = NetworkPolicy.build {
+    defaultAllow()
+    egress { denyMeta() }
+}
+```
+
 ```bash CLI
 msb create python --name worker \
     --net-default-egress allow \

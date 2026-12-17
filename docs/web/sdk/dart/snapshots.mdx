@@ -8,7 +8,7 @@ description: "Save a running sandbox and resume it later in Flutter Web."
 #### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span>
 
 ```dart
-Future<SnapshotCreateResult> snapshot(String group)
+Future<SnapshotMetadata> snapshot(String group)
 ```
 
 Capture a live checkpoint of the running sandbox under `group`.
@@ -41,7 +41,7 @@ Future<SuspendResult> suspend({String? snapshotId})
 Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine})
 ```
 
-Persist the sandbox's full memory and disk state to browser storage and stop it, then resume from that checkpoint later (including after a reload). When `snapshotId` is omitted, the sandbox name is used as the checkpoint ID.
+Persist the sandbox's full memory and disk state to browser storage and stop it, then resume from that checkpoint later. Reload persistence requires OPFS or IndexedDB support in the browser (the default store falls back to ephemeral memory when persistent storage is unavailable). When `snapshotId` is omitted, the sandbox name is used as the checkpoint ID.
 
 <Accordion title="Example">
 

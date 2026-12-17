@@ -37,19 +37,14 @@
   "navigation": {
     "tabs": [
       {
-        "tab": "Start",
+        "tab": "Overview",
         "groups": [
           {
             "group": "Get started",
             "pages": [
-              "getting-started/introduction"
-            ]
-          },
-          {
-            "group": "Concepts",
-            "pages": [
-              "getting-started/networking",
-              "getting-started/secrets"
+              "getting-started/introduction",
+              "getting-started/choose-a-platform",
+              "getting-started/capabilities"
             ]
           }
         ]
@@ -63,13 +58,9 @@
             "description": "Uses your machine’s hypervisor",
             "groups": [
               {
-                "group": "Native VM",
+                "group": "Get started",
                 "pages": [
                   "desktop/native/quickstart",
-                  "desktop/native/getting-started/quickstart",
-                  "desktop/native/commands",
-                  "desktop/native/files",
-                  "desktop/native/snapshots",
                   "desktop/native/getting-started/agents"
                 ]
               },
@@ -84,15 +75,16 @@
                       "desktop/native/sandboxes/lifecycle",
                       "desktop/native/sandboxes/commands",
                       "desktop/native/sandboxes/filesystem",
-                      "desktop/native/sandboxes/secrets",
-                      "desktop/native/images/overview",
                       "desktop/native/sandboxes/volumes",
-                      "desktop/native/sandboxes/ssh",
+                      "desktop/native/images/overview",
                       "desktop/native/sandboxes/snapshots",
+                      "desktop/native/sandboxes/secrets",
+                      "desktop/native/sandboxes/jobs",
                       "desktop/native/sandboxes/tuning",
-                      "desktop/native/sandboxes/labels",
+                      "desktop/native/sandboxes/ssh",
                       "desktop/native/sandboxes/logs",
                       "desktop/native/sandboxes/metrics",
+                      "desktop/native/sandboxes/labels",
                       "desktop/native/sandboxes/bootstrap"
                     ]
                   },
@@ -119,8 +111,7 @@
                       "desktop/native/sdk/setup",
                       "desktop/native/getting-started/versions",
                       "desktop/native/sdk/errors",
-                      "desktop/native/configuration",
-                      "desktop/native/sdk/storage"
+                      "desktop/native/configuration"
                     ],
                     "expanded": false
                   },
@@ -279,13 +270,14 @@
                 ]
               },
               {
-                "group": "Manage your VM",
+                "group": "Operations",
                 "pages": [
                   {
                     "group": "Runtime",
                     "pages": [
                       "desktop/native/sandboxes/vm-backends",
                       "desktop/native/operations/configuration",
+                      "desktop/native/sdk/storage",
                       "desktop/native/observability/msb-metrics",
                       "desktop/native/sandboxes/optimization"
                     ],
@@ -305,12 +297,12 @@
                   },
                   {
                     "group": "Troubleshooting",
+                    "expanded": false,
                     "pages": [
                       "desktop/native/troubleshooting/linux",
                       "desktop/native/troubleshooting/macos",
                       "desktop/native/troubleshooting/windows"
-                    ],
-                    "expanded": false
+                    ]
                   }
                 ]
               }
@@ -322,13 +314,9 @@
             "description": "Runs without a hypervisor",
             "groups": [
               {
-                "group": "Wasm VM",
+                "group": "Get started",
                 "pages": [
                   "desktop/wasm/quickstart",
-                  "desktop/wasm/getting-started/quickstart",
-                  "desktop/wasm/commands",
-                  "desktop/wasm/files",
-                  "desktop/wasm/snapshots",
                   "desktop/wasm/getting-started/agents"
                 ]
               },
@@ -343,15 +331,16 @@
                       "desktop/wasm/sandboxes/lifecycle",
                       "desktop/wasm/sandboxes/commands",
                       "desktop/wasm/sandboxes/filesystem",
-                      "desktop/wasm/sandboxes/secrets",
-                      "desktop/wasm/images/overview",
                       "desktop/wasm/sandboxes/volumes",
-                      "desktop/wasm/sandboxes/ssh",
+                      "desktop/wasm/images/overview",
                       "desktop/wasm/sandboxes/snapshots",
+                      "desktop/wasm/sandboxes/secrets",
+                      "desktop/wasm/sandboxes/jobs",
                       "desktop/wasm/sandboxes/tuning",
-                      "desktop/wasm/sandboxes/labels",
+                      "desktop/wasm/sandboxes/ssh",
                       "desktop/wasm/sandboxes/logs",
                       "desktop/wasm/sandboxes/metrics",
+                      "desktop/wasm/sandboxes/labels",
                       "desktop/wasm/sandboxes/bootstrap"
                     ]
                   },
@@ -376,8 +365,7 @@
                     "pages": [
                       "desktop/wasm/sdk/overview",
                       "desktop/wasm/sdk/errors",
-                      "desktop/wasm/configuration",
-                      "desktop/wasm/sdk/storage"
+                      "desktop/wasm/configuration"
                     ],
                     "expanded": false
                   },
@@ -536,13 +524,14 @@
                 ]
               },
               {
-                "group": "Manage your VM",
+                "group": "Operations",
                 "pages": [
                   {
                     "group": "Runtime",
                     "pages": [
                       "desktop/wasm/sandboxes/vm-backends",
                       "desktop/wasm/operations/configuration",
+                      "desktop/wasm/sdk/storage",
                       "desktop/wasm/observability/msb-metrics",
                       "desktop/wasm/sandboxes/optimization"
                     ]
@@ -554,12 +543,7 @@
                       "desktop/wasm/security/secrets"
                     ]
                   },
-                  {
-                    "group": "Troubleshooting",
-                    "pages": [
-                      "desktop/wasm/troubleshooting"
-                    ]
-                  }
+                  "desktop/wasm/troubleshooting"
                 ]
               }
             ]
@@ -578,28 +562,35 @@
           {
             "group": "Guides",
             "pages": [
-              "mobile/lifecycle",
-              "mobile/commands",
-              "mobile/files",
-              "mobile/snapshots",
-              "mobile/networking",
-              "mobile/secrets",
-              "mobile/logs-and-metrics"
-            ]
-          },
-          {
-            "group": "Custom WebViews",
-            "pages": [
-              "mobile/quickstart",
-              "mobile/ios",
-              "mobile/android",
-              "mobile/configuration",
-              "mobile/bridge"
+              {
+                "group": "App guides",
+                "expanded": true,
+                "pages": [
+                  "mobile/lifecycle",
+                  "mobile/commands",
+                  "mobile/files",
+                  "mobile/snapshots",
+                  "mobile/networking",
+                  "mobile/secrets",
+                  "mobile/logs-and-metrics"
+                ]
+              },
+              {
+                "group": "Custom WebViews",
+                "expanded": false,
+                "pages": [
+                  "mobile/quickstart",
+                  "mobile/ios",
+                  "mobile/android",
+                  "mobile/bridge"
+                ]
+              }
             ]
           },
           {
             "group": "Reference",
             "pages": [
+              "mobile/configuration",
               {
                 "group": "SDKs",
                 "pages": [
@@ -675,11 +666,13 @@
             ]
           },
           {
-            "group": "App integration",
+            "group": "Guides",
             "pages": [
               "web/commands",
               "web/files",
-              "web/snapshots"
+              "web/snapshots",
+              "web/networking",
+              "web/frameworks"
             ]
           },
           {
@@ -698,8 +691,7 @@
                       "web/sdk/typescript/terminal",
                       "web/sdk/typescript/volumes",
                       "web/sdk/typescript/snapshots",
-                      "web/sdk/typescript/networking",
-                      "web/sdk/typescript/frameworks"
+                      "web/sdk/typescript/networking"
                     ],
                     "icon": "/images/icons/typescript.svg"
                   },
@@ -736,10 +728,6 @@
             "group": "Get started",
             "pages": [
               "cloud/quickstart",
-              "cloud/commands",
-              "cloud/files",
-              "cloud/snapshots",
-              "cloud/getting-started/quickstart",
               "cloud/connect"
             ]
           },
@@ -773,19 +761,26 @@
                   "cloud/overview",
                   "cloud/team-access",
                   "cloud/audit-logs",
+                  "cloud/monitoring",
                   "cloud/pricing",
                   "cloud/limitations"
                 ],
                 "expanded": false
-              },
-              "cloud/monitoring"
+              }
             ]
           },
           {
             "group": "Reference",
             "pages": [
-              "cloud/configuration",
-              "cloud/sdk/overview",
+              {
+                "group": "SDK setup",
+                "expanded": false,
+                "pages": [
+                  "cloud/sdk/overview",
+                  "cloud/configuration",
+                  "cloud/sdk/errors"
+                ]
+              },
               {
                 "group": "SDKs",
                 "pages": [
@@ -904,7 +899,6 @@
                 ],
                 "expanded": false
               },
-              "cloud/sdk/errors",
               {
                 "group": "CLI",
                 "pages": [
@@ -1747,7 +1741,7 @@
     },
     {
       "source": "/getting-started/quickstart",
-      "destination": "/desktop/native/getting-started/quickstart"
+      "destination": "/desktop/native/quickstart"
     },
     {
       "source": "/sdk/overview",
@@ -2471,7 +2465,7 @@
     },
     {
       "source": "/vm/commands",
-      "destination": "/desktop/native/commands"
+      "destination": "/desktop/native/sandboxes/commands"
     },
     {
       "source": "/vm/configuration",
@@ -2503,7 +2497,7 @@
     },
     {
       "source": "/vm/files",
-      "destination": "/desktop/native/files"
+      "destination": "/desktop/native/sandboxes/filesystem"
     },
     {
       "source": "/vm/getting-started/agents",
@@ -2511,7 +2505,7 @@
     },
     {
       "source": "/vm/getting-started/quickstart",
-      "destination": "/desktop/native/getting-started/quickstart"
+      "destination": "/desktop/native/quickstart"
     },
     {
       "source": "/vm/getting-started/versions",
@@ -3067,7 +3061,7 @@
     },
     {
       "source": "/vm/snapshots",
-      "destination": "/desktop/native/snapshots"
+      "destination": "/desktop/native/sandboxes/snapshots"
     },
     {
       "source": "/vm/troubleshooting/linux",
@@ -3147,7 +3141,7 @@
     },
     {
       "source": "/wasm/getting-started/quickstart",
-      "destination": "/desktop/wasm/getting-started/quickstart"
+      "destination": "/desktop/wasm/quickstart"
     },
     {
       "source": "/wasm/how-to/agents/claude-code",
@@ -3303,11 +3297,11 @@
     },
     {
       "source": "/wasm/local-files",
-      "destination": "/desktop/wasm/files"
+      "destination": "/desktop/wasm/sandboxes/filesystem"
     },
     {
       "source": "/wasm/local-snapshots",
-      "destination": "/desktop/wasm/snapshots"
+      "destination": "/desktop/wasm/sandboxes/snapshots"
     },
     {
       "source": "/wasm/local/configuration",
@@ -3791,7 +3785,7 @@
     },
     {
       "source": "/sdk/typescript/browser/frameworks",
-      "destination": "/web/sdk/typescript/frameworks"
+      "destination": "/web/frameworks"
     },
     {
       "source": "/getting-started/browser",
@@ -4120,6 +4114,66 @@
     {
       "source": "/desktop/native/changelog/v0.8.0",
       "destination": "/changelog/v0.8.0"
+    },
+    {
+      "source": "/getting-started/networking",
+      "destination": "/getting-started/capabilities#networking-and-secrets"
+    },
+    {
+      "source": "/getting-started/secrets",
+      "destination": "/getting-started/capabilities#networking-and-secrets"
+    },
+    {
+      "source": "/web/sdk/typescript/frameworks",
+      "destination": "/web/frameworks"
+    },
+    {
+      "source": "/cloud/commands",
+      "destination": "/cloud/sandboxes/overview"
+    },
+    {
+      "source": "/cloud/files",
+      "destination": "/cloud/sandboxes/volumes"
+    },
+    {
+      "source": "/cloud/getting-started/quickstart",
+      "destination": "/cloud/quickstart"
+    },
+    {
+      "source": "/cloud/snapshots",
+      "destination": "/cloud/sandboxes/lifecycle"
+    },
+    {
+      "source": "/desktop/native/commands",
+      "destination": "/desktop/native/sandboxes/commands"
+    },
+    {
+      "source": "/desktop/native/files",
+      "destination": "/desktop/native/sandboxes/filesystem"
+    },
+    {
+      "source": "/desktop/native/getting-started/quickstart",
+      "destination": "/desktop/native/quickstart"
+    },
+    {
+      "source": "/desktop/native/snapshots",
+      "destination": "/desktop/native/sandboxes/snapshots"
+    },
+    {
+      "source": "/desktop/wasm/commands",
+      "destination": "/desktop/wasm/sandboxes/commands"
+    },
+    {
+      "source": "/desktop/wasm/files",
+      "destination": "/desktop/wasm/sandboxes/filesystem"
+    },
+    {
+      "source": "/desktop/wasm/getting-started/quickstart",
+      "destination": "/desktop/wasm/quickstart"
+    },
+    {
+      "source": "/desktop/wasm/snapshots",
+      "destination": "/desktop/wasm/sandboxes/snapshots"
     }
   ],
   "integrations": {

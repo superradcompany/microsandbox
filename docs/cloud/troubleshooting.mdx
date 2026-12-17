@@ -1,17 +1,45 @@
 ---
-title: "Troubleshoot Cloud"
-sidebarTitle: "Troubleshooting"
-description: "Check which organization received your request and what happened to the sandbox."
+title: Troubleshoot Cloud
+sidebarTitle: Troubleshooting
+description: Diagnose API key, profile, sandbox lifecycle, Service, and timeout issues on our cloud.
 ---
 
-## The API rejects my key
+## The API rejects my key or uses the wrong organization
 
-Check `msb context`, then run `msb ls --remote` in the shell where you [set the key](/cloud/quickstart#set-your-api-key). A key belongs to one organization. Check that it’s active in the dashboard and that `MSB_API_URL` points to the intended endpoint.
+Run `msb context` and `msb ls --remote` in the same shell where you [set your API key](/cloud/quickstart#set-your-api-key):
+
+- Each API key belongs to one organization. Verify that the key is active in the dashboard and belongs to the expected org.
+- Check whether `MSB_API_URL` is overriding your default endpoint (see [Connect](/cloud/connect#another-endpoint)).
+
+## Commands target local instead of our cloud
+
+Pass `--remote` on the CLI, call `Sandbox.remote()` in an SDK, or set `MSB_BACKEND=remote` in your shell. To make our cloud the default across sessions, switch your active profile with `msb context use <profile>` (see [Connect](/cloud/connect#switch-to-cloud)).
 
 ## The sandbox disappeared
 
-A temporary sandbox is removed when it stops. For a workspace you can reopen, [create a persistent sandbox](/cloud/commands#keep-a-named-sandbox) and check that your plan includes persistent storage.
+Temporary (`ephemeral`) sandboxes are deleted automatically when they stop. For a workspace you can stop and reopen later, create a [persistent sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox) and confirm your plan includes persistent storage.
 
-## A request timed out
+## An option is rejected as unsupported
 
-Check the sandbox status before you retry. A stop request can finish after your client stops waiting. For a Service change, run `msb service inspect` with its slug. For a snapshot, [check the operation ID](/cloud/snapshots#check-the-result).
+Some local hypervisor features are not available on our cloud and fail validation before creating a sandbox:
+
+- Host bind mounts, custom host disk images, and local vsock sockets.
+- Full memory snapshots and live forks (cloud snapshots are disk-only).
+- Hardware tuning options such as `nested_virt`, `thp`, and host CPU placement.
+- SDK `metrics()` calls (use the dashboard or Cloud REST API for metrics; see [Monitoring](/cloud/monitoring)).
+
+See [Limitations](/cloud/limitations) for the complete list.
+
+## A Service returns 502 or `target_unreachable`
+
+- Confirm the target sandbox is running (`msb ls --remote`).
+- Confirm your server listens on the exact guest port configured for the Service and binds to `0.0.0.0` (not `127.0.0.1` only).
+- Inspect the Service state and target with `msb service inspect <slug>`.
+
+## A request timed out or returned an unknown change state
+
+Check current state before retrying so you do not duplicate a mutation:
+
+- **Sandboxes:** run `msb inspect --remote <sandbox>` (a stop or start can finish after your client times out).
+- **Services:** run `msb service inspect <slug>` (see [Service changes](/cloud/sdk/errors#service-changes)).
+- **Snapshots:** poll the [snapshot operation ID](/cloud/sandboxes/lifecycle#check-the-result).

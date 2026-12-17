@@ -15,24 +15,25 @@ val sb = Sandbox.builder("offline")
 
 ## Custom network policies
 
-#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">build()</span> / <span className="msb-hn">builder()</span>
 
 ```kotlin
+fun build(configure: NetworkPolicyBuilder.() -> Unit): NetworkPolicy
 fun builder(): NetworkPolicyBuilder
 ```
 
 Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp()`, `udp()`), and port range, then attach via `.network { policy(...) }`:
 
 ```kotlin
-val policy = NetworkPolicy.builder()
-    .defaultDeny()
-    .egress { tcp().port(443).allowDomain("api.example.com") }
-    .egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
-    .build()
+val policy = NetworkPolicy.build {
+    defaultDeny()
+    egress { tcp().port(443).allowDomain("api.example.com") }
+    egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+}
 
 val sb = Sandbox.builder("restricted")
     .runtime(SandboxRuntimeName.WASM)
     .image("alpine")
-    .network { policy(NetworkPolicy(policy)) }
+    .network { policy(policy) }
     .create()
 ```

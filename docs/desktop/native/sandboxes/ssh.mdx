@@ -94,6 +94,24 @@ sb = Microsandbox::Sandbox.start("devbox")
 output = sb.ssh_exec("uname -a")
 puts output.fetch("stdout")
 ```
+
+```swift Swift
+let sb = try await Sandbox.start("devbox")
+let output = try await sb.sshExec("uname -a")
+print(output.stdout(), terminator: "")
+```
+
+```kotlin Kotlin
+val sb = Sandbox.start("devbox")
+val output = sb.sshExec("uname -a")
+print(output.stdout())
+```
+
+```dart Dart
+context.client.startSandbox('devbox');
+final output = context.client.sshExec('devbox', 'uname -a');
+print(output.stdout().trimRight());
+```
 </CodeGroup>
 
 SDK SSH exec preserves reported exit codes. If the sandbox reports abnormal termination without identifying the signal, the SDK-hosted SSH server reports status `1`. When an SSH server sends a standard signal name, SDK clients return `128 +` the Linux signal number, such as `137` for `SIGKILL`; unknown signal names return `128`. Neither `1` nor `137` proves that the command ran out of memory. An exec channel that closes without an exit status or signal returns an error.
@@ -301,8 +319,26 @@ persistent, err := sb.SSH().OpenClient(ctx, m.WithSSHClientInactivityTimeout(0))
 output = sb.ssh_exec("uname -a", inactivity_timeout: 1800)
 output = sb.ssh_exec("uname -a", inactivity_timeout: 0)
 ```
+
+```swift Swift
+// Swift sets the timeout per SSH command.
+let output = try await sb.sshExec("uname -a", inactivityTimeoutSecs: 1800)
+let persistent = try await sb.sshExec("uname -a", inactivityTimeoutSecs: 0)
+```
+
+```kotlin Kotlin
+// Kotlin sets the timeout per SSH command.
+val output = sb.sshExec("uname -a", inactivityTimeoutSecs = 1800)
+val persistent = sb.sshExec("uname -a", inactivityTimeoutSecs = 0)
+```
+
+```dart Dart
+// Dart sets the timeout per SSH command.
+final output = context.client.sshExec('devbox', 'uname -a', inactivityTimeoutSecs: 1800);
+final persistent = context.client.sshExec('devbox', 'uname -a', inactivityTimeoutSecs: 0);
+```
 </CodeGroup>
 
 ## Reference
 
-For exact SSH APIs, see [TypeScript](/desktop/native/sdk/typescript/ssh), [Rust](/desktop/native/sdk/rust/ssh), [Python](/desktop/native/sdk/python/ssh), [Go](/desktop/native/sdk/go/ssh), or [Ruby](/desktop/native/sdk/ruby/ssh). For terminal workflows and serving SSH connections, see [SSH commands](/desktop/native/cli/ssh-commands).
+For exact SSH APIs, see [TypeScript](/desktop/native/sdk/typescript/ssh), [Rust](/desktop/native/sdk/rust/ssh), [Python](/desktop/native/sdk/python/ssh), [Go](/desktop/native/sdk/go/ssh), or [Ruby](/desktop/native/sdk/ruby/ssh). For native SSH command execution in Swift, Kotlin, and Dart, see [Swift](/desktop/native/sdk/swift/execution#native-ssh), [Kotlin](/desktop/native/sdk/kotlin/execution#native-ssh), or [Dart](/desktop/native/sdk/dart/execution#ssh). For terminal workflows and serving SSH connections, see [SSH commands](/desktop/native/cli/ssh-commands).

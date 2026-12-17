@@ -4,7 +4,7 @@ sidebarTitle: Suspend and resume
 description: Save VM memory in the browser, release the RAM, and resume the session later.
 ---
 
-Use the [preview browser SDK](/web/quickstart) and a browser that supports the Origin Private File System (OPFS). Your site can read this storage again on the same device and origin. Clearing site data can delete it.
+Use the [preview browser SDK](/web/quickstart) to save and resume VM memory in the browser. By default, the snapshot store tries the Origin Private File System (OPFS), falls back to IndexedDB, and finally falls back to an **in-memory store**. Only OPFS and IndexedDB survive a page reload (and clearing site data can delete them); if the browser falls back to memory, a successful `suspend()` will not survive a reload. Open `OpfsSnapshotStore.open()` explicitly when reload persistence is required.
 
 ## Save a session
 
