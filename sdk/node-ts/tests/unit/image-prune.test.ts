@@ -49,8 +49,10 @@ it.each([
   [{ dangling_only: true }, "Unknown Image.prune option: dangling_only"],
   [{ danglingOnly: false, dangling_only: true }, "Unknown Image.prune option: dangling_only"],
   [{ danglingOnly: "true" }, "danglingOnly must be a boolean"],
-  [null, "Image.prune options must be an object"],
-  [[], "Image.prune options must be an object"],
+  [null, "Image.prune options must be a plain object"],
+  [[], "Image.prune options must be a plain object"],
+  [new Map([["danglingOnly", true]]), "Image.prune options must be a plain object"],
+  [Object.create({ dangling_only: true }), "Image.prune options must be a plain object"],
 ])("rejects invalid prune options %j before native dispatch", async (options, message) => {
   const probe = vi.fn(() => true);
   native.supportsDanglingOnlyImagePrune = probe;

@@ -37,6 +37,10 @@ func (library *Library) ImagePruneWithOptions(ctx context.Context, options Image
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !options.DanglingOnly {
+		return library.ImagePrune(ctx)
+	}
+
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
 	}

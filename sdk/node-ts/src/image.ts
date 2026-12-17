@@ -106,8 +106,11 @@ export class Image {
   static async prune(
     opts: { danglingOnly?: boolean } = {},
   ): Promise<ImagePruneReport> {
-    if (opts === null || typeof opts !== "object" || Array.isArray(opts)) {
-      throw new TypeError("Image.prune options must be an object");
+    const prototype = opts !== null && typeof opts === "object"
+      ? Object.getPrototypeOf(opts)
+      : undefined;
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new TypeError("Image.prune options must be a plain object");
     }
 
     for (const key of Reflect.ownKeys(opts)) {
