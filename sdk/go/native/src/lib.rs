@@ -54,6 +54,8 @@ mod resize_operations;
 mod resource;
 mod restore;
 mod rlimit;
+#[cfg(feature = "local")]
+mod secret_store;
 mod service;
 mod setup;
 mod snapshot_objects;
@@ -626,20 +628,23 @@ fn write_agent_bytes(
 /// Copy `json` (plus a trailing NUL) into the caller-provided buffer.
 /// Returns an `FfiError` if the buffer is too small so the caller can grow.
 fn write_output(buf: *mut c_uchar, buf_len: usize, json: &str) -> Result<(), FfiError> {
+    check_output_capacity(buf_len, json)?;
     let bytes = json.as_bytes();
-    if bytes.len() + 1 > buf_len {
-        return Err(FfiError::new(
-            error_kind::BUFFER_TOO_SMALL,
-            format!(
-                "output buffer too small: need {}, have {buf_len}",
-                bytes.len() + 1
-            ),
-        ));
-    }
     // SAFETY: caller promises `buf` points to `buf_len` writable bytes.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
         *buf.add(bytes.len()) = 0;
+    }
+    Ok(())
+}
+
+fn check_output_capacity(buf_len: usize, json: &str) -> Result<(), FfiError> {
+    let needed = json.len() + 1;
+    if needed > buf_len {
+        return Err(FfiError::new(
+            error_kind::BUFFER_TOO_SMALL,
+            format!("output buffer too small: need {needed}, have {buf_len}"),
+        ));
     }
     Ok(())
 }

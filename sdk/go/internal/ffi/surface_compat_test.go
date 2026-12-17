@@ -142,6 +142,17 @@ func TestEventRecordingFiltersRefuseOlderNativeLibrary(t *testing.T) {
 	expectUnsupported(t, err)
 }
 
+func TestHostSecretStoreRefusesOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	ctx := context.Background()
+	contextHandle := &Context{}
+	expectUnsupported(t, contextHandle.SetSecret("team/api-key", "value"))
+	expectUnsupported(t, contextHandle.VerifySecretReference(ctx, "team/api-key"))
+	expectUnsupported(t, contextHandle.RemoveSecret("team/api-key"))
+	_, err := contextHandle.SecretStoreStatus(ctx)
+	expectUnsupported(t, err)
+}
+
 func TestSandboxSecretPassthroughRefusesOlderNativeLibrary(t *testing.T) {
 	requireOlderSurfaceLibrary(t)
 	opts := CreateOptions{AllowSecretPlaceholdersFor: []string{"api.anthropic.com"}}
@@ -187,5 +198,8 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")
+	}
+	if err := library.requireHostSecretStore(); err != nil {
+		t.Errorf("host secret-store marker missing: %v", err)
 	}
 }

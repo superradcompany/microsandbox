@@ -65,7 +65,7 @@ use crate::config::{
 };
 use crate::context::SnapshotOps;
 use crate::sandbox::patch_sources::PatchStaging;
-use crate::secret_store::{SecretStoreMode, register_runtime_secret_cleaner};
+use crate::secret_store::{SecretStoreMode, SecretStoreStatus, register_runtime_secret_cleaner};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -85,6 +85,7 @@ pub struct LocalContext {
 
 struct LocalContextInner {
     config: BackendConfig,
+    host_secret_store_status: Result<SecretStoreStatus, String>,
     db: OnceCell<DbPools>,
     selection_source: ContextSelectionSource,
     profile: Option<String>,
@@ -151,9 +152,14 @@ impl LocalContext {
         }
         let patch_staging =
             PatchStaging::from_config(&config.resolved_config().effective_patches());
+        let host_secret_store_status = config.secret_store_status().map_err(|error| match error {
+            MicrosandboxError::InvalidConfig(message) => message,
+            error => error.to_string(),
+        });
         Self {
             inner: Arc::new(LocalContextInner {
                 config,
+                host_secret_store_status,
                 db: OnceCell::new(),
                 selection_source,
                 profile,

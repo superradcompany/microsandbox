@@ -92,7 +92,7 @@ Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT passwo
 func SecretSourceStore(reference string) SecretSource
 ```
 
-Create an OS credential-store reference for a SOCKS5 or HTTP CONNECT password. Populate it with `msb secret set REFERENCE` before starting the sandbox.
+Reference a SOCKS5 or HTTP CONNECT password in the local host secret store. Store the value with [`HostSecretStore.Set()`](/sdk/go/secrets#secrets-set) or `msb secret set REFERENCE` before starting the sandbox.
 
 ## OutboundProxy
 

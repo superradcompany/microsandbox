@@ -2112,6 +2112,7 @@ jobs:
         # processes can share a user and clean that user's home concurrently.
         run: |
           chmod +x build/msb build/agentd build/cargo-nextest
+          test -f "build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}"
           ln -sf "libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}" "build/libkrunfw.so.${{ env.LIBKRUNFW_ABI }}"
           ln -sf "libkrunfw.so.${{ env.LIBKRUNFW_ABI }}" build/libkrunfw.so
           printf '%s\n' "$GITHUB_WORKSPACE/build" >> "$GITHUB_PATH"
@@ -2136,7 +2137,7 @@ jobs:
           RUNNER_ENV: ${{ runner.environment }}
           SUITE_NAME: ${{ matrix.suite }}
         run: |
-          export LD_LIBRARY_PATH="${{ github.workspace }}/build"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build"
           # Share one OCI image cache across per-test isolated homes so tests do not
           # re-pull Alpine, curl, and Python images from scratch on every test.
           # Functional VM tests deliberately create multiple writable-root sandboxes. Give this
@@ -2214,7 +2215,7 @@ jobs:
         if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'saved-config') && steps.extract_fixtures.outcome == 'success' }}
         timeout-minutes: 15
         run: |
-          export LD_LIBRARY_PATH="${{ github.workspace }}/build"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build"
           python3 scripts/smoke/cli/saved-config-integration.py \
             --binary build/msb --agent build/agentd \
             --firmware "build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}" \
@@ -2294,7 +2295,7 @@ jobs:
         # A failed test may be followed by independent fixtures; failed setup may not.
         if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'checkpoint-lifecycle') && steps.extract_fixtures.outcome == 'success' }}
         run: |
-          export LD_LIBRARY_PATH="${{ github.workspace }}/build"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build"
           python3 scripts/smoke/cli/checkpoint-integration.py \
             --binary build/msb --agent build/agentd \
             --firmware "build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}" \

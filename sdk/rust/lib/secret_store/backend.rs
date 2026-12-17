@@ -384,6 +384,18 @@ impl SecretStore {
         Ok(())
     }
 
+    /// Verify a caller-supplied user entry before any store access.
+    pub(crate) fn verify_user_entry(reference: &str, value: &str) -> MicrosandboxResult<()> {
+        Self::verify_user_reference(reference)?;
+        if value.is_empty() {
+            return Err(MicrosandboxError::InvalidConfig(
+                "secret store value must not be empty".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
     /// Store `value` under `reference` in `namespace` only if no entry currently exists.
     ///
     /// Returns `Ok(true)` if stored, or `Ok(false)` if an entry already existed (without
