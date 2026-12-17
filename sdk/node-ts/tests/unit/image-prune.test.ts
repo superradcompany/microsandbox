@@ -22,6 +22,8 @@ it("preserves busy-entry counts and accepts reports from older native libraries"
   expect(await Image.prune()).toMatchObject({ skippedInUse: 3, bytesReclaimed: null });
   native.imagePrune.mockResolvedValue(report);
   expect((await Image.prune()).skippedInUse).toBe(0);
+  await Image.prune({ danglingOnly: false });
+  expect(native.imagePrune).toHaveBeenLastCalledWith(false);
 });
 
 it("forwards danglingOnly and leaves the default call unchanged", async () => {
@@ -40,5 +42,21 @@ it("refuses danglingOnly when the native package predates the capability", async
   await expect(Image.prune({ danglingOnly: true })).rejects.toBeInstanceOf(
     UnsupportedOperationError,
   );
+  expect(native.imagePrune).not.toHaveBeenCalled();
+});
+
+it.each([
+  [{ dangling_only: true }, "Unknown Image.prune option: dangling_only"],
+  [{ danglingOnly: false, dangling_only: true }, "Unknown Image.prune option: dangling_only"],
+  [{ danglingOnly: "true" }, "danglingOnly must be a boolean"],
+  [null, "Image.prune options must be an object"],
+  [[], "Image.prune options must be an object"],
+])("rejects invalid prune options %j before native dispatch", async (options, message) => {
+  const probe = vi.fn(() => true);
+  native.supportsDanglingOnlyImagePrune = probe;
+
+  const prune = Image.prune(options as Parameters<typeof Image.prune>[0]);
+  await expect(prune).rejects.toThrow(new TypeError(message));
+  expect(probe).not.toHaveBeenCalled();
   expect(native.imagePrune).not.toHaveBeenCalled();
 });

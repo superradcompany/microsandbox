@@ -106,12 +106,27 @@ export class Image {
   static async prune(
     opts: { danglingOnly?: boolean } = {},
   ): Promise<ImagePruneReport> {
-    if (opts.danglingOnly && !napi.supportsDanglingOnlyImagePrune?.()) {
+    if (opts === null || typeof opts !== "object" || Array.isArray(opts)) {
+      throw new TypeError("Image.prune options must be an object");
+    }
+
+    for (const key of Reflect.ownKeys(opts)) {
+      if (key !== "danglingOnly") {
+        throw new TypeError(`Unknown Image.prune option: ${String(key)}`);
+      }
+    }
+
+    const { danglingOnly } = opts;
+    if (danglingOnly !== undefined && typeof danglingOnly !== "boolean") {
+      throw new TypeError("danglingOnly must be a boolean");
+    }
+
+    if (danglingOnly && !napi.supportsDanglingOnlyImagePrune?.()) {
       throw new UnsupportedOperationError(
         "Native SDK does not support dangling-only image pruning; update the native SDK",
       );
     }
-    const raw = await withMappedErrors(() => napi.imagePrune(opts.danglingOnly));
+    const raw = await withMappedErrors(() => napi.imagePrune(danglingOnly));
     return {
       imageRefsRemoved: raw.imageRefsRemoved,
       manifestsRemoved: raw.manifestsRemoved,
