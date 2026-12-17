@@ -114,7 +114,7 @@ impl Context for RemoteContext {
                 let websocket_started = std::time::Instant::now();
                 let connector = cloud_agent_tls_connector()?;
                 let (socket, _) =
-                    connect_async_tls_with_config(request, None, false, Some(connector))
+                    connect_cloud_agent_ws(request, connector)
                         .await
                         .map_err(|e| {
                             tracing::trace!(
@@ -172,6 +172,23 @@ impl Context for RemoteContext {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Open the cloud agent WebSocket with `TCP_NODELAY` (`disable_nagle = true`) so
+/// small CBOR handshake, exec, and filesystem frames do not stall on Nagle + delayed ACK.
+async fn connect_cloud_agent_ws(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    connector: tokio_tungstenite::Connector,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    WsError,
+> {
+    connect_async_tls_with_config(request, None, true, Some(connector)).await
+}
+
 /// Preserve structured control-plane HTTP rejections (such as `409 sandbox_not_running` and
 /// `404 sandbox_not_found`) returned during WebSocket upgrade.
 fn cloud_agent_ws_error(sandbox_id: &str, error: WsError) -> MicrosandboxError {
@@ -188,5 +205,43 @@ fn cloud_agent_ws_error(sandbox_id: &str, error: WsError) -> MicrosandboxError {
             cloud_http_error(status, typed.as_ref(), &body_text, &op)
         }
         other => MicrosandboxError::Runtime(format!("cloud agent websocket: {other}")),
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{MaybeTlsStream, accept_async};
+
+    #[tokio::test]
+    async fn cloud_agent_ws_disables_nagle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ws = accept_async(tcp).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let request = format!("ws://{addr}/v1/sandboxes/sb-1/agent")
+            .into_client_request()
+            .unwrap();
+        let (socket, _) = connect_cloud_agent_ws(request, cloud_agent_tls_connector().unwrap())
+            .await
+            .unwrap();
+        let MaybeTlsStream::Plain(tcp) = socket.get_ref() else {
+            panic!("expected plain TCP stream");
+        };
+        assert!(
+            tcp.nodelay().unwrap(),
+            "cloud agent WebSocket must enable TCP_NODELAY"
+        );
+
+        server.abort();
     }
 }
