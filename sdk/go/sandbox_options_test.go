@@ -1079,6 +1079,8 @@ func TestValidateNetworkInterface(t *testing.T) {
 			IPv4Address: str("10.88.0.2"), IPv6Address: str("fd42:6d73:62::2"),
 			IPv4Pool: str("10.88.0.0/16"), IPv6Pool: str("fd42:6d73:62::/48"),
 		}},
+		{Interface: &InterfaceOverrides{MAC: str("02-4d-53-42-00-01")}},
+		{Interface: &InterfaceOverrides{MAC: str("02:4D:53:42:00:01")}},
 		{IPv4Pool: "10.11.0.0/16", IPv6Pool: "fd42::/48",
 			Interface: &InterfaceOverrides{MAC: str("02:4d:53:42:00:01"), MTU: mtu(65535)}},
 		{Interface: &InterfaceOverrides{IPv4Pool: str("10.12.0.0/16"), IPv6Pool: str("fd42:1::/48")}},

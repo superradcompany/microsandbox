@@ -525,20 +525,24 @@ func validateNetworkInterface(network *NetworkConfig) error {
 	iface := network.Interface
 	if iface.MAC != nil {
 		mac := *iface.MAC
-		if strings.Contains(mac, ".") || len(mac) != 17 {
-			return &Error{Kind: ErrInvalidConfig, Message: fmt.Sprintf("invalid network.interface.mac %q: expected 6 hex octets separated by : or -", mac)}
-		}
-		separator := mac[2]
-		if separator != ':' && separator != '-' {
-			return &Error{Kind: ErrInvalidConfig, Message: fmt.Sprintf("invalid network.interface.mac %q: expected 6 hex octets separated by : or -", mac)}
-		}
-		for _, index := range []int{5, 8, 11, 14} {
-			if mac[index] != separator {
-				return &Error{Kind: ErrInvalidConfig, Message: fmt.Sprintf("invalid network.interface.mac %q: expected 6 hex octets separated by : or -", mac)}
+		valid := !strings.Contains(mac, ".") && len(mac) == 17
+		if valid {
+			separator := mac[2]
+			valid = separator == ':' || separator == '-'
+			if valid {
+				for _, index := range []int{5, 8, 11, 14} {
+					if mac[index] != separator {
+						valid = false
+						break
+					}
+				}
 			}
 		}
-		parsed, err := net.ParseMAC(mac)
-		if err != nil || len(parsed) != 6 {
+		if valid {
+			parsed, err := net.ParseMAC(mac)
+			valid = err == nil && len(parsed) == 6
+		}
+		if !valid {
 			return &Error{Kind: ErrInvalidConfig, Message: fmt.Sprintf("invalid network.interface.mac %q: expected 6 hex octets separated by : or -", mac)}
 		}
 	}
