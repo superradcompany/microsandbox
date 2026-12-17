@@ -8351,6 +8351,11 @@ mod tests {
             ),
             (
                 "mac",
+                serde_json::json!("024d53420001"),
+                "network.interface.mac",
+            ),
+            (
+                "mac",
                 serde_json::json!("02:4d:53:42:00"),
                 "network.interface.mac",
             ),
