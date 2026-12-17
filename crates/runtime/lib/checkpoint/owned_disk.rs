@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+use cap_primitives::fs as cap_fs;
 use microsandbox_image::checkpoint::{
     CompactLayer, DiskCompactionPlan, DiskGenerationManifest, DiskLayerRef,
     materialize_compact_prefix, qcow2_backing_basename, sparse_file_integrity,
@@ -22,6 +23,7 @@ use tempfile::TempPath;
 #[cfg(feature = "runner")]
 use super::disk::RootDiskRollover;
 use super::disk::{RootDiskRolloverError, RuntimeOwnedRootChain, RuntimeOwnedRootLayer};
+use super::migration::io as private_io;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -70,12 +72,12 @@ pub(super) struct OwnedDiskCompaction {
     next: Option<OwnedDiskState>,
 }
 
-/// A published closure and the journal that would follow it. Nothing here is authoritative yet:
-/// dropping it before commit removes the live links it staged and leaves the old chain in use.
+/// A published closure and the journal that would follow it. Staged live files are removed on
+/// drop until the journal may name them.
 struct OwnedDiskCapture {
     next: OwnedDiskState,
     manifest: DiskGenerationManifest,
-    adopted: Vec<TempPath>,
+    staged: Vec<TempPath>,
     retired: OwnedDiskRetired,
 }
 
@@ -231,18 +233,20 @@ impl RuntimeOwnedDisk {
         let device_state = captured
             .encode()
             .map_err(RootDiskRolloverError::pre_rebind)?;
-        let capture = self
+        let mut capture = self
             .prepare_capture(runtime, checkpoint_root, pause_generation)
             .map_err(RootDiskRolloverError::pre_rebind)?;
         let backend = prepare_backend(&self.runtime_dir, &capture.next)
             .map_err(RootDiskRolloverError::pre_rebind)?;
+        // On an early error, drop the prepared backend before removing the files it opened.
         // Once this forward record may have changed, never resume the old writable backend.
-        let (manifest, retired) = self.commit_capture(capture)?;
+        capture.publish(&self.state_path)?;
+        self.state = capture.next;
         vm.replace_block_backend(&self.state.device_id, backend)
             .map_err(RootDiskRolloverError::post_journal)?;
-        retired.cleanup();
+        capture.retired.cleanup();
         Ok(RootDiskRollover {
-            manifest,
+            manifest: capture.manifest,
             device_state,
         })
     }
@@ -271,7 +275,7 @@ impl RuntimeOwnedDisk {
         microsandbox_utils::private_file::create_private_dir_all(&directory)
             .map_err(|error| error.to_string())?;
         let mut captured: Vec<DiskLayerRef> = Vec::with_capacity(next.layers.len());
-        let mut adopted = Vec::new();
+        let mut staged = Vec::new();
         let mut retired = Vec::new();
         for layer in &mut next.layers {
             let source = sandbox.join(&layer.path);
@@ -313,7 +317,7 @@ impl RuntimeOwnedDisk {
             // over it are then archive headers too, and later captures only link this layer.
             if source.file_name() != Some(name.as_ref()) {
                 let live = source.with_file_name(&name);
-                adopted.push(adopt_link(&target, &live)?);
+                staged.push(adopt_link(&target, &live)?);
                 layer.path.set_file_name(&name);
                 retired.push(source);
             }
@@ -352,15 +356,22 @@ impl RuntimeOwnedDisk {
             .parent()
             .ok_or("owned head has no parent")?
             .join(archive_name(&layer_id, "qcow2"));
+        let head = sandbox.join(&path);
+        match head.symlink_metadata() {
+            Ok(_) => return Err("owned head destination already exists".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        // Creation can fail after publishing the head, while syncing its directory.
+        staged.push(TempPath::try_from_path(&head).map_err(|error| error.to_string())?);
         runtime
             .block_on(microsandbox_image::checkpoint::create_qcow2_overlay(
-                &sandbox.join(&path),
+                &head,
                 capacity,
                 &sandbox.join(&previous.path),
                 &previous.format,
             ))
             .map_err(|error| error.to_string())?;
-        sync_directory(sandbox.join(&path).parent().expect("owned head parent"))?;
         next.layers.push(OwnedDiskLayer {
             layer_id,
             path,
@@ -371,24 +382,9 @@ impl RuntimeOwnedDisk {
         Ok(OwnedDiskCapture {
             next,
             manifest,
-            adopted,
+            staged,
             retired: OwnedDiskRetired { paths: retired },
         })
-    }
-
-    /// Make a prepared capture authoritative. The caller retires the returned paths only after
-    /// nothing uses the previous chain any more.
-    fn commit_capture(
-        &mut self,
-        capture: OwnedDiskCapture,
-    ) -> Result<(DiskGenerationManifest, OwnedDiskRetired), RootDiskRolloverError> {
-        // An uncertain journal rename may already be durable and name these links. Keep them.
-        for link in capture.adopted {
-            link.keep().map_err(RootDiskRolloverError::pre_rebind)?;
-        }
-        write_state(&self.state_path, &capture.next)?;
-        self.state = capture.next;
-        Ok((capture.manifest, capture.retired))
     }
 
     pub(super) fn prepare_compaction(
@@ -476,6 +472,12 @@ impl RuntimeOwnedDisk {
             stage: Some(stage),
             next: Some(next),
         })
+    }
+}
+
+impl OwnedDiskCapture {
+    fn publish(&mut self, path: &Path) -> Result<(), RootDiskRolloverError> {
+        write_state_with_sync(path, &self.next, &mut self.staged, sync_directory)
     }
 }
 
@@ -618,17 +620,17 @@ pub fn capture_stopped_owned_disk(
     readonly: bool,
     checkpoint_root: &Path,
 ) -> Result<DiskGenerationManifest, String> {
-    let mut disk = RuntimeOwnedDisk::open(runtime_dir, mount_id, source, readonly)?;
+    let disk = RuntimeOwnedDisk::open(runtime_dir, mount_id, source, readonly)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let capture = disk.prepare_capture(runtime.handle(), checkpoint_root, 0)?;
-    let (manifest, retired) = disk
-        .commit_capture(capture)
+    let mut capture = disk.prepare_capture(runtime.handle(), checkpoint_root, 0)?;
+    capture
+        .publish(&disk.state_path)
         .map_err(|error| error.to_string())?;
-    retired.cleanup();
-    Ok(manifest)
+    capture.retired.cleanup();
+    Ok(capture.manifest)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -665,12 +667,10 @@ fn journal_exists(runtime_dir: &Path, mount_id: &str) -> Result<bool, String> {
 /// A missing journal means fresh raw storage only. Never silently reopen disk.raw when chain
 /// files prove this disk was previously restored or rolled over and lost authoritative metadata.
 fn validate_fresh_storage(runtime_dir: &Path, mount_id: &str) -> Result<(), String> {
-    let directory = runtime_dir
-        .parent()
-        .ok_or("runtime has no sandbox parent")?
-        .join("owned-volumes")
-        .join(mount_id);
-    for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+    let sandbox = private_io::directory(super::layout::host_root(runtime_dir)?)?;
+    let relative = Path::new("owned-volumes").join(mount_id);
+    let directory = private_io::subdirectory(&sandbox, &relative)?;
+    for entry in cap_fs::read_dir(&directory, Path::new(".")).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
         if !matches!(
@@ -684,8 +684,25 @@ fn validate_fresh_storage(runtime_dir: &Path, mount_id: &str) -> Result<(), Stri
     }
     // Checked last: a capture or compaction retires disk.raw, so its absence alone would hide
     // that the journal is what got lost.
-    let relative = Path::new("owned-volumes").join(mount_id).join("disk.raw");
-    verify_owned_file(runtime_dir, mount_id, &relative)
+    let metadata = cap_fs::stat(
+        &directory,
+        Path::new("disk.raw"),
+        cap_fs::FollowSymlinks::No,
+    )
+    .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    {
+        use cap_fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("owned disk storage cannot use reparse points".into());
+        }
+    }
+    if !metadata.is_file() {
+        return Err("owned disk layer is not a regular file".into());
+    }
+    Ok(())
 }
 
 fn validate_journal_parents(runtime_dir: &Path, mount_id: &str) -> Result<(), String> {
@@ -800,12 +817,13 @@ fn backend_spec(runtime_dir: &Path, state: &OwnedDiskState) -> msb_krun::BlockBa
 }
 
 fn write_state(path: &Path, state: &OwnedDiskState) -> Result<(), RootDiskRolloverError> {
-    write_state_with_sync(path, state, sync_directory)
+    write_state_with_sync(path, state, &mut [], sync_directory)
 }
 
 fn write_state_with_sync(
     path: &Path,
     state: &OwnedDiskState,
+    staged_layers: &mut [TempPath],
     sync: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), RootDiskRolloverError> {
     let parent = path
@@ -834,6 +852,12 @@ fn write_state_with_sync(
         .map_err(RootDiskRolloverError::pre_rebind)?;
     let (file, staged) = file.keep().map_err(RootDiskRolloverError::pre_rebind)?;
     drop(file);
+
+    // From the first replacement attempt the journal may name these files, even if an error
+    // prevents us from confirming publication. Keep them available for forward recovery.
+    for layer in staged_layers {
+        layer.disable_cleanup(true);
+    }
     if let Err(error) = super::replace_file(&staged, path) {
         let _ = std::fs::remove_file(&staged);
         return Err(RootDiskRolloverError::post_journal(error));
@@ -1461,25 +1485,64 @@ mod tests {
     }
 
     #[test]
-    fn owned_journal_uncertain_sync_keeps_durable_forward_record() {
-        let (_temp, runtime, id, source) = fixture();
-        let disk = RuntimeOwnedDisk::open(&runtime, &id, &source, false).unwrap();
-        let mut next = disk.state.clone();
-        next.generation = 7;
-        let error = write_state_with_sync(&disk.state_path, &next, |_| {
-            Err("injected journal sync failure".into())
-        })
+    fn failed_owned_journal_preparation_removes_staged_live_files() {
+        let (temp, runtime, id, source) = restored_fixture();
+        let disk = RuntimeOwnedDisk::read(&runtime, &id).unwrap();
+        let before = storage_names(&source);
+        let journal = std::fs::read(&disk.state_path).unwrap();
+        let executor = tokio::runtime::Runtime::new().unwrap();
+        let mut prepared = disk
+            .prepare_capture(executor.handle(), &temp.path().join("failed"), 0)
+            .unwrap();
+        assert_eq!(prepared.staged.len(), 4);
+        let journal_dir = disk.state_path.parent().unwrap();
+        let saved_dir = journal_dir.with_extension("saved");
+        std::fs::rename(journal_dir, &saved_dir).unwrap();
+        std::fs::write(journal_dir, b"file in place of the journal directory").unwrap();
+
+        let error = prepared.publish(&disk.state_path).unwrap_err();
+        assert!(error.to_string().contains("parent is not a real directory"));
+        #[cfg(feature = "runner")]
+        assert!(!error.keep_paused);
+        drop(prepared);
+        std::fs::remove_file(journal_dir).unwrap();
+        std::fs::rename(saved_dir, journal_dir).unwrap();
+
+        assert_eq!(storage_names(&source), before);
+        assert_eq!(std::fs::read(&disk.state_path).unwrap(), journal);
+        capture(&runtime, &id, &source, &temp.path().join("retry"));
+    }
+
+    #[test]
+    fn owned_journal_uncertain_sync_keeps_every_forward_layer() {
+        let (temp, runtime, id, source) = restored_fixture();
+        let disk = RuntimeOwnedDisk::read(&runtime, &id).unwrap();
+        let executor = tokio::runtime::Runtime::new().unwrap();
+        let archive = temp.path().join("cp");
+        let mut prepared = disk
+            .prepare_capture(executor.handle(), &archive, 0)
+            .unwrap();
+        assert_eq!(prepared.staged.len(), 4);
+
+        let error = write_state_with_sync(
+            &disk.state_path,
+            &prepared.next,
+            &mut prepared.staged,
+            |_| Err("injected journal sync failure".into()),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("injected"));
         #[cfg(feature = "runner")]
         assert!(error.keep_paused);
-        assert_eq!(
-            RuntimeOwnedDisk::read(&runtime, &id)
-                .unwrap()
-                .state
-                .generation,
-            7
-        );
+        drop(prepared);
+        std::fs::remove_dir_all(archive).unwrap();
+
+        let reopened = RuntimeOwnedDisk::read(&runtime, &id).unwrap();
+        assert_eq!(reopened.state.generation, disk.state.generation + 1);
+        assert_relative_backing(&reopened.layers());
+        assert_eq!(&guest_bytes(&reopened.layers())[..6], b"before");
+        assert!(disk.layers().iter().all(|layer| layer.path.is_file()));
+        assert!(!source.exists());
     }
 
     #[test]
@@ -1499,6 +1562,38 @@ mod tests {
         );
         assert!(RuntimeOwnedDisk::open(&runtime, &id, &source, false).is_err());
         assert!(!journal_path(&runtime, &id).unwrap().exists());
+    }
+
+    #[test]
+    fn fresh_owned_disk_requires_a_raw_base() {
+        let (_temp, runtime, id, source) = fixture();
+        std::fs::remove_file(&source).unwrap();
+
+        assert!(load_runtime_owned_disk_chain(&runtime, &id).is_err());
+        assert!(!journal_path(&runtime, &id).unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_owned_disk_rejects_linked_directories_before_listing() {
+        use std::os::unix::fs::symlink;
+
+        for depth in [1, 2] {
+            let (temp, runtime, id, source) = fixture();
+            let mount = source.parent().unwrap();
+            let directory = source.ancestors().nth(depth).unwrap();
+            let outside = temp.path().join("outside");
+            std::fs::rename(directory, &outside).unwrap();
+            let outside_mount = outside.join(mount.strip_prefix(directory).unwrap());
+            std::fs::write(outside_mount.join("unexpected"), b"unrelated file").unwrap();
+            symlink(&outside, directory).unwrap();
+
+            let error = load_runtime_owned_disk_chain(&runtime, &id).unwrap_err();
+            assert!(
+                error.contains("storage directory is missing or linked"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]
