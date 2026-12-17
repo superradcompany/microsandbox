@@ -17,6 +17,7 @@ mod guest_flush;
 pub mod helpers;
 pub mod memory_cache;
 pub mod modify;
+pub mod network_event;
 #[doc(hidden)]
 #[cfg(feature = "progress")]
 pub mod pull_progress;

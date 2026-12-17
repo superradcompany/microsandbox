@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 #[cfg(feature = "net")]
 use microsandbox::HostSecretStore;
+use microsandbox::logs::EventRecordingSelector;
 use microsandbox::sandbox::{
     DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
     IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
@@ -55,6 +56,7 @@ pub struct ResolvedSandboxConfig {
     #[cfg(test)]
     input: SandboxConfigInput,
     config_patch: SandboxSpecPatch,
+    record_events: Option<Vec<EventRecordingSelector>>,
     config_scripts: BTreeMap<String, String>,
     image: Option<ResolvedImage>,
     registry_auth: Option<RegistryAuth>,
@@ -120,6 +122,8 @@ struct SandboxConfigInput {
     user: Option<String>,
     hostname: Option<String>,
     guest_clock: Option<GuestClockPolicy>,
+    #[config_patch(nested)]
+    events: Option<SandboxEventInput>,
     security: Option<SecurityInput>,
     entrypoint: Option<Vec<String>>,
     cmd: Option<Vec<String>>,
@@ -160,6 +164,7 @@ struct RuntimeConfigInput {
     user: Option<String>,
     hostname: Option<String>,
     guest_clock: Option<GuestClockPolicy>,
+    events: Option<SandboxEventInput>,
     security: Option<SecurityInput>,
     entrypoint: Option<Vec<String>>,
     cmd: Option<Vec<String>>,
@@ -232,6 +237,12 @@ struct InitInput {
     args: Option<Vec<String>>,
     #[config_patch(merge)]
     env: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
+#[serde(default, deny_unknown_fields)]
+struct SandboxEventInput {
+    record: Option<Vec<EventRecordingSelector>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -610,6 +621,9 @@ impl ResolvedSandboxConfig {
         let mut builder = builder
             .overlay(SandboxConfigPatch::new().spec(self.config_patch.clone()))
             .config_scripts(self.config_scripts.clone());
+        if let Some(selectors) = &self.record_events {
+            builder = builder.record_event_filters(selectors.iter().cloned());
+        }
         if let Some(auth) = self.registry_auth.clone() {
             builder = builder.registry(|registry| registry.auth(auth));
         }
@@ -884,6 +898,7 @@ fn resolve_with_host_sources(
                     user: scoped.user,
                     hostname: scoped.hostname,
                     guest_clock: scoped.guest_clock,
+                    events: scoped.events,
                     security: scoped.security,
                     entrypoint: scoped.entrypoint,
                     cmd: scoped.cmd,
@@ -947,13 +962,23 @@ fn resolve_with_host_sources(
         )?;
         config_patch.network(network)
     };
+    let record_events = input
+        .events
+        .as_ref()
+        .and_then(|events| events.record.clone());
     #[cfg(not(feature = "net"))]
-    if input.network.is_some() || input.secrets.is_some() || input.secret_violation_action.is_some()
+    if input.network.is_some()
+        || input.secrets.is_some()
+        || input.secret_violation_action.is_some()
+        || record_events
+            .as_ref()
+            .is_some_and(|categories| !categories.is_empty())
     {
         anyhow::bail!("network and secret config require an msb build with networking enabled");
     }
 
     Ok(ResolvedSandboxConfig {
+        record_events,
         #[cfg(test)]
         input,
         config_patch,
@@ -2588,6 +2613,8 @@ shell: "/bin/sh"
 user: "lower"
 hostname: "lower"
 guest_clock: sync
+events:
+  record: [network]
 security: default
 entrypoint: ["lower-entrypoint"]
 cmd: ["lower-command"]
@@ -2624,6 +2651,8 @@ shell: "/bin/bash"
 user: "higher"
 hostname: "higher"
 guest_clock: "off"
+events:
+  record: []
 security: restricted
 entrypoint: ["higher-entrypoint"]
 cmd: ["higher-command"]
@@ -2646,6 +2675,7 @@ patches:
 image: "python:3.12"
 pull_policy: always
 registry: { username: higher, password_env: PATH }
+events: {}
 "#,
         );
 
@@ -2683,6 +2713,7 @@ registry: { username: higher, password_env: PATH }
             user,
             hostname,
             guest_clock,
+            events,
             security,
             entrypoint,
             cmd,
@@ -2704,6 +2735,7 @@ registry: { username: higher, password_env: PATH }
         let registry = registry.unwrap();
         assert_eq!(registry.username.as_deref(), Some("higher"));
         assert_eq!(registry.password_env.as_deref(), Some("PATH"));
+        assert_eq!(events.unwrap().record, Some(vec![]));
         assert_eq!(cpus, Some(2));
         assert_eq!(memory.as_deref(), Some("2G"));
         assert_eq!(max_duration.as_deref(), Some("3m"));

@@ -52,7 +52,10 @@ use crate::context::{
 use crate::db::entity::{
     run as run_entity, sandbox as sandbox_entity, sandbox_label as sandbox_label_entity,
 };
-use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
+use crate::logs::{
+    BootError, EventStream, EventStreamOptions, EventStreamScope, LogEntry, LogOptions,
+    LogStreamOptions,
+};
 use crate::runtime::SpawnMode;
 use crate::runtime::protected_state::StoragePreparation;
 use crate::runtime::spawn::DiskReservations;
@@ -278,6 +281,9 @@ impl LocalContext {
         creation::require_complete(write_db, model.id, name).await?;
         let mut config =
             SandboxConfig::from_stored(&model.config, model.caller_config_overrides.as_deref())?;
+        config.network_event_recording = self.launch_network_event_recording(&config).clone();
+        self.validate_event_recording_before_start(config.records_network_policy_events())
+            .await?;
         // Also cover starts after crashes or a stop performed by an older SDK. Lifecycle
         // ownership alone can become available during Linux's deferred disk/KVM teardown.
         // Observe only this sandbox's owned markers; actual shared-disk conflicts still fail
@@ -1775,6 +1781,35 @@ impl SandboxOps for LocalContext {
             let stream = crate::logs::log_stream_local(self, name, opts).await?;
             Ok(Box::pin(stream) as LogStream)
         })
+    }
+
+    fn event_stream<'a>(
+        &'a self,
+        scope: EventStreamScope<'a>,
+        opts: &'a EventStreamOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<EventStream>> {
+        #[cfg(unix)]
+        return Box::pin(async move {
+            match scope {
+                EventStreamScope::Named(name) => self.event_stream(name, None, opts, None).await,
+                EventStreamScope::Identified { name, identity } => {
+                    let id = local_identity(identity.clone())?;
+                    self.event_stream(name, Some(id), opts, None).await
+                }
+                EventStreamScope::All => self.all_event_stream(opts).await,
+            }
+        });
+
+        #[cfg(not(unix))]
+        {
+            let _ = (scope, opts);
+            Box::pin(async {
+                Err(crate::MicrosandboxError::unsupported(
+                    crate::Operation::SandboxEventStream,
+                    crate::UnsupportedReason::RequiresUnixHost,
+                ))
+            })
+        }
     }
 
     fn follow_logs<'a>(

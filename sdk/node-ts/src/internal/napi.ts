@@ -193,6 +193,8 @@ export interface NapiSandboxBuilderSetters {
   nestedVirt(enabled: boolean): this;
   thp(policy: "always" | "madvise" | "never"): this;
   logLevel(level: LogLevel): this;
+  recordEvents(categories: import("../logs.js").EventCategory[]): this;
+  recordEventFilters(filters: readonly import("../logs.js").EventRecordingSelector[]): this;
   quietLogs(): this;
   detached(enabled: boolean): this;
   ephemeral(enabled: boolean): this;
@@ -306,6 +308,8 @@ export interface NapiRestoreBuilderSetters {
   diskOnly(): this;
   snapshotBase(base: string): this;
   logLevel(level: LogLevel): this;
+  recordEvents(categories: import("../logs.js").EventCategory[]): this;
+  recordEventFilters(filters: readonly import("../logs.js").EventRecordingSelector[]): this;
   user(user: string): this;
   externalMountPolicy(policy: "strict" | "relaxed"): this;
   dangerouslyInheritResources(): this;
@@ -426,6 +430,7 @@ export interface NapiSandbox {
   detach(): Promise<void>;
   logs(opts?: LogOptions): Promise<LogEntry[]>;
   logStream(opts?: LogStreamOptions): Promise<NapiLogStream>;
+  eventStream?(opts?: LogStreamOptions, categories?: readonly string[]): Promise<NapiEventStream>;
 }
 
 export interface NapiSandboxStopResult {
@@ -506,6 +511,12 @@ export interface LogStreamOptions {
   fromCursor?: string;
   untilMs?: number;
   follow?: boolean;
+}
+
+/** Native stream returned by `eventStream()`. */
+export interface NapiEventStream {
+  recv(): Promise<import("../../native/index.js").SandboxEvent | null>;
+  close(): Promise<void>;
 }
 
 /** Native stream returned by `logStream()`. */

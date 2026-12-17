@@ -4570,6 +4570,7 @@ name = "microsandbox-utils"
 version = "0.8.5"
 dependencies = [
  "dirs",
+ "humantime",
  "libc",
  "reflink-copy",
  "tempfile",
@@ -4893,6 +4894,8 @@ dependencies = [
  "napi-sys",
  "nohash-hasher",
  "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

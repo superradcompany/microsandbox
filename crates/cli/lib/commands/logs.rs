@@ -516,7 +516,7 @@ fn grep_matches(re: Option<&Regex>, body: &str) -> bool {
 // Functions: Helpers — time parsing
 //--------------------------------------------------------------------------------------------------
 
-fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> {
+pub(super) fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> {
     let Some(raw) = input else {
         return Ok(None);
     };
@@ -528,23 +528,23 @@ fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> 
     let dur = parse_duration(raw).with_context(|| {
         format!("could not parse time {raw:?} (expected RFC 3339 or `5m` etc.)")
     })?;
-    Ok(Some(Utc::now() - chrono::Duration::from_std(dur)?))
+    Ok(Some(
+        Utc::now()
+            .checked_sub_signed(chrono::Duration::from_std(dur)?)
+            .context("relative time is out of range")?,
+    ))
 }
 
 fn parse_duration(raw: &str) -> Option<Duration> {
-    if raw.is_empty() {
-        return None;
-    }
-    let (num_str, unit) = raw.split_at(raw.len() - 1);
-    let n: u64 = num_str.parse().ok()?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 60 * 60,
-        "d" => n * 60 * 60 * 24,
+    let seconds_per_unit = match raw.as_bytes().last()? {
+        b's' => 1,
+        b'm' => 60,
+        b'h' => 3_600,
+        b'd' => 86_400,
         _ => return None,
     };
-    Some(Duration::from_secs(secs))
+    let count: u64 = raw[..raw.len() - 1].parse().ok()?;
+    Some(Duration::from_secs(count.checked_mul(seconds_per_unit)?))
 }
 
 //--------------------------------------------------------------------------------------------------
