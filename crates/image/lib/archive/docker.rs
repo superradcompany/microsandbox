@@ -15,6 +15,7 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use crate::{
     CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, Digest, GlobalCache,
     ImageConfig, ImageError, ImageResult, Platform, Reference, Registry, RootfsMaterialization,
+    cache::lock::CacheLockGuard,
     erofs::{ErofsEntryKind, ErofsReader},
     path_bytes::{os_str_bytes, os_string_from_vec, path_bytes},
     tar::Compression,
@@ -38,6 +39,7 @@ const ARCHIVE_LAYER_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const ARCHIVE_MAX_ENTRY_COUNT: u64 = 1_000_000;
 const OCI_INDEX_MAX_DEPTH: usize = 32;
 const OCI_INDEX_MAX_COUNT: usize = 1_024;
+const CANCELLABLE_LAYER_WORK_PREFIX: &str = "load-layer-";
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 //--------------------------------------------------------------------------------------------------
@@ -51,9 +53,6 @@ pub struct ImageLoadOptions {
     pub tags: Vec<String>,
     /// Optional sink for materialization progress events. `None` stays silent.
     pub progress: Option<crate::progress::PullProgressSender>,
-    /// Optional cancellation flag. Once set, staging stops at the next chunk and removes
-    /// the partly written temporary blob before returning an `Interrupted` error.
-    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Archive format to use when saving images.
@@ -380,6 +379,26 @@ pub async fn load_archive_with_materialization<F, Fut>(
     input: &Path,
     options: ImageLoadOptions,
     materialization: RootfsMaterialization,
+    publish: F,
+) -> ImageResult<Vec<LoadedImage>>
+where
+    F: FnMut(LoadedImage) -> Fut,
+    Fut: std::future::Future<Output = ImageResult<()>>,
+{
+    load_archive_with_cancellation(cache, input, options, materialization, None, publish).await
+}
+
+/// Import an archive with an optional cancellation flag and a per-image publication callback.
+///
+/// Setting the flag stops staging at the next layer read and cancels queued layer work.
+/// References already published remain installed. A blocking write that has started may finish
+/// after cancellation, holding its layer lock until its temporary files are cleaned up.
+pub async fn load_archive_with_cancellation<F, Fut>(
+    cache: &GlobalCache,
+    input: &Path,
+    options: ImageLoadOptions,
+    materialization: RootfsMaterialization,
+    cancel: Option<Arc<AtomicBool>>,
     mut publish: F,
 ) -> ImageResult<Vec<LoadedImage>>
 where
@@ -391,14 +410,22 @@ where
         .parent()
         .expect("cache layers have a parent")
         .to_path_buf();
-    sweep_stale_load_blobs(cache.tmp_dir());
     let input = input.to_path_buf();
     let progress = options.progress.clone();
+    let worker_cache = cache.clone();
     let worker_dir = cache_dir.clone();
     let worker_input = input.clone();
     let worker_options = options.clone();
+    let worker_cancel = cancel.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        load_archive_blocking(&worker_dir, &worker_input, worker_options)
+        sweep_stale_load_files(&worker_cache);
+        prepare_archive(
+            &worker_dir,
+            &worker_input,
+            worker_options,
+            true,
+            worker_cancel.as_deref(),
+        )
     })
     .await
     .map_err(std::io::Error::other)??;
@@ -433,8 +460,15 @@ where
             let directory = cache_dir.clone();
             let source = input.clone();
             let retry_options = options.clone();
+            let retry_cancel = cancel.clone();
             let prepared = tokio::task::spawn_blocking(move || {
-                prepare_archive(&directory, &source, retry_options, false)
+                prepare_archive(
+                    &directory,
+                    &source,
+                    retry_options,
+                    false,
+                    retry_cancel.as_deref(),
+                )
             })
             .await
             .map_err(std::io::Error::other)??;
@@ -461,7 +495,7 @@ where
                 materialization,
                 Some(staged_layers.clone()),
                 progress.clone(),
-                options.cancel.clone(),
+                cancel.clone(),
             )
             .await?;
         if !image.warm {
@@ -727,12 +761,13 @@ fn save_oci_archive_inner(
     Ok(())
 }
 
+#[cfg(test)]
 fn load_archive_blocking(
     cache_dir: &Path,
     input: &Path,
     options: ImageLoadOptions,
 ) -> ImageResult<PreparedArchiveLoad> {
-    prepare_archive(cache_dir, input, options, true)
+    prepare_archive(cache_dir, input, options, true, None)
 }
 
 fn prepare_archive(
@@ -740,17 +775,18 @@ fn prepare_archive(
     input: &Path,
     options: ImageLoadOptions,
     use_cache: bool,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<PreparedArchiveLoad> {
     // A `docker save` archive carries a `manifest.json` (and often an `oci-layout` compat shim). Prefer the Docker path when `manifest.json` is present: it derives the image
     // name from `RepoTags` and handles the layer layout that `docker save` actually writes. The OCI path is for archives that ship only an OCI layout.
     if let Some(manifest_json) = read_archive_entry(input, "manifest.json")? {
         let manifest: Vec<DockerManifestEntry> = serde_json::from_slice(&manifest_json)
             .map_err(|e| ImageError::ManifestParse(format!("docker manifest.json: {e}")))?;
-        return prepare_docker_archive(cache_dir, input, options, manifest, use_cache);
+        return prepare_docker_archive(cache_dir, input, options, manifest, use_cache, cancel);
     }
 
     if read_archive_entry(input, "oci-layout")?.is_some() {
-        return prepare_oci_archive(cache_dir, input, options, use_cache);
+        return prepare_oci_archive(cache_dir, input, options, use_cache, cancel);
     }
 
     Err(ImageError::ManifestParse(
@@ -764,6 +800,7 @@ fn prepare_docker_archive(
     options: ImageLoadOptions,
     manifest: Vec<DockerManifestEntry>,
     use_cache: bool,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<PreparedArchiveLoad> {
     let cache = GlobalCache::new(cache_dir)?;
     if manifest.is_empty() {
@@ -902,13 +939,7 @@ fn prepare_docker_archive(
         }
 
         if required_layers.contains(&path) {
-            let mut info = extract_layer_blob(
-                &cache,
-                &path,
-                &mut entry,
-                temp_counter,
-                options.cancel.as_deref(),
-            )?;
+            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter, cancel)?;
             temp_counter += 1;
             info.path = staged_layers.track(info.digest.clone(), info.path);
             verify_docker_layer_path_digest(&path, &info.digest)?;
@@ -1020,7 +1051,7 @@ fn load_oci_archive_blocking(
     input: &Path,
     options: ImageLoadOptions,
 ) -> ImageResult<PreparedArchiveLoad> {
-    prepare_oci_archive(cache_dir, input, options, true)
+    prepare_oci_archive(cache_dir, input, options, true, None)
 }
 
 fn prepare_oci_archive(
@@ -1028,6 +1059,7 @@ fn prepare_oci_archive(
     input: &Path,
     options: ImageLoadOptions,
     use_cache: bool,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<PreparedArchiveLoad> {
     let cache = GlobalCache::new(cache_dir)?;
     let layout_json = read_archive_entry(input, "oci-layout")?
@@ -1166,13 +1198,7 @@ fn prepare_oci_archive(
         }
 
         if required_layers.contains(&path) {
-            let mut info = extract_layer_blob(
-                &cache,
-                &path,
-                &mut entry,
-                temp_counter,
-                options.cancel.as_deref(),
-            )?;
+            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter, cancel)?;
             temp_counter += 1;
             info.path = staged_layers.track(info.digest.clone(), info.path);
             layers.insert(path, info);
@@ -1591,27 +1617,66 @@ fn load_blob_owner_pid(name: &str) -> Option<i32> {
     parts.next().is_none().then_some(pid)
 }
 
-/// Remove `load-*.blob` staging files left behind by load processes that no longer exist
-/// (for example after SIGKILL). Files owned by live processes are left alone. Pid reuse can
-/// only make this keep a stale file, never delete one that a live process still owns.
-fn sweep_stale_load_blobs(tmp_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(tmp_dir) else {
+/// Keep recoverable layer work distinct from older writers' scratch files. Some older
+/// writers keep the lock in the async caller, which can drop it before the write completes.
+pub(crate) fn cancellable_layer_work_path(
+    tmp_dir: &Path,
+    diff_id: &Digest,
+    suffix: &str,
+) -> PathBuf {
+    tmp_dir.join(format!(
+        "{CANCELLABLE_LAYER_WORK_PREFIX}{}@{}.{suffix}",
+        diff_id.algorithm(),
+        diff_id.hex()
+    ))
+}
+
+fn cancellable_layer_work_digest(name: &str) -> Option<Digest> {
+    let stem = name.strip_prefix(CANCELLABLE_LAYER_WORK_PREFIX)?;
+    let digest = stem
+        .strip_suffix(".spool")
+        .or_else(|| stem.strip_suffix(".erofs.part"))?;
+    let (algorithm, encoded) = digest.split_once('@')?;
+
+    format!("{algorithm}:{encoded}").parse().ok()
+}
+
+fn sweep_stale_load_files(cache: &GlobalCache) {
+    let Ok(entries) = std::fs::read_dir(cache.tmp_dir()) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(load_blob_owner_pid) else {
+        let Some(name) = name.to_str() else {
             continue;
         };
-        if microsandbox_utils::process::pid_is_alive(pid) {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
-        match std::fs::remove_file(entry.path()) {
-            Ok(()) => tracing::debug!(path = %entry.path().display(), "removed stale load blob"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(path = %entry.path().display(), error = %e, "failed to remove stale load blob")
+
+        if let Some(pid) = load_blob_owner_pid(name) {
+            if !microsandbox_utils::process::pid_is_alive(pid) {
+                remove_stale_load_file(&entry.path());
             }
+        } else if let Some(diff_id) = cancellable_layer_work_digest(name) {
+            let lock_path = cache.layer_erofs_lock_path(&diff_id);
+            match CacheLockGuard::try_acquire(&lock_path) {
+                Ok(Some(_guard)) => remove_stale_load_file(&entry.path()),
+                Ok(None) => {}
+                Err(error) => tracing::debug!(
+                    path = %lock_path.display(), %error, "could not check load scratch ownership"
+                ),
+            }
+        }
+    }
+}
+
+fn remove_stale_load_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => tracing::debug!(path = %path.display(), "removed stale load file"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "failed to remove stale load file")
         }
     }
 }
@@ -2089,22 +2154,55 @@ mod tests {
     #[test]
     fn sweep_removes_only_blobs_of_dead_processes() {
         let dir = tempdir().unwrap();
+        let cache = GlobalCache::new(dir.path()).unwrap();
+        let tmp = cache.tmp_dir();
         let live = std::process::id();
         let dead = i32::MAX; // far above any real pid_max
-        let stale = dir.path().join(format!("load-0-{dead}-0.blob"));
-        let mine = dir.path().join(format!("load-1-{live}-1.blob"));
-        let other = dir.path().join("save-1-2147483647-3.layer.tar");
-        let odd = dir.path().join("load-x-y.blob");
+        let stale = tmp.join(format!("load-0-{dead}-0.blob"));
+        let mine = tmp.join(format!("load-1-{live}-1.blob"));
+        let other = tmp.join("save-1-2147483647-3.layer.tar");
+        let odd = tmp.join("load-x-y.blob");
         for p in [&stale, &mine, &other, &odd] {
             std::fs::write(p, b"x").unwrap();
         }
 
-        sweep_stale_load_blobs(dir.path());
+        sweep_stale_load_files(&cache);
 
         assert!(!stale.exists());
         assert!(mine.exists());
         assert!(other.exists());
         assert!(odd.exists());
+    }
+
+    #[test]
+    fn sweep_preserves_layer_work_until_its_writer_releases_the_lock() {
+        let dir = tempdir().unwrap();
+        let cache = GlobalCache::new(dir.path()).unwrap();
+        let diff_id = Digest::new("sha256", "a".repeat(64));
+        let spool = cancellable_layer_work_path(cache.tmp_dir(), &diff_id, "spool");
+        let part = cancellable_layer_work_path(cache.tmp_dir(), &diff_id, "erofs.part");
+        let legacy_spool = cache
+            .tmp_dir()
+            .join(format!("{}.spool", diff_id.to_path_safe()));
+        let complete = cache.layer_erofs_path(&diff_id);
+        let lock_path = cache.layer_erofs_lock_path(&diff_id);
+        let writer = CacheLockGuard::acquire(&lock_path).unwrap();
+        for path in [&spool, &part, &legacy_spool, &complete] {
+            std::fs::write(path, b"data").unwrap();
+        }
+
+        sweep_stale_load_files(&cache);
+
+        assert!(spool.exists());
+        assert!(part.exists());
+        drop(writer);
+
+        sweep_stale_load_files(&cache);
+
+        assert!(!spool.exists());
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(legacy_spool).unwrap(), b"data");
+        assert_eq!(std::fs::read(complete).unwrap(), b"data");
     }
 
     #[tokio::test]
@@ -2115,14 +2213,12 @@ mod tests {
         let directory = tempdir().unwrap();
         let cache = GlobalCache::new(directory.path()).unwrap();
 
-        let result = load_archive_with_materialization(
+        let result = load_archive_with_cancellation(
             &cache,
             &input,
-            ImageLoadOptions {
-                cancel: Some(Arc::new(AtomicBool::new(true))),
-                ..Default::default()
-            },
+            ImageLoadOptions::default(),
             RootfsMaterialization::Layered,
+            Some(Arc::new(AtomicBool::new(true))),
             |_| async { Ok(()) },
         )
         .await;

@@ -2,18 +2,30 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
 use console::style;
 use microsandbox::config::RegistryOptions;
 use microsandbox::image::Image;
 use microsandbox_image::{ImageArchiveFormat, ImageLoadOptions, Registry};
+use tempfile::NamedTempFile;
+use tokio::io::AsyncWriteExt;
 
 use crate::ui::{self, OutputFormat};
 
 use super::pull;
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const LOAD_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -179,6 +191,8 @@ struct TerminationSignals {
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    interrupt: tokio::signal::windows::CtrlC,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -196,9 +210,11 @@ impl TerminationSignals {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     fn register() -> io::Result<Self> {
-        Ok(Self {})
+        Ok(Self {
+            interrupt: tokio::signal::windows::ctrl_c()?,
+        })
     }
 
     /// Wait for a signal and return the conventional `128 + signo` exit code.
@@ -210,9 +226,9 @@ impl TerminationSignals {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     async fn recv(&mut self) -> i32 {
-        let _ = tokio::signal::ctrl_c().await;
+        self.interrupt.recv().await;
         130
     }
 }
@@ -745,6 +761,7 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     let materialization =
         resolve_materialization(args.materialize, &local.config().sandbox_defaults.oci)?;
     let cache_dir = local.cache_dir();
+    let mut signals = TerminationSignals::register()?;
     // Start the progress display before reading the archive, so a piped
     // `docker save | msb load` shows activity while stdin is consumed.
     let quiet = args.quiet;
@@ -775,31 +792,33 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     });
     let _ = display_ready_rx.recv();
 
-    let temp_input;
-    let input_path = if let Some(path) = args.input.as_ref() {
-        path
-    } else {
-        temp_input = tempfile::NamedTempFile::new()?;
-        let mut input = io::stdin().lock();
-        let mut output = temp_input.reopen()?;
-        io::copy(&mut input, &mut output)?;
-        output.flush()?;
-        temp_input.path()
+    let (input_path, temp_input) = match args.input {
+        Some(path) => (path, None),
+        None => {
+            let temp = NamedTempFile::new()?;
+            tokio::select! {
+                biased;
+                code = signals.recv() => {
+                    drop(sender);
+                    exit_interrupted_load(code, Some(temp), &display_done_rx, LOAD_SHUTDOWN_GRACE);
+                }
+                result = copy_load_stdin(&temp) => result?,
+            }
+            (temp.path().to_path_buf(), Some(temp))
+        }
     };
 
     let cache_operation = microsandbox_image::GlobalCache::new(&cache_dir)?;
-    // Register before the first await so an early signal is not missed.
-    let mut signals = TerminationSignals::register()?;
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut load = Box::pin(microsandbox_image::load_archive_with_materialization(
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut load = Box::pin(microsandbox_image::load_archive_with_cancellation(
         &cache_operation,
-        input_path,
+        &input_path,
         ImageLoadOptions {
             tags: args.tag.clone(),
             progress: Some(sender),
-            cancel: Some(cancel.clone()),
         },
         materialization.image_materialization(),
+        Some(cancel.clone()),
         |image| async move {
             Image::persist(local, &image.reference, image.metadata)
                 .await
@@ -807,31 +826,24 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
                 .map_err(|error| microsandbox_image::ImageError::Io(std::io::Error::other(error)))
         },
     ));
-    let mut interrupted = None;
+
     let loaded = tokio::select! {
-        result = &mut load => Some(result),
-        code = signals.recv() => { interrupted = Some(code); None }
-    };
-    let loaded = match loaded {
-        Some(result) => result,
-        None => {
-            // Staging stops at the next chunk and unlinks its partial blob; the layer
-            // pipeline aborts its tasks. Give both a moment to finish, then drop `load`.
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut load).await;
-            Err(microsandbox_image::ImageError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "image load interrupted",
-            )))
+        biased;
+        code = signals.recv() => {
+            let deadline = Instant::now() + LOAD_SHUTDOWN_GRACE;
+            cancel.store(true, Ordering::Relaxed);
+            let _ = tokio::time::timeout_at(deadline.into(), &mut load).await;
+            drop(load);
+
+            // Blocking writers hold progress senders until cleanup completes. If a writer
+            // is still blocked at the deadline, the next load can recover its scratch files.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            exit_interrupted_load(code, temp_input, &display_done_rx, remaining);
         }
+        result = &mut load => result,
     };
     drop(load);
 
-    if let Some(code) = interrupted {
-        // Do not wait on the progress channel: a stray sender must not hold up exit.
-        let _ = display_done_rx.recv_timeout(std::time::Duration::from_secs(1));
-        std::process::exit(code);
-    }
     match display_thread.join() {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(error = %error, "failed to render load progress"),
@@ -998,6 +1010,28 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+async fn copy_load_stdin(temp: &NamedTempFile) -> io::Result<()> {
+    let mut input = tokio::io::stdin();
+    let mut output = tokio::fs::File::from_std(temp.reopen()?);
+    tokio::io::copy(&mut input, &mut output).await?;
+    output.flush().await
+}
+
+fn exit_interrupted_load(
+    code: i32,
+    temp_input: Option<NamedTempFile>,
+    display_done: &mpsc::Receiver<()>,
+    remaining: Duration,
+) -> ! {
+    if let Some(temp) = temp_input
+        && let Err(error) = temp.close()
+    {
+        tracing::warn!(%error, "could not remove temporary stdin archive");
+    }
+    let _ = display_done.recv_timeout(remaining);
+    std::process::exit(code);
+}
 
 /// Format bytes as a human-readable string.
 fn format_bytes(bytes: i64) -> String {

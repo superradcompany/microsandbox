@@ -66,6 +66,8 @@ Expanded form: `msb image load`.
 
 Plain `msb load` prepares a flat root when `sandbox_defaults.oci.root_disk.kind` is `flat`. Otherwise it prepares a layered root.
 
+Ctrl-C cancels an import and preserves references already installed. A later `msb load` reclaims abandoned staging blobs and per-layer work files from interrupted imports.
+
 ## msb save
 
 Save one or more cached images as a Docker-compatible archive or OCI Image Layout archive.

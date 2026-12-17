@@ -32,6 +32,7 @@ use tokio::{
 };
 
 use crate::{
+    archive::cancellable_layer_work_path,
     cache::{
         self, CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache,
         VmdkWriteMode, lock::CacheLockGuard,
@@ -64,6 +65,9 @@ const MATERIALIZE_PROGRESS_EMIT_BYTES: u64 = 256 * 1024;
 
 /// Upper bound for concurrently active layer download/materialize tasks.
 const MAX_LAYER_PIPELINE_CONCURRENCY: usize = 16;
+
+/// How often a cancellable layer pipeline checks its cancellation flag.
+const LAYER_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -1095,6 +1099,12 @@ impl Registry {
                 let erofs_path = self.cache.layer_erofs_path(&diff_id_digest);
                 let lock_path = self.cache.layer_erofs_lock_path(&diff_id_digest);
                 let tmp_dir = self.cache.tmp_dir().to_path_buf();
+                let work_path = if cancel.is_some() {
+                    cancellable_layer_work_path
+                } else {
+                    layer_work_path
+                };
+
                 let semaphore = Arc::clone(&semaphore);
                 // Detached layer tasks retain their admitted files even if pull is cancelled.
                 let leases = _leases.clone();
@@ -1212,7 +1222,7 @@ impl Registry {
                     let compression =
                         Compression::from_media_type(media_type.as_deref().unwrap_or(""));
                     let limits = ResourceLimits::default();
-                    let spool_path = layer_work_path(&tmp_dir, &diff_id_digest, "spool");
+                    let spool_path = work_path(&tmp_dir, &diff_id_digest, "spool");
                     // Unlink on every exit (error or cancellation), not just success.
                     let spool_guard = scopeguard::guard(spool_path.clone(), |path| {
                         let _ = std::fs::remove_file(path);
@@ -1267,7 +1277,7 @@ impl Registry {
 
                     // Write to a temp file, then atomic rename to the final path.
                     // This prevents partial files from being visible to concurrent readers.
-                    let temp_path = layer_work_path(&tmp_dir, &diff_id_digest, "erofs.part");
+                    let temp_path = work_path(&tmp_dir, &diff_id_digest, "erofs.part");
                     let erofs_final = erofs_path.clone();
                     let diff_id_for_join = diff_id.clone();
                     let write_started_at = Instant::now();
@@ -1277,7 +1287,10 @@ impl Registry {
                     // if this task is aborted mid-write, so it never touches a file that a
                     // later lock holder is writing.
                     let worker_spool = scopeguard::ScopeGuard::into_inner(spool_guard);
+                    let worker_progress = progress.clone();
                     let (data_map, mut tree) = tokio::task::spawn_blocking(move || {
+                        // Keep the load's progress channel open until the work files are gone.
+                        let _progress = worker_progress;
                         let _protection = (materializer_guard, worker_leases);
                         let data_map =
                             write_layer_erofs(&tree, &temp_path, &erofs_final, &worker_spool)?;
@@ -1976,9 +1989,6 @@ fn interrupted_error() -> ImageError {
     ))
 }
 
-/// How often a cancellable layer pipeline checks its cancellation flag.
-const LAYER_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
-
 async fn wait_for_layer_tree_pipeline(
     layer_tasks: Vec<JoinHandle<Result<LayerPipelineTreeSuccess, LayerPipelineFailure>>>,
     cancel: Option<&AtomicBool>,
@@ -2275,11 +2285,10 @@ fn json_bytes_to_string(bytes: &[u8], context: &str) -> ImageResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use tempfile::tempdir;
+    use std::sync::{Arc, atomic::AtomicBool};
 
     use oci_client::manifest::{ImageIndexEntry, Platform as OciPlatform};
-
-    use std::sync::{Arc, atomic::AtomicBool};
+    use tempfile::tempdir;
 
     use super::{
         LayerDescriptor, MaterializeLayersRequest, Platform, layer_work_path,
