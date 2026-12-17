@@ -743,7 +743,7 @@ fn schedule_memory_cleanup(
             }
             deferred = retry;
             if scan_memory && let Some(local) = sweep_local {
-                crate::context::local::snapshot::deletion::evict_orphaned_snapshot_memory_cache(
+                crate::context::local::snapshot::deletion::evict_pending_snapshot_memory_cache(
                     &local,
                 )
                 .await;

@@ -64,7 +64,7 @@ async fn remove_observed(
     // and admission. Reconcile its receipt now, before retiring the containing group.
     publication::complete_batch(pools.write(), &directory).await?;
     deletion::recover_parent_admitted(local, &directory, writer.clone()).await?;
-    let prepared = super::blocking({
+    let mut prepared = super::blocking({
         let directory = directory.clone();
         move || prepare(&directory, writer)
     })
@@ -85,6 +85,12 @@ async fn remove_observed(
             )));
         }
     }
+    let had_memory_ids = !prepared.memory_ids.is_empty();
+    deletion::record_pending_memory_evictions_before_delete(
+        local,
+        std::mem::take(&mut prepared.memory_ids),
+    )
+    .await;
     let prepared = super::blocking(move || {
         #[cfg(windows)]
         let mut prepared = prepared;
@@ -109,11 +115,11 @@ async fn remove_observed(
             source: Box::new(source),
         });
     }
-    let (report, sources, memory_ids) = super::blocking(move || {
+    let (report, sources) = super::blocking(move || {
         let Prepared {
             retirement,
             sources,
-            memory_ids,
+            memory_ids: _,
             mut report,
             _writer,
             _group,
@@ -126,7 +132,7 @@ async fn remove_observed(
             ));
         }
         drop((members, lock, _writer, _group));
-        Ok((report, sources, memory_ids))
+        Ok((report, sources))
     })
     .await?;
     for source in sources {
@@ -134,7 +140,9 @@ async fn remove_observed(
             tracing::warn!(%error, source, "checkpoint objects of removed group were kept");
         }
     }
-    deletion::evict_unreferenced_memory_cache(local, memory_ids).await;
+    if had_memory_ids {
+        deletion::evict_pending_snapshot_memory_cache(local).await;
+    }
     Ok(report)
 }
 
@@ -249,7 +257,7 @@ pub(in crate::context::local::snapshot) async fn recover(
         .await?;
     }
     if deleted_any {
-        super::super::deletion::evict_orphaned_snapshot_memory_cache(local).await;
+        super::super::deletion::evict_pending_snapshot_memory_cache(local).await;
     }
     Ok(())
 }

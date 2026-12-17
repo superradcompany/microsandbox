@@ -1534,7 +1534,7 @@ pub(super) async fn remove_local_persisted_sandbox(
         .exec(pools.write())
         .await?;
     local_backend.managed_secrets().cleanup(managed_refs).await;
-    crate::context::local::snapshot::deletion::evict_orphaned_snapshot_memory_cache(local_backend)
+    crate::context::local::snapshot::deletion::evict_pending_snapshot_memory_cache(local_backend)
         .await;
 
     Ok(())

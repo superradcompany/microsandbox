@@ -156,7 +156,7 @@ pub(crate) async fn recover(local: &LocalContext) -> MicrosandboxResult<()> {
     }
     if admitted.is_empty() {
         if completed_any {
-            super::deletion::evict_orphaned_snapshot_memory_cache(local).await;
+            super::deletion::evict_pending_snapshot_memory_cache(local).await;
         }
         return Ok(());
     }
@@ -215,7 +215,7 @@ pub(crate) async fn recover(local: &LocalContext) -> MicrosandboxResult<()> {
         completed_any = true;
     }
     if completed_any {
-        super::deletion::evict_orphaned_snapshot_memory_cache(local).await;
+        super::deletion::evict_pending_snapshot_memory_cache(local).await;
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Atomic snapshot retirement and recovery of interrupted directory cleanup.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -13,9 +13,10 @@ use cap_std::fs::Dir;
 #[cfg(unix)]
 use cap_std::fs::MetadataExt;
 use microsandbox_image::storage_lease::StorageLease;
+use microsandbox_runtime::checkpoint::MemoryCacheState;
 use microsandbox_runtime::ipc::SandboxLifecycleGuard;
 use microsandbox_utils::process_lock;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement};
 use sha2::{Digest, Sha256};
 
 use crate::context::LocalContext;
@@ -29,6 +30,10 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 
 const MEMORY_CACHE_EVICT_BATCH_LIMIT: usize = 8;
 const MEMORY_CACHE_EVICT_MAX_RETRIES: usize = 3;
+const MEMORY_CACHE_SCAN_PAGE_SIZE: i64 = 64;
+const PENDING_MEMORY_EVICTIONS_TABLE: &str = "microsandbox_pending_memory_evictions";
+const PENDING_MEMORY_EVICTIONS_CLEAR_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(250);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -42,10 +47,13 @@ pub(crate) enum StoreCleanup {
     Deferred,
 }
 
-enum EvictBatchOutcome {
-    Abort,
-    Refresh(Vec<snapshot::Model>),
-    Evicted,
+#[derive(Debug, PartialEq, Eq)]
+struct CheckpointCatalogWatermark {
+    count: i64,
+    max_rowid: i64,
+    sum_rowid: i64,
+    max_indexed_at: String,
+    publishing_count: i64,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -184,6 +192,7 @@ async fn recover_parent_owned(
         Err(error) => return Err(error.into()),
     };
     let mut deleted_rows = false;
+    let mut recovered_memory_ids = BTreeSet::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir()
@@ -270,17 +279,26 @@ async fn recover_parent_owned(
         }
         let path = entry.path();
         let worker_writer = writer.clone();
-        tokio::task::spawn_blocking(move || {
+        let recovered_memory = tokio::task::spawn_blocking(move || {
             let _guards = (lease, lock, worker_writer);
-            discard(&path)
+            let memory_id = checkpoint_memory_id(&path.join("payload"));
+            discard(&path)?;
+            Ok::<_, MicrosandboxError>(memory_id)
         })
         .await
         .map_err(|error| {
             MicrosandboxError::Custom(format!("snapshot cleanup recovery: {error}"))
         })??;
+        if let Some(memory_id) = recovered_memory {
+            recovered_memory_ids.insert(memory_id);
+        }
     }
-    if deleted_rows {
-        evict_orphaned_snapshot_memory_cache(local).await;
+    let recorded = !recovered_memory_ids.is_empty();
+    if recorded {
+        record_pending_memory_evictions_before_delete(local, recovered_memory_ids).await;
+    }
+    if recorded || deleted_rows {
+        evict_pending_snapshot_memory_cache(local).await;
     }
     Ok(())
 }
@@ -288,27 +306,20 @@ async fn recover_parent_owned(
 fn read_checkpoint_memory_id(
     artifact_path: &Path,
 ) -> Result<Option<microsandbox_image::checkpoint::ObjectId>, String> {
-    let checkpoint_path = artifact_path
-        .join(super::create::CHECKPOINT_DIRECTORY)
-        .join("checkpoint.json");
-    let bytes = match std::fs::read(&checkpoint_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "read checkpoint manifest {}: {error}",
-                checkpoint_path.display()
-            ));
+    let checkpoint_dir = artifact_path.join(super::create::CHECKPOINT_DIRECTORY);
+    match microsandbox_image::checkpoint::CheckpointClosure::inspect_manifest(&checkpoint_dir, None)
+    {
+        Ok(manifest) => Ok(Some(manifest.memory)),
+        Err(microsandbox_image::ImageError::Io(error))
+            if error.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(None)
         }
-    };
-    microsandbox_image::checkpoint::CheckpointManifest::from_bytes(&bytes)
-        .map(|manifest| Some(manifest.memory))
-        .map_err(|error| {
-            format!(
-                "parse checkpoint manifest {}: {error}",
-                checkpoint_path.display()
-            )
-        })
+        Err(error) => Err(format!(
+            "inspect checkpoint manifest {}: {error}",
+            checkpoint_dir.display()
+        )),
+    }
 }
 
 /// Extract the logical memory manifest `ObjectId` from a local checkpoint directory, if present.
@@ -324,43 +335,256 @@ pub(super) fn checkpoint_memory_id(
     }
 }
 
-fn filter_referenced_memory_ids(
-    rows: &[snapshot::Model],
-    candidates: &mut BTreeSet<microsandbox_image::checkpoint::ObjectId>,
-    checked: &mut BTreeSet<(String, String)>,
-) -> bool {
-    for row in rows {
-        if row.availability == "publishing" {
-            return false;
-        }
-        let key = (row.artifact_path.clone(), row.digest.clone());
-        if checked.contains(&key) {
-            continue;
-        }
-        match read_checkpoint_memory_id(Path::new(&row.artifact_path)) {
-            Ok(Some(memory_id)) => {
-                candidates.remove(&memory_id);
-                if candidates.is_empty() {
-                    return false;
-                }
-                checked.insert(key);
+async fn record_pending_memory_evictions(
+    db: &microsandbox_db::DbWriteConnection,
+    candidates: &BTreeSet<microsandbox_image::checkpoint::ObjectId>,
+) -> Result<(), sea_orm::DbErr> {
+    let ids: Vec<String> = candidates.iter().map(|id| id.as_str().to_owned()).collect();
+    db.transaction_immediate(|txn| {
+        let ids = ids.clone();
+        async move {
+            if !microsandbox_db::catalog::has_table(&txn, PENDING_MEMORY_EVICTIONS_TABLE).await? {
+                txn.execute_unprepared(
+                    "CREATE TABLE microsandbox_pending_memory_evictions (\
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT, \
+                        memory_id TEXT NOT NULL UNIQUE\
+                    )",
+                )
+                .await?;
             }
-            Ok(None) => {
-                checked.insert(key);
+            for memory_id in ids {
+                txn.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT OR REPLACE INTO microsandbox_pending_memory_evictions (memory_id) VALUES (?)",
+                    [memory_id.into()],
+                ))
+                .await?;
             }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "could not inspect remaining checkpoint manifest; skipping memory cache eviction"
-                );
-                return false;
-            }
+            Ok((txn, ()))
         }
-    }
-    true
+    })
+    .await
 }
 
-async fn has_home_private_memory_cache(local: &LocalContext) -> bool {
+async fn load_pending_memory_evictions(
+    db: &microsandbox_db::DbReadConnection,
+) -> Result<BTreeMap<microsandbox_image::checkpoint::ObjectId, i64>, sea_orm::DbErr> {
+    if !microsandbox_db::catalog::has_table(db, PENDING_MEMORY_EVICTIONS_TABLE).await? {
+        return Ok(BTreeMap::new());
+    }
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT memory_id, seq FROM microsandbox_pending_memory_evictions ORDER BY seq ASC",
+        ))
+        .await?;
+    let mut pending = BTreeMap::new();
+    for row in rows {
+        let raw_id: String = row.try_get("", "memory_id")?;
+        let seq: i64 = row.try_get("", "seq")?;
+        if let Ok(id) = microsandbox_image::checkpoint::ObjectId::new(raw_id) {
+            pending.insert(id, seq);
+        }
+    }
+    Ok(pending)
+}
+
+async fn clear_pending_memory_evictions(
+    db: &microsandbox_db::DbWriteConnection,
+    entries: Vec<(microsandbox_image::checkpoint::ObjectId, i64)>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let write = db.transaction_immediate(|txn| {
+        let entries = entries.clone();
+        async move {
+            if !microsandbox_db::catalog::has_table(&txn, PENDING_MEMORY_EVICTIONS_TABLE).await? {
+                return Ok::<_, sea_orm::DbErr>((txn, ()));
+            }
+            for (id, expected_seq) in entries {
+                txn.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "DELETE FROM microsandbox_pending_memory_evictions \
+                     WHERE memory_id = ? AND seq = ?",
+                    [id.as_str().into(), expected_seq.into()],
+                ))
+                .await?;
+            }
+            Ok::<_, sea_orm::DbErr>((txn, ()))
+        }
+    });
+    match tokio::time::timeout(PENDING_MEMORY_EVICTIONS_CLEAR_TIMEOUT, write).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not clear pending memory cache eviction rows");
+        }
+        Err(_) => {
+            tracing::debug!("deferred clearing pending memory cache eviction rows on busy writer");
+        }
+    }
+}
+
+pub(super) async fn record_pending_memory_evictions_before_delete(
+    local: &LocalContext,
+    candidates: BTreeSet<microsandbox_image::checkpoint::ObjectId>,
+) {
+    if candidates.is_empty() || !is_default_cache_path(local).await {
+        return;
+    }
+    let pools = match local.db().await {
+        Ok(pools) => pools,
+        Err(error) => {
+            tracing::warn!(%error, "could not open catalog to record pending memory cache eviction");
+            return;
+        }
+    };
+    if let Err(error) = record_pending_memory_evictions(pools.write(), &candidates).await {
+        tracing::warn!(%error, "could not record pending memory cache eviction");
+    }
+}
+
+async fn read_checkpoint_catalog_watermark(
+    db: &microsandbox_db::DbReadConnection,
+) -> Result<CheckpointCatalogWatermark, sea_orm::DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) AS cnt, \
+             COALESCE(MAX(rowid), 0) AS max_rowid, \
+             COALESCE(SUM(rowid), 0) AS sum_rowid, \
+             COALESCE(MAX(indexed_at), '') AS max_indexed_at, \
+             COALESCE(SUM(CASE WHEN availability = 'publishing' THEN 1 ELSE 0 END), 0) AS pub_cnt \
+             FROM snapshot_index WHERE state_kind = 'checkpoint'",
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(CheckpointCatalogWatermark {
+            count: 0,
+            max_rowid: 0,
+            sum_rowid: 0,
+            max_indexed_at: String::new(),
+            publishing_count: 0,
+        });
+    };
+    Ok(CheckpointCatalogWatermark {
+        count: row.try_get("", "cnt")?,
+        max_rowid: row.try_get("", "max_rowid")?,
+        sum_rowid: row.try_get("", "sum_rowid")?,
+        max_indexed_at: row.try_get("", "max_indexed_at")?,
+        publishing_count: row.try_get("", "pub_cnt")?,
+    })
+}
+
+async fn read_checkpoint_catalog_page(
+    db: &microsandbox_db::DbReadConnection,
+    after_path: Option<&str>,
+) -> Result<Vec<(String, String)>, sea_orm::DbErr> {
+    let statement = if let Some(after_path) = after_path {
+        Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT artifact_path, availability FROM snapshot_index \
+             WHERE state_kind = 'checkpoint' AND artifact_path > ? \
+             ORDER BY artifact_path LIMIT ?",
+            [after_path.into(), MEMORY_CACHE_SCAN_PAGE_SIZE.into()],
+        )
+    } else {
+        Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT artifact_path, availability FROM snapshot_index \
+             WHERE state_kind = 'checkpoint' \
+             ORDER BY artifact_path LIMIT ?",
+            [MEMORY_CACHE_SCAN_PAGE_SIZE.into()],
+        )
+    };
+    let rows = db.query_all_raw(statement).await?;
+    let mut page = Vec::with_capacity(rows.len());
+    for row in rows {
+        page.push((
+            row.try_get("", "artifact_path")?,
+            row.try_get("", "availability")?,
+        ));
+    }
+    Ok(page)
+}
+
+async fn filter_candidates_against_catalog(
+    db: &microsandbox_db::DbReadConnection,
+    candidates: &mut BTreeMap<microsandbox_image::checkpoint::ObjectId, i64>,
+    cleared: &mut Vec<(microsandbox_image::checkpoint::ObjectId, i64)>,
+) -> Option<CheckpointCatalogWatermark> {
+    let watermark = match read_checkpoint_catalog_watermark(db).await {
+        Ok(watermark) => watermark,
+        Err(error) => {
+            tracing::warn!(%error, "could not query catalog watermark for memory cache eviction");
+            return None;
+        }
+    };
+    if watermark.publishing_count > 0 {
+        return None;
+    }
+
+    let mut after_path: Option<String> = None;
+    loop {
+        let page = match read_checkpoint_catalog_page(db, after_path.as_deref()).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "could not query catalog page for memory cache eviction");
+                return None;
+            }
+        };
+        if page.is_empty() {
+            break;
+        }
+        after_path = page.last().map(|(path, _)| path.clone());
+        let page_len = page.len() as i64;
+        let mut remaining = std::mem::take(candidates);
+        let outcome = match tokio::task::spawn_blocking(move || {
+            let mut referenced = Vec::new();
+            for (artifact_path, availability) in page {
+                if availability == "publishing" {
+                    return None;
+                }
+                match read_checkpoint_memory_id(Path::new(&artifact_path)) {
+                    Ok(Some(memory_id)) => {
+                        if let Some(expected_seq) = remaining.remove(&memory_id) {
+                            referenced.push((memory_id, expected_seq));
+                        }
+                        if remaining.is_empty() {
+                            return Some((remaining, referenced));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "could not inspect remaining checkpoint manifest; skipping memory cache eviction"
+                        );
+                        return None;
+                    }
+                }
+            }
+            Some((remaining, referenced))
+        })
+        .await
+        {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "memory cache eviction catalog scan task failed");
+                return None;
+            }
+        };
+        *candidates = outcome.0;
+        cleared.extend(outcome.1);
+        if candidates.is_empty() || page_len < MEMORY_CACHE_SCAN_PAGE_SIZE {
+            break;
+        }
+    }
+    Some(watermark)
+}
+
+async fn is_default_cache_path(local: &LocalContext) -> bool {
     let Some(override_dir) = local.config().paths.cache.clone() else {
         return true;
     };
@@ -381,19 +605,8 @@ async fn has_home_private_memory_cache(local: &LocalContext) -> bool {
     .unwrap_or(false)
 }
 
-/// Best-effort eviction of cached `.ram` files that no remaining cataloged checkpoint references.
-pub(super) async fn evict_unreferenced_memory_cache(
-    local: &LocalContext,
-    mut candidates: BTreeSet<microsandbox_image::checkpoint::ObjectId>,
-) {
-    if candidates.is_empty() || !has_home_private_memory_cache(local).await {
-        return;
-    }
-    let cache_root = local.memory_cache_dir();
-    if !tokio::fs::try_exists(cache_root.join("snapshots"))
-        .await
-        .unwrap_or(false)
-    {
+pub(crate) async fn evict_pending_snapshot_memory_cache(local: &LocalContext) {
+    if !is_default_cache_path(local).await {
         return;
     }
     let pools = match local.db().await {
@@ -403,192 +616,148 @@ pub(super) async fn evict_unreferenced_memory_cache(
             return;
         }
     };
-    let initial_rows = match snapshot::Entity::find()
-        .filter(snapshot::Column::StateKind.eq("checkpoint"))
-        .all(pools.read())
-        .await
-    {
-        Ok(rows) => rows,
+    let candidates = match load_pending_memory_evictions(pools.read()).await {
+        Ok(ids) => ids,
         Err(error) => {
-            tracing::warn!(%error, "could not query catalog for memory cache eviction");
+            tracing::warn!(%error, "could not load pending memory cache evictions");
             return;
         }
     };
-    let open_root = cache_root.clone();
-    let Some((mut candidates, mut checked, cache)) = (match tokio::task::spawn_blocking(move || {
-        let mut checked = BTreeSet::new();
-        if !filter_referenced_memory_ids(&initial_rows, &mut candidates, &mut checked) {
-            return None;
-        }
-        if !open_root.join("snapshots").exists() {
-            return None;
-        }
-        let cache = match microsandbox_runtime::checkpoint::MemoryCache::open(&open_root) {
-            Ok(cache) => Arc::new(cache),
-            Err(error) => {
-                tracing::warn!(%error, "could not open memory cache for eviction");
-                return None;
-            }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let cache_root = local.memory_cache_dir();
+    if matches!(
+        tokio::fs::try_exists(cache_root.join("snapshots")).await,
+        Ok(false)
+    ) {
+        clear_pending_memory_evictions(pools.write(), candidates.into_iter().collect()).await;
+        return;
+    }
+
+    drain_pending_memory_evictions(pools.read(), pools.write(), &cache_root, candidates).await;
+}
+
+fn should_clear_pending_entry(
+    cache: &microsandbox_runtime::checkpoint::MemoryCache,
+    memory_id: &microsandbox_image::checkpoint::ObjectId,
+    state: MemoryCacheState,
+) -> bool {
+    match state {
+        MemoryCacheState::Removed => true,
+        MemoryCacheState::Changed => !cache.entry_exists(memory_id),
+        MemoryCacheState::InUse
+        | MemoryCacheState::PendingHandoff
+        | MemoryCacheState::MissingHandoffLock
+        | MemoryCacheState::TooYoung
+        | MemoryCacheState::Reclaimable
+        | MemoryCacheState::Error => false,
+    }
+}
+
+async fn drain_pending_memory_evictions(
+    read_db: &microsandbox_db::DbReadConnection,
+    write_db: &microsandbox_db::DbWriteConnection,
+    cache_root: &Path,
+    mut candidates: BTreeMap<microsandbox_image::checkpoint::ObjectId, i64>,
+) {
+    let mut cleared = Vec::new();
+    let mut watermark =
+        match filter_candidates_against_catalog(read_db, &mut candidates, &mut cleared).await {
+            Some(watermark) => watermark,
+            None => return,
         };
-        Some((candidates, checked, cache))
+    if candidates.is_empty() {
+        clear_pending_memory_evictions(write_db, cleared).await;
+        return;
+    }
+
+    let open_root = cache_root.to_path_buf();
+    let cache = match tokio::task::spawn_blocking(move || {
+        microsandbox_runtime::checkpoint::MemoryCache::open(&open_root).map(Arc::new)
     })
     .await
     {
-        Ok(filtered) => filtered,
-        Err(error) => {
-            tracing::warn!(%error, "memory cache eviction pre-scan task failed");
+        Ok(Ok(cache)) => cache,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not open memory cache for eviction");
+            clear_pending_memory_evictions(write_db, cleared).await;
             return;
         }
-    }) else {
-        return;
+        Err(error) => {
+            tracing::warn!(%error, "memory cache open task failed");
+            clear_pending_memory_evictions(write_db, cleared).await;
+            return;
+        }
     };
 
     let mut retries = 0usize;
     while !candidates.is_empty() {
+        let current_watermark = match read_checkpoint_catalog_watermark(read_db).await {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::warn!(%error, "could not recheck catalog watermark for memory cache eviction");
+                break;
+            }
+        };
+        if current_watermark.publishing_count > 0 {
+            break;
+        }
+        if current_watermark != watermark {
+            retries += 1;
+            if retries > MEMORY_CACHE_EVICT_MAX_RETRIES {
+                break;
+            }
+            watermark =
+                match filter_candidates_against_catalog(read_db, &mut candidates, &mut cleared)
+                    .await
+                {
+                    Some(refreshed) => refreshed,
+                    None => break,
+                };
+            continue;
+        }
+
         let batch: Vec<_> = candidates
             .iter()
             .take(MEMORY_CACHE_EVICT_BATCH_LIMIT)
-            .cloned()
+            .map(|(id, seq)| (id.clone(), *seq))
             .collect();
-        let outcome = match pools
-            .write()
-            .transaction_immediate(|txn| {
-                let batch = batch.clone();
-                let checked = checked.clone();
-                let cache = Arc::clone(&cache);
-                async move {
-                    let current_rows = snapshot::Entity::find()
-                        .filter(snapshot::Column::StateKind.eq("checkpoint"))
-                        .all(&txn)
-                        .await?;
-                    let mut unseen = Vec::new();
-                    for row in current_rows {
-                        if row.availability == "publishing" {
-                            return Ok::<_, MicrosandboxError>((txn, EvictBatchOutcome::Abort));
-                        }
-                        if !checked.contains(&(row.artifact_path.clone(), row.digest.clone())) {
-                            unseen.push(row);
+        for (id, _) in &batch {
+            candidates.remove(id);
+        }
+        let batch_cache = Arc::clone(&cache);
+        let evict_result = tokio::task::spawn_blocking(move || {
+            let mut evicted = Vec::new();
+            for (memory_id, expected_seq) in batch {
+                match batch_cache.evict_status(&memory_id) {
+                    Ok(state) => {
+                        if should_clear_pending_entry(&batch_cache, &memory_id, state) {
+                            evicted.push((memory_id, expected_seq));
                         }
                     }
-                    if !unseen.is_empty() {
-                        return Ok((txn, EvictBatchOutcome::Refresh(unseen)));
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            memory_id = %memory_id,
+                            "could not evict unreferenced memory cache entry"
+                        );
                     }
-                    for memory_id in &batch {
-                        if let Err(error) = cache.evict(memory_id) {
-                            tracing::warn!(
-                                %error,
-                                memory_id = %memory_id,
-                                "could not evict unreferenced memory cache entry"
-                            );
-                        }
-                    }
-                    Ok((txn, EvictBatchOutcome::Evicted))
                 }
-            })
-            .await
-        {
-            Ok(outcome) => outcome,
+            }
+            evicted
+        })
+        .await;
+        match evict_result {
+            Ok(evicted) => cleared.extend(evicted),
             Err(error) => {
-                tracing::warn!(%error, "could not serialize catalog check for memory cache eviction");
-                return;
-            }
-        };
-        match outcome {
-            EvictBatchOutcome::Abort => return,
-            EvictBatchOutcome::Evicted => {
-                for memory_id in &batch {
-                    candidates.remove(memory_id);
-                }
-            }
-            EvictBatchOutcome::Refresh(unseen) => {
-                retries += 1;
-                if retries > MEMORY_CACHE_EVICT_MAX_RETRIES {
-                    return;
-                }
-                let Some((next_candidates, next_checked)) =
-                    (match tokio::task::spawn_blocking(move || {
-                        if !filter_referenced_memory_ids(&unseen, &mut candidates, &mut checked) {
-                            return None;
-                        }
-                        Some((candidates, checked))
-                    })
-                    .await
-                    {
-                        Ok(filtered) => filtered,
-                        Err(error) => {
-                            tracing::warn!(%error, "memory cache eviction refresh task failed");
-                            return;
-                        }
-                    })
-                else {
-                    return;
-                };
-                candidates = next_candidates;
-                checked = next_checked;
+                tracing::warn!(%error, "memory cache eviction worker task failed");
+                break;
             }
         }
     }
-}
-
-/// Evict any cached snapshot `.ram` entries left unreferenced after a pinned child exits.
-pub(crate) async fn evict_orphaned_snapshot_memory_cache(local: &LocalContext) {
-    if !has_home_private_memory_cache(local).await {
-        return;
-    }
-    let snapshots_cache = local.memory_cache_dir().join("snapshots");
-    let candidates = match tokio::task::spawn_blocking(move || {
-        match std::fs::symlink_metadata(&snapshots_cache) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => return BTreeSet::new(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeSet::new(),
-            Err(error) => {
-                tracing::warn!(%error, "could not stat snapshot memory cache directory for sweep");
-                return BTreeSet::new();
-            }
-        }
-        let entries = match std::fs::read_dir(&snapshots_cache) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeSet::new(),
-            Err(error) => {
-                tracing::warn!(%error, "could not read snapshot memory cache directory for sweep");
-                return BTreeSet::new();
-            }
-        };
-        let mut ids = BTreeSet::new();
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            let Some((raw_id, page_size)) =
-                name.strip_suffix(".ram").and_then(|s| s.rsplit_once('-'))
-            else {
-                continue;
-            };
-            if !page_size
-                .parse::<u64>()
-                .is_ok_and(|size| size.is_power_of_two())
-            {
-                continue;
-            }
-            if let Some(hex) = raw_id.strip_prefix("sha256-")
-                && let Ok(id) =
-                    microsandbox_image::checkpoint::ObjectId::new(format!("sha256:{hex}"))
-            {
-                ids.insert(id);
-            }
-        }
-        ids
-    })
-    .await
-    {
-        Ok(ids) => ids,
-        Err(error) => {
-            tracing::warn!(%error, "snapshot memory cache sweep scan task failed");
-            return;
-        }
-    };
-    evict_unreferenced_memory_cache(local, candidates).await;
+    clear_pending_memory_evictions(write_db, cleared).await;
 }
 
 /// A removal has no later stop to rely on when its source is already stopped. Keep

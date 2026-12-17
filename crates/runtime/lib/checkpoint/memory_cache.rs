@@ -393,8 +393,25 @@ impl MemoryCache {
     /// Never truncate or hole-punch a live entry. POSIX open-handle lifetime also protects a
     /// reader that opened the inode immediately before an eviction acquired its exclusive lock.
     pub fn evict(&self, identity: &ObjectId) -> io::Result<bool> {
+        self.evict_status(identity)
+            .map(|state| state == super::MemoryCacheState::Removed)
+    }
+
+    /// Remove an unpinned immutable entry and report its observed reclamation state.
+    pub fn evict_status(&self, identity: &ObjectId) -> io::Result<super::MemoryCacheState> {
         let path = self.entry_path(identity);
-        evict_unpinned(&path)
+        super::cache_storage::reclaim_memory_file(
+            &path,
+            true,
+            std::time::Duration::ZERO,
+            std::time::SystemTime::now(),
+        )
+        .map(|entry| entry.state)
+    }
+
+    /// Return whether a published cache file for `identity` currently exists on disk.
+    pub fn entry_exists(&self, identity: &ObjectId) -> bool {
+        self.entry_path(identity).exists()
     }
 
     fn entry_path(&self, identity: &ObjectId) -> PathBuf {
@@ -499,6 +516,7 @@ fn memory_regions(
 }
 
 /// Both cache namespaces use the same inode/lock checks and never mutate mapped RAM.
+#[cfg(test)]
 pub(super) fn evict_unpinned(path: &Path) -> io::Result<bool> {
     super::cache_storage::reclaim_memory_file(
         path,

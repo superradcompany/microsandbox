@@ -492,7 +492,7 @@ async fn load_inner(
     .map_err(|error| {
         MicrosandboxError::Runtime(format!("snapshot import publication: {error}"))
     })??;
-    super::super::deletion::evict_orphaned_snapshot_memory_cache(local).await;
+    super::super::deletion::evict_pending_snapshot_memory_cache(local).await;
     let group = group_dir
         .file_name()
         .and_then(|name| name.to_str())
