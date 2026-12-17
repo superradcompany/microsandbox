@@ -509,18 +509,18 @@ Each result contains `version`, `sandbox`, optional `run_id`, `timestamp_ms`, `c
 <Tooltip tip="Bounded log reads are not available on managed cloud; follow live with log streaming and persist output externally."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```rust
-fn logs(&self, opts: &LogOptions) -> MicrosandboxResult<Vec<LogEntry>>
+async fn logs(&self, opts: &LogOptions) -> MicrosandboxResult<Vec<LogEntry>>
 ```
 
 <Accordion title="Example">
 
 ```rust
-use microsandbox::sandbox::{LogOptions, LogSource, Sandbox};
+use microsandbox::{Sandbox, logs::{LogOptions, LogSource}};
 
 let handle = Sandbox::get("web").await?;
 
 // Default: all user-program output, regardless of pipe/pty mode
-let entries = handle.logs(&LogOptions::default())?;
+let entries = handle.logs(&LogOptions::default()).await?;
 
 for e in entries {
     let source = match e.source {
@@ -549,14 +549,14 @@ let recent = handle.logs(&LogOptions {
         LogSource::System,
     ],
     ..Default::default()
-})?;
+}).await?;
 ```
 
 </Accordion>
 
 Read captured sandbox logs. For local sandboxes, this works while running or stopped without starting the sandbox or contacting the guest agent. See [Logs](/sandboxes/logs) for sources and files.
 
-The default sources are `Stdout`, `Stderr`, and `Output` (PTY-merged). Pass `LogSource::System` to also include synthetic lifecycle markers and runtime/kernel diagnostic lines. `logs()` is **synchronous** because it's a pure file read.
+The default sources are `Stdout`, `Stderr`, and `Output` (PTY-merged). Add `LogSource::System` to the source list for lifecycle markers and runtime and kernel diagnostic lines.
 
 <p className="msb-label">Parameters</p>
 
