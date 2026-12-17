@@ -544,7 +544,7 @@ Pin guest interface identity and derivation pools. Nil fields are derived determ
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>MAC</code><span className="msb-type">*string</span></div>
-    <div className="msb-param-desc">Six colon- or dash-delimited hex octets, for example <code>02:4d:53:42:00:01</code>. <code>nil</code> derives from the slot. Dotted EUI-48, bare 12-hex, and EUI-64 forms are rejected</div>
+    <div className="msb-param-desc">Six hex octets separated consistently by <code>:</code> or <code>-</code>, for example <code>02:4d:53:42:00:01</code>. <code>nil</code> derives from the slot. Dotted EUI-48, bare 12-hex, and EUI-64 forms are rejected</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>MTU</code><span className="msb-type">*uint16</span></div>
