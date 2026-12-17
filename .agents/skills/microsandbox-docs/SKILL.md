@@ -21,6 +21,14 @@ Follow the repository's `AGENTS.md` for contribution rules and SDK reference str
 - Use `CodeGroup` for supported language examples when a workflow spans SDKs. Show a CLI example only when an equivalent flag or command exists. Put `sandbox.yml` in a YAML configuration section instead of presenting it as a CLI command.
 - Keep prose independent of language-specific syntax when possible. Put language or CLI details beside their example or in the relevant reference page. Preserve meaningful edge cases without repeating them across pages.
 
+## SDK reference pages
+
+- Preserve the page title, Open Graph title, and description during layout updates and routine API additions. Describe new operations in the body. Update frontmatter when the page's topic changes or the edit calls for a metadata change.
+- Lead with one short purpose statement and a link to the relevant usage guide. Start type sections with their members when the heading is sufficient. Put constraints and lifecycle details next to the API they affect.
+- In Go references, match nearby `msb-recv` and `msb-hn` headings. Keep signatures and type definitions visible. Put examples in a collapsed `<Accordion title="Example">`.
+- Use field blocks for Parameters, Returns, and Fields when they add information beyond the signature and member description. Label each block with `msb-label` and group entries in `msb-params`. Inside each `msb-param`, put the name and `msb-type` in `msb-param-key` and put the description in `msb-param-desc`. Link named types to their references. Describe returned fields beside their type and omit field lists that repeat builder options.
+- Preserve existing fragment IDs when moving or restyling API entries. Give linked entries an explicit ID when the generated heading slug is ambiguous. Check fragment links after editing.
+
 ## Validate and deliver
 
 - Run `python3 scripts/check-docs-language-order.py` and `git diff --check`. Parse changed YAML examples, check links and anchors, and load the affected pages in the Mintlify preview when available.
