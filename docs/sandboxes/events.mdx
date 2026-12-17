@@ -328,18 +328,22 @@ Older Microsandbox versions can restart the sandbox without recording.
 
 ## Retention
 
-Recorded events remain available after a sandbox stops or is deleted, including
-when a secret violation terminates an ephemeral sandbox. The runtime stores
-events and launch labels in private per-run journals under `$MSB_HOME/events`.
+Journaled events remain available after a sandbox stops or is deleted. The
+runtime stores events and launch labels in private per-run journals under
+`$MSB_HOME/events`. When a secret violation triggers termination, the runtime
+blocks the request and waits for the journal write before tearing down the
+sandbox, including for ephemeral sandboxes.
+
 Each run keeps up to four files, each at most 10 MiB. The runtime clears expired
 closed files when recording starts or rotates to a new file. It removes the
 oldest closed files first when the journal needs space, and keeps each run's
 metadata until its last file is gone.
 
 Set the age and shared byte budget in [`events`](/configuration#events). If the
-open files leave too little room, the runtime reports a recording error and writes
-the event to the regular runtime log. Network policy enforcement continues. The
-runtime log can disappear when the sandbox is deleted.
+recording queue fills or a journal write fails, the runtime reports the problem
+and uses the regular runtime log. Network policy enforcement continues. The
+runtime log can disappear when the sandbox is deleted. During ordinary shutdown,
+the runtime gives queued writes up to one second to finish.
 
 The home budget covers all journals in the selected local home. Treat reads
 without a sandbox name as a host operator interface on a shared worker. Tenant-facing

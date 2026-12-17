@@ -607,8 +607,9 @@ original `record_events` field and capability check.
 Network policy records use one dedicated tracing target and versioned JSON
 messages in the existing host runtime log. The generic log line and its
 rotation remain compatible with older readers. New runtimes also write a
-host-private, versioned per-run journal under the local home before emitting
-the targeted log. Successfully journaled copies carry an optional
+host-private, versioned per-run journal under the local home. A background
+writer appends accepted records before emitting their targeted log copies.
+Successfully journaled copies carry an optional
 `journaled` marker in the runtime log so new readers can suppress duplicates.
 Local reads still accept earlier runtime log records and their cursors. New
 journal cursors have an `event-v1:` prefix and identify a boot, segment, and
@@ -629,9 +630,11 @@ sandbox state.
 
 Journal metadata captures the launch identity and labels independently of
 the sandbox catalog. The journal stays outside the guest export and survives
-sandbox deletion. The runtime synchronizes a terminating violation before
-requesting teardown. Persistence failures are reported without bypassing
-network enforcement.
+sandbox deletion. The runtime reserves queue space for the first terminating
+violation and waits for its journal write and sync before requesting teardown.
+If a write fails, the runtime reports it and enforcement continues. When the
+queue fills, other events fall back to the runtime log. Ordinary shutdown
+allows a bounded drain of the remaining journal queue.
 
 The host journal applies `events.max_age` and `events.max_bytes` after layering
 local and managed configuration. The launcher passes the resolved values in

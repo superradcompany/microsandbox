@@ -1,6 +1,5 @@
 //! Shared publisher for final network policy decisions.
 
-use std::io;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 
@@ -36,7 +35,7 @@ pub struct PolicyEventPublisher {
     filters: OnceLock<Vec<NetworkEventFilter>>,
 }
 
-type PolicyEventSink = dyn Fn(&NetworkEventRecord) -> io::Result<()> + Send + Sync;
+type PolicyEventSink = dyn Fn(&NetworkEventRecord) -> bool + Send + Sync;
 
 #[derive(Serialize)]
 struct TracedRecord<'a> {
@@ -63,12 +62,10 @@ impl PolicyEventPublisher {
         let _ = self.run_id.set(run_id);
     }
 
-    /// Install the host sink before the VM starts producing policy events.
+    /// Install a nonblocking host sink before the VM starts producing events.
+    /// It returns whether it accepted responsibility for recording and tracing.
     #[doc(hidden)]
-    pub fn set_sink(
-        &self,
-        sink: impl Fn(&NetworkEventRecord) -> io::Result<()> + Send + Sync + 'static,
-    ) {
+    pub fn set_sink(&self, sink: impl Fn(&NetworkEventRecord) -> bool + Send + Sync + 'static) {
         let _ = self.sink.set(Box::new(sink));
     }
 
@@ -97,17 +94,15 @@ impl PolicyEventPublisher {
             return;
         }
         record.run_id = self.run_id.get().copied();
-        let journaled = self.sink.get().is_some_and(|sink| match sink(&record) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::error!(%error, "failed to persist sandbox policy event");
-                false
-            }
-        });
-        let Ok(record) = serde_json::to_string(&TracedRecord {
-            record: &record,
-            journaled,
-        }) else {
+        if !self.sink.get().is_some_and(|sink| sink(&record)) {
+            self.trace(&record, false);
+        }
+    }
+
+    /// Publish the targeted log copy after the host journal write or fallback.
+    #[doc(hidden)]
+    pub fn trace(&self, record: &NetworkEventRecord, journaled: bool) {
+        let Ok(record) = serde_json::to_string(&TracedRecord { record, journaled }) else {
             return;
         };
         tracing::debug!(target: TARGET, "{record}");

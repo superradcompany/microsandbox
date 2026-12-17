@@ -831,12 +831,17 @@ fn run(
     #[cfg(feature = "net")]
     microsandbox_network::POLICY_EVENTS.set_run_id(run_db_id);
     #[cfg(all(unix, feature = "net"))]
-    if microsandbox_network::POLICY_EVENTS.enabled()
-        && let Err(error) =
-            tokio_rt.block_on(config.install_policy_recording(&db, run_db_id, &boot_id))
-    {
-        tracing::error!(%error, "could not initialize the sandbox policy journal");
-    }
+    let policy_recording = if microsandbox_network::POLICY_EVENTS.enabled() {
+        match tokio_rt.block_on(config.install_policy_recording(&db, run_db_id, &boot_id)) {
+            Ok(recording) => Some(recording),
+            Err(error) => {
+                tracing::error!(%error, "could not initialize the sandbox policy journal");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     #[cfg(target_os = "linux")]
     let _run_owner = {
@@ -1058,6 +1063,8 @@ fn run(
         .to_path_buf();
     let exit_retention_boot = retention.record().owner.runtime_boot_id.clone();
     let exit_log_writer = exec_log_writer.clone();
+    #[cfg(all(unix, feature = "net"))]
+    let exit_policy_recording = policy_recording.clone();
     // Capture the activated writer so the exit observer can release the slot
     // without re-opening the registry (saving two mmap syscalls and a
     // potential `wait_for_ready` round-trip on the VMM's exit path).
@@ -1106,6 +1113,11 @@ fn run(
             use microsandbox_db::entity::sandbox as sandbox_entity;
             use sea_orm::QueryFilter;
             use sea_orm::sea_query::Expr;
+
+            #[cfg(all(unix, feature = "net"))]
+            if let Some(recording) = &exit_policy_recording {
+                rt_handle.block_on(recording.finish());
+            }
 
             let reason_tag = exit_reason_for_observer.load(std::sync::atomic::Ordering::SeqCst);
             let panicked = observed_exit
@@ -1447,10 +1459,22 @@ fn run(
     if let Some(network_termination_handle) = _network_termination_handle {
         let network_exit_handle = exit_handle.clone();
         let network_reason = Arc::clone(&exit_reason);
+        #[cfg(unix)]
+        let runtime = tokio_rt.handle().clone();
         network_termination_handle.set_hook(Arc::new(move || {
-            tracing::warn!("secret violation requested sandbox termination");
-            network_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
-            network_exit_handle.trigger();
+            let exit = network_exit_handle.clone();
+            let reason = Arc::clone(&network_reason);
+            let terminate = move || {
+                tracing::warn!("secret violation requested sandbox termination");
+                reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+                exit.trigger();
+            };
+            #[cfg(unix)]
+            if let Some(recording) = &policy_recording {
+                recording.request_termination(&runtime, terminate);
+                return;
+            }
+            terminate();
         }));
     }
 

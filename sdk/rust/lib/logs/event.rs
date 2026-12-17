@@ -625,7 +625,11 @@ async fn combine_sources(
             }
         });
 
-    let combined = merge_sources(Box::pin(legacy), journal.into_source());
+    let deadline = opts.until.filter(|_| opts.follow).and_then(|until| {
+        let remaining = (until - Utc::now()).to_std().unwrap_or_default();
+        Instant::now().checked_add(remaining)
+    });
+    let combined = merge_sources(Box::pin(legacy), journal.into_source(), deadline);
     Ok(Box::pin(combined.scan(
         initial,
         move |cursor, mut entry| {
@@ -644,7 +648,11 @@ async fn combine_sources(
 }
 
 #[cfg(all(unix, feature = "local"))]
-fn merge_sources(legacy: EventSource, journal: EventSource) -> EventStream {
+fn merge_sources(
+    legacy: EventSource,
+    journal: EventSource,
+    deadline: Option<Instant>,
+) -> EventStream {
     let sources = (
         Box::pin(legacy.fuse().peekable()),
         Box::pin(journal.fuse().peekable()),
@@ -652,7 +660,7 @@ fn merge_sources(legacy: EventSource, journal: EventSource) -> EventStream {
     );
     Box::pin(stream::unfold(
         sources,
-        |(mut legacy, mut journal, mut live)| async move {
+        move |(mut legacy, mut journal, mut live)| async move {
             if !live {
                 // Keep each first-EOF marker buffered until the other backlog has
                 // drained. The follow phase reuses the same readers and offsets.
@@ -682,16 +690,23 @@ fn merge_sources(legacy: EventSource, journal: EventSource) -> EventStream {
                 live = true;
             }
 
-            loop {
-                let item = tokio::select! {
-                    Some(item) = legacy.next() => item,
-                    Some(item) = journal.next() => item,
-                    else => return None,
-                };
-                if let SourceItem::Entry(entry) = item {
-                    return Some((entry, (legacy, journal, live)));
+            let next = async {
+                loop {
+                    let item = tokio::select! {
+                        Some(item) = legacy.next() => item,
+                        Some(item) = journal.next() => item,
+                        else => return None,
+                    };
+                    if let SourceItem::Entry(entry) = item {
+                        return Some(entry);
+                    }
                 }
-            }
+            };
+            let entry = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, next).await.ok()?,
+                None => next.await,
+            }?;
+            Some((entry, (legacy, journal, live)))
         },
     ))
 }
@@ -787,6 +802,46 @@ mod tests {
         );
         event.run_id = Some(run_id);
         event
+    }
+
+    #[tokio::test]
+    async fn named_follow_drains_backlog_then_ends_at_until_with_idle_runtime_log() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend(crate::config::GlobalConfig {
+            home: Some(home.path().canonicalize().unwrap()),
+            ..Default::default()
+        });
+        let log_dir = super::super::log_dir_for_local(&local, "sbx");
+        fs::create_dir_all(&log_dir).unwrap();
+        let record = serde_json::to_string(&dns_event(1, "recorded.example")).unwrap();
+        let history = Utc::now() - chrono::TimeDelta::days(1);
+        let before_until = history.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        fs::write(
+            log_dir.join("runtime.log"),
+            format!("{before_until} {RECORD_PREFIX}{record}\n"),
+        )
+        .unwrap();
+
+        for until in [
+            Utc::now() + chrono::TimeDelta::milliseconds(50),
+            history + chrono::TimeDelta::hours(1),
+        ] {
+            let options = EventStreamOptions::new(EventStreamStart::Beginning, Some(until), true);
+            let mut events = local
+                .event_stream("sbx", None, &options, None)
+                .await
+                .unwrap();
+            let event = events.next().await.unwrap().unwrap();
+            assert_eq!(
+                event.json_details().unwrap()["destination"],
+                "recorded.example"
+            );
+            let end = tokio::time::timeout(Duration::from_secs(2), events.next())
+                .await
+                .expect("idle stream must reach EOF after until");
+            assert!(end.is_none());
+            assert!(Utc::now() >= until);
+        }
     }
 
     #[tokio::test]

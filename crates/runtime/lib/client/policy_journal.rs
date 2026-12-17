@@ -360,15 +360,19 @@ impl Writer {
     /// Append a complete record. Sync a terminating violation before the
     /// networking engine can continue into teardown.
     pub fn append(&mut self, event: &NetworkEventRecord) -> io::Result<()> {
+        self.append_entry(&Entry {
+            timestamp_ms: Utc::now().timestamp_millis(),
+            event: event.clone(),
+        })
+    }
+
+    pub(crate) fn append_entry(&mut self, entry: &Entry) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other(
                 "policy journal failed during an earlier write",
             ));
         }
-        let mut bytes = serde_json::to_vec(&Entry {
-            timestamp_ms: Utc::now().timestamp_millis(),
-            event: event.clone(),
-        })?;
+        let mut bytes = serde_json::to_vec(entry)?;
         bytes.push(b'\n');
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err(invalid("policy event record exceeds the size limit"));
@@ -379,7 +383,7 @@ impl Writer {
 
         let file = self.file.as_mut().expect("rotation opened the new segment");
         let result = file.write_all(&bytes).and_then(|()| {
-            if event.outcome == NetworkEventOutcome::BlockedAndTerminated {
+            if entry.event.outcome == NetworkEventOutcome::BlockedAndTerminated {
                 file.sync_data()
             } else {
                 Ok(())
