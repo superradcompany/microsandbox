@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{
     ConnectionLimit, DnsConfig, HttpConfig, InterfaceOverrides, NetworkConfig, PortProtocol,
-    PublishedPort, TcpAcceptQueueSize,
+    PublishedPort, TcpAcceptQueueSize, TcpConfig, UdpConfig,
 };
 use crate::dns::Nameserver;
 use crate::policy::{BuildError, NetworkPolicy};
@@ -66,6 +66,19 @@ pub struct NetworkBuilder {
 pub struct HttpBuilder {
     config: HttpConfig,
     explicit: bool,
+}
+
+/// Fluent builder for [`TcpConfig`].
+#[derive(Default)]
+pub struct TcpBuilder {
+    config: TcpConfig,
+    errors: Vec<BuildError>,
+}
+
+/// Fluent builder for [`UdpConfig`].
+#[derive(Default)]
+pub struct UdpBuilder {
+    config: UdpConfig,
 }
 
 /// Fluent builder for [`DnsConfig`].
@@ -194,6 +207,69 @@ impl HttpBuilder {
 
     /// Return the HTTP configuration.
     pub fn build(self) -> HttpConfig {
+        self.config
+    }
+}
+
+impl TcpBuilder {
+    /// Create TCP settings with defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the TCP connection cap; zero explicitly selects unlimited.
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.config.max_connections = Some(ConnectionLimit::from(max));
+        self
+    }
+
+    /// Set the active inbound TCP cap across all published ports; zero selects unlimited.
+    pub fn max_inbound_connections(mut self, max: usize) -> Self {
+        self.config.max_inbound_connections = Some(ConnectionLimit::from(max));
+        self
+    }
+
+    /// Set the accept-queue depth for published TCP port listeners. Defaults to 1024.
+    ///
+    /// Valid values are `1..=i32::MAX`; anything else records
+    /// [`BuildError::InvalidTcpAcceptQueueSize`].
+    pub fn accept_queue_size(mut self, size: u32) -> Self {
+        match TcpAcceptQueueSize::try_from(size) {
+            Ok(size) => self.config.accept_queue_size = Some(size),
+            Err(err) => self.errors.push(err.into()),
+        }
+        self
+    }
+
+    /// Enable or disable Nagle batching on guest-facing TCP relays.
+    pub fn nagle(mut self, enabled: bool) -> Self {
+        self.config.nagle = Some(enabled);
+        self
+    }
+
+    /// Consume the builder and return the TCP configuration.
+    pub fn build(mut self) -> Result<TcpConfig, BuildError> {
+        if let Some(err) = self.errors.drain(..).next() {
+            return Err(err);
+        }
+        Ok(self.config)
+    }
+}
+
+impl UdpBuilder {
+    /// Create UDP settings with defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the UDP relay session limit; zero explicitly selects unlimited.
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.config.max_connections = Some(ConnectionLimit::from(max));
+        self
+    }
+
+    /// Return the UDP configuration.
+    pub fn build(self) -> UdpConfig {
         self.config
     }
 }
@@ -419,28 +495,28 @@ impl NetworkBuilder {
         self
     }
 
-    /// Deprecated alias for [`Self::max_tcp_connections`].
-    #[deprecated(note = "use max_tcp_connections instead")]
+    /// Deprecated alias for [`Self::tcp`] with [`TcpBuilder::max_connections`].
+    #[deprecated(note = "use .tcp(|t| t.max_connections(...)) instead")]
     pub fn max_connections(self, max: usize) -> Self {
-        self.max_tcp_connections(max)
+        self.tcp(|t| t.max_connections(max))
     }
 
     /// Set the TCP connection cap; zero explicitly selects unlimited.
-    pub fn max_tcp_connections(mut self, max: usize) -> Self {
-        self.config.max_tcp_connections = Some(ConnectionLimit::from(max));
-        self
+    #[deprecated(note = "use .tcp(|t| t.max_connections(...)) instead")]
+    pub fn max_tcp_connections(self, max: usize) -> Self {
+        self.tcp(|t| t.max_connections(max))
     }
 
     /// Set the active inbound TCP cap across all published ports; zero selects unlimited.
-    pub fn max_inbound_tcp_connections(mut self, max: usize) -> Self {
-        self.config.max_inbound_tcp_connections = Some(ConnectionLimit::from(max));
-        self
+    #[deprecated(note = "use .tcp(|t| t.max_inbound_connections(...)) instead")]
+    pub fn max_inbound_tcp_connections(self, max: usize) -> Self {
+        self.tcp(|t| t.max_inbound_connections(max))
     }
 
     /// Set the UDP relay session limit; zero selects unlimited. Defaults to unlimited for single-tenant and 1024 for multi-tenant.
-    pub fn max_udp_connections(mut self, max: usize) -> Self {
-        self.config.max_udp_connections = Some(ConnectionLimit::from(max));
-        self
+    #[deprecated(note = "use .udp(|u| u.max_connections(...)) instead")]
+    pub fn max_udp_connections(self, max: usize) -> Self {
+        self.udp(|u| u.max_connections(max))
     }
 
     /// Set the accept-queue depth for published TCP port listeners. Defaults to 1024.
@@ -448,11 +524,28 @@ impl NetworkBuilder {
     /// Valid values are `1..=i32::MAX`; anything else records
     /// [`BuildError::InvalidTcpAcceptQueueSize`]. The host kernel clamps the request to its own
     /// ceiling (`net.core.somaxconn` on Linux, `kern.ipc.somaxconn` on macOS).
-    pub fn tcp_accept_queue_size(mut self, size: u32) -> Self {
-        match TcpAcceptQueueSize::try_from(size) {
-            Ok(size) => self.config.tcp_accept_queue_size = Some(size),
-            Err(err) => self.errors.push(err.into()),
-        }
+    #[deprecated(note = "use .tcp(|t| t.accept_queue_size(...)) instead")]
+    pub fn tcp_accept_queue_size(self, size: u32) -> Self {
+        self.tcp(|t| t.accept_queue_size(size))
+    }
+
+    /// Configure TCP relay and connection settings via a closure.
+    pub fn tcp(mut self, configure: impl FnOnce(TcpBuilder) -> TcpBuilder) -> Self {
+        let tcp = configure(TcpBuilder {
+            config: self.config.tcp,
+            errors: Vec::new(),
+        });
+        self.errors.extend(tcp.errors);
+        self.config.tcp = tcp.config;
+        self
+    }
+
+    /// Configure UDP relay settings via a closure.
+    pub fn udp(mut self, configure: impl FnOnce(UdpBuilder) -> UdpBuilder) -> Self {
+        let udp = configure(UdpBuilder {
+            config: self.config.udp,
+        });
+        self.config.udp = udp.build();
         self
     }
 
@@ -1163,7 +1256,7 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(
-            canonical_last.max_tcp_connections,
+            canonical_last.tcp.max_connections,
             Some(ConnectionLimit::from(64))
         );
         let legacy_last = NetworkBuilder::new()
@@ -1172,7 +1265,7 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(
-            legacy_last.max_tcp_connections,
+            legacy_last.tcp.max_connections,
             Some(ConnectionLimit::Unlimited)
         );
         let config = NetworkBuilder::new()
@@ -1180,8 +1273,8 @@ mod tests {
             .max_udp_connections(7)
             .build()
             .unwrap();
-        assert_eq!(config.max_tcp_connections, Some(ConnectionLimit::Unlimited));
-        assert_eq!(config.max_udp_connections, Some(ConnectionLimit::from(7)));
+        assert_eq!(config.tcp.max_connections, Some(ConnectionLimit::Unlimited));
+        assert_eq!(config.udp.max_connections, Some(ConnectionLimit::from(7)));
         assert!(
             NetworkBuilder::new()
                 .max_tcp_connections(1)
@@ -1194,21 +1287,21 @@ mod tests {
     #[test]
     fn tcp_accept_queue_size_is_unset_by_default_and_rejects_out_of_range_values() {
         assert_eq!(
-            NetworkBuilder::new().build().unwrap().tcp_accept_queue_size,
+            NetworkBuilder::new().build().unwrap().tcp.accept_queue_size,
             None
         );
         let config = NetworkBuilder::new()
-            .tcp_accept_queue_size(4096)
+            .tcp(|t| t.accept_queue_size(4096))
             .build()
             .unwrap();
         assert_eq!(
-            config.tcp_accept_queue_size.map(TcpAcceptQueueSize::get),
+            config.tcp.accept_queue_size.map(TcpAcceptQueueSize::get),
             Some(4096)
         );
 
         for invalid in [0, TcpAcceptQueueSize::MAX + 1] {
             let err = NetworkBuilder::new()
-                .tcp_accept_queue_size(invalid)
+                .tcp(|t| t.accept_queue_size(invalid))
                 .build()
                 .unwrap_err();
             assert!(
@@ -1219,6 +1312,45 @@ mod tests {
                 "{invalid}: {err}"
             );
         }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tcp_closure_builder_merges_with_flat_setters_and_validates() {
+        let config = NetworkBuilder::new()
+            .max_tcp_connections(64)
+            .tcp(|t| {
+                t.max_inbound_connections(16)
+                    .accept_queue_size(2048)
+                    .nagle(true)
+            })
+            .build()
+            .unwrap();
+        assert_eq!(config.tcp.max_connections, Some(ConnectionLimit::from(64)));
+        assert_eq!(
+            config.tcp.max_inbound_connections,
+            Some(ConnectionLimit::from(16))
+        );
+        assert_eq!(
+            config.tcp.accept_queue_size.map(TcpAcceptQueueSize::get),
+            Some(2048)
+        );
+        assert_eq!(config.tcp.nagle, Some(true));
+
+        let config = NetworkBuilder::new()
+            .udp(|u| u.max_connections(32))
+            .build()
+            .unwrap();
+        assert_eq!(config.udp.max_connections, Some(ConnectionLimit::from(32)));
+
+        let err = NetworkBuilder::new()
+            .tcp(|t| t.accept_queue_size(0))
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BuildError::InvalidTcpAcceptQueueSize { source } if source.value == 0
+        ));
     }
 
     /// Network builder happy path returns the config unchanged.
@@ -1235,11 +1367,11 @@ mod tests {
     fn network_builder_preserves_explicit_large_caps() {
         for limit in [10000, usize::MAX] {
             let config = NetworkBuilder::new()
-                .max_tcp_connections(limit)
+                .tcp(|t| t.max_connections(limit))
                 .build()
                 .unwrap();
             assert_eq!(
-                config.max_tcp_connections,
+                config.tcp.max_connections,
                 Some(ConnectionLimit::from(limit))
             );
         }

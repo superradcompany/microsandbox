@@ -78,11 +78,8 @@ impl RuntimeCaptureSource<'_> {
             tls,
             strict,
             secrets,
-            max_tcp_connections,
-            max_inbound_tcp_connections,
-            max_udp_connections,
-            tcp_accept_queue_size,
-            tcp_nagle: _,
+            tcp,
+            udp,
             rate_limiter,
             nat64_prefixes,
             trust_host_cas,
@@ -108,6 +105,17 @@ impl RuntimeCaptureSource<'_> {
                     }))
                 .then_some(&Value::Null)
             })
+        };
+
+        let recorded_tcp_field = |nested: &str, legacy: &str| {
+            raw.get("tcp")
+                .and_then(|tcp_raw| tcp_raw.get(nested))
+                .or_else(|| recorded_field(legacy))
+        };
+        let recorded_udp_field = |nested: &str, legacy: &str| {
+            raw.get("udp")
+                .and_then(|udp_raw| udp_raw.get(nested))
+                .or_else(|| recorded_field(legacy))
         };
 
         let dns = project_optional(
@@ -205,20 +213,21 @@ impl RuntimeCaptureSource<'_> {
             tls: Some(tls),
             secrets: Some(secrets),
             max_tcp_connections: Some(optional_scalar(
-                recorded_field("max_connections").or_else(|| raw.get("max_tcp_connections")),
-                max_tcp_connections.map(|value| value as u64),
+                recorded_tcp_field("max_connections", "max_connections")
+                    .or_else(|| raw.get("max_tcp_connections")),
+                tcp.max_connections.map(|value| value as u64),
             )),
             max_inbound_tcp_connections: Some(optional_scalar(
-                recorded_field("max_inbound_tcp_connections"),
-                max_inbound_tcp_connections.map(|value| value as u64),
+                recorded_tcp_field("max_inbound_connections", "max_inbound_tcp_connections"),
+                tcp.max_inbound_connections.map(|value| value as u64),
             )),
             max_udp_connections: Some(optional_scalar(
-                recorded_field("max_udp_connections"),
-                max_udp_connections.map(|value| value as u64),
+                recorded_udp_field("max_connections", "max_udp_connections"),
+                udp.max_connections.map(|value| value as u64),
             )),
             tcp_accept_queue_size: Some(optional_scalar(
-                recorded_field("tcp_accept_queue_size"),
-                *tcp_accept_queue_size,
+                recorded_tcp_field("accept_queue_size", "tcp_accept_queue_size"),
+                tcp.accept_queue_size,
             )),
             rate_limiter: Some(project_optional(
                 recorded_field("rate_limiter"),

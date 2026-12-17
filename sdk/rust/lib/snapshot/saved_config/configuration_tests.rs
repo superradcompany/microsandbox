@@ -10,7 +10,7 @@ use microsandbox_types::{
     DnsConfig, DnsConfigPatch, EnvVar, InterfaceOverrides, InterfaceOverridesPatch,
     NetworkSpecPatch, PortProtocol, PublishedPortSpec, SandboxResources, SandboxResourcesPatch,
     SandboxRuntimeOptionsPatch, SandboxSpec, SandboxSpecPatch, SecretSource, SecretsConfig,
-    SecretsConfigPatch, SecurityProfile, TlsConfig, TlsConfigPatch,
+    SecretsConfigPatch, SecurityProfile, TcpConfigPatch, TlsConfig, TlsConfigPatch, UdpConfigPatch,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -759,8 +759,8 @@ fn network_assembly_keeps_destination_interface_and_caps_without_claiming_full_c
     let explicit = SandboxSpecPatch::new().network(
         NetworkSpecPatch::new()
             .interface(InterfaceOverridesPatch::new().mtu(1400))
-            .max_udp_connections(0)
-            .tcp_accept_queue_size(23),
+            .udp(UdpConfigPatch::new().max_connections(0))
+            .tcp(TcpConfigPatch::new().accept_queue_size(23)),
     );
     let resources = SandboxResources::default();
     let captured = SavedBindingUses::new();
@@ -779,8 +779,8 @@ fn network_assembly_keeps_destination_interface_and_caps_without_claiming_full_c
     .unwrap();
     let native = plan.network_inputs().unwrap();
     assert_eq!(native.interface.unwrap().mtu, Some(1400));
-    assert_eq!(native.max_udp_connections, Some(0));
-    assert_eq!(native.tcp_accept_queue_size, Some(23));
+    assert_eq!(native.udp.max_connections, Some(0));
+    assert_eq!(native.tcp.accept_queue_size, Some(23));
     assert!(native.dns.is_none());
     assert!(native.tls.is_none());
     assert!(native.secrets.is_none());

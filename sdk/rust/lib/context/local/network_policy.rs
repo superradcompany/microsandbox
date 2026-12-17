@@ -11,18 +11,18 @@ use super::LocalContext;
 impl LocalContext {
     /// Resolve the effective guest-facing TCP relay settings for a sandbox launch.
     ///
-    /// Preserves the caller's `spec.network.tcp_nagle` in `network_tcp_nagle_before_host_override`
-    /// so [`SandboxConfig::clone_for_persistence`] never bakes a host override into the saved
+    /// Preserves the caller's `spec.network.tcp` in `network_tcp_before_host_override` so
+    /// [`SandboxConfig::clone_for_persistence`] never bakes a host override into the saved
     /// sandbox record. Removing `network.tcp.nagle` from host configuration therefore restores
     /// the caller's choice (or the built-in default `false`) on the next restart.
     pub(crate) fn resolve_tcp_config(&self, config: &mut SandboxConfig) {
-        let caller_tcp_nagle = config
-            .network_tcp_nagle_before_host_override
-            .unwrap_or(config.spec.network.tcp_nagle);
-        config.network_tcp_nagle_before_host_override = Some(caller_tcp_nagle);
+        let caller_tcp = config
+            .network_tcp_before_host_override
+            .unwrap_or(config.spec.network.tcp);
+        config.network_tcp_before_host_override = Some(caller_tcp);
 
         if !config.spec.network.enabled {
-            config.spec.network.tcp_nagle = None;
+            config.spec.network.tcp.nagle = None;
             return;
         }
 
@@ -31,9 +31,9 @@ impl LocalContext {
             .network
             .tcp
             .nagle
-            .or(caller_tcp_nagle)
+            .or(caller_tcp.nagle)
             .unwrap_or(false);
-        config.spec.network.tcp_nagle = enabled.then_some(true);
+        config.spec.network.tcp.nagle = enabled.then_some(true);
     }
 }
 
@@ -69,31 +69,31 @@ mod tests {
 
         // Create while host enables Nagle: launch gets Some(true), saved DB config stays default.
         enabled.resolve_tcp_config(&mut config);
-        assert_eq!(config.spec.network.tcp_nagle, Some(true));
+        assert_eq!(config.spec.network.tcp.nagle, Some(true));
         let mut saved = config.clone_for_persistence();
-        assert_eq!(saved.spec.network.tcp_nagle, None);
+        assert_eq!(saved.spec.network.tcp.nagle, None);
 
         // Removing the host setting restores the default (None) on restart.
         let unset = backend_with_nagle(None);
         unset.resolve_tcp_config(&mut saved);
-        assert_eq!(saved.spec.network.tcp_nagle, None);
+        assert_eq!(saved.spec.network.tcp.nagle, None);
 
         // Explicit host false overrides even an explicit caller choice without erasing it.
         let mut caller_pinned = SandboxConfig::default();
-        caller_pinned.spec.network.tcp_nagle = Some(true);
+        caller_pinned.spec.network.tcp.nagle = Some(true);
         let disabled = backend_with_nagle(Some(false));
         disabled.resolve_tcp_config(&mut caller_pinned);
-        assert_eq!(caller_pinned.spec.network.tcp_nagle, None);
+        assert_eq!(caller_pinned.spec.network.tcp.nagle, None);
         let mut saved_pinned = caller_pinned.clone_for_persistence();
-        assert_eq!(saved_pinned.spec.network.tcp_nagle, Some(true));
+        assert_eq!(saved_pinned.spec.network.tcp.nagle, Some(true));
 
         // Removing the host override restores the caller's saved choice.
         unset.resolve_tcp_config(&mut saved_pinned);
-        assert_eq!(saved_pinned.spec.network.tcp_nagle, Some(true));
+        assert_eq!(saved_pinned.spec.network.tcp.nagle, Some(true));
 
-        // Disabled networking never sets tcp_nagle.
+        // Disabled networking never sets tcp.nagle.
         caller_pinned.spec.network.enabled = false;
         enabled.resolve_tcp_config(&mut caller_pinned);
-        assert_eq!(caller_pinned.spec.network.tcp_nagle, None);
+        assert_eq!(caller_pinned.spec.network.tcp.nagle, None);
     }
 }

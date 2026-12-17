@@ -965,8 +965,8 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         return Err(unsupported("network.nat64_prefixes"));
     }
 
-    if config.spec.network.tcp_nagle.is_some() {
-        return Err(unsupported("network.tcp_nagle (local-only)"));
+    if config.spec.network.tcp.nagle.is_some() {
+        return Err(unsupported("network.tcp.nagle (local-only)"));
     }
 
     let http = &config.spec.network.http;
@@ -984,11 +984,11 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     if config.spec.network.outbound_proxy.is_some() {
         return Err(unsupported("network.outbound_proxy"));
     }
-    if config.spec.network.max_inbound_tcp_connections.is_some() {
+    if config.spec.network.tcp.max_inbound_connections.is_some() {
         return Err(unsupported("network.max_inbound_tcp_connections"));
     }
     // Tunes published-port listeners, which the cloud create contract does not carry.
-    if config.spec.network.tcp_accept_queue_size.is_some() {
+    if config.spec.network.tcp.accept_queue_size.is_some() {
         return Err(unsupported("network.tcp_accept_queue_size"));
     }
 
@@ -1590,8 +1590,8 @@ mod tests {
 
         for nagle in [true, false] {
             let mut config = base_cloud_config();
-            config.spec.network.tcp_nagle = Some(nagle);
-            assert_unsupported_config_field(config, "network.tcp_nagle (local-only)");
+            config.spec.network.tcp.nagle = Some(nagle);
+            assert_unsupported_config_field(config, "network.tcp.nagle (local-only)");
         }
     }
 
@@ -3033,7 +3033,7 @@ mod tests {
     #[test]
     fn cloud_create_request_rejects_tcp_accept_queue_size() {
         let mut config = base_cloud_config();
-        config.spec.network.tcp_accept_queue_size = Some(4096);
+        config.spec.network.tcp.accept_queue_size = Some(4096);
 
         assert_unsupported_config_field(config, "network.tcp_accept_queue_size");
     }

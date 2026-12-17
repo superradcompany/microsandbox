@@ -335,7 +335,7 @@ impl RestoreBuilder {
     pub fn max_tcp_connections(mut self, limit: usize) -> Self {
         self.inner = self
             .inner
-            .network(|network| network.max_tcp_connections(limit));
+            .network(|network| network.tcp(|tcp| tcp.max_connections(limit)));
         self
     }
 
@@ -345,7 +345,7 @@ impl RestoreBuilder {
     pub fn max_udp_connections(mut self, limit: usize) -> Self {
         self.inner = self
             .inner
-            .network(|network| network.max_udp_connections(limit));
+            .network(|network| network.udp(|udp| udp.max_connections(limit)));
         self
     }
 
@@ -497,19 +497,15 @@ impl RestoreNetworkBuilder {
     }
 
     /// Set the destination's concurrent TCP connection limit; zero explicitly means unlimited.
-    pub fn max_tcp_connections(self, limit: usize) -> Self {
-        Self {
-            patch: self.patch.max_tcp_connections(limit),
-            ..self
-        }
+    pub fn max_tcp_connections(mut self, limit: usize) -> Self {
+        self.patch.tcp.max_connections_mut(limit);
+        self
     }
 
     /// Set the destination's concurrent UDP session limit; zero explicitly means unlimited.
-    pub fn max_udp_connections(self, limit: usize) -> Self {
-        Self {
-            patch: self.patch.max_udp_connections(limit),
-            ..self
-        }
+    pub fn max_udp_connections(mut self, limit: usize) -> Self {
+        self.patch.udp.max_connections_mut(limit);
+        self
     }
 
     /// Enable or disable DNS rebind protection on the local destination host's resolver. With
@@ -620,7 +616,7 @@ macro_rules! resource_methods {
             #[cfg(feature = "net")]
             pub fn max_inbound_tcp_connections(mut self, value: usize) -> Self {
                 self.$($inner).+ = self.$($inner).+
-                    .network(|network| network.max_inbound_tcp_connections(value));
+                    .network(|network| network.tcp(|tcp| tcp.max_inbound_connections(value)));
                 self
             }
 
@@ -629,7 +625,7 @@ macro_rules! resource_methods {
             #[cfg(feature = "net")]
             pub fn tcp_accept_queue_size(mut self, size: u32) -> Self {
                 self.$($inner).+ = self.$($inner).+
-                    .network(|network| network.tcp_accept_queue_size(size));
+                    .network(|network| network.tcp(|tcp| tcp.accept_queue_size(size)));
                 self
             }
         }
@@ -958,8 +954,8 @@ mod tests {
             let network = config(builder).local_network_config().unwrap();
             assert!(network.enabled);
             assert_eq!(serde_json::to_value(network.policy).unwrap(), deny_all);
-            assert_eq!(network.max_tcp_connections, Some(8.into()));
-            assert_eq!(network.max_udp_connections, Some(4.into()));
+            assert_eq!(network.tcp.max_connections, Some(8.into()));
+            assert_eq!(network.udp.max_connections, Some(4.into()));
             assert!(network.interface.mac.is_none());
         }
         assert!(restore.inner.config.spec.security_profile.is_none());
@@ -967,20 +963,22 @@ mod tests {
             .name("child")
             .max_tcp_connections(0)
             .max_udp_connections(0);
-        assert_eq!(config(&unlimited).spec.network.max_tcp_connections, Some(0));
-        assert_eq!(config(&unlimited).spec.network.max_udp_connections, Some(0));
+        assert_eq!(config(&unlimited).spec.network.tcp.max_connections, Some(0));
+        assert_eq!(config(&unlimited).spec.network.udp.max_connections, Some(0));
         assert_eq!(
             config(&unlimited)
                 .local_network_config()
                 .unwrap()
-                .max_tcp_connections,
+                .tcp
+                .max_connections,
             Some(microsandbox_network::config::ConnectionLimit::Unlimited)
         );
         assert_eq!(
             config(&unlimited)
                 .local_network_config()
                 .unwrap()
-                .max_udp_connections,
+                .udp
+                .max_connections,
             Some(microsandbox_network::config::ConnectionLimit::Unlimited)
         );
         let unprotected =
@@ -1031,30 +1029,31 @@ mod tests {
     #[allow(deprecated)]
     fn destination_connection_limits_preserve_omission_and_tcp_alias() {
         let defaults = Sandbox::restore("saved");
-        assert_eq!(config(&defaults).spec.network.max_tcp_connections, None);
-        assert_eq!(config(&defaults).spec.network.max_udp_connections, None);
+        assert_eq!(config(&defaults).spec.network.tcp.max_connections, None);
+        assert_eq!(config(&defaults).spec.network.udp.max_connections, None);
         let legacy = Sandbox::restore("saved").max_connections(0);
-        assert_eq!(config(&legacy).spec.network.max_tcp_connections, Some(0));
-        assert_eq!(config(&legacy).spec.network.max_udp_connections, None);
+        assert_eq!(config(&legacy).spec.network.tcp.max_connections, Some(0));
+        assert_eq!(config(&legacy).spec.network.udp.max_connections, None);
     }
 
     #[cfg(feature = "net")]
     #[test]
     fn destination_accept_queue_size_is_omitted_unless_set_and_validated() {
         let defaults = Sandbox::restore("saved").port(8080, 80);
-        assert_eq!(config(&defaults).spec.network.tcp_accept_queue_size, None);
+        assert_eq!(config(&defaults).spec.network.tcp.accept_queue_size, None);
         let tuned = Sandbox::restore("saved")
             .port(8080, 80)
             .tcp_accept_queue_size(4096);
         assert_eq!(
-            config(&tuned).spec.network.tcp_accept_queue_size,
+            config(&tuned).spec.network.tcp.accept_queue_size,
             Some(4096)
         );
         assert_eq!(
             config(&tuned)
                 .local_network_config()
                 .unwrap()
-                .tcp_accept_queue_size
+                .tcp
+                .accept_queue_size
                 .map(microsandbox_network::config::TcpAcceptQueueSize::get),
             Some(4096)
         );
