@@ -464,6 +464,7 @@ See the [performance guide](/sandboxes/optimization) for choosing and measuring 
 |-------|---------|-------------|
 | `ca_certs` | `null` | Path to a PEM file with additional CA root certificates trusted for registry pulls |
 | `hosts` | `{}` | Per-registry settings keyed by registry hostname |
+| `mirrors` | `{}` | [Pull-through mirrors](#registries-mirrors) keyed by the registry hostname they stand in for |
 
 ### `registries.hosts`
 
@@ -512,6 +513,29 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 <Note>
   Exactly one of `store`, `password_env`, or `secret_name` must be set per entry. Setting none or more than one is an error.
 </Note>
+
+### `registries.mirrors`
+
+A map of registry hostnames to an ordered list of pull-through mirrors. Image references stay unchanged: a pull tries each mirror in order, then the registry named by the image.
+
+<CodeGroup>
+```json JSON
+{
+  "registries": {
+    "mirrors": {
+      "docker.io": ["https://harbor.example.com/dockerhub-proxy"],
+      "ghcr.io": ["http://localhost:5050"]
+    }
+  }
+}
+```
+</CodeGroup>
+
+Each mirror is `[scheme://]host[:port][/path]`. The path is prepended to the image repository, so `python` is requested from the first mirror above as `harbor.example.com/dockerhub-proxy/library/python`. Use `http://` for a plain-HTTP mirror on a trusted network only, since plain HTTP lets anyone on the path alter the image a tag resolves to; no scheme means HTTPS. A malformed entry fails pulls for its registry with a configuration error.
+
+A mirror host uses its own [`registries.hosts`](#registries-hosts) entry and the same [credential lookup](#auth-resolution-order) as any other registry. Credentials passed for a single pull apply only to the registry named by the image. `registries.ca_certs` applies to mirrors too.
+
+Docker Hub mirrors may be keyed as `docker.io`, `index.docker.io`, or `registry-1.docker.io`. A managed list replaces the user list for the same registry, including when the two use different Docker Hub names and when the managed list is empty, and leaves other registries' mirrors in place. A managed `insecure: false` on a mirror's host takes precedence over an `http://` mirror location, so that mirror is reached over HTTPS.
 
 ### Auth resolution order
 

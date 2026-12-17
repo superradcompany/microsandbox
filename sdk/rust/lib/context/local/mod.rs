@@ -232,14 +232,18 @@ impl LocalContext {
         hostname: &str,
         options: RegistryOptions,
     ) -> MicrosandboxResult<RegistryConfig> {
-        self.inner
+        let mirrors = self.inner.config.registry_mirrors(hostname)?;
+        let config = self
+            .inner
             .config
             .registry_layers(hostname)
             .options(RegistrySettingsPatch::from_options(options))
             .build()
             .into_config()
             .resolve(hostname, self.config())
-            .await
+            .await?;
+
+        Ok(config.with_mirrors(mirrors))
     }
 
     /// Clone the backend-owned config handle for APIs that need to return the

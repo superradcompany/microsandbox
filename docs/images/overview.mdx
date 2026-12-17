@@ -210,6 +210,41 @@ sb, err := m.CreateSandbox(ctx, "worker",
 ```
 </CodeGroup>
 
+### Registry mirrors
+
+<Tooltip tip="Mirror settings govern local image pulls. microsandbox cloud pulls images directly from the registry in the image reference."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+Route pulls through a pull-through cache, such as a Harbor proxy project, without rewriting image references. List the mirrors for each registry in `~/.microsandbox/config.json`:
+
+<CodeGroup>
+```json JSON
+{
+  "registries": {
+    "mirrors": {
+      "docker.io": ["https://harbor.example.com/dockerhub-proxy"]
+    }
+  }
+}
+```
+</CodeGroup>
+
+With this configuration, `python` and `docker.io/library/python` are pulled from `harbor.example.com/dockerhub-proxy/library/python`. This applies to `msb pull` and to images pulled when a sandbox is created from any SDK.
+
+<Accordion title="Fallback, credentials, and trust">
+
+- Mirrors are tried in order. If a mirror is unreachable or does not have the image, the pull continues with the next mirror and finally the registry named by the image. A failing mirror is asked once per request; only the registry named by the image is retried on temporary failures.
+- A mirror authenticates with the credentials configured for its own host, for example through `msb registry login harbor.example.com`. Credentials passed for a single pull are sent only to the registry named by the image.
+- Layers are verified against their digests wherever they come from. A tag is resolved by whichever source answers first, so a mirror decides which image a tag such as `latest` refers to. Pin a digest when that matters.
+- The image cache is keyed by the reference you asked for, so a cached image is reused whether or not a mirror is configured. An image served by a mirror that needed credentials is cached as an authenticated pull and is checked against a registry again on later pulls.
+
+</Accordion>
+
+<Warning>
+  Use `http://` mirrors only on a network you fully trust. Over plain HTTP, anyone on the network path can change which image a tag resolves to, and the layer checks then verify against the altered manifest.
+</Warning>
+
+See [`registries.mirrors`](/configuration#registries-mirrors) for the entry format.
+
 ### Image storage
 
 <Tooltip tip="Image-cache commands are local-only. On managed cloud, specify an OCI image on create and it is pulled for you."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>

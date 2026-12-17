@@ -919,7 +919,7 @@ pub use network::{HostNetworkConfig, HostNetworkConfigPatch, HostTcpConfig, Host
 pub(crate) use registry::RegistrySettingsPatch;
 pub use registry::{
     RegistriesConfig, RegistriesConfigPatch, RegistryAuthEntry, RegistryConfig,
-    RegistryCredentialStore, RegistryEntry, RegistryEntryPatch, RegistryOptions,
+    RegistryCredentialStore, RegistryEntry, RegistryEntryPatch, RegistryMirror, RegistryOptions,
     delete_registry_keyring_auth, get_registry_keyring_auth, set_registry_keyring_auth,
 };
 
@@ -1022,7 +1022,8 @@ mod tests {
                         "secret_name": null
                     },
                     "insecure": true
-                }}
+                }},
+                "mirrors": {"docker.io": ["https://mirror.example/dockerhub-proxy"]}
             },
             "ssh": {"inactivity_timeout_secs": 45},
             "metrics": {"capacity": 128},

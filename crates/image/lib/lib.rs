@@ -62,5 +62,5 @@ pub use oci_client::Reference;
 pub use platform::{Arch, Os, Platform};
 pub use progress::{PullProgress, PullProgressHandle, PullProgressSender, progress_channel};
 pub use pull::{PullOptions, PullPolicy, PullResult, RootfsMaterialization};
-pub use registry::{Registry, RegistryBuilder};
+pub use registry::{Registry, RegistryBuilder, RegistryMirror};
 pub use stitch::vmdk::write_vmdk_descriptor;
