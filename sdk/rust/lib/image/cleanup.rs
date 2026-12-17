@@ -85,7 +85,7 @@ struct CleanupOwners {
 }
 
 /// Frozen scope of an explicit removal, or all eligible entries for prune.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct CleanupScope {
     selected: Option<(String, bool)>,
     selected_manifests: HashSet<i32>,
@@ -96,6 +96,7 @@ struct CleanupScope {
 
 /// Prepared claims and journal remain owned until catalog commit and filesystem cleanup finish.
 struct PreparedCleanup {
+    scope: CleanupScope,
     cleanup: Cleanup,
     journal: Option<Journal>,
     skipped_in_use: u32,
@@ -141,9 +142,10 @@ impl Image {
     ) -> MicrosandboxResult<()> {
         Self::delete_local(
             local,
-            Some((reference.to_owned(), force)),
-            HashSet::new(),
-            false,
+            CleanupScope {
+                selected: Some((reference.to_owned(), force)),
+                ..CleanupScope::default()
+            },
         )
         .await?;
         Ok(())
@@ -187,7 +189,15 @@ impl Image {
                 "keep_references cannot be used with dangling-only pruning".into(),
             ));
         }
-        Self::delete_local(local, None, keep_refs, options.dangling_only).await
+        Self::delete_local(
+            local,
+            CleanupScope {
+                keep_refs,
+                dangling_only: options.dangling_only,
+                ..CleanupScope::default()
+            },
+        )
+        .await
     }
 
     /// Remove cached image data that is not used by any sandbox, indexed snapshot,
@@ -219,26 +229,22 @@ impl Image {
 
     async fn delete_local(
         local: &LocalContext,
-        selected: Option<(String, bool)>,
-        keep_refs: HashSet<String>,
-        dangling_only: bool,
+        mut scope: CleanupScope,
     ) -> MicrosandboxResult<ImagePruneReport> {
         crate::context::local::snapshot::publication::recover(local).await?;
         Journal::recover(local).await?;
         let pools = local.db().await?;
         // Freeze the scope of an explicit removal, not the mutable catalog contents. Every
         // batch rechecks owners inside its write transaction before removing an object.
-        let mut selected_manifests = HashSet::new();
-        let mut selected_layers = HashSet::new();
-        if let Some((name, _)) = &selected {
+        if let Some((name, _)) = &scope.selected {
             let reference = image_ref::Entity::find()
                 .filter(image_ref::Column::Reference.eq(name))
                 .one(pools.read())
                 .await?
                 .ok_or_else(|| MicrosandboxError::ImageNotFound(name.clone()))?;
 
-            selected_manifests.insert(reference.manifest_id);
-            selected_layers.extend(
+            scope.selected_manifests.insert(reference.manifest_id);
+            scope.selected_layers.extend(
                 manifest_layer::Entity::find()
                     .filter(manifest_layer::Column::ManifestId.eq(reference.manifest_id))
                     .all(pools.read())
@@ -247,23 +253,15 @@ impl Image {
                     .map(|row| row.layer_id),
             );
         }
+
         let mut total = ImagePruneReport::default();
         let mut skipped = HashSet::new();
         let mut completed_batches = 0;
         loop {
-            let result = Self::delete_local_batch(
-                local,
-                selected.clone(),
-                selected_manifests.clone(),
-                selected_layers.clone(),
-                keep_refs.clone(),
-                skipped,
-                dangling_only,
-            )
-            .await;
+            let result = Self::delete_local_batch(local, &scope, skipped).await;
             let (report, more, next_skipped) = match result {
                 Ok(batch) => batch,
-                Err(error) if selected.is_none() && completed_batches > 0 => {
+                Err(error) if scope.selected.is_none() && completed_batches > 0 => {
                     // Only completed batches are counted. A failing batch can already
                     // have committed catalog changes or unlinked some of its files.
                     return Err(MicrosandboxError::Custom(format!(
@@ -303,12 +301,8 @@ impl Image {
 
     async fn delete_local_batch(
         local: &LocalContext,
-        selected: Option<(String, bool)>,
-        selected_manifests: HashSet<i32>,
-        selected_layers: HashSet<i32>,
-        keep_refs: HashSet<String>,
+        scope: &CleanupScope,
         skipped: HashSet<PathBuf>,
-        dangling_only: bool,
     ) -> MicrosandboxResult<(ImagePruneReport, bool, HashSet<PathBuf>)> {
         let cache = GlobalCache::new_async(&local.cache_dir()).await?;
         let pools = local.db().await?;
@@ -317,26 +311,12 @@ impl Image {
             local.cache_dir(),
             cache.clone(),
             catalog,
-            selected.clone(),
-            selected_manifests.clone(),
-            selected_layers.clone(),
-            keep_refs.clone(),
+            scope.clone(),
             skipped,
-            dangling_only,
         )
         .await?;
 
-        prepared
-            .commit(
-                local,
-                cache,
-                selected,
-                selected_manifests,
-                selected_layers,
-                keep_refs,
-                dangling_only,
-            )
-            .await
+        prepared.commit(local, cache).await
     }
 }
 
@@ -699,17 +679,12 @@ impl CleanupCatalog {
 }
 
 impl PreparedCleanup {
-    #[allow(clippy::too_many_arguments)]
     async fn prepare(
         root: PathBuf,
         cache: GlobalCache,
         catalog: CleanupCatalog,
-        selected: Option<(String, bool)>,
-        selected_manifests: HashSet<i32>,
-        selected_layers: HashSet<i32>,
-        keep_refs: HashSet<String>,
+        scope: CleanupScope,
         skipped: HashSet<PathBuf>,
-        dangling_only: bool,
     ) -> MicrosandboxResult<Self> {
         tokio::task::spawn_blocking(move || {
             let mut cleanup = Cleanup {
@@ -718,9 +693,9 @@ impl PreparedCleanup {
             };
             let mut report = ImagePruneReport::default();
             let mut claimed_references = HashSet::new();
-            if !dangling_only {
+            if !scope.dangling_only {
                 for (reference, manifest) in &catalog.references {
-                    if let Some((name, _)) = &selected
+                    if let Some((name, _)) = &scope.selected
                         && &reference.reference != name
                     {
                         continue;
@@ -728,16 +703,19 @@ impl PreparedCleanup {
                     let Some(manifest) = manifest else {
                         continue;
                     };
-                    if selected.is_some() && !selected_manifests.contains(&manifest.id) {
+                    if scope.selected.is_some() && !scope.selected_manifests.contains(&manifest.id)
+                    {
                         return Err(MicrosandboxError::ImageInUse(
                             "image reference changed during removal; retry".into(),
                         ));
                     }
-                    if selected.is_none() && is_kept_reference(&keep_refs, &reference.reference) {
+                    if scope.selected.is_none()
+                        && is_kept_reference(&scope.keep_refs, &reference.reference)
+                    {
                         continue;
                     }
                     if catalog.retains(manifest) {
-                        match &selected {
+                        match &scope.selected {
                             None => continue,
                             Some((_, false)) => {
                                 return Err(MicrosandboxError::ImageInUse(
@@ -769,7 +747,7 @@ impl PreparedCleanup {
                 .collect();
             let mut claimed_manifests = HashSet::new();
             for manifest in &catalog.manifests {
-                if (selected.is_some() && !selected_manifests.contains(&manifest.id))
+                if (scope.selected.is_some() && !scope.selected_manifests.contains(&manifest.id))
                     || catalog.retains(manifest)
                     || referenced_manifests.contains(&manifest.id)
                 {
@@ -790,7 +768,7 @@ impl PreparedCleanup {
                 .map(|link| link.layer_id)
                 .collect();
             for layer in &catalog.layers {
-                if (selected.is_some() && !selected_layers.contains(&layer.id))
+                if (scope.selected.is_some() && !scope.selected_layers.contains(&layer.id))
                     || retained_layers.contains(&layer.id)
                 {
                     continue;
@@ -818,6 +796,7 @@ impl PreparedCleanup {
             }
             let journal = Journal::prepare(&root, &cleanup.files)?;
             Ok(Self {
+                scope,
                 cleanup,
                 journal,
                 skipped_in_use: report.skipped_in_use,
@@ -828,29 +807,16 @@ impl PreparedCleanup {
     }
 
     /// Recheck owners and commit only prepared entries, then finish filesystem cleanup.
-    #[allow(clippy::too_many_arguments)]
     async fn commit(
         self,
         local: &LocalContext,
         cache: GlobalCache,
-        selected: Option<(String, bool)>,
-        selected_manifests: HashSet<i32>,
-        selected_layers: HashSet<i32>,
-        keep_refs: HashSet<String>,
-        dangling_only: bool,
     ) -> MicrosandboxResult<(ImagePruneReport, bool, HashSet<PathBuf>)> {
-        let scope = CleanupScope {
-            selected,
-            selected_manifests,
-            selected_layers,
-            keep_refs,
-            dangling_only,
-        };
+        let scope = &self.scope;
         let pools = local.db().await?;
         let (report, cleanup) = pools
             .write()
             .transaction(|txn| {
-                let scope = scope.clone();
                 let cache = cache.clone();
                 let mut cleanup = self.cleanup.clone();
                 cleanup.files.clear();
@@ -864,13 +830,13 @@ impl PreparedCleanup {
                         ..Default::default()
                     };
                     cleanup
-                        .remove_references(&txn, &cache, &owners, &scope, &mut report)
+                        .remove_references(&txn, &cache, &owners, scope, &mut report)
                         .await?;
                     cleanup
-                        .remove_manifests(&txn, &cache, &owners, &scope, &mut report)
+                        .remove_manifests(&txn, &cache, &owners, scope, &mut report)
                         .await?;
                     cleanup
-                        .remove_layers(&txn, &cache, &scope, &mut report)
+                        .remove_layers(&txn, &cache, scope, &mut report)
                         .await?;
 
                     Ok::<_, MicrosandboxError>((txn, (report, cleanup)))
@@ -1454,12 +1420,8 @@ mod tests {
             local.cache_dir(),
             cache.clone(),
             catalog,
-            None,
+            CleanupScope::default(),
             HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            false,
         )
         .await
         .unwrap();
@@ -1469,19 +1431,7 @@ mod tests {
                 .unwrap();
         microsandbox_utils::process_lock::lock_exclusive(&coordinator).unwrap();
         let cleaning_local = Arc::clone(&local);
-        let cleaning = tokio::spawn(async move {
-            prepared
-                .commit(
-                    &cleaning_local,
-                    cache,
-                    None,
-                    HashSet::new(),
-                    HashSet::new(),
-                    HashSet::new(),
-                    false,
-                )
-                .await
-        });
+        let cleaning = tokio::spawn(async move { prepared.commit(&cleaning_local, cache).await });
 
         // The worker unlinks first, then waits on coordination to dispose its journal.
         let unlinked = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1560,27 +1510,12 @@ mod tests {
             local.cache_dir(),
             cache.clone(),
             catalog,
-            None,
+            CleanupScope::default(),
             HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            false,
         )
         .await
         .unwrap();
-        let (report, _, _) = prepared
-            .commit(
-                &local,
-                cache.clone(),
-                None,
-                HashSet::new(),
-                HashSet::new(),
-                HashSet::new(),
-                false,
-            )
-            .await
-            .unwrap();
+        let (report, _, _) = prepared.commit(&local, cache.clone()).await.unwrap();
 
         assert_eq!(report.image_refs_removed, 0);
         assert_eq!(report.manifests_removed, 0);
@@ -1617,12 +1552,8 @@ mod tests {
             local.cache_dir(),
             cache.clone(),
             catalog,
-            None,
+            CleanupScope::default(),
             HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            false,
         )
         .await
         .unwrap();
@@ -1995,14 +1926,13 @@ mod tests {
         let catalog = CleanupCatalog::load(pools.read()).await.unwrap();
         let prepared = PreparedCleanup::prepare(
             local.cache_dir(),
-            GlobalCache::new(&local.cache_dir()).unwrap(),
+            cache.clone(),
             catalog,
-            None,
+            CleanupScope {
+                dangling_only: true,
+                ..CleanupScope::default()
+            },
             HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            true,
         )
         .await
         .unwrap();
@@ -2022,18 +1952,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (report, _, _) = prepared
-            .commit(
-                &local,
-                GlobalCache::new(&local.cache_dir()).unwrap(),
-                None,
-                HashSet::new(),
-                HashSet::new(),
-                HashSet::new(),
-                true,
-            )
-            .await
-            .unwrap();
+        let (report, _, _) = prepared.commit(&local, cache.clone()).await.unwrap();
 
         assert_eq!(report.manifests_removed, 0);
         assert!(
