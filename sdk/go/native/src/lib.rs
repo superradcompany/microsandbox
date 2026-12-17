@@ -8916,11 +8916,16 @@ mod tests {
     }
 
     #[test]
-    fn image_prune_options_reject_unknown_fields() {
-        let parsed: super::ImagePruneOptionsRequest =
-            serde_json::from_str(r#"{"dangling_only":true}"#).unwrap();
-        assert!(parsed.dangling_only);
+    fn image_prune_options_match_go_fixture() {
+        let fixture =
+            include_str!("../../../../packages/protocol-fixtures/go-image-prune-options.json");
+        let parsed: super::ImagePruneOptionsRequest = serde_json::from_str(fixture).unwrap();
 
+        assert!(parsed.dangling_only);
+    }
+
+    #[test]
+    fn image_prune_options_reject_unknown_fields() {
         assert!(
             serde_json::from_str::<super::ImagePruneOptionsRequest>(r#"{"danglingOnly":true}"#)
                 .is_err()

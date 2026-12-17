@@ -12,18 +12,49 @@ use microsandbox_image::{
 };
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter};
 
-use super::{ImagePruneOptions, ImagePruneReport, cleanup_journal::Journal};
-use crate::context::LocalContext;
+use super::cleanup_journal::Journal;
 use crate::context::local::snapshot::cache_binding::INDEX_BINDING;
+use crate::context::{LocalContext, configured_context_async};
 use crate::db::{
     DbReadConnection,
     entity::{image_ref, layer, manifest, manifest_layer, snapshot},
 };
+use crate::error::Operation;
 use crate::{Image, MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Options for removing cached image data.
+#[derive(Debug, Clone, Default)]
+pub struct ImagePruneOptions {
+    /// Remove only manifests with no image reference and no sandbox or snapshot pin.
+    pub dangling_only: bool,
+    /// OCI references to preserve from reference removal.
+    ///
+    /// Must be empty when `dangling_only` is set; dangling-only removes no references.
+    pub keep_references: Vec<String>,
+}
+
+/// Summary of artifacts removed by an image prune operation.
+#[derive(Debug, Clone, Default)]
+pub struct ImagePruneReport {
+    /// Cached image references removed from the local image index.
+    pub image_refs_removed: u32,
+    /// OCI manifests removed from the local image index.
+    pub manifests_removed: u32,
+    /// Layer records removed from the local image index.
+    pub layers_removed: u32,
+    /// Merged fsmeta EROFS artifacts removed from disk.
+    pub fsmeta_removed: u32,
+    /// VMDK descriptor artifacts removed from disk.
+    pub vmdk_removed: u32,
+    /// Best-effort count of bytes reclaimed from deleted on-disk artifacts.
+    pub bytes_reclaimed: Option<u64>,
+    /// Independently locked image references, manifests, or layers skipped because they are busy.
+    pub skipped_in_use: u32,
+}
 
 #[derive(Clone, Default)]
 struct Cleanup {
@@ -75,6 +106,29 @@ struct PreparedCleanup {
 //--------------------------------------------------------------------------------------------------
 
 impl Image {
+    /// Remove cached image data that is not used by any sandbox or indexed snapshot.
+    ///
+    /// If a later cleanup batch fails, the error message includes removal counts from
+    /// completed batches. The failing batch may have made additional progress.
+    pub async fn prune() -> MicrosandboxResult<ImagePruneReport> {
+        Self::prune_with_options(&ImagePruneOptions::default()).await
+    }
+
+    /// Remove cached image data according to `options`.
+    ///
+    /// With `dangling_only`, manifests that no image reference points to and that are
+    /// not used by any sandbox or indexed snapshot are removed, while every referenced
+    /// image is preserved.
+    pub async fn prune_with_options(
+        options: &ImagePruneOptions,
+    ) -> MicrosandboxResult<ImagePruneReport> {
+        let backend = configured_context_async().await;
+        let local = backend
+            .as_local()
+            .ok_or_else(|| MicrosandboxError::local_only(Operation::ImagePrune))?;
+        Self::prune_local_with_options(local, options).await
+    }
+
     /// Remove an image from the database and clean up orphaned layers on disk.
     ///
     /// Referenced images require `force` to untag, while their backing remains available to
