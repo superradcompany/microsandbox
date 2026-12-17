@@ -468,6 +468,8 @@ Released SDKs and CLIs through v0.8.1 ignore both additions. Before rewriting lo
 
 `ImageConfig::parse` sorts the unordered OCI map-derived fields `exposed_ports` and `volumes` so newly written cached manifest entries are deterministic, and `image_metadata_json_equivalent` normalizes those two string arrays before comparison. New readers accept either sorted entries or pre-existing unsorted entries already on disk without clearing the cache; older readers keep order-sensitive array comparison on those two fields. Stored fields, ordered arrays (`env`, `cmd`, `entrypoint`, `layers`), and image digests are unchanged.
 
+Cancellable archive loads use a distinct name for each layer's spool and partial EROFS file. Later loads reclaim these work files only while holding the existing per-layer materializer lock. Older releases used different scratch names and could release the lock before a blocking writer completed, so recovery leaves those names alone. Published cache paths, layer identities, and archive formats stay the same.
+
 Sources: [`crates/image/MATERIALIZATION.md`](crates/image/MATERIALIZATION.md), [`crates/image/lib/config.rs`](crates/image/lib/config.rs), [`crates/image/lib/cache/store.rs`](crates/image/lib/cache/store.rs), and [`crates/image/lib/flat.rs`](crates/image/lib/flat.rs).
 
 ## 11. Host Filesystem Metadata
