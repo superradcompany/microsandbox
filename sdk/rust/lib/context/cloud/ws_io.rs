@@ -18,8 +18,10 @@ use tokio_tungstenite::tungstenite::{self, protocol::Message as WsMessage};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Remote relay peers exchange byte streams in frames of up to 32 KiB.
-const WRITE_FRAME_BYTES: usize = 32 * 1024;
+/// Remote relay peers exchange byte streams in frames of up to 64 KiB,
+/// matching `msb-api-relay`'s outbound frame size while staying well below
+/// worker `msb-relay`'s 1 MiB frame ceiling.
+const WRITE_FRAME_BYTES: usize = 64 * 1024;
 
 //--------------------------------------------------------------------------------------------------
 // Types
