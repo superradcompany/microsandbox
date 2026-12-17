@@ -580,7 +580,7 @@ Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a loc
 
 Set `Categories` to `[]EventCategory{EventCategoryNetwork}` to select network events. Specify `Since` or `FromCursor` to select a start, `Until` for an exclusive end, and `Follow` to keep reading at EOF.
 
-`Recv(ctx)` returns a `*SandboxEvent` or `nil` at end of stream. The event contains `Version`, `Sandbox`, optional `RunID`, `TimestampMs`, `Cursor`, `Category`, `Kind`, `Outcome`, and `Details`. `Details` contains `Destination`, `Direction`, `Protocol`, and fields specific to the event kind. Call `Close()` when done.
+`Recv(ctx)` returns a `*SandboxEvent` or `nil` at end of stream. The event contains `Version`, `Sandbox`, optional `RunID`, `TimestampMs`, `Cursor`, `Category`, `Kind`, `Outcome`, and `Details`. `Details` contains `Destination`, `Direction`, `Protocol`, and fields specific to the event kind. Call `Close()` when done. It wakes a blocked `Recv(ctx)`, which returns `(nil, nil)`.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">Ping()</span>
 
@@ -2599,7 +2599,7 @@ Block until the next snapshot arrives. Stopping the sandbox ends the stream: `Re
 Close()
 ```
 
-Stop the stream and release Rust-side resources
+Stop the stream and release Rust-side resources. Any blocked `Recv(ctx)` returns `(nil, nil)`.
 
 <p className="msb-label">Returns</p>
 

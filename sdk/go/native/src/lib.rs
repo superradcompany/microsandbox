@@ -70,7 +70,7 @@ use std::{
     os::raw::{c_char, c_uchar},
     path::PathBuf,
     sync::{
-        OnceLock, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -5518,34 +5518,33 @@ enum LogStreamRecord {
 }
 
 type LogStreamItem = Result<LogStreamRecord, microsandbox::MicrosandboxError>;
-type LogStreamEntry =
-    std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<LogStreamItem>>>;
 
-fn log_stream_registry() -> &'static RwLock<HashMap<Handle, LogStreamEntry>> {
-    static REG: OnceLock<RwLock<HashMap<Handle, LogStreamEntry>>> = OnceLock::new();
+struct LogStreamEntry {
+    receiver: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<LogStreamItem>>,
+    closed: CancellationToken,
+}
+
+fn log_stream_registry() -> &'static RwLock<HashMap<Handle, Arc<LogStreamEntry>>> {
+    static REG: OnceLock<RwLock<HashMap<Handle, Arc<LogStreamEntry>>>> = OnceLock::new();
     REG.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn register_log_stream(rx: tokio::sync::mpsc::Receiver<LogStreamItem>) -> Result<Handle, FfiError> {
+fn register_log_stream(entry: LogStreamEntry) -> Result<Handle, FfiError> {
     let h = NEXT_LOG_STREAM_HANDLE.fetch_add(1, Ordering::Relaxed);
     log_stream_registry()
         .write()
         .map_err(|_| FfiError::internal("log stream registry lock poisoned"))?
-        .insert(h, std::sync::Arc::new(tokio::sync::Mutex::new(rx)));
+        .insert(h, Arc::new(entry));
     Ok(h)
 }
 
-fn get_log_stream(handle: Handle) -> Result<LogStreamEntry, FfiError> {
+fn get_log_stream(handle: Handle) -> Result<Arc<LogStreamEntry>, FfiError> {
     log_stream_registry()
         .read()
         .map_err(|_| FfiError::internal("log stream registry lock poisoned"))?
         .get(&handle)
         .cloned()
         .ok_or_else(|| FfiError::invalid_handle(handle))
-}
-
-fn remove_log_stream(handle: Handle) {
-    let _ = log_stream_registry().write().map(|mut r| r.remove(&handle));
 }
 
 /// Register an asynchronous log reader behind the FFI stream handle.
@@ -5557,20 +5556,24 @@ fn start_log_stream_from_stream<T: Send + 'static>(
     wrap: fn(T) -> LogStreamRecord,
 ) -> Result<Handle, FfiError> {
     let (tx, rx) = tokio::sync::mpsc::channel::<LogStreamItem>(16);
+    let closed = CancellationToken::new();
+    let handle = register_log_stream(LogStreamEntry {
+        receiver: tokio::sync::Mutex::new(rx),
+        closed: closed.clone(),
+    })?;
+
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = tx.closed() => break,
-                item = stream.next() => {
-                    let Some(item) = item else { break };
+        closed
+            .run_until_cancelled(async move {
+                while let Some(item) = stream.next().await {
                     if tx.send(item.map(wrap)).await.is_err() {
                         break;
                     }
                 }
-            }
-        }
+            })
+            .await;
     });
-    register_log_stream(rx)
+    Ok(handle)
 }
 
 /// Start a log stream against a live sandbox handle. Returns
@@ -5651,10 +5654,12 @@ pub unsafe extern "C" fn msb_log_recv(
         let token = lookup_cancel_token(cancel_id)?;
         let entry = get_log_stream(stream_handle)?;
         let mut recv = entry
+            .receiver
             .try_lock()
             .map_err(|_| FfiError::internal("log stream mutex busy"))?;
         let json = rt().block_on(async {
             tokio::select! {
+                _ = entry.closed.cancelled() => Ok(r#"{"done":true}"#.to_string()),
                 item = recv.recv() => {
                     match item {
                         None => Ok(r#"{"done":true}"#.to_string()),
@@ -5677,8 +5682,7 @@ pub unsafe extern "C" fn msb_log_recv(
     }
 }
 
-/// Close (drop) a log stream. The background driver task exits when the
-/// channel receiver is dropped.
+/// Close a log stream, waking a pending read and stopping its driver task.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_log_close(
     stream_handle: Handle,
@@ -5686,7 +5690,13 @@ pub unsafe extern "C" fn msb_log_close(
     buf_len: usize,
 ) -> *mut c_char {
     run(buf, buf_len, || {
-        remove_log_stream(stream_handle);
+        let entry = log_stream_registry()
+            .write()
+            .map_err(|_| FfiError::internal("log stream registry lock poisoned"))?
+            .remove(&stream_handle);
+        if let Some(entry) = entry {
+            entry.closed.cancel();
+        }
         Ok(r#"{"ok":true}"#.into())
     })
 }
@@ -8038,6 +8048,68 @@ mod tests {
     use microsandbox::{MicrosandboxError, RestoreKind};
 
     use super::FfiError;
+
+    #[tokio::test]
+    async fn closing_idle_event_stream_wakes_blocked_ffi_read_and_stops_driver() {
+        use std::ffi::CStr;
+        use std::time::Duration;
+
+        use tokio::sync::mpsc;
+        use tokio::time::timeout;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        use super::{
+            LogStreamRecord, cancel_trigger, get_log_stream, msb_cancel_alloc, msb_free_string,
+            msb_log_close, msb_log_recv, start_log_stream_from_stream,
+        };
+
+        let (source, events) = mpsc::channel(1);
+        let handle = start_log_stream_from_stream(ReceiverStream::new(events), |event| {
+            LogStreamRecord::Event(Box::new(event))
+        })
+        .unwrap_or_else(|error| panic!("start event stream: {}", error.message));
+        let entry = get_log_stream(handle)
+            .unwrap_or_else(|error| panic!("look up event stream: {}", error.message));
+        let cancel_id = unsafe { msb_cancel_alloc() };
+        let mut read = tokio::task::spawn_blocking(move || {
+            let mut output = [0; 128];
+            let error =
+                unsafe { msb_log_recv(cancel_id, handle, output.as_mut_ptr(), output.len()) };
+            if !error.is_null() {
+                let error_message = unsafe { CStr::from_ptr(error) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { msb_free_string(error) };
+                panic!("recv failed: {error_message}");
+            }
+            output
+        });
+
+        let limit = Duration::from_secs(2);
+        let waiting = timeout(limit, async {
+            while entry.receiver.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let mut output = [0; 128];
+        let error = unsafe { msb_log_close(handle, output.as_mut_ptr(), output.len()) };
+        let response = timeout(limit, &mut read).await;
+        if response.is_err() {
+            cancel_trigger(cancel_id);
+            let _ = read.await;
+        }
+
+        assert!(error.is_null());
+        waiting.expect("the FFI read must be waiting before close");
+        let response = response.expect("close must wake the read").unwrap();
+        let json = CStr::from_bytes_until_nul(&response).unwrap();
+        assert_eq!(json.to_bytes(), br#"{"done":true}"#);
+        timeout(limit, source.closed())
+            .await
+            .expect("close must stop the driver even while a reader holds the entry");
+        assert!(get_log_stream(handle).is_err());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

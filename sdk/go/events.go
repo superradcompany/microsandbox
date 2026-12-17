@@ -144,7 +144,7 @@ func (h *EventStreamHandle) Recv(ctx context.Context) (*SandboxEvent, error) {
 	return &event, nil
 }
 
-// Close stops the stream and releases its resources.
+// Close stops the stream and releases its resources. A blocked Recv returns nil, nil.
 func (h *EventStreamHandle) Close() error {
 	return wrapFFI(h.inner.Close())
 }

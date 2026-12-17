@@ -4407,8 +4407,7 @@ func (h *LogStreamHandle) receive(ctx context.Context, entry any) (bool, error) 
 	return true, nil
 }
 
-// Close drops the stream handle. The background Rust task stops when the
-// channel is closed.
+// Close drops the stream handle, waking a pending read and stopping the driver.
 func (h *LogStreamHandle) Close() error {
 	if err := h.lib().ensureLoaded(); err != nil {
 		return err

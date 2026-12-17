@@ -610,8 +610,7 @@ char *msb_sandbox_event_stream(uint64_t cancel_id,
 char *msb_log_recv(uint64_t cancel_id, Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
 /**
- * Close (drop) a log stream. The background driver task exits when the
- * channel receiver is dropped.
+ * Close a log stream, waking a pending read and stopping its driver task.
  */
 char *msb_log_close(Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
