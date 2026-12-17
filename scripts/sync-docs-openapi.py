@@ -20,9 +20,11 @@ import json
 import re
 import sys
 import urllib.request
+from http import HTTPStatus
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+HTTP_STATUS_PHRASES = {str(status.value): status.phrase for status in HTTPStatus}
 ENVIRONMENTS = {
     "production": {
         "source": "https://api.microsandbox.dev/docs/openapi.json",
@@ -77,6 +79,8 @@ TAG_GROUPS = {
     "registry-credentials": "Registry credentials",
     "api-keys": "Credentials",
     "personal-access-tokens": "Credentials",
+    "metrics-export": "Metrics export",
+    "webhooks": "Webhooks",
 }
 TAG_ORDER = {
     "organization": [
@@ -103,6 +107,8 @@ TAG_ORDER = {
         "Quotas",
         "Billing",
         "Audit events",
+        "Metrics export",
+        "Webhooks",
     ],
 }
 
@@ -223,7 +229,20 @@ def error_example(status: str, description: str) -> dict | None:
     never ships with a wrong example.
     """
     d = (description or "").lower()
-    if "state transition" in d:
+    if status == "409" and d.startswith("sandbox is not running, another restart or snapshot"):
+        code, msg = "sandbox_not_running", "sandbox is not running on its worker"
+    elif status == "409" and d.startswith("conflicting name, stale resources"):
+        code, msg = (
+            "invalid_state_transition",
+            "Resources changed since this editor was opened. Refresh and try again.",
+        )
+    elif status == "409" and d.startswith("another modification is in progress"):
+        code, msg = "modification_in_progress", "another change to this sandbox is in progress"
+    elif status == "409" and d == "secret modification is not supported":
+        code, msg = "modification_unsupported", "sandbox modification is not supported"
+    elif status == "409" and d == "the volume is in use by a sandbox":
+        code, msg = "invalid_request", "volume is in use by an active sandbox; stop it before deleting"
+    elif "state transition" in d:
         code, msg = "invalid_state_transition", "invalid state transition"
     elif "cannot be deleted" in d:
         code, msg = "invalid_request", "the host volume cannot be deleted"
@@ -235,6 +254,8 @@ def error_example(status: str, description: str) -> dict | None:
         code, msg = "org_not_found", "org not found"
     elif status == "409":
         sys.exit(f"error: unrecognized 409 description {description!r}; add an example rule")
+    elif status == "404" and d == "volume not found":
+        code, msg = "volume_not_found", "volume not found"
     elif status == "404":
         code, msg = "sandbox_not_found", "resource not found"
     elif status == "400":
@@ -296,6 +317,9 @@ SUMMARY_OVERRIDES = {
 # Stable resource-qualified IDs for handlers whose Rust names are shared.
 # The personal-token routes use the same IDs after removing their org prefix.
 OPERATION_ID_OVERRIDES = {
+    ("GET", "/v1/metrics-export"): "get_metrics_export",
+    ("PUT", "/v1/metrics-export"): "upsert_metrics_export",
+    ("DELETE", "/v1/metrics-export"): "delete_metrics_export",
     ("GET", "/v1/sandboxes/by-name/{name}"): "get_sandbox_by_name",
     ("DELETE", "/v1/sandboxes/by-name/{name}"): "delete_sandbox_by_name",
     ("GET", "/v1/snapshots/by-name/{name}"): "get_snapshot_by_name",
@@ -400,6 +424,11 @@ def curate(spec: dict, *, server_url: str, audience_name: str) -> dict:
                 ok = op["responses"]["200"]["content"]["application/json"]
                 ok["schema"] = {"$ref": f"#/components/schemas/{RESPONSE_OVERRIDES[key]}"}
             for status, resp in op["responses"].items():
+                if "$ref" in resp:
+                    continue
+                # OpenAPI requires a description even for an empty response.
+                if status in HTTP_STATUS_PHRASES:
+                    resp.setdefault("description", HTTP_STATUS_PHRASES[status])
                 if (
                     audience_name == "organization"
                     and not status.startswith("2")

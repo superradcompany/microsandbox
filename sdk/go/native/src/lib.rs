@@ -2,9 +2,11 @@
 //!
 //! # Calling convention
 //!
-//! Every exported `msb_*` function takes a caller-provided output buffer
+//! Most exported `msb_*` functions take a caller-provided output buffer
 //! (`*mut u8`, `size_t`) into which a null-terminated UTF-8 JSON document is
-//! written on success. The return value is:
+//! written on success. Owned-response entry points such as `msb_fs_list_owned`
+//! instead write an exact-size Rust-owned allocation through output slots; Go
+//! copies it and releases it with `msb_agent_free_bytes`. The return value is:
 //!
 //!   - `NULL` on success.
 //!   - A heap-allocated, null-terminated C string containing a JSON-encoded
@@ -30,23 +32,30 @@
 //! goroutines are safe.
 
 // Every `pub unsafe extern "C"` boundary function carries the same implicit
-// contract (caller-provided buffer, valid C strings, owned handles) covered
-// once in the module-level docs above; per-function `# Safety` blocks would
-// be repetitive without adding signal.
+// contract (caller-provided buffer or owned output slots, valid C strings,
+// owned handles) covered once in the module-level docs above; per-function
+// `# Safety` blocks would be repetitive without adding signal.
 #![allow(clippy::missing_safety_doc)]
 
+mod capabilities;
 mod context;
 mod creation_progress;
 mod exec_adapter;
+mod exec_options;
 mod execution_result;
 mod ffi_error;
+mod fs_metadata;
 mod jobs;
+mod owned_response;
 mod persistent_resource;
 mod provider;
 mod resize;
 mod resize_operations;
 mod resource;
 mod restore;
+mod rlimit;
+#[cfg(feature = "local")]
+mod secret_store;
 mod service;
 mod setup;
 mod snapshot_objects;
@@ -75,8 +84,8 @@ use microsandbox::{
     SnapshotReference, UnsupportedReason, UpperVerifyStatus, configured_context,
     logs::{LogOptions, LogSource},
     sandbox::{
-        DeploymentProfile, FsEntryKind, PullPolicy, SecurityProfile,
-        exec::{ExecControl, ExecEvent, ExecHandle, ExecSink},
+        DeploymentProfile, PullPolicy, SecurityProfile,
+        exec::{ExecControl, ExecEvent, ExecHandle, ExecSink, Rlimit},
         fs::{FsReadStream, FsWriteSink},
         ssh::{SftpClient, SshClient, SshServer, SshStdioStream},
     },
@@ -89,6 +98,12 @@ use tokio::runtime::Runtime;
 use tokio_stream::StreamExt as _;
 use tokio_util::sync::CancellationToken;
 
+use crate::{
+    exec_options::{ExecOpts, configure_exec_options, decode_exec_stdin},
+    fs_metadata::{fs_entry_json, fs_metadata_json},
+    rlimit::decode_go_rlimits,
+};
+
 // ---------------------------------------------------------------------------
 // Runtime singleton
 // ---------------------------------------------------------------------------
@@ -96,10 +111,25 @@ use tokio_util::sync::CancellationToken;
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("failed to build tokio runtime")
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.enable_all();
+        // A cdylib loaded into a Go program inherits Go's SIGPIPE
+        // disposition; a vectored write on a Rust worker (e.g. from
+        // third-party TCP/TLS clients) would otherwise kill the host
+        // process. Block SIGPIPE on the runtime's threads so closed-peer
+        // writes surface as EPIPE. Child spawns unblock SIGPIPE in pre_exec.
+        #[cfg(unix)]
+        {
+            builder.on_thread_start(|| unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut set) == 0 && libc::sigaddset(&mut set, libc::SIGPIPE) == 0
+                {
+                    let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                    debug_assert_eq!(rc, 0);
+                }
+            });
+        }
+        builder.build().expect("failed to build tokio runtime")
     })
 }
 
@@ -598,20 +628,23 @@ fn write_agent_bytes(
 /// Copy `json` (plus a trailing NUL) into the caller-provided buffer.
 /// Returns an `FfiError` if the buffer is too small so the caller can grow.
 fn write_output(buf: *mut c_uchar, buf_len: usize, json: &str) -> Result<(), FfiError> {
+    check_output_capacity(buf_len, json)?;
     let bytes = json.as_bytes();
-    if bytes.len() + 1 > buf_len {
-        return Err(FfiError::new(
-            error_kind::BUFFER_TOO_SMALL,
-            format!(
-                "output buffer too small: need {}, have {buf_len}",
-                bytes.len() + 1
-            ),
-        ));
-    }
     // SAFETY: caller promises `buf` points to `buf_len` writable bytes.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
         *buf.add(bytes.len()) = 0;
+    }
+    Ok(())
+}
+
+fn check_output_capacity(buf_len: usize, json: &str) -> Result<(), FfiError> {
+    let needed = json.len() + 1;
+    if needed > buf_len {
+        return Err(FfiError::new(
+            error_kind::BUFFER_TOO_SMALL,
+            format!("output buffer too small: need {needed}, have {buf_len}"),
+        ));
     }
     Ok(())
 }
@@ -1102,6 +1135,13 @@ struct SandboxCreateOpts {
     max_duration_secs: Option<u64>,
     /// Idle timeout in seconds (0 = unlimited).
     idle_timeout_secs: Option<u64>,
+    /// Per-sandbox metrics sampling interval in milliseconds; zero disables.
+    metrics_sample_interval_ms: Option<u64>,
+    /// Force-disable per-sandbox metrics sampling.
+    disable_metrics_sample: Option<bool>,
+    /// Sandbox-wide resource limits applied during agentd PID 1 startup.
+    #[serde(default)]
+    rlimits: Vec<crate::rlimit::GoRlimit>,
     /// Registry credentials for pulling private images.
     registry_auth: Option<RegistryAuthOpts>,
     /// Pull without credentials, skipping the OS keyring, the registry config
@@ -1116,6 +1156,9 @@ struct SandboxCreateOpts {
     #[serde(default)]
     registry_ca_certs: Vec<String>,
     network: Option<NetworkOpts>,
+    /// Hosts that may receive unchanged placeholders by default.
+    #[serde(default)]
+    allow_secret_placeholders_for: Vec<String>,
     /// Proxy that all outbound sandbox connections are dialed through.
     proxy: Option<OutboundProxyOpts>,
     /// Top-level ports shorthand: {host_port: guest_port} (TCP).
@@ -2456,8 +2499,9 @@ pub unsafe extern "C" fn msb_sandbox_create(
     run_c(cancel_id, buf, buf_len, || {
         let name = unsafe { cstr(name) }?;
         let opts_raw = unsafe { cstr(opts_json) }?;
-        let opts: SandboxCreateOpts = serde_json::from_str(&opts_raw)
+        let mut opts: SandboxCreateOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid opts JSON: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
 
         let context = match opts.context_handle {
             Some(handle) => context::get(handle)?,
@@ -2606,6 +2650,13 @@ pub unsafe extern "C" fn msb_sandbox_create(
             {
                 builder = builder.idle_timeout(std::time::Duration::from_secs(secs));
             }
+            if let Some(ms) = opts.metrics_sample_interval_ms {
+                builder = builder.metrics_sample_interval(std::time::Duration::from_millis(ms));
+            }
+            if opts.disable_metrics_sample.unwrap_or(false) {
+                builder = builder.disable_metrics_sample();
+            }
+            builder = builder.rlimits(rlimits);
             // `registry` overwrites insecure and ca_certs wholesale, so all
             // three overrides have to be applied in one call.
             let registry_auth =
@@ -2626,12 +2677,10 @@ pub unsafe extern "C" fn msb_sandbox_create(
                     r
                 });
             }
-            for (k, v) in opts.env.unwrap_or_default() {
-                builder = builder.env(k, v);
+            if let Some(env) = opts.env {
+                builder = builder.envs(env);
             }
-            for (k, v) in opts.labels {
-                builder = builder.label(k, v);
-            }
+            builder = builder.labels(opts.labels);
             // Top-level ports.
             for (host, guest) in &opts.ports {
                 builder = builder.port(*host, *guest);
@@ -2662,6 +2711,10 @@ pub unsafe extern "C" fn msb_sandbox_create(
                 builder = apply_outbound_proxy(builder, proxy)?;
             }
             // Secrets.
+            if !opts.allow_secret_placeholders_for.is_empty() {
+                builder =
+                    builder.secrets(|s| s.passthrough_hosts(opts.allow_secret_placeholders_for));
+            }
             for s in &opts.secrets {
                 builder = apply_secret(builder, s)?;
             }
@@ -2782,18 +2835,6 @@ struct SandboxModifyOpts {
 /// `mounts_remove`. Older libraries lack the symbol and would ignore the fields.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_sandbox_modify_mounts_supported() -> bool {
-    true
-}
-
-/// Capability marker for published-port modification in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_port_modification() -> bool {
-    true
-}
-
-/// Capability marker for secret policy modification in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_secret_policy_modification() -> bool {
     true
 }
 
@@ -4806,18 +4847,6 @@ pub unsafe extern "C" fn msb_sftp_close(
 // Output: {"stdout":"...","stderr":"...","exit_code":<int|null>}
 // ---------------------------------------------------------------------------
 
-#[derive(serde::Deserialize)]
-struct ExecOpts {
-    args: Option<Vec<String>>,
-    cwd: Option<String>,
-    timeout_secs: Option<u64>,
-    stdin_pipe: Option<bool>,
-    tty: Option<bool>,
-    user: Option<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_sandbox_exec(
     cancel_id: u64,
@@ -4831,30 +4860,14 @@ pub unsafe extern "C" fn msb_sandbox_exec(
         let sb = get(handle)?;
         let cmd = unsafe { cstr(cmd) }?;
         let opts_raw = unsafe { cstr(exec_opts_json) }?;
-        let opts: ExecOpts = serde_json::from_str(&opts_raw)
+        let mut opts: ExecOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid exec opts: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+        let stdin_bytes = decode_exec_stdin(&opts)?;
         Ok(Box::pin(async move {
             let output = sb
-                .exec_with(&cmd, |mut b| {
-                    if let Some(args) = opts.args {
-                        b = b.args(args);
-                    }
-                    if let Some(cwd) = opts.cwd {
-                        b = b.cwd(cwd);
-                    }
-                    if let Some(tty) = opts.tty {
-                        b = b.tty(tty);
-                    }
-                    if let Some(secs) = opts.timeout_secs {
-                        b = b.timeout(Duration::from_secs(secs));
-                    }
-                    if let Some(u) = opts.user {
-                        b = b.user(u);
-                    }
-                    for (k, v) in opts.env {
-                        b = b.env(k, v);
-                    }
-                    b
+                .exec_with(&cmd, |builder| {
+                    configure_exec_options(builder, opts, stdin_bytes, rlimits)
                 })
                 .await
                 .map_err(FfiError::from)?;
@@ -4876,30 +4889,14 @@ pub unsafe extern "C" fn msb_sandbox_exec_default(
     run_c(cancel_id, buf, buf_len, || {
         let sb = get(handle)?;
         let opts_raw = unsafe { cstr(exec_opts_json) }?;
-        let opts: ExecOpts = serde_json::from_str(&opts_raw)
+        let mut opts: ExecOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid exec opts: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+        let stdin_bytes = decode_exec_stdin(&opts)?;
         Ok(Box::pin(async move {
             let output = sb
-                .exec_default_with(|mut b| {
-                    if let Some(args) = opts.args {
-                        b = b.args(args);
-                    }
-                    if let Some(cwd) = opts.cwd {
-                        b = b.cwd(cwd);
-                    }
-                    if let Some(tty) = opts.tty {
-                        b = b.tty(tty);
-                    }
-                    if let Some(secs) = opts.timeout_secs {
-                        b = b.timeout(Duration::from_secs(secs));
-                    }
-                    if let Some(user) = opts.user {
-                        b = b.user(user);
-                    }
-                    for (key, value) in opts.env {
-                        b = b.env(key, value);
-                    }
-                    b
+                .exec_default_with(|builder| {
+                    configure_exec_options(builder, opts, stdin_bytes, rlimits)
                 })
                 .await
                 .map_err(FfiError::from)?;
@@ -4930,6 +4927,7 @@ fn metrics_json(m: &microsandbox::sandbox::SandboxMetrics) -> serde_json::Value 
         "upper_free_bytes": m.upper_free_bytes,
         "upper_host_allocated_bytes": m.upper_host_allocated_bytes,
         "uptime_secs": m.uptime.as_secs(),
+        "timestamp_unix_ms": m.timestamp.timestamp_millis(),
     })
 }
 
@@ -5008,17 +5006,7 @@ pub unsafe extern "C" fn msb_fs_list(
         let path = unsafe { cstr(path) }?;
         Ok(Box::pin(async move {
             let entries = sb.fs().list(&path).await.map_err(FfiError::from)?;
-            let out: Vec<_> = entries
-                .iter()
-                .map(|e| {
-                    serde_json::json!({
-                        "path": e.path,
-                        "kind": kind_str(e.kind),
-                        "size": e.size,
-                        "mode": e.mode,
-                    })
-                })
-                .collect();
+            let out: Vec<_> = entries.iter().map(fs_entry_json).collect();
             Ok(serde_json::to_string(&out).unwrap_or_else(|_| "[]".into()))
         }))
     })
@@ -5037,14 +5025,7 @@ pub unsafe extern "C" fn msb_fs_stat(
         let path = unsafe { cstr(path) }?;
         Ok(Box::pin(async move {
             let m = sb.fs().stat(&path).await.map_err(FfiError::from)?;
-            Ok(serde_json::json!({
-                "kind": kind_str(m.kind),
-                "size": m.size,
-                "mode": m.mode,
-                "readonly": m.readonly,
-                "modified_unix": m.modified.map(|t| t.timestamp()),
-            })
-            .to_string())
+            Ok(fs_metadata_json(&m).to_string())
         }))
     })
 }
@@ -5666,34 +5647,15 @@ pub unsafe extern "C" fn msb_sandbox_exec_stream(
         let sb = get(handle)?;
         let cmd = unsafe { cstr(cmd) }?;
         let opts_raw = unsafe { cstr(exec_opts_json) }?;
-        let opts: ExecOpts = serde_json::from_str(&opts_raw)
+        let mut opts: ExecOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid exec opts: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+        let stdin_bytes = decode_exec_stdin(&opts)?;
         Ok(Box::pin(async move {
             let stdin_pipe = opts.stdin_pipe.unwrap_or(false);
             let exec_handle = sb
-                .exec_stream_with(&cmd, |mut b| {
-                    if let Some(args) = opts.args {
-                        b = b.args(args);
-                    }
-                    if stdin_pipe {
-                        b = b.stdin_pipe();
-                    }
-                    if let Some(tty) = opts.tty {
-                        b = b.tty(tty);
-                    }
-                    if let Some(cwd) = opts.cwd {
-                        b = b.cwd(cwd);
-                    }
-                    if let Some(secs) = opts.timeout_secs {
-                        b = b.timeout(Duration::from_secs(secs));
-                    }
-                    if let Some(u) = opts.user {
-                        b = b.user(u);
-                    }
-                    for (k, v) in opts.env {
-                        b = b.env(k, v);
-                    }
-                    b
+                .exec_stream_with(&cmd, |builder| {
+                    configure_exec_options(builder, opts, stdin_bytes, rlimits)
                 })
                 .await
                 .map_err(FfiError::from)?;
@@ -5722,34 +5684,15 @@ pub unsafe extern "C" fn msb_sandbox_exec_default_stream(
     run_c(cancel_id, buf, buf_len, || {
         let sb = get(handle)?;
         let opts_raw = unsafe { cstr(exec_opts_json) }?;
-        let opts: ExecOpts = serde_json::from_str(&opts_raw)
+        let mut opts: ExecOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid exec opts: {e}")))?;
+        let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
+        let stdin_bytes = decode_exec_stdin(&opts)?;
         Ok(Box::pin(async move {
             let stdin_pipe = opts.stdin_pipe.unwrap_or(false);
             let exec_handle = sb
-                .exec_default_stream_with(|mut b| {
-                    if let Some(args) = opts.args {
-                        b = b.args(args);
-                    }
-                    if stdin_pipe {
-                        b = b.stdin_pipe();
-                    }
-                    if let Some(tty) = opts.tty {
-                        b = b.tty(tty);
-                    }
-                    if let Some(cwd) = opts.cwd {
-                        b = b.cwd(cwd);
-                    }
-                    if let Some(secs) = opts.timeout_secs {
-                        b = b.timeout(Duration::from_secs(secs));
-                    }
-                    if let Some(user) = opts.user {
-                        b = b.user(user);
-                    }
-                    for (key, value) in opts.env {
-                        b = b.env(key, value);
-                    }
-                    b
+                .exec_default_stream_with(|builder| {
+                    configure_exec_options(builder, opts, stdin_bytes, rlimits)
                 })
                 .await
                 .map_err(FfiError::from)?;
@@ -6462,6 +6405,13 @@ pub unsafe extern "C" fn msb_image_remove(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImagePruneOptionsRequest {
+    #[serde(default)]
+    dangling_only: bool,
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_image_prune(
     cancel_id: u64,
@@ -6485,6 +6435,59 @@ pub unsafe extern "C" fn msb_image_prune(
                     FfiError::invalid_argument("image ops require a local backend")
                 })?;
                 let report = microsandbox::image::Image::prune_local(local)
+                    .await
+                    .map_err(FfiError::from)?;
+                Ok(serde_json::json!({
+                    "image_refs_removed": report.image_refs_removed,
+                    "manifests_removed": report.manifests_removed,
+                    "layers_removed": report.layers_removed,
+                    "fsmeta_removed": report.fsmeta_removed,
+                    "vmdk_removed": report.vmdk_removed,
+                    "skipped_in_use": report.skipped_in_use,
+                    "bytes_reclaimed": report.bytes_reclaimed,
+                })
+                .to_string())
+            }))
+        })
+    }
+}
+
+/// Prune cached image data with explicit options. `options_json` selects the
+/// prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
+/// manifests and never removes an image reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_image_prune_with_options(
+    cancel_id: u64,
+    options_json: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImagePrune,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            let raw_options = unsafe { cstr(options_json) }?;
+            let request: ImagePruneOptionsRequest =
+                serde_json::from_str(&raw_options).map_err(|error| {
+                    FfiError::invalid_argument(format!("invalid image prune options: {error}"))
+                })?;
+            let options = microsandbox::image::ImagePruneOptions {
+                dangling_only: request.dangling_only,
+                keep_references: Vec::new(),
+            };
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                let report = microsandbox::image::Image::prune_local_with_options(local, &options)
                     .await
                     .map_err(FfiError::from)?;
                 Ok(serde_json::json!({
@@ -7164,10 +7167,6 @@ pub unsafe extern "C" fn msb_snapshot_import_with_base(
         }))
     })
 }
-
-/// Advertise enforcement of the snapshot import byte limit.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_snapshot_import_budget() {}
 
 /// Import an archive with group selection without changing the existing import ABI.
 #[unsafe(no_mangle)]
@@ -7853,6 +7852,7 @@ pub unsafe extern "C" fn msb_agent_free_bytes(ptr: *mut c_uchar, len: usize) {
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct AttachOpts {
     #[serde(default)]
     args: Vec<String>,
@@ -7861,6 +7861,8 @@ struct AttachOpts {
     #[serde(default)]
     env: HashMap<String, String>,
     detach_keys: Option<String>,
+    #[serde(default)]
+    rlimits: Vec<crate::rlimit::GoRlimit>,
 }
 
 /// Attach to a sandbox with an interactive PTY session.
@@ -7885,19 +7887,23 @@ pub unsafe extern "C" fn msb_sandbox_attach(
             serde_json::from_str(&s)
                 .map_err(|e| FfiError::invalid_argument(format!("attach opts: {e}")))?
         };
+        let rlimits = opts
+            .rlimits
+            .into_iter()
+            .map(Rlimit::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         let exit_code = rt().block_on(async {
             tokio::select! {
                 r = sb.attach_with(&cmd_str, |mut b| {
                     b = b.args(opts.args);
+                    b = b.rlimits(rlimits);
                     if let Some(cwd) = opts.cwd {
                         b = b.cwd(cwd);
                     }
                     if let Some(user) = opts.user {
                         b = b.user(user);
                     }
-                    for (k, v) in opts.env {
-                        b = b.env(k, v);
-                    }
+                    b = b.envs(opts.env);
                     if let Some(keys) = opts.detach_keys {
                         b = b.detach_keys(keys);
                     }
@@ -7935,19 +7941,23 @@ pub unsafe extern "C" fn msb_sandbox_attach_default(
             serde_json::from_str(&value)
                 .map_err(|e| FfiError::invalid_argument(format!("attach opts: {e}")))?
         };
+        let rlimits = opts
+            .rlimits
+            .into_iter()
+            .map(Rlimit::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         let exit_code = rt().block_on(async {
             tokio::select! {
                 result = sb.attach_default_with(|mut builder| {
                     builder = builder.args(opts.args);
+                    builder = builder.rlimits(rlimits);
                     if let Some(cwd) = opts.cwd {
                         builder = builder.cwd(cwd);
                     }
                     if let Some(user) = opts.user {
                         builder = builder.user(user);
                     }
-                    for (key, value) in opts.env {
-                        builder = builder.env(key, value);
-                    }
+                    builder = builder.envs(opts.env);
                     if let Some(keys) = opts.detach_keys {
                         builder = builder.detach_keys(keys);
                     }
@@ -7997,15 +8007,6 @@ pub unsafe extern "C" fn msb_sandbox_attach_shell(
 // Private helpers
 // ---------------------------------------------------------------------------
 
-fn kind_str(kind: FsEntryKind) -> &'static str {
-    match kind {
-        FsEntryKind::File => "file",
-        FsEntryKind::Directory => "directory",
-        FsEntryKind::Symlink => "symlink",
-        FsEntryKind::Other => "other",
-    }
-}
-
 fn agent_error(err: microsandbox::AgentClientError) -> FfiError {
     FfiError::from(MicrosandboxError::AgentClient(err))
 }
@@ -8019,6 +8020,56 @@ mod tests {
     use microsandbox::{MicrosandboxError, RestoreKind};
 
     use super::FfiError;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_write_to_closed_socket_survives_sigpipe() {
+        // Rust executables already ignore SIGPIPE, so an EPIPE write alone
+        // proves nothing about the on_thread_start hook. Assert both that
+        // the runtime's workers block SIGPIPE (the contract a Go host needs)
+        // and that the failing write surfaces as EPIPE. Without the hook the
+        // Go host would die with exit status 141 instead.
+        let blocked = super::rt()
+            .spawn(async {
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    assert_eq!(libc::sigemptyset(&mut set), 0);
+                    assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut set), 0);
+                    libc::sigismember(&set, libc::SIGPIPE) == 1
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            blocked,
+            "runtime workers must block SIGPIPE for the Go host's disposition"
+        );
+
+        let (written, error) = super::rt()
+            .spawn(async {
+                unsafe {
+                    let mut fds = [0i32; 2];
+                    assert_eq!(
+                        libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()),
+                        0
+                    );
+                    assert_eq!(libc::close(fds[1]), 0);
+                    let payload = b"x";
+                    let iov = libc::iovec {
+                        iov_base: payload.as_ptr() as *mut std::ffi::c_void,
+                        iov_len: payload.len(),
+                    };
+                    let written = libc::writev(fds[0], &iov, 1);
+                    let error = std::io::Error::last_os_error();
+                    assert_eq!(libc::close(fds[0]), 0);
+                    (written, error)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(written, -1);
+        assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
+    }
 
     #[cfg(all(windows, feature = "local"))]
     #[test]
@@ -8542,13 +8593,6 @@ mod tests {
     }
 
     #[test]
-    fn exec_opts_parses_tty() {
-        let opts: ExecOpts = serde_json::from_str(r#"{"tty":true}"#).unwrap();
-
-        assert_eq!(opts.tty, Some(true));
-    }
-
-    #[test]
     fn sandbox_create_opts_distinguishes_absent_oci_upper_size() {
         let opts: SandboxCreateOpts = serde_json::from_str(r#"{"image":"python:3.12"}"#).unwrap();
 
@@ -8798,5 +8842,97 @@ mod tests {
         // Debug output of the patch must redact the raw secret material.
         let debug = format!("{:?}", opts.patch);
         assert!(!debug.contains("sk_test_123"), "debug output leaks value");
+    }
+
+    #[test]
+    fn metrics_json_includes_timestamp() {
+        let sample = microsandbox::sandbox::SandboxMetrics {
+            cpu_percent: 0.0,
+            vcpu_time_ns: 0,
+            memory_bytes: 0,
+            memory_available_bytes: None,
+            memory_host_resident_bytes: None,
+            memory_limit_bytes: 0,
+            disk_read_bytes: 0,
+            disk_write_bytes: 0,
+            net_rx_bytes: 0,
+            net_tx_bytes: 0,
+            upper_used_bytes: None,
+            upper_free_bytes: None,
+            upper_host_allocated_bytes: None,
+            uptime: std::time::Duration::ZERO,
+            timestamp: chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap(),
+        };
+
+        let json = metrics_json(&sample);
+        assert_eq!(json["timestamp_unix_ms"], 1_700_000_000_123i64);
+    }
+
+    #[test]
+    fn sandbox_create_opts_parses_metrics_sampling() {
+        let opts: SandboxCreateOpts = serde_json::from_str(
+            r#"{"metrics_sample_interval_ms":2000,"disable_metrics_sample":true}"#,
+        )
+        .expect("decode create opts");
+        assert_eq!(opts.metrics_sample_interval_ms, Some(2000));
+        assert_eq!(opts.disable_metrics_sample, Some(true));
+    }
+
+    #[test]
+    fn attach_opts_decodes_lowercase_rlimits() {
+        let opts: AttachOpts =
+            serde_json::from_str(r#"{"rlimits":[{"resource":"nofile","soft":64,"hard":128}]}"#)
+                .expect("decode attach opts");
+        assert_eq!(opts.rlimits.len(), 1);
+        assert_eq!(opts.rlimits[0].resource, "nofile");
+        assert_eq!(opts.rlimits[0].soft, 64);
+    }
+
+    #[test]
+    fn attach_opts_rejects_unknown_fields() {
+        assert!(serde_json::from_str::<AttachOpts>(r#"{"unknown_option":true}"#).is_err());
+    }
+
+    #[test]
+    fn sandbox_create_opts_decodes_lowercase_rlimits() {
+        let mut opts: SandboxCreateOpts = serde_json::from_str(
+            r#"{"image":"alpine","rlimits":[{"resource":"nofile","soft":4096,"hard":4096}]}"#,
+        )
+        .expect("decode create opts");
+        assert_eq!(opts.rlimits.len(), 1);
+        assert_eq!(opts.rlimits[0].resource, "nofile");
+        let limits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].soft, 4096);
+    }
+
+    #[test]
+    fn sandbox_create_opts_rejects_unknown_rlimit_resource() {
+        let opts: SandboxCreateOpts =
+            serde_json::from_str(r#"{"rlimits":[{"resource":"bogus","soft":1,"hard":2}]}"#)
+                .expect("decode create opts");
+        assert!(decode_go_rlimits(opts.rlimits).is_err());
+    }
+
+    #[test]
+    fn image_prune_options_match_go_fixture() {
+        let fixture =
+            include_str!("../../../../packages/protocol-fixtures/go-image-prune-options.json");
+        let parsed: super::ImagePruneOptionsRequest = serde_json::from_str(fixture).unwrap();
+
+        assert!(parsed.dangling_only);
+    }
+
+    #[test]
+    fn image_prune_options_reject_unknown_fields() {
+        assert!(
+            serde_json::from_str::<super::ImagePruneOptionsRequest>(r#"{"danglingOnly":true}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<super::ImagePruneOptionsRequest>(r#"{"keep_references":[]}"#)
+                .is_err()
+        );
     }
 }

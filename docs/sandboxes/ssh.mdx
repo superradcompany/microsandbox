@@ -9,16 +9,27 @@ SSH gives a sandbox a familiar interface without putting an SSH daemon inside th
 
 Use it when you want existing SSH tools to work with a sandbox, or when you want SDK code to use SSH semantics while still going through microsandbox.
 
-There are two ways to connect:
+Use a [native session](#native-sessions) from the CLI or SDK, connect to a [cloud sandbox](#hosted-ssh) with OpenSSH, or [serve a local sandbox](#external-clients) for an external client.
 
-- **Native sessions** use the built-in microsandbox SSH client. No host `ssh` binary, TCP listener, or authorized key is required, which makes it the quickest path for a shell from `msb` or SSH semantics from the SDK.
-- **External clients** serve the sandbox as an SSH server so standard tools such as `ssh`, `sftp`, and `ProxyCommand` can connect.
+## Hosted SSH
 
-SSH sessions disconnect after 10 minutes without traffic by default. [Change or disable the inactivity timeout](#inactivity-timeout).
+Managed Cloud provides an SSH gateway at `msb.run`. To connect with OpenSSH:
+
+1. Start the sandbox in the dashboard.
+2. Open its **SSH Keys** tab and add your public key, such as the contents of `~/.ssh/id_ed25519.pub`. Keep the private key on your machine.
+3. Copy the SSH command from the sandbox's details and run it. Use the sandbox slug shown in the command.
+
+```bash
+ssh -i ~/.ssh/id_ed25519 devbox@msb.run
+```
+
+Replace `devbox` with your sandbox slug. The session uses the image's configured user by default. To select a user, append it to the slug, for example `devbox+app@msb.run`.
+
+Use a sandbox key for access to just that sandbox. Admins and owners can add keys for the whole organization in [SSH Keys](https://dashboard.microsandbox.dev/ssh-keys). Remove a key from the place it was added to revoke future sign-ins with it.
 
 ## Native sessions
 
-Native sessions keep the SSH protocol boundary but do not expose a listener.
+Native sessions use the built-in microsandbox SSH client without a host `ssh` binary, TCP listener, or authorized key. [Configure the inactivity timeout](#inactivity-timeout) for shells and SDK sessions.
 
 ### CLI
 

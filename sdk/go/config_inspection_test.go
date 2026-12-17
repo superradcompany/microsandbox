@@ -67,3 +67,60 @@ func TestInspectedPoliciesUsePublicTypes(t *testing.T) {
 		t.Fatal("unset inspection settings acquired defaults")
 	}
 }
+
+func TestRlimitValuesDecodesTypedEntries(t *testing.T) {
+	spec := SandboxInspectionSpec{Rlimits: []map[string]any{
+		{"resource": "nofile", "soft": float64(64), "hard": float64(128)},
+	}}
+	got, err := spec.RlimitValues()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Resource != RlimitNofile || got[0].Soft != 64 || got[0].Hard != 128 {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestRlimitValuesRejectsUnknownResource(t *testing.T) {
+	spec := SandboxInspectionSpec{Rlimits: []map[string]any{
+		{"resource": "bogus", "soft": float64(1), "hard": float64(2)},
+	}}
+	if _, err := spec.RlimitValues(); !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestDecodeInspectedRlimitsPreservesFullUint64(t *testing.T) {
+	raw := []byte(`{"spec":{"rlimits":[{"resource":"nofile","soft":18446744073709551615,"hard":18446744073709551615}]}}`)
+	got, err := decodeInspectedRlimits(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Soft != ^uint64(0) || got[0].Hard != ^uint64(0) {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestDecodeInspectedRlimitsAcceptsLocalPascalCase(t *testing.T) {
+	raw := []byte(`{"spec":{"rlimits":[{"resource":"Nofile","soft":64,"hard":128}]}}`)
+	got, err := decodeInspectedRlimits(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Resource != RlimitNofile {
+		t.Fatalf("got %#v", got)
+	}
+}
+
+func TestRlimitValuesAcceptsPascalCaseMaps(t *testing.T) {
+	spec := SandboxInspectionSpec{Rlimits: []map[string]any{
+		{"resource": "Nofile", "soft": float64(64), "hard": float64(128)},
+	}}
+	got, err := spec.RlimitValues()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Resource != RlimitNofile {
+		t.Fatalf("got %#v", got)
+	}
+}

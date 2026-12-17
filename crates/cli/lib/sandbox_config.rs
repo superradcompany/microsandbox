@@ -1,10 +1,13 @@
 //! Strict sparse configuration loading for single-sandbox commands.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
+#[cfg(feature = "net")]
+use microsandbox::HostSecretStore;
 use microsandbox::sandbox::{
     DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
     IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
@@ -20,8 +23,8 @@ use microsandbox::{SandboxConfig, SandboxConfigPatch};
 use microsandbox_image::RegistryAuth;
 use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types_macros::ConfigPatch;
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, Options};
@@ -39,6 +42,9 @@ use crate::ui;
 //--------------------------------------------------------------------------------------------------
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+const ENV_SENTINEL_KEY: &str = "$msb_env";
+#[cfg(feature = "net")]
+const HTTP_PROXY_SCHEME_PREFIX: &str = "http://";
 
 //--------------------------------------------------------------------------------------------------
 // Types: Public Resolution
@@ -431,6 +437,7 @@ struct ProxyObjectInput {
     user_id: Option<String>,
     username: Option<String>,
     password_env: Option<String>,
+    password_store: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
@@ -474,15 +481,20 @@ struct SecretInput {
     require_tls_identity: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "net"), allow(dead_code))]
 enum SecretValueInput {
     Literal(String),
-    Environment {
-        #[serde(rename = "$msb_env")]
-        env: String,
-    },
+    Object(SecretValueObject),
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "net"), allow(dead_code))]
+enum SecretValueObject {
+    Env(String),
+    Store(String),
+    Literal(String),
+    Template(String),
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
@@ -703,6 +715,73 @@ impl From<HostPermissionsInput> for HostPermissions {
     }
 }
 
+impl<'de> Deserialize<'de> for SecretValueInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SecretValueVisitor;
+
+        impl<'de> Visitor<'de> for SecretValueVisitor {
+            type Value = SecretValueInput;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a string or a secret source object (`{ store: ... }`, `{ env: ... }`, `{ literal: ... }`, or `{ template: ... }`)",
+                )
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(SecretValueInput::Literal(value.to_string()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(SecretValueInput::Literal(value))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let Some((key, value)) = map.next_entry::<String, String>()? else {
+                    return Err(de::Error::custom(
+                        "value must contain exactly one of `store`, `env`, `literal`, or `template`",
+                    ));
+                };
+
+                if map.next_entry::<String, de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(
+                        "value must contain exactly one of `store`, `env`, `literal`, or `template`",
+                    ));
+                }
+
+                let object = match key.as_str() {
+                    "store" => SecretValueObject::Store(value),
+                    "env" | ENV_SENTINEL_KEY => SecretValueObject::Env(value),
+                    "literal" => SecretValueObject::Literal(value),
+                    "template" => SecretValueObject::Template(value),
+                    _ => {
+                        return Err(de::Error::unknown_field(
+                            &key,
+                            &["store", "env", "literal", "template"],
+                        ));
+                    }
+                };
+
+                Ok(SecretValueInput::Object(object))
+            }
+        }
+
+        deserializer.deserialize_any(SecretValueVisitor)
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions: Loading and Resolution
 //--------------------------------------------------------------------------------------------------
@@ -776,7 +855,11 @@ fn resolve_with_host_sources(
             }
             SandboxConfigKind::Network => {
                 reject_scoped_wrapper(&source.path, "network", "--net-conf")?;
-                let network = load_typed::<NetworkConfigInput>(&source.path, "network config")?;
+                let network = load_typed_at::<NetworkConfigInput>(
+                    &source.path,
+                    "network config",
+                    vec!["network".to_string()],
+                )?;
                 SandboxConfigInput {
                     network: Some(NetworkInput::Object(Box::new(network))),
                     ..SandboxConfigInput::default()
@@ -979,10 +1062,16 @@ fn reject_yaml_extensions(text: &str, path: &Path) -> anyhow::Result<()> {
 fn interpolate_value(value: &mut Value, path: &mut Vec<String>) -> anyhow::Result<()> {
     match value {
         Value::String(text) => {
-            if is_secret_value_path(path)
+            if is_uninterpolated_secret_field_path(path) {
+                // Keep secret source identifiers (`env`, `store`, `password_store`)
+                // and `value.literal` verbatim without `${...}` expansion.
+            } else if is_secret_value_path(path)
                 && let Some(name) = exact_env_reference(text)
             {
-                *value = serde_json::json!({ "$msb_env": name });
+                *value = Value::Object(serde_json::Map::from_iter([(
+                    ENV_SENTINEL_KEY.to_string(),
+                    Value::String(name),
+                )]));
             } else {
                 *text = interpolate_string(text)?;
             }
@@ -1008,6 +1097,20 @@ fn interpolate_value(value: &mut Value, path: &mut Vec<String>) -> anyhow::Resul
 
 fn is_secret_value_path(path: &[String]) -> bool {
     path.last().is_some_and(|part| part == "value") && path.iter().any(|part| part == "secrets")
+}
+
+fn is_uninterpolated_secret_field_path(path: &[String]) -> bool {
+    matches!(
+        path,
+        [secrets, _, value, key]
+            if secrets == "secrets"
+                && value == "value"
+                && matches!(key.as_str(), "literal" | "env" | "store" | ENV_SENTINEL_KEY)
+    ) || matches!(
+        path,
+        [network, proxy, field]
+            if network == "network" && proxy == "proxy" && field == "password_store"
+    )
 }
 
 fn exact_env_reference(value: &str) -> Option<String> {
@@ -1187,10 +1290,13 @@ fn absolutize_image(image: &mut ImageInput, base: &Path) {
 }
 
 fn absolutize_mounts(mounts: &mut [MountInput], base: &Path) {
+    // Preserve empty bind sources for validation after the config layers merge.
     for mount in mounts {
         match mount {
             MountInput::String(spec) => {
-                if let Some(index) = bind_mount_separator(spec) {
+                if let Some(index) = bind_mount_separator(spec)
+                    && !spec.starts_with(":/")
+                {
                     // YAML string mounts have always been config-relative bind
                     // paths, including bare sources such as `src`.
                     let source = absolute_path(Path::new(&spec[..index]), base);
@@ -1198,7 +1304,9 @@ fn absolutize_mounts(mounts: &mut [MountInput], base: &Path) {
                 }
             }
             MountInput::Object(object) => {
-                if let Some(path) = &mut object.bind {
+                if let Some(path) = &mut object.bind
+                    && !path.as_os_str().is_empty()
+                {
                     absolutize(path, base);
                 }
                 if let Some(path) = &mut object.disk {
@@ -1533,6 +1641,10 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
     let object = object.clone();
     let mut mount = MountBuilder::new(target);
     if let Some(path) = object.bind {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty(),
+            "volume source must not be empty"
+        );
         mount = mount.bind(path);
     } else if let Some(name) = object.named {
         mount = match object.create.unwrap_or(NamedCreateInput::Existing) {
@@ -1731,10 +1843,24 @@ fn materialize_network_patch(
         match proxy {
             ProxyInput::Url(url) => options.proxy = Some(url.clone()),
             ProxyInput::Object(object) => {
+                if let Some(reference) = &object.password_store {
+                    verify_store_reference(reference, "network.proxy.password_store")?;
+                }
                 options.proxy = Some(object.url.clone());
                 options.socks4_user_id = object.user_id.clone();
-                options.socks5_username = object.username.clone();
-                options.socks5_password_env = object.password_env.clone();
+                if object
+                    .url
+                    .get(..HTTP_PROXY_SCHEME_PREFIX.len())
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case(HTTP_PROXY_SCHEME_PREFIX))
+                {
+                    options.http_connect_username = object.username.clone();
+                    options.http_connect_password_env = object.password_env.clone();
+                    options.http_connect_password_store = object.password_store.clone();
+                } else {
+                    options.socks5_username = object.username.clone();
+                    options.socks5_password_env = object.password_env.clone();
+                    options.socks5_password_store = object.password_store.clone();
+                }
             }
         }
         // Keep protocol/auth validation and deferred environment lookup identical to flags.
@@ -1918,6 +2044,12 @@ fn materialize_network_patch(
 }
 
 #[cfg(feature = "net")]
+fn verify_store_reference(reference: &str, field: &str) -> anyhow::Result<()> {
+    HostSecretStore::verify_reference(reference)
+        .map_err(|error| anyhow::anyhow!("{field}: {error}"))
+}
+
+#[cfg(feature = "net")]
 fn materialize_secrets(
     input: &BTreeMap<String, SecretInput>,
 ) -> anyhow::Result<Vec<microsandbox_types::SecretEntry>> {
@@ -1928,11 +2060,30 @@ fn materialize_secrets(
     let mut entries = Vec::with_capacity(input.len());
     for (name, input) in input {
         let (value, source) = match &input.value {
-            Some(SecretValueInput::Literal(value)) => (Zeroizing::new(value.clone()), None),
-            Some(SecretValueInput::Environment { env }) => (
-                Zeroizing::new(String::new()),
-                Some(SecretSource::Env { var: env.clone() }),
-            ),
+            Some(SecretValueInput::Literal(value))
+            | Some(SecretValueInput::Object(SecretValueObject::Literal(value)))
+            | Some(SecretValueInput::Object(SecretValueObject::Template(value))) => {
+                (Zeroizing::new(value.clone()), None)
+            }
+            Some(SecretValueInput::Object(SecretValueObject::Env(env))) => {
+                if !valid_env_name(env) {
+                    anyhow::bail!(
+                        "secrets.{name}.value.env: invalid environment variable name {env:?}"
+                    );
+                }
+                (
+                    Zeroizing::new(String::new()),
+                    Some(SecretSource::Env { var: env.clone() }),
+                )
+            }
+            Some(SecretValueInput::Object(SecretValueObject::Store(reference))) => {
+                let field = format!("secrets.{name}.value.store");
+                verify_store_reference(reference, &field)?;
+                (
+                    Zeroizing::new(String::new()),
+                    Some(SecretSource::store(reference.clone())),
+                )
+            }
             None => (
                 Zeroizing::new(String::new()),
                 Some(SecretSource::Env { var: name.clone() }),
@@ -1991,6 +2142,12 @@ fn parse_duration_millis(value: &str) -> anyhow::Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "net")]
+    use std::env;
+
+    #[cfg(feature = "net")]
+    use microsandbox_types::{HostPattern, SandboxSpec, SecretSource};
+
     use super::*;
 
     #[test]
@@ -2119,9 +2276,15 @@ mod tests {
     fn file_proxy_supports_protocols_and_keeps_credentials_unresolved() {
         for value in [
             serde_json::json!("http://127.0.0.1:18080"),
+            serde_json::json!({"url":"http://127.0.0.1:18080", "username":"guest",
+                              "password_env":"MSB_CONFIG_HTTP_PROXY_UNREAD_ENV"}),
+            serde_json::json!({"url":"http://127.0.0.1:18080", "username":"guest",
+                              "password_store":"proxy/http-pass"}),
             serde_json::json!({"url":"socks4://127.0.0.1:1080", "user_id":"guest"}),
             serde_json::json!({"url":"socks5://127.0.0.1:1080", "username":"guest",
                               "password_env":"MSB_CONFIG_PROXY_UNREAD_ENV"}),
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "username":"guest",
+                              "password_store":"proxy/socks5-pass"}),
         ] {
             let input: NetworkInput =
                 serde_json::from_value(serde_json::json!({"proxy":value})).unwrap();
@@ -2131,15 +2294,35 @@ mod tests {
                 .apply_to(&mut network);
             let proxy = serde_json::to_value(network.outbound_proxy.unwrap()).unwrap();
             match proxy["protocol"].as_str().unwrap() {
-                "http_connect" => {}
+                "http_connect" => {
+                    if let Some(credentials) = proxy["credentials"].as_object() {
+                        assert_eq!(credentials["username"], "guest");
+                        match credentials["password"]["kind"].as_str().unwrap() {
+                            "env" => assert_eq!(
+                                credentials["password"]["var"],
+                                "MSB_CONFIG_HTTP_PROXY_UNREAD_ENV"
+                            ),
+                            "store" => {
+                                assert_eq!(credentials["password"]["reference"], "proxy/http-pass")
+                            }
+                            other => panic!("unexpected password kind {other}"),
+                        }
+                    }
+                }
                 "socks4" => assert_eq!(proxy["user_id"], "guest"),
                 "socks5" => {
                     assert_eq!(proxy["credentials"]["username"], "guest");
-                    assert_eq!(proxy["credentials"]["password"]["kind"], "env");
-                    assert_eq!(
-                        proxy["credentials"]["password"]["var"],
-                        "MSB_CONFIG_PROXY_UNREAD_ENV"
-                    );
+                    match proxy["credentials"]["password"]["kind"].as_str().unwrap() {
+                        "env" => assert_eq!(
+                            proxy["credentials"]["password"]["var"],
+                            "MSB_CONFIG_PROXY_UNREAD_ENV"
+                        ),
+                        "store" => assert_eq!(
+                            proxy["credentials"]["password"]["reference"],
+                            "proxy/socks5-pass"
+                        ),
+                        other => panic!("unexpected password kind {other}"),
+                    }
                 }
                 other => panic!("unexpected protocol {other}"),
             }
@@ -2176,7 +2359,16 @@ mod tests {
         for value in [
             serde_json::json!({"url":"socks5://127.0.0.1:1080", "username":"guest"}),
             serde_json::json!({"url":"socks5://127.0.0.1:1080", "password_env":"PASS"}),
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "password_store":"proxy/pass"}),
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "username":"guest", "password_env":"PASS", "password_store":"proxy/pass"}),
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "username":"guest", "password_store":""}),
+            serde_json::json!({"url":"socks5://127.0.0.1:1080", "username":"guest", "password_store":"msb-managed/internal"}),
+            serde_json::json!({"url":"http://127.0.0.1:18080", "username":"guest"}),
+            serde_json::json!({"url":"http://127.0.0.1:18080", "password_store":"proxy/pass"}),
+            serde_json::json!({"url":"http://127.0.0.1:18080", "username":"guest", "password_env":"PASS", "password_store":"proxy/pass"}),
+            serde_json::json!({"url":"http://127.0.0.1:18080", "username":"guest", "password_store":"msb-managed/internal"}),
             serde_json::json!({"url":"socks4://127.0.0.1:1080", "username":"guest", "password_env":"PASS"}),
+            serde_json::json!({"url":"socks4://127.0.0.1:1080", "username":"guest", "password_store":"proxy/pass"}),
             serde_json::json!({"url":"http://127.0.0.1:1080", "user_id":"guest"}),
             serde_json::json!({"url":"socks5://127.0.0.1:1080", "user_id":"guest"}),
             serde_json::json!("invalid-proxy"),
@@ -2270,6 +2462,81 @@ network:
             assert_eq!(port.guest_port, 90 + offset as u16);
             assert_eq!(port.host_bind, "::1");
             assert_eq!(port.protocol, microsandbox_types::PortProtocol::Tcp);
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn published_port_overlaps_are_rejected_after_layering() {
+        use microsandbox::{Context, LocalContext};
+
+        use crate::commands::common::apply_sandbox_opts_after_config;
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalContext::builder()
+            .home(dir.path().join("home"))
+            .config_path(dir.path().join("config.json"))
+            .build()
+            .unwrap();
+
+        for (fields, cli_port, conflict) in [
+            (
+                "ports: ['8000:80']\nnetwork: {ports: ['8001:90']}",
+                None,
+                None,
+            ),
+            ("ports: ['8000:80', '8000:90/udp']", None, None),
+            (
+                "ports: ['127.0.0.1:8000:80', '127.0.0.2:8000:90']",
+                None,
+                None,
+            ),
+            ("ports: ['0:80', '0:90']", None, None),
+            (
+                "ports: ['8000:80']\nnetwork: {ports: ['8000:90']}",
+                None,
+                Some("127.0.0.1:8000:80/tcp overlaps 127.0.0.1:8000:90/tcp"),
+            ),
+            (
+                "ports: ['8000:80', '8000:90']",
+                None,
+                Some("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+            ),
+            (
+                "ports: ['8000-8002:80-82', '8001:90']",
+                None,
+                Some("127.0.0.1:8001:90/tcp overlaps 127.0.0.1:8001:81/tcp"),
+            ),
+            (
+                "ports: ['8000:80']",
+                Some("8000:90"),
+                Some("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+            ),
+            (
+                "ports: ['0.0.0.0:8000:80', '127.0.0.1:8000:90']",
+                None,
+                Some("127.0.0.1:8000:90/tcp overlaps 0.0.0.0:8000:80/tcp"),
+            ),
+        ] {
+            let contents = format!("image: alpine\n{fields}\n");
+            let root = write_config(dir.path(), "ports.yaml", &contents);
+            let sources = SandboxConfigSources::default().source(SandboxConfigKind::Root, root);
+            let resolved = resolve(&sources).unwrap();
+            let builder = resolved.apply(local.sandboxes().builder("ports")).unwrap();
+            let opts = SandboxOpts {
+                port: cli_port.into_iter().map(str::to_owned).collect(),
+                ..Default::default()
+            };
+            let builder = apply_sandbox_opts_after_config(builder, &opts).unwrap();
+
+            let result = builder.build().await;
+
+            if let Some(conflict) = conflict {
+                let error = result.expect_err(fields);
+                assert!(error.to_string().contains(conflict), "{fields}: {error}");
+            } else {
+                assert_eq!(result.unwrap().spec.network.ports.len(), 2, "{fields}");
+            }
         }
     }
 
@@ -2653,7 +2920,7 @@ ADD:
         let token = &secrets["TOKEN"];
         assert!(matches!(
             token.value,
-            Some(SecretValueInput::Environment { ref env }) if env == "PATH"
+            Some(SecretValueInput::Object(SecretValueObject::Env(ref env))) if env == "PATH"
         ));
         assert_eq!(token.allow.as_deref().unwrap(), ["lower.example.com"]);
         let substitution = token.substitution.as_ref().unwrap();
@@ -2854,6 +3121,40 @@ patches:
             panic!("expected copy-file patch")
         };
         assert_eq!(copy.src, config_base.join("./app.toml"));
+    }
+
+    #[test]
+    fn create_resolution_rejects_empty_bind_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_config(
+            dir.path(),
+            "Sandboxfile",
+            "image: alpine\nmounts: [{bind: '', target: /x}]\n",
+        );
+        let sources = SandboxConfigSources::default().source(SandboxConfigKind::Root, file);
+
+        let error = resolve(&sources).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("volume source must not be empty")
+        );
+
+        let scoped_dir = dir.path().join("scoped");
+        fs::create_dir(&scoped_dir).unwrap();
+        let scoped = write_config(
+            &scoped_dir,
+            "filesystem.yaml",
+            "mounts: [{bind: '.', target: /x}]\n",
+        );
+        let expected_host = config_base(&scoped).unwrap().join(".");
+        let resolved = resolve(&sources.source(SandboxConfigKind::Filesystem, scoped)).unwrap();
+        let mounts = resolved.config_patch.mounts.unwrap();
+        let [VolumeMount::Bind { host, guest, .. }] = mounts.as_slice() else {
+            panic!("expected one bind mount, got {mounts:?}");
+        };
+        assert_eq!(host, &expected_host);
+        assert_eq!(guest, "/x");
     }
 
     #[test]
@@ -3190,7 +3491,7 @@ TOKEN:
         );
         assert!(matches!(
             secret.value,
-            Some(SecretValueInput::Environment { ref env }) if env == "HOST_TOKEN"
+            Some(SecretValueInput::Object(SecretValueObject::Env(ref env))) if env == "HOST_TOKEN"
         ));
     }
 
@@ -3253,6 +3554,332 @@ secrets:
         );
         assert_eq!(secret.violation_action, Some(SecretViolationAction::Block));
         assert!(!secret.require_tls_identity);
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secret_store_references_materialize_override_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Object forms materialize to SecretSource::Store / SecretSource::Env, while
+        // quoted JSON strings stay literal values.
+        let store_only = write_config(
+            dir.path(),
+            "store-only.yaml",
+            r#"
+secrets:
+  API_KEY:
+    value:
+      store: service/api-key
+    allow: [api.example.com]
+  DB_URL:
+    value:
+      env: HOST_DB_URL
+    allow: [db.example.com]
+  GCP_CREDS:
+    value: '{"store": "not-a-ref"}'
+    allow: [oauth2.googleapis.com]
+  LEGACY_PASS:
+    value:
+      literal: "p@ss${not-an-env}"
+    allow: [legacy.example.com]
+  LITERAL_ENV_SYNTAX:
+    value:
+      literal: "${PATH}"
+    allow: [literal.example.com]
+  COMPOSED_SECRET:
+    value:
+      template: "prefix-${PATH}"
+    allow: [template.example.com]
+"#,
+        );
+        let path_env = env::var("PATH").unwrap();
+        let resolved = resolve(
+            &SandboxConfigSources::default().source(SandboxConfigKind::Root, store_only.clone()),
+        )
+        .unwrap();
+        let mut spec = SandboxSpec::default();
+        resolved.config_patch.apply_to(&mut spec);
+        let secrets = spec.network.secrets.unwrap();
+        let by_name: BTreeMap<&str, _> = secrets
+            .secrets
+            .iter()
+            .map(|entry| (entry.env_var.as_str(), entry))
+            .collect();
+        assert_eq!(
+            by_name["API_KEY"].source,
+            Some(SecretSource::store("service/api-key"))
+        );
+        assert!(by_name["API_KEY"].value.is_empty());
+        assert_eq!(
+            by_name["DB_URL"].source,
+            Some(SecretSource::env("HOST_DB_URL"))
+        );
+        assert!(by_name["DB_URL"].value.is_empty());
+        assert_eq!(by_name["GCP_CREDS"].source, None);
+        assert_eq!(
+            by_name["GCP_CREDS"].value.as_str(),
+            r#"{"store": "not-a-ref"}"#
+        );
+        assert_eq!(by_name["LEGACY_PASS"].source, None);
+        assert_eq!(by_name["LEGACY_PASS"].value.as_str(), "p@ss${not-an-env}");
+        assert_eq!(by_name["LITERAL_ENV_SYNTAX"].source, None);
+        assert_eq!(by_name["LITERAL_ENV_SYNTAX"].value.as_str(), "${PATH}");
+        assert_eq!(by_name["COMPOSED_SECRET"].source, None);
+        assert_eq!(
+            by_name["COMPOSED_SECRET"].value.as_str(),
+            format!("prefix-{path_env}")
+        );
+
+        // Scoped --secret-conf also keeps value.literal verbatim without interpolation,
+        // expands value.template, and never expands `${...}` in source identifiers.
+        let scoped_literal = write_config(
+            dir.path(),
+            "scoped-literal.yaml",
+            r#"
+SCOPED_PASS:
+  value:
+    literal: "literal${unexpanded}"
+  allow: [scoped.example.com]
+SCOPED_TEMPLATE:
+  value:
+    template: "scoped-${PATH}"
+  allow: [template.example.com]
+UNINTERPOLATED_STORE:
+  value:
+    store: "team/${PATH}"
+  allow: [store.example.com]
+"#,
+        );
+        let resolved = resolve(
+            &SandboxConfigSources::default().source(SandboxConfigKind::Secrets, scoped_literal),
+        )
+        .unwrap();
+        let mut spec = SandboxSpec::default();
+        resolved.config_patch.apply_to(&mut spec);
+        let scoped_by_name: BTreeMap<String, _> = spec
+            .network
+            .secrets
+            .unwrap()
+            .secrets
+            .into_iter()
+            .map(|entry| (entry.env_var.clone(), entry))
+            .collect();
+        assert_eq!(scoped_by_name["SCOPED_PASS"].source, None);
+        assert_eq!(
+            scoped_by_name["SCOPED_PASS"].value.as_str(),
+            "literal${unexpanded}"
+        );
+        assert_eq!(scoped_by_name["SCOPED_TEMPLATE"].source, None);
+        assert_eq!(
+            scoped_by_name["SCOPED_TEMPLATE"].value.as_str(),
+            format!("scoped-{path_env}")
+        );
+        assert_eq!(
+            scoped_by_name["UNINTERPOLATED_STORE"].source,
+            Some(SecretSource::store("team/${PATH}"))
+        );
+
+        let uninterpolated_proxy = write_config(
+            dir.path(),
+            "uninterpolated-proxy.yaml",
+            r#"
+proxy:
+  url: socks5://127.0.0.1:1080
+  username: guest
+  password_store: "proxy/${PATH}"
+"#,
+        );
+        let resolved = resolve(
+            &SandboxConfigSources::default()
+                .source(SandboxConfigKind::Network, uninterpolated_proxy),
+        )
+        .unwrap();
+        let mut spec = SandboxSpec::default();
+        resolved.config_patch.apply_to(&mut spec);
+        let proxy = serde_json::to_value(spec.network.outbound_proxy.unwrap()).unwrap();
+        assert_eq!(
+            proxy["credentials"]["password"]["reference"],
+            "proxy/${PATH}"
+        );
+
+        // Higher layer switching from env string to value.store replaces value and inherits allow.
+        let base_value = write_config(
+            dir.path(),
+            "base-value.yaml",
+            r#"
+secrets:
+  API_KEY:
+    value: "${API_KEY}"
+    allow: [api.example.com]
+"#,
+        );
+        let override_store = write_config(
+            dir.path(),
+            "override-store.yaml",
+            r#"
+secrets:
+  API_KEY:
+    value:
+      store: service/override-key
+"#,
+        );
+        let resolved = resolve(
+            &SandboxConfigSources::default()
+                .source(SandboxConfigKind::Root, base_value)
+                .source(SandboxConfigKind::Root, override_store),
+        )
+        .unwrap();
+        let mut spec = SandboxSpec::default();
+        resolved.config_patch.apply_to(&mut spec);
+        let secret = &spec.network.secrets.unwrap().secrets[0];
+        assert_eq!(
+            secret.source,
+            Some(SecretSource::store("service/override-key"))
+        );
+        assert_eq!(
+            secret.allowed_hosts,
+            vec![HostPattern::Exact("api.example.com".into())]
+        );
+
+        // Higher layer switching from value.store to value.env replaces value and inherits allow.
+        let override_value = write_config(
+            dir.path(),
+            "override-value.yaml",
+            r#"
+secrets:
+  API_KEY:
+    value:
+      env: HOST_API_KEY
+"#,
+        );
+        let resolved = resolve(
+            &SandboxConfigSources::default()
+                .source(SandboxConfigKind::Root, store_only)
+                .source(SandboxConfigKind::Root, override_value),
+        )
+        .unwrap();
+        let mut spec = SandboxSpec::default();
+        resolved.config_patch.apply_to(&mut spec);
+        let secret = spec
+            .network
+            .secrets
+            .unwrap()
+            .secrets
+            .into_iter()
+            .find(|entry| entry.env_var == "API_KEY")
+            .unwrap();
+        assert_eq!(secret.source, Some(SecretSource::env("HOST_API_KEY")));
+        assert_eq!(
+            secret.allowed_hosts,
+            vec![HostPattern::Exact("api.example.com".into())]
+        );
+
+        // Reject invalid object shapes, empty/bad env names, and invalid store references.
+        for (name, yaml, needle) in [
+            (
+                "empty-obj.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value: {}
+    allow: [api.example.com]
+"#,
+                "value must contain exactly one of `store`, `env`, `literal`, or `template`",
+            ),
+            (
+                "both.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      env: API_KEY
+      store: service/api-key
+    allow: [api.example.com]
+"#,
+                "value must contain exactly one of `store`, `env`, `literal`, or `template`",
+            ),
+            (
+                "unknown.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      unknown: foo
+    allow: [api.example.com]
+"#,
+                "unknown field `unknown`",
+            ),
+            (
+                "missing-template-var.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      template: "prefix-${MSB_TEST_MISSING_TEMPLATE_VAR_999}"
+    allow: [api.example.com]
+"#,
+                "is not set",
+            ),
+            (
+                "braced-env.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      env: "${PATH}"
+    allow: [api.example.com]
+"#,
+                r#"invalid environment variable name "${PATH}""#,
+            ),
+            (
+                "bad-env.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      env: "123BAD"
+    allow: [api.example.com]
+"#,
+                "invalid environment variable name",
+            ),
+            (
+                "empty.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      store: ""
+    allow: [api.example.com]
+"#,
+                "must not be empty",
+            ),
+            (
+                "nul.yaml",
+                "secrets:\n  API_KEY:\n    value:\n      store: \"bad\\0ref\"\n    allow: [api.example.com]\n",
+                "null byte",
+            ),
+            (
+                "reserved.yaml",
+                r#"
+secrets:
+  API_KEY:
+    value:
+      store: msb-managed/internal
+    allow: [api.example.com]
+"#,
+                "reserved",
+            ),
+        ] {
+            let path = write_config(dir.path(), name, yaml);
+            let error =
+                resolve(&SandboxConfigSources::default().source(SandboxConfigKind::Root, path))
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains(needle),
+                "{name}: unexpected error {error}"
+            );
+        }
     }
 
     #[cfg(feature = "net")]

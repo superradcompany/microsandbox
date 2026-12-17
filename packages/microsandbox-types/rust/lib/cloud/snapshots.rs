@@ -23,15 +23,42 @@ pub enum CloudSnapshotKind {
     Disk,
 }
 
+/// Optional group target attached to a `POST /v1/snapshots` capture request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CloudSnapshotGroupTarget {
+    /// Create a new snapshot group bound to `sandbox_id` and capture its initial checkpoint.
+    Create {
+        /// Organization-unique name for the new snapshot group.
+        name: String,
+    },
+    /// Append a new checkpoint to an existing snapshot group using its bound source sandbox.
+    Append {
+        /// Immutable server-side UUID of the existing snapshot group.
+        group_id: String,
+    },
+}
+
 /// Settings shared by every cloud snapshot capture kind.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CloudSnapshotSpec {
     /// Immutable identifier of the sandbox to capture.
-    pub sandbox_id: String,
-    /// Snapshot name.
+    ///
+    /// Required for standalone snapshots, host-volume snapshots, and `group.mode = "create"`.
+    /// Optional for `group.mode = "append"` (uses the group's bound source sandbox when omitted;
+    /// must match that binding when provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
+    /// Snapshot name (optional when `group` is set; server generates one when empty or omitted).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// Optional snapshot group target for creating a group or appending a checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<CloudSnapshotGroupTarget>,
     /// Directory on a mounted host volume to write the artifact into. `None`
     /// stores the snapshot in managed snapshot storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +102,9 @@ pub struct CloudSnapshotDetails {
     /// Identifier of the sandbox the snapshot was captured from, when known.
     #[serde(default)]
     pub sandbox_id: Option<String>,
+    /// Snapshot group name when this checkpoint belongs to a named group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Snapshot identity: the `sha256:` digest of the canonical descriptor.
     pub digest: String,
     /// Stored payload size in bytes.
@@ -135,6 +165,9 @@ pub struct CloudSnapshotOperation {
     /// The resulting snapshot, present once the operation succeeds.
     #[serde(default)]
     pub result: Option<CloudSnapshot>,
+    /// Group head outcome committed by this operation, when targeting a snapshot group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_update: Option<CloudHeadUpdate>,
     /// Error details for a failed operation.
     #[serde(default)]
     pub error: Option<CloudErrorDetails>,
@@ -164,6 +197,182 @@ pub enum CloudSnapshotOperationStatus {
     Succeeded,
     /// The operation failed.
     Failed,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Types: Snapshot Groups
+//--------------------------------------------------------------------------------------------------
+
+/// Availability of a snapshot group's bound source sandbox at inspection time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudSnapshotSourceStatus {
+    /// The recorded source sandbox still exists in the organization.
+    Available,
+    /// The recorded source sandbox was deleted.
+    MissingSandbox,
+}
+
+/// Source sandbox association recorded for a cloud snapshot group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CloudSnapshotSourceBinding {
+    /// Immutable cloud sandbox identifier bound to this group, or `None` when the sandbox was deleted.
+    #[serde(default)]
+    pub sandbox_id: Option<String>,
+    /// Sandbox name recorded when the group was created.
+    pub recorded_name: String,
+    /// Current name of the bound sandbox, when it still exists.
+    #[serde(default)]
+    pub current_name: Option<String>,
+    /// Availability of the bound source sandbox at inspection time.
+    pub status: CloudSnapshotSourceStatus,
+}
+
+/// Why a cloud snapshot group's selected head changed or stayed the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudHeadUpdateReason {
+    /// Initial capture populated an empty group.
+    Initialized,
+    /// A new checkpoint advanced the selected head.
+    FastForwarded,
+    /// A caller explicitly selected an existing member.
+    Selected,
+    /// The requested head was already selected.
+    Unchanged,
+    /// Head selection was explicitly cleared or no parent remained after deletion.
+    Cleared,
+    /// Deleting the selected head moved selection to its surviving same-group parent.
+    ParentSelected,
+}
+
+/// Outcome of a group head mutation or capture operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CloudHeadUpdate {
+    /// Server-side snapshot group UUID.
+    pub group_id: String,
+    /// Snapshot group name.
+    pub group: String,
+    /// Previously selected head snapshot UUID, if any.
+    #[serde(default)]
+    pub previous_snapshot_id: Option<String>,
+    /// Selected head snapshot UUID after the operation, if any.
+    #[serde(default)]
+    pub head_snapshot_id: Option<String>,
+    /// Selected head checkpoint name after the operation, if any.
+    #[serde(default)]
+    pub head_name: Option<String>,
+    /// Reason the head changed or stayed unchanged.
+    pub reason: CloudHeadUpdateReason,
+    /// Whether the selected head changed.
+    pub changed: bool,
+}
+
+/// Metadata for a cloud snapshot group returned by list and inspection endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CloudSnapshotGroupInfo {
+    /// Server-side snapshot group identifier.
+    pub id: String,
+    /// Organization-unique group name.
+    pub name: String,
+    /// Server-side UUID of the selected head snapshot, or `None` when headless.
+    #[serde(default)]
+    pub head_snapshot_id: Option<String>,
+    /// Selected head's group-local checkpoint name, or `None` when headless.
+    #[serde(default)]
+    pub head_name: Option<String>,
+    /// Selected head's canonical `sha256:` descriptor digest, or `None` when headless.
+    #[serde(default)]
+    pub head_digest: Option<String>,
+    /// Number of retained checkpoints in this group.
+    pub checkpoint_count: u64,
+    /// Deduplicated compressed bytes stored across this group's retained checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub storage_bytes: Option<u64>,
+    /// Bound source sandbox metadata, when recorded.
+    #[serde(default)]
+    pub source: Option<CloudSnapshotSourceBinding>,
+    /// Creation timestamp.
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
+    pub created_at: DateTime<Utc>,
+    /// Last modification timestamp.
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Request body to update a cloud snapshot group's metadata (such as selected head).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CloudUpdateSnapshotGroupRequest {
+    /// Server-side UUID of an existing group checkpoint to select as head, or `null` to clear head selection.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(feature = "utoipa", schema(required = true))]
+    pub head_snapshot_id: Option<String>,
+}
+
+/// Checkpoint removed when deleting a cloud snapshot group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CloudRemovedCheckpoint {
+    /// Server-side UUID of the removed checkpoint.
+    pub id: String,
+    /// Group-local checkpoint name.
+    pub name: String,
+    /// Canonical `sha256:` descriptor digest of the removed checkpoint.
+    pub digest: String,
+}
+
+/// Response body returned when removing an entire cloud snapshot group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CloudSnapshotGroupRemoveResult {
+    /// Server-side UUID of the removed group.
+    pub group_id: String,
+    /// Removed group's name.
+    pub group: String,
+    /// Checkpoints removed with the group.
+    pub removed: Vec<CloudRemovedCheckpoint>,
+    /// Head outcome recorded by this removal.
+    pub head_update: CloudHeadUpdate,
+    /// Non-fatal cleanup notes, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Response body returned when removing one managed snapshot or group checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CloudCheckpointRemoveResult {
+    /// Human-readable status message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Server-side UUID of the removed snapshot.
+    pub id: String,
+    /// Canonical `sha256:` descriptor digest of the removed snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// Group head decision committed atomically with removal, when deleting a group member.
+    #[serde(default)]
+    pub head_update: Option<CloudHeadUpdate>,
+    /// Non-fatal cleanup notes, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 //--------------------------------------------------------------------------------------------------

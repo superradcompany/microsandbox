@@ -20,11 +20,11 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 //--------------------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-pub(super) struct ManagedConfig {
+pub(crate) struct ManagedConfig {
     #[serde(default = "ManagedConfig::default_version")]
     version: u64,
     #[serde(default)]
-    pub(super) overrides: GlobalConfigPatch,
+    pub(crate) overrides: GlobalConfigPatch,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -39,7 +39,7 @@ impl GlobalConfigPatch {
     }
 
     /// Read saved user settings from a specific path, or return an empty patch if it is missing.
-    pub(super) fn load_from(path: &Path) -> MicrosandboxResult<Self> {
+    pub(crate) fn load_from(path: &Path) -> MicrosandboxResult<Self> {
         serde_json::from_value(Self::read_json(path)?).map_err(|error| {
             MicrosandboxError::InvalidConfig(format!(
                 "failed to parse config `{}`: {error}",
@@ -119,7 +119,7 @@ impl GlobalConfigPatch {
 
 impl ManagedConfig {
     /// Internal path injection for tests; production callers use the system path.
-    pub(super) fn load(path: Option<&Path>) -> MicrosandboxResult<Self> {
+    pub(crate) fn load(path: Option<&Path>) -> MicrosandboxResult<Self> {
         let owner_uid = 0;
         // Explicit test paths use the test user's ownership; the system path
         // still requires root. Both paths run the same permission checks.
@@ -209,7 +209,7 @@ impl ManagedConfig {
         Ok(())
     }
 
-    pub(super) fn path() -> MicrosandboxResult<PathBuf> {
+    pub(crate) fn path() -> MicrosandboxResult<PathBuf> {
         #[cfg(target_os = "macos")]
         {
             Ok(PathBuf::from(

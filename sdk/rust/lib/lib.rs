@@ -65,7 +65,8 @@ pub use context::{
 pub use error::*;
 #[cfg(feature = "local")]
 pub use image::{
-    Image, ImageConfigDetail, ImageDetail, ImageHandle, ImageLayerDetail, ImagePruneReport,
+    Image, ImageConfigDetail, ImageDetail, ImageHandle, ImageLayerDetail, ImagePruneOptions,
+    ImagePruneReport,
 };
 #[cfg(feature = "local")]
 pub use microsandbox_image::ImageArchiveFormat;
@@ -112,7 +113,15 @@ pub use sandbox::{
     SandboxMetricsReport, SandboxMetricsState, all_sandbox_metrics, all_sandbox_metrics_local,
     all_sandbox_metrics_reports_local, sandbox_metrics_report_local,
 };
-pub use secret_store::HostSecretStore;
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use secret_store::register_runtime_secret_cleaner;
+pub use secret_store::{HostSecretStore, SecretStoreMode, SecretStoreSource, SecretStoreStatus};
+#[cfg(feature = "local")]
+pub use secret_store::{
+    LegacySecretInventory, SandboxSecretMigration, SecretMigrationOptions, SecretMigrationReport,
+    SecretMigrationStatus,
+};
 pub use service::{
     Service, ServiceBuilder, ServiceListBuilder, ServicePage, ServiceStatus, ServiceTarget,
     ServiceUpdate,

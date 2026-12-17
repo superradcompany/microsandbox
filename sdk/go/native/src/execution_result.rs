@@ -1,13 +1,11 @@
 //! Owned collected output crosses the SDK FFI once, without replaying execution.
 
-use std::{
-    os::raw::{c_char, c_uchar},
-    time::Duration,
-};
+use std::os::raw::{c_char, c_uchar};
 
 use super::{
-    ExecOpts, FfiError, Handle, cancel_unregister, cstr, err_ptr, exec_adapter, get, get_exec,
-    lookup_cancel_token, rt, run_cancellable, write_agent_bytes,
+    ExecOpts, FfiError, Handle, cancel_unregister, configure_exec_options, cstr, decode_exec_stdin,
+    decode_go_rlimits, err_ptr, exec_adapter, get, get_exec, lookup_cancel_token, rt,
+    run_cancellable, write_agent_bytes,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -58,7 +56,7 @@ pub unsafe extern "C" fn msb_execution_result(
             }
             let sandbox = get(handle)?;
             let command = unsafe { cstr(command) }?;
-            let options: ExecOpts =
+            let mut options: ExecOpts =
                 serde_json::from_str(&unsafe { cstr(options) }?).map_err(|error| {
                     FfiError::invalid_argument(format!("invalid exec opts: {error}"))
                 })?;
@@ -67,27 +65,11 @@ pub unsafe extern "C" fn msb_execution_result(
                     "collected execution does not expose stdin; use streaming execution",
                 ));
             }
+            let rlimits = decode_go_rlimits(std::mem::take(&mut options.rlimits))?;
+            let stdin_bytes = decode_exec_stdin(&options)?;
             rt().block_on(run_cancellable(token, async move {
-                let configure = |mut builder: microsandbox::sandbox::ExecOptionsBuilder| {
-                    if let Some(args) = options.args {
-                        builder = builder.args(args);
-                    }
-                    if let Some(cwd) = options.cwd {
-                        builder = builder.cwd(cwd);
-                    }
-                    if let Some(tty) = options.tty {
-                        builder = builder.tty(tty);
-                    }
-                    if let Some(seconds) = options.timeout_secs {
-                        builder = builder.timeout(Duration::from_secs(seconds));
-                    }
-                    if let Some(user) = options.user {
-                        builder = builder.user(user);
-                    }
-                    for (key, value) in options.env {
-                        builder = builder.env(key, value);
-                    }
-                    builder
+                let configure = |builder: microsandbox::sandbox::ExecOptionsBuilder| {
+                    configure_exec_options(builder, options, stdin_bytes, rlimits)
                 };
                 if operation == "default" {
                     sandbox
