@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -452,6 +453,25 @@ func inspectPersistedInterface(t *testing.T, ctx context.Context, sb *microsandb
 	return persisted.Interface
 }
 
+func hostHasIPv6Route() bool {
+	conn, err := net.Dial("udp6", "[2001:db8::1]:443")
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func guestAddressExpectations(t *testing.T, ipv4Prefix, ipv6Prefix string) []string {
+	t.Helper()
+	wants := []string{ipv4Prefix}
+	if hostHasIPv6Route() {
+		return append(wants, ipv6Prefix)
+	}
+	t.Log("host has no IPv6 route; skipping guest IPv6 address assertion")
+	return wants
+}
+
 func TestNetworkInterfaceOverridesApplyToGuest(t *testing.T) {
 	ctx := integrationCtx(t)
 	name := "go-sdk-iface-" + t.Name()
@@ -533,7 +553,7 @@ func TestNetworkInterfaceIdentityWithFlatPools(t *testing.T) {
 		t.Fatalf("Shell: %v", err)
 	}
 	stdout := out.Stdout()
-	for _, want := range []string{"10.90.", "fd42:6d73:99:"} {
+	for _, want := range guestAddressExpectations(t, "10.90.", "fd42:6d73:99:") {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("guest interface missing %q in %q", want, stdout)
 		}
@@ -573,7 +593,7 @@ func TestNetworkFlatPoolsUnchangedWithoutInterface(t *testing.T) {
 		t.Fatalf("Shell: %v", err)
 	}
 	stdout := out.Stdout()
-	for _, want := range []string{"10.91.", "fd42:6d73:91:"} {
+	for _, want := range guestAddressExpectations(t, "10.91.", "fd42:6d73:91:") {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("guest interface missing %q in %q", want, stdout)
 		}
