@@ -567,7 +567,7 @@ impl LaunchConfig {
                     );
                 }
                 if let Some(hostname) = &restore.hostname {
-                    microsandbox_types::validate_hostname(Some(hostname))
+                    microsandbox_types::validate_restore_hostname(Some(hostname))
                         .map_err(|error| format!("invalid restore hostname: {error}"))?;
                 }
                 if config.startup.is_some() {

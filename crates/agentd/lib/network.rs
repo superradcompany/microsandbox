@@ -21,6 +21,50 @@ pub struct RestoreHostContext {
     pub(crate) gateway_ipv6: Option<Ipv6Addr>,
 }
 
+pub(crate) struct UncommittedHostnameChange {
+    action: Option<Box<dyn FnOnce() + Send>>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl UncommittedHostnameChange {
+    pub(crate) fn commit(&mut self) {
+        self.action = None;
+    }
+
+    pub(crate) fn restore(mut self) {
+        if let Some(action) = self.action.take() {
+            action();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_callback(action: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            action: Some(Box::new(action)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn noop() -> Self {
+        Self { action: None }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl Drop for UncommittedHostnameChange {
+    fn drop(&mut self) {
+        if let Some(action) = self.action.take() {
+            action();
+        }
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -28,7 +72,7 @@ pub struct RestoreHostContext {
 pub(crate) fn apply_restore_hostname(
     context: &RestoreHostContext,
     hostname: &str,
-) -> AgentdResult<()> {
+) -> AgentdResult<UncommittedHostnameChange> {
     linux::apply_hostname_atomic(
         hostname,
         context.host_alias.as_deref(),
@@ -579,7 +623,7 @@ mod linux {
         host_alias: Option<&str>,
         gateway_ipv4: Option<Ipv4Addr>,
         gateway_ipv6: Option<Ipv6Addr>,
-    ) -> AgentdResult<()> {
+    ) -> AgentdResult<super::UncommittedHostnameChange> {
         fs::create_dir_all("/etc")
             .map_err(|e| AgentdError::Init(format!("failed to create /etc: {e}")))?;
 
@@ -628,17 +672,41 @@ mod linux {
             if let Some(prev) = previous_uts {
                 let _ = unistd::sethostname(prev);
             }
-            if let Some(prev_bytes) = previous_hostname_file
-                && let Ok(rollback) = stage_etc_bytes("hostname", &prev_bytes)
-            {
-                let _ = replace_or_write_mounted(&rollback, "/etc/hostname", &prev_bytes, None);
-            }
+            restore_etc_file(
+                "hostname",
+                "/etc/hostname",
+                previous_hostname_file.as_deref(),
+            );
             return Err(AgentdError::Init(format!(
                 "failed to replace /etc/hosts: {e}"
             )));
         }
 
-        Ok(())
+        Ok(super::UncommittedHostnameChange {
+            action: Some(Box::new(move || {
+                if let Some(prev) = previous_uts {
+                    let _ = unistd::sethostname(prev);
+                }
+                restore_etc_file(
+                    "hostname",
+                    "/etc/hostname",
+                    previous_hostname_file.as_deref(),
+                );
+                restore_etc_file("hosts", "/etc/hosts", previous_hosts_file.as_deref());
+            })),
+        })
+    }
+
+    fn restore_etc_file(label: &str, target: &str, previous: Option<&[u8]>) {
+        if let Some(prev_bytes) = previous {
+            if let Ok(rollback) = stage_etc_bytes(label, prev_bytes) {
+                let _ = replace_or_write_mounted(&rollback, target, prev_bytes, None);
+            } else {
+                let _ = write_mounted_with_rollback(target, prev_bytes, None);
+            }
+        } else {
+            let _ = fs::remove_file(target);
+        }
     }
 
     fn replace_or_write_mounted(

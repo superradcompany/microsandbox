@@ -737,9 +737,11 @@ pub(crate) async fn validate_runtime_config(
         MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
-    let needs_restore_hostname = config.snapshot_restore_mode
-        == crate::sandbox::config::SnapshotRestoreMode::Full
-        && config.restore_boot_overrides.hostname;
+    let needs_restore_hostname =
+        config.will_resume_memory() && config.restore_boot_overrides.hostname;
+    if needs_restore_hostname {
+        microsandbox_types::validate_restore_hostname(config.spec.runtime.hostname.as_deref())?;
+    }
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
     let needs_preinstall =
         config.spec.resources.nested_virt == Some(true) || needs_guard || needs_restore_hostname;
@@ -1496,6 +1498,59 @@ mod tests {
             "printf '%s' '{\"protocols\":[2,1],\"restore_hostname\":true}'",
         );
         require_restore_hostname(&new).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_snapshot_hostname_override_does_not_require_restore_hostname_capability() {
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let old = script(
+            dir.path(),
+            "old-msb",
+            r#"if [ "$1" = "__launch-protocol" ]; then printf '%s' '{"protocols":[2,1],"protected_guest_state":true,"http_deny_message":true,"http_deny_json":true}'; elif [ "$1" = "--version" ]; then printf 'msb 0.8.5\n'; fi"#,
+        );
+        let library = dir.path().join("libkrunfw");
+        std::fs::write(&library, b"not a library").unwrap();
+        let mut global = GlobalConfig::default();
+        global.paths.msb = Some(old);
+        global.paths.libkrunfw = Some(library);
+
+        let mut disk_config = SandboxConfig::default();
+        disk_config.spec.runtime.hostname = Some("café".into());
+        disk_config.restore_boot_overrides.hostname = true;
+        validate_runtime_config(&disk_config, &global)
+            .await
+            .unwrap();
+
+        let mut full_config = SandboxConfig::default();
+        full_config.spec.runtime.hostname = Some("tenant-a".into());
+        full_config.restore_boot_overrides.hostname = true;
+        full_config.checkpoint_restore =
+            Some(microsandbox_runtime::launch::CheckpointRestoreConfig {
+                closure: dir.path().join("closure"),
+                checkpoint_root: "sha256:root".into(),
+                checkpoint_id: "snap-1".into(),
+                ..Default::default()
+            });
+        let error = validate_runtime_config(&full_config, &global)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("hostname replacement"), "{error}");
+
+        full_config.snapshot_restore_mode = crate::sandbox::config::SnapshotRestoreMode::DiskOnly;
+        validate_runtime_config(&full_config, &global)
+            .await
+            .unwrap();
+
+        full_config.snapshot_restore_mode = crate::sandbox::config::SnapshotRestoreMode::Full;
+        full_config.spec.runtime.hostname = Some("café".into());
+        let error = validate_runtime_config(&full_config, &global)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ASCII"), "{error}");
     }
 
     #[cfg(all(unix, feature = "net"))]

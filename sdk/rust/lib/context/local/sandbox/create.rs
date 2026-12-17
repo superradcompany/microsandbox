@@ -81,7 +81,7 @@ use crate::sandbox::{
     PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxConfigPatch,
     SandboxStatus, apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
     remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
-    validate_sandbox_name, validate_volume_mounts, validate_workdir,
+    validate_restore_hostname, validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
 use crate::secret_store::ManagedSecretRefs;
 use crate::timing::{self, TARGET};
@@ -2951,7 +2951,7 @@ fn bind_restore_hostname(config: &mut SandboxConfig) -> MicrosandboxResult<()> {
     if !config.restore_boot_overrides.hostname {
         return Ok(());
     }
-    validate_hostname(config.spec.runtime.hostname.as_deref())?;
+    validate_restore_hostname(config.spec.runtime.hostname.as_deref())?;
     restore.hostname = config.spec.runtime.hostname.clone();
     Ok(())
 }

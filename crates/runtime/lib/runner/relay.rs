@@ -2613,11 +2613,7 @@ fn require_restore_hostname_support(
     restored: &RestoredAgentState,
     hostname: Option<&str>,
 ) -> RuntimeResult<()> {
-    if hostname.is_some()
-        && (restored.protocol_generation
-            < microsandbox_protocol::message::RESTORE_HOSTNAME_PROTOCOL_VERSION
-            || restored.ready.restore_hostname_version != Some(1))
-    {
+    if hostname.is_some() && restored.ready.restore_hostname_version != Some(1) {
         return Err(RuntimeError::Custom(
             "restored guest cannot replace its hostname before thaw; recreate the full snapshot with an updated agent or restore without a hostname".into(),
         ));
@@ -9660,22 +9656,13 @@ mod tests {
 
     #[tokio::test]
     async fn restore_hostname_fails_closed_before_thaw_on_an_incapable_guest() {
-        for (generation, version) in [
-            (PROTOCOL_VERSION, None),
-            (PROTOCOL_VERSION, Some(0)),
-            (PROTOCOL_VERSION, Some(2)),
-            (
-                microsandbox_protocol::message::RESTORE_HOSTNAME_PROTOCOL_VERSION - 1,
-                Some(1),
-            ),
-        ] {
+        for version in [None, Some(0), Some(2)] {
             let shared = Arc::new(ConsoleSharedState::with_capacity(4096));
             let sock_path = test_agent_endpoint("restore-hostname");
             let mut relay = AgentRelay::new(&sock_path, Arc::clone(&shared))
                 .await
                 .unwrap();
             let mut restored = restored_agent("checkpoint-attempt");
-            restored.protocol_generation = generation;
             restored.ready.restore_hostname_version = version;
             relay.install_restored_ready(&restored).unwrap();
             let error = relay

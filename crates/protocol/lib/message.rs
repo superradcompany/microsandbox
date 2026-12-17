@@ -9,10 +9,7 @@ use crate::error::ProtocolResult;
 //--------------------------------------------------------------------------------------------------
 
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u8 = 14;
-
-/// First protocol generation supporting hostname replacement on full-memory restore thaw.
-pub const RESTORE_HOSTNAME_PROTOCOL_VERSION: u8 = 14;
+pub const PROTOCOL_VERSION: u8 = 13;
 
 /// Frame flag: this is the last message for the given correlation ID.
 ///

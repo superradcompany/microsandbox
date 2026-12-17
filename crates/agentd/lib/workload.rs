@@ -748,11 +748,31 @@ pub(crate) mod tests {
         }
     }
 
+    struct FailingThawFreezer;
+
+    impl FreezerControl for FailingThawFreezer {
+        fn placement(&self) -> io::Result<WorkloadPlacement> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "not needed"))
+        }
+
+        fn set_frozen(&self, frozen: bool) -> io::Result<()> {
+            if frozen {
+                Ok(())
+            } else {
+                Err(io::Error::other("simulated thaw failure"))
+            }
+        }
+    }
+
     /// Exercise the real latch/handler without freezing the test runner's cgroup.
     pub(crate) fn fake_latch() -> WorkloadLatch {
         WorkloadLatch::with_freezer(Box::new(FakeFreezer {
             states: Arc::new(Mutex::new(Vec::new())),
         }))
+    }
+
+    pub(crate) fn fake_latch_failing_thaw() -> WorkloadLatch {
+        WorkloadLatch::with_freezer(Box::new(FailingThawFreezer))
     }
 
     #[test]

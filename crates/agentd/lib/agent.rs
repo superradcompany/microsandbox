@@ -59,7 +59,7 @@ use microsandbox_protocol::transport::{
 use crate::config::{AgentdConfig, scripts_path};
 use crate::error::{AgentdError, AgentdResult};
 use crate::fs::{FsReadSession, FsState, FsStreamSession, FsWriteSession};
-use crate::network::RestoreHostContext;
+use crate::network::{RestoreHostContext, UncommittedHostnameChange};
 use crate::process::ProcessManager;
 use crate::serial::{AGENT_BULK_PORT_NAME, AGENT_PORT_NAME, InputCharge, InputLane, InputWindow};
 use crate::session::{
@@ -165,6 +165,7 @@ struct AgentState {
     restored_attempt: Option<RestoredAttempt>,
     restore_host: RestoreHostContext,
     apply_restore_hostname: RestoreHostnameApplier,
+    reset_external_tcp: RestoreTcpResetter,
     client_incarnations: HashMap<u32, ClientIncarnation>,
     bulk_input_budget: Arc<Semaphore>,
     sessions: HashMap<u32, ExecSession>,
@@ -194,7 +195,9 @@ struct RestoredAttempt {
     hostname: Option<String>,
 }
 
-type RestoreHostnameApplier = fn(&RestoreHostContext, &str) -> AgentdResult<()>;
+type RestoreHostnameApplier =
+    fn(&RestoreHostContext, &str) -> AgentdResult<UncommittedHostnameChange>;
+type RestoreTcpResetter = fn() -> std::io::Result<()>;
 
 /// Bounded command path for one filesystem bulk write, isolated from the control loop.
 struct FsBulkWriteWorker {
@@ -320,6 +323,7 @@ impl Default for AgentState {
             restored_attempt: None,
             restore_host: RestoreHostContext::default(),
             apply_restore_hostname: crate::network::apply_restore_hostname,
+            reset_external_tcp: crate::network_reset::reset_external_tcp,
             client_incarnations: HashMap::new(),
             bulk_input_budget: Arc::new(Semaphore::new(BULK_INPUT_BYTE_CAPACITY)),
             sessions: HashMap::new(),
@@ -2606,6 +2610,94 @@ fn cleanup_relay_client_range(state: &mut AgentState, id_start: u32, id_end_excl
     clear_bulk_receive_range(state, id_start, id_end_exclusive);
 }
 
+async fn revert_hostname_change(change: Option<UncommittedHostnameChange>) {
+    if let Some(change) = change {
+        let _ = tokio::task::spawn_blocking(move || change.restore()).await;
+    }
+}
+
+async fn thaw_workload_attempt(
+    request: &WorkloadThaw,
+    state: &mut AgentState,
+    root_session_tx: &mut SessionOutputSender,
+    workload: &mut WorkloadLatch,
+) -> AgentdResult<Result<(), WorkloadLatchError>> {
+    let mut uncommitted_hostname: Option<UncommittedHostnameChange> = None;
+    let mut pending_restored_attempt: Option<RestoredAttempt> = None;
+
+    if request.mode != WorkloadThawMode::Continue
+        && state
+            .restored_attempt
+            .as_ref()
+            .is_none_or(|restored| restored.attempt_id != request.attempt_id)
+    {
+        if let Err(error) = workload.require_frozen_attempt(&request.attempt_id) {
+            return Ok(Err(error));
+        }
+        if request.mode == WorkloadThawMode::RestoreResetTcp {
+            let reset_tcp = state.reset_external_tcp;
+            let result = tokio::task::spawn_blocking(reset_tcp)
+                .await
+                .map_err(|error| {
+                    AgentdError::ExecSession(format!("restore TCP reset worker: {error}"))
+                })?;
+            if let Err(error) = result {
+                return Ok(Err(WorkloadLatchError::Conflict(format!(
+                    "restore TCP reset failed; workloads remain frozen: {error}"
+                ))));
+            }
+        }
+        if let Some(hostname) = request.hostname.clone() {
+            let context = state.restore_host.clone();
+            let apply = state.apply_restore_hostname;
+            let result = match tokio::time::timeout(
+                Duration::from_secs(20),
+                tokio::task::spawn_blocking(move || apply(&context, &hostname)),
+            )
+            .await
+            {
+                Ok(joined) => joined.map_err(|error| {
+                    AgentdError::ExecSession(format!("restore hostname worker: {error}"))
+                })?,
+                Err(_) => Err(AgentdError::Init("restore hostname timed out".into())),
+            };
+            match result {
+                Ok(change) => uncommitted_hostname = Some(change),
+                Err(error) => {
+                    return Ok(Err(WorkloadLatchError::Conflict(format!(
+                        "restore hostname failed; workloads remain frozen: {error}"
+                    ))));
+                }
+            }
+        }
+        if let Err(error) = restore_client_state(state, root_session_tx).await {
+            revert_hostname_change(uncommitted_hostname.take()).await;
+            return Err(error);
+        }
+        pending_restored_attempt = Some(RestoredAttempt {
+            attempt_id: request.attempt_id.clone(),
+            mode: request.mode,
+            hostname: request.hostname.clone(),
+        });
+    }
+
+    match workload.thaw(&request.attempt_id) {
+        Ok(()) => {
+            if let Some(mut change) = uncommitted_hostname.take() {
+                change.commit();
+            }
+            if let Some(restored) = pending_restored_attempt {
+                state.restored_attempt = Some(restored);
+            }
+            Ok(Ok(()))
+        }
+        Err(error) => {
+            revert_hostname_change(uncommitted_hostname.take()).await;
+            Ok(Err(error))
+        }
+    }
+}
+
 /// Detach transport ownership while retaining the complete guest process lifetime.
 async fn restore_client_state(
     state: &mut AgentState,
@@ -2952,17 +3044,11 @@ async fn handle_message_with_charge(
                 return Ok(());
             };
             if let Some(hostname) = request.hostname.as_deref() {
-                let invalid =
-                    if msg.v < microsandbox_protocol::message::RESTORE_HOSTNAME_PROTOCOL_VERSION {
-                        Some(format!(
-                            "restore hostname requires protocol generation {}",
-                            microsandbox_protocol::message::RESTORE_HOSTNAME_PROTOCOL_VERSION
-                        ))
-                    } else if request.mode == WorkloadThawMode::Continue {
-                        Some("hostname replacement requires a restore thaw".to_string())
-                    } else {
-                        validate_restore_hostname(hostname).err()
-                    };
+                let invalid = if request.mode == WorkloadThawMode::Continue {
+                    Some("hostname replacement requires a restore thaw".to_string())
+                } else {
+                    validate_restore_hostname(hostname).err()
+                };
                 if let Some(reason) = invalid {
                     encode_workload_error(
                         &msg,
@@ -3051,75 +3137,7 @@ async fn handle_message_with_charge(
                     return Ok(());
                 }
             }
-            if request.mode != WorkloadThawMode::Continue
-                && state
-                    .restored_attempt
-                    .as_ref()
-                    .is_none_or(|restored| restored.attempt_id != request.attempt_id)
-            {
-                if let Err(error) = workload.require_frozen_attempt(&request.attempt_id) {
-                    encode_workload_error(&msg, &request.attempt_id, error, out_buf)?;
-                    return Ok(());
-                }
-                if let Some(hostname) = request.hostname.clone() {
-                    let context = state.restore_host.clone();
-                    let apply = state.apply_restore_hostname;
-                    let result = match tokio::time::timeout(
-                        Duration::from_secs(20),
-                        tokio::task::spawn_blocking(move || apply(&context, &hostname)),
-                    )
-                    .await
-                    {
-                        Ok(joined) => joined.map_err(|error| {
-                            AgentdError::ExecSession(format!("restore hostname worker: {error}"))
-                        })?,
-                        Err(_) => Err(AgentdError::Init("restore hostname timed out".into())),
-                    };
-                    if let Err(error) = result {
-                        encode_workload_error(
-                            &msg,
-                            &request.attempt_id,
-                            WorkloadLatchError::Conflict(format!(
-                                "restore hostname failed; workloads remain frozen: {error}"
-                            )),
-                            out_buf,
-                        )?;
-                        return Ok(());
-                    }
-                }
-                if request.mode == WorkloadThawMode::RestoreResetTcp {
-                    // Workloads remain frozen on failure. Never acknowledge connection
-                    // reset based only on the boot capability or a partially completed dump.
-                    let result =
-                        tokio::task::spawn_blocking(crate::network_reset::reset_external_tcp)
-                            .await
-                            .map_err(|error| {
-                                AgentdError::ExecSession(format!(
-                                    "restore TCP reset worker: {error}"
-                                ))
-                            })?;
-                    if let Err(error) = result {
-                        encode_workload_error(
-                            &msg,
-                            &request.attempt_id,
-                            WorkloadLatchError::Conflict(format!(
-                                "restore TCP reset failed; workloads remain frozen: {error}"
-                            )),
-                            out_buf,
-                        )?;
-                        return Ok(());
-                    }
-                }
-                // Delay client detachment until socket cleanup succeeds: a failed
-                // reset may be retried while the same transport cut is still frozen.
-                restore_client_state(state, root_session_tx).await?;
-                state.restored_attempt = Some(RestoredAttempt {
-                    attempt_id: request.attempt_id.clone(),
-                    mode: request.mode,
-                    hostname: request.hostname.clone(),
-                });
-            }
-            match workload.thaw(&request.attempt_id) {
+            match thaw_workload_attempt(&request, state, root_session_tx, workload).await? {
                 Ok(()) => {
                     heartbeat_control.resume();
                     // Cumulative grants include refunds from detached transfer cleanup; accepted
@@ -6977,14 +6995,17 @@ mod tests {
     async fn restore_hostname_is_applied_once_before_thaw_and_fails_closed() {
         static APPLIED: std::sync::Mutex<Vec<(RestoreHostContext, String)>> =
             std::sync::Mutex::new(Vec::new());
-        fn record(context: &RestoreHostContext, hostname: &str) -> AgentdResult<()> {
+        fn record(
+            context: &RestoreHostContext,
+            hostname: &str,
+        ) -> AgentdResult<UncommittedHostnameChange> {
             APPLIED
                 .lock()
                 .unwrap()
                 .push((context.clone(), hostname.to_string()));
-            Ok(())
+            Ok(UncommittedHostnameChange::noop())
         }
-        fn fail(_: &RestoreHostContext, _: &str) -> AgentdResult<()> {
+        fn fail(_: &RestoreHostContext, _: &str) -> AgentdResult<UncommittedHostnameChange> {
             Err(AgentdError::Init("read-only /etc".into()))
         }
 
@@ -7105,6 +7126,115 @@ mod tests {
                 hostname: Some("tenant-a".into()),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn restore_hostname_skips_mutation_on_tcp_reset_failure_and_rolls_back_on_thaw_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static APPLY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ROLLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn record_with_rollback(
+            _: &RestoreHostContext,
+            _: &str,
+        ) -> AgentdResult<UncommittedHostnameChange> {
+            APPLY_CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(UncommittedHostnameChange::with_callback(|| {
+                ROLLBACK_CALLS.fetch_add(1, Ordering::SeqCst);
+            }))
+        }
+        fn fail_tcp_reset() -> std::io::Result<()> {
+            Err(std::io::Error::other("netlink reset failed"))
+        }
+
+        let mut state = AgentState {
+            apply_restore_hostname: record_with_rollback,
+            reset_external_tcp: fail_tcp_reset,
+            ..AgentState::default()
+        };
+        let (mut sender, _output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: None,
+            default_env: Vec::new(),
+        };
+        let mut workload = crate::workload::tests::fake_latch();
+        workload.freeze("capture").unwrap();
+
+        let request = Message::with_payload(
+            MessageType::WorkloadThaw,
+            0,
+            &WorkloadThaw {
+                attempt_id: "capture".into(),
+                mode: WorkloadThawMode::RestoreResetTcp,
+                hostname: Some("tenant-a".into()),
+            },
+        )
+        .unwrap();
+        let mut encoded = Vec::new();
+        handle_message(
+            request,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut encoded,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            decode_reply_skipping_credit(&mut BytesMut::from(encoded.as_slice())).t,
+            MessageType::CoreError
+        );
+        assert!(workload.is_frozen());
+        assert_eq!(APPLY_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(ROLLBACK_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(state.restored_attempt, None);
+
+        fn ok_tcp_reset() -> std::io::Result<()> {
+            Ok(())
+        }
+
+        state.reset_external_tcp = ok_tcp_reset;
+        let mut failing_workload = crate::workload::tests::fake_latch_failing_thaw();
+        failing_workload.freeze("capture-thaw-fail").unwrap();
+        let thaw_fail_request = Message::with_payload(
+            MessageType::WorkloadThaw,
+            1,
+            &WorkloadThaw {
+                attempt_id: "capture-thaw-fail".into(),
+                mode: WorkloadThawMode::RestoreResetTcp,
+                hostname: Some("tenant-a".into()),
+            },
+        )
+        .unwrap();
+        let mut thaw_fail_encoded = Vec::new();
+        handle_message(
+            thaw_fail_request,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut thaw_fail_encoded,
+            &config,
+            &mut failing_workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            decode_reply_skipping_credit(&mut BytesMut::from(thaw_fail_encoded.as_slice())).t,
+            MessageType::CoreError
+        );
+        assert_eq!(APPLY_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(ROLLBACK_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(state.restored_attempt, None);
     }
 
     #[tokio::test]

@@ -64,6 +64,16 @@ pub fn validate_hostname(hostname: Option<&str>) -> TypesResult<()> {
         )));
     }
 
+    Ok(())
+}
+
+/// Validate a replacement hostname applied during a full-memory restore thaw.
+pub fn validate_restore_hostname(hostname: Option<&str>) -> TypesResult<()> {
+    validate_hostname(hostname)?;
+    let Some(hostname) = hostname else {
+        return Ok(());
+    };
+
     if !hostname
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
@@ -254,15 +264,23 @@ mod tests {
     }
 
     #[test]
-    fn validate_hostname_rejects_injection_and_control_characters() {
+    fn validate_hostname_preserves_legacy_non_ascii_hostnames() {
+        validate_hostname(Some("café")).unwrap();
+    }
+
+    #[test]
+    fn validate_restore_hostname_rejects_injection_control_and_non_ascii_characters() {
+        validate_restore_hostname(None).unwrap();
+        validate_restore_hostname(Some("tenant-01.prod_a")).unwrap();
         for bad in [
             "a\n10.0.0.1 evil.internal",
             "a evil.internal",
             "a\tb",
             "a\0b",
             "a#comment",
+            "café",
         ] {
-            assert!(validate_hostname(Some(bad)).is_err(), "{bad:?}");
+            assert!(validate_restore_hostname(Some(bad)).is_err(), "{bad:?}");
         }
     }
 }
