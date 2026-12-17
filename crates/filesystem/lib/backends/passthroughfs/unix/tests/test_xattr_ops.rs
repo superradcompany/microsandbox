@@ -428,12 +428,34 @@ fn test_symlink_xattr_roundtrip() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn test_listxattr_without_handle_requires_host_read_permission() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    // Root can open files for reading even when their mode denies it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let sb = TestSandbox::with_config(|mut cfg| {
+        cfg.stat_virtualization = StatVirtualization::Off;
+        cfg
+    });
+    let path = sb.host_create_file("write-only", b"");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).unwrap();
+    let entry = sb.lookup_root("write-only").unwrap();
+
+    TestSandbox::assert_errno(sb.fs.listxattr(sb.ctx(), entry.inode, 0), LINUX_EACCES);
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let reply = sb.fs.listxattr(sb.ctx(), entry.inode, 0).unwrap();
+    assert!(matches!(reply, ListxattrReply::Count(0)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn test_real_host_symlink_xattr_queries_are_empty_in_relaxed_and_off() {
-    // Linux cannot attach user.* xattrs to real symlinks, and the host's
-    // llistxattr returns 0 for them. Guest queries must match that empty
-    // result instead of failing with ELOOP when the backend tries to open the
-    // symlink. Relaxed and Off create real host symlinks; Strict uses a
-    // file-backed regular file and follows the normal xattr path.
+    // Linux cannot attach user.* xattrs to real symlinks. Guest queries
+    // should return an empty result instead of failing to open the link.
     for stat_virtualization in [StatVirtualization::Relaxed, StatVirtualization::Off] {
         let sb = TestSandbox::with_config(|mut cfg| {
             cfg.stat_virtualization = stat_virtualization;

@@ -212,7 +212,7 @@ pub(crate) fn do_listxattr(
         fs,
         ino,
         || {
-            // A real host symlink has no xattrs on Linux; llistxattr returns 0.
+            // Linux real symlinks cannot carry guest-visible user.* xattrs.
             if size == 0 {
                 Ok(ListxattrReply::Count(0))
             } else {
@@ -389,10 +389,9 @@ fn open_xattr_fd(fs: &PassthroughFs, ino: u64) -> io::Result<i32> {
 /// Run an xattr operation against the inode's pinned handle or host object.
 ///
 /// Holding the handle lock keeps checkpoint handle replacement from closing it.
-/// On Linux, the inode fd is resolved once and used directly through
-/// `/proc/self/fd`; this avoids a second lookup in `open_inode_fd` and gives
-/// real symlinks a chance to answer without opening them. macOS keeps using
-/// the xattr-capable symlink fd helper.
+/// On Linux, classify the pinned inode before reopening it. Real symlinks
+/// are handled without following them. Other inodes are reopened read-only
+/// to preserve host read permission checks, including for listxattr.
 fn with_xattr_fd<T>(
     fs: &PassthroughFs,
     ino: u64,
@@ -407,12 +406,10 @@ fn with_xattr_fd<T>(
 
     #[cfg(target_os = "linux")]
     {
-        let inode_fd = inode::get_inode_fd(fs, ino)?;
-        let st = platform::fstat(inode_fd.raw())?;
-        if platform::mode_file_type(st.st_mode) == platform::MODE_LNK {
+        let Some(file) = inode::open_non_symlink_inode_fd_linux(fs, ino, libc::O_RDONLY)? else {
             return on_symlink();
-        }
-        operation(inode_fd.raw())
+        };
+        operation(file.as_raw_fd())
     }
 
     #[cfg(target_os = "macos")]
