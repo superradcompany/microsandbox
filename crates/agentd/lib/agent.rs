@@ -2692,7 +2692,13 @@ async fn thaw_workload_attempt(
             Ok(Ok(()))
         }
         Err(error) => {
-            revert_hostname_change(uncommitted_hostname.take()).await;
+            if let Some(mut change) = uncommitted_hostname.take() {
+                if workload.refreeze_if_uncertain(&request.attempt_id) {
+                    revert_hostname_change(Some(change)).await;
+                } else {
+                    change.commit();
+                }
+            }
             Ok(Err(error))
         }
     }

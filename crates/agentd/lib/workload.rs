@@ -213,6 +213,30 @@ impl WorkloadLatch {
         Ok(())
     }
 
+    pub(crate) fn refreeze_if_uncertain(&mut self, attempt_id: &str) -> bool {
+        match &self.state {
+            LatchState::Frozen {
+                attempt_id: current,
+            } if current == attempt_id => true,
+            LatchState::RecoveryRequired {
+                attempt_id: current,
+            } if current == attempt_id => {
+                let Ok(freezer) = self.freezer() else {
+                    return false;
+                };
+                if freezer.set_frozen(true).is_ok() {
+                    self.state = LatchState::Frozen {
+                        attempt_id: attempt_id.to_string(),
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn with_freezer(freezer: Box<dyn FreezerControl>) -> Self {
         Self {
             freezer: Some(freezer),
