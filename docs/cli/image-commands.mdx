@@ -148,12 +148,15 @@ Remove cached images that are not used by any sandbox or indexed snapshot, then 
 ```bash Shell
 msb image prune
 msb image prune --yes
+msb image prune --yes --dangling-only
 msb image prune --yes --exclude-from /etc/microsandbox/keep-images.txt
 msb image prune --format json
 ```
 </CodeGroup>
 
-Images referenced by sandboxes or indexed snapshots are kept. Pass `--exclude-from <PATH>` (repeatable) to pin additional OCI image references from a line-oriented text file (one reference per line; surrounding whitespace is trimmed, blank lines and `#` comments are ignored). Entries are normalized using the same OCI reference rules as `msb pull`, so short names like `alpine:3.20` preserve `docker.io/library/alpine:3.20` and its layers. If an `--exclude-from` file is missing, unreadable, or contains an invalid image reference, `msb image prune` exits with an error without deleting anything.
+Images referenced by sandboxes or indexed snapshots are kept. Default prune is unchanged and also removes idle referenced images. Pass `--dangling-only` to remove only manifests that no image reference points to, together with their exclusive fsmeta, VMDK, and layer artifacts. Every tagged or digest reference is kept even when idle, and no image reference is removed, so the report shows `image_refs_removed: 0`.
+
+Pass `--exclude-from <PATH>` (repeatable) to pin additional OCI image references from a line-oriented text file (one reference per line; surrounding whitespace is trimmed, blank lines and `#` comments are ignored). Entries are normalized using the same OCI reference rules as `msb pull`, so short names like `alpine:3.20` preserve `docker.io/library/alpine:3.20` and its layers. If an `--exclude-from` file is missing, unreadable, or contains an invalid image reference, `msb image prune` exits with an error without deleting anything. `--exclude-from` is rejected with `--dangling-only` because no image reference is removed; the command fails before reading any exclude file.
 
 `msb rmi --force` can remove a specific reference, but retains backing and cached metadata needed by those dependencies and refuses to remove a reference held by an active operation. Retained metadata files may remain after the last dependency is removed; pruning does not sweep unindexed metadata files.
 
@@ -164,6 +167,7 @@ Concurrent cleanup requires every accessing CLI and SDK to participate in the le
 | Flag | Description |
 |------|-------------|
 | `-y`, `--yes` | Skip the confirmation prompt |
+| `--dangling-only` | Remove only manifests that no image reference points to; keeps every referenced image |
 | `--exclude-from <PATH>` | Exclude OCI image references listed in a file from pruning (one per line; repeatable) |
 | `--format` | Output format (`json`) |
 | `-q`, `--quiet` | Suppress output |

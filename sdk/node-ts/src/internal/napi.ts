@@ -35,6 +35,7 @@ export interface NativeBindings {
   readonly configuredProviderKind: () => "local" | "remote";
   readonly providerInfo: () => string;
   readonly Context: new (optionsJson: string) => NapiContext;
+  readonly supportsDanglingOnlyImagePrune?: () => boolean;
   readonly supportsPortModification?: () => boolean;
   readonly supportsSecretPolicyModification?: () => boolean;
   readonly supportsModifyMounts?: () => boolean;
@@ -81,7 +82,7 @@ export interface NativeBindings {
   readonly imageList: () => Promise<NapiImageInfo[]>;
   readonly imageInspect: (reference: string) => Promise<NapiImageDetail>;
   readonly imageRemove: (reference: string, force?: boolean) => Promise<void>;
-  readonly imagePrune: () => Promise<NapiImagePruneReport>;
+  readonly imagePrune: (danglingOnly?: boolean) => Promise<NapiImagePruneReport>;
   readonly storageUsage?: () => Promise<NapiStorageUsage>;
   readonly storagePrune?: (dryRun?: boolean, olderThanSeconds?: number) => Promise<NapiMemoryCacheReport>;
   readonly imageLoad: (
