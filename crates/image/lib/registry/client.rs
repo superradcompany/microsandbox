@@ -16,9 +16,12 @@ use std::{
     io,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use oci_client::{Client, manifest::ImageIndexEntry};
@@ -100,6 +103,8 @@ struct MaterializeLayersRequest<'a> {
     materialization: RootfsMaterialization,
     progress: Option<PullProgressSender>,
     staged_layers: Option<Arc<crate::archive::StagedLayerGuard>>,
+    /// Once set, the layer pipeline aborts its tasks and returns `Interrupted`.
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Per-layer pipeline success: EROFS image written, data-stripped tree + data map retained.
@@ -379,6 +384,7 @@ impl Registry {
             RootfsMaterialization::Layered,
             None,
             None,
+            None,
         )
         .await
     }
@@ -446,6 +452,7 @@ impl Registry {
         .map_err(|error| ImageError::Io(io::Error::other(error)))?
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn materialize_cached_rootfs(
         &self,
         reference: &oci_client::Reference,
@@ -454,6 +461,7 @@ impl Registry {
         materialization: RootfsMaterialization,
         staged_layers: Option<Arc<crate::archive::StagedLayerGuard>>,
         progress: Option<PullProgressSender>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> ImageResult<PullResult> {
         let manifest_digest: Digest = metadata.manifest_digest.parse()?;
         let layer_descriptors = metadata
@@ -482,8 +490,12 @@ impl Registry {
             materialization,
             progress,
             staged_layers,
+            cancel: cancel.clone(),
         })
         .await?;
+        if is_cancelled(cancel.as_deref()) {
+            return Err(interrupted_error());
+        }
 
         let layer_diff_ids = diff_ids
             .iter()
@@ -746,6 +758,7 @@ impl Registry {
             materialization: options.materialization,
             progress: progress.clone(),
             staged_layers: None,
+            cancel: None,
         })
         .await?;
 
@@ -990,6 +1003,7 @@ impl Registry {
             materialization,
             progress,
             staged_layers,
+            cancel,
         } = request;
 
         // Validate all diff_ids parse as digests before spawning layer tasks.
@@ -1254,17 +1268,19 @@ impl Registry {
                     // Write to a temp file, then atomic rename to the final path.
                     // This prevents partial files from being visible to concurrent readers.
                     let temp_path = layer_work_path(&tmp_dir, &diff_id_digest, "erofs.part");
-                    let part_guard = scopeguard::guard(temp_path.clone(), |path| {
-                        let _ = std::fs::remove_file(path);
-                    });
                     let erofs_final = erofs_path.clone();
                     let diff_id_for_join = diff_id.clone();
                     let write_started_at = Instant::now();
                     let worker_leases = _leases.clone();
+                    // From here the blocking worker owns the layer lock, so it also owns
+                    // cleanup of the work files. It unlinks them before the lock drops, even
+                    // if this task is aborted mid-write, so it never touches a file that a
+                    // later lock holder is writing.
+                    let worker_spool = scopeguard::ScopeGuard::into_inner(spool_guard);
                     let (data_map, mut tree) = tokio::task::spawn_blocking(move || {
                         let _protection = (materializer_guard, worker_leases);
-                        let data_map = erofs::write_erofs(&tree, &temp_path)?;
-                        std::fs::rename(&temp_path, &erofs_final).map_err(erofs::ErofsError::Io)?;
+                        let data_map =
+                            write_layer_erofs(&tree, &temp_path, &erofs_final, &worker_spool)?;
                         Ok::<(erofs::ErofsDataMap, FileTree), erofs::ErofsError>((data_map, tree))
                     })
                     .await
@@ -1297,12 +1313,8 @@ impl Registry {
 
                     // Tarball cleanup is deferred — with duplicate layer digests,
                     // another task may still need the same blob. Tarballs are cleaned
-                    // up after all layer tasks complete.
-                    let _ = tokio::fs::remove_file(&spool_path).await;
-                    // Success: disarm the guards so they cannot race a later process that
-                    // reuses these per-layer work paths.
-                    scopeguard::ScopeGuard::into_inner(spool_guard);
-                    scopeguard::ScopeGuard::into_inner(part_guard);
+                    // up after all layer tasks complete. The spool file was already
+                    // removed by the EROFS worker.
 
                     if let Some(ref p) = progress {
                         p.send(PullProgress::LayerMaterializeComplete {
@@ -1321,7 +1333,8 @@ impl Registry {
             .collect();
 
         // Wait for all layer tasks to complete. Collect trees + data maps.
-        let mut layer_results = wait_for_layer_tree_pipeline(layer_tasks).await?;
+        let mut layer_results =
+            wait_for_layer_tree_pipeline(layer_tasks, cancel.as_deref()).await?;
         layer_results.sort_by_key(|r| r.layer_index);
 
         if !materialization.includes_layered() {
@@ -1932,10 +1945,66 @@ fn resolve_cached_metadata_pull_result_for_platform(
     Ok(Some(CachedPullInfo { result, metadata }))
 }
 
+/// Write one layer's EROFS image to `temp_path` and rename it into place.
+///
+/// Both per-layer work files (`temp_path` and the ingest `spool_path`) are unlinked before
+/// this returns, on success and on failure. Callers run it while holding the layer lock so
+/// the cleanup can never remove a file that the next lock holder has started writing.
+fn write_layer_erofs(
+    tree: &FileTree,
+    temp_path: &Path,
+    erofs_final: &Path,
+    spool_path: &Path,
+) -> Result<erofs::ErofsDataMap, erofs::ErofsError> {
+    let _cleanup = scopeguard::guard((), |()| {
+        let _ = std::fs::remove_file(temp_path);
+        let _ = std::fs::remove_file(spool_path);
+    });
+    let data_map = erofs::write_erofs(tree, temp_path)?;
+    std::fs::rename(temp_path, erofs_final).map_err(erofs::ErofsError::Io)?;
+    Ok(data_map)
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn interrupted_error() -> ImageError {
+    ImageError::Io(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "image materialization cancelled",
+    ))
+}
+
+/// How often a cancellable layer pipeline checks its cancellation flag.
+const LAYER_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 async fn wait_for_layer_tree_pipeline(
     layer_tasks: Vec<JoinHandle<Result<LayerPipelineTreeSuccess, LayerPipelineFailure>>>,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<Vec<LayerPipelineTreeSuccess>> {
-    let outcomes = futures::future::join_all(layer_tasks).await;
+    let outcomes = match cancel {
+        None => futures::future::join_all(layer_tasks).await,
+        Some(flag) => {
+            let aborts: Vec<_> = layer_tasks.iter().map(JoinHandle::abort_handle).collect();
+            // Abort on cancellation and also if this future is dropped, so tasks stuck on
+            // another process's layer lock do not outlive the caller or keep progress
+            // senders alive. Aborted tasks run their async cleanup guards.
+            let _abort_on_drop = scopeguard::guard(aborts, |aborts| {
+                aborts.iter().for_each(tokio::task::AbortHandle::abort);
+            });
+            let mut join = std::pin::pin!(futures::future::join_all(layer_tasks));
+            loop {
+                if flag.load(Ordering::Relaxed) {
+                    return Err(interrupted_error());
+                }
+                tokio::select! {
+                    outcomes = &mut join => break outcomes,
+                    _ = tokio::time::sleep(LAYER_CANCEL_POLL_INTERVAL) => {}
+                }
+            }
+        }
+    };
     let mut results = Vec::new();
     let mut first_error: Option<ImageError> = None;
 
@@ -2210,10 +2279,13 @@ mod tests {
 
     use oci_client::manifest::{ImageIndexEntry, Platform as OciPlatform};
 
+    use std::sync::{Arc, atomic::AtomicBool};
+
     use super::{
         LayerDescriptor, MaterializeLayersRequest, Platform, layer_work_path,
         read_erofs_layer_metadata, resolve_cached_metadata_pull_result_async,
-        resolve_cached_pull_result, resolve_platform_digest,
+        resolve_cached_pull_result, resolve_platform_digest, wait_for_layer_tree_pipeline,
+        write_layer_erofs,
     };
     use crate::{
         cache::{CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, GlobalCache},
@@ -2227,6 +2299,69 @@ mod tests {
             FileData, FileTree, InodeMetadata, RegularFileId, RegularFileNode, TreeNode, Xattr,
         },
     };
+
+    #[test]
+    fn write_layer_erofs_failure_removes_work_files() {
+        let dir = tempdir().unwrap();
+        let temp_path = dir.path().join("layer.erofs.part");
+        let spool_path = dir.path().join("layer.spool");
+        std::fs::write(&spool_path, b"spool").unwrap();
+        // The rename target's parent does not exist, so the write succeeds and the rename fails.
+        let erofs_final = dir.path().join("missing").join("layer.erofs");
+
+        let result = write_layer_erofs(&FileTree::new(), &temp_path, &erofs_final, &spool_path);
+
+        assert!(result.is_err());
+        assert!(!temp_path.exists());
+        assert!(!spool_path.exists());
+    }
+
+    #[test]
+    fn write_layer_erofs_success_leaves_only_final_image() {
+        let dir = tempdir().unwrap();
+        let temp_path = dir.path().join("layer.erofs.part");
+        let spool_path = dir.path().join("layer.spool");
+        std::fs::write(&spool_path, b"spool").unwrap();
+        let erofs_final = dir.path().join("layer.erofs");
+
+        write_layer_erofs(&FileTree::new(), &temp_path, &erofs_final, &spool_path).unwrap();
+
+        assert!(erofs_final.exists());
+        assert!(!temp_path.exists());
+        assert!(!spool_path.exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_layer_pipeline_aborts_stuck_tasks() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        // Stands in for a layer task waiting on another process's lock while it still
+        // holds a progress sender.
+        let task = tokio::spawn(async move {
+            let _tx = tx;
+            std::future::pending::<
+                Result<super::LayerPipelineTreeSuccess, super::LayerPipelineFailure>,
+            >()
+            .await
+        });
+        let cancel = Arc::new(AtomicBool::new(true));
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            wait_for_layer_tree_pipeline(vec![task], Some(&cancel)),
+        )
+        .await
+        .expect("cancelled pipeline must not wait for its tasks");
+
+        match result {
+            Err(ImageError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::Interrupted),
+            Err(other) => panic!("expected interrupted error, got {other:?}"),
+            Ok(_) => panic!("expected interrupted error, got success"),
+        }
+        // The aborted task drops its sender, so the receiver sees the channel close.
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("aborted task should release its sender");
+    }
 
     #[test]
     fn test_platform_resolver_prefers_exact_variant() {
@@ -2957,6 +3092,7 @@ mod tests {
                 materialization: RootfsMaterialization::Flat,
                 progress: None,
                 staged_layers: None,
+                cancel: None,
             })
             .await
             .unwrap();
@@ -2993,6 +3129,7 @@ mod tests {
                 materialization: RootfsMaterialization::Layered,
                 progress: None,
                 staged_layers: None,
+                cancel: None,
             })
             .await
             .unwrap();

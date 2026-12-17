@@ -173,6 +173,50 @@ struct PullOverrides {
     explicit_auth: Option<microsandbox_image::RegistryAuth>,
 }
 
+/// SIGINT/SIGTERM listeners for long-running image operations.
+struct TerminationSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl TerminationSignals {
+    /// Register synchronously so a signal arriving before the first await is not missed.
+    #[cfg(unix)]
+    fn register() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn register() -> io::Result<Self> {
+        Ok(Self {})
+    }
+
+    /// Wait for a signal and return the conventional `128 + signo` exit code.
+    #[cfg(unix)]
+    async fn recv(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.interrupt.recv() => 130,
+            _ = self.terminate.recv() => 143,
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn recv(&mut self) -> i32 {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -694,46 +738,6 @@ pub async fn run_inspect(args: ImageInspectArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// SIGINT/SIGTERM listeners for long-running image operations.
-struct TerminationSignals {
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-}
-
-impl TerminationSignals {
-    /// Register synchronously so a signal arriving before the first await is not missed.
-    #[cfg(unix)]
-    fn register() -> io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-        })
-    }
-
-    #[cfg(not(unix))]
-    fn register() -> io::Result<Self> {
-        Ok(Self {})
-    }
-
-    /// Wait for a signal and return the conventional `128 + signo` exit code.
-    #[cfg(unix)]
-    async fn recv(&mut self) -> i32 {
-        tokio::select! {
-            _ = self.interrupt.recv() => 130,
-            _ = self.terminate.recv() => 143,
-        }
-    }
-
-    #[cfg(not(unix))]
-    async fn recv(&mut self) -> i32 {
-        let _ = tokio::signal::ctrl_c().await;
-        130
-    }
-}
-
 /// Execute `msb image load` / `msb load`.
 pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     let backend = crate::commands::common::resolve_local_backend()?;
@@ -757,6 +761,7 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| "archive".to_string());
     let (progress, sender) = microsandbox_image::progress_channel();
     let (display_ready_tx, display_ready_rx) = mpsc::sync_channel(1);
+    let (display_done_tx, display_done_rx) = mpsc::sync_channel(1);
     let display_thread = std::thread::spawn(move || -> anyhow::Result<()> {
         let mut display = ui::PullProgressDisplay::load(&label, quiet);
         let _ = display_ready_tx.send(());
@@ -765,6 +770,7 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
             display.handle_event(event);
         }
         display.finish();
+        let _ = display_done_tx.send(());
         Ok(())
     });
     let _ = display_ready_rx.recv();
@@ -809,8 +815,8 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     let loaded = match loaded {
         Some(result) => result,
         None => {
-            // Stop staging at the next chunk so the worker unlinks its partial blob, then
-            // give it a moment to finish. Dropping `load` runs the async cleanup guards.
+            // Staging stops at the next chunk and unlinks its partial blob; the layer
+            // pipeline aborts its tasks. Give both a moment to finish, then drop `load`.
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut load).await;
             Err(microsandbox_image::ImageError::Io(std::io::Error::new(
@@ -821,13 +827,15 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     };
     drop(load);
 
+    if let Some(code) = interrupted {
+        // Do not wait on the progress channel: a stray sender must not hold up exit.
+        let _ = display_done_rx.recv_timeout(std::time::Duration::from_secs(1));
+        std::process::exit(code);
+    }
     match display_thread.join() {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(error = %error, "failed to render load progress"),
         Err(_) => tracing::warn!("load progress thread panicked"),
-    }
-    if let Some(code) = interrupted {
-        std::process::exit(code);
     }
     let loaded = loaded?;
 

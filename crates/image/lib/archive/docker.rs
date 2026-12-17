@@ -461,6 +461,7 @@ where
                 materialization,
                 Some(staged_layers.clone()),
                 progress.clone(),
+                options.cancel.clone(),
             )
             .await?;
         if !image.warm {
