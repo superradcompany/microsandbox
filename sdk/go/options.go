@@ -1357,8 +1357,8 @@ type NetworkConfig struct {
 // InterfaceOverrides pins guest interface identity and derivation pools.
 // Nil fields are derived from the sandbox slot.
 type InterfaceOverrides struct {
-	// MAC is six colon- or dash-delimited hex octets, for example
-	// "02:4d:53:42:00:01".
+	// MAC is six hex octets separated consistently by ":" or "-", for
+	// example "02:4d:53:42:00:01".
 	MAC *string
 
 	// MTU is 1 to 65535. Nil uses 1500.

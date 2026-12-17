@@ -951,7 +951,6 @@ struct InterfaceOverridesOpts {
 }
 
 #[derive(serde::Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 struct NetworkOpts {
     /// Removed preset field retained only to return migration guidance instead
     /// of silently accepting JSON from an older Go SDK.
@@ -8538,11 +8537,7 @@ mod tests {
     }
 
     #[test]
-    fn network_opts_reject_unknown_fields_but_accept_flat_pools() {
-        assert!(
-            serde_json::from_value::<super::NetworkOpts>(serde_json::json!({"bogus": true}))
-                .is_err()
-        );
+    fn network_interface_opts_reject_unknown_fields() {
         assert!(
             serde_json::from_value::<super::NetworkOpts>(
                 serde_json::json!({"interface": {"bogus": true}})
@@ -8560,6 +8555,22 @@ mod tests {
             serde_json::from_value(serde_json::json!({"ipv4_pool": "10.93.0.0/16"})).unwrap();
         assert!(flat.interface.is_none());
         assert_eq!(flat.ipv4_pool.as_deref(), Some("10.93.0.0/16"));
+    }
+
+    #[test]
+    fn network_opts_accept_historical_on_secret_violation_payload() {
+        let net: super::NetworkOpts = serde_json::from_value(serde_json::json!({
+            "ipv4_pool": "10.94.0.0/16",
+            "strict": true,
+            "trust_host_cas": true,
+            "on_secret_violation": "block-and-terminate"
+        }))
+        .unwrap();
+
+        assert_eq!(net.ipv4_pool.as_deref(), Some("10.94.0.0/16"));
+        assert_eq!(net.strict, Some(true));
+        assert_eq!(net.trust_host_cas, Some(true));
+        assert!(net.secret_violation_action.is_none());
     }
 
     #[tokio::test]
