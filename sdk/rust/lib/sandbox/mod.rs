@@ -84,7 +84,7 @@ pub mod ssh;
 // Windows-only in shipping builds, but kept compiled under `test` so the
 // platform-independent encoding logic is covered on every host.
 mod status;
-#[cfg(any(windows, test))]
+#[cfg(any(unix, windows, test))]
 pub(crate) mod terminal;
 mod types;
 #[cfg(feature = "local")]
@@ -217,7 +217,7 @@ pub use metrics::{
     all_sandbox_metrics_reports_local, sandbox_metrics_report_local,
 };
 #[cfg(feature = "net")]
-pub use microsandbox_network::builder::SecretBuilder;
+pub use microsandbox_network::builder::{SecretBuilder, SecretsBuilder};
 #[cfg(feature = "net")]
 pub use microsandbox_network::config::{NetworkConfig, PublishedPort};
 #[cfg(feature = "net")]

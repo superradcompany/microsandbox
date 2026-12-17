@@ -44,6 +44,7 @@ from microsandbox import (
     Sandbox,
     Secret,
     SecretChangeKind,
+    SecretDefaults,
     SecretEntry,
     SecurityProfile,
     SnapshotCopyBuilder,
@@ -106,6 +107,7 @@ def test_native_methods_reject_raw_enum_strings() -> None:
         lambda: NetworkDestination(kind="any")._to_dict(),
         lambda: PortBinding(8000, 8000, protocol="tcp")._to_dict(),
         lambda: Rlimit(resource="cpu", soft=1, hard=1)._to_dict(),
+        lambda: SecretDefaults(violation_action="block")._to_dict(),
         lambda: SecretEntry(
             env_var="API_KEY",
             value="secret",
@@ -158,6 +160,7 @@ def test_new_enum_domains_have_canonical_values() -> None:
             "PortBinding",
         ),
         ({"network": {"custom_policy": {"default_egress": "deny"}}}, "Network"),
+        ({"secret_defaults": {"violation_action": "block"}}, "SecretDefaults"),
         (
             {
                 "secrets": [

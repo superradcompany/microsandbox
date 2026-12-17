@@ -142,6 +142,13 @@ func TestEventRecordingFiltersRefuseOlderNativeLibrary(t *testing.T) {
 	expectUnsupported(t, err)
 }
 
+func TestSandboxSecretPassthroughRefusesOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	opts := CreateOptions{AllowSecretPlaceholdersFor: []string{"api.anthropic.com"}}
+	_, err := CreateSandbox(context.Background(), "secret-passthrough-compat", opts)
+	expectUnsupported(t, err)
+}
+
 // A current native library exposes the capability markers.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	path := os.Getenv("MSB_CURRENT_SURFACE_NATIVE")
@@ -174,6 +181,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.RequireEventRecordingFilters(); err != nil {
 		t.Errorf("event recording filters marker missing: %v", err)
+	}
+	if err := library.CheckSandboxSecretPassthrough([]string{"api.anthropic.com"}); err != nil {
+		t.Errorf("sandbox secret passthrough marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")

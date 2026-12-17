@@ -176,6 +176,27 @@ fn prohibited_selection_is_visible_but_cannot_be_used() {
 }
 
 #[test]
+fn catalog_commands_report_invalid_database_max_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut command = command(dir.path(), &["ls"]);
+    command.env("MSB_BACKEND", "local");
+
+    std::fs::write(&path, r#"{"database":{"max_connections":1}}"#).unwrap();
+    let valid = command.output().unwrap();
+    assert!(valid.status.success(), "{valid:?}");
+
+    std::fs::write(&path, r#"{"database":{"max_connections":0}}"#).unwrap();
+    let invalid = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert_eq!(invalid.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("invalid config: database.max_connections must be at least 1"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn cloud_context_uses_explicit_selection_without_contacting_the_endpoint() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

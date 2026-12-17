@@ -199,6 +199,9 @@ func (s *Sandboxes) createWithProgress(ctx context.Context, name string, config 
 			return failedCreationProgress(wrapFFI(err))
 		}
 	}
+	if err := destination.Library().CheckSandboxSecretPassthrough(config.secretDefaults.AllowPlaceholdersFor); err != nil {
+		return failedCreationProgress(wrapFFI(err))
+	}
 	return sandboxWithProgress(ctx, destination.Library(), func(id uint64) (*ffi.Sandbox, error) {
 		options := buildFFICreateOptions(config)
 		options.CreationProgress = id

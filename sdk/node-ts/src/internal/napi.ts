@@ -232,6 +232,7 @@ export interface NapiSandboxBuilderSetters {
   vsock(hostPath: string, port: number): this;
   vsockDgram(hostPath: string, port: number): this;
   secret(configure: (b: NapiSecretBuilder) => NapiSecretBuilder): this;
+  secrets(configure: (b: NapiSecretsBuilder) => NapiSecretsBuilder): this;
   secretEnv(envVar: string, value: string, allowedHost: string): this;
   env(key: string, value: string): this;
   envs(vars: Record<string, string>): this;
@@ -1131,6 +1132,11 @@ export interface NapiSecretBuilder {
   substituteInBody(enabled: boolean): this;
   violationAction(action: string): this;
   build(): NapiSecretEntry;
+}
+
+export interface NapiSecretsBuilder {
+  allowPlaceholdersFor(host: string): this;
+  violationAction(action: string): this;
 }
 
 export interface NapiSecretEntry {

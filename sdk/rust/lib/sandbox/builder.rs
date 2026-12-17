@@ -1,15 +1,17 @@
 //! Fluent builder for [`SandboxConfig`].
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 #[cfg(feature = "net")]
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 
 #[cfg(feature = "local")]
 use microsandbox_image::{PullProgressSender, snapshot::SnapshotRootDisk};
 #[cfg(feature = "net")]
-use microsandbox_network::builder::{NetworkBuilder, SecretBuilder};
+use microsandbox_network::builder::{NetworkBuilder, SecretBuilder, SecretsBuilder};
 #[cfg(feature = "net")]
 use microsandbox_network::policy::Rule;
 #[cfg(feature = "net")]
@@ -1335,6 +1337,18 @@ impl SandboxBuilder {
         }
     }
 
+    /// Configure sandbox-wide secret defaults.
+    ///
+    /// ```ignore
+    /// .secrets(|s| s
+    ///     .allow_placeholders_for("api.anthropic.com")
+    ///     .violation_action(SecretViolationAction::BlockAndLog))
+    /// ```
+    #[cfg(feature = "net")]
+    pub fn secrets(self, f: impl FnOnce(SecretsBuilder) -> SecretsBuilder) -> Self {
+        self.network(|network| network.secrets(f))
+    }
+
     /// Add a materialized secret entry.
     #[cfg(feature = "net")]
     pub fn secret_entry(
@@ -1812,7 +1826,15 @@ impl SandboxBuilder {
         ))
         .overlay(image_defaults.unwrap_or_default());
 
-        self.finish_config(Some(backend_config), Some(base), |_| {})
+        let config = self.finish_config(Some(backend_config), Some(base), |_| {})?;
+        #[cfg(feature = "net")]
+        {
+            let profile = backend_config
+                .resolved_config()
+                .effective_deployment_profile(config.spec.deployment_profile);
+            super::validation::validate_published_ports(&config.spec.network, profile)?;
+        }
+        Ok(config)
     }
 
     #[cfg(feature = "cloud")]
@@ -2280,13 +2302,11 @@ impl SandboxBuilder {
     /// Create the sandbox. Boots the VM with agentd ready.
     pub async fn create(self) -> MicrosandboxResult<Sandbox> {
         let detached = self.detached;
-        // Keep configuration and restore state off callers' stacks when they
-        // compose multiple creates in a single async task.
-        Box::pin(self.create_with_mode(
+        self.create_with_mode(
             detached,
             #[cfg(feature = "local")]
             None,
-        ))
+        )
         .await
     }
 
@@ -2336,11 +2356,11 @@ impl SandboxBuilder {
 
     /// Create the sandbox for detached/background use.
     pub async fn create_detached(self) -> MicrosandboxResult<Sandbox> {
-        Box::pin(self.create_with_mode(
+        self.create_with_mode(
             true,
             #[cfg(feature = "local")]
             None,
-        ))
+        )
         .await
     }
 
@@ -2462,40 +2482,54 @@ impl SandboxBuilder {
         Ok((handle, task))
     }
 
-    async fn create_with_mode(
-        mut self,
+    fn create_with_mode(
+        self,
         detached: bool,
         #[cfg(feature = "local")] progress: Option<PullProgressSender>,
-    ) -> MicrosandboxResult<Sandbox> {
-        let backend = self.context.clone();
-        #[cfg(feature = "local")]
-        if let Some(local) = backend.as_local() {
-            let mode = if detached {
-                SpawnMode::Detached
+    ) -> Pin<Box<impl Future<Output = MicrosandboxResult<Sandbox>>>> {
+        // Keep the future's construction temporaries out of callers' poll frames.
+        Box::pin(async move {
+            let backend = self.context.clone();
+            #[cfg(feature = "local")]
+            if let Some(local) = backend.as_local() {
+                let mode = if detached {
+                    SpawnMode::Detached
+                } else {
+                    SpawnMode::Attached
+                };
+                return local
+                    .create_sandbox(backend.clone(), self, mode, progress)
+                    .await;
+            }
+
+            // Cloud doesn't transmit progress information yet.
+            #[cfg(feature = "local")]
+            drop(progress);
+            self.create_nonlocal(backend, detached).await
+        })
+    }
+
+    fn create_nonlocal(
+        mut self,
+        backend: std::sync::Arc<dyn crate::Context>,
+        detached: bool,
+    ) -> Pin<Box<impl Future<Output = MicrosandboxResult<Sandbox>>>> {
+        Box::pin(async move {
+            #[cfg(feature = "cloud")]
+            if let Some(cloud) = backend.as_cloud() {
+                return cloud.create_from_builder(backend.clone(), self, true).await;
+            }
+            self.prepare(backend.clone()).await?;
+
+            // Custom backends receive a concrete request and own their configuration behavior.
+            let sandboxes = backend.sandbox_ops();
+            let config = self.finish(None, None)?;
+            if detached || config.resumed_from_full_snapshot() {
+                sandboxes.create_detached(backend.clone(), config).await
             } else {
-                SpawnMode::Attached
-            };
-            // Keep the local restore future off callers' stacks, including cloud callers.
-            return Box::pin(local.create_sandbox(backend.clone(), self, mode, progress)).await;
-        }
-
-        // Cloud doesn't transmit progress information yet.
-        #[cfg(feature = "local")]
-        drop(progress);
-        #[cfg(feature = "cloud")]
-        if let Some(cloud) = backend.as_cloud() {
-            return cloud.create_from_builder(backend.clone(), self, true).await;
-        }
-        self.prepare(backend.clone()).await?;
-
-        // Custom backends receive a concrete request and own their configuration behavior.
-        let sandboxes = backend.sandbox_ops();
-        let config = self.finish(None, None)?;
-        if detached || config.resumed_from_full_snapshot() {
-            sandboxes.create_detached(backend.clone(), config).await
-        } else {
-            sandboxes.create(backend.clone(), config, true).await
-        }
+                sandboxes.create(backend.clone(), config, true).await
+            }
+        })
     }
 }
 impl SandboxBuilder {
@@ -3789,6 +3823,63 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[test]
+    fn secrets_builder_retains_global_passthrough_and_per_secret_policy() {
+        let builder = SandboxBuilder::new("secrets")
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"))
+            .secret(|s| {
+                s.env("GITHUB_TOKEN")
+                    .value("test-token")
+                    .allow("api.github.com")
+                    .allow_placeholder_for("logs.example")
+            })
+            .secrets(|s| s.passthrough_hosts(["*.models.example"]));
+
+        assert!(builder.build_error.is_none());
+        let network = builder.local_network_config().unwrap();
+        assert!(network.tls.enabled);
+        assert_eq!(
+            network.secrets.passthrough_hosts,
+            Some(vec![
+                HostPattern::Exact("api.anthropic.com".into()),
+                HostPattern::Wildcard("*.models.example".into()),
+            ])
+        );
+        assert_eq!(network.secrets.violation_action, Default::default());
+        let secret = &network.secrets.secrets[0];
+        assert_eq!(
+            secret.allowed_hosts,
+            [HostPattern::Exact("api.github.com".into())]
+        );
+        assert_eq!(
+            secret.passthrough_hosts,
+            [HostPattern::Exact("logs.example".into())]
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secrets_builder_and_existing_violation_setters_apply_in_order() {
+        use microsandbox_types::SecretViolationAction::{Block, BlockAndLog, BlockAndTerminate};
+
+        let builder = SandboxBuilder::new("secrets")
+            .secret_violation_action(Block)
+            .secrets(|s| s.violation_action(BlockAndTerminate))
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"));
+
+        let network = builder.local_network_config().unwrap();
+        assert_eq!(network.secrets.violation_action, BlockAndTerminate);
+
+        let builder = builder.network(|n| n.secret_violation_action(BlockAndLog));
+        let network = builder.local_network_config().unwrap();
+        assert_eq!(network.secrets.violation_action, BlockAndLog);
+        assert_eq!(
+            network.secrets.passthrough_hosts,
+            Some(vec![HostPattern::Exact("api.anthropic.com".into())]),
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
     fn changing_violation_action_preserves_global_passthrough() {
         let mut builder = SandboxBuilder::new("secrets");
         let mut network = builder.local_network_config().unwrap();
@@ -4967,6 +5058,36 @@ mod tests {
             builder.config.spec.deployment_profile.unwrap(),
             DeploymentProfile::MultiTenant
         );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn published_port_overlaps_follow_effective_deployment_profile() {
+        use DeploymentProfile::{MultiTenant, SingleTenant};
+
+        for (requested, operator, allowed) in [
+            (SingleTenant, MultiTenant, true),
+            (MultiTenant, SingleTenant, false),
+        ] {
+            let defaults = GlobalConfigPatch::new().deployment_profile(operator);
+            let backend = BackendConfig::new(defaults, GlobalConfigPatch::new());
+            let result = SandboxBuilder::new("profile-test")
+                .image("alpine")
+                .deployment_profile(requested)
+                .port(8000, 80)
+                .port(8000, 90)
+                .finish_local(&backend, None);
+
+            if allowed {
+                assert_eq!(result.unwrap().spec.network.ports.len(), 2);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -6388,6 +6509,29 @@ mod tests {
         assert_eq!(rebuilt.spec.rlimits[1].resource, RlimitResource::Core);
         assert_eq!(rebuilt.spec.rlimits[1].soft, 0);
         assert_eq!(rebuilt.spec.rlimits[1].hard, 0);
+    }
+
+    #[cfg(all(feature = "cloud", feature = "net"))]
+    #[test]
+    fn published_ports_follow_the_creation_destination() {
+        use crate::test_support::{cloud_backend, local_backend};
+
+        let local = local_backend(Default::default());
+        let cloud = cloud_backend("http://127.0.0.1:1", "test-key").unwrap();
+        let builder = SandboxBuilder::for_context(local.clone().into(), "ports")
+            .image("alpine")
+            .port(8000, 80)
+            .port(8000, 90);
+
+        let config = builder.finish_cloud(cloud.config_sources()).unwrap();
+        assert_eq!(config.spec.network.ports.len(), 2);
+
+        let builder = SandboxBuilder::from_config_for_context(cloud.into(), config);
+        let result = builder.finish_local(local.config_sources(), None);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "invalid config: published port 127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"
+        );
     }
 
     #[cfg(feature = "net")]

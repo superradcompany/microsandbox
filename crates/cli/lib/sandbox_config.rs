@@ -1315,10 +1315,13 @@ fn absolutize_image(image: &mut ImageInput, base: &Path) {
 }
 
 fn absolutize_mounts(mounts: &mut [MountInput], base: &Path) {
+    // Preserve empty bind sources for validation after the config layers merge.
     for mount in mounts {
         match mount {
             MountInput::String(spec) => {
-                if let Some(index) = bind_mount_separator(spec) {
+                if let Some(index) = bind_mount_separator(spec)
+                    && !spec.starts_with(":/")
+                {
                     // YAML string mounts have always been config-relative bind
                     // paths, including bare sources such as `src`.
                     let source = absolute_path(Path::new(&spec[..index]), base);
@@ -1326,7 +1329,9 @@ fn absolutize_mounts(mounts: &mut [MountInput], base: &Path) {
                 }
             }
             MountInput::Object(object) => {
-                if let Some(path) = &mut object.bind {
+                if let Some(path) = &mut object.bind
+                    && !path.as_os_str().is_empty()
+                {
                     absolutize(path, base);
                 }
                 if let Some(path) = &mut object.disk {
@@ -1661,6 +1666,10 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
     let object = object.clone();
     let mut mount = MountBuilder::new(target);
     if let Some(path) = object.bind {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty(),
+            "volume source must not be empty"
+        );
         mount = mount.bind(path);
     } else if let Some(name) = object.named {
         mount = match object.create.unwrap_or(NamedCreateInput::Existing) {
@@ -2482,6 +2491,81 @@ network:
     }
 
     #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn published_port_overlaps_are_rejected_after_layering() {
+        use microsandbox::{Context, LocalContext};
+
+        use crate::commands::common::apply_sandbox_opts_after_config;
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalContext::builder()
+            .home(dir.path().join("home"))
+            .config_path(dir.path().join("config.json"))
+            .build()
+            .unwrap();
+
+        for (fields, cli_port, conflict) in [
+            (
+                "ports: ['8000:80']\nnetwork: {ports: ['8001:90']}",
+                None,
+                None,
+            ),
+            ("ports: ['8000:80', '8000:90/udp']", None, None),
+            (
+                "ports: ['127.0.0.1:8000:80', '127.0.0.2:8000:90']",
+                None,
+                None,
+            ),
+            ("ports: ['0:80', '0:90']", None, None),
+            (
+                "ports: ['8000:80']\nnetwork: {ports: ['8000:90']}",
+                None,
+                Some("127.0.0.1:8000:80/tcp overlaps 127.0.0.1:8000:90/tcp"),
+            ),
+            (
+                "ports: ['8000:80', '8000:90']",
+                None,
+                Some("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+            ),
+            (
+                "ports: ['8000-8002:80-82', '8001:90']",
+                None,
+                Some("127.0.0.1:8001:90/tcp overlaps 127.0.0.1:8001:81/tcp"),
+            ),
+            (
+                "ports: ['8000:80']",
+                Some("8000:90"),
+                Some("127.0.0.1:8000:90/tcp overlaps 127.0.0.1:8000:80/tcp"),
+            ),
+            (
+                "ports: ['0.0.0.0:8000:80', '127.0.0.1:8000:90']",
+                None,
+                Some("127.0.0.1:8000:90/tcp overlaps 0.0.0.0:8000:80/tcp"),
+            ),
+        ] {
+            let contents = format!("image: alpine\n{fields}\n");
+            let root = write_config(dir.path(), "ports.yaml", &contents);
+            let sources = SandboxConfigSources::default().source(SandboxConfigKind::Root, root);
+            let resolved = resolve(&sources).unwrap();
+            let builder = resolved.apply(local.sandboxes().builder("ports")).unwrap();
+            let opts = SandboxOpts {
+                port: cli_port.into_iter().map(str::to_owned).collect(),
+                ..Default::default()
+            };
+            let builder = apply_sandbox_opts_after_config(builder, &opts).unwrap();
+
+            let result = builder.build().await;
+
+            if let Some(conflict) = conflict {
+                let error = result.expect_err(fields);
+                assert!(error.to_string().contains(conflict), "{fields}: {error}");
+            } else {
+                assert_eq!(result.unwrap().spec.network.ports.len(), 2, "{fields}");
+            }
+        }
+    }
+
+    #[cfg(feature = "net")]
     #[test]
     fn published_port_ranges_reject_invalid_yaml() {
         let dir = tempfile::tempdir().unwrap();
@@ -3069,6 +3153,40 @@ patches:
             panic!("expected copy-file patch")
         };
         assert_eq!(copy.src, config_base.join("./app.toml"));
+    }
+
+    #[test]
+    fn create_resolution_rejects_empty_bind_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_config(
+            dir.path(),
+            "Sandboxfile",
+            "image: alpine\nmounts: [{bind: '', target: /x}]\n",
+        );
+        let sources = SandboxConfigSources::default().source(SandboxConfigKind::Root, file);
+
+        let error = resolve(&sources).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("volume source must not be empty")
+        );
+
+        let scoped_dir = dir.path().join("scoped");
+        fs::create_dir(&scoped_dir).unwrap();
+        let scoped = write_config(
+            &scoped_dir,
+            "filesystem.yaml",
+            "mounts: [{bind: '.', target: /x}]\n",
+        );
+        let expected_host = config_base(&scoped).unwrap().join(".");
+        let resolved = resolve(&sources.source(SandboxConfigKind::Filesystem, scoped)).unwrap();
+        let mounts = resolved.config_patch.mounts.unwrap();
+        let [VolumeMount::Bind { host, guest, .. }] = mounts.as_slice() else {
+            panic!("expected one bind mount, got {mounts:?}");
+        };
+        assert_eq!(host, &expected_host);
+        assert_eq!(guest, "/x");
     }
 
     #[test]

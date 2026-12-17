@@ -253,6 +253,8 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 		PortBindings:      buildFFIPortBindings(o.PortBindings),
 		Vsock:             buildFFIVsockRoutes(o.Vsock),
 		RegistryInsecure:  o.RegistryInsecure,
+
+		AllowSecretPlaceholdersFor: o.secretDefaults.AllowPlaceholdersFor,
 	}
 	if o.recordEvents != nil {
 		ffiOpts.RecordEvents = &o.recordEvents
@@ -344,6 +346,12 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 
 	if o.Network != nil {
 		ffiOpts.Network = buildFFINetwork(o.Network)
+	}
+	if o.secretDefaults.ViolationAction != ViolationActionDefault {
+		if ffiOpts.Network == nil {
+			ffiOpts.Network = &ffi.NetworkOptions{}
+		}
+		ffiOpts.Network.SecretViolationAction = string(o.secretDefaults.ViolationAction)
 	}
 	ffiOpts.Proxy = buildFFIOutboundProxy(o.Proxy)
 

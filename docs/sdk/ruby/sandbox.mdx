@@ -138,6 +138,14 @@ Create and start a sandbox. An existing name is an error unless replacement is r
     <div className="msb-param-desc">Secret injection entries; see the Networking reference.</div>
   </div>
   <div className="msb-param">
+    <div className="msb-param-key"><code>secret_defaults</code><span className="msb-type">Hash</span></div>
+    <div className="msb-param-desc">Sandbox-wide placeholder passthrough hosts and blocking action.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>allow_secret_placeholders_for</code><span className="msb-type">Array&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Hosts that may receive unchanged secret placeholders by default.</div>
+  </div>
+  <div className="msb-param">
     <div className="msb-param-key"><code>quiet_logs</code><span className="msb-type">Boolean</span></div>
     <div className="msb-param-desc">Suppress sandbox log output.</div>
   </div>

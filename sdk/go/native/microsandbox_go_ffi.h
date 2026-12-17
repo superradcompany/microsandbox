@@ -1079,6 +1079,11 @@ bool msb_supports_port_modification(void);
 bool msb_supports_secret_policy_modification(void);
 
 /**
+ * Capability marker for sandbox-wide placeholder passthrough in the Go bindings.
+ */
+bool msb_supports_sandbox_secret_passthrough(void);
+
+/**
  * Capability marker for fixed stdin bytes in the Go bindings.
  */
 bool msb_supports_exec_stdin_bytes(void);

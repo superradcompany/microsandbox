@@ -25,8 +25,9 @@ use magnus::{
     function, method, prelude::*, r_hash::ForEach, scan_args::scan_args, typed_data,
 };
 use microsandbox_core::{
-    AgentClientError, ChangeState, ContextKind, MicrosandboxError, MicrosandboxResult, Operation,
-    ServiceError, UnsupportedReason,
+    AgentClientError, ChangeState, ContextKind, HostPattern, MicrosandboxError, MicrosandboxResult,
+    NetworkSpecPatch, Operation, SandboxConfigPatch, SandboxSpecPatch, SecretViolationAction,
+    SecretsConfigPatch, ServiceError, UnsupportedReason,
     image::{Image, ImageHandle},
     logs::{LogEntry, LogOptions, LogSource},
     sandbox::{
@@ -641,6 +642,72 @@ fn apply_secret_options(
     Ok(builder)
 }
 
+fn apply_secret_defaults(
+    ruby: &Ruby,
+    builder: SandboxBuilder,
+    kwargs: RHash,
+) -> Result<SandboxBuilder, Error> {
+    let mut hosts = kwargs
+        .get(symbol("allow_secret_placeholders_for"))
+        .filter(|value| !value.is_nil())
+        .map(|value| string_array(value, "allow_secret_placeholders_for"))
+        .transpose()?
+        .unwrap_or_default();
+    let mut action = None;
+
+    if let Some(defaults) = keyword::<RHash>(kwargs, "secret_defaults")? {
+        reject_unknown_keywords(
+            ruby,
+            defaults,
+            &["allow_placeholders_for", "violation_action"],
+        )?;
+        if let Some(value) = defaults
+            .get(symbol("allow_placeholders_for"))
+            .filter(|v| !v.is_nil())
+        {
+            hosts.extend(string_array(
+                value,
+                "secret_defaults.allow_placeholders_for",
+            )?);
+        }
+        if let Some(value) = defaults
+            .get(symbol("violation_action"))
+            .filter(|v| !v.is_nil())
+        {
+            let value = string_value(value, "secret_defaults.violation_action")?;
+            action = Some(match value.as_str() {
+                "block" => SecretViolationAction::Block,
+                "block_and_log" | "block-and-log" => SecretViolationAction::BlockAndLog,
+                "block_and_terminate" | "block-and-terminate" => {
+                    SecretViolationAction::BlockAndTerminate
+                }
+                _ => {
+                    return Err(argument_error(
+                        ruby,
+                        "secret_defaults.violation_action must be :block, :block_and_log, or :block_and_terminate",
+                    ));
+                }
+            });
+        }
+    }
+
+    if hosts.is_empty() && action.is_none() {
+        return Ok(builder);
+    }
+
+    // Use the sparse patch API supported by the Ruby gem's pinned Rust SDK.
+    let mut secrets = SecretsConfigPatch::new();
+    if !hosts.is_empty() {
+        secrets =
+            secrets.passthrough_hosts(hosts.iter().map(|host| HostPattern::parse(host)).collect());
+    }
+    if let Some(action) = action {
+        secrets = secrets.violation_action(action);
+    }
+    let network = NetworkSpecPatch::new().secrets(secrets);
+    Ok(builder.overlay(SandboxConfigPatch::new().spec(SandboxSpecPatch::new().network(network))))
+}
+
 #[derive(Clone)]
 enum RubyOutboundProxyConfig {
     HttpConnect {
@@ -828,6 +895,8 @@ fn apply_builder_options(
         "network",
         "proxy",
         "secrets",
+        "secret_defaults",
+        "allow_secret_placeholders_for",
         "quiet_logs",
         "record_events",
         "record_event_filters",
@@ -960,6 +1029,7 @@ fn apply_builder_options(
     if let Some(proxy) = keyword::<typed_data::Obj<RubyOutboundProxy>>(kwargs, "proxy")? {
         builder = apply_outbound_proxy(builder, &proxy);
     }
+    builder = apply_secret_defaults(ruby, builder, kwargs)?;
     if let Some(v) = kwargs.get(symbol("secrets")) {
         builder = apply_secret_options(ruby, builder, v)?;
     }

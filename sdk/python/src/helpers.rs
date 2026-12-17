@@ -63,6 +63,7 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
     "intercept_tls",
     "proxy",
     "secrets",
+    "secret_defaults",
     "secret_violation_action",
     "detached",
 ];
@@ -1077,6 +1078,23 @@ pub(crate) fn sandbox_builder_with_context(
         builder = builder.network(|n| n.secret_violation_action(action));
     }
 
+    if let Some(defaults) = kwargs.get_item("secret_defaults")?.filter(|v| !v.is_none()) {
+        let defaults = config_dict(&defaults, "SecretDefaults")?;
+        let hosts: Vec<String> =
+            extract_opt(&defaults, "allow_placeholders_for")?.unwrap_or_default();
+        let action = defaults
+            .get_item("violation_action")?
+            .as_ref()
+            .map(parse_serialized_violation_action)
+            .transpose()?;
+
+        if let Some(action) = action {
+            builder = builder.secrets(|s| s.passthrough_hosts(hosts).violation_action(action));
+        } else if !hosts.is_empty() {
+            builder = builder.secrets(|s| s.passthrough_hosts(hosts));
+        }
+    }
+
     Ok(builder)
 }
 
@@ -2069,6 +2087,10 @@ fn apply_network(
         }
     }
 
+    if let Some(hosts) = extract_opt::<Vec<String>>(net, "allow_secret_placeholders_for")? {
+        builder = builder.secrets(|s| s.passthrough_hosts(hosts));
+    }
+
     // Secret violation action (sandbox-level, not per-secret).
     if let Some(violation_obj) = net.get_item("secret_violation_action")?
         && !violation_obj.is_none()
@@ -2807,7 +2829,7 @@ pub(crate) fn parse_violation_action_obj(
 fn parse_serialized_violation_action(
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<microsandbox_network::secrets::config::SecretViolationAction> {
-    let s = extract_str_enum(obj, "ViolationAction")?;
+    let s: String = obj.extract()?;
     parse_violation_action(&s)
 }
 
@@ -3293,6 +3315,47 @@ pub(crate) mod tests {
             Ok(_) => panic!("expected the sandbox configuration to be rejected"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn grouped_secret_defaults_preserve_existing_passthrough_hosts() {
+        use microsandbox::{HostPattern, SecretViolationAction};
+
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        let builder = Python::attach(|py| {
+            let _ = volumes(py)?;
+            let globals = PyDict::new(py);
+            py.run(
+                c"from microsandbox.types import Network, SecretDefaults, ViolationAction\n\
+                  kwargs = dict(\n\
+                      image='alpine',\n\
+                      network=Network(allow_secret_placeholders_for=['legacy.example'],\n\
+                          secret_violation_action=ViolationAction.BLOCK),\n\
+                      secret_violation_action=ViolationAction.BLOCK_AND_LOG,\n\
+                      secret_defaults=SecretDefaults(allow_placeholders_for=['api.anthropic.com'],\n\
+                          violation_action=ViolationAction.BLOCK_AND_TERMINATE))",
+                Some(&globals),
+                None,
+            )?;
+            let kwargs = globals.get_item("kwargs")?.unwrap().cast_into::<PyDict>()?;
+            sandbox_builder_from_args("secret-defaults".into(), Some(&kwargs))
+        })
+        .unwrap();
+
+        let config = build_created_config(builder);
+        let policy = config.spec.network.secrets.unwrap();
+        assert_eq!(
+            policy.violation_action,
+            SecretViolationAction::BlockAndTerminate
+        );
+        assert_eq!(
+            policy.passthrough_hosts,
+            Some(vec![
+                HostPattern::Exact("legacy.example".into()),
+                HostPattern::Exact("api.anthropic.com".into()),
+            ])
+        );
     }
 
     #[test]

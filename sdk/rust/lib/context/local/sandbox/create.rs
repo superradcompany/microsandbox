@@ -38,7 +38,9 @@ mod root_growth;
 pub(crate) use replacement::RETAINED_SANDBOX_PREFIX;
 
 use std::fs::File;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,9 +75,11 @@ use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
 use crate::runtime::spawn::DiskReservations;
 use crate::runtime::{ProcessHandle, SpawnMode, acquire_sandbox_lifecycle_guard};
+#[cfg(feature = "net")]
+use crate::sandbox::validation::{parse_image_reference, validate_published_ports};
 use crate::sandbox::{
-    PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxStatus,
-    apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
+    PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxConfigPatch,
+    SandboxStatus, apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
     remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
     validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
@@ -105,6 +109,13 @@ struct ResolvedOciImage {
     metadata: CachedImageMetadata,
 }
 
+/// Results of builder preparation needed by the local create transaction.
+struct PreparedCreate {
+    config: SandboxConfig,
+    resolved_image: Option<ResolvedOciImage>,
+    restoring: bool,
+}
+
 /// Only the OCI architecture is needed to check historical disk launches.
 #[derive(serde::Deserialize)]
 struct ImagePlatform<'a> {
@@ -131,22 +142,35 @@ impl LocalContext {
     /// impl and the pull-progress shims forward the Arc they were handed so
     /// the returned [`Sandbox`] routes follow-up calls through this same
     /// backend.
+    pub(crate) fn create_sandbox(
+        &self,
+        backend: Arc<dyn Context>,
+        input: impl Into<SandboxBuilder>,
+        mode: SpawnMode,
+        progress: Option<PullProgressSender>,
+    ) -> Pin<Box<impl Future<Output = MicrosandboxResult<Sandbox>>>> {
+        // Build the future in a separate stack frame so the temporary used to
+        // move it onto the heap is gone before the caller starts polling it.
+        Box::pin(self.create_sandbox_traced(backend, input, mode, progress))
+    }
+
     #[tracing::instrument(target = TARGET, level = "trace", name = "sandbox_local_create", skip_all, fields(sandbox_name))]
-    pub(crate) async fn create_sandbox(
+    async fn create_sandbox_traced(
         &self,
         backend: Arc<dyn Context>,
         input: impl Into<SandboxBuilder>,
         mode: SpawnMode,
         progress: Option<PullProgressSender>,
     ) -> MicrosandboxResult<Sandbox> {
+        // Complete SDK configuration and the initial image lookup before polling
+        // the larger restore and launch future on the caller's thread.
+        let prepared =
+            box_create_future(|| self.prepare_create(&backend, input.into(), progress.clone()))
+                .await?;
         let mut attempt = None;
-        let result = Box::pin(self.create_with_replacement(
-            backend,
-            input.into(),
-            mode,
-            progress,
-            &mut attempt,
-        ))
+        let result = box_create_future(|| {
+            self.create_with_replacement(backend, prepared, mode, progress, &mut attempt)
+        })
         .await;
         let Some(attempt) = attempt else {
             return result;
@@ -174,14 +198,12 @@ impl LocalContext {
         }
     }
 
-    async fn create_with_replacement(
+    async fn prepare_create(
         &self,
-        backend: Arc<dyn Context>,
+        backend: &Arc<dyn Context>,
         mut builder: SandboxBuilder,
-        mode: SpawnMode,
         progress: Option<PullProgressSender>,
-        attempt: &mut Option<replacement::Attempt>,
-    ) -> MicrosandboxResult<Sandbox> {
+    ) -> MicrosandboxResult<Box<PreparedCreate>> {
         let options = builder.prepare(backend.clone()).await?;
         tracing::Span::current().record(
             "sandbox_name",
@@ -215,13 +237,35 @@ impl LocalContext {
             options.spec.deployment_profile.unwrap_or_default(),
         );
         let mut resolved_image = None;
-        let mut image_operations = Vec::new();
         if !restoring && let RootfsSource::Oci(oci) = &image {
             let name = options.spec.name.as_deref().unwrap_or_default();
             if !options.replace_existing.unwrap_or_default() {
                 Self::check_create_target(self.db().await?, name, &self.sandboxes_dir().join(name))
                     .await?;
             }
+            #[cfg(feature = "net")]
+            {
+                // OCI image defaults do not supply published ports.
+                let mut network_options = SandboxConfigPatch::new();
+                network_options.spec.network = options.spec.network.clone();
+                let network = self
+                    .config_sources()
+                    .sandbox_layers()
+                    .options(network_options)
+                    .build()
+                    .spec
+                    .network
+                    .into_config();
+                if let Err(overlap) = validate_published_ports(&network, profile) {
+                    // Keep image syntax and earlier local config diagnostics ahead of the overlap.
+                    parse_image_reference(&oci.reference)?;
+                    builder
+                        .deployment_profile(profile)
+                        .finish_local(&self.inner.config, None)?;
+                    return Err(overlap);
+                }
+            }
+
             let materialization = if matches!(oci.root_disk, Some(RootDisk::Flat { .. })) {
                 RootfsMaterialization::Flat
             } else {
@@ -256,7 +300,7 @@ impl LocalContext {
             &self.inner.config,
             resolved_image
                 .as_ref()
-                .map(|image| crate::SandboxConfigPatch::from_image(&image.pull_result.config)),
+                .map(|image| SandboxConfigPatch::from_image(&image.pull_result.config)),
         )?;
         // Reject caller-supplied msb-managed/ references before any restore staging or catalog work.
         ManagedSecretRefs::verify_create_inputs(&config, config.branch_source.is_some())?;
@@ -264,6 +308,27 @@ impl LocalContext {
         self.resolve_tcp_config(&mut config);
         super::super::host_paths::resolve_host_paths(&mut config)?;
 
+        Ok(Box::new(PreparedCreate {
+            config,
+            resolved_image,
+            restoring,
+        }))
+    }
+
+    async fn create_with_replacement(
+        &self,
+        backend: Arc<dyn Context>,
+        prepared: Box<PreparedCreate>,
+        mode: SpawnMode,
+        progress: Option<PullProgressSender>,
+        attempt: &mut Option<replacement::Attempt>,
+    ) -> MicrosandboxResult<Sandbox> {
+        let PreparedCreate {
+            mut config,
+            mut resolved_image,
+            restoring,
+        } = *prepared;
+        let mut image_operations = Vec::new();
         let timing_name = config.spec.name.clone();
         tracing::debug!(
             sandbox = %config.spec.name,
@@ -309,7 +374,7 @@ impl LocalContext {
         let mut archive_stage = if let Some(archive) = config.snapshot_archive_source.clone() {
             let stage = RestoreStaging::reserve(backend.clone(), self, &config).await?;
 
-            let admitted = async {
+            let admitted = box_create_future(|| async {
                 let materialized = Box::pin(self.materialize_archive_for_child(
                     &archive,
                     &stage.storage,
@@ -352,7 +417,7 @@ impl LocalContext {
                 config.snapshot_base = None;
 
                 Ok::<_, MicrosandboxError>(())
-            }
+            })
             .await;
 
             if let Err(error) = admitted {
@@ -500,7 +565,7 @@ impl LocalContext {
                 .await?,
         );
 
-        let reserved = Box::pin(async {
+        let reserved = box_create_future(|| async {
             if config.replace_existing {
                 self.remove_interrupted_create_for_replacement(db, &config)
                     .await?;
@@ -573,7 +638,7 @@ impl LocalContext {
         // Preparation errors are handled only after awaited filesystem work has finished.
         let prepared = {
             let preparation = &preparation;
-            Box::pin(async {
+            box_create_future(|| async {
                 if let Some(stage) = archive_stage {
                     relocate_archive_config(&mut config, stage.path(), &sandbox_dir);
                     let destination = sandbox_dir.clone();
@@ -1230,13 +1295,15 @@ impl LocalContext {
         // Keep the large launch future out of this outer future's inline storage.
         // Nested group restores can otherwise exhaust a default-sized thread stack
         // in debug builds. Poll it here so ownership and cancellation stay unchanged.
-        let created = Box::pin(self.create_sandbox_inner(
-            config,
-            sandbox_id,
-            mode,
-            Some(lifecycle_guard),
-            DiskReservations::default(),
-        ))
+        let created = box_create_future(|| {
+            self.create_sandbox_inner(
+                config,
+                sandbox_id,
+                mode,
+                Some(lifecycle_guard),
+                DiskReservations::default(),
+            )
+        })
         .await;
         let (local_state, mut returned_config) = match created {
             Ok(pair) => pair,
@@ -1639,15 +1706,16 @@ impl LocalContext {
         // Even detached launches remain creator-owned until catalog publication and validation
         // finish. Cancellation or failure before that boundary must terminate this exact child.
         let process = startup_process.into_handle();
-        let cleanup = Some(process.cleanup_control());
-        let handle = Some(Arc::new(Mutex::new(process)));
+        let cleanup = process.cleanup_control();
+        let handle = Arc::new(Mutex::new(process));
+        cleanup.observe_retained(&handle);
 
         Ok((
             crate::context::SandboxLocalState {
                 db_id: sandbox_id,
                 run_id: Some(run.id),
-                handle,
-                cleanup,
+                handle: Some(handle),
+                cleanup: Some(cleanup),
                 owned_run_id: Some(run.id),
                 client: Arc::new(client),
             },
@@ -2951,6 +3019,12 @@ fn sandbox_transition_lock_path(run_dir: &Path, name: &str) -> PathBuf {
     microsandbox_runtime::ipc::sandbox_transition_lock_path(run_dir, name)
 }
 
+/// Keep the temporary needed to construct a large future off its polling stack frame.
+#[inline(never)]
+fn box_create_future<F: Future>(make_future: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make_future())
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -2960,6 +3034,7 @@ mod tests {
     use std::future::{Future, poll_fn};
     use std::process::Command;
     use std::task::Poll;
+    use std::thread;
     use std::{
         fs,
         path::PathBuf,
@@ -2986,7 +3061,7 @@ mod tests {
     use crate::sandbox::check_workdir;
     use crate::sandbox::{
         FsEntryKind, FsMetadata, HostPermissions, MAX_HOSTNAME_BYTES, MountOptions,
-        OciRootfsSource, PullPolicy, RootfsSource, SandboxBuilder, SandboxConfig,
+        OciRootfsSource, PullPolicy, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig,
         SandboxListBuilder, SandboxStatus, StatVirtualization, VolumeMount,
     };
     use crate::snapshot::SnapshotReference;
@@ -3053,6 +3128,45 @@ mod tests {
     //--------------------------------------------------------------------------------------------------
     // Tests
     //--------------------------------------------------------------------------------------------------
+
+    #[test]
+    fn local_create_fits_on_one_mib_stack() {
+        #[cfg(unix)]
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let home = tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let rootfs = home.path().join("missing-rootfs");
+        let builder = Sandbox::ctx(&local)
+            .builder("small-stack")
+            .image_with(|image| image.bind(&rootfs))
+            .memory(512)
+            .ephemeral(true);
+
+        // MSVC reserves 1 MiB for the application's main thread by default.
+        // An absent bind root exercises create through validation without a VM.
+        let error = thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(builder.create()).err().unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let expected = format!("rootfs bind path does not exist: {}", rootfs.display());
+        assert!(
+            matches!(&error, MicrosandboxError::InvalidConfig(message) if message == &expected),
+            "expected {expected}, got {error}"
+        );
+    }
 
     #[test]
     fn check_workdir_classifies_guest_answers() {
@@ -3551,10 +3665,10 @@ esac
         } else {
             None
         };
-        let child = tokio::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let child = crate::runtime::child_process::spawn_kill_on_drop(
+            tokio::process::Command::new("/bin/sleep").arg("30"),
+        )
+        .unwrap();
         let mut owner = StartupProcess::new(ProcessHandle::new(
             child.id().unwrap(),
             "slow-restore".into(),

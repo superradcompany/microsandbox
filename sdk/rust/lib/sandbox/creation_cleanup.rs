@@ -87,13 +87,13 @@ mod tests {
     use super::*;
 
     async fn child() -> (ProcessHandle, tokio::process::ChildStdin) {
-        let mut child = Command::new("sh")
-            .args(["-c", "printf 'ready\\n'; read release"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = crate::runtime::child_process::spawn_kill_on_drop(
+            Command::new("sh")
+                .args(["-c", "printf 'ready\\n'; read release"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
         let mut ready = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut ready)

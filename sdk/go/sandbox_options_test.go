@@ -776,6 +776,48 @@ func TestFFIWireShape_DeploymentProfile(t *testing.T) {
 	}
 }
 
+func TestFFIWireShape_SandboxSecretPassthrough(t *testing.T) {
+	if got := marshalCreateOptions(t, WithAllowSecretPlaceholdersFor()); got["allow_secret_placeholders_for"] != nil {
+		t.Fatalf("empty host list should be omitted: %v", got)
+	}
+	got := marshalCreateOptions(t,
+		WithAllowSecretPlaceholdersFor("api.anthropic.com"),
+		WithNetwork(&NetworkConfig{}),
+		WithAllowSecretPlaceholdersFor("*.models.example"),
+	)
+	if hosts, ok := got["allow_secret_placeholders_for"].([]any); !ok || len(hosts) != 2 || hosts[0] != "api.anthropic.com" || hosts[1] != "*.models.example" {
+		t.Fatalf("allow_secret_placeholders_for = %v", got["allow_secret_placeholders_for"])
+	}
+}
+
+func TestFFIWireShape_SecretDefaults(t *testing.T) {
+	got := marshalCreateOptions(t,
+		WithSecretDefaults(SecretDefaults{AllowPlaceholdersFor: []string{"api.anthropic.com"}, ViolationAction: ViolationActionBlock}),
+		WithNetwork(&NetworkConfig{SecretViolationAction: ViolationActionBlockAndLog, DisableStrict: true}),
+		WithAllowSecretPlaceholdersFor("legacy.example"),
+		WithSecretDefaults(SecretDefaults{ViolationAction: ViolationActionBlockAndTerminate}),
+		WithSecretDefaults(SecretDefaults{}),
+	)
+	hosts := mustField(t, got, "allow_secret_placeholders_for").([]any)
+	if len(hosts) != 2 || hosts[0] != "api.anthropic.com" || hosts[1] != "legacy.example" {
+		t.Fatalf("allow_secret_placeholders_for = %v", hosts)
+	}
+	network := mustField(t, got, "network").(map[string]any)
+	if network["secret_violation_action"] != "block-and-terminate" || network["strict"] != false {
+		t.Fatalf("network = %v", network)
+	}
+
+	got = marshalCreateOptions(t, WithSecretDefaults(SecretDefaults{ViolationAction: ViolationActionBlock}))
+	network = mustField(t, got, "network").(map[string]any)
+	if len(network) != 1 || network["secret_violation_action"] != "block" || got["allow_secret_placeholders_for"] != nil {
+		t.Fatalf("action-only defaults should emit only the existing action field: %v", got)
+	}
+	got = marshalCreateOptions(t, WithSecretDefaults(SecretDefaults{}))
+	if got["network"] != nil || got["allow_secret_placeholders_for"] != nil {
+		t.Fatalf("empty secret defaults should be omitted: %v", got)
+	}
+}
+
 func TestFFIWireShape_Secrets(t *testing.T) {
 	for _, test := range []struct {
 		name                    string
