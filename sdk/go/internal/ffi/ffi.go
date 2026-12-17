@@ -1397,6 +1397,9 @@ bool provider_has_exec_rlimits(msb_library *library) {
 bool provider_has_sandbox_rlimits(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_sandbox_rlimits") != NULL;
 }
+bool provider_has_network_interface_overrides(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_network_interface_overrides") != NULL;
+}
 char *provider_call_execution_result(msb_library *library, uint64_t cancel, uint64_t handle, const char *op, const char *command, const char *options, uint8_t **output, size_t *len) {
     return library->ptr_msb_execution_result(cancel, handle, op, command, options, output, len);
 }
@@ -2431,6 +2434,7 @@ type NetworkOptions struct {
 	MaxInboundTCPConnections *uint                      `json:"max_inbound_tcp_connections,omitempty"`
 	IPv4Pool                 string                     `json:"ipv4_pool,omitempty"`
 	IPv6Pool                 string                     `json:"ipv6_pool,omitempty"`
+	Interface                *InterfaceOverridesOptions `json:"interface,omitempty"`
 	NAT64Prefixes            []string                   `json:"nat64_prefixes,omitempty"`
 	MaxConnections           *uint                      `json:"max_connections,omitempty"`
 	MaxTCPConnections        *uint                      `json:"max_tcp_connections,omitempty"`
@@ -2439,6 +2443,17 @@ type NetworkOptions struct {
 	SecretViolationAction    string                     `json:"secret_violation_action,omitempty"`
 	TrustHostCAs             *bool                      `json:"trust_host_cas,omitempty"`
 	HTTP                     *HTTPConfig                `json:"http,omitempty"`
+}
+
+// InterfaceOverridesOptions is the JSON representation of guest network
+// interface identity and pool overrides.
+type InterfaceOverridesOptions struct {
+	MAC         *string `json:"mac,omitempty"`
+	MTU         *uint16 `json:"mtu,omitempty"`
+	IPv4Address *string `json:"ipv4_address,omitempty"`
+	IPv6Address *string `json:"ipv6_address,omitempty"`
+	IPv4Pool    *string `json:"ipv4_pool,omitempty"`
+	IPv6Pool    *string `json:"ipv6_pool,omitempty"`
 }
 
 // RateLimiterOptions limits one traffic direction; a nil bucket leaves that
@@ -6466,11 +6481,46 @@ func (library *Library) CheckSandboxSecretPassthrough(hosts []string) error {
 	return nil
 }
 
+func requiresNetworkInterfaceOverrides(network *NetworkOptions) bool {
+	if network == nil || network.Interface == nil {
+		return false
+	}
+	iface := network.Interface
+	return iface.MAC != nil || iface.MTU != nil ||
+		iface.IPv4Address != nil || iface.IPv6Address != nil ||
+		iface.IPv4Pool != nil || iface.IPv6Pool != nil
+}
+
+func (library *Library) requireNetworkInterfaceOverrides() error {
+	if !bool(C.provider_has_network_interface_overrides(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "network interface overrides require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// CheckNetworkInterfaceOverrides checks support before opening a creation
+// progress handle or dispatching.
+func (library *Library) CheckNetworkInterfaceOverrides(network *NetworkOptions) error {
+	if !requiresNetworkInterfaceOverrides(network) {
+		return nil
+	}
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	return library.requireNetworkInterfaceOverrides()
+}
+
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
 	}
 	if err := library.CheckSandboxSecretPassthrough(opts.AllowSecretPlaceholdersFor); err != nil {
+		return nil, err
+	}
+	if err := library.CheckNetworkInterfaceOverrides(opts.Network); err != nil {
 		return nil, err
 	}
 	if connectOrCreate && len(opts.Rlimits) > 0 {

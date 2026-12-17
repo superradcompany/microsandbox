@@ -98,3 +98,9 @@ pub extern "C" fn msb_supports_snapshot_import_budget() {}
 pub extern "C" fn msb_supports_host_secret_store() -> bool {
     true
 }
+
+/// Capability marker for guest network interface overrides in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_network_interface_overrides() -> bool {
+    true
+}

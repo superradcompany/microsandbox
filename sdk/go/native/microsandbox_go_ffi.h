@@ -1136,6 +1136,11 @@ void msb_supports_snapshot_import_budget(void);
 bool msb_supports_host_secret_store(void);
 
 /**
+ * Capability marker for guest network interface overrides in the Go bindings.
+ */
+bool msb_supports_network_interface_overrides(void);
+
+/**
  * Creation is local configuration capture, not a remote lookup or runtime launch.
  */
 char *msb_context_create(uint64_t cancel_id,

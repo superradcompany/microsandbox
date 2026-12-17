@@ -151,6 +151,40 @@ func TestSandboxSecretPassthroughRefusesOlderNativeLibrary(t *testing.T) {
 	expectUnsupported(t, err)
 }
 
+func TestNetworkInterfaceOverridesRefuseOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	str := func(s string) *string { return &s }
+	mtu := uint16(9000)
+	for _, network := range []*NetworkOptions{
+		{Interface: &InterfaceOverridesOptions{MAC: str("02:4d:53:42:00:01")}},
+		{Interface: &InterfaceOverridesOptions{IPv4Pool: str("10.0.0.0/16")}},
+		{Interface: &InterfaceOverridesOptions{MTU: &mtu}},
+	} {
+		_, err := CreateSandbox(context.Background(), "interface-compat", CreateOptions{Network: network})
+		expectUnsupported(t, err)
+	}
+	_, err := ConnectOrCreateSandbox(context.Background(), "interface-compat", CreateOptions{
+		Network: &NetworkOptions{Interface: &InterfaceOverridesOptions{MTU: &mtu}},
+	})
+	expectUnsupported(t, err)
+}
+
+func TestNetworkFlatPoolDoesNotRequireInterfaceMarker(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	network := &NetworkOptions{IPv4Pool: "10.0.0.0/16"}
+	if requiresNetworkInterfaceOverrides(network) {
+		t.Fatal("flat pool alone must not require the interface marker")
+	}
+	_, err := CreateSandbox(context.Background(), "flat-pool-compat", CreateOptions{
+		LogLevel: "bogus",
+		Network:  network,
+	})
+	var nativeError *Error
+	if !errors.As(err, &nativeError) || nativeError.Kind != KindInvalidArgument {
+		t.Fatalf("flat pool request did not reach older library dispatch: %v", err)
+	}
+}
+
 func TestFsHandlesRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
 	requireOlderSurfaceLibrary(t)
 	expectUnsupported(t, func() error {
@@ -240,6 +274,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireSandboxRlimits(); err != nil {
 		t.Errorf("sandbox rlimit marker missing: %v", err)
+	}
+	if err := library.requireNetworkInterfaceOverrides(); err != nil {
+		t.Errorf("network interface overrides marker missing: %v", err)
 	}
 	if err := library.CheckSandboxSecretPassthrough([]string{"api.anthropic.com"}); err != nil {
 		t.Errorf("sandbox secret passthrough marker missing: %v", err)
