@@ -742,6 +742,8 @@ The optional `msb_supports_snapshot_artifact_receivers` symbol advertises `creat
 
 Go SDK option support is selected by symbol presence, not by version comparison. The bundled native library exports one `msb_supports_*` symbol per caller-supplied option group, and the Go provider trampolines probe them with `dlsym` on the selected provider table. A marker that is absent means the loaded provider predates that option, not that the provider is generally incompatible.
 
+Go host secret-store administration requires `msb_supports_host_secret_store` and all four administration symbols. Providers that load successfully and lack this support return an unsupported-operation error for administration. The native mutation calls honor cancellation before starting the store operation and report its outcome once it starts. The administrative store captures `MSB_SECRET_STORE` at local context construction. Existing sandbox operations continue to read the current environment override.
+
 Every option that requires a marker is checked against it:
 
 - Fixed exec stdin bytes (`ExecOptions.StdinB64` across exec, exec-default, exec-stream, and exec-default-stream) require `msb_supports_exec_stdin_bytes`. The check runs before other native work such as configured-shell lookup.
