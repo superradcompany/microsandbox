@@ -1926,6 +1926,14 @@ Set the in-guest security profile.
   </div>
 </div>
 
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">secrets()</span>
+
+```typescript
+secrets(configure: (s: SecretsBuilder) => SecretsBuilder): this
+```
+
+Configure [sandbox-wide secret defaults](/sdk/typescript/secrets#sandboxbuilder-secrets), including the blocking action and hosts that can receive unchanged placeholders.
+
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">secret()</span>
 
 ```typescript

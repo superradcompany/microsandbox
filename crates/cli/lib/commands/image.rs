@@ -2,18 +2,30 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
 use console::style;
 use microsandbox::config::RegistryOptions;
-use microsandbox::image::Image;
+use microsandbox::image::{Image, ImagePruneOptions};
 use microsandbox_image::{ImageArchiveFormat, ImageLoadOptions, Registry};
+use tempfile::NamedTempFile;
+use tokio::io::AsyncWriteExt;
 
 use crate::ui::{self, OutputFormat};
 
 use super::pull;
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const LOAD_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -157,6 +169,10 @@ pub struct ImagePruneArgs {
     #[arg(long = "exclude-from", value_name = "PATH")]
     pub exclude_from: Vec<PathBuf>,
 
+    /// Remove only dangling image manifests that no image reference points to.
+    #[arg(long)]
+    pub dangling_only: bool,
+
     /// Output format (json).
     #[arg(long, value_name = "FORMAT", value_enum)]
     pub format: Option<OutputFormat>,
@@ -171,6 +187,54 @@ pub struct ImagePruneArgs {
 struct PullOverrides {
     materialization: Option<pull::PullMaterialization>,
     explicit_auth: Option<microsandbox_image::RegistryAuth>,
+}
+
+/// SIGINT/SIGTERM listeners for long-running image operations.
+struct TerminationSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    interrupt: tokio::signal::windows::CtrlC,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl TerminationSignals {
+    /// Register synchronously so a signal arriving before the first await is not missed.
+    #[cfg(unix)]
+    fn register() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    #[cfg(windows)]
+    fn register() -> io::Result<Self> {
+        Ok(Self {
+            interrupt: tokio::signal::windows::ctrl_c()?,
+        })
+    }
+
+    /// Wait for a signal and return the conventional `128 + signo` exit code.
+    #[cfg(unix)]
+    async fn recv(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.interrupt.recv() => 130,
+            _ = self.terminate.recv() => 143,
+        }
+    }
+
+    #[cfg(windows)]
+    async fn recv(&mut self) -> i32 {
+        self.interrupt.recv().await;
+        130
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -701,6 +765,7 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     let materialization =
         resolve_materialization(args.materialize, &local.config().sandbox_defaults.oci)?;
     let cache_dir = local.cache_dir();
+    let mut signals = TerminationSignals::register()?;
     // Start the progress display before reading the archive, so a piped
     // `docker save | msb load` shows activity while stdin is consumed.
     let quiet = args.quiet;
@@ -717,6 +782,7 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| "archive".to_string());
     let (progress, sender) = microsandbox_image::progress_channel();
     let (display_ready_tx, display_ready_rx) = mpsc::sync_channel(1);
+    let (display_done_tx, display_done_rx) = mpsc::sync_channel(1);
     let display_thread = std::thread::spawn(move || -> anyhow::Result<()> {
         let mut display = ui::PullProgressDisplay::load(&label, quiet);
         let _ = display_ready_tx.send(());
@@ -725,39 +791,62 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
             display.handle_event(event);
         }
         display.finish();
+        let _ = display_done_tx.send(());
         Ok(())
     });
     let _ = display_ready_rx.recv();
 
-    let temp_input;
-    let input_path = if let Some(path) = args.input.as_ref() {
-        path
-    } else {
-        temp_input = tempfile::NamedTempFile::new()?;
-        let mut input = io::stdin().lock();
-        let mut output = temp_input.reopen()?;
-        io::copy(&mut input, &mut output)?;
-        output.flush()?;
-        temp_input.path()
+    let (input_path, temp_input) = match args.input {
+        Some(path) => (path, None),
+        None => {
+            let temp = NamedTempFile::new()?;
+            tokio::select! {
+                biased;
+                code = signals.recv() => {
+                    drop(sender);
+                    exit_interrupted_load(code, Some(temp), &display_done_rx, LOAD_SHUTDOWN_GRACE);
+                }
+                result = copy_load_stdin(&temp) => result?,
+            }
+            (temp.path().to_path_buf(), Some(temp))
+        }
     };
 
     let cache_operation = microsandbox_image::GlobalCache::new(&cache_dir)?;
-    let loaded = microsandbox_image::load_archive_with_materialization(
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut load = Box::pin(microsandbox_image::load_archive_with_cancellation(
         &cache_operation,
-        input_path,
+        &input_path,
         ImageLoadOptions {
             tags: args.tag.clone(),
             progress: Some(sender),
         },
         materialization.image_materialization(),
+        Some(cancel.clone()),
         |image| async move {
             Image::persist(local, &image.reference, image.metadata)
                 .await
                 .map(|_| ())
                 .map_err(|error| microsandbox_image::ImageError::Io(std::io::Error::other(error)))
         },
-    )
-    .await;
+    ));
+
+    let loaded = tokio::select! {
+        biased;
+        code = signals.recv() => {
+            let deadline = Instant::now() + LOAD_SHUTDOWN_GRACE;
+            cancel.store(true, Ordering::Relaxed);
+            let _ = tokio::time::timeout_at(deadline.into(), &mut load).await;
+            drop(load);
+
+            // Blocking writers hold progress senders until cleanup completes. If a writer
+            // is still blocked at the deadline, the next load can recover its scratch files.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            exit_interrupted_load(code, temp_input, &display_done_rx, remaining);
+        }
+        result = &mut load => result,
+    };
+    drop(load);
 
     match display_thread.join() {
         Ok(Ok(())) => {}
@@ -842,6 +931,7 @@ pub async fn run_remove(args: ImageRemoveArgs) -> anyhow::Result<()> {
 
 /// Execute `msb image prune`.
 pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
+    validate_prune_filters(args.dangling_only, &args.exclude_from)?;
     let excluded_refs = load_exclude_from_files(&args.exclude_from)?;
     let backend = crate::commands::common::resolve_local_backend()?;
     let local = crate::commands::common::local_backend_ref(&backend)?;
@@ -851,7 +941,7 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
             anyhow::bail!("non-interactive terminal; use --yes to prune cached images");
         }
 
-        eprint!("Remove all cached images not used by sandboxes? [y/N] ");
+        eprint!("{}", prune_confirmation_prompt(args.dangling_only));
         io::stderr().flush()?;
 
         let mut input = String::new();
@@ -864,7 +954,11 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
         }
     }
 
-    let report = Image::prune_local_with_keep(local, &excluded_refs).await?;
+    let options = ImagePruneOptions {
+        dangling_only: args.dangling_only,
+        keep_references: excluded_refs,
+    };
+    let report = Image::prune_local_with_options(local, &options).await?;
 
     if args.format == Some(OutputFormat::Json) {
         let json = serde_json::json!({
@@ -926,6 +1020,28 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
 
+async fn copy_load_stdin(temp: &NamedTempFile) -> io::Result<()> {
+    let mut input = tokio::io::stdin();
+    let mut output = tokio::fs::File::from_std(temp.reopen()?);
+    tokio::io::copy(&mut input, &mut output).await?;
+    output.flush().await
+}
+
+fn exit_interrupted_load(
+    code: i32,
+    temp_input: Option<NamedTempFile>,
+    display_done: &mpsc::Receiver<()>,
+    remaining: Duration,
+) -> ! {
+    if let Some(temp) = temp_input
+        && let Err(error) = temp.close()
+    {
+        tracing::warn!(%error, "could not remove temporary stdin archive");
+    }
+    let _ = display_done.recv_timeout(remaining);
+    std::process::exit(code);
+}
+
 /// Format bytes as a human-readable string.
 fn format_bytes(bytes: i64) -> String {
     microsandbox_utils::format::format_bytes(bytes.max(0) as u64)
@@ -971,6 +1087,25 @@ fn resolve_materialization(
             pull::PullMaterialization::Layered
         }
     }))
+}
+
+/// Reject filter combinations that cannot affect a dangling-only prune.
+fn validate_prune_filters(dangling_only: bool, exclude_from: &[PathBuf]) -> anyhow::Result<()> {
+    if dangling_only && !exclude_from.is_empty() {
+        anyhow::bail!(
+            "--exclude-from has no effect with --dangling-only because no image references are removed"
+        );
+    }
+    Ok(())
+}
+
+/// Confirmation prompt for `msb image prune`.
+fn prune_confirmation_prompt(dangling_only: bool) -> &'static str {
+    if dangling_only {
+        "Remove dangling cached images? [y/N] "
+    } else {
+        "Remove all cached images not used by sandboxes? [y/N] "
+    }
 }
 
 /// Load and validate OCI image references from one or more `--exclude-from` files.
@@ -1098,6 +1233,30 @@ mod tests {
             dir_err
                 .to_string()
                 .contains("failed to read --exclude-from file")
+        );
+    }
+
+    #[test]
+    fn dangling_only_rejects_exclude_from() {
+        let error = validate_prune_filters(true, &[PathBuf::from("keep.txt")]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--exclude-from has no effect with --dangling-only")
+        );
+        validate_prune_filters(true, &[]).unwrap();
+        validate_prune_filters(false, &[PathBuf::from("keep.txt")]).unwrap();
+    }
+
+    #[test]
+    fn confirmation_prompt_distinguishes_dangling_only() {
+        assert_eq!(
+            prune_confirmation_prompt(true),
+            "Remove dangling cached images? [y/N] "
+        );
+        assert_eq!(
+            prune_confirmation_prompt(false),
+            "Remove all cached images not used by sandboxes? [y/N] "
         );
     }
 

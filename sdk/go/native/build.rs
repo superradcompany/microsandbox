@@ -37,4 +37,5 @@ fn main() {
     println!("cargo:rerun-if-changed=src/context.rs");
     println!("cargo:rerun-if-changed=src/resource.rs");
     println!("cargo:rerun-if-changed=src/persistent_resource.rs");
+    println!("cargo:rerun-if-changed=src/secret_store.rs");
 }

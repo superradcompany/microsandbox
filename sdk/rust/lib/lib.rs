@@ -65,7 +65,8 @@ pub use context::{
 pub use error::*;
 #[cfg(feature = "local")]
 pub use image::{
-    Image, ImageConfigDetail, ImageDetail, ImageHandle, ImageLayerDetail, ImagePruneReport,
+    Image, ImageConfigDetail, ImageDetail, ImageHandle, ImageLayerDetail, ImagePruneOptions,
+    ImagePruneReport,
 };
 #[cfg(feature = "local")]
 pub use microsandbox_image::ImageArchiveFormat;

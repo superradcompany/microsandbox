@@ -35,6 +35,7 @@ export interface NativeBindings {
   readonly configuredProviderKind: () => "local" | "remote";
   readonly providerInfo: () => string;
   readonly Context: new (optionsJson: string) => NapiContext;
+  readonly supportsDanglingOnlyImagePrune?: () => boolean;
   readonly supportsPortModification?: () => boolean;
   readonly supportsSecretPolicyModification?: () => boolean;
   readonly supportsModifyMounts?: () => boolean;
@@ -81,7 +82,7 @@ export interface NativeBindings {
   readonly imageList: () => Promise<NapiImageInfo[]>;
   readonly imageInspect: (reference: string) => Promise<NapiImageDetail>;
   readonly imageRemove: (reference: string, force?: boolean) => Promise<void>;
-  readonly imagePrune: () => Promise<NapiImagePruneReport>;
+  readonly imagePrune: (danglingOnly?: boolean) => Promise<NapiImagePruneReport>;
   readonly storageUsage?: () => Promise<NapiStorageUsage>;
   readonly storagePrune?: (dryRun?: boolean, olderThanSeconds?: number) => Promise<NapiMemoryCacheReport>;
   readonly imageLoad: (
@@ -230,6 +231,7 @@ export interface NapiSandboxBuilderSetters {
   vsock(hostPath: string, port: number): this;
   vsockDgram(hostPath: string, port: number): this;
   secret(configure: (b: NapiSecretBuilder) => NapiSecretBuilder): this;
+  secrets(configure: (b: NapiSecretsBuilder) => NapiSecretsBuilder): this;
   secretEnv(envVar: string, value: string, allowedHost: string): this;
   env(key: string, value: string): this;
   envs(vars: Record<string, string>): this;
@@ -1120,6 +1122,11 @@ export interface NapiSecretBuilder {
   substituteInBody(enabled: boolean): this;
   violationAction(action: string): this;
   build(): NapiSecretEntry;
+}
+
+export interface NapiSecretsBuilder {
+  allowPlaceholdersFor(host: string): this;
+  violationAction(action: string): this;
 }
 
 export interface NapiSecretEntry {

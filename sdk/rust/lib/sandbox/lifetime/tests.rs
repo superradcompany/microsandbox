@@ -43,12 +43,13 @@ pub(in crate::sandbox) async fn fixture_with_version(
             .build()
             .unwrap(),
     );
-    let mut child = tokio::process::Command::new("/bin/sh")
-        .args(["-c", "printf 'ready\\n'; read value"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = crate::runtime::child_process::spawn(
+        tokio::process::Command::new("/bin/sh")
+            .args(["-c", "printf 'ready\\n'; read value"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    )
+    .unwrap();
     let mut ready = String::new();
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut ready)

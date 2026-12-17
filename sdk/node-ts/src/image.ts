@@ -1,3 +1,4 @@
+import { UnsupportedOperationError } from "./errors.js";
 import { withMappedErrors } from "./internal/error-mapping.js";
 import { napi } from "./internal/napi.js";
 import type {
@@ -97,9 +98,38 @@ export class Image {
     await withMappedErrors(() => napi.imageRemove(reference, opts.force));
   }
 
-  /** Remove cached image data that is not used by sandboxes. */
-  static async prune(): Promise<ImagePruneReport> {
-    const raw = await withMappedErrors(() => napi.imagePrune());
+  /**
+   * Remove cached image data that is not used by sandboxes. `danglingOnly`
+   * removes only manifests with no image reference or pin, and never removes
+   * an image reference.
+   */
+  static async prune(
+    opts: { danglingOnly?: boolean } = {},
+  ): Promise<ImagePruneReport> {
+    const prototype = opts !== null && typeof opts === "object"
+      ? Object.getPrototypeOf(opts)
+      : undefined;
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new TypeError("Image.prune options must be a plain object");
+    }
+
+    for (const key of Reflect.ownKeys(opts)) {
+      if (key !== "danglingOnly") {
+        throw new TypeError(`Unknown Image.prune option: ${String(key)}`);
+      }
+    }
+
+    const { danglingOnly } = opts;
+    if (danglingOnly !== undefined && typeof danglingOnly !== "boolean") {
+      throw new TypeError("danglingOnly must be a boolean");
+    }
+
+    if (danglingOnly && !napi.supportsDanglingOnlyImagePrune?.()) {
+      throw new UnsupportedOperationError(
+        "Native SDK does not support dangling-only image pruning; update the native SDK",
+      );
+    }
+    const raw = await withMappedErrors(() => napi.imagePrune(danglingOnly));
     return {
       imageRefsRemoved: raw.imageRefsRemoved,
       manifestsRemoved: raw.manifestsRemoved,

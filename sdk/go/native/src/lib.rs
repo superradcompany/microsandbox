@@ -54,6 +54,8 @@ mod resize_operations;
 mod resource;
 mod restore;
 mod rlimit;
+#[cfg(feature = "local")]
+mod secret_store;
 mod service;
 mod setup;
 mod snapshot_objects;
@@ -626,20 +628,23 @@ fn write_agent_bytes(
 /// Copy `json` (plus a trailing NUL) into the caller-provided buffer.
 /// Returns an `FfiError` if the buffer is too small so the caller can grow.
 fn write_output(buf: *mut c_uchar, buf_len: usize, json: &str) -> Result<(), FfiError> {
+    check_output_capacity(buf_len, json)?;
     let bytes = json.as_bytes();
-    if bytes.len() + 1 > buf_len {
-        return Err(FfiError::new(
-            error_kind::BUFFER_TOO_SMALL,
-            format!(
-                "output buffer too small: need {}, have {buf_len}",
-                bytes.len() + 1
-            ),
-        ));
-    }
     // SAFETY: caller promises `buf` points to `buf_len` writable bytes.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
         *buf.add(bytes.len()) = 0;
+    }
+    Ok(())
+}
+
+fn check_output_capacity(buf_len: usize, json: &str) -> Result<(), FfiError> {
+    let needed = json.len() + 1;
+    if needed > buf_len {
+        return Err(FfiError::new(
+            error_kind::BUFFER_TOO_SMALL,
+            format!("output buffer too small: need {needed}, have {buf_len}"),
+        ));
     }
     Ok(())
 }
@@ -1151,6 +1156,9 @@ struct SandboxCreateOpts {
     #[serde(default)]
     registry_ca_certs: Vec<String>,
     network: Option<NetworkOpts>,
+    /// Hosts that may receive unchanged placeholders by default.
+    #[serde(default)]
+    allow_secret_placeholders_for: Vec<String>,
     /// Proxy that all outbound sandbox connections are dialed through.
     proxy: Option<OutboundProxyOpts>,
     /// Top-level ports shorthand: {host_port: guest_port} (TCP).
@@ -2703,6 +2711,10 @@ pub unsafe extern "C" fn msb_sandbox_create(
                 builder = apply_outbound_proxy(builder, proxy)?;
             }
             // Secrets.
+            if !opts.allow_secret_placeholders_for.is_empty() {
+                builder =
+                    builder.secrets(|s| s.passthrough_hosts(opts.allow_secret_placeholders_for));
+            }
             for s in &opts.secrets {
                 builder = apply_secret(builder, s)?;
             }
@@ -6393,6 +6405,13 @@ pub unsafe extern "C" fn msb_image_remove(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImagePruneOptionsRequest {
+    #[serde(default)]
+    dangling_only: bool,
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_image_prune(
     cancel_id: u64,
@@ -6416,6 +6435,59 @@ pub unsafe extern "C" fn msb_image_prune(
                     FfiError::invalid_argument("image ops require a local backend")
                 })?;
                 let report = microsandbox::image::Image::prune_local(local)
+                    .await
+                    .map_err(FfiError::from)?;
+                Ok(serde_json::json!({
+                    "image_refs_removed": report.image_refs_removed,
+                    "manifests_removed": report.manifests_removed,
+                    "layers_removed": report.layers_removed,
+                    "fsmeta_removed": report.fsmeta_removed,
+                    "vmdk_removed": report.vmdk_removed,
+                    "skipped_in_use": report.skipped_in_use,
+                    "bytes_reclaimed": report.bytes_reclaimed,
+                })
+                .to_string())
+            }))
+        })
+    }
+}
+
+/// Prune cached image data with explicit options. `options_json` selects the
+/// prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
+/// manifests and never removes an image reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_image_prune_with_options(
+    cancel_id: u64,
+    options_json: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    #[cfg(not(feature = "local"))]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            Err(FfiError::from(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImagePrune,
+            )))
+        })
+    }
+    #[cfg(feature = "local")]
+    {
+        run_c(cancel_id, buf, buf_len, || {
+            let raw_options = unsafe { cstr(options_json) }?;
+            let request: ImagePruneOptionsRequest =
+                serde_json::from_str(&raw_options).map_err(|error| {
+                    FfiError::invalid_argument(format!("invalid image prune options: {error}"))
+                })?;
+            let options = microsandbox::image::ImagePruneOptions {
+                dangling_only: request.dangling_only,
+                keep_references: Vec::new(),
+            };
+            Ok(Box::pin(async move {
+                let backend = microsandbox::context::configured_context();
+                let local = backend.as_local().ok_or_else(|| {
+                    FfiError::invalid_argument("image ops require a local backend")
+                })?;
+                let report = microsandbox::image::Image::prune_local_with_options(local, &options)
                     .await
                     .map_err(FfiError::from)?;
                 Ok(serde_json::json!({
@@ -8841,5 +8913,26 @@ mod tests {
             serde_json::from_str(r#"{"rlimits":[{"resource":"bogus","soft":1,"hard":2}]}"#)
                 .expect("decode create opts");
         assert!(decode_go_rlimits(opts.rlimits).is_err());
+    }
+
+    #[test]
+    fn image_prune_options_match_go_fixture() {
+        let fixture =
+            include_str!("../../../../packages/protocol-fixtures/go-image-prune-options.json");
+        let parsed: super::ImagePruneOptionsRequest = serde_json::from_str(fixture).unwrap();
+
+        assert!(parsed.dangling_only);
+    }
+
+    #[test]
+    fn image_prune_options_reject_unknown_fields() {
+        assert!(
+            serde_json::from_str::<super::ImagePruneOptionsRequest>(r#"{"danglingOnly":true}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<super::ImagePruneOptionsRequest>(r#"{"keep_references":[]}"#)
+                .is_err()
+        );
     }
 }

@@ -21,6 +21,12 @@ pub extern "C" fn msb_supports_secret_policy_modification() -> bool {
     true
 }
 
+/// Capability marker for sandbox-wide placeholder passthrough in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_sandbox_secret_passthrough() -> bool {
+    true
+}
+
 /// Capability marker for fixed stdin bytes in the Go bindings.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_exec_stdin_bytes() -> bool {
@@ -54,3 +60,10 @@ pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
 /// Advertise enforcement of the snapshot import byte limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_snapshot_import_budget() {}
+
+/// Capability marker for local host secret-store administration in the Go bindings.
+#[cfg(feature = "local")]
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_host_secret_store() -> bool {
+    true
+}

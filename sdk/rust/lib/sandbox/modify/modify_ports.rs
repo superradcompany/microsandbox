@@ -1,14 +1,18 @@
 //! Published-port modification planning and host-side preflight.
 
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 
 use microsandbox_types::{PortProtocol, PublishedPortSpec};
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpSocket;
 
 use super::{
     ChangeKind, ModificationConflict, ModificationPolicy, PlannedChange, SandboxConfig,
     SandboxModificationPatch, SandboxStatus, running_status, spec_change,
+};
+#[cfg(feature = "net")]
+use crate::sandbox::validation::published_listener_ports;
+use crate::sandbox::validation::{
+    format_port, port_endpoint as endpoint, port_overlap_message, ports_overlap as overlaps,
 };
 use crate::{MicrosandboxError, MicrosandboxResult};
 
@@ -100,12 +104,16 @@ pub(super) fn plan(
         }
     }
     let target = desired(config, patch);
-    for (index, port) in target.iter().enumerate() {
-        if target[..index].iter().any(|other| overlaps(port, other)) {
-            conflict(format!(
-                "published port {} overlaps another mapping",
-                format_port(port)
-            ));
+    #[cfg(feature = "net")]
+    let listeners: Vec<_> = published_listener_ports(&config.spec.network, &target).collect();
+    #[cfg(not(feature = "net"))]
+    let listeners: Vec<_> = target.iter().collect();
+    for (index, port) in listeners.iter().enumerate() {
+        if let Some(other) = listeners[..index]
+            .iter()
+            .find(|other| overlaps(port, other))
+        {
+            conflict(port_overlap_message(port, other));
         }
     }
 
@@ -174,7 +182,11 @@ pub(super) fn preflight(
     // Keep successful probes alive together to detect kernel-specific overlap.
     let mut tcp = Vec::new();
     let mut udp = Vec::new();
-    for port in &target {
+    #[cfg(feature = "net")]
+    let listeners = published_listener_ports(&config.spec.network, &target);
+    #[cfg(not(feature = "net"))]
+    let listeners = target.iter();
+    for port in listeners {
         if !super::stopped_status(status)
             && active
                 .unwrap_or(config)
@@ -205,12 +217,6 @@ pub(super) fn preflight(
     Ok(())
 }
 
-fn endpoint(bind: &str, port: u16) -> Option<SocketAddr> {
-    bind.parse::<IpAddr>()
-        .ok()
-        .map(|ip| SocketAddr::new(ip, port))
-}
-
 fn same_endpoint(a: &PublishedPortSpec, b: &PublishedPortSpec) -> bool {
     endpoint(&a.host_bind, a.host_port) == endpoint(&b.host_bind, b.host_port)
         && a.protocol == b.protocol
@@ -234,48 +240,6 @@ fn bind_tcp(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     socket.set_reuseaddr(true)?;
     socket.bind(address)?;
     socket.listen(1)
-}
-
-fn overlaps(a: &PublishedPortSpec, b: &PublishedPortSpec) -> bool {
-    if a.host_port != b.host_port || a.protocol != b.protocol {
-        return false;
-    }
-    let protocol = a.protocol;
-    let (Some(a), Some(b)) = (
-        endpoint(&a.host_bind, a.host_port),
-        endpoint(&b.host_bind, b.host_port),
-    ) else {
-        return false;
-    };
-    if a.is_ipv4() == b.is_ipv4() {
-        return a == b || a.ip().is_unspecified() || b.ip().is_unspecified();
-    }
-    let ipv6 = if a.is_ipv6() { a } else { b };
-    if !ipv6.ip().is_unspecified() {
-        return false;
-    }
-
-    // The publisher leaves IPV6_V6ONLY at the host default. An unbound socket
-    // reads that same default without changing sysctls or reserving a port.
-    // If IPv6 is unavailable, preflight will report the actual bind error.
-    let (kind, protocol) = match protocol {
-        PortProtocol::Tcp => (Type::STREAM, Protocol::TCP),
-        PortProtocol::Udp => (Type::DGRAM, Protocol::UDP),
-    };
-    Socket::new(Domain::IPV6, kind, Some(protocol))
-        .and_then(|socket| socket.only_v6())
-        .is_ok_and(|only_v6| !only_v6)
-}
-
-fn format_port(port: &PublishedPortSpec) -> String {
-    let address = endpoint(&port.host_bind, port.host_port)
-        .map(|address| address.to_string())
-        .unwrap_or_else(|| port.host_bind.clone());
-    let protocol = match port.protocol {
-        PortProtocol::Tcp => "tcp",
-        PortProtocol::Udp => "udp",
-    };
-    format!("{address}:{}/{protocol}", port.guest_port)
 }
 
 //--------------------------------------------------------------------------------------------------

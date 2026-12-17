@@ -786,6 +786,16 @@ char *msb_image_remove(uint64_t cancel_id,
 char *msb_image_prune(uint64_t cancel_id, unsigned char *buf, uintptr_t buf_len);
 
 /**
+ * Prune cached image data with explicit options. `options_json` selects the
+ * prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
+ * manifests and never removes an image reference.
+ */
+char *msb_image_prune_with_options(uint64_t cancel_id,
+                                   const char *options_json,
+                                   unsigned char *buf,
+                                   uintptr_t buf_len);
+
+/**
  * Load images from a local archive (`docker save` tarball or OCI Image
  * Layout) into the cache. `tags_json` is a JSON array of extra references
  * applied to the first image in the archive. Returns a JSON array of image
@@ -1070,6 +1080,11 @@ bool msb_supports_port_modification(void);
 bool msb_supports_secret_policy_modification(void);
 
 /**
+ * Capability marker for sandbox-wide placeholder passthrough in the Go bindings.
+ */
+bool msb_supports_sandbox_secret_passthrough(void);
+
+/**
  * Capability marker for fixed stdin bytes in the Go bindings.
  */
 bool msb_supports_exec_stdin_bytes(void);
@@ -1098,6 +1113,11 @@ bool msb_supports_sandbox_rlimits(void);
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
+
+/**
+ * Capability marker for local host secret-store administration in the Go bindings.
+ */
+bool msb_supports_host_secret_store(void);
 
 /**
  * Creation is local configuration capture, not a remote lookup or runtime launch.
@@ -1278,6 +1298,45 @@ char *msb_sandbox_restore(uint64_t cancel_id,
                           const char *opts_json,
                           unsigned char *buf,
                           uintptr_t buf_len);
+
+/**
+ * Return the bound context's host secret-store status as JSON.
+ */
+char *msb_secret_store_status(uint64_t cancel_id,
+                              Handle context_handle,
+                              unsigned char *buf,
+                              uintptr_t len);
+
+/**
+ * Validate a user-owned secret reference without accessing the backing store.
+ */
+char *msb_secret_store_verify(uint64_t cancel_id,
+                              Handle context_handle,
+                              const char *reference,
+                              unsigned char *buf,
+                              uintptr_t len);
+
+/**
+ * Store or replace a user-owned secret in the bound context's host store.
+ * Cancellation is honored before the mutation starts. Once started, the call returns its outcome.
+ */
+char *msb_secret_store_set(uint64_t cancel_id,
+                           Handle context_handle,
+                           const char *reference,
+                           const unsigned char *value,
+                           uintptr_t value_len,
+                           unsigned char *buf,
+                           uintptr_t len);
+
+/**
+ * Remove a user-owned secret from the bound context's host store.
+ * Cancellation is honored before the mutation starts. Once started, the call returns its outcome.
+ */
+char *msb_secret_store_remove(uint64_t cancel_id,
+                              Handle context_handle,
+                              const char *reference,
+                              unsigned char *buf,
+                              uintptr_t len);
 
 /**
  * Create a Service from `{"slug", "target"}` JSON and return it once committed.

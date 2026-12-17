@@ -208,7 +208,7 @@ On Linux, stop and kill pin the selected runtime with a process pidfd (`pidfd_op
 
 Older runtimes publish no run-owner lock. Older SDKs continue to use the inherited descriptor. On read-only mounts, or when record locking is unsupported or unavailable (`EROFS`, `EOPNOTSUPP`, `ENOSYS`, `ENOLCK`), the runtime can start with descriptor-based verification alone. A surviving file, an unlocked byte or a different lock owner cannot authorize a signal. When ownership cannot be verified, the existing lifecycle and resource checks decide whether a departed run can be reconciled. A live ambiguous runtime is left running.
 
-Linux SDK child collection uses pidfd notifications and `try_wait()`, with polling when pidfds are unavailable. Detached resources are observed while retained and after release; unfinished collection transfers to one process-wide reaper thread when the Tokio runtime shuts down. Collection never terminates a detached VM and preserves the owned child's exit status for later waits. These SDK-internal changes do not alter launch descriptors, watchdog acknowledgements, runtime/agent protocols, storage, or older-runtime compatibility. A live but undriven current-thread runtime can delay its async observers until driven or shut down.
+Unix SDK launches, runtime probes, and snapshot disk edits use child handles that leave the host's `SIGCHLD` handler alone. Linux uses pidfd notifications where available. Background child collection uses a shared polling thread on macOS and when pidfds or the Tokio runtime are unavailable. Collection never terminates a detached VM and preserves the owned child's exit status for later waits. The launch arguments, inherited descriptors, watchdog acknowledgements, wire protocols, and persisted state keep their existing contracts.
 
 On macOS, stop and kill observe the departing process through a `kqueue` exit registration, checking its process birth identity and existing lifecycle descriptor. Exit notification follows file-table teardown, unlike lifecycle-lock release alone. If registration races an already-exiting process, birth-identified `kern.proc.pid` observation waits for zombie/disappearance rather than treating a failed process lookup as completed cleanup. Observation does not reap the child, unlock its disks, or wait for a subsequent disk owner. Inspection failures remain errors. This changes host-side completion timing only; launch descriptors, lock paths, agent messages, and persisted state are unchanged in both SDK/runtime directions. It cannot release lock copies retained by an older SDK process.
 
@@ -468,6 +468,8 @@ Released SDKs and CLIs through v0.8.1 ignore both additions. Before rewriting lo
 
 `ImageConfig::parse` sorts the unordered OCI map-derived fields `exposed_ports` and `volumes` so newly written cached manifest entries are deterministic, and `image_metadata_json_equivalent` normalizes those two string arrays before comparison. New readers accept either sorted entries or pre-existing unsorted entries already on disk without clearing the cache; older readers keep order-sensitive array comparison on those two fields. Stored fields, ordered arrays (`env`, `cmd`, `entrypoint`, `layers`), and image digests are unchanged.
 
+Cancellable archive loads use a distinct name for each layer's spool and partial EROFS file. Later loads reclaim these work files only while holding the existing per-layer materializer lock. Older releases used different scratch names and could release the lock before a blocking writer completed, so recovery leaves those names alone. Published cache paths, layer identities, and archive formats stay the same.
+
 Sources: [`crates/image/MATERIALIZATION.md`](crates/image/MATERIALIZATION.md), [`crates/image/lib/config.rs`](crates/image/lib/config.rs), [`crates/image/lib/cache/store.rs`](crates/image/lib/cache/store.rs), and [`crates/image/lib/flat.rs`](crates/image/lib/flat.rs).
 
 ## 11. Host Filesystem Metadata
@@ -665,6 +667,8 @@ Adding `passthrough_hosts` to the public Rust `SecretsConfig` and `CloudSecretsC
 
 The populated global-passthrough fixture is hand-extended from captured v0.6.18 configurations, with inherited, blocking-override, and per-entry passthrough policies. It exercises persistence and cloud round trips, runtime projection, and downgrade without claiming another released-runtime capture.
 
+The SDK creation options for sandbox-wide placeholder passthrough populate the existing `SecretsConfig.passthrough_hosts` field. Grouped secret defaults also use the existing `violation_action` field. Local launches and Cloud requests use their existing encodings and preserve per-secret overrides. The Go native creation JSON adds an optional `allow_secret_placeholders_for` list. Older Go callers omit it, and new callers that supply hosts check the native capability before dispatch or opening a creation progress handle. The Go action uses the existing `network.secret_violation_action` field, including with older native libraries.
+
 The shared cloud decoder accepts both previous and current secret field names. Cloud must adopt the updated types/runtime to support both deployed contracts; changing the SDK alone is insufficient. The cloud contract retains optional global `passthrough_hosts` through serialization and domain conversion, so later secret additions inherit the default. Per-secret blocking overrides still take precedence.
 
 ## Compatibility code organization
@@ -739,6 +743,8 @@ The optional `msb_supports_snapshot_artifact_receivers` symbol advertises `creat
 ## Go SDK option capability markers
 
 Go SDK option support is selected by symbol presence, not by version comparison. The bundled native library exports one `msb_supports_*` symbol per caller-supplied option group, and the Go provider trampolines probe them with `dlsym` on the selected provider table. A marker that is absent means the loaded provider predates that option, not that the provider is generally incompatible.
+
+Go host secret-store administration requires `msb_supports_host_secret_store` and all four administration symbols. Providers that load successfully and lack this support return an unsupported-operation error for administration. The native mutation calls honor cancellation before starting the store operation and report its outcome once it starts. The administrative store captures `MSB_SECRET_STORE` at local context construction. Existing sandbox operations continue to read the current environment override.
 
 Every option that requires a marker is checked against it:
 
