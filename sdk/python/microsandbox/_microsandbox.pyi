@@ -50,6 +50,7 @@ from microsandbox.types import (
     SandboxModificationPlan,
     SandboxModificationResult,
     SandboxStatus,
+    SecretDefaults,
     SecretEntry,
     SecretModifySpec,
     SecurityProfile,
@@ -296,6 +297,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -342,6 +344,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -410,6 +413,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> PullSession: ...
@@ -1703,6 +1707,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> PullSession: ...
@@ -1751,6 +1756,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -1797,6 +1803,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...

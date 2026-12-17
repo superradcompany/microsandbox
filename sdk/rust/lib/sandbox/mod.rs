@@ -217,7 +217,7 @@ pub use metrics::{
     all_sandbox_metrics_reports_local, sandbox_metrics_report_local,
 };
 #[cfg(feature = "net")]
-pub use microsandbox_network::builder::SecretBuilder;
+pub use microsandbox_network::builder::{SecretBuilder, SecretsBuilder};
 #[cfg(feature = "net")]
 pub use microsandbox_network::config::{NetworkConfig, PublishedPort};
 #[cfg(feature = "net")]

@@ -1156,6 +1156,9 @@ struct SandboxCreateOpts {
     #[serde(default)]
     registry_ca_certs: Vec<String>,
     network: Option<NetworkOpts>,
+    /// Hosts that may receive unchanged placeholders by default.
+    #[serde(default)]
+    allow_secret_placeholders_for: Vec<String>,
     /// Proxy that all outbound sandbox connections are dialed through.
     proxy: Option<OutboundProxyOpts>,
     /// Top-level ports shorthand: {host_port: guest_port} (TCP).
@@ -2708,6 +2711,10 @@ pub unsafe extern "C" fn msb_sandbox_create(
                 builder = apply_outbound_proxy(builder, proxy)?;
             }
             // Secrets.
+            if !opts.allow_secret_placeholders_for.is_empty() {
+                builder =
+                    builder.secrets(|s| s.passthrough_hosts(opts.allow_secret_placeholders_for));
+            }
             for s in &opts.secrets {
                 builder = apply_secret(builder, s)?;
             }
