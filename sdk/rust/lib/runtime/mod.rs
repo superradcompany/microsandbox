@@ -39,6 +39,8 @@ pub(crate) use lifecycle::acquire_sandbox_lifecycle_guard;
 pub(crate) use sockets::{
     default_agent_socket_paths, remove_socket_artifacts_at, resolve_agent_socket_path,
 };
+#[doc(hidden)]
+pub use spawn::sweep_restore_garbage;
 pub use spawn::{SpawnMode, spawn_sandbox};
 
 /// Resolve the host-side path of a sandbox's agentd relay socket by name.
@@ -54,10 +56,4 @@ pub use spawn::{SpawnMode, spawn_sandbox};
 /// not be running.
 pub fn agent_socket_path(name: &str) -> crate::MicrosandboxResult<std::path::PathBuf> {
     resolve_agent_socket_path(name)
-}
-
-/// Drain retired restore closures inside `<sandboxes_dir>/.msb-restore-gc`.
-#[doc(hidden)]
-pub fn sweep_restore_garbage(sandboxes_dir: &std::path::Path) {
-    crate::context::local::sweep_restore_garbage(sandboxes_dir);
 }

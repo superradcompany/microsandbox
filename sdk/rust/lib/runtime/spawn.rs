@@ -1736,6 +1736,12 @@ fn detach_from_launcher_session() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Drain retired restore closures inside `<sandboxes_dir>/.msb-restore-gc`.
+#[doc(hidden)]
+pub fn sweep_restore_garbage(sandboxes_dir: &Path) {
+    crate::context::local::sweep_restore_garbage(sandboxes_dir);
+}
+
 pub(crate) fn spawn_detached_helper(command: &mut std::process::Command) -> std::io::Result<()> {
     command
         .stdin(Stdio::null())
