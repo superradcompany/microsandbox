@@ -19,6 +19,8 @@ mod eager_lifecycle_live;
 mod exec_limits;
 mod exec_limits_live;
 mod flat_rootfs_e2e;
+#[cfg(all(unix, feature = "local", feature = "net"))]
+mod guest_firewall;
 #[cfg(feature = "net")]
 mod host_access;
 #[cfg(feature = "net")]
@@ -44,6 +46,8 @@ mod plain_http_secret;
 mod portable_defaults_live;
 mod readonly_file_mount;
 mod replace;
+#[cfg(all(unix, feature = "local"))]
+mod resource_exhaustion;
 mod retained_helpers_live;
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
 mod runtime_signals;
