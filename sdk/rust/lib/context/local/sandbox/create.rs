@@ -36,6 +36,7 @@ mod replacement;
 mod restore;
 mod root_growth;
 
+pub(crate) use consumed_closure::sweep_garbage_detached as sweep_restore_garbage;
 pub(crate) use replacement::RETAINED_SANDBOX_PREFIX;
 
 use std::fs::File;
@@ -1385,18 +1386,36 @@ impl LocalContext {
                     let error = sandbox.creation_failure(error).await;
                     return Err(creation_cleanup.finish_failure(error).await);
                 }
-                if let Err(error) = timing::measure(
-                    &timing_name,
-                    "cleanup_closure",
-                    consumed_closure::discard(&self.sandboxes_dir(), &closure),
-                )
-                .await
+                match CreationStorage::acquire(self, sandbox.name())
+                    .map(|storage| storage.at(&closure))
                 {
-                    tracing::warn!(
-                        error = %error,
-                        path = %closure.display(),
-                        "failed to remove consumed checkpoint closure"
-                    );
+                    Ok(closure_storage) => {
+                        let sweeper = consumed_closure::resolve_sweeper(self.config()).await;
+                        if let Err(error) = timing::measure(
+                            &timing_name,
+                            "cleanup_closure",
+                            consumed_closure::discard(
+                                &self.sandboxes_dir(),
+                                closure_storage,
+                                sweeper,
+                            ),
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                error = %error,
+                                path = %closure.display(),
+                                "failed to remove consumed checkpoint closure"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            path = %closure.display(),
+                            "failed to lock consumed checkpoint closure for cleanup"
+                        );
+                    }
                 }
             }
             if matches!(mode, SpawnMode::Detached) {

@@ -1736,6 +1736,53 @@ fn detach_from_launcher_session() -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn spawn_detached_helper(command: &mut std::process::Command) -> std::io::Result<()> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        super::child_reaper::prepare()?;
+        // SAFETY: detach_from_launcher_session calls only async-signal-safe POSIX functions.
+        unsafe {
+            command.pre_exec(detach_from_launcher_session);
+        }
+        let child = command.spawn()?;
+        super::child_reaper::released(child, None);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let _spawn_guard = WINDOWS_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _stdio_inherit_guard = StdioInheritGuard::new()?;
+        command.creation_flags(DETACHED_SPAWN_FLAGS | CREATE_BREAKAWAY_FROM_JOB);
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                command.creation_flags(DETACHED_SPAWN_FLAGS);
+                let _child = command.spawn()?;
+                Ok(())
+            }
+            Ok(_child) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _child = command.spawn()?;
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn create_cloexec_pipe(fds: &mut [i32; 2]) -> i32 {
     unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }

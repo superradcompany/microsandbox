@@ -55,3 +55,9 @@ pub use spawn::{SpawnMode, spawn_sandbox};
 pub fn agent_socket_path(name: &str) -> crate::MicrosandboxResult<std::path::PathBuf> {
     resolve_agent_socket_path(name)
 }
+
+/// Drain retired restore closures inside `<sandboxes_dir>/.msb-restore-gc`.
+#[doc(hidden)]
+pub fn sweep_restore_garbage(sandboxes_dir: &std::path::Path) {
+    crate::context::local::sweep_restore_garbage(sandboxes_dir);
+}

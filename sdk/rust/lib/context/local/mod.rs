@@ -38,7 +38,7 @@ pub use snapshot::archive::fuzz_unpack_local_snapshot_archive;
 pub use snapshot::downgrade as snapshot_downgrade;
 
 pub(crate) use control::ControlSession;
-pub(crate) use sandbox::{RETAINED_SANDBOX_PREFIX, SandboxStartOptions};
+pub(crate) use sandbox::{RETAINED_SANDBOX_PREFIX, SandboxStartOptions, sweep_restore_garbage};
 
 use std::{
     collections::{HashMap, HashSet},

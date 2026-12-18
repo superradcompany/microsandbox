@@ -113,6 +113,10 @@ enum Commands {
     #[command(name = "__launch-protocol", hide = true)]
     LaunchProtocol,
 
+    /// Drain retired restore closures in the background (internal).
+    #[command(name = "__sweep-restore-gc", hide = true)]
+    SweepRestoreGc { sandboxes_dir: std::path::PathBuf },
+
     /// Validate inputs without starting a sandbox.
     Check {
         #[command(subcommand)]
@@ -434,6 +438,10 @@ fn main() {
             let capabilities =
                 serde_json::to_value(own_launch_capabilities()).expect("serialize capabilities");
             println!("{capabilities}");
+            return;
+        }
+        Commands::SweepRestoreGc { sandboxes_dir } => {
+            microsandbox::runtime::sweep_restore_garbage(&sandboxes_dir);
             return;
         }
         // Sandbox process entry — never returns (VMM takes over).
@@ -821,6 +829,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         multi_tenant: cfg!(feature = "net"),
         deferred_command_bindings: true,
         restored_exec_limits: true,
+        restore_gc_sweeper: true,
     }
 }
 
@@ -873,7 +882,10 @@ fn run_async_command_anyhow(
         }
 
         let result = match command {
-            Commands::Machine(_) | Commands::LaunchProtocol | Commands::SnapshotEditor { .. } => {
+            Commands::Machine(_)
+            | Commands::LaunchProtocol
+            | Commands::SnapshotEditor { .. }
+            | Commands::SweepRestoreGc { .. } => {
                 unreachable!("handled before Tokio starts")
             }
             Commands::SandboxShortcut(_) => unreachable!("normalized before dispatch"),
