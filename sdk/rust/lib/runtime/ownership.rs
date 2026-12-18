@@ -8,7 +8,7 @@ use std::time::Duration;
 use microsandbox_db::entity::run;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
@@ -67,7 +67,7 @@ impl RuntimeProcess {
         };
         if raw.is_null() {
             let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return if pid_no_longer_names_runtime(&error) {
                 Ok(None)
             } else {
                 Err(error)
@@ -208,6 +208,18 @@ fn matching_record(directory: &Path, run: &run::Model) -> MicrosandboxResult<Opt
     Ok(Some(record))
 }
 
+/// Whether an `OpenProcess` failure proves the PID no longer names a runtime we started.
+///
+/// SDK-started runtimes run as the current user, who can always open them with
+/// identity-inspection rights. Access denied therefore means Windows reused the
+/// PID for a process we cannot open, such as a protected system service.
+fn pid_no_longer_names_runtime(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == ERROR_INVALID_PARAMETER as i32 || code == ERROR_ACCESS_DENIED as i32
+    )
+}
+
 fn changed() -> MicrosandboxError {
     MicrosandboxError::Runtime("runtime process identity changed during lifecycle operation".into())
 }
@@ -329,6 +341,30 @@ mod tests {
         );
         assert!(process.alive().unwrap());
     }
+
+    #[test]
+    fn inaccessible_or_missing_pid_is_not_a_runtime() {
+        let missing = io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32);
+        let protected = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        let other = io::Error::from_raw_os_error(8); // ERROR_NOT_ENOUGH_MEMORY
+
+        assert!(pid_no_longer_names_runtime(&missing));
+        assert!(pid_no_longer_names_runtime(&protected));
+        assert!(!pid_no_longer_names_runtime(&other));
+    }
+
+    #[test]
+    fn protected_system_process_pid_is_not_captured() {
+        // PID 4 is the Windows System process, which ordinary users cannot open
+        // with synchronize rights; it stands in for a recycled runtime PID.
+        match RuntimeProcess::capture(4) {
+            Ok(None) => {}
+            // Elevated test runs may open System; capture must then succeed.
+            Ok(Some(process)) => assert_eq!(process.pid(), 4),
+            Err(error) => panic!("protected PID must not fail capture: {error}"),
+        }
+    }
+
     #[test]
     #[ignore = "subprocess fixture controlled by the ownership tests"]
     fn ownership_child() {
