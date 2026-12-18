@@ -194,6 +194,9 @@ pub(crate) fn do_rmdir(
         None => None,
     };
 
+    #[cfg(all(test, target_os = "linux"))]
+    super::tests::before_dir_removal(fs);
+
     let ret = unsafe { libc::unlinkat(parent_fd.raw(), name.as_ptr(), libc::AT_REMOVEDIR) };
     if ret < 0 {
         #[cfg(target_os = "linux")]
@@ -205,10 +208,12 @@ pub(crate) fn do_rmdir(
 
     #[cfg(target_os = "linux")]
     if let Some(fd) = pre_rmdir_fd {
+        let alias = NamespaceAlias::new(parent, name.to_bytes());
         if let Some(alt_key) = pre_rmdir_key {
+            let unlinked = inode::directory_fd_is_unlinked(fs, fd);
             let mut inodes = fs.inodes.write().unwrap();
             if let Some(data) = inodes.get_alt(&alt_key).cloned() {
-                inode::detach_directory_inode_locked(&mut inodes, &data, fd);
+                inode::finish_directory_removal_locked(&mut inodes, &data, &alias, fd, unlinked);
             } else {
                 unsafe { libc::close(fd) };
             }
@@ -289,6 +294,9 @@ pub(crate) fn do_rename(
             return Err(platform::linux_error(io::Error::last_os_error()));
         };
 
+        #[cfg(test)]
+        super::tests::before_dir_removal(fs);
+
         let ret = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
@@ -305,6 +313,15 @@ pub(crate) fn do_rename(
             }
             return Err(platform::linux_error(io::Error::last_os_error()));
         }
+
+        let target_dir_unlinked = if flags & RENAME_EXCHANGE == 0
+            && let Some((fd, target_key, true)) = target_probe
+            && target_key != source_key
+        {
+            inode::directory_fd_is_unlinked(fs, fd)
+        } else {
+            false
+        };
 
         let old_alias = NamespaceAlias::new(olddir, oldname.to_bytes());
         let new_alias = NamespaceAlias::new(newdir, newname.to_bytes());
@@ -342,7 +359,13 @@ pub(crate) fn do_rename(
                 if let Some(target) = inodes.get_alt(&target_key).cloned() {
                     if Some(target.inode) != source_inode {
                         if target_is_dir {
-                            inode::detach_directory_inode_locked(&mut inodes, &target, fd);
+                            inode::finish_directory_removal_locked(
+                                &mut inodes,
+                                &target,
+                                &new_alias,
+                                fd,
+                                target_dir_unlinked,
+                            );
                         } else {
                             let detached =
                                 inode::remove_alias_locked(&mut inodes, &target, &new_alias);
