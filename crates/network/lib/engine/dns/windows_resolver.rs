@@ -14,6 +14,7 @@ use std::slice;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use hickory_proto::op::{Message, MessageType, Metadata};
 use tokio::sync::oneshot;
 use windows_sys::Win32::Foundation::{DNS_REQUEST_PENDING, ERROR_SUCCESS};
 use windows_sys::Win32::NetworkManagement::Dns::{
@@ -105,10 +106,14 @@ impl WindowsSystemResolver {
         let result = tokio::time::timeout(self.query_timeout, receiver)
             .await
             .map_err(|_| Error::new(ErrorKind::TimedOut, "Windows system DNS query timed out"))?
-            .map_err(|_| Error::other("Windows system DNS callback was dropped"))??;
+            .map_err(|_| Error::other("Windows system DNS callback was dropped"))?;
         pending.completed = true;
 
-        finish_response(result, transport)
+        match result {
+            Ok(response) => finish_response(response, transport),
+            // DNS-level outcomes such as NODATA arrive as a status with no response buffer.
+            Err(error) => synthesize_status_response(raw_query, &error).ok_or(error),
+        }
     }
 }
 
@@ -247,10 +252,14 @@ fn copy_query_result(query_results: *const DNS_QUERY_RAW_RESULT) -> io::Result<V
 
     // SAFETY: the pointer is valid for the duration of the completion callback.
     let result = unsafe { &*query_results };
-    if result.queryStatus != ERROR_SUCCESS as i32 {
+    let has_response = !result.queryRawResponse.is_null() && result.queryRawResponseSize != 0;
+    // A DNS-level status (NODATA, NXDOMAIN, ...) with a response buffer carries the server's real
+    // answer, including its authority section, so forward it instead of failing the query.
+    let dns_status = compatibility::response_code(result.queryStatus).is_ok();
+    if result.queryStatus != ERROR_SUCCESS as i32 && !(dns_status && has_response) {
         return Err(Error::from_raw_os_error(result.queryStatus));
     }
-    if result.queryRawResponse.is_null() || result.queryRawResponseSize == 0 {
+    if !has_response {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "Windows system DNS returned an empty response",
@@ -265,6 +274,29 @@ fn copy_query_result(query_results: *const DNS_QUERY_RAW_RESULT) -> io::Result<V
         )
         .to_vec()
     })
+}
+
+/// Build a response for a DNS-level status that Windows reported without a response buffer.
+///
+/// `DNS_INFO_NO_RECORDS` means the name exists but has no records of the requested type, so the
+/// guest must see NOERROR with an empty answer rather than SERVFAIL. Statuses that are not DNS
+/// response codes stay errors.
+fn synthesize_status_response(raw_query: &[u8], error: &Error) -> Option<Vec<u8>> {
+    let status = error.raw_os_error()?;
+    let code = compatibility::response_code(status).ok()?;
+    let request = Message::from_vec(raw_query).ok()?;
+    let query = request.queries.first()?.clone();
+
+    let mut response = Message::new(
+        request.metadata.id,
+        MessageType::Response,
+        request.metadata.op_code,
+    );
+    response.metadata = Metadata::response_from_request(&request.metadata);
+    response.metadata.recursion_available = true;
+    response.metadata.response_code = code;
+    response.add_query(query);
+    response.to_vec().ok()
 }
 
 fn prepare_query(raw_query: &[u8], transport: Transport) -> io::Result<(Vec<u8>, u32)> {
@@ -315,6 +347,10 @@ fn finish_response(response: Vec<u8>, transport: Transport) -> io::Result<Vec<u8
 
 #[cfg(test)]
 mod tests {
+    use hickory_proto::op::ResponseCode;
+    use hickory_proto::rr::RecordType;
+    use windows_sys::Win32::Foundation::{DNS_ERROR_RCODE_NAME_ERROR, DNS_INFO_NO_RECORDS};
+
     use super::*;
 
     #[test]
@@ -332,6 +368,47 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
+    fn query_for(name: &str, record_type: u16) -> Vec<u8> {
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&record_type.to_be_bytes());
+        query.extend_from_slice(&[0, 1]);
+        query
+    }
+
+    #[test]
+    fn no_records_status_becomes_noerror_with_empty_answer() {
+        let query = query_for("example.com", 28);
+        let error = Error::from_raw_os_error(DNS_INFO_NO_RECORDS);
+        let response = synthesize_status_response(&query, &error).unwrap();
+        let message = Message::from_vec(&response).unwrap();
+        assert_eq!(message.metadata.id, 0x1234);
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert!(message.answers.is_empty());
+        assert_eq!(message.queries.len(), 1);
+    }
+
+    #[test]
+    fn name_error_status_becomes_nxdomain() {
+        let query = query_for("missing.example.com", 1);
+        let error = Error::from_raw_os_error(DNS_ERROR_RCODE_NAME_ERROR as i32);
+        let response = synthesize_status_response(&query, &error).unwrap();
+        let message = Message::from_vec(&response).unwrap();
+        assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    }
+
+    #[test]
+    fn transport_errors_are_not_synthesized() {
+        let query = query_for("example.com", 1);
+        // ERROR_TIMEOUT-style failures must keep surfacing as errors.
+        assert!(synthesize_status_response(&query, &Error::from_raw_os_error(1460)).is_none());
+        assert!(synthesize_status_response(&query, &Error::other("x")).is_none());
+    }
+
     #[tokio::test]
     #[ignore = "requires the Windows DNS Client and host network access"]
     async fn resolves_through_windows_dns_client() {
@@ -346,5 +423,23 @@ mod tests {
         assert!(response.len() >= 12);
         assert_eq!(&response[..2], &[0x12, 0x34]);
         assert_ne!(u16::from_be_bytes([response[6], response[7]]), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Windows DNS Client and host network access"]
+    async fn aaaa_for_ipv4_only_host_is_noerror_without_answers() {
+        // ipv4.google.com publishes only A records (behind a CNAME), so AAAA is NODATA.
+        let query = query_for("ipv4.google.com", 28);
+        let resolver = WindowsSystemResolver::new(Duration::from_secs(10));
+        let response = resolver.query(&query, Transport::Udp).await.unwrap();
+        let message = Message::from_vec(&response).unwrap();
+        assert_eq!(message.metadata.id, 0x1234);
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            message
+                .answers
+                .iter()
+                .all(|record| record.record_type() != RecordType::AAAA)
+        );
     }
 }
