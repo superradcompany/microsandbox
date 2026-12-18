@@ -26,6 +26,7 @@ use crate::engine::secrets::config::SecretsConfigExt;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
 use crate::engine::tls::state::TlsState;
+use crate::host_name::strip_fqdn_dot;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
@@ -1097,7 +1098,7 @@ fn parse_connect_target(authority: &str) -> io::Result<ConnectTarget> {
         }
         (host, port)
     };
-    let host = host.trim().trim_end_matches('.');
+    let host = strip_fqdn_dot(host.trim());
     if host.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1216,7 +1217,7 @@ fn extract_http_host(buf: &[u8]) -> Option<String> {
         .find(|h| h.name.eq_ignore_ascii_case("host"))
         .and_then(|h| std::str::from_utf8(h.value).ok())
         .and_then(|v| {
-            let host = v.trim().trim_end_matches('.');
+            let host = strip_fqdn_dot(v.trim());
 
             if let Some(rest) = host.strip_prefix('[') {
                 let (ipv6, after) = rest.split_once(']')?;
@@ -1226,7 +1227,7 @@ fn extract_http_host(buf: &[u8]) -> Option<String> {
                         .strip_prefix(':')
                         .is_some_and(|port| port.parse::<u16>().is_ok())
                 {
-                    return Some(ipv6.trim_end_matches('.').to_ascii_lowercase());
+                    return Some(strip_fqdn_dot(ipv6).to_ascii_lowercase());
                 }
 
                 return None;
@@ -1237,7 +1238,7 @@ fn extract_http_host(buf: &[u8]) -> Option<String> {
                 _ => host,
             };
 
-            Some(stripped.trim_end_matches('.').to_ascii_lowercase())
+            Some(strip_fqdn_dot(stripped).to_ascii_lowercase())
         })
         .filter(|h| !h.is_empty())
 }
@@ -1426,7 +1427,7 @@ pub(crate) async fn peek_for_sni(
         }
     };
 
-    let canonical = raw_sni.map(|s| s.trim_end_matches('.').to_ascii_lowercase());
+    let canonical = raw_sni.map(|s| strip_fqdn_dot(&s).to_ascii_lowercase());
     (buf, canonical)
 }
 

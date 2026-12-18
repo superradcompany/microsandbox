@@ -16,6 +16,7 @@
 
 #[cfg(feature = "engine")]
 mod engine;
+mod host_name;
 #[cfg(feature = "intercept-identity")]
 #[doc(hidden)]
 pub mod identity;

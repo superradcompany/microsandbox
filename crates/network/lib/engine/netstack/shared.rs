@@ -24,6 +24,7 @@ use crate::engine::http_deny::{
     DEFAULT_HTTP_DENY_MESSAGE, http_forbidden_response, json_http_forbidden_response,
     render_http_deny_message,
 };
+use crate::host_name::strip_fqdn_dot;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -504,7 +505,7 @@ impl Default for NetworkMetrics {
 }
 
 pub(crate) fn normalize_hostname(domain: &str) -> String {
-    domain.trim_end_matches('.').to_ascii_lowercase()
+    strip_fqdn_dot(domain).to_ascii_lowercase()
 }
 
 //--------------------------------------------------------------------------------------------------
