@@ -248,9 +248,33 @@ pub(super) async fn index_upsert(
     let cache_dir = local.resolve_image_cache_dir(image_cache_dir.as_deref())?;
     let cache = microsandbox_image::GlobalCache::new_async(&cache_dir).await?;
     let digest_id: microsandbox_image::Digest = manifest.image.manifest_digest.parse()?;
-    let _image_lease = cache
-        .lease_paths_async(vec![cache.fsmeta_erofs_path(&digest_id)])
-        .await?;
+    let mut lease_paths = vec![
+        cache.fsmeta_erofs_path(&digest_id),
+        cache.vmdk_path(&digest_id),
+        cache.flat_ref_path(&digest_id),
+    ];
+    if let Ok(reference) = manifest
+        .image
+        .reference
+        .parse::<microsandbox_image::Reference>()
+    {
+        let meta_path = cache.image_metadata_path(&reference);
+        if let Ok(Some(cached_meta)) = cache.read_image_metadata_async(&reference).await
+            && let Ok(paths) = cache.metadata_paths(&cached_meta)
+        {
+            lease_paths.extend(paths);
+        }
+        lease_paths.push(meta_path);
+    }
+    if let Ok(Some(flat_ref)) =
+        microsandbox_image::GlobalCache::read_flat_ref_file(&cache.flat_ref_path(&digest_id))
+        && let Ok(blob_digest) = flat_ref
+            .artifact_digest
+            .parse::<microsandbox_image::Digest>()
+    {
+        lease_paths.push(cache.flat_blob_path(&blob_digest));
+    }
+    let _image_lease = cache.lease_paths_async(lease_paths).await?;
     index_write(
         local.db().await?.write(),
         artifact_path,

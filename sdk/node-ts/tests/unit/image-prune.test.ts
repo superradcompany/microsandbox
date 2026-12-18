@@ -4,6 +4,7 @@ import { UnsupportedOperationError } from "../../dist/errors.js";
 const native = vi.hoisted(() => ({
   imagePrune: vi.fn(),
   supportsDanglingOnlyImagePrune: undefined as (() => boolean) | undefined,
+  supportsCacheDirImagePrune: undefined as (() => boolean) | undefined,
 }));
 vi.mock("../../dist/internal/napi.js", () => ({ napi: native }));
 import { Image } from "../../dist/image.js";
@@ -11,6 +12,7 @@ import { Image } from "../../dist/image.js";
 beforeEach(() => {
   vi.resetAllMocks();
   native.supportsDanglingOnlyImagePrune = undefined;
+  native.supportsCacheDirImagePrune = undefined;
 });
 
 it("preserves busy-entry counts and accepts reports from older native libraries", async () => {
@@ -59,10 +61,28 @@ it("refuses danglingOnly when the native package predates the capability", async
   expect(native.imagePrune).not.toHaveBeenCalled();
 });
 
+it("forwards cacheDir and refuses it when the native package predates the capability", async () => {
+  await expect(Image.prune({ cacheDir: "/tmp/org-cache" })).rejects.toBeInstanceOf(
+    UnsupportedOperationError,
+  );
+  expect(native.imagePrune).not.toHaveBeenCalled();
+
+  native.supportsCacheDirImagePrune = vi.fn(() => true);
+  native.imagePrune.mockResolvedValue({
+    imageRefsRemoved: 0, manifestsRemoved: 1, layersRemoved: 1,
+    fsmetaRemoved: 1, vmdkRemoved: 1, flatRefsRemoved: 1, flatBlobsRemoved: 1,
+    bytesReclaimed: 10,
+  });
+  await Image.prune({ cacheDir: "/tmp/org-cache" });
+  expect(native.imagePrune).toHaveBeenLastCalledWith(undefined, "/tmp/org-cache");
+});
+
 it.each([
   [{ dangling_only: true }, "Unknown Image.prune option: dangling_only"],
   [{ danglingOnly: false, dangling_only: true }, "Unknown Image.prune option: dangling_only"],
   [{ danglingOnly: "true" }, "danglingOnly must be a boolean"],
+  [{ cacheDir: "" }, "cacheDir must be a non-empty string"],
+  [{ cacheDir: 123 }, "cacheDir must be a non-empty string"],
   [null, "Image.prune options must be a plain object"],
   [[], "Image.prune options must be a plain object"],
   [new Map([["danglingOnly", true]]), "Image.prune options must be a plain object"],

@@ -729,6 +729,7 @@ Selects a narrower prune mode.
 ```go
 type ImagePruneOptions struct {
     DanglingOnly bool
+    CacheDir     string
 }
 ```
 
@@ -738,6 +739,10 @@ type ImagePruneOptions struct {
   <div className="msb-param">
     <div className="msb-param-key"><code>DanglingOnly</code><span className="msb-type">bool</span></div>
     <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CacheDir</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Optional isolated OCI image cache directory to prune instead of the default global cache.</div>
   </div>
 </div>
 

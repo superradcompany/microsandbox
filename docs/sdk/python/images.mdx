@@ -286,7 +286,11 @@ Delete a cached image. When `force` is `False`, an image still referenced by one
 
 ```python
 @staticmethod
-async def prune(*, dangling_only: bool = False) -> ImagePruneReport
+async def prune(
+    *,
+    dangling_only: bool = False,
+    cache_dir: str | os.PathLike[str] | None = None,
+) -> ImagePruneReport
 ```
 
 <Accordion title="Example">
@@ -308,6 +312,10 @@ Remove cached image data that is not used by any sandbox or indexed snapshot. Th
   <div className="msb-param">
     <div className="msb-param-key"><code>dangling_only</code><span className="msb-type">bool</span></div>
     <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin. Default <code>False</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cache_dir</code><span className="msb-type">str | os.PathLike[str] | None</span></div>
+    <div className="msb-param-desc">Optional isolated OCI image cache directory to prune instead of the default global cache. Default <code>None</code>.</div>
   </div>
 </div>
 

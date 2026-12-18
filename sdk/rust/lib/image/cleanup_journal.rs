@@ -14,7 +14,7 @@ use sea_orm::EntityTrait;
 
 use super::cleanup::{
     IsolatedOwners, digest_from_path_safe_stem, flat_blob_is_referenced_on_disk,
-    isolated_cache_manifest_layers_on_disk,
+    is_reparse_or_symlink, isolated_cache_manifest_layers_on_disk, validate_cache_layout,
 };
 use crate::MicrosandboxResult;
 use crate::context::LocalContext;
@@ -48,7 +48,7 @@ impl Journal {
     pub(super) async fn recover_at(local: &LocalContext, root: &Path) -> MicrosandboxResult<()> {
         let directory = root.join(".image-deletions");
         match std::fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(metadata) if metadata.is_dir() && !is_reparse_or_symlink(&metadata) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
             Ok(_) => {
@@ -58,6 +58,7 @@ impl Journal {
                 .into());
             }
         }
+        validate_cache_layout(root)?;
         let cache = GlobalCache::new(root)?;
         let is_default_cache = local.is_default_image_cache_dir(Some(root));
         let entries = match std::fs::read_dir(&directory) {
@@ -183,8 +184,20 @@ impl Journal {
     ) -> MicrosandboxResult<bool> {
         let path = self.root.join(relative);
         let pinned = self.path.join(index.to_string());
+        validate_contained_target(&self.root, relative)?;
         let Some(_lease) = StorageLease::try_exclusive(&path)? else {
             return Ok(false);
+        };
+        let _gate_lease = if !is_default_cache
+            && let Some(gate_path) = isolated_gate_path(cache, relative, &path, &pinned)
+            && gate_path != path
+        {
+            let Some(gate) = StorageLease::try_exclusive(&gate_path)? else {
+                return Ok(false);
+            };
+            Some(gate)
+        } else {
+            None
         };
 
         let owned = if is_default_cache {
@@ -194,6 +207,7 @@ impl Journal {
                 .await?
         };
         if !owned {
+            validate_contained_target(&self.root, relative)?;
             match same_file(&path, &pinned) {
                 Ok(true) => {
                     std::fs::remove_file(&path)?;
@@ -272,14 +286,14 @@ impl Journal {
                 }
                 let bytes = match std::fs::read(pinned) {
                     Ok(bytes) => bytes,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                     Err(error) => return Err(error.into()),
                 };
-                serde_json::from_slice::<CachedImageMetadata>(&bytes)
-                    .ok()
-                    .is_some_and(|metadata| {
-                        owners.pinned_digests.contains(&metadata.manifest_digest)
-                    })
+                match serde_json::from_slice::<CachedImageMetadata>(&bytes) {
+                    Ok(metadata) => owners.pinned_digests.contains(&metadata.manifest_digest),
+                    // Fail closed if the journaled manifest metadata cannot be parsed.
+                    Err(_) => true,
+                }
             }
             ["flat", "blobs", _] => flat_blob_is_referenced_on_disk(cache, path, &[])?,
             ["flat", "refs", _] | ["fsmeta", _] | ["vmdk", _] => {
@@ -293,8 +307,9 @@ impl Journal {
                 if owners.pinned_digests.contains(&digest_str) {
                     return Ok(true);
                 }
-                let (manifest_digests, _, _) = isolated_cache_manifest_layers_on_disk(cache)?;
-                manifest_digests.contains(&digest_str)
+                let (manifest_digests, _, any_unreadable) =
+                    isolated_cache_manifest_layers_on_disk(cache)?;
+                any_unreadable || manifest_digests.contains(&digest_str)
             }
             ["layers", _] => {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -397,8 +412,9 @@ impl Journal {
                 .strip_prefix(root)
                 .map_err(|_| std::io::Error::other("cleanup path is outside cache"))?;
             validate_relative(relative)?;
+            validate_contained_target(root, relative)?;
             match std::fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.file_type().is_file() => {}
+                Ok(metadata) if metadata.is_file() && !is_reparse_or_symlink(&metadata) => {}
                 Ok(_) => {
                     return Err(std::io::Error::other(
                         "cache cleanup target is not a regular file",
@@ -450,6 +466,7 @@ impl Journal {
             }
 
             let pinned = self.path.join(index.to_string());
+            validate_contained_target(&self.root, relative)?;
             match same_file(&path, &pinned) {
                 Ok(true) => {
                     let size = std::fs::metadata(&pinned)?.len();
@@ -556,6 +573,64 @@ fn validate_relative(path: &Path) -> MicrosandboxResult<()> {
         );
     }
     Ok(())
+}
+
+fn validate_contained_target(root: &Path, relative: &Path) -> MicrosandboxResult<()> {
+    validate_relative(relative)?;
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    for (idx, component) in components.iter().enumerate() {
+        current.push(component);
+        let is_leaf = idx + 1 == components.len();
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if is_leaf => {
+                if !metadata.is_file() || is_reparse_or_symlink(&metadata) {
+                    return Err(std::io::Error::other(
+                        "cache cleanup target is not a regular file inside cache",
+                    )
+                    .into());
+                }
+            }
+            Ok(metadata) => {
+                if !metadata.is_dir() || is_reparse_or_symlink(&metadata) {
+                    return Err(std::io::Error::other(
+                        "cache cleanup directory is a symlink or reparse point",
+                    )
+                    .into());
+                }
+            }
+            Err(error) if is_leaf && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Return the common manifest fsmeta admission-gate path for an isolated cache journal entry.
+fn isolated_gate_path(
+    cache: &GlobalCache,
+    relative: &Path,
+    path: &Path,
+    pinned: &Path,
+) -> Option<PathBuf> {
+    let components = relative
+        .components()
+        .filter_map(|part| part.as_os_str().to_str())
+        .collect::<Vec<_>>();
+    match components.as_slice() {
+        ["manifests", _] => {
+            let bytes = std::fs::read(pinned).ok()?;
+            let metadata = serde_json::from_slice::<CachedImageMetadata>(&bytes).ok()?;
+            let digest = metadata.manifest_digest.parse().ok()?;
+            Some(cache.fsmeta_erofs_path(&digest))
+        }
+        ["vmdk", _] | ["flat", "refs", _] => {
+            let stem = path.file_stem()?.to_str()?;
+            let digest = digest_from_path_safe_stem(stem)?;
+            Some(cache.fsmeta_erofs_path(&digest))
+        }
+        _ => None,
+    }
 }
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {

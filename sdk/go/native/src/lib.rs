@@ -6410,6 +6410,8 @@ pub unsafe extern "C" fn msb_image_remove(
 struct ImagePruneOptionsRequest {
     #[serde(default)]
     dangling_only: bool,
+    #[serde(default)]
+    cache_dir: Option<std::path::PathBuf>,
 }
 
 #[unsafe(no_mangle)]
@@ -6483,7 +6485,7 @@ pub unsafe extern "C" fn msb_image_prune_with_options(
             let options = microsandbox::image::ImagePruneOptions {
                 dangling_only: request.dangling_only,
                 keep_references: Vec::new(),
-                cache_dir: None,
+                cache_dir: request.cache_dir,
             };
             Ok(Box::pin(async move {
                 let backend = microsandbox::context::configured_context();
@@ -8927,6 +8929,16 @@ mod tests {
         let parsed: super::ImagePruneOptionsRequest = serde_json::from_str(fixture).unwrap();
 
         assert!(parsed.dangling_only);
+        assert!(parsed.cache_dir.is_none());
+
+        let with_dir: super::ImagePruneOptionsRequest =
+            serde_json::from_str(r#"{"dangling_only":false,"cache_dir":"/tmp/org-cache"}"#)
+                .unwrap();
+        assert!(!with_dir.dangling_only);
+        assert_eq!(
+            with_dir.cache_dir,
+            Some(std::path::PathBuf::from("/tmp/org-cache"))
+        );
     }
 
     #[test]

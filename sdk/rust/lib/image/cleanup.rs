@@ -229,22 +229,7 @@ impl Image {
         };
         if let Some(cache_dir) = &options.cache_dir {
             let resolved = local.resolve_image_cache_dir(Some(cache_dir))?;
-            match std::fs::symlink_metadata(&resolved) {
-                Ok(metadata) if metadata.file_type().is_dir() => {}
-                Ok(_) => {
-                    return Err(MicrosandboxError::InvalidConfig(format!(
-                        "image cache path is not a directory: {}",
-                        resolved.display()
-                    )));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(MicrosandboxError::InvalidConfig(format!(
-                        "image cache directory does not exist: {}",
-                        resolved.display()
-                    )));
-                }
-                Err(error) => return Err(error.into()),
-            }
+            validate_cache_layout(&resolved)?;
             if !local.is_default_image_cache_dir(Some(&resolved)) {
                 return Self::prune_isolated_cache(local, &resolved, scope).await;
             }
@@ -499,11 +484,38 @@ impl Cleanup {
             leases.push((path.clone(), lease));
         }
         for path in paths {
-            if !self.leases.contains_key(&path) {
+            if !self.files.contains(&path) {
                 self.files.push(path);
             }
         }
         self.leases.extend(leases);
+        Ok(true)
+    }
+
+    /// Acquire a nonblocking exclusive admission gate lease without scheduling `gate` itself
+    /// for deletion. Used to serialize isolated deletion against snapshot reindexing, which
+    /// holds a shared fsmeta lease through database publication.
+    fn claim_gate(
+        &mut self,
+        gate: PathBuf,
+        report: &mut ImagePruneReport,
+    ) -> MicrosandboxResult<bool> {
+        if self.skipped.contains(&gate) {
+            return Ok(false);
+        }
+        if self.leases.contains_key(&gate) {
+            return Ok(true);
+        }
+        if self.leases.len() + 1 > 48 {
+            self.more = true;
+            return Ok(false);
+        }
+        let Some(lease) = StorageLease::try_exclusive(&gate)? else {
+            self.skipped.insert(gate);
+            report.skipped_in_use += 1;
+            return Ok(false);
+        };
+        self.leases.insert(gate, lease);
         Ok(true)
     }
 
@@ -1139,25 +1151,44 @@ impl IsolatedOwners {
                 if !local.same_image_cache_dir(sandbox_cache_dir, cache_dir) {
                     continue;
                 }
-                if let Some(digest) = parsed.manifest_digest.filter(|digest| !digest.is_empty()) {
-                    owners.pinned_digests.insert(digest);
-                } else if let Some(image_val) = parsed.image {
-                    match serde_json::from_value::<RootfsSource>(image_val) {
-                        Ok(RootfsSource::Oci(oci)) => match oci.reference.parse::<Reference>() {
-                            Ok(reference) => {
-                                owners
-                                    .pinned_metadata_paths
-                                    .insert(cache.image_metadata_path(&reference));
+                match parsed.manifest_digest.as_deref() {
+                    Some(raw_digest) if !raw_digest.is_empty() => {
+                        match raw_digest.parse::<Digest>() {
+                            Ok(digest) => {
+                                owners.pinned_digests.insert(digest.to_string());
                             }
                             Err(_) => {
                                 owners.incomplete_sandbox_pins = true;
                             }
-                        },
-                        Ok(_) => {}
-                        Err(_) => {
-                            owners.incomplete_sandbox_pins = true;
                         }
                     }
+                    _ => match parsed.image {
+                        Some(image_val) => {
+                            match serde_json::from_value::<RootfsSource>(image_val) {
+                                Ok(RootfsSource::Oci(oci)) => {
+                                    match oci.reference.parse::<Reference>() {
+                                        Ok(reference) => {
+                                            owners
+                                                .pinned_metadata_paths
+                                                .insert(cache.image_metadata_path(&reference));
+                                        }
+                                        Err(_) => {
+                                            owners.incomplete_sandbox_pins = true;
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    owners.incomplete_sandbox_pins = true;
+                                }
+                            }
+                        }
+                        None => {
+                            // A sandbox targeting this cache with neither a valid manifest digest
+                            // nor an image source cannot prove what it pins; fail closed.
+                            owners.incomplete_sandbox_pins = true;
+                        }
+                    },
                 }
             }
         }
@@ -1168,23 +1199,30 @@ impl IsolatedOwners {
                 continue;
             }
             let descriptor_digest = row.descriptor_digest.as_deref().unwrap_or(&row.digest);
-            match cache_binding::read_managed(
+            let pin_snapshot = match cache_binding::read_managed(
                 local,
                 Path::new(&row.artifact_path),
                 descriptor_digest,
             ) {
-                Ok(Some(bound_dir)) if local.same_image_cache_dir(&bound_dir, cache_dir) => {
-                    owners.pinned_digests.insert(row.image_manifest_digest);
-                    if let Ok(reference) = row.image_ref.parse::<Reference>() {
-                        owners
-                            .pinned_metadata_paths
-                            .insert(cache.image_metadata_path(&reference));
+                Ok(Some(bound_dir)) => local.same_image_cache_dir(&bound_dir, cache_dir),
+                // Fail closed when an explicitly isolated snapshot's binding file is missing
+                // (e.g., mid-publication before staged snapshot lands) or unreadable. Only
+                // disregard bindings positively verified to belong to another cache.
+                Ok(None) | Err(_) => true,
+            };
+            if pin_snapshot {
+                match row.image_manifest_digest.parse::<Digest>() {
+                    Ok(digest) => {
+                        owners.pinned_digests.insert(digest.to_string());
+                    }
+                    Err(_) => {
+                        owners.incomplete_sandbox_pins = true;
                     }
                 }
-                Ok(_) => {}
-                Err(_) => {
-                    // Fail closed if a managed binding cannot be verified.
-                    owners.pinned_digests.insert(row.image_manifest_digest);
+                if let Ok(reference) = row.image_ref.parse::<Reference>() {
+                    owners
+                        .pinned_metadata_paths
+                        .insert(cache.image_metadata_path(&reference));
                 }
             }
         }
@@ -1217,7 +1255,68 @@ pub(super) fn digest_from_path_safe_stem(stem: &str) -> Option<Digest> {
     format!("{alg}:{hex}").parse().ok()
 }
 
+pub(super) fn is_reparse_or_symlink(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_symlink() || (metadata.file_attributes() & 0x400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn ensure_real_directory(path: &Path, must_exist: bool) -> MicrosandboxResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !is_reparse_or_symlink(&metadata) => Ok(()),
+        Ok(_) => Err(MicrosandboxError::InvalidConfig(format!(
+            "image cache path is not a real directory: {}",
+            path.display()
+        ))),
+        Err(error) if !must_exist && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(MicrosandboxError::InvalidConfig(format!(
+                "image cache directory does not exist: {}",
+                path.display()
+            )))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Reject symlinked or Windows-reparse-point cache roots and subdirectories so cleanup
+/// cannot be redirected outside the selected cache directory.
+pub(super) fn validate_cache_layout(root: &Path) -> MicrosandboxResult<()> {
+    ensure_real_directory(root, true)?;
+    for sub in [
+        "manifests",
+        "layers",
+        "fsmeta",
+        "vmdk",
+        "flat",
+        "flat/refs",
+        "flat/blobs",
+        ".image-deletions",
+        ".locks",
+    ] {
+        ensure_real_directory(&root.join(sub), false)?;
+    }
+    Ok(())
+}
+
 fn list_dir_files_with_ext(dir: &Path, expected_ext: &str) -> MicrosandboxResult<Vec<PathBuf>> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() && !is_reparse_or_symlink(&metadata) => {}
+        Ok(_) => {
+            return Err(MicrosandboxError::InvalidConfig(format!(
+                "image cache subdirectory is not a real directory: {}",
+                dir.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1230,7 +1329,12 @@ fn list_dir_files_with_ext(dir: &Path, expected_ext: &str) -> MicrosandboxResult
         if path.extension().and_then(|ext| ext.to_str()) != Some(expected_ext) {
             continue;
         }
-        if entry.file_type()?.is_file() {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.is_file() && !is_reparse_or_symlink(&metadata) {
             files.push(path);
         }
     }
@@ -1344,6 +1448,7 @@ fn prepare_isolated_batch(
     scope: &CleanupScope,
     skipped: HashSet<PathBuf>,
 ) -> MicrosandboxResult<PreparedIsolatedBatch> {
+    validate_cache_layout(root)?;
     let mut cleanup = Cleanup {
         skipped,
         ..Default::default()
@@ -1389,7 +1494,11 @@ fn prepare_isolated_batch(
             retained_manifest_files.insert(path.clone());
             continue;
         }
-        if !cleanup.claim(vec![path.clone()], &mut report)? {
+        let gate_ok = match parsed.and_then(|meta| meta.manifest_digest.parse::<Digest>().ok()) {
+            Some(digest) => cleanup.claim_gate(cache.fsmeta_erofs_path(&digest), &mut report)?,
+            None => false,
+        };
+        if !gate_ok || !cleanup.claim(vec![path.clone()], &mut report)? {
             retained_manifest_files.insert(path.clone());
         }
     }
@@ -1427,6 +1536,10 @@ fn prepare_isolated_batch(
                     continue;
                 };
                 if retained_digests.contains(&digest.to_string()) {
+                    continue;
+                }
+                if !cleanup.claim_gate(cache.fsmeta_erofs_path(&digest), &mut report)? {
+                    retained_digests.insert(digest.to_string());
                     continue;
                 }
                 cleanup.claim(vec![path], &mut report)?;
@@ -3215,5 +3328,295 @@ mod tests {
                 .len(),
             60
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_cache_missing_snapshot_binding_fails_closed_until_verified_elsewhere() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let org_cache_dir = local.cache_dir().join("orgs").join("org-snap");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+
+        let meta = metadata('a', '1');
+        let digest: Digest = meta.manifest_digest.parse().unwrap();
+        let blob: Digest = format!("sha256:{}", "e".repeat(64)).parse().unwrap();
+        for path in org_cache.metadata_paths(&meta).unwrap() {
+            std::fs::write(path, b"payload").unwrap();
+        }
+        write_flat_artifacts(&org_cache, &digest, &blob, b"snap-flat");
+        let tag_ref: Reference = "docker.io/acme/snap:1.0".parse().unwrap();
+        org_cache
+            .write_image_metadata_async(&tag_ref, &meta)
+            .await
+            .unwrap();
+
+        // Snapshot row marked with isolated INDEX_BINDING, but artifact_path has no binding file yet
+        // (e.g., missing binding or mid-publication before staged snapshot lands).
+        let snap_path = home.path().join("missing-binding-snapshot");
+        let now = chrono::Utc::now().naive_utc();
+        snapshot::Entity::insert(snapshot::ActiveModel {
+            artifact_path: Set(snap_path.display().to_string()),
+            digest: Set("snap-missing-binding".into()),
+            scope: Set("disk".into()),
+            state_kind: Set("file".into()),
+            image_ref: Set("docker.io/acme/snap:1.0".into()),
+            image_manifest_digest: Set(meta.manifest_digest.clone()),
+            locality: Set("embedded".into()),
+            availability: Set("ready".into()),
+            migration_state: Set("current".into()),
+            storage_binding_id: Set(Some(INDEX_BINDING.into())),
+            created_at: Set(now),
+            indexed_at: Set(now),
+            child_count: Set(0),
+            ..Default::default()
+        })
+        .exec(local.db().await.unwrap().write())
+        .await
+        .unwrap();
+
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                cache_dir: Some(org_cache_dir),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.image_refs_removed, 0);
+        assert_eq!(report.fsmeta_removed, 0);
+        assert_eq!(report.vmdk_removed, 0);
+        assert_eq!(report.flat_refs_removed, 0);
+        assert_eq!(report.flat_blobs_removed, 0);
+        assert_eq!(report.layers_removed, 0);
+        assert!(org_cache.image_metadata_path(&tag_ref).exists());
+        assert!(org_cache.fsmeta_erofs_path(&digest).exists());
+        assert!(org_cache.flat_blob_path(&blob).exists());
+    }
+
+    #[tokio::test]
+    async fn isolated_journal_recovery_preserves_artifacts_on_unreadable_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let org_cache_dir = local.cache_dir().join("orgs").join("org-journal-corrupt");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+
+        let digest: Digest = format!("sha256:{}", "a".repeat(64)).parse().unwrap();
+        let blob: Digest = format!("sha256:{}", "b".repeat(64)).parse().unwrap();
+        let fsmeta_path = org_cache.fsmeta_erofs_path(&digest);
+        let vmdk_path = org_cache.vmdk_path(&digest);
+        std::fs::write(&fsmeta_path, b"fsmeta").unwrap();
+        std::fs::write(&vmdk_path, b"vmdk").unwrap();
+        write_flat_artifacts(&org_cache, &digest, &blob, b"flat-blob");
+        let malformed_manifest = org_cache.manifests_dir().join("malformed.json");
+        std::fs::write(&malformed_manifest, b"{not json").unwrap();
+
+        // Prepare an isolated deletion journal and abandon it (dropping the lock without finishing).
+        let journal = Journal::prepare(
+            &org_cache_dir,
+            &[
+                malformed_manifest.clone(),
+                fsmeta_path.clone(),
+                vmdk_path.clone(),
+                org_cache.flat_ref_path(&digest),
+                org_cache.flat_blob_path(&blob),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        drop(journal);
+
+        // Also keep a corrupt surviving manifest file in manifests/.
+        std::fs::write(
+            org_cache.manifests_dir().join("surviving-corrupt.json"),
+            b"{",
+        )
+        .unwrap();
+
+        Journal::recover_at(&local, &org_cache_dir).await.unwrap();
+
+        // Every artifact must survive recovery when surviving or journaled manifest metadata is corrupt.
+        assert!(malformed_manifest.exists());
+        assert!(fsmeta_path.exists());
+        assert!(vmdk_path.exists());
+        assert!(org_cache.flat_ref_path(&digest).exists());
+        assert!(org_cache.flat_blob_path(&blob).exists());
+    }
+
+    #[tokio::test]
+    async fn isolated_prune_respects_fsmeta_shared_lease_gate_during_snapshot_indexing() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let org_cache_dir = local.cache_dir().join("orgs").join("org-reindex");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+
+        let meta = metadata('a', '1');
+        let digest: Digest = meta.manifest_digest.parse().unwrap();
+        let blob: Digest = format!("sha256:{}", "e".repeat(64)).parse().unwrap();
+        for path in org_cache.metadata_paths(&meta).unwrap() {
+            std::fs::write(path, b"payload").unwrap();
+        }
+        write_flat_artifacts(&org_cache, &digest, &blob, b"reindex-flat");
+        let tag_ref: Reference = "docker.io/acme/reindex:1.0".parse().unwrap();
+        org_cache
+            .write_image_metadata_async(&tag_ref, &meta)
+            .await
+            .unwrap();
+
+        // Hold only the shared fsmeta lease (simulating snapshot/store.rs paused right before index_write).
+        let _reindex_lease = org_cache
+            .lease_paths_async(vec![org_cache.fsmeta_erofs_path(&digest)])
+            .await
+            .unwrap();
+
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                cache_dir: Some(org_cache_dir),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(report.skipped_in_use > 0);
+        assert_eq!(report.image_refs_removed, 0);
+        assert_eq!(report.fsmeta_removed, 0);
+        assert_eq!(report.vmdk_removed, 0);
+        assert_eq!(report.flat_refs_removed, 0);
+        assert_eq!(report.flat_blobs_removed, 0);
+        assert_eq!(report.layers_removed, 0);
+        assert!(org_cache.image_metadata_path(&tag_ref).exists());
+        assert!(org_cache.fsmeta_erofs_path(&digest).exists());
+        assert!(org_cache.vmdk_path(&digest).exists());
+        assert!(org_cache.flat_ref_path(&digest).exists());
+        assert!(org_cache.flat_blob_path(&blob).exists());
+        assert!(
+            org_cache
+                .layer_erofs_path(&format!("sha256:{}", "1".repeat(64)).parse().unwrap())
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_prune_rejects_redirected_cache_subdirectories() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let org_cache_dir = local.cache_dir().join("orgs").join("org-symlink");
+        let outside_dir = home.path().join("outside-target");
+        std::fs::create_dir_all(&org_cache_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join(format!("sha256_{}.erofs", "a".repeat(64)));
+        std::fs::write(&outside_file, b"precious").unwrap();
+
+        let layers_alias = org_cache_dir.join("layers");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_dir, &layers_alias).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    layers_alias.to_str().unwrap(),
+                    outside_dir.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let err = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                cache_dir: Some(org_cache_dir),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MicrosandboxError::InvalidConfig(_)));
+        assert!(outside_file.exists());
+
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&layers_alias);
+    }
+
+    #[tokio::test]
+    async fn isolated_owners_fail_closed_on_malformed_or_missing_sandbox_pins() {
+        let home = tempfile::tempdir().unwrap();
+        let local1 = local(home.path()).await;
+        let org_cache_dir = local1.cache_dir().join("orgs").join("org-bad-pins");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+        let now = chrono::Utc::now().naive_utc();
+
+        // Case 1: malformed non-empty manifest_digest in desired config.
+        let malformed_config = serde_json::json!({
+            "name": "bad-digest-sbx",
+            "image_cache_dir": org_cache_dir,
+            "manifest_digest": "not-a-valid-digest",
+        });
+        crate::db::entity::sandbox::Entity::insert(crate::db::entity::sandbox::ActiveModel {
+            name: Set("bad-digest-sbx".into()),
+            config: Set(malformed_config.to_string()),
+            status: Set(crate::db::entity::sandbox::SandboxStatus::Running),
+            ephemeral: Set(false),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        })
+        .exec(local1.db().await.unwrap().write())
+        .await
+        .unwrap();
+
+        let owners = IsolatedOwners::load(
+            &local1,
+            local1.db().await.unwrap().read(),
+            &org_cache,
+            &org_cache_dir,
+        )
+        .await
+        .unwrap();
+        assert!(owners.incomplete_sandbox_pins);
+
+        // Case 2: active_config targets org_cache_dir with neither manifest_digest nor image.
+        let home2 = tempfile::tempdir().unwrap();
+        let local2 = local(home2.path()).await;
+        let org_cache_dir2 = local2.cache_dir().join("orgs").join("org-empty-pins");
+        let org_cache2 = GlobalCache::new(&org_cache_dir2).unwrap();
+        let valid_desired = serde_json::json!({
+            "name": "empty-active-sbx",
+            "image_cache_dir": org_cache_dir2,
+            "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+        });
+        let empty_active = serde_json::json!({
+            "name": "empty-active-sbx",
+            "image_cache_dir": org_cache_dir2,
+        });
+        crate::db::entity::sandbox::Entity::insert(crate::db::entity::sandbox::ActiveModel {
+            name: Set("empty-active-sbx".into()),
+            config: Set(valid_desired.to_string()),
+            active_config: Set(Some(empty_active.to_string())),
+            status: Set(crate::db::entity::sandbox::SandboxStatus::Running),
+            ephemeral: Set(false),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        })
+        .exec(local2.db().await.unwrap().write())
+        .await
+        .unwrap();
+
+        let owners2 = IsolatedOwners::load(
+            &local2,
+            local2.db().await.unwrap().read(),
+            &org_cache2,
+            &org_cache_dir2,
+        )
+        .await
+        .unwrap();
+        assert!(owners2.incomplete_sandbox_pins);
     }
 }

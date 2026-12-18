@@ -269,12 +269,18 @@ impl PyImage {
     ///
     /// With `dangling_only`, only manifests that no image reference points to and
     /// that are not used by any sandbox or indexed snapshot are removed; every
-    /// referenced image is preserved.
+    /// referenced image is preserved. With `cache_dir`, prunes that isolated OCI
+    /// image cache directory instead of the default global cache.
     #[staticmethod]
-    #[pyo3(signature = (*, dangling_only = false))]
-    fn prune<'py>(py: Python<'py>, dangling_only: bool) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, dangling_only = false, cache_dir = None))]
+    fn prune<'py>(
+        py: Python<'py>,
+        dangling_only: bool,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         #[cfg(not(feature = "local"))]
         {
+            let _ = (dangling_only, cache_dir);
             Err(to_py_err(microsandbox::MicrosandboxError::local_only(
                 microsandbox::Operation::ImagePrune,
             )))
@@ -287,6 +293,7 @@ impl PyImage {
                 let local = backend.as_local().expect("checked above");
                 let options = RustImagePruneOptions {
                     dangling_only,
+                    cache_dir,
                     ..Default::default()
                 };
                 let report = RustImage::prune_local_with_options(local, &options)

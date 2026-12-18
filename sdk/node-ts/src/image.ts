@@ -106,7 +106,7 @@ export class Image {
    * an image reference.
    */
   static async prune(
-    opts: { danglingOnly?: boolean } = {},
+    opts: { danglingOnly?: boolean; cacheDir?: string } = {},
   ): Promise<ImagePruneReport> {
     const prototype = opts !== null && typeof opts === "object"
       ? Object.getPrototypeOf(opts)
@@ -116,14 +116,17 @@ export class Image {
     }
 
     for (const key of Reflect.ownKeys(opts)) {
-      if (key !== "danglingOnly") {
+      if (key !== "danglingOnly" && key !== "cacheDir") {
         throw new TypeError(`Unknown Image.prune option: ${String(key)}`);
       }
     }
 
-    const { danglingOnly } = opts;
+    const { danglingOnly, cacheDir } = opts;
     if (danglingOnly !== undefined && typeof danglingOnly !== "boolean") {
       throw new TypeError("danglingOnly must be a boolean");
+    }
+    if (cacheDir !== undefined && (typeof cacheDir !== "string" || cacheDir.length === 0)) {
+      throw new TypeError("cacheDir must be a non-empty string");
     }
 
     if (danglingOnly && !napi.supportsDanglingOnlyImagePrune?.()) {
@@ -131,7 +134,16 @@ export class Image {
         "Native SDK does not support dangling-only image pruning; update the native SDK",
       );
     }
-    const raw = await withMappedErrors(() => napi.imagePrune(danglingOnly));
+    if (cacheDir !== undefined && !napi.supportsCacheDirImagePrune?.()) {
+      throw new UnsupportedOperationError(
+        "Native SDK does not support cacheDir image pruning; update the native SDK",
+      );
+    }
+    const raw = await withMappedErrors(() =>
+      cacheDir !== undefined
+        ? napi.imagePrune(danglingOnly, cacheDir)
+        : napi.imagePrune(danglingOnly)
+    );
     return {
       imageRefsRemoved: raw.imageRefsRemoved,
       manifestsRemoved: raw.manifestsRemoved,

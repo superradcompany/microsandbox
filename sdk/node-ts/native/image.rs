@@ -234,13 +234,24 @@ pub fn supports_dangling_only_image_prune() -> bool {
     true
 }
 
+/// Whether this native library supports isolated `cacheDir` image prune.
+#[napi(js_name = "supportsCacheDirImagePrune")]
+pub fn supports_cache_dir_image_prune() -> bool {
+    true
+}
+
 /// Remove cached image data that is not used by any sandbox or indexed snapshot.
 /// `danglingOnly` removes only manifests with no image reference or pin, and
-/// never removes an image reference.
+/// never removes an image reference. `cacheDir` targets an isolated OCI image
+/// cache directory instead of the default global cache.
 #[napi(js_name = "imagePrune")]
-pub async fn image_prune(dangling_only: Option<bool>) -> Result<ImagePruneReportJs> {
+pub async fn image_prune(
+    dangling_only: Option<bool>,
+    cache_dir: Option<String>,
+) -> Result<ImagePruneReportJs> {
     #[cfg(not(feature = "local"))]
     {
+        let _ = (dangling_only, cache_dir);
         Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
             microsandbox::Operation::ImagePrune,
         )))
@@ -251,6 +262,7 @@ pub async fn image_prune(dangling_only: Option<bool>) -> Result<ImagePruneReport
         let local = backend.as_local().expect("checked above");
         let options = ImagePruneOptions {
             dangling_only: dangling_only.unwrap_or(false),
+            cache_dir: cache_dir.map(std::path::PathBuf::from),
             ..Default::default()
         };
         msb_image::Image::prune_local_with_options(local, &options)

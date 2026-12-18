@@ -23,6 +23,9 @@ type ImagePruneOptions struct {
 	// DanglingOnly removes only manifests with no image reference and no
 	// sandbox or snapshot pin. It never removes an image reference.
 	DanglingOnly bool `json:"dangling_only"`
+	// CacheDir targets an optional isolated OCI image cache directory instead
+	// of the default global cache.
+	CacheDir string `json:"cache_dir,omitempty"`
 }
 
 // ImagePruneWithOptions removes cached image data under the requested mode.
@@ -37,7 +40,7 @@ func (library *Library) ImagePruneWithOptions(ctx context.Context, options Image
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !options.DanglingOnly {
+	if !options.DanglingOnly && options.CacheDir == "" {
 		return library.ImagePrune(ctx)
 	}
 
@@ -45,7 +48,7 @@ func (library *Library) ImagePruneWithOptions(ctx context.Context, options Image
 		return nil, err
 	}
 	if !bool(C.provider_has_msb_image_prune_with_options(library.table)) {
-		return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support dangling-only image pruning; update the native SDK"}
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support image prune options; update the native SDK"}
 	}
 	payload, err := json.Marshal(options)
 	if err != nil {
