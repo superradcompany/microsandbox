@@ -194,6 +194,9 @@ pub(crate) fn do_rmdir(
         None => None,
     };
 
+    #[cfg(all(test, target_os = "linux"))]
+    super::tests::before_dir_removal(fs);
+
     let ret = unsafe { libc::unlinkat(parent_fd.raw(), name.as_ptr(), libc::AT_REMOVEDIR) };
     if ret < 0 {
         #[cfg(target_os = "linux")]
@@ -207,14 +210,10 @@ pub(crate) fn do_rmdir(
     if let Some(fd) = pre_rmdir_fd {
         let alias = NamespaceAlias::new(parent, name.to_bytes());
         if let Some(alt_key) = pre_rmdir_key {
+            let unlinked = inode::directory_fd_is_unlinked(fs, fd);
             let mut inodes = fs.inodes.write().unwrap();
             if let Some(data) = inodes.get_alt(&alt_key).cloned() {
-                let detached = inode::remove_alias_locked(&mut inodes, &data, &alias);
-                if detached {
-                    inode::store_unlinked_fd(&data, fd);
-                } else {
-                    unsafe { libc::close(fd) };
-                }
+                inode::finish_directory_removal_locked(&mut inodes, &data, &alias, fd, unlinked);
             } else {
                 unsafe { libc::close(fd) };
             }
@@ -280,19 +279,23 @@ pub(crate) fn do_rename(
             )
         };
         let target_probe = if target_probe_fd >= 0 {
-            let target_key = match inode::linux_alt_key_from_fd(target_probe_fd) {
-                Ok(key) => key,
+            let (target_stat, target_key) = match inode::linux_stat_from_fd(target_probe_fd) {
+                Ok(probe) => probe,
                 Err(err) => {
                     unsafe { libc::close(target_probe_fd) };
                     return Err(err);
                 }
             };
-            Some((target_probe_fd, target_key))
+            let target_is_dir = (target_stat.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+            Some((target_probe_fd, target_key, target_is_dir))
         } else if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
             None
         } else {
             return Err(platform::linux_error(io::Error::last_os_error()));
         };
+
+        #[cfg(test)]
+        super::tests::before_dir_removal(fs);
 
         let ret = unsafe {
             libc::syscall(
@@ -305,11 +308,20 @@ pub(crate) fn do_rename(
             )
         };
         if ret < 0 {
-            if let Some((fd, _)) = target_probe {
+            if let Some((fd, _, _)) = target_probe {
                 unsafe { libc::close(fd) };
             }
             return Err(platform::linux_error(io::Error::last_os_error()));
         }
+
+        let target_dir_unlinked = if flags & RENAME_EXCHANGE == 0
+            && let Some((fd, target_key, true)) = target_probe
+            && target_key != source_key
+        {
+            inode::directory_fd_is_unlinked(fs, fd)
+        } else {
+            false
+        };
 
         let old_alias = NamespaceAlias::new(olddir, oldname.to_bytes());
         let new_alias = NamespaceAlias::new(newdir, newname.to_bytes());
@@ -317,7 +329,7 @@ pub(crate) fn do_rename(
         let source_data = inodes.get_alt(&source_key).cloned();
 
         if flags & RENAME_EXCHANGE != 0 {
-            if let Some((fd, target_key)) = target_probe.as_ref()
+            if let Some((fd, target_key, _)) = target_probe.as_ref()
                 && *target_key == source_key
             {
                 unsafe { libc::close(*fd) };
@@ -329,7 +341,7 @@ pub(crate) fn do_rename(
                 inode::register_alias_locked(&mut inodes, source, new_alias.clone());
             }
 
-            if let Some((fd, target_key)) = target_probe {
+            if let Some((fd, target_key, _)) = target_probe {
                 if let Some(target) = inodes.get_alt(&target_key).cloned() {
                     let _ = inode::remove_alias_locked(&mut inodes, &target, &new_alias);
                     inode::register_alias_locked(&mut inodes, &target, old_alias);
@@ -342,15 +354,26 @@ pub(crate) fn do_rename(
                 inode::register_alias_locked(&mut inodes, source, new_alias.clone());
             }
 
-            if let Some((fd, target_key)) = target_probe {
+            if let Some((fd, target_key, target_is_dir)) = target_probe {
                 let source_inode = source_data.as_ref().map(|data| data.inode);
                 if let Some(target) = inodes.get_alt(&target_key).cloned() {
                     if Some(target.inode) != source_inode {
-                        let detached = inode::remove_alias_locked(&mut inodes, &target, &new_alias);
-                        if detached {
-                            inode::store_unlinked_fd(&target, fd);
+                        if target_is_dir {
+                            inode::finish_directory_removal_locked(
+                                &mut inodes,
+                                &target,
+                                &new_alias,
+                                fd,
+                                target_dir_unlinked,
+                            );
                         } else {
-                            unsafe { libc::close(fd) };
+                            let detached =
+                                inode::remove_alias_locked(&mut inodes, &target, &new_alias);
+                            if detached {
+                                inode::store_unlinked_fd(&target, fd);
+                            } else {
+                                unsafe { libc::close(fd) };
+                            }
                         }
                     } else {
                         unsafe { libc::close(fd) };
