@@ -71,6 +71,13 @@ pub(crate) fn materialize_flat_rootfs_locked(
     let artifact_digest: Digest = format!("sha256:{}", hex::encode(artifact.sha256))
         .parse()
         .map_err(|_| ImageError::ManifestParse("invalid flat artifact digest".to_string()))?;
+    // Retain shared leases on both the content blob and manifest ref before
+    // publishing so concurrent image cleanup cannot reclaim the blob between
+    // blob publication, ref publication, and durable catalog admission.
+    let _flat_leases = cache.lease_paths(vec![
+        cache.flat_blob_path(&artifact_digest),
+        cache.flat_ref_path(manifest_digest),
+    ])?;
     cache.publish_flat_blob(&candidate, &artifact_digest, artifact.virtual_size_bytes)?;
 
     let reference = FlatRootfsRef {
@@ -121,6 +128,24 @@ pub(crate) fn read_current_flat_ref(
 ) -> ImageResult<Option<FlatRootfsRef>> {
     let (derivation_digest, _) = flat_derivation_digest(manifest_digest, layer_diff_ids, platform);
     read_matching_flat_ref(cache, manifest_digest, &derivation_digest)
+}
+
+/// Async counterpart to [`read_current_flat_ref`] that acquires flat storage leases
+/// asynchronously without occupying Tokio's blocking pool during lease contention.
+pub async fn read_current_flat_ref_async(
+    cache: &GlobalCache,
+    manifest_digest: &Digest,
+    layer_diff_ids: &[Digest],
+    platform: &Platform,
+) -> ImageResult<Option<FlatRootfsRef>> {
+    let (derivation_digest, _) = flat_derivation_digest(manifest_digest, layer_diff_ids, platform);
+    Ok(cache
+        .read_flat_ref_async(manifest_digest)
+        .await?
+        .filter(|reference| {
+            reference.materializer_abi == EXT4_ROOTFS_MATERIALIZER_ABI
+                && reference.derivation_digest == derivation_digest.to_string()
+        }))
 }
 
 /// Validate both the complete derivation and the ABI explicitly. The ABI is

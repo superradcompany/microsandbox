@@ -310,11 +310,19 @@ impl LocalContext {
                 "image cache directory must not be empty".into(),
             ));
         }
+        // Anchor relative/drive-relative/root-relative paths once via OS-native
+        // `std::path::absolute` without following symlinks, so later async steps
+        // cannot drift if the process cwd changes.
+        let anchored = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::path::absolute(dir)?
+        };
         #[cfg(unix)]
         if self.config().strict_host_files() {
-            reject_symlinks_in_existing_components(dir)?;
+            reject_symlinks_in_existing_components(&anchored)?;
         }
-        Ok(dir.to_path_buf())
+        Ok(anchored)
     }
 
     /// Whether `override_dir` refers to this backend's shared default cache directory.
@@ -326,10 +334,15 @@ impl LocalContext {
             return true;
         };
         let default = self.cache_dir();
-        if dir == default {
+        self.same_image_cache_dir(dir, &default)
+    }
+
+    /// Whether two OCI image cache directory paths refer to the same host directory.
+    pub(crate) fn same_image_cache_dir(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
             return true;
         }
-        canonical_with_missing_suffix(dir) == canonical_with_missing_suffix(&default)
+        canonical_with_missing_suffix(a) == canonical_with_missing_suffix(b)
     }
 
     /// Resolved logs directory.

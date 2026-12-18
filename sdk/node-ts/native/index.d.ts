@@ -2302,7 +2302,7 @@ export declare function imageLoad(inputPath: string, tag?: string | undefined | 
  * `danglingOnly` removes only manifests with no image reference or pin, and
  * never removes an image reference.
  */
-export declare function imagePrune(danglingOnly?: boolean | undefined | null): Promise<ImagePruneReportJs>
+export declare function imagePrune(danglingOnly?: boolean | undefined | null, cacheDir?: string | undefined | null): Promise<ImagePruneReportJs>
 
 /** Summary of artifacts removed by `imagePrune`. */
 export interface ImagePruneReportJs {
@@ -2311,6 +2311,8 @@ export interface ImagePruneReportJs {
   layersRemoved: number
   fsmetaRemoved: number
   vmdkRemoved: number
+  flatRefsRemoved: number
+  flatBlobsRemoved: number
   skippedInUse: number
   bytesReclaimed?: number
 }
@@ -3040,6 +3042,7 @@ export interface StreamOpenResult {
 }
 
 /** Whether this native library supports dangling-only image prune. */
+export declare function supportsCacheDirImagePrune(): boolean
 export declare function supportsDanglingOnlyImagePrune(): boolean
 
 /** Whether this native library understands published-port modification. */

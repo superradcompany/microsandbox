@@ -789,7 +789,11 @@ char *msb_image_prune(uint64_t cancel_id, unsigned char *buf, uintptr_t buf_len)
  * Prune cached image data with explicit options. `options_json` selects the
  * prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
  * manifests and never removes an image reference.
+ * Capability probe: whether this native library supports `cache_dir` in
+ * `msb_image_prune_with_options`.
  */
+bool msb_image_prune_supports_cache_dir(void);
+
 char *msb_image_prune_with_options(uint64_t cancel_id,
                                    const char *options_json,
                                    unsigned char *buf,
