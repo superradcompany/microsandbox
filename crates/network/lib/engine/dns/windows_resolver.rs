@@ -401,6 +401,56 @@ mod tests {
         assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
     }
 
+    fn raw_result(status: i32, response: &mut [u8]) -> DNS_QUERY_RAW_RESULT {
+        DNS_QUERY_RAW_RESULT {
+            queryStatus: status,
+            queryRawResponse: if response.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                response.as_mut_ptr()
+            },
+            queryRawResponseSize: response.len() as u32,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn negative_answer_buffer_is_forwarded_unchanged() {
+        // Stands in for a NODATA response with an authority section; only the bytes matter here.
+        let mut response = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 1, 0, 0, 0xde, 0xad];
+        let expected = response.clone();
+        let result = raw_result(DNS_INFO_NO_RECORDS, &mut response);
+        assert_eq!(copy_query_result(&result).unwrap(), expected);
+
+        let result = raw_result(DNS_ERROR_RCODE_NAME_ERROR as i32, &mut response);
+        assert_eq!(copy_query_result(&result).unwrap(), expected);
+    }
+
+    #[test]
+    fn dns_status_without_a_buffer_is_an_error() {
+        let result = raw_result(DNS_INFO_NO_RECORDS, &mut []);
+        // `query` turns this status-carrying error into a synthesized response.
+        let error = copy_query_result(&result).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(DNS_INFO_NO_RECORDS));
+    }
+
+    #[test]
+    fn transport_error_with_a_buffer_is_still_an_error() {
+        let mut response = vec![0x12, 0x34, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+        // ERROR_TIMEOUT is not a DNS response status.
+        let result = raw_result(1460, &mut response);
+        let error = copy_query_result(&result).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(1460));
+    }
+
+    #[test]
+    fn success_status_with_a_buffer_is_forwarded() {
+        let mut response = vec![0x12, 0x34, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+        let expected = response.clone();
+        let result = raw_result(ERROR_SUCCESS as i32, &mut response);
+        assert_eq!(copy_query_result(&result).unwrap(), expected);
+    }
+
     #[test]
     fn transport_errors_are_not_synthesized() {
         let query = query_for("example.com", 1);
