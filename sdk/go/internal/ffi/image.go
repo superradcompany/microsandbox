@@ -7,6 +7,7 @@ package ffi
 #include <stdlib.h>
 #include <stdbool.h>
 bool provider_has_msb_image_prune_with_options(msb_library *library);
+bool provider_has_msb_image_prune_supports_cache_dir(msb_library *library);
 char * provider_call_msb_image_prune_with_options(msb_library *library, uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len);
 */
 import "C"
@@ -15,6 +16,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"unsafe"
 )
 
@@ -49,6 +52,19 @@ func (library *Library) ImagePruneWithOptions(ctx context.Context, options Image
 	}
 	if !bool(C.provider_has_msb_image_prune_with_options(library.table)) {
 		return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support image prune options; update the native SDK"}
+	}
+	if options.CacheDir != "" {
+		if !bool(C.provider_has_msb_image_prune_supports_cache_dir(library.table)) {
+			return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support cache_dir image pruning; update the native SDK"}
+		}
+		if !filepath.IsAbs(options.CacheDir) {
+			wd, err := os.Getwd()
+			if err != nil {
+				return nil, fmt.Errorf("resolve working directory for cache_dir: %w", err)
+			}
+			// Prepend cwd without cleaning `..` across symlink components.
+			options.CacheDir = wd + string(os.PathSeparator) + options.CacheDir
+		}
 	}
 	payload, err := json.Marshal(options)
 	if err != nil {

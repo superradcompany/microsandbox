@@ -1,3 +1,4 @@
+import { isAbsolute, sep } from "node:path";
 import { UnsupportedOperationError } from "./errors.js";
 import { withMappedErrors } from "./internal/error-mapping.js";
 import { napi } from "./internal/napi.js";
@@ -139,9 +140,13 @@ export class Image {
         "Native SDK does not support cacheDir image pruning; update the native SDK",
       );
     }
+    const anchoredCacheDir =
+      cacheDir === undefined || isAbsolute(cacheDir)
+        ? cacheDir
+        : `${process.cwd()}${sep}${cacheDir}`;
     const raw = await withMappedErrors(() =>
-      cacheDir !== undefined
-        ? napi.imagePrune(danglingOnly, cacheDir)
+      anchoredCacheDir !== undefined
+        ? napi.imagePrune(danglingOnly, anchoredCacheDir)
         : napi.imagePrune(danglingOnly)
     );
     return {

@@ -765,6 +765,22 @@ impl GlobalCache {
         }
     }
 
+    /// Async wrapper for [`Self::read_flat_ref`] that moves blocking lease acquisition
+    /// and filesystem reads onto Tokio's blocking pool so single-thread executors cannot deadlock.
+    pub async fn read_flat_ref_async(
+        &self,
+        manifest_digest: &Digest,
+    ) -> ImageResult<Option<FlatRootfsRef>> {
+        let cache = self.clone();
+        let digest = manifest_digest.clone();
+        tokio::task::spawn_blocking(move || cache.read_flat_ref(&digest))
+            .await
+            .map_err(|error| ImageError::Cache {
+                path: self.flat_ref_path(manifest_digest),
+                source: std::io::Error::other(format!("read_flat_ref task failed: {error}")),
+            })?
+    }
+
     /// Atomically replace a flat rootfs reference after its immutable blob is durable.
     pub fn write_flat_ref(
         &self,

@@ -275,6 +275,22 @@ pub(super) async fn index_upsert(
         lease_paths.push(cache.flat_blob_path(&blob_digest));
     }
     let _image_lease = cache.lease_paths_async(lease_paths).await?;
+    let has_bound_cache = if image_cache_dir.is_some() {
+        true
+    } else {
+        // Preserve an existing isolated-cache marker for the same snapshot generation
+        // when its binding file is temporarily missing or removed, so reindexing cannot
+        // silently drop isolated-cache prune protection.
+        let artifact_path_str = artifact_path.to_string_lossy().to_string();
+        snapshot_entity::Entity::find()
+            .filter(snapshot_entity::Column::ArtifactPath.eq(&artifact_path_str))
+            .filter(snapshot_entity::Column::Digest.eq(digest))
+            .one(local.db().await?.read())
+            .await?
+            .is_some_and(|existing| {
+                existing.storage_binding_id.as_deref() == Some(super::cache_binding::INDEX_BINDING)
+            })
+    };
     index_write(
         local.db().await?.write(),
         artifact_path,
@@ -282,7 +298,7 @@ pub(super) async fn index_upsert(
         manifest,
         "ready",
         None,
-        image_cache_dir.is_some(),
+        has_bound_cache,
     )
     .await
 }

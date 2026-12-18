@@ -6459,6 +6459,13 @@ pub unsafe extern "C" fn msb_image_prune(
 /// Prune cached image data with explicit options. `options_json` selects the
 /// prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
 /// manifests and never removes an image reference.
+/// Capability probe: whether this native library supports `cache_dir` in
+/// `msb_image_prune_with_options`.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_image_prune_supports_cache_dir() -> bool {
+    true
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_image_prune_with_options(
     cancel_id: u64,
@@ -6482,10 +6489,19 @@ pub unsafe extern "C" fn msb_image_prune_with_options(
                 serde_json::from_str(&raw_options).map_err(|error| {
                     FfiError::invalid_argument(format!("invalid image prune options: {error}"))
                 })?;
+            let cache_dir = match request.cache_dir {
+                Some(path) if path.is_relative() => {
+                    let cwd = std::env::current_dir().map_err(|error| {
+                        FfiError::invalid_argument(format!("resolve cache_dir cwd: {error}"))
+                    })?;
+                    Some(cwd.join(path))
+                }
+                other => other,
+            };
             let options = microsandbox::image::ImagePruneOptions {
                 dangling_only: request.dangling_only,
                 keep_references: Vec::new(),
-                cache_dir: request.cache_dir,
+                cache_dir,
             };
             Ok(Box::pin(async move {
                 let backend = microsandbox::context::configured_context();

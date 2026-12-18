@@ -130,6 +130,29 @@ pub(crate) fn read_current_flat_ref(
     read_matching_flat_ref(cache, manifest_digest, &derivation_digest)
 }
 
+/// Async wrapper for [`read_current_flat_ref`] so async cache-hit paths never block
+/// executor threads on synchronous flat storage leases.
+pub async fn read_current_flat_ref_async(
+    cache: &GlobalCache,
+    manifest_digest: &Digest,
+    layer_diff_ids: &[Digest],
+    platform: &Platform,
+) -> ImageResult<Option<FlatRootfsRef>> {
+    let err_path = cache.flat_ref_path(manifest_digest);
+    let cache = cache.clone();
+    let manifest_digest = manifest_digest.clone();
+    let layer_diff_ids = layer_diff_ids.to_vec();
+    let platform = platform.clone();
+    tokio::task::spawn_blocking(move || {
+        read_current_flat_ref(&cache, &manifest_digest, &layer_diff_ids, &platform)
+    })
+    .await
+    .map_err(|error| crate::ImageError::Cache {
+        path: err_path,
+        source: std::io::Error::other(format!("read_current_flat_ref task failed: {error}")),
+    })?
+}
+
 /// Validate both the complete derivation and the ABI explicitly. The ABI is
 /// part of the digest, but checking the persisted field also rejects malformed
 /// or hand-edited references before they are exposed as cache hits.

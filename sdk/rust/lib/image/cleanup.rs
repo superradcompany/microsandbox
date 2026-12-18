@@ -944,24 +944,6 @@ impl PreparedCleanup {
                     }
                 }
             }
-            let retained_layers: HashSet<_> = catalog
-                .manifest_layers
-                .iter()
-                .filter(|link| !claimed_manifests.contains(&link.manifest_id))
-                .map(|link| link.layer_id)
-                .collect();
-            for layer in &catalog.layers {
-                if (scope.selected.is_some() && !scope.selected_layers.contains(&layer.id))
-                    || retained_layers.contains(&layer.id)
-                {
-                    continue;
-                }
-                cleanup.claim(
-                    vec![cache.layer_erofs_path(&layer.diff_id.parse()?)],
-                    &mut report,
-                )?;
-            }
-
             // Reclaim orphaned flat refs whose manifest is no longer in the catalog (prune only).
             let mut claimed_orphan_flat_refs = Vec::new();
             if scope.selected.is_none() {
@@ -992,7 +974,9 @@ impl PreparedCleanup {
                 }
             }
 
-            // Claim unreferenced flat blobs not pointed to by any surviving flat ref.
+            // Claim unreferenced flat blobs BEFORE layers so a single-image removal with 44+
+            // exclusive layers cannot exhaust the 48-lease batch cap and strand its flat blob
+            // after the manifest and flat ref are deleted in the first batch.
             let mut claimed_flat_blobs = Vec::new();
             let claimed_ref_set: HashSet<&Path> = cleanup
                 .files
@@ -1019,6 +1003,24 @@ impl PreparedCleanup {
                         claimed_flat_blobs.push(blob_path);
                     }
                 }
+            }
+
+            let retained_layers: HashSet<_> = catalog
+                .manifest_layers
+                .iter()
+                .filter(|link| !claimed_manifests.contains(&link.manifest_id))
+                .map(|link| link.layer_id)
+                .collect();
+            for layer in &catalog.layers {
+                if (scope.selected.is_some() && !scope.selected_layers.contains(&layer.id))
+                    || retained_layers.contains(&layer.id)
+                {
+                    continue;
+                }
+                cleanup.claim(
+                    vec![cache.layer_erofs_path(&layer.diff_id.parse()?)],
+                    &mut report,
+                )?;
             }
 
             for path in &cleanup.files {
@@ -1334,7 +1336,13 @@ fn list_dir_files_with_ext(dir: &Path, expected_ext: &str) -> MicrosandboxResult
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        if metadata.is_file() && !is_reparse_or_symlink(&metadata) {
+        if is_reparse_or_symlink(&metadata) {
+            return Err(MicrosandboxError::InvalidConfig(format!(
+                "image cache entry is a symlink or reparse point: {}",
+                path.display()
+            )));
+        }
+        if metadata.is_file() {
             files.push(path);
         }
     }
@@ -3618,5 +3626,62 @@ mod tests {
         .await
         .unwrap();
         assert!(owners2.incomplete_sandbox_pins);
+    }
+
+    #[tokio::test]
+    async fn single_image_removal_with_many_layers_still_reclaims_flat_blob() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+
+        let mut meta = metadata('a', '0');
+        meta.layers = (0..45u32)
+            .map(|i| CachedLayerMetadata {
+                digest: format!("sha256:{:064x}", i + 1000),
+                media_type: None,
+                size_bytes: Some(16),
+                diff_id: format!("sha256:{i:064x}"),
+            })
+            .collect();
+        let reference = "docker.io/acme/many-layers:1.0";
+        let cache = install(&local, reference, &meta).await;
+        let digest: Digest = meta.manifest_digest.parse().unwrap();
+        let blob: Digest = format!("sha256:{}", "f".repeat(64)).parse().unwrap();
+        write_flat_artifacts(&cache, &digest, &blob, b"many-layer-flat-blob");
+
+        Image::remove_local(&local, reference, false).await.unwrap();
+
+        assert!(!cache.flat_ref_path(&digest).exists());
+        assert!(!cache.flat_blob_path(&blob).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_flat_ref_is_rejected_and_preserves_its_blob() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let org_cache_dir = local.cache_dir().join("orgs").join("org-symlink-ref");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+
+        let digest: Digest = format!("sha256:{}", "c".repeat(64)).parse().unwrap();
+        let blob: Digest = format!("sha256:{}", "d".repeat(64)).parse().unwrap();
+        write_flat_artifacts(&org_cache, &digest, &blob, b"keep-me");
+
+        // Replace the flat ref with a symlink to an external JSON file.
+        let ref_path = org_cache.flat_ref_path(&digest);
+        let outside_ref = home.path().join("outside-flat-ref.json");
+        std::fs::rename(&ref_path, &outside_ref).unwrap();
+        std::os::unix::fs::symlink(&outside_ref, &ref_path).unwrap();
+
+        let err = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                cache_dir: Some(org_cache_dir),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MicrosandboxError::InvalidConfig(_)));
+        assert!(org_cache.flat_blob_path(&blob).exists());
     }
 }

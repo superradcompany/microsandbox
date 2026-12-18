@@ -258,11 +258,19 @@ pub async fn image_prune(
     }
     #[cfg(feature = "local")]
     {
+        let cache_dir = match cache_dir.map(std::path::PathBuf::from) {
+            Some(path) if path.is_relative() => {
+                let cwd = std::env::current_dir()
+                    .map_err(|e| to_napi_error(microsandbox::MicrosandboxError::Io(e)))?;
+                Some(cwd.join(path))
+            }
+            other => other,
+        };
         let backend = resolve_local()?;
         let local = backend.as_local().expect("checked above");
         let options = ImagePruneOptions {
             dangling_only: dangling_only.unwrap_or(false),
-            cache_dir: cache_dir.map(std::path::PathBuf::from),
+            cache_dir,
             ..Default::default()
         };
         msb_image::Image::prune_local_with_options(local, &options)

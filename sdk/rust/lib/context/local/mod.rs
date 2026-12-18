@@ -310,11 +310,19 @@ impl LocalContext {
                 "image cache directory must not be empty".into(),
             ));
         }
+        // Anchor relative paths once against the current working directory while
+        // preserving symlink components (never canonicalize here) so later async
+        // steps cannot drift if the process cwd changes.
+        let anchored = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(dir)
+        };
         #[cfg(unix)]
         if self.config().strict_host_files() {
-            reject_symlinks_in_existing_components(dir)?;
+            reject_symlinks_in_existing_components(&anchored)?;
         }
-        Ok(dir.to_path_buf())
+        Ok(anchored)
     }
 
     /// Whether `override_dir` refers to this backend's shared default cache directory.

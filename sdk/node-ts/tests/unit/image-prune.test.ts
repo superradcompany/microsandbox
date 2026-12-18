@@ -1,3 +1,4 @@
+import { sep } from "node:path";
 import { beforeEach, expect, it, vi } from "vitest";
 import { UnsupportedOperationError } from "../../dist/errors.js";
 
@@ -75,6 +76,12 @@ it("forwards cacheDir and refuses it when the native package predates the capabi
   });
   await Image.prune({ cacheDir: "/tmp/org-cache" });
   expect(native.imagePrune).toHaveBeenLastCalledWith(undefined, "/tmp/org-cache");
+
+  await Image.prune({ cacheDir: "relative/org-cache" });
+  expect(native.imagePrune).toHaveBeenLastCalledWith(
+    undefined,
+    `${process.cwd()}${sep}relative/org-cache`,
+  );
 });
 
 it.each([
