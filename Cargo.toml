@@ -117,8 +117,8 @@ microsandbox-runtime = { version = "=0.8.6", path = "crates/runtime", default-fe
 microsandbox-utils = { version = "=0.8.6", path = "crates/utils" }
 microsandbox-vsock = { version = "=0.8.6", path = "crates/vsock" }
 # Keep runtime APIs and shared metrics types on the same published release.
-msb_krun = "=0.1.47"
-msb_krun_utils = "=0.1.47"
+msb_krun = "=0.1.48"
+msb_krun_utils = "=0.1.48"
 test-macros = { path = "crates/testing/macros" }
 test-utils = { path = "crates/testing/utils" }
 
@@ -242,13 +242,7 @@ rpassword = "7"
 russh = "0.65.4"
 russh-sftp = "2.3.0"
 
-# Temporary native APIs from libkrun PR #173 on top of the 0.1.47 release.
-# Replace these patches with a published version that includes those APIs
-# before publishing dependent crates. Workspace patches do not propagate.
 [patch.crates-io]
-msb_krun = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
-msb_krun_utils = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
-
 # Temporary 0.18.0 backport for retrying token-service failures on denied pulls.
 # Remove after switching to a published release with compatible pull behavior.
 oci-client = { git = "https://github.com/superradcompany/rust-oci-client", rev = "da5739bc3520efcca8b7f0a1d9cc0bdb87a0a93f" }
