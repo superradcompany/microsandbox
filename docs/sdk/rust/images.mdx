@@ -120,7 +120,7 @@ let report = Image::prune_with_options(&options).await?;
 
 </Accordion>
 
-Remove cached image data according to `options`. With `dangling_only`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive fsmeta, VMDK, and layer artifacts. Every tagged or digest reference is kept and no image reference is removed.
+Remove cached image data according to `options`. With `dangling_only`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive fsmeta, VMDK, flat rootfs, and layer artifacts. Every tagged or digest reference is kept and no image reference is removed. Set `cache_dir` to prune an isolated OCI image cache directory while preserving images pinned by sandboxes, snapshots, `keep_references`, or active leases.
 
 ---
 
@@ -400,6 +400,10 @@ Options for removing cached image data.
     <div className="msb-param-key"><code>keep_references</code><span className="msb-type">Vec&lt;String&gt;</span></div>
     <div className="msb-param-desc">OCI references to preserve from reference removal; must be empty with <code>dangling_only</code>.</div>
   </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cache_dir</code><span className="msb-type">Option&lt;PathBuf&gt;</span></div>
+    <div className="msb-param-desc">Optional isolated OCI image cache directory to prune instead of the default global cache.</div>
+  </div>
 </div>
 
 ### ImagePruneReport
@@ -415,6 +419,8 @@ Summary of cached image data removed by [`Image::prune()`](#imageprune) and [`Im
 | `layers_removed` | `u32` | Layer records removed from the local image index |
 | `fsmeta_removed` | `u32` | Merged fsmeta EROFS artifacts removed from disk |
 | `vmdk_removed` | `u32` | VMDK descriptor artifacts removed from disk |
+| `flat_refs_removed` | `u32` | Manifest-keyed flat rootfs reference files removed from disk |
+| `flat_blobs_removed` | `u32` | Content-addressed flat ext4 rootfs blobs removed from disk |
 | `bytes_reclaimed` | `Option<u64>` | Best-effort measured bytes reclaimed from deleted artifacts |
 
 ### ImageArchiveFormat

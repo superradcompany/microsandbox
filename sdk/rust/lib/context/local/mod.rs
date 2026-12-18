@@ -326,10 +326,15 @@ impl LocalContext {
             return true;
         };
         let default = self.cache_dir();
-        if dir == default {
+        self.same_image_cache_dir(dir, &default)
+    }
+
+    /// Whether two OCI image cache directory paths refer to the same host directory.
+    pub(crate) fn same_image_cache_dir(&self, a: &Path, b: &Path) -> bool {
+        if a == b {
             return true;
         }
-        canonical_with_missing_suffix(dir) == canonical_with_missing_suffix(&default)
+        canonical_with_missing_suffix(a) == canonical_with_missing_suffix(b)
     }
 
     /// Resolved logs directory.

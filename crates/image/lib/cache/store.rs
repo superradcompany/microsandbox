@@ -623,6 +623,16 @@ impl GlobalCache {
 
     // ── Flat ext4 artifact paths (manifest ref → content blob) ───────
 
+    /// Root directory for manifest-keyed flat rootfs references.
+    pub fn flat_refs_dir(&self) -> &Path {
+        &self.flat_refs_dir
+    }
+
+    /// Root directory for content-addressed raw ext4 flat rootfs blobs.
+    pub fn flat_blobs_dir(&self) -> &Path {
+        &self.flat_blobs_dir
+    }
+
     /// Path to the manifest-keyed flat rootfs reference.
     pub fn flat_ref_path(&self, manifest_digest: &Digest) -> PathBuf {
         self.flat_refs_dir
@@ -647,6 +657,39 @@ impl GlobalCache {
             .join(format!("{}.flat.work", derivation_digest.to_path_safe()))
     }
 
+    /// Parse a manifest-keyed flat rootfs reference file without checking blob presence.
+    ///
+    /// Returns `Ok(None)` when the file does not exist and an error when the file is
+    /// unreadable or malformed so callers (such as garbage collection) can fail closed.
+    pub fn read_flat_ref_file(path: &Path) -> ImageResult<Option<FlatRootfsRef>> {
+        let data = match std::fs::read_to_string(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(ImageError::Cache {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let reference: FlatRootfsRef = serde_json::from_str(&data).map_err(|error| {
+            ImageError::ManifestParse(format!(
+                "corrupt flat rootfs ref {}: {error}",
+                path.display()
+            ))
+        })?;
+        if reference.schema != 1 {
+            return Err(ImageError::ManifestParse(format!(
+                "unsupported flat rootfs ref schema {} in {}",
+                reference.schema,
+                path.display()
+            )));
+        }
+        reference.manifest_digest.parse::<Digest>()?;
+        reference.artifact_digest.parse::<Digest>()?;
+        Ok(Some(reference))
+    }
+
     /// Publish a synchronized candidate as an immutable content-addressed blob.
     pub fn publish_flat_blob(
         &self,
@@ -655,6 +698,7 @@ impl GlobalCache {
         expected_size: u64,
     ) -> ImageResult<PathBuf> {
         let destination = self.flat_blob_path(artifact_digest);
+        let _blob_lease = self.lease_paths(vec![destination.clone()])?;
         if let Ok(metadata) = std::fs::metadata(&destination) {
             if metadata.len() != expected_size {
                 return Err(ImageError::Cache {
@@ -690,6 +734,7 @@ impl GlobalCache {
     /// Read and validate the manifest-keyed flat rootfs reference.
     pub fn read_flat_ref(&self, manifest_digest: &Digest) -> ImageResult<Option<FlatRootfsRef>> {
         let path = self.flat_ref_path(manifest_digest);
+        let _ref_lease = self.lease_paths(vec![path.clone()])?;
         let data = match std::fs::read_to_string(&path) {
             Ok(data) => data,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -713,6 +758,7 @@ impl GlobalCache {
             Err(_) => return Ok(None),
         };
         let blob_path = self.flat_blob_path(&artifact_digest);
+        let _blob_lease = self.lease_paths(vec![blob_path.clone()])?;
         match std::fs::metadata(&blob_path) {
             Ok(metadata) if metadata.len() == reference.virtual_size_bytes => Ok(Some(reference)),
             Ok(_) | Err(_) => Ok(None),
@@ -726,6 +772,7 @@ impl GlobalCache {
         reference: &FlatRootfsRef,
     ) -> ImageResult<()> {
         let path = self.flat_ref_path(manifest_digest);
+        let _ref_lease = self.lease_paths(vec![path.clone()])?;
         let temp_path = path.with_extension("json.part");
         let payload = serde_json::to_vec_pretty(reference).map_err(|error| {
             ImageError::ConfigParse(format!("failed to serialize flat rootfs ref: {error}"))

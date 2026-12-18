@@ -6443,6 +6443,8 @@ pub unsafe extern "C" fn msb_image_prune(
                     "layers_removed": report.layers_removed,
                     "fsmeta_removed": report.fsmeta_removed,
                     "vmdk_removed": report.vmdk_removed,
+                    "flat_refs_removed": report.flat_refs_removed,
+                    "flat_blobs_removed": report.flat_blobs_removed,
                     "skipped_in_use": report.skipped_in_use,
                     "bytes_reclaimed": report.bytes_reclaimed,
                 })
@@ -6481,6 +6483,7 @@ pub unsafe extern "C" fn msb_image_prune_with_options(
             let options = microsandbox::image::ImagePruneOptions {
                 dangling_only: request.dangling_only,
                 keep_references: Vec::new(),
+                cache_dir: None,
             };
             Ok(Box::pin(async move {
                 let backend = microsandbox::context::configured_context();
@@ -6496,6 +6499,8 @@ pub unsafe extern "C" fn msb_image_prune_with_options(
                     "layers_removed": report.layers_removed,
                     "fsmeta_removed": report.fsmeta_removed,
                     "vmdk_removed": report.vmdk_removed,
+                    "flat_refs_removed": report.flat_refs_removed,
+                    "flat_blobs_removed": report.flat_blobs_removed,
                     "skipped_in_use": report.skipped_in_use,
                     "bytes_reclaimed": report.bytes_reclaimed,
                 })

@@ -5205,6 +5205,8 @@ type ImagePruneReportInfo struct {
 	LayersRemoved    uint32  `json:"layers_removed"`
 	FsmetaRemoved    uint32  `json:"fsmeta_removed"`
 	VMDKRemoved      uint32  `json:"vmdk_removed"`
+	FlatRefsRemoved  uint32  `json:"flat_refs_removed"`
+	FlatBlobsRemoved uint32  `json:"flat_blobs_removed"`
 	BytesReclaimed   *uint64 `json:"bytes_reclaimed"`
 }
 

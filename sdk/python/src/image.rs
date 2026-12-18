@@ -94,6 +94,8 @@ pub struct PyImagePruneReport {
     layers_removed: u32,
     fsmeta_removed: u32,
     vmdk_removed: u32,
+    flat_refs_removed: u32,
+    flat_blobs_removed: u32,
     bytes_reclaimed: Option<u64>,
     skipped_in_use: u32,
 }
@@ -679,6 +681,8 @@ impl PyImagePruneReport {
             layers_removed: inner.layers_removed,
             fsmeta_removed: inner.fsmeta_removed,
             vmdk_removed: inner.vmdk_removed,
+            flat_refs_removed: inner.flat_refs_removed,
+            flat_blobs_removed: inner.flat_blobs_removed,
             bytes_reclaimed: inner.bytes_reclaimed,
             skipped_in_use: inner.skipped_in_use,
         }
@@ -716,6 +720,16 @@ impl PyImagePruneReport {
     #[getter]
     fn vmdk_removed(&self) -> u32 {
         self.vmdk_removed
+    }
+
+    #[getter]
+    fn flat_refs_removed(&self) -> u32 {
+        self.flat_refs_removed
+    }
+
+    #[getter]
+    fn flat_blobs_removed(&self) -> u32 {
+        self.flat_blobs_removed
     }
 
     #[getter]

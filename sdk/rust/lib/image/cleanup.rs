@@ -5,7 +5,7 @@
 //! unlink and journal disposal run after commit. No cache-file I/O holds the writer.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use microsandbox_image::{
     CachedImageMetadata, Digest, GlobalCache, Reference, storage_lease::StorageLease,
@@ -13,13 +13,14 @@ use microsandbox_image::{
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter};
 
 use super::cleanup_journal::Journal;
-use crate::context::local::snapshot::cache_binding::INDEX_BINDING;
+use crate::context::local::snapshot::cache_binding::{self, INDEX_BINDING};
 use crate::context::{LocalContext, configured_context_async};
 use crate::db::{
     DbReadConnection,
     entity::{image_ref, layer, manifest, manifest_layer, snapshot},
 };
 use crate::error::Operation;
+use crate::sandbox::RootfsSource;
 use crate::{Image, MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -35,21 +36,33 @@ pub struct ImagePruneOptions {
     ///
     /// Must be empty when `dangling_only` is set; dangling-only removes no references.
     pub keep_references: Vec<String>,
+    /// Optional isolated OCI image cache directory to prune instead of the default global cache.
+    ///
+    /// When `None` (or when the path resolves to the default local cache), prunes the
+    /// default global image cache backed by the local catalog. When set to an isolated
+    /// cache directory (such as a per-org `image_cache_dir`), prunes unpinned artifacts
+    /// in that directory while preserving any image pinned by sandboxes, snapshots,
+    /// `keep_references`, or active storage leases.
+    pub cache_dir: Option<PathBuf>,
 }
 
 /// Summary of artifacts removed by an image prune operation.
 #[derive(Debug, Clone, Default)]
 pub struct ImagePruneReport {
-    /// Cached image references removed from the local image index.
+    /// Cached image references removed from the local image index (or isolated cache metadata).
     pub image_refs_removed: u32,
     /// OCI manifests removed from the local image index.
     pub manifests_removed: u32,
-    /// Layer records removed from the local image index.
+    /// Layer records (or isolated cache layer files) removed.
     pub layers_removed: u32,
     /// Merged fsmeta EROFS artifacts removed from disk.
     pub fsmeta_removed: u32,
     /// VMDK descriptor artifacts removed from disk.
     pub vmdk_removed: u32,
+    /// Manifest-keyed flat rootfs reference files removed from disk.
+    pub flat_refs_removed: u32,
+    /// Content-addressed flat ext4 rootfs blobs removed from disk.
+    pub flat_blobs_removed: u32,
     /// Best-effort count of bytes reclaimed from deleted on-disk artifacts.
     pub bytes_reclaimed: Option<u64>,
     /// Independently locked image references, manifests, or layers skipped because they are busy.
@@ -100,6 +113,26 @@ struct PreparedCleanup {
     cleanup: Cleanup,
     journal: Option<Journal>,
     skipped_in_use: u32,
+    claimed_orphan_flat_refs: Vec<(PathBuf, String)>,
+    claimed_flat_blobs: Vec<PathBuf>,
+}
+
+/// Durable sandbox and snapshot pins targeting one isolated cache directory.
+#[derive(Default)]
+pub(super) struct IsolatedOwners {
+    pub(super) pinned_digests: HashSet<String>,
+    pub(super) pinned_metadata_paths: HashSet<PathBuf>,
+    pub(super) incomplete_sandbox_pins: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct SandboxCacheConfig {
+    #[serde(default)]
+    image_cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    manifest_digest: Option<String>,
+    #[serde(default)]
+    image: Option<serde_json::Value>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -189,15 +222,34 @@ impl Image {
                 "keep_references cannot be used with dangling-only pruning".into(),
             ));
         }
-        Self::delete_local(
-            local,
-            CleanupScope {
-                keep_refs,
-                dangling_only: options.dangling_only,
-                ..CleanupScope::default()
-            },
-        )
-        .await
+        let scope = CleanupScope {
+            keep_refs,
+            dangling_only: options.dangling_only,
+            ..CleanupScope::default()
+        };
+        if let Some(cache_dir) = &options.cache_dir {
+            let resolved = local.resolve_image_cache_dir(Some(cache_dir))?;
+            match std::fs::symlink_metadata(&resolved) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(MicrosandboxError::InvalidConfig(format!(
+                        "image cache path is not a directory: {}",
+                        resolved.display()
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(MicrosandboxError::InvalidConfig(format!(
+                        "image cache directory does not exist: {}",
+                        resolved.display()
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if !local.is_default_image_cache_dir(Some(&resolved)) {
+                return Self::prune_isolated_cache(local, &resolved, scope).await;
+            }
+        }
+        Self::delete_local(local, scope).await
     }
 
     /// Remove cached image data that is not used by any sandbox, indexed snapshot,
@@ -223,6 +275,7 @@ impl Image {
                 .into_iter()
                 .map(|reference| reference.as_ref().to_owned())
                 .collect(),
+            cache_dir: None,
         };
         Self::prune_local_with_options(local, &options).await
     }
@@ -266,7 +319,8 @@ impl Image {
                     // have committed catalog changes or unlinked some of its files.
                     return Err(MicrosandboxError::Custom(format!(
                         "image prune failed after completed batches removed {} image references, \
-                         {} manifests, {} layers, {} fsmeta files and {} VMDK files \
+                         {} manifests, {} layers, {} fsmeta files, {} VMDK files, \
+                         {} flat refs and {} flat blobs \
                          ({} bytes reclaimed; {} busy entries skipped); \
                          the failing batch may have made additional progress: {error}",
                         total.image_refs_removed,
@@ -274,6 +328,8 @@ impl Image {
                         total.layers_removed,
                         total.fsmeta_removed,
                         total.vmdk_removed,
+                        total.flat_refs_removed,
+                        total.flat_blobs_removed,
                         total.bytes_reclaimed.unwrap_or(0),
                         total.skipped_in_use,
                     )));
@@ -282,16 +338,7 @@ impl Image {
             };
 
             completed_batches += 1;
-            total.image_refs_removed += report.image_refs_removed;
-            total.manifests_removed += report.manifests_removed;
-            total.layers_removed += report.layers_removed;
-            total.fsmeta_removed += report.fsmeta_removed;
-            total.vmdk_removed += report.vmdk_removed;
-            total.skipped_in_use += report.skipped_in_use;
-            if let Some(bytes) = report.bytes_reclaimed {
-                total.bytes_reclaimed =
-                    Some(total.bytes_reclaimed.unwrap_or(0).saturating_add(bytes));
-            }
+            accumulate_prune_report(&mut total, &report);
             if !more {
                 return Ok(total);
             }
@@ -317,6 +364,97 @@ impl Image {
         .await?;
 
         prepared.commit(local, cache).await
+    }
+
+    /// Prune an isolated per-org cache directory while preserving live sandbox, snapshot,
+    /// `keep_references`, and active storage-lease roots.
+    async fn prune_isolated_cache(
+        local: &LocalContext,
+        cache_dir: &Path,
+        scope: CleanupScope,
+    ) -> MicrosandboxResult<ImagePruneReport> {
+        crate::context::local::snapshot::publication::recover(local).await?;
+        Journal::recover_at(local, cache_dir).await?;
+
+        let mut total = ImagePruneReport::default();
+        let mut skipped = HashSet::new();
+        let mut completed_batches = 0;
+        loop {
+            let result = Self::prune_isolated_batch(local, cache_dir, &scope, skipped).await;
+            let (report, more, next_skipped) = match result {
+                Ok(batch) => batch,
+                Err(error) if completed_batches > 0 => {
+                    return Err(MicrosandboxError::Custom(format!(
+                        "isolated image prune failed after completed batches removed {} image references, \
+                         {} layers, {} fsmeta files, {} VMDK files, {} flat refs and {} flat blobs \
+                         ({} bytes reclaimed; {} busy entries skipped); \
+                         the failing batch may have made additional progress: {error}",
+                        total.image_refs_removed,
+                        total.layers_removed,
+                        total.fsmeta_removed,
+                        total.vmdk_removed,
+                        total.flat_refs_removed,
+                        total.flat_blobs_removed,
+                        total.bytes_reclaimed.unwrap_or(0),
+                        total.skipped_in_use,
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
+
+            completed_batches += 1;
+            accumulate_prune_report(&mut total, &report);
+            if !more {
+                return Ok(total);
+            }
+            skipped = next_skipped;
+        }
+    }
+
+    async fn prune_isolated_batch(
+        local: &LocalContext,
+        cache_dir: &Path,
+        scope: &CleanupScope,
+        skipped: HashSet<PathBuf>,
+    ) -> MicrosandboxResult<(ImagePruneReport, bool, HashSet<PathBuf>)> {
+        let cache = GlobalCache::new_async(cache_dir).await?;
+        let pools = local.db().await?;
+        let initial_owners = IsolatedOwners::load(local, pools.read(), &cache, cache_dir).await?;
+
+        let root = cache_dir.to_path_buf();
+        let prep_cache = cache.clone();
+        let prep_scope = scope.clone();
+        let (mut cleanup, journal, skipped_in_use, metadata_digests_map) =
+            tokio::task::spawn_blocking(move || {
+                prepare_isolated_batch(&root, &prep_cache, &initial_owners, &prep_scope, skipped)
+            })
+            .await
+            .map_err(|error| {
+                MicrosandboxError::Custom(format!("isolated image cleanup preparation: {error}"))
+            })??;
+
+        // Recheck durable DB owners AFTER acquiring all exclusive StorageLeases and BEFORE
+        // unlinking. Any concurrent sandbox or snapshot either already committed to msb.db
+        // (visible here) or still holds a shared StorageLease (which blocked try_exclusive).
+        let fresh_owners = IsolatedOwners::load(local, pools.read(), &cache, cache_dir).await?;
+        let finish_cache = cache.clone();
+        tokio::task::spawn_blocking(move || {
+            filter_isolated_approved_files(
+                &finish_cache,
+                &fresh_owners,
+                &metadata_digests_map,
+                &mut cleanup.files,
+            )?;
+            let report = ImagePruneReport {
+                skipped_in_use,
+                ..Default::default()
+            };
+            cleanup.finish(journal, report, true)
+        })
+        .await
+        .map_err(|error| {
+            MicrosandboxError::Custom(format!("isolated image cleanup task: {error}"))
+        })?
     }
 }
 
@@ -552,6 +690,7 @@ impl Cleanup {
             if !self.select(vec![
                 cache.fsmeta_erofs_path(&digest),
                 cache.vmdk_path(&digest),
+                cache.flat_ref_path(&digest),
             ]) {
                 continue;
             }
@@ -595,6 +734,7 @@ impl Cleanup {
         self,
         journal: Option<Journal>,
         mut report: ImagePruneReport,
+        count_all_artifact_types: bool,
     ) -> MicrosandboxResult<(ImagePruneReport, bool, HashSet<PathBuf>)> {
         let _leases = self.leases;
         let removed = match journal {
@@ -604,13 +744,26 @@ impl Cleanup {
 
         for (path, size) in removed {
             report.bytes_reclaimed = Some(report.bytes_reclaimed.unwrap_or(0).saturating_add(size));
-            match path
+            let parent = path
                 .parent()
                 .and_then(|parent| parent.file_name())
-                .and_then(|name| name.to_str())
-            {
-                Some("fsmeta") => report.fsmeta_removed += 1,
-                Some("vmdk") => report.vmdk_removed += 1,
+                .and_then(|name| name.to_str());
+            let grandparent = path
+                .parent()
+                .and_then(|parent| parent.parent())
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str());
+            match (grandparent, parent) {
+                (Some("flat"), Some("refs")) => report.flat_refs_removed += 1,
+                (Some("flat"), Some("blobs")) => report.flat_blobs_removed += 1,
+                (_, Some("fsmeta")) => report.fsmeta_removed += 1,
+                (_, Some("vmdk")) => report.vmdk_removed += 1,
+                (_, Some("manifests")) if count_all_artifact_types => {
+                    report.image_refs_removed += 1;
+                }
+                (_, Some("layers")) if count_all_artifact_types => {
+                    report.layers_removed += 1;
+                }
                 _ => {}
             }
         }
@@ -746,6 +899,7 @@ impl PreparedCleanup {
                 .map(|(reference, _)| reference.manifest_id)
                 .collect();
             let mut claimed_manifests = HashSet::new();
+            let mut claimed_manifest_flat_blobs = Vec::new();
             for manifest in &catalog.manifests {
                 if (scope.selected.is_some() && !scope.selected_manifests.contains(&manifest.id))
                     || catalog.retains(manifest)
@@ -754,11 +908,21 @@ impl PreparedCleanup {
                     continue;
                 }
                 let digest: Digest = manifest.digest.parse()?;
+                let flat_ref_path = cache.flat_ref_path(&digest);
                 if cleanup.claim(
-                    vec![cache.fsmeta_erofs_path(&digest), cache.vmdk_path(&digest)],
+                    vec![
+                        cache.fsmeta_erofs_path(&digest),
+                        cache.vmdk_path(&digest),
+                        flat_ref_path.clone(),
+                    ],
                     &mut report,
                 )? {
                     claimed_manifests.insert(manifest.id);
+                    if let Ok(Some(flat_ref)) = GlobalCache::read_flat_ref_file(&flat_ref_path)
+                        && let Ok(blob_digest) = flat_ref.artifact_digest.parse::<Digest>()
+                    {
+                        claimed_manifest_flat_blobs.push(cache.flat_blob_path(&blob_digest));
+                    }
                 }
             }
             let retained_layers: HashSet<_> = catalog
@@ -777,6 +941,65 @@ impl PreparedCleanup {
                     vec![cache.layer_erofs_path(&layer.diff_id.parse()?)],
                     &mut report,
                 )?;
+            }
+
+            // Reclaim orphaned flat refs whose manifest is no longer in the catalog (prune only).
+            let mut claimed_orphan_flat_refs = Vec::new();
+            if scope.selected.is_none() {
+                let surviving_manifest_digests: HashSet<&str> = catalog
+                    .manifests
+                    .iter()
+                    .filter(|manifest| !claimed_manifests.contains(&manifest.id))
+                    .map(|manifest| manifest.digest.as_str())
+                    .collect();
+                for ref_path in list_dir_files_with_ext(cache.flat_refs_dir(), "json")? {
+                    if cleanup.leases.contains_key(&ref_path) {
+                        continue;
+                    }
+                    let digest = ref_path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .and_then(digest_from_path_safe_stem);
+                    let Some(digest) = digest else {
+                        continue;
+                    };
+                    let digest_str = digest.to_string();
+                    if surviving_manifest_digests.contains(digest_str.as_str()) {
+                        continue;
+                    }
+                    if cleanup.claim(vec![ref_path.clone()], &mut report)? {
+                        claimed_orphan_flat_refs.push((ref_path, digest_str));
+                    }
+                }
+            }
+
+            // Claim unreferenced flat blobs not pointed to by any surviving flat ref.
+            let mut claimed_flat_blobs = Vec::new();
+            let claimed_ref_set: HashSet<&Path> = cleanup
+                .files
+                .iter()
+                .filter(|path| path.parent() == Some(cache.flat_refs_dir()))
+                .map(PathBuf::as_path)
+                .collect();
+            let (live_flat_blobs, flat_blobs_unsafe) =
+                collect_referenced_flat_blobs(&cache, &claimed_ref_set)?;
+            if !flat_blobs_unsafe {
+                let candidate_blobs = if scope.selected.is_some() {
+                    claimed_manifest_flat_blobs
+                } else {
+                    list_dir_files_with_ext(cache.flat_blobs_dir(), "raw")?
+                };
+                for blob_path in candidate_blobs {
+                    if cleanup.leases.contains_key(&blob_path) {
+                        continue;
+                    }
+                    if live_flat_blobs.contains(&blob_path) {
+                        continue;
+                    }
+                    if cleanup.claim(vec![blob_path.clone()], &mut report)? {
+                        claimed_flat_blobs.push(blob_path);
+                    }
+                }
             }
 
             for path in &cleanup.files {
@@ -800,6 +1023,8 @@ impl PreparedCleanup {
                 cleanup,
                 journal,
                 skipped_in_use: report.skipped_in_use,
+                claimed_orphan_flat_refs,
+                claimed_flat_blobs,
             })
         })
         .await
@@ -813,8 +1038,11 @@ impl PreparedCleanup {
         cache: GlobalCache,
     ) -> MicrosandboxResult<(ImagePruneReport, bool, HashSet<PathBuf>)> {
         let scope = &self.scope;
+        let prepared_more = self.cleanup.more;
+        let claimed_orphan_flat_refs = self.claimed_orphan_flat_refs;
+        let claimed_flat_blobs = self.claimed_flat_blobs;
         let pools = local.db().await?;
-        let (report, cleanup) = pools
+        let (report, mut cleanup) = pools
             .write()
             .transaction(|txn| {
                 let cache = cache.clone();
@@ -822,6 +1050,7 @@ impl PreparedCleanup {
                 cleanup.files.clear();
                 cleanup.more = false;
                 let skipped_in_use = self.skipped_in_use;
+                let claimed_orphan_flat_refs = claimed_orphan_flat_refs.clone();
 
                 async move {
                     let owners = CleanupOwners::load(&txn).await?;
@@ -839,22 +1068,500 @@ impl PreparedCleanup {
                         .remove_layers(&txn, &cache, scope, &mut report)
                         .await?;
 
+                    if scope.selected.is_none() && !claimed_orphan_flat_refs.is_empty() {
+                        let remaining_digests: HashSet<String> = manifest::Entity::find()
+                            .all(&txn)
+                            .await?
+                            .into_iter()
+                            .map(|row| row.digest)
+                            .collect();
+                        for (ref_path, digest) in claimed_orphan_flat_refs {
+                            if !remaining_digests.contains(&digest) {
+                                cleanup.select(vec![ref_path]);
+                            }
+                        }
+                    }
+
                     Ok::<_, MicrosandboxError>((txn, (report, cleanup)))
                 }
             })
             .await?;
 
         // Catalog ownership is gone before unlink; the worker owns claims through disposal.
+        // Recheck claimed flat blobs against surviving flat refs while exclusive leases are held.
         let journal = self.journal;
-        tokio::task::spawn_blocking(move || cleanup.finish(journal, report))
-            .await
-            .map_err(|error| MicrosandboxError::Custom(format!("image cleanup task: {error}")))?
+        tokio::task::spawn_blocking(move || {
+            let approved_blobs =
+                filter_deletable_flat_blobs(&cache, &cleanup.files, &claimed_flat_blobs)?;
+            for blob_path in approved_blobs {
+                cleanup.select(vec![blob_path]);
+            }
+            if prepared_more && !cleanup.files.is_empty() {
+                cleanup.more = true;
+            }
+            cleanup.finish(journal, report, false)
+        })
+        .await
+        .map_err(|error| MicrosandboxError::Custom(format!("image cleanup task: {error}")))?
+    }
+}
+
+impl IsolatedOwners {
+    /// Load durable sandbox and snapshot pins targeting `cache_dir`.
+    pub(super) async fn load(
+        local: &LocalContext,
+        db: &DbReadConnection,
+        cache: &GlobalCache,
+        cache_dir: &Path,
+    ) -> MicrosandboxResult<Self> {
+        let mut owners = Self::default();
+        let sandboxes = microsandbox_db::catalog::sandbox_query(db)
+            .await?
+            .all(db)
+            .await?;
+        for row in sandboxes {
+            let configs = std::iter::once(row.config.as_str()).chain(row.active_config.as_deref());
+            for raw in configs {
+                let Ok(parsed) = serde_json::from_str::<SandboxCacheConfig>(raw) else {
+                    owners.incomplete_sandbox_pins = true;
+                    continue;
+                };
+                let Some(sandbox_cache_dir) = parsed.image_cache_dir.as_deref() else {
+                    continue;
+                };
+                if !local.same_image_cache_dir(sandbox_cache_dir, cache_dir) {
+                    continue;
+                }
+                if let Some(digest) = parsed.manifest_digest.filter(|digest| !digest.is_empty()) {
+                    owners.pinned_digests.insert(digest);
+                } else if let Some(image_val) = parsed.image {
+                    match serde_json::from_value::<RootfsSource>(image_val) {
+                        Ok(RootfsSource::Oci(oci)) => match oci.reference.parse::<Reference>() {
+                            Ok(reference) => {
+                                owners
+                                    .pinned_metadata_paths
+                                    .insert(cache.image_metadata_path(&reference));
+                            }
+                            Err(_) => {
+                                owners.incomplete_sandbox_pins = true;
+                            }
+                        },
+                        Ok(_) => {}
+                        Err(_) => {
+                            owners.incomplete_sandbox_pins = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let snapshots = snapshot::Entity::find().all(db).await?;
+        for row in snapshots {
+            if row.storage_binding_id.as_deref() != Some(INDEX_BINDING) {
+                continue;
+            }
+            let descriptor_digest = row.descriptor_digest.as_deref().unwrap_or(&row.digest);
+            match cache_binding::read_managed(
+                local,
+                Path::new(&row.artifact_path),
+                descriptor_digest,
+            ) {
+                Ok(Some(bound_dir)) if local.same_image_cache_dir(&bound_dir, cache_dir) => {
+                    owners.pinned_digests.insert(row.image_manifest_digest);
+                    if let Ok(reference) = row.image_ref.parse::<Reference>() {
+                        owners
+                            .pinned_metadata_paths
+                            .insert(cache.image_metadata_path(&reference));
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    // Fail closed if a managed binding cannot be verified.
+                    owners.pinned_digests.insert(row.image_manifest_digest);
+                }
+            }
+        }
+
+        Ok(owners)
     }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+fn accumulate_prune_report(total: &mut ImagePruneReport, report: &ImagePruneReport) {
+    total.image_refs_removed += report.image_refs_removed;
+    total.manifests_removed += report.manifests_removed;
+    total.layers_removed += report.layers_removed;
+    total.fsmeta_removed += report.fsmeta_removed;
+    total.vmdk_removed += report.vmdk_removed;
+    total.flat_refs_removed += report.flat_refs_removed;
+    total.flat_blobs_removed += report.flat_blobs_removed;
+    total.skipped_in_use += report.skipped_in_use;
+    if let Some(bytes) = report.bytes_reclaimed {
+        total.bytes_reclaimed = Some(total.bytes_reclaimed.unwrap_or(0).saturating_add(bytes));
+    }
+}
+
+/// Convert a path-safe digest stem (`sha256_<hex>`) back into a validated [`Digest`].
+pub(super) fn digest_from_path_safe_stem(stem: &str) -> Option<Digest> {
+    let (alg, hex) = stem.split_once('_')?;
+    format!("{alg}:{hex}").parse().ok()
+}
+
+fn list_dir_files_with_ext(dir: &Path, expected_ext: &str) -> MicrosandboxResult<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some(expected_ext) {
+            continue;
+        }
+        if entry.file_type()?.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Scan surviving `flat/refs/*.json` files (excluding `excluded_refs`) to find all referenced
+/// `flat/blobs/*.raw` paths. Returns `(referenced_blobs, any_unreadable_ref)`.
+fn collect_referenced_flat_blobs(
+    cache: &GlobalCache,
+    excluded_refs: &HashSet<&Path>,
+) -> MicrosandboxResult<(HashSet<PathBuf>, bool)> {
+    let mut referenced = HashSet::new();
+    let mut any_unreadable = false;
+    for ref_path in list_dir_files_with_ext(cache.flat_refs_dir(), "json")? {
+        if excluded_refs.contains(ref_path.as_path()) {
+            continue;
+        }
+        match GlobalCache::read_flat_ref_file(&ref_path) {
+            Ok(Some(flat_ref)) => {
+                if let Ok(blob_digest) = flat_ref.artifact_digest.parse::<Digest>() {
+                    referenced.insert(cache.flat_blob_path(&blob_digest));
+                } else {
+                    any_unreadable = true;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                any_unreadable = true;
+            }
+        }
+    }
+    Ok((referenced, any_unreadable))
+}
+
+/// Whether `blob_path` is still referenced by any `flat/refs/*.json` on disk (not in `excluded`),
+/// failing closed (`true`) if any surviving flat ref is corrupt or unreadable.
+pub(super) fn flat_blob_is_referenced_on_disk(
+    cache: &GlobalCache,
+    blob_path: &Path,
+    excluded_refs: &[PathBuf],
+) -> MicrosandboxResult<bool> {
+    let excluded: HashSet<&Path> = excluded_refs.iter().map(PathBuf::as_path).collect();
+    let (referenced, any_unreadable) = collect_referenced_flat_blobs(cache, &excluded)?;
+    Ok(any_unreadable || referenced.contains(blob_path))
+}
+
+/// Return claimed flat blob paths that remain unreferenced by all surviving `flat/refs/*.json`.
+fn filter_deletable_flat_blobs(
+    cache: &GlobalCache,
+    approved_files: &[PathBuf],
+    claimed_blobs: &[PathBuf],
+) -> MicrosandboxResult<Vec<PathBuf>> {
+    if claimed_blobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let deleting_refs: HashSet<&Path> = approved_files
+        .iter()
+        .filter(|path| path.parent() == Some(cache.flat_refs_dir()))
+        .map(PathBuf::as_path)
+        .collect();
+    let (referenced, any_unreadable) = collect_referenced_flat_blobs(cache, &deleting_refs)?;
+    if any_unreadable {
+        return Ok(Vec::new());
+    }
+    Ok(claimed_blobs
+        .iter()
+        .filter(|blob| !referenced.contains(*blob))
+        .cloned()
+        .collect())
+}
+
+/// Scan all `manifests/*.json` in an isolated cache directory and return
+/// `(manifest_digests, layer_diff_ids, any_unreadable)`.
+pub(super) fn isolated_cache_manifest_layers_on_disk(
+    cache: &GlobalCache,
+) -> MicrosandboxResult<(HashSet<String>, HashSet<String>, bool)> {
+    let mut manifests = HashSet::new();
+    let mut layers = HashSet::new();
+    let mut any_unreadable = false;
+    for path in list_dir_files_with_ext(cache.manifests_dir(), "json")? {
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<CachedImageMetadata>(&bytes) {
+                Ok(metadata) => {
+                    manifests.insert(metadata.manifest_digest);
+                    for layer in metadata.layers {
+                        layers.insert(layer.diff_id);
+                    }
+                }
+                Err(_) => any_unreadable = true,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok((manifests, layers, any_unreadable))
+}
+
+fn prepare_isolated_batch(
+    root: &Path,
+    cache: &GlobalCache,
+    owners: &IsolatedOwners,
+    scope: &CleanupScope,
+    skipped: HashSet<PathBuf>,
+) -> MicrosandboxResult<(
+    Cleanup,
+    Option<Journal>,
+    u32,
+    HashMap<PathBuf, Option<CachedImageMetadata>>,
+)> {
+    let mut cleanup = Cleanup {
+        skipped,
+        ..Default::default()
+    };
+    let mut report = ImagePruneReport::default();
+    if owners.incomplete_sandbox_pins {
+        return Ok((cleanup, None, 0, HashMap::new()));
+    }
+
+    let kept_metadata_paths: HashSet<PathBuf> = scope
+        .keep_refs
+        .iter()
+        .filter_map(|reference| reference.parse::<Reference>().ok())
+        .map(|reference| cache.image_metadata_path(&reference))
+        .collect();
+
+    let manifest_files = list_dir_files_with_ext(cache.manifests_dir(), "json")?;
+    let mut metadata_map: HashMap<PathBuf, Option<CachedImageMetadata>> = HashMap::new();
+    for path in &manifest_files {
+        let parsed = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<CachedImageMetadata>(&bytes).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        metadata_map.insert(path.clone(), parsed);
+    }
+
+    // Determine retained vs removable manifests/*.json files.
+    let mut retained_manifest_files = HashSet::new();
+    for path in &manifest_files {
+        let parsed = metadata_map.get(path).and_then(Option::as_ref);
+        let is_pinned = scope.dangling_only
+            || kept_metadata_paths.contains(path)
+            || owners.pinned_metadata_paths.contains(path)
+            || parsed.is_some_and(|meta| owners.pinned_digests.contains(&meta.manifest_digest))
+            || parsed.is_none();
+        if is_pinned {
+            retained_manifest_files.insert(path.clone());
+            continue;
+        }
+        if !cleanup.claim(vec![path.clone()], &mut report)? {
+            retained_manifest_files.insert(path.clone());
+        }
+    }
+
+    // Collect retained manifest digests from durable pins + all retained metadata files.
+    let mut retained_digests = owners.pinned_digests.clone();
+    let mut retained_manifest_layers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut any_unreadable_retained_metadata = false;
+    for path in &retained_manifest_files {
+        if let Some(meta) = metadata_map.get(path).and_then(Option::as_ref) {
+            retained_digests.insert(meta.manifest_digest.clone());
+            retained_manifest_layers
+                .entry(meta.manifest_digest.clone())
+                .or_insert_with(|| meta.layers.iter().map(|l| l.diff_id.clone()).collect());
+        } else {
+            any_unreadable_retained_metadata = true;
+        }
+    }
+
+    // Reclaim unretained fsmeta, vmdk, and flat/refs files.
+    for (dir, ext) in [
+        (cache.fsmeta_dir(), "erofs"),
+        (cache.vmdk_dir(), "vmdk"),
+        (cache.flat_refs_dir(), "json"),
+    ] {
+        for path in list_dir_files_with_ext(dir, ext)? {
+            let Some(digest) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(digest_from_path_safe_stem)
+            else {
+                continue;
+            };
+            if retained_digests.contains(&digest.to_string()) {
+                continue;
+            }
+            cleanup.claim(vec![path], &mut report)?;
+        }
+    }
+
+    // Reclaim flat/blobs not referenced by any surviving flat/refs/*.json.
+    let claimed_ref_set: HashSet<&Path> = cleanup
+        .files
+        .iter()
+        .filter(|path| path.parent() == Some(cache.flat_refs_dir()))
+        .map(PathBuf::as_path)
+        .collect();
+    let (live_flat_blobs, flat_blobs_unsafe) =
+        collect_referenced_flat_blobs(cache, &claimed_ref_set)?;
+    if !flat_blobs_unsafe {
+        for blob_path in list_dir_files_with_ext(cache.flat_blobs_dir(), "raw")? {
+            if live_flat_blobs.contains(&blob_path) {
+                continue;
+            }
+            cleanup.claim(vec![blob_path], &mut report)?;
+        }
+    }
+
+    // Reclaim layers/*.erofs only if every retained manifest digest has known layers (fail closed).
+    let all_retained_manifests_known = !any_unreadable_retained_metadata
+        && retained_digests
+            .iter()
+            .all(|digest| retained_manifest_layers.contains_key(digest));
+    if all_retained_manifests_known {
+        let retained_layers: HashSet<&str> = retained_manifest_layers
+            .values()
+            .flat_map(|layers| layers.iter().map(String::as_str))
+            .collect();
+        for layer_path in list_dir_files_with_ext(cache.layers_dir(), "erofs")? {
+            let Some(digest) = layer_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(digest_from_path_safe_stem)
+            else {
+                continue;
+            };
+            if retained_layers.contains(digest.to_string().as_str()) {
+                continue;
+            }
+            cleanup.claim(vec![layer_path], &mut report)?;
+        }
+    }
+
+    let journal = Journal::prepare(root, &cleanup.files)?;
+    Ok((cleanup, journal, report.skipped_in_use, metadata_map))
+}
+
+/// Filter `approved_files` against freshly loaded DB pins while exclusive StorageLeases are held.
+fn filter_isolated_approved_files(
+    cache: &GlobalCache,
+    fresh_owners: &IsolatedOwners,
+    metadata_map: &HashMap<PathBuf, Option<CachedImageMetadata>>,
+    approved_files: &mut Vec<PathBuf>,
+) -> MicrosandboxResult<()> {
+    if fresh_owners.incomplete_sandbox_pins {
+        approved_files.clear();
+        return Ok(());
+    }
+
+    // First drop any manifest metadata, fsmeta, vmdk, or flat ref newly pinned by fresh_owners.
+    let mut newly_retained_digests = fresh_owners.pinned_digests.clone();
+    let mut spared_any_manifest = false;
+    approved_files.retain(|path| {
+        if path.parent() == Some(cache.manifests_dir()) {
+            if fresh_owners.pinned_metadata_paths.contains(path) {
+                if let Some(meta) = metadata_map.get(path).and_then(Option::as_ref) {
+                    newly_retained_digests.insert(meta.manifest_digest.clone());
+                }
+                spared_any_manifest = true;
+                return false;
+            }
+            if let Some(meta) = metadata_map.get(path).and_then(Option::as_ref)
+                && fresh_owners.pinned_digests.contains(&meta.manifest_digest)
+            {
+                spared_any_manifest = true;
+                return false;
+            }
+            return true;
+        }
+        if path.parent() == Some(cache.fsmeta_dir())
+            || path.parent() == Some(cache.vmdk_dir())
+            || path.parent() == Some(cache.flat_refs_dir())
+        {
+            if let Some(digest) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(digest_from_path_safe_stem)
+                && newly_retained_digests.contains(&digest.to_string())
+            {
+                spared_any_manifest = true;
+                return false;
+            }
+        }
+        true
+    });
+
+    // Re-verify flat/blobs against all surviving flat/refs/*.json (not in approved_files).
+    let deleting_refs: HashSet<&Path> = approved_files
+        .iter()
+        .filter(|path| path.parent() == Some(cache.flat_refs_dir()))
+        .map(PathBuf::as_path)
+        .collect();
+    let (live_flat_blobs, flat_blobs_unsafe) =
+        collect_referenced_flat_blobs(cache, &deleting_refs)?;
+    approved_files.retain(|path| {
+        if path.parent() == Some(cache.flat_blobs_dir()) {
+            !flat_blobs_unsafe && !live_flat_blobs.contains(path)
+        } else {
+            true
+        }
+    });
+
+    // If any new sandbox/snapshot appeared, re-verify layers fail-closed.
+    if spared_any_manifest {
+        let mut protected_layers = HashSet::new();
+        let mut unknown_layers = false;
+        for digest in &newly_retained_digests {
+            let found = metadata_map
+                .values()
+                .flatten()
+                .find(|meta| &meta.manifest_digest == digest);
+            if let Some(meta) = found {
+                for layer in &meta.layers {
+                    protected_layers.insert(layer.diff_id.clone());
+                }
+            } else {
+                unknown_layers = true;
+                break;
+            }
+        }
+        approved_files.retain(|path| {
+            if path.parent() != Some(cache.layers_dir()) {
+                return true;
+            }
+            if unknown_layers {
+                return false;
+            }
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(digest_from_path_safe_stem)
+                .is_some_and(|digest| !protected_layers.contains(&digest.to_string()))
+        });
+    }
+
+    Ok(())
+}
 
 fn normalize_reference(reference: &str) -> MicrosandboxResult<String> {
     reference
@@ -1973,11 +2680,341 @@ mod tests {
             &ImagePruneOptions {
                 dangling_only: true,
                 keep_references: vec!["alpine:3.20".into()],
+                ..Default::default()
             },
         )
         .await
         .unwrap_err();
 
         assert!(matches!(error, MicrosandboxError::InvalidConfig(_)));
+    }
+
+    fn write_flat_artifacts(
+        cache: &GlobalCache,
+        manifest_digest: &Digest,
+        artifact_digest: &Digest,
+        payload: &[u8],
+    ) {
+        let blob_path = cache.flat_blob_path(artifact_digest);
+        std::fs::write(&blob_path, payload).unwrap();
+        let flat_ref = microsandbox_image::FlatRootfsRef {
+            schema: 1,
+            manifest_digest: manifest_digest.to_string(),
+            derivation_digest: format!("sha256:{}", "d".repeat(64)),
+            artifact_digest: artifact_digest.to_string(),
+            materializer_abi: 2,
+            uuid: "00000000000000000000000000000000".into(),
+            virtual_size_bytes: payload.len() as u64,
+            inode_count: 1,
+            content_bytes: payload.len() as u64,
+        };
+        cache.write_flat_ref(manifest_digest, &flat_ref).unwrap();
+    }
+
+    #[tokio::test]
+    async fn prune_reclaims_flat_refs_and_unreferenced_blobs_while_keeping_shared_blob() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+
+        let old_exclusive = metadata('a', '1');
+        let old_shared = metadata('b', '2');
+        let live_shared = metadata('c', '3');
+
+        let cache = install(&local, "example.com/app:latest", &old_exclusive).await;
+        install(&local, "example.com/app:latest", &old_shared).await;
+        install(&local, "example.com/app:latest", &live_shared).await;
+
+        let d_a: Digest = old_exclusive.manifest_digest.parse().unwrap();
+        let d_b: Digest = old_shared.manifest_digest.parse().unwrap();
+        let d_c: Digest = live_shared.manifest_digest.parse().unwrap();
+        let blob_exclusive: Digest = format!("sha256:{}", "1".repeat(64)).parse().unwrap();
+        let blob_shared: Digest = format!("sha256:{}", "2".repeat(64)).parse().unwrap();
+
+        write_flat_artifacts(&cache, &d_a, &blob_exclusive, b"exclusive-flat-blob");
+        write_flat_artifacts(&cache, &d_b, &blob_shared, b"shared-flat-blob-bytes");
+        write_flat_artifacts(&cache, &d_c, &blob_shared, b"shared-flat-blob-bytes");
+
+        // Dangling-only removes old_exclusive and old_shared manifests + flat refs,
+        // deletes blob_exclusive, and keeps blob_shared because live_shared still references it.
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                dangling_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.manifests_removed, 2);
+        assert_eq!(report.flat_refs_removed, 2);
+        assert_eq!(report.flat_blobs_removed, 1);
+        assert!(!cache.flat_ref_path(&d_a).exists());
+        assert!(!cache.flat_ref_path(&d_b).exists());
+        assert!(cache.flat_ref_path(&d_c).exists());
+        assert!(!cache.flat_blob_path(&blob_exclusive).exists());
+        assert!(cache.flat_blob_path(&blob_shared).exists());
+
+        // Full prune removes live_shared and now reclaims the shared blob too.
+        let report = Image::prune_local(&local).await.unwrap();
+        assert_eq!(report.image_refs_removed, 1);
+        assert_eq!(report.manifests_removed, 1);
+        assert_eq!(report.flat_refs_removed, 1);
+        assert_eq!(report.flat_blobs_removed, 1);
+        assert!(!cache.flat_ref_path(&d_c).exists());
+        assert!(!cache.flat_blob_path(&blob_shared).exists());
+    }
+
+    #[tokio::test]
+    async fn flat_blob_shared_lease_blocks_reclamation_until_released() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let cache = GlobalCache::new(&local.cache_dir()).unwrap();
+        let orphan_blob: Digest = format!("sha256:{}", "9".repeat(64)).parse().unwrap();
+        let blob_path = cache.flat_blob_path(&orphan_blob);
+        std::fs::write(&blob_path, b"in-flight-flat-blob").unwrap();
+
+        let leases = cache.lease_paths(vec![blob_path.clone()]).unwrap();
+        let report = Image::prune_local(&local).await.unwrap();
+        assert_eq!(report.flat_blobs_removed, 0);
+        assert_eq!(report.skipped_in_use, 1);
+        assert!(blob_path.exists());
+
+        drop(leases);
+        let report = Image::prune_local(&local).await.unwrap();
+        assert_eq!(report.flat_blobs_removed, 1);
+        assert!(!blob_path.exists());
+    }
+
+    #[tokio::test]
+    async fn isolated_cache_dir_prune_reclaims_superseded_org_builds_and_keeps_active_sandbox() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let org_cache_dir = local.cache_dir().join("orgs").join("org-trade");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+
+        let shared_layer = CachedLayerMetadata {
+            digest: format!("sha256:{}", "0".repeat(64)),
+            media_type: None,
+            size_bytes: Some(7),
+            diff_id: format!("sha256:{}", "0".repeat(64)),
+        };
+        let mut old_meta = metadata('a', '1');
+        old_meta.layers.insert(0, shared_layer.clone());
+        let mut active_meta = metadata('b', '2');
+        active_meta.layers.insert(0, shared_layer.clone());
+
+        let old_digest: Digest = old_meta.manifest_digest.parse().unwrap();
+        let active_digest: Digest = active_meta.manifest_digest.parse().unwrap();
+        let old_blob: Digest = format!("sha256:{}", "e".repeat(64)).parse().unwrap();
+        let active_blob: Digest = format!("sha256:{}", "f".repeat(64)).parse().unwrap();
+
+        for meta in [&old_meta, &active_meta] {
+            for path in org_cache.metadata_paths(meta).unwrap() {
+                std::fs::write(path, b"payload").unwrap();
+            }
+        }
+        write_flat_artifacts(&org_cache, &old_digest, &old_blob, b"old-flat-rootfs");
+        write_flat_artifacts(
+            &org_cache,
+            &active_digest,
+            &active_blob,
+            b"active-flat-rootfs",
+        );
+
+        let old_digest_ref: Reference = format!("docker.io/acme/app@{}", old_meta.manifest_digest)
+            .parse()
+            .unwrap();
+        let active_digest_ref: Reference =
+            format!("docker.io/acme/app@{}", active_meta.manifest_digest)
+                .parse()
+                .unwrap();
+        let tag_ref: Reference = "docker.io/acme/app:latest".parse().unwrap();
+        org_cache
+            .write_image_metadata_async(&old_digest_ref, &old_meta)
+            .await
+            .unwrap();
+        org_cache
+            .write_image_metadata_async(&active_digest_ref, &active_meta)
+            .await
+            .unwrap();
+        org_cache
+            .write_image_metadata_async(&tag_ref, &active_meta)
+            .await
+            .unwrap();
+
+        // Pin active_meta via a sandbox row in msb.db pointing at org_cache_dir.
+        let now = chrono::Utc::now().naive_utc();
+        let sandbox_config = serde_json::json!({
+            "name": "trade-sbx",
+            "image": RootfsSource::oci("docker.io/acme/app:latest"),
+            "image_cache_dir": org_cache_dir,
+            "manifest_digest": active_meta.manifest_digest,
+        });
+        crate::db::entity::sandbox::Entity::insert(crate::db::entity::sandbox::ActiveModel {
+            name: Set("trade-sbx".into()),
+            config: Set(sandbox_config.to_string()),
+            status: Set(crate::db::entity::sandbox::SandboxStatus::Running),
+            ephemeral: Set(false),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        })
+        .exec(local.db().await.unwrap().write())
+        .await
+        .unwrap();
+
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                cache_dir: Some(org_cache_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.image_refs_removed, 1);
+        assert_eq!(report.fsmeta_removed, 1);
+        assert_eq!(report.vmdk_removed, 1);
+        assert_eq!(report.flat_refs_removed, 1);
+        assert_eq!(report.flat_blobs_removed, 1);
+        assert_eq!(report.layers_removed, 1);
+        assert!(report.bytes_reclaimed.unwrap_or(0) > 0);
+
+        // Superseded build artifacts are gone.
+        assert!(!org_cache.image_metadata_path(&old_digest_ref).exists());
+        assert!(!org_cache.fsmeta_erofs_path(&old_digest).exists());
+        assert!(!org_cache.vmdk_path(&old_digest).exists());
+        assert!(!org_cache.flat_ref_path(&old_digest).exists());
+        assert!(!org_cache.flat_blob_path(&old_blob).exists());
+        assert!(
+            !org_cache
+                .layer_erofs_path(&format!("sha256:{}", "1".repeat(64)).parse().unwrap())
+                .exists()
+        );
+
+        // Active sandbox's manifest, tag, shared layer, active layer, and flat rootfs survive.
+        assert!(org_cache.image_metadata_path(&active_digest_ref).exists());
+        assert!(org_cache.image_metadata_path(&tag_ref).exists());
+        assert!(org_cache.fsmeta_erofs_path(&active_digest).exists());
+        assert!(org_cache.vmdk_path(&active_digest).exists());
+        assert!(org_cache.flat_ref_path(&active_digest).exists());
+        assert!(org_cache.flat_blob_path(&active_blob).exists());
+        assert!(
+            org_cache
+                .layer_erofs_path(&format!("sha256:{}", "0".repeat(64)).parse().unwrap())
+                .exists()
+        );
+        assert!(
+            org_cache
+                .layer_erofs_path(&format!("sha256:{}", "2".repeat(64)).parse().unwrap())
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_cache_dir_prune_handles_missing_dir_keep_refs_dangling_and_fail_closed_layers()
+     {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+
+        // Missing isolated cache directory returns InvalidConfig.
+        let missing = local.cache_dir().join("orgs").join("does-not-exist");
+        let err = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                cache_dir: Some(missing),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MicrosandboxError::InvalidConfig(_)));
+
+        // Setup isolated cache with two images: kept_meta (kept via keep_references) and
+        // orphaned flat ref/blob + unpinned_meta.
+        let org_cache_dir = local.cache_dir().join("orgs").join("org-edge");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+        let kept_meta = metadata('a', '1');
+        let orphan_digest: Digest = format!("sha256:{}", "c".repeat(64)).parse().unwrap();
+        let orphan_blob: Digest = format!("sha256:{}", "d".repeat(64)).parse().unwrap();
+
+        for path in org_cache.metadata_paths(&kept_meta).unwrap() {
+            std::fs::write(path, b"payload").unwrap();
+        }
+        let kept_ref: Reference = "docker.io/acme/kept:1.0".parse().unwrap();
+        org_cache
+            .write_image_metadata_async(&kept_ref, &kept_meta)
+            .await
+            .unwrap();
+        write_flat_artifacts(&org_cache, &orphan_digest, &orphan_blob, b"orphan-flat");
+
+        // Dangling-only keeps manifests/*.json and still removes orphaned flat ref + blob.
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                dangling_only: true,
+                cache_dir: Some(org_cache_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.image_refs_removed, 0);
+        assert_eq!(report.flat_refs_removed, 1);
+        assert_eq!(report.flat_blobs_removed, 1);
+        assert!(org_cache.image_metadata_path(&kept_ref).exists());
+
+        // keep_references preserves kept_ref on normal prune.
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                keep_references: vec!["docker.io/acme/kept:1.0".into()],
+                cache_dir: Some(org_cache_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.image_refs_removed, 0);
+        assert!(org_cache.image_metadata_path(&kept_ref).exists());
+
+        // Fail-closed: if a live sandbox pins a digest with no readable manifests/*.json,
+        // prune must NOT delete any layers/*.erofs.
+        let missing_meta_digest = format!("sha256:{}", "7".repeat(64));
+        let now = chrono::Utc::now().naive_utc();
+        let sandbox_config = serde_json::json!({
+            "name": "missing-meta-sbx",
+            "image": RootfsSource::oci("docker.io/acme/unknown:latest"),
+            "image_cache_dir": org_cache_dir,
+            "manifest_digest": missing_meta_digest,
+        });
+        crate::db::entity::sandbox::Entity::insert(crate::db::entity::sandbox::ActiveModel {
+            name: Set("missing-meta-sbx".into()),
+            config: Set(sandbox_config.to_string()),
+            status: Set(crate::db::entity::sandbox::SandboxStatus::Running),
+            ephemeral: Set(false),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        })
+        .exec(local.db().await.unwrap().write())
+        .await
+        .unwrap();
+
+        let layer_path =
+            org_cache.layer_erofs_path(&format!("sha256:{}", "1".repeat(64)).parse().unwrap());
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                cache_dir: Some(org_cache_dir),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.layers_removed, 0);
+        assert!(layer_path.exists());
     }
 }

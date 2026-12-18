@@ -71,6 +71,13 @@ pub(crate) fn materialize_flat_rootfs_locked(
     let artifact_digest: Digest = format!("sha256:{}", hex::encode(artifact.sha256))
         .parse()
         .map_err(|_| ImageError::ManifestParse("invalid flat artifact digest".to_string()))?;
+    // Retain shared leases on both the content blob and manifest ref before
+    // publishing so concurrent image cleanup cannot reclaim the blob between
+    // blob publication, ref publication, and durable catalog admission.
+    let _flat_leases = cache.lease_paths(vec![
+        cache.flat_blob_path(&artifact_digest),
+        cache.flat_ref_path(manifest_digest),
+    ])?;
     cache.publish_flat_blob(&candidate, &artifact_digest, artifact.virtual_size_bytes)?;
 
     let reference = FlatRootfsRef {
