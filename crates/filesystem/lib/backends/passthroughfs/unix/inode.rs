@@ -156,15 +156,18 @@ pub(crate) fn store_unlinked_fd(data: &InodeData, fd: i32) {
     let _ = retained.replace(new_file);
 }
 
-/// Retain a deleted directory's descriptor and unindex its host identity so a
-/// newly created directory that reuses the same `(ino, dev, mnt_id)` (for
-/// example on NFS) does not collide with the detached entry.
+/// Clear all recorded aliases (including any stale host-renamed names), retain
+/// a deleted directory's descriptor, and unindex its host identity so a newly
+/// created directory that reuses the same `(ino, dev, mnt_id)` (for example on
+/// NFS) does not collide with the detached entry.
 #[cfg(target_os = "linux")]
 pub(crate) fn detach_directory_inode_locked(
     inodes: &mut MultikeyBTreeMap<u64, InodeAltKey, Arc<InodeData>>,
-    data: &InodeData,
+    data: &Arc<InodeData>,
     fd: i32,
 ) {
+    data.aliases.write().unwrap().clear();
+    set_anchor_locked(inodes, data, None);
     store_unlinked_fd(data, fd);
     inodes.detach_alt(&data.inode);
 }

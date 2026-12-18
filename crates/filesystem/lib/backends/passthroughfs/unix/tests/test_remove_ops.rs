@@ -226,72 +226,70 @@ fn test_rename_exchange_same_inode_keeps_aliases() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn test_rmdir_releases_host_identity_before_forget() {
+fn assert_detached_directory(sb: &TestSandbox, inode: u64, forget_count: u64) {
+    use std::sync::atomic::Ordering;
+
     use crate::backends::shared::inode_table::InodeAltKey;
-
-    let sb = TestSandbox::new();
-    let dir = sb.fuse_mkdir_root("old").unwrap();
-    let _handle = sb.fuse_opendir(dir.inode).unwrap();
-
-    let key = {
-        let inodes = sb.fs.inodes.read().unwrap();
-        let data = inodes.get(&dir.inode).unwrap();
-        InodeAltKey::new(data.ino, data.dev, data.mnt_id)
-    };
-
-    sb.fs.rmdir(sb.ctx(), ROOT_INODE, c"old").unwrap();
 
     {
         let inodes = sb.fs.inodes.read().unwrap();
-        let data = inodes.get(&dir.inode).unwrap();
-        assert!(data.retained_fd.lock().unwrap().is_some());
+        let data = inodes.get(&inode).unwrap();
+        assert!(data.aliases.read().unwrap().is_empty());
+        assert_eq!(data.anchor_parent.load(Ordering::Acquire), 0);
+        let key = InodeAltKey::new(data.ino, data.dev, data.mnt_id);
         assert!(inodes.get_alt(&key).is_none());
     }
 
-    // The detached directory remains accessible by its FUSE inode until FORGET.
-    assert!(sb.fs.getattr(sb.ctx(), dir.inode, None).is_ok());
+    sb.fs.getattr(sb.ctx(), inode, None).unwrap();
+    sb.fs.forget(sb.ctx(), inode, forget_count);
+    assert!(sb.fs.inodes.read().unwrap().get(&inode).is_none());
+}
 
-    sb.fs.forget(sb.ctx(), dir.inode, 1);
-    assert!(sb.fs.inodes.read().unwrap().get(&dir.inode).is_none());
+#[cfg(target_os = "linux")]
+#[test]
+fn test_rmdir_releases_host_identity_before_forget() {
+    let sb = TestSandbox::new();
+    let dir = sb.fuse_mkdir_root("old").unwrap();
+
+    sb.fs.rmdir(sb.ctx(), ROOT_INODE, c"old").unwrap();
+
+    assert_detached_directory(&sb, dir.inode, 1);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn test_rename_overwrite_dir_releases_host_identity_before_forget() {
-    use crate::backends::shared::inode_table::InodeAltKey;
-
     let sb = TestSandbox::new();
     let src = sb.fuse_mkdir_root("src").unwrap();
     let dst = sb.fuse_mkdir_root("dst").unwrap();
-
-    let (src_key, dst_key) = {
-        let inodes = sb.fs.inodes.read().unwrap();
-        let src_data = inodes.get(&src.inode).unwrap();
-        let dst_data = inodes.get(&dst.inode).unwrap();
-        (
-            InodeAltKey::new(src_data.ino, src_data.dev, src_data.mnt_id),
-            InodeAltKey::new(dst_data.ino, dst_data.dev, dst_data.mnt_id),
-        )
-    };
 
     sb.fs
         .rename(sb.ctx(), ROOT_INODE, c"src", ROOT_INODE, c"dst", 0)
         .unwrap();
 
-    {
-        let inodes = sb.fs.inodes.read().unwrap();
-        let dst_data = inodes.get(&dst.inode).unwrap();
-        assert!(dst_data.retained_fd.lock().unwrap().is_some());
-        assert!(inodes.get_alt(&dst_key).is_none());
-        assert_eq!(inodes.get_alt(&src_key).unwrap().inode, src.inode);
-    }
-
+    assert_detached_directory(&sb, dst.inode, 1);
     assert_eq!(sb.lookup_root("dst").unwrap().inode, src.inode);
-    assert!(sb.fs.getattr(sb.ctx(), dst.inode, None).is_ok());
+}
 
-    sb.fs.forget(sb.ctx(), dst.inode, 1);
-    let inodes = sb.fs.inodes.read().unwrap();
-    assert!(inodes.get(&dst.inode).is_none());
-    assert_eq!(inodes.get_alt(&src_key).unwrap().inode, src.inode);
+#[cfg(target_os = "linux")]
+#[test]
+fn test_host_renamed_dir_removal_clears_stale_aliases() {
+    let sb = TestSandbox::new();
+    let removed = sb.fuse_mkdir_root("old_a").unwrap();
+    std::fs::rename(sb.root.join("old_a"), sb.root.join("old_b")).unwrap();
+    assert_eq!(sb.lookup_root("old_b").unwrap().inode, removed.inode);
+
+    sb.fs.rmdir(sb.ctx(), ROOT_INODE, c"old_b").unwrap();
+    assert_detached_directory(&sb, removed.inode, 2);
+
+    let src = sb.fuse_mkdir_root("src").unwrap();
+    let target = sb.fuse_mkdir_root("dst_a").unwrap();
+    std::fs::rename(sb.root.join("dst_a"), sb.root.join("dst_b")).unwrap();
+    assert_eq!(sb.lookup_root("dst_b").unwrap().inode, target.inode);
+
+    sb.fs
+        .rename(sb.ctx(), ROOT_INODE, c"src", ROOT_INODE, c"dst_b", 0)
+        .unwrap();
+    assert_detached_directory(&sb, target.inode, 2);
+    assert_eq!(sb.lookup_root("dst_b").unwrap().inode, src.inode);
 }

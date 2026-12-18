@@ -205,16 +205,10 @@ pub(crate) fn do_rmdir(
 
     #[cfg(target_os = "linux")]
     if let Some(fd) = pre_rmdir_fd {
-        let alias = NamespaceAlias::new(parent, name.to_bytes());
         if let Some(alt_key) = pre_rmdir_key {
             let mut inodes = fs.inodes.write().unwrap();
             if let Some(data) = inodes.get_alt(&alt_key).cloned() {
-                let detached = inode::remove_alias_locked(&mut inodes, &data, &alias);
-                if detached {
-                    inode::detach_directory_inode_locked(&mut inodes, &data, fd);
-                } else {
-                    unsafe { libc::close(fd) };
-                }
+                inode::detach_directory_inode_locked(&mut inodes, &data, fd);
             } else {
                 unsafe { libc::close(fd) };
             }
@@ -347,15 +341,16 @@ pub(crate) fn do_rename(
                 let source_inode = source_data.as_ref().map(|data| data.inode);
                 if let Some(target) = inodes.get_alt(&target_key).cloned() {
                     if Some(target.inode) != source_inode {
-                        let detached = inode::remove_alias_locked(&mut inodes, &target, &new_alias);
-                        if detached {
-                            if target_is_dir {
-                                inode::detach_directory_inode_locked(&mut inodes, &target, fd);
-                            } else {
-                                inode::store_unlinked_fd(&target, fd);
-                            }
+                        if target_is_dir {
+                            inode::detach_directory_inode_locked(&mut inodes, &target, fd);
                         } else {
-                            unsafe { libc::close(fd) };
+                            let detached =
+                                inode::remove_alias_locked(&mut inodes, &target, &new_alias);
+                            if detached {
+                                inode::store_unlinked_fd(&target, fd);
+                            } else {
+                                unsafe { libc::close(fd) };
+                            }
                         }
                     } else {
                         unsafe { libc::close(fd) };
