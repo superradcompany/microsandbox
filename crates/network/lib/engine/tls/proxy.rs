@@ -268,6 +268,7 @@ impl TlsProxy {
                 proxy_connect,
                 upstream_stream,
                 outbound_proxy,
+                dns_forwarder,
             )
             .await
         }
@@ -481,16 +482,25 @@ pub(crate) async fn intercept_relay(
     proxy_connect: Arc<ProxyConnectState>,
     upstream_stream: Option<TcpStream>,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
+    dns_forwarder: DnsForwarderHandle,
 ) -> io::Result<()> {
     // Per-connection snapshot: live secret updates apply to later connections.
     let secrets = tls_state.secrets.load();
-    let mut secrets_handler = if via_connect {
-        SecretsHandler::new_tls_intercepted_via_connect(&secrets, sni_name)
-    } else {
-        SecretsHandler::new_tls_intercepted(&secrets, sni_name, guest_dst.ip(), &shared)
-    }
-    .with_guest_dst(guest_dst)
-    .with_require_http(require_http);
+    let select_secrets = async {
+        let handler = if via_connect {
+            SecretsHandler::new_tls_intercepted_via_connect(&secrets, sni_name)
+        } else {
+            SecretsHandler::new_tls_intercepted_with_dns(
+                &secrets,
+                sni_name,
+                guest_dst.ip(),
+                &shared,
+                &dns_forwarder,
+            )
+            .await
+        };
+        Ok::<_, io::Error>(handler)
+    };
 
     // Get or generate per-domain certificate (includes cached ServerConfig).
     let domain_cert = tls_state
@@ -504,17 +514,22 @@ pub(crate) async fn intercept_relay(
     // Reusable buffer for TLS output — avoids per-flush heap allocation.
     let mut tls_buf = Vec::with_capacity(RELAY_BUF_SIZE + 256);
 
-    // Feed the buffered ClientHello and complete the guest-facing handshake
-    // (bounded, to prevent resource exhaustion).
-    complete_guest_handshake(
-        &mut guest_tls,
-        initial_buf,
-        &mut from_smoltcp,
-        &to_smoltcp,
-        &shared,
-        &mut tls_buf,
-    )
-    .await?;
+    // Handshake EOF cancels DNS; completed TLS half-closes keep their response path.
+    let ((), handler) = tokio::select! {
+        result = async {
+            tokio::try_join!(
+                complete_guest_handshake(
+                    &mut guest_tls, initial_buf, &mut from_smoltcp, &to_smoltcp,
+                    &shared, &mut tls_buf,
+                ),
+                select_secrets,
+            )
+        } => result?,
+        _ = to_smoltcp.closed() => return Ok(()),
+    };
+    let mut secrets_handler = handler
+        .with_guest_dst(guest_dst)
+        .with_require_http(require_http);
 
     // Connect to real server with TLS.
     let server_stream = match upstream_stream {
@@ -776,15 +791,22 @@ async fn flush_to_guest(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use hickory_net::proto::op::{Message, ResponseCode};
+    use hickory_net::proto::rr::{RData, Record, rdata::A};
+    use hickory_net::proto::serialize::binary::{BinDecodable, BinEncodable};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
+    use crate::engine::dns::forwarder::DnsForwarder;
+    use crate::netstack::poll::GatewayIps;
+    use crate::netstack::shared::ResolvedHostnameFamily;
     use crate::secrets::config::{HostPattern, SecretEntry, SecretSubstitution};
     use crate::secrets::{config::SecretsConfig, handle::SecretsHandle};
     use microsandbox_types::TlsConfig;
@@ -998,6 +1020,282 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn secret_identity_revalidates_expired_dns_before_tls_substitution() {
+        for outcome in [
+            "same",
+            "changed",
+            "private",
+            "nxdomain",
+            "cached",
+            "wrong-host",
+        ] {
+            let check = async {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let address = if outcome == "private" {
+                    Ipv4Addr::new(10, 0, 0, 7)
+                } else {
+                    Ipv4Addr::new(93, 184, 216, 34)
+                };
+                let answer = if outcome == "changed" {
+                    Ipv4Addr::new(93, 184, 216, 35)
+                } else {
+                    address
+                };
+                let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let dns_address = dns.local_addr().unwrap();
+                let queries = Arc::new(AtomicUsize::new(0));
+                let seen = queries.clone();
+                let dns_server = tokio::spawn(async move {
+                    let mut buffer = [0; 4096];
+                    loop {
+                        let (len, peer) = dns.recv_from(&mut buffer).await.unwrap();
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let query = Message::from_bytes(&buffer[..len]).unwrap();
+                        let mut response =
+                            Message::response(query.metadata.id, query.metadata.op_code);
+                        response.metadata.recursion_available = true;
+                        response.add_query(query.queries[0].clone());
+                        if outcome == "nxdomain" {
+                            response.metadata.response_code = ResponseCode::NXDomain;
+                        } else {
+                            response.add_answer(Record::from_rdata(
+                                query.queries[0].name().clone(),
+                                60,
+                                RData::A(A::from(answer)),
+                            ));
+                        }
+                        dns.send_to(&response.to_bytes().unwrap(), peer)
+                            .await
+                            .unwrap();
+                    }
+                });
+                let shared = Arc::new(SharedState::new(8));
+                shared.cache_resolved_hostname(
+                    "example.com",
+                    ResolvedHostnameFamily::Ipv4,
+                    [address.into()],
+                    if outcome == "cached" {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_millis(1)
+                    },
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                shared.cleanup_resolved_hostnames();
+                assert_eq!(
+                    shared.any_resolved_hostname(address.into(), |_| true),
+                    outcome == "cached"
+                );
+                let terminated = Arc::new(AtomicBool::new(false));
+                let signal = terminated.clone();
+                shared.set_termination_hook(Arc::new(move || signal.store(true, Ordering::SeqCst)));
+                let forwarder = DnsForwarder::for_proxy_test(
+                    shared.clone(),
+                    GatewayIps {
+                        ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
+                        ipv6: None,
+                    },
+                    Some(dns_address),
+                )
+                .await;
+                let (_dns_sender, handle) = tokio::sync::watch::channel(Some(forwarder));
+                let mut secrets = host_bound_secret_config();
+                secrets.violation_action = SecretViolationAction::BlockAndTerminate;
+                if outcome == "wrong-host" {
+                    secrets.secrets[0].allowed_hosts =
+                        vec![HostPattern::Exact("other.example".into())];
+                }
+                let state = test_tls_state(secrets);
+                let mut client = guest_client(&state);
+                let (upstream, received, server) = spawn_upstream_request_sink().await;
+                let (from_tx, from_rx) = mpsc::channel(8);
+                let (to_tx, mut to_rx) = mpsc::channel(8);
+                let proxy = TlsProxy::new(
+                    None,
+                    SocketAddr::new(address.into(), 443),
+                    UpstreamTcpTarget::direct(upstream),
+                    from_rx,
+                    to_tx,
+                    shared,
+                    state,
+                    Arc::new(NetworkPolicy::allow_all()),
+                    true,
+                    Arc::new(ProxyConnectState::new()),
+                    None,
+                    handle,
+                );
+                let relay = tokio::spawn(proxy.try_run());
+                send_client_tls_output(&mut client, &from_tx).await;
+                complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+                client.writer().write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n").unwrap();
+                send_client_tls_output(&mut client, &from_tx).await;
+                let request = received.await.unwrap();
+                drop(from_tx);
+                while to_rx.recv().await.is_some() {}
+                let _ = relay.await.unwrap();
+                server.await.unwrap().unwrap();
+                dns_server.abort();
+                let allowed = matches!(outcome, "same" | "cached");
+                let expected: &[u8] = if allowed {
+                    b"GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer real-secret-value\r\n\r\n"
+                } else {
+                    b""
+                };
+                assert_eq!(request, expected, "{outcome}");
+                assert_eq!(terminated.load(Ordering::SeqCst), !allowed, "{outcome}");
+                assert_eq!(
+                    queries.load(Ordering::SeqCst),
+                    usize::from(!matches!(outcome, "cached" | "wrong-host")),
+                    "{outcome}"
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(5), check)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_identity_dns_wait_ends_when_guest_disconnects() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for input_eof in [false, true] {
+            let state = test_tls_state(host_bound_secret_config());
+            let mut client = guest_client(&state);
+            let mut hello = Vec::new();
+            client.write_tls(&mut hello).unwrap();
+            let (from_tx, from_rx) = mpsc::channel(4);
+            let (to_tx, to_rx) = mpsc::channel(4);
+            let (_dns_sender, forwarder) = tokio::sync::watch::channel(None);
+            let relay = intercept_relay(
+                "93.184.216.34:443".parse().unwrap(),
+                UpstreamTcpTarget::direct("127.0.0.1:9".parse().unwrap()),
+                "example.com",
+                false,
+                false,
+                hello,
+                from_rx,
+                to_tx,
+                Arc::new(SharedState::new(4)),
+                state,
+                Arc::new(ProxyConnectState::new()),
+                None,
+                None,
+                forwarder,
+            );
+            tokio::pin!(relay);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), relay.as_mut())
+                    .await
+                    .is_err()
+            );
+            if input_eof {
+                drop(from_tx);
+            } else {
+                drop(to_rx);
+            }
+            let result = tokio::time::timeout(Duration::from_secs(1), relay)
+                .await
+                .expect("guest closure left DNS pending");
+            if input_eof {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_identity_dns_wait_preserves_queued_request_and_half_close_response() {
+        const REQUEST: &[u8] = b"POST / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer real-secret-value\r\nContent-Length: 5\r\n\r\nhello";
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let check = async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let stream = accept_with_deadline(listener).await.unwrap();
+                let mut stream = TlsAcceptor::from(upstream_server_config())
+                    .accept(stream)
+                    .await
+                    .unwrap();
+                let mut request = vec![0; REQUEST.len()];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, REQUEST);
+                stream.write_all(RESPONSE).await.unwrap();
+                stream.flush().await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            let shared = Arc::new(SharedState::new(8));
+            let state = test_tls_state(host_bound_secret_config());
+            let mut client = guest_client(&state);
+            let (from_tx, from_rx) = mpsc::channel(8);
+            let (to_tx, mut to_rx) = mpsc::channel(8);
+            let (dns_sender, handle) = tokio::sync::watch::channel(None);
+            let proxy = TlsProxy::new(
+                None,
+                "93.184.216.34:443".parse().unwrap(),
+                UpstreamTcpTarget::direct(upstream),
+                from_rx,
+                to_tx,
+                shared.clone(),
+                state,
+                Arc::new(NetworkPolicy::allow_all()),
+                true,
+                Arc::new(ProxyConnectState::new()),
+                None,
+                handle,
+            );
+            let relay = tokio::spawn(proxy.try_run());
+            send_client_tls_output(&mut client, &from_tx).await;
+            complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+            client.writer().write_all(b"POST / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer $MSB_KEY\r\nContent-Length: 5\r\n\r\n").unwrap();
+            send_client_tls_output(&mut client, &from_tx).await;
+            client.writer().write_all(b"hello").unwrap();
+            send_client_tls_output(&mut client, &from_tx).await;
+            drop(from_tx);
+            assert!(
+                !relay.is_finished(),
+                "completed handshake discarded the queued request"
+            );
+
+            shared.cache_resolved_hostname(
+                "example.com",
+                ResolvedHostnameFamily::Ipv4,
+                ["93.184.216.34".parse().unwrap()],
+                Duration::from_secs(60),
+            );
+            let forwarder = DnsForwarder::for_proxy_test(
+                shared,
+                GatewayIps {
+                    ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
+                    ipv6: None,
+                },
+                None,
+            )
+            .await;
+            dns_sender.send(Some(forwarder)).unwrap();
+            let mut response = Vec::new();
+            while let Some(bytes) = to_rx.recv().await {
+                client.read_tls(&mut bytes.as_ref()).unwrap();
+                client.process_new_packets().unwrap();
+                let mut buffer = [0; 1024];
+                while let Ok(n) = client.reader().read(&mut buffer) {
+                    if n == 0 {
+                        break;
+                    }
+                    response.extend_from_slice(&buffer[..n]);
+                }
+            }
+            assert_eq!(response, RESPONSE);
+            relay.await.unwrap().unwrap();
+            server.await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1701,6 +1999,7 @@ mod tests {
                     Arc::new(ProxyConnectState::new()),
                     None,
                     None,
+                    tokio::sync::watch::channel(None).1,
                 ));
                 if streamed {
                     complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
@@ -1817,6 +2116,7 @@ mod tests {
             Arc::new(ProxyConnectState::new()),
             None,
             None,
+            tokio::sync::watch::channel(None).1,
         ));
 
         complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
