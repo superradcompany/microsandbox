@@ -3747,6 +3747,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exact_secret_host_pattern_with_trailing_dot_substitutes() {
+        let policy = NetworkPolicy::default()
+            .allow_domain("example.com.")
+            .unwrap();
+        let name = "example.com".parse().unwrap();
+        assert!(
+            policy
+                .evaluate_dns_query(&name, Protocol::Tcp, 443)
+                .is_allow()
+        );
+
+        let secret = make_secret("$KEY", "synthetic-secret", "example.com.");
+        let config = make_config(vec![secret]);
+        let mut handler = SecretsHandler::new(&config, "example.com", true);
+        let output = handler
+            .substitute(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Key: $KEY\r\n\r\n")
+            .unwrap();
+
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Key: synthetic-secret\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn wildcard_secret_host_pattern_with_trailing_dot_substitutes() {
+        let policy = NetworkPolicy::default()
+            .allow_domain_suffix("example.com.")
+            .unwrap();
+        let name = "api.example.com".parse().unwrap();
+        assert!(
+            policy
+                .evaluate_dns_query(&name, Protocol::Tcp, 443)
+                .is_allow()
+        );
+
+        let mut secret = make_secret("$KEY", "synthetic-secret", "unused.example");
+        secret.allowed_hosts = vec![HostPattern::parse("*.example.com.")];
+        let config = make_config(vec![secret]);
+        let mut handler = SecretsHandler::new(&config, "api.example.com", true);
+        let output = handler
+            .substitute(b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Key: $KEY\r\n\r\n")
+            .unwrap();
+
+        assert_eq!(
+            output.as_ref(),
+            b"GET / HTTP/1.1\r\nHost: api.example.com\r\nX-Key: synthetic-secret\r\n\r\n"
+        );
+    }
+
     fn make_passthrough_secret(placeholder: &str, value: &str, host: &str) -> SecretEntry {
         let mut secret = make_secret(placeholder, value, host);
         secret.passthrough_hosts = vec![HostPattern::Exact(host.into())];

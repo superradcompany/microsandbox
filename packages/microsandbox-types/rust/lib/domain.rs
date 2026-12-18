@@ -2818,12 +2818,16 @@ impl HostPattern {
 
     /// Check if a hostname matches this pattern.
     ///
+    /// Ignores trailing dots in both the pattern and hostname, matching egress rules.
     /// Uses ASCII case-insensitive comparison to avoid `to_lowercase()`
     /// allocations (DNS hostnames are ASCII per RFC 4343).
     pub fn matches(&self, hostname: &str) -> bool {
+        let hostname = hostname.trim_end_matches('.');
+
         match self {
-            HostPattern::Exact(h) => hostname.eq_ignore_ascii_case(h),
+            HostPattern::Exact(h) => hostname.eq_ignore_ascii_case(h.trim_end_matches('.')),
             HostPattern::Wildcard(pattern) => {
+                let pattern = pattern.trim_end_matches('.');
                 if let Some(suffix) = pattern.strip_prefix("*.") {
                     hostname.eq_ignore_ascii_case(suffix)
                         || (hostname.len() > suffix.len() + 1
@@ -3482,6 +3486,48 @@ mod tests {
             mounts.iter().map(VolumeMount::guest).collect::<Vec<_>>(),
             vec!["/workspace", "/alpha/z", "/workspace/persist/logs"]
         );
+    }
+
+    #[test]
+    fn exact_host_pattern_matches_trailing_dot() {
+        for raw in ["Example.COM", "Example.COM."] {
+            let parsed = HostPattern::parse(raw);
+            let decoded: HostPattern =
+                serde_json::from_value(serde_json::json!({"exact": raw})).unwrap();
+
+            for pattern in [parsed, decoded] {
+                assert_eq!(
+                    serde_json::to_value(&pattern).unwrap(),
+                    serde_json::json!({"exact": raw})
+                );
+                for host in ["example.com", "EXAMPLE.COM."] {
+                    assert!(pattern.matches(host), "{pattern:?} should match {host}");
+                }
+                assert!(!pattern.matches("other.example.com"));
+                assert!(!pattern.matches("evilexample.com"));
+            }
+        }
+    }
+
+    #[test]
+    fn wildcard_host_pattern_matches_trailing_dot() {
+        for raw in ["*.Example.COM", "*.Example.COM."] {
+            let parsed = HostPattern::parse(raw);
+            let decoded: HostPattern =
+                serde_json::from_value(serde_json::json!({"wildcard": raw})).unwrap();
+
+            for pattern in [parsed, decoded] {
+                assert_eq!(
+                    serde_json::to_value(&pattern).unwrap(),
+                    serde_json::json!({"wildcard": raw})
+                );
+                for host in ["example.com", "api.example.com", "API.EXAMPLE.COM."] {
+                    assert!(pattern.matches(host), "{pattern:?} should match {host}");
+                }
+                assert!(!pattern.matches("evilexample.com"));
+                assert!(!pattern.matches("example.com.evil"));
+            }
+        }
     }
 
     #[test]
