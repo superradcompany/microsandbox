@@ -177,7 +177,7 @@ impl TlsProxy {
         let sni_name = strip_fqdn_dot(&sni_name).to_ascii_lowercase();
 
         if let Some(expected) = expected_sni.as_deref()
-            && !sni_name.eq_ignore_ascii_case(strip_fqdn_dot(expected))
+            && !sni_name.eq_ignore_ascii_case(expected)
         {
             tracing::debug!(
                 sni = %sni_name,

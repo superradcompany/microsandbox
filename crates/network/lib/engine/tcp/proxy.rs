@@ -1676,6 +1676,19 @@ mod tests {
     }
 
     #[test]
+    fn connect_target_keeps_extra_trailing_dots_so_sni_cannot_match_the_plain_host() {
+        let target = parse_connect_target("example.com..:443").unwrap();
+        let expected = target.expected_sni.as_deref().unwrap();
+
+        // The TLS proxy compares the ClientHello SNI with this value directly.
+        assert_eq!(expected, "example.com.");
+        assert!(!"example.com".eq_ignore_ascii_case(expected));
+
+        let target = parse_connect_target("example.com.:443").unwrap();
+        assert_eq!(target.expected_sni.as_deref(), Some("example.com"));
+    }
+
+    #[test]
     fn parse_connect_target_requires_authority_port() {
         assert!(parse_connect_target("example.com").is_err());
         assert!(parse_connect_target("2001:db8::1:443").is_err());
