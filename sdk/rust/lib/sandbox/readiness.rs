@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::{
     Sandbox, SandboxRecord, SandboxStatus,
+    handle::get_lifecycle_handle,
     state::{RuntimeSession, SandboxBinding},
 };
 use crate::{MicrosandboxError, MicrosandboxResult};
@@ -189,7 +190,7 @@ impl Sandbox {
 
     async fn prepare_runtime_locked(&self) -> MicrosandboxResult<Arc<RuntimeSession>> {
         loop {
-            let record = self.refresh_handle().await?;
+            let record = get_lifecycle_handle(&self.backend, &self.name, &self.identity).await?;
             match record.status_snapshot() {
                 SandboxStatus::Running => {
                     if let Some(session) = self.binding.current()
@@ -242,7 +243,7 @@ impl Sandbox {
     #[cfg(feature = "local")]
     pub(crate) async fn connect_running(&self) -> MicrosandboxResult<Arc<RuntimeSession>> {
         let _preparing = self.binding.preparation.lock().await;
-        let record = self.refresh_handle().await?;
+        let record = get_lifecycle_handle(&self.backend, &self.name, &self.identity).await?;
         if !matches!(
             record.status_snapshot(),
             SandboxStatus::Running | SandboxStatus::Draining

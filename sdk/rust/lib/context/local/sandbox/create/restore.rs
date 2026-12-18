@@ -770,7 +770,7 @@ esac
 
         assert_eq!(
             rows.iter()
-                .map(|(row, _)| row.name.as_str())
+                .map(|row| row.model.name.as_str())
                 .collect::<Vec<_>>(),
             ["replaceable"]
         );

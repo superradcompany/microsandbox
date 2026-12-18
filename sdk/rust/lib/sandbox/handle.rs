@@ -435,6 +435,10 @@ impl SandboxRecord {
         Ok(current)
     }
 
+    async fn refresh_for_lifecycle(&self) -> MicrosandboxResult<SandboxRecord> {
+        get_lifecycle_handle(&self.backend, &self.name, &self.identity()).await
+    }
+
     fn ensure_same_identity(&self, current: &SandboxRecord) -> MicrosandboxResult<()> {
         ensure_identity(&self.name, &self.identity(), current)
     }
@@ -584,7 +588,7 @@ impl SandboxRecord {
         detached: bool,
     ) -> MicrosandboxResult<Sandbox> {
         loop {
-            let current = self.refresh().await?;
+            let current = self.refresh_for_lifecycle().await?;
             match connect_or_start_action(current.status_snapshot()) {
                 ConnectOrStartAction::Connect => {
                     return current.connect_with_timeout(DEFAULT_CONNECT_TIMEOUT).await;
@@ -643,7 +647,7 @@ impl SandboxRecord {
             // reconnecting cannot follow a reused name and needs no lookup.
             SandboxRecordInner::Cloud(_) => self.connect_current_with_timeout(timeout).await,
             SandboxRecordInner::Local(_) => {
-                let current = self.refresh().await?;
+                let current = self.refresh_for_lifecycle().await?;
                 current.connect_current_with_timeout(timeout).await
             }
         }
@@ -688,7 +692,7 @@ impl SandboxRecord {
                 // The local transport is name-addressed. Recheck after the
                 // handshake so concurrent name reuse cannot silently rebind
                 // this receiver to the replacement.
-                let current = self.refresh().await?;
+                let current = self.refresh_for_lifecycle().await?;
                 let after = crate::LocalContext::load_latest_run(
                     local_backend.db().await?.read(),
                     local.db_id,
@@ -908,7 +912,7 @@ impl SandboxRecord {
         status: SandboxStatus,
     ) -> MicrosandboxResult<SandboxRecord> {
         loop {
-            let current = self.refresh().await?;
+            let current = self.refresh_for_lifecycle().await?;
             if current.status_snapshot() == status {
                 return Ok(current);
             }
@@ -957,7 +961,7 @@ impl SandboxRecord {
     /// Wait until this sandbox is observed in a terminal non-running state.
     pub async fn wait_until_stopped(&self) -> MicrosandboxResult<SandboxStopResult> {
         loop {
-            let current = match self.refresh().await {
+            let current = match self.refresh_for_lifecycle().await {
                 Ok(current) => current,
                 Err(error)
                     if self.is_local_ephemeral()
@@ -992,7 +996,7 @@ impl SandboxRecord {
         match &self.inner {
             #[cfg(feature = "local")]
             SandboxRecordInner::Local(_) => {
-                let refreshed = self.refresh().await?;
+                let refreshed = self.refresh_for_lifecycle().await?;
                 let local = refreshed
                     .local_state()
                     .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxDestroy))?;
@@ -1067,6 +1071,19 @@ pub(crate) async fn get_identified_handle(
     Ok(current)
 }
 
+pub(super) async fn get_lifecycle_handle(
+    backend: &Arc<dyn Context>,
+    name: &str,
+    identity: &SandboxIdentity,
+) -> MicrosandboxResult<SandboxRecord> {
+    #[cfg(all(windows, feature = "local"))]
+    if let (Some(local), SandboxIdentity::Local(id)) = (backend.as_local(), identity) {
+        return local.get_for_lifecycle(backend.clone(), name, *id).await;
+    }
+
+    get_identified_handle(backend, name, identity).await
+}
+
 pub(crate) async fn restart_by_stop_and_start(
     backend: Arc<dyn Context>,
     name: &str,
@@ -1074,7 +1091,7 @@ pub(crate) async fn restart_by_stop_and_start(
     options: RestartOptions,
 ) -> MicrosandboxResult<Sandbox> {
     let current = loop {
-        let current = get_identified_handle(&backend, name, &identity).await?;
+        let current = get_lifecycle_handle(&backend, name, &identity).await?;
         match restart_action(current.status_snapshot()) {
             RestartAction::Start => break current,
             RestartAction::Wait => {
