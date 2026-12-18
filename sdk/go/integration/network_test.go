@@ -4,6 +4,9 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
+	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -420,4 +423,212 @@ func TestNetworkMaxTCPConnectionsCreates(t *testing.T) {
 		_ = sb.Stop(stopCtx)
 		_ = sb.Close()
 	})
+}
+
+type inspectedInterface struct {
+	MAC         []uint8 `json:"mac"`
+	MTU         *uint16 `json:"mtu"`
+	IPv4Address *string `json:"ipv4_address"`
+	IPv6Address *string `json:"ipv6_address"`
+	IPv4Pool    *string `json:"ipv4_pool"`
+	IPv6Pool    *string `json:"ipv6_pool"`
+}
+
+func inspectPersistedInterface(t *testing.T, ctx context.Context, sb *microsandbox.Sandbox) inspectedInterface {
+	t.Helper()
+	cfg, err := sb.Config(ctx)
+	if err != nil {
+		t.Fatalf("Config: %v", err)
+	}
+	raw, err := json.Marshal(cfg.Spec.Network)
+	if err != nil {
+		t.Fatalf("marshal network: %v", err)
+	}
+	var persisted struct {
+		Interface inspectedInterface `json:"interface"`
+	}
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatalf("decode network: %v", err)
+	}
+	return persisted.Interface
+}
+
+func hostHasIPv6Route() bool {
+	conn, err := net.Dial("udp6", "[2001:db8::1]:443")
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func guestAddressExpectations(t *testing.T, ipv4Prefix, ipv6Prefix string) []string {
+	t.Helper()
+	wants := []string{ipv4Prefix}
+	if hostHasIPv6Route() {
+		return append(wants, ipv6Prefix)
+	}
+	t.Log("host has no IPv6 route; skipping guest IPv6 address assertion")
+	return wants
+}
+
+func TestNetworkInterfaceOverridesApplyToGuest(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-iface-" + t.Name()
+	mac, mtu := "02:4d:53:42:00:01", uint16(9000)
+	ipv4, ipv6 := "10.88.0.2", "fd42:6d73:62::2"
+	v4pool, v6pool := "10.88.0.0/16", "fd42:6d73:62::/48"
+	sb, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithNetwork(&microsandbox.NetworkConfig{Interface: &microsandbox.InterfaceOverrides{
+			MAC: &mac, MTU: &mtu, IPv4Address: &ipv4, IPv6Address: &ipv6,
+			IPv4Pool: &v4pool, IPv6Pool: &v6pool,
+		}}),
+	)
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	persisted := inspectPersistedInterface(t, ctx, sb)
+	if !slices.Equal(persisted.MAC, []byte{0x02, 0x4d, 0x53, 0x42, 0x00, 0x01}) ||
+		persisted.MTU == nil || *persisted.MTU != 9000 ||
+		persisted.IPv4Address == nil || *persisted.IPv4Address != ipv4 ||
+		persisted.IPv6Address == nil || *persisted.IPv6Address != ipv6 ||
+		persisted.IPv4Pool == nil || *persisted.IPv4Pool != v4pool ||
+		persisted.IPv6Pool == nil || *persisted.IPv6Pool != v6pool {
+		t.Fatalf("persisted interface = %+v", persisted)
+	}
+
+	out, err := sb.Shell(ctx, "cat /sys/class/net/eth0/address; cat /sys/class/net/eth0/mtu; ip -o addr show dev eth0")
+	if err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+	stdout := out.Stdout()
+	for _, want := range []string{mac, "9000", ipv4 + "/", ipv6 + "/"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("guest interface missing %q in %q", want, stdout)
+		}
+	}
+}
+
+func TestNetworkInterfaceIdentityWithFlatPools(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-iface-flat-" + t.Name()
+	mac, mtu := "02:4d:53:42:00:02", uint16(1400)
+	sb, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithNetwork(&microsandbox.NetworkConfig{
+			Interface: &microsandbox.InterfaceOverrides{MAC: &mac, MTU: &mtu},
+			IPv4Pool:  "10.90.0.0/16",
+			IPv6Pool:  "fd42:6d73:99::/48",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	persisted := inspectPersistedInterface(t, ctx, sb)
+	if !slices.Equal(persisted.MAC, []byte{0x02, 0x4d, 0x53, 0x42, 0x00, 0x02}) ||
+		persisted.MTU == nil || *persisted.MTU != 1400 ||
+		persisted.IPv4Pool == nil || *persisted.IPv4Pool != "10.90.0.0/16" ||
+		persisted.IPv6Pool == nil || *persisted.IPv6Pool != "fd42:6d73:99::/48" ||
+		persisted.IPv4Address != nil || persisted.IPv6Address != nil {
+		t.Fatalf("persisted interface = %+v", persisted)
+	}
+
+	out, err := sb.Shell(ctx, "ip -o addr show dev eth0")
+	if err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+	stdout := out.Stdout()
+	for _, want := range guestAddressExpectations(t, "10.90.", "fd42:6d73:99:") {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("guest interface missing %q in %q", want, stdout)
+		}
+	}
+}
+
+func TestNetworkFlatPoolsUnchangedWithoutInterface(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-flat-pools-" + t.Name()
+	sb, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithNetwork(&microsandbox.NetworkConfig{
+			IPv4Pool: "10.91.0.0/16",
+			IPv6Pool: "fd42:6d73:91::/48",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	persisted := inspectPersistedInterface(t, ctx, sb)
+	if persisted.MAC != nil || persisted.MTU != nil ||
+		persisted.IPv4Address != nil || persisted.IPv6Address != nil ||
+		persisted.IPv4Pool == nil || *persisted.IPv4Pool != "10.91.0.0/16" ||
+		persisted.IPv6Pool == nil || *persisted.IPv6Pool != "fd42:6d73:91::/48" {
+		t.Fatalf("persisted interface = %+v", persisted)
+	}
+
+	out, err := sb.Shell(ctx, "ip -o addr show dev eth0")
+	if err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+	stdout := out.Stdout()
+	for _, want := range guestAddressExpectations(t, "10.91.", "fd42:6d73:91:") {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("guest interface missing %q in %q", want, stdout)
+		}
+	}
+}
+
+func TestNetworkFixedAddressOutsidePoolAccepted(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-outside-pool-" + t.Name()
+	outside := "10.99.0.2"
+	sb, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithNetwork(&microsandbox.NetworkConfig{
+			Interface: &microsandbox.InterfaceOverrides{IPv4Address: &outside},
+		}),
+	)
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	persisted := inspectPersistedInterface(t, ctx, sb)
+	if persisted.IPv4Address == nil || *persisted.IPv4Address != outside {
+		t.Fatalf("persisted interface = %+v", persisted)
+	}
+	out, err := sb.Shell(ctx, "ip -o addr show dev eth0")
+	if err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+	if !strings.Contains(out.Stdout(), outside+"/") {
+		t.Fatalf("guest interface missing fixed address %q in %q", outside, out.Stdout())
+	}
 }

@@ -17,6 +17,60 @@ func TestNativeResultSuccessTransfersOwnership(t *testing.T) {
 	}
 }
 
+func TestCloseAbandonedFsHandleReleasesOnlyPublishedHandles(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		out  string
+		want []uint64
+	}{
+		{name: "valid", out: `{"handle":42}`, want: []uint64{42}},
+		{name: "zero", out: `{"handle":0}`},
+		{name: "malformed", out: `{`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var released []uint64
+			closeAbandonedFsHandle(test.out, "fs_open_file", func(handle uint64) {
+				released = append(released, handle)
+			})
+			if len(released) != len(test.want) {
+				t.Fatalf("released = %v, want %v", released, test.want)
+			}
+			for index, handle := range test.want {
+				if released[index] != handle {
+					t.Fatalf("released = %v, want %v", released, test.want)
+				}
+			}
+		})
+	}
+}
+
+func TestCloseAbandonedFsStreamReleasesOnlyPublishedStreams(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		out  string
+		want []uint64
+	}{
+		{name: "valid", out: `{"stream_handle":7}`, want: []uint64{7}},
+		{name: "zero", out: `{"stream_handle":0}`},
+		{name: "malformed", out: `null`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var released []uint64
+			closeAbandonedFsStream(test.out, "fs_handle_read_stream", func(stream uint64) {
+				released = append(released, stream)
+			})
+			if len(released) != len(test.want) {
+				t.Fatalf("released = %v, want %v", released, test.want)
+			}
+			for index, stream := range test.want {
+				if released[index] != stream {
+					t.Fatalf("released = %v, want %v", released, test.want)
+				}
+			}
+		})
+	}
+}
+
 func TestCancelledNativeResultReleasesLateSuccess(t *testing.T) {
 	for _, nativeError := range []error{nil, errors.New("native cancelled")} {
 		name := "failure"

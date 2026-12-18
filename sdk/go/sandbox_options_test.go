@@ -1009,6 +1009,122 @@ func TestFFIWireShape_PublishedTCPConfiguration(t *testing.T) {
 	}
 }
 
+func TestFFIWireShape_NetworkInterfaceOverrides(t *testing.T) {
+	str := func(s string) *string { return &s }
+	mtu := uint16(9000)
+	all := &InterfaceOverrides{
+		MAC: str("02:4d:53:42:00:01"), MTU: &mtu,
+		IPv4Address: str("10.88.0.2"), IPv6Address: str("fd42:6d73:62::2"),
+		IPv4Pool: str("10.88.0.0/16"), IPv6Pool: str("fd42:6d73:62::/48"),
+	}
+	got := marshalCreateOptions(t, WithImage("alpine"), WithNetwork(&NetworkConfig{Interface: all}))
+	iface := mustField(t, mustField(t, got, "network").(map[string]any), "interface").(map[string]any)
+	if len(iface) != 6 {
+		t.Fatalf("interface keys = %#v, want 6", iface)
+	}
+	want := map[string]any{
+		"mac": "02:4d:53:42:00:01", "mtu": float64(9000),
+		"ipv4_address": "10.88.0.2", "ipv6_address": "fd42:6d73:62::2",
+		"ipv4_pool": "10.88.0.0/16", "ipv6_pool": "fd42:6d73:62::/48",
+	}
+	for key, value := range want {
+		if iface[key] != value {
+			t.Fatalf("interface[%q] = %#v, want %#v", key, iface[key], value)
+		}
+	}
+
+	empty := marshalCreateOptions(t, WithImage("alpine"),
+		WithNetwork(&NetworkConfig{Interface: &InterfaceOverrides{}}))
+	if _, present := empty["network"].(map[string]any)["interface"]; present {
+		t.Fatal("empty Interface must be omitted from the FFI payload")
+	}
+
+	flat := marshalCreateOptions(t, WithImage("alpine"),
+		WithNetwork(&NetworkConfig{IPv4Pool: "10.11.0.0/16"}))
+	flatNetwork := flat["network"].(map[string]any)
+	if flatNetwork["ipv4_pool"] != "10.11.0.0/16" {
+		t.Fatalf("flat pool lost: %#v", flatNetwork)
+	}
+	if _, present := flatNetwork["interface"]; present {
+		t.Fatal("flat pool alone must not emit interface")
+	}
+
+	mixed := marshalCreateOptions(t, WithImage("alpine"),
+		WithNetwork(&NetworkConfig{
+			Interface: &InterfaceOverrides{MAC: str("02:4d:53:42:00:01"), MTU: &mtu},
+			IPv4Pool:  "10.11.0.0/16", IPv6Pool: "fd42::/48",
+		}))
+	mixedNetwork := mixed["network"].(map[string]any)
+	if mixedNetwork["ipv4_pool"] != "10.11.0.0/16" || mixedNetwork["ipv6_pool"] != "fd42::/48" {
+		t.Fatalf("flat pools lost with identity override: %#v", mixedNetwork)
+	}
+	mixedIface := mixedNetwork["interface"].(map[string]any)
+	if mixedIface["mac"] != "02:4d:53:42:00:01" || mixedIface["mtu"] != float64(9000) {
+		t.Fatalf("identity override lost: %#v", mixedIface)
+	}
+	if _, present := mixedIface["ipv4_pool"]; present {
+		t.Fatalf("identity-only override must not add nested pools: %#v", mixedIface)
+	}
+}
+
+func TestValidateNetworkInterface(t *testing.T) {
+	str := func(s string) *string { return &s }
+	mtu := func(v uint16) *uint16 { return &v }
+	valid := []*NetworkConfig{
+		nil,
+		{},
+		{Interface: &InterfaceOverrides{}},
+		{Interface: &InterfaceOverrides{
+			MAC: str("02:4d:53:42:00:01"), MTU: mtu(1),
+			IPv4Address: str("10.88.0.2"), IPv6Address: str("fd42:6d73:62::2"),
+			IPv4Pool: str("10.88.0.0/16"), IPv6Pool: str("fd42:6d73:62::/48"),
+		}},
+		{Interface: &InterfaceOverrides{MAC: str("02-4d-53-42-00-01")}},
+		{Interface: &InterfaceOverrides{MAC: str("02:4D:53:42:00:01")}},
+		{IPv4Pool: "10.11.0.0/16", IPv6Pool: "fd42::/48",
+			Interface: &InterfaceOverrides{MAC: str("02:4d:53:42:00:01"), MTU: mtu(65535)}},
+		{Interface: &InterfaceOverrides{IPv4Pool: str("10.12.0.0/16"), IPv6Pool: str("fd42:1::/48")}},
+	}
+	for _, network := range valid {
+		if err := prepareSandboxCreateConfig(&SandboxConfig{Network: network}); err != nil {
+			t.Fatalf("valid network rejected: %v", err)
+		}
+	}
+
+	invalid := []struct {
+		name    string
+		network *NetworkConfig
+		field   string
+	}{
+		{"dotted mac", &NetworkConfig{Interface: &InterfaceOverrides{MAC: str("0123.4567.89ab")}}, "network.interface.mac"},
+		{"bare mac", &NetworkConfig{Interface: &InterfaceOverrides{MAC: str("024d53420001")}}, "network.interface.mac"},
+		{"mixed mac", &NetworkConfig{Interface: &InterfaceOverrides{MAC: str("02:4d-53:42:00:01")}}, "network.interface.mac"},
+		{"eui64 mac", &NetworkConfig{Interface: &InterfaceOverrides{MAC: str("02:4d:53:42:00:01:02:03")}}, "network.interface.mac"},
+		{"nonhex mac", &NetworkConfig{Interface: &InterfaceOverrides{MAC: str("02:4d:53:42:00:zz")}}, "network.interface.mac"},
+		{"short mac", &NetworkConfig{Interface: &InterfaceOverrides{MAC: str("02:4d:53:42:00")}}, "network.interface.mac"},
+		{"zero mtu", &NetworkConfig{Interface: &InterfaceOverrides{MTU: mtu(0)}}, "network.interface.mtu"},
+		{"v4 wrong family", &NetworkConfig{Interface: &InterfaceOverrides{IPv4Address: str("fd42::1")}}, "network.interface.ipv4_address"},
+		{"v4 mapped", &NetworkConfig{Interface: &InterfaceOverrides{IPv4Address: str("::ffff:172.16.0.1")}}, "network.interface.ipv4_address"},
+		{"v6 plain v4", &NetworkConfig{Interface: &InterfaceOverrides{IPv6Address: str("172.16.0.5")}}, "network.interface.ipv6_address"},
+		{"v6 mapped", &NetworkConfig{Interface: &InterfaceOverrides{IPv6Address: str("::ffff:172.16.0.5")}}, "network.interface.ipv6_address"},
+		{"v6 zoned", &NetworkConfig{Interface: &InterfaceOverrides{IPv6Address: str("fe80::1%eth0")}}, "network.interface.ipv6_address"},
+		{"v6 garbage", &NetworkConfig{Interface: &InterfaceOverrides{IPv6Address: str("not-an-ip")}}, "network.interface.ipv6_address"},
+		{"empty v4 pool", &NetworkConfig{Interface: &InterfaceOverrides{IPv4Pool: str("")}}, "network.interface.ipv4_pool"},
+		{"empty v6 pool", &NetworkConfig{Interface: &InterfaceOverrides{IPv6Pool: str("")}}, "network.interface.ipv6_pool"},
+		{"v4 pool both", &NetworkConfig{IPv4Pool: "10.0.0.0/16", Interface: &InterfaceOverrides{IPv4Pool: str("10.0.0.0/16")}}, "network.ipv4_pool and network.interface.ipv4_pool are mutually exclusive"},
+		{"v6 pool both", &NetworkConfig{IPv6Pool: "fd42::/48", Interface: &InterfaceOverrides{IPv6Pool: str("fd42::/48")}}, "network.ipv6_pool and network.interface.ipv6_pool are mutually exclusive"},
+	}
+	for _, tc := range invalid {
+		err := prepareSandboxCreateConfig(&SandboxConfig{Network: tc.network})
+		if !IsKind(err, ErrInvalidConfig) {
+			t.Fatalf("%s: err = %v, want ErrInvalidConfig", tc.name, err)
+		}
+		if !strings.Contains(err.Error(), tc.field) {
+			t.Fatalf("%s: err = %q, want mention of %q", tc.name, err, tc.field)
+		}
+	}
+}
+
 func TestBuildFFINetworkRateLimiters(t *testing.T) {
 	out := buildFFINetwork(&NetworkConfig{
 		RateLimiter: &NetworkRateLimiterConfig{

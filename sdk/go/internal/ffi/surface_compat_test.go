@@ -151,7 +151,101 @@ func TestSandboxSecretPassthroughRefusesOlderNativeLibrary(t *testing.T) {
 	expectUnsupported(t, err)
 }
 
-// A current native library exposes the capability markers.
+func TestNetworkInterfaceOverridesRefuseOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	str := func(s string) *string { return &s }
+	mtu := uint16(9000)
+	for _, network := range []*NetworkOptions{
+		{Interface: &InterfaceOverridesOptions{MAC: str("02:4d:53:42:00:01")}},
+		{Interface: &InterfaceOverridesOptions{IPv4Pool: str("10.0.0.0/16")}},
+		{Interface: &InterfaceOverridesOptions{MTU: &mtu}},
+	} {
+		_, err := CreateSandbox(context.Background(), "interface-compat", CreateOptions{Network: network})
+		expectUnsupported(t, err)
+	}
+	_, err := ConnectOrCreateSandbox(context.Background(), "interface-compat", CreateOptions{
+		Network: &NetworkOptions{Interface: &InterfaceOverridesOptions{MTU: &mtu}},
+	})
+	expectUnsupported(t, err)
+}
+
+func TestNetworkFlatPoolDoesNotRequireInterfaceMarker(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	network := &NetworkOptions{IPv4Pool: "10.0.0.0/16"}
+	if requiresNetworkInterfaceOverrides(network) {
+		t.Fatal("flat pool alone must not require the interface marker")
+	}
+	_, err := CreateSandbox(context.Background(), "flat-pool-compat", CreateOptions{
+		LogLevel: "bogus",
+		Network:  network,
+	})
+	var nativeError *Error
+	if !errors.As(err, &nativeError) || nativeError.Kind != KindInvalidArgument {
+		t.Fatalf("flat pool request did not reach older library dispatch: %v", err)
+	}
+}
+
+func TestFsHandlesRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&Sandbox{}).FsOpenFile(context.Background(), "/tmp/x", FsOpenOptions{})
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := (&Sandbox{}).FsOpenDir(context.Background(), "/tmp/x")
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).Stat(context.Background())
+		return err
+	}())
+}
+
+func TestFsHandleIORefusesOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).ReadAt(context.Background(), 0, nil)
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		return (&FsHandleHandle{}).WriteAt(context.Background(), 0, []byte("x"))
+	}())
+}
+
+func TestFsHandleStreamsRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).ReadStreamAt(context.Background(), 0, nil)
+		return err
+	}())
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).WriteStreamAt(context.Background(), 0, nil)
+		return err
+	}())
+}
+
+func TestFsHandleDirReadsRefuseOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	expectUnsupported(t, func() error {
+		_, err := (&FsHandleHandle{}).ReadDir(context.Background(), nil)
+		return err
+	}())
+}
+
+func TestFsSetStatRefusesOlderNativeLibraryBeforeDispatch(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	mode := uint32(0o640)
+	attrs := FsSetAttrs{Mode: &mode}
+	expectUnsupported(t, func() error {
+		return (&Sandbox{}).FsSetStat(context.Background(), "/tmp/x", true, attrs)
+	}())
+	expectUnsupported(t, func() error {
+		return (&FsHandleHandle{}).SetStat(context.Background(), attrs)
+	}())
+}
+
+// The positive side: a current native library exposes every optional surface
+// marker asserted below.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	path := os.Getenv("MSB_CURRENT_SURFACE_NATIVE")
 	if path == "" {
@@ -181,8 +275,26 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	if err := library.requireSandboxRlimits(); err != nil {
 		t.Errorf("sandbox rlimit marker missing: %v", err)
 	}
+	if err := library.requireNetworkInterfaceOverrides(); err != nil {
+		t.Errorf("network interface overrides marker missing: %v", err)
+	}
 	if err := library.CheckSandboxSecretPassthrough([]string{"api.anthropic.com"}); err != nil {
 		t.Errorf("sandbox secret passthrough marker missing: %v", err)
+	}
+	if err := library.requireFsHandles(); err != nil {
+		t.Errorf("fs handles marker missing: %v", err)
+	}
+	if err := library.requireFsHandleIO(); err != nil {
+		t.Errorf("fs handle IO marker missing: %v", err)
+	}
+	if err := library.requireFsHandleStreams(); err != nil {
+		t.Errorf("fs handle streams marker missing: %v", err)
+	}
+	if err := library.requireFsHandleDirReads(); err != nil {
+		t.Errorf("fs handle directory reads marker missing: %v", err)
+	}
+	if err := library.requireFsSetStat(); err != nil {
+		t.Errorf("fs set-stat marker missing: %v", err)
 	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")

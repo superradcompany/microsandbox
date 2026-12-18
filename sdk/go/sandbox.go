@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,7 +178,10 @@ func prepareSandboxCreateConfig(config *SandboxConfig) error {
 	if err := validateOwnedMounts(config.Volumes); err != nil {
 		return err
 	}
-	return validateHTTPConfig(config.Network)
+	if err := validateHTTPConfig(config.Network); err != nil {
+		return err
+	}
+	return validateNetworkInterface(config.Network)
 }
 
 // validateMetricsSampleOptions enforces the whole-millisecond create contract.
@@ -513,6 +518,76 @@ func validateHTTPConfig(network *NetworkConfig) error {
 	}
 }
 
+func validateNetworkInterface(network *NetworkConfig) error {
+	if network == nil || network.Interface == nil {
+		return nil
+	}
+	iface := network.Interface
+	if iface.MAC != nil {
+		mac := *iface.MAC
+		valid := !strings.Contains(mac, ".") && len(mac) == 17
+		if valid {
+			separator := mac[2]
+			valid = separator == ':' || separator == '-'
+			if valid {
+				for _, index := range []int{5, 8, 11, 14} {
+					if mac[index] != separator {
+						valid = false
+						break
+					}
+				}
+			}
+		}
+		if valid {
+			parsed, err := net.ParseMAC(mac)
+			valid = err == nil && len(parsed) == 6
+		}
+		if !valid {
+			return &Error{Kind: ErrInvalidConfig, Message: fmt.Sprintf("invalid network.interface.mac %q: expected 6 hex octets separated by : or -", mac)}
+		}
+	}
+	if iface.MTU != nil && *iface.MTU == 0 {
+		return &Error{Kind: ErrInvalidConfig, Message: "network.interface.mtu must be between 1 and 65535"}
+	}
+	if iface.IPv4Address != nil {
+		value := *iface.IPv4Address
+		addr, err := netip.ParseAddr(value)
+		if err != nil || !addr.Is4() || addr.Zone() != "" {
+			return &Error{Kind: ErrInvalidConfig, Message: fmt.Sprintf("invalid network.interface.ipv4_address %q: expected an IPv4 address", value)}
+		}
+	}
+	if iface.IPv6Address != nil {
+		value := *iface.IPv6Address
+		addr, err := netip.ParseAddr(value)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			return &Error{Kind: ErrInvalidConfig, Message: fmt.Sprintf("invalid network.interface.ipv6_address %q: expected an IPv6 address", value)}
+		}
+	}
+	if iface.IPv4Pool != nil {
+		if *iface.IPv4Pool == "" {
+			return &Error{Kind: ErrInvalidConfig, Message: "network.interface.ipv4_pool must not be empty"}
+		}
+		if network.IPv4Pool != "" {
+			return &Error{Kind: ErrInvalidConfig, Message: "network.ipv4_pool and network.interface.ipv4_pool are mutually exclusive"}
+		}
+	}
+	if iface.IPv6Pool != nil {
+		if *iface.IPv6Pool == "" {
+			return &Error{Kind: ErrInvalidConfig, Message: "network.interface.ipv6_pool must not be empty"}
+		}
+		if network.IPv6Pool != "" {
+			return &Error{Kind: ErrInvalidConfig, Message: "network.ipv6_pool and network.interface.ipv6_pool are mutually exclusive"}
+		}
+	}
+	return nil
+}
+
+func hasInterfaceOverride(iface *InterfaceOverrides) bool {
+	return iface != nil && (iface.MAC != nil || iface.MTU != nil ||
+		iface.IPv4Address != nil || iface.IPv6Address != nil ||
+		iface.IPv4Pool != nil || iface.IPv6Pool != nil)
+}
+
 // buildFFINetwork converts a public NetworkConfig into its ffi counterpart.
 func buildFFINetwork(n *NetworkConfig) *ffi.NetworkOptions {
 	out := &ffi.NetworkOptions{
@@ -600,6 +675,17 @@ func buildFFINetwork(n *NetworkConfig) *ffi.NetworkOptions {
 			UpstreamCACerts:       append([]string(nil), n.TLS.UpstreamCACerts...),
 			ScopedUpstreamCACerts: scopedUpstreamCACerts,
 			ScopedVerifyUpstream:  scopedVerifyUpstream,
+		}
+	}
+
+	if hasInterfaceOverride(n.Interface) {
+		out.Interface = &ffi.InterfaceOverridesOptions{
+			MAC:         n.Interface.MAC,
+			MTU:         n.Interface.MTU,
+			IPv4Address: n.Interface.IPv4Address,
+			IPv6Address: n.Interface.IPv6Address,
+			IPv4Pool:    n.Interface.IPv4Pool,
+			IPv6Pool:    n.Interface.IPv6Pool,
 		}
 	}
 
