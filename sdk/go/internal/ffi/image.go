@@ -16,7 +16,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"unsafe"
 )
 
@@ -56,11 +59,11 @@ func (library *Library) ImagePruneWithOptions(ctx context.Context, options Image
 		if !bool(C.provider_has_msb_image_prune_supports_cache_dir(library.table)) {
 			return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support cache_dir image pruning; update the native SDK"}
 		}
-		absDir, err := filepath.Abs(options.CacheDir)
+		anchored, err := anchorCacheDir(options.CacheDir)
 		if err != nil {
 			return nil, fmt.Errorf("resolve cache_dir: %w", err)
 		}
-		options.CacheDir = absDir
+		options.CacheDir = anchored
 	}
 	payload, err := json.Marshal(options)
 	if err != nil {
@@ -79,4 +82,41 @@ func (library *Library) ImagePruneWithOptions(ctx context.Context, options Image
 		return nil, fmt.Errorf("parse image_prune_with_options: %w", err)
 	}
 	return &info, nil
+}
+
+// anchorCacheDir converts a relative, drive-relative, or root-relative cache
+// path into an absolute path without collapsing `..` components, preserving
+// symlink traversal semantics for native cache-path checks.
+func anchorCacheDir(dir string) (string, error) {
+	if filepath.IsAbs(dir) {
+		return dir, nil
+	}
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(dir); vol != "" {
+			driveDir, err := filepath.Abs(vol)
+			if err != nil {
+				return "", err
+			}
+			rest := dir[len(vol):]
+			if strings.HasSuffix(driveDir, string(os.PathSeparator)) {
+				return driveDir + rest, nil
+			}
+			return driveDir + string(os.PathSeparator) + rest, nil
+		}
+		if strings.HasPrefix(dir, `\`) || strings.HasPrefix(dir, `/`) {
+			wd, err := os.Getwd()
+			if err != nil {
+				return "", err
+			}
+			return filepath.VolumeName(wd) + dir, nil
+		}
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(wd, string(os.PathSeparator)) {
+		return wd + dir, nil
+	}
+	return wd + string(os.PathSeparator) + dir, nil
 }

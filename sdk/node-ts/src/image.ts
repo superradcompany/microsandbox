@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { isAbsolute, resolve, sep } from "node:path";
 import { UnsupportedOperationError } from "./errors.js";
 import { withMappedErrors } from "./internal/error-mapping.js";
 import { napi } from "./internal/napi.js";
@@ -141,7 +141,7 @@ export class Image {
       );
     }
     const anchoredCacheDir =
-      cacheDir === undefined ? undefined : resolve(cacheDir);
+      cacheDir === undefined ? undefined : anchorCacheDir(cacheDir);
     const raw = await withMappedErrors(() =>
       anchoredCacheDir !== undefined
         ? napi.imagePrune(danglingOnly, anchoredCacheDir)
@@ -241,4 +241,30 @@ function imageDetailFromNapi(d: NapiImageDetail): ImageDetail {
     config: d.config ? imageConfigFromNapi(d.config) : null,
     layers: d.layers.map(imageLayerFromNapi),
   };
+}
+
+/**
+ * Convert a relative, drive-relative, or root-relative cache path into an
+ * absolute path without collapsing `..` components, preserving symlink
+ * traversal semantics for native cache-path checks.
+ */
+function anchorCacheDir(cacheDir: string): string {
+  if (process.platform === "win32") {
+    if (/^[a-zA-Z]:[\\/]/.test(cacheDir) || /^[\\/]{2}/.test(cacheDir)) {
+      return cacheDir;
+    }
+    if (/^[\\/]/.test(cacheDir)) {
+      const driveMatch = /^[a-zA-Z]:/.exec(process.cwd());
+      return driveMatch ? `${driveMatch[0]}${cacheDir}` : cacheDir;
+    }
+    if (/^[a-zA-Z]:/.test(cacheDir)) {
+      const driveDir = resolve(cacheDir.slice(0, 2));
+      const rest = cacheDir.slice(2);
+      return /[\\/]$/.test(driveDir) ? `${driveDir}${rest}` : `${driveDir}${sep}${rest}`;
+    }
+  } else if (isAbsolute(cacheDir)) {
+    return cacheDir;
+  }
+  const cwd = process.cwd();
+  return cwd.endsWith(sep) ? `${cwd}${cacheDir}` : `${cwd}${sep}${cacheDir}`;
 }

@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { sep } from "node:path";
 import { beforeEach, expect, it, vi } from "vitest";
 import { UnsupportedOperationError } from "../../dist/errors.js";
 
@@ -74,11 +74,16 @@ it("forwards cacheDir and refuses it when the native package predates the capabi
     fsmetaRemoved: 1, vmdkRemoved: 1, flatRefsRemoved: 1, flatBlobsRemoved: 1,
     bytesReclaimed: 10,
   });
-  await Image.prune({ cacheDir: "/tmp/org-cache" });
-  expect(native.imagePrune).toHaveBeenLastCalledWith(undefined, resolve("/tmp/org-cache"));
+  const absPath =
+    process.platform === "win32" ? "C:\\tmp\\link\\..\\org-cache" : "/tmp/link/../org-cache";
+  await Image.prune({ cacheDir: absPath });
+  expect(native.imagePrune).toHaveBeenLastCalledWith(undefined, absPath);
 
-  await Image.prune({ cacheDir: "relative/org-cache" });
-  expect(native.imagePrune).toHaveBeenLastCalledWith(undefined, resolve("relative/org-cache"));
+  const relPath = `link${sep}..${sep}org-cache`;
+  const cwd = process.cwd();
+  const expectedRel = cwd.endsWith(sep) ? `${cwd}${relPath}` : `${cwd}${sep}${relPath}`;
+  await Image.prune({ cacheDir: relPath });
+  expect(native.imagePrune).toHaveBeenLastCalledWith(undefined, expectedRel);
 });
 
 it.each([
