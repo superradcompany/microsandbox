@@ -155,7 +155,7 @@ code, err := ssh.Attach(ctx, m.WithSSHDetachKeys("ctrl-]"))
 
 ### SFTP
 
-The native SSH client can open SFTP over the same SSH connection.
+The native SSH client can open SFTP over the same SSH connection. Relative paths resolve from the guest user's home directory when it is available. If the guest has no usable home directory for that user, SFTP uses the sandbox working directory or `/` if no working directory is set. Use absolute guest paths when a transfer must target a fixed location.
 
 <CodeGroup>
 ```typescript TypeScript
