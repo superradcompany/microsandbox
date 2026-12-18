@@ -2825,6 +2825,7 @@ fn host_pattern_allowed(
 }
 
 fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
+    let sni = sni.strip_suffix('.').unwrap_or(sni);
     if !sni.eq_ignore_ascii_case(crate::HOST_ALIAS) || !pattern.matches(crate::HOST_ALIAS) {
         return false;
     }
@@ -3807,6 +3808,51 @@ mod tests {
         assert_eq!(
             handler
                 .substitute(b"ple\r\nAuth: $KEY\r\n\r\n")
+                .unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn plain_http_policy_normalizes_trailing_dot_on_secret_host_pattern() {
+        let mut secret = make_secret("$KEY", "real-secret", "a.example.");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let mut handler = plain_http_policy_handler(&config);
+
+        let substituted = handler
+            .substitute(b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&substituted).contains("Auth: real-secret"));
+
+        let substituted_fqdn = handler
+            .substitute(b"GET /one-fqdn HTTP/1.1\r\nHost: a.example.\r\nAuth: $KEY\r\n\r\n")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&substituted_fqdn).contains("Auth: real-secret"));
+
+        // Without passthrough_hosts matching `a.example`, sending `$KEY` to `a.example`
+        // when bound to `other.example` returns `Err(SecretViolationAction::Block)`.
+        let mut passthrough_secret = make_secret("$KEY", "real-secret", "other.example");
+        passthrough_secret.passthrough_hosts = vec![HostPattern::Exact("a.example.".into())];
+        let passthrough_config = make_config(vec![passthrough_secret]);
+        let mut passthrough_handler = plain_http_policy_handler(&passthrough_config);
+        let passthrough = b"GET /two HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n";
+        assert_eq!(
+            passthrough_handler
+                .substitute(passthrough)
+                .unwrap()
+                .as_ref(),
+            passthrough
+        );
+
+        // Malformed double trailing dot fails closed instead of substituting.
+        let mut malformed = make_secret("$KEY", "real-secret", "a.example..");
+        malformed.require_tls_identity = false;
+        let malformed_config = make_config(vec![malformed]);
+        let mut malformed_handler = plain_http_policy_handler(&malformed_config);
+        assert_eq!(
+            malformed_handler
+                .substitute(b"GET /bad HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n")
                 .unwrap_err(),
             SecretViolationAction::Block
         );
@@ -6262,6 +6308,29 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer $KEY\r\n\r\n",
             crate::HOST_ALIAS
         );
+        let output = handler.substitute(input.as_bytes()).unwrap();
+
+        assert!(
+            String::from_utf8(output.into_owned())
+                .unwrap()
+                .contains("real-secret")
+        );
+    }
+
+    #[test]
+    fn host_alias_matches_gateway_with_trailing_dot_without_dns_pin() {
+        let gateway = Ipv4Addr::new(192, 0, 2, 1);
+        let shared = SharedState::new(16);
+        shared.set_gateway_ips(Some(gateway), None);
+
+        let fqdn = format!("{}.", crate::HOST_ALIAS);
+        let mut secret = make_secret("$KEY", "real-secret", &fqdn);
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let mut handler =
+            SecretsHandler::new_plain_http(&config, &fqdn, IpAddr::V4(gateway), &shared);
+
+        let input = format!("GET / HTTP/1.1\r\nHost: {fqdn}\r\nAuthorization: Bearer $KEY\r\n\r\n");
         let output = handler.substitute(input.as_bytes()).unwrap();
 
         assert!(
