@@ -53,6 +53,7 @@ use super::response_policy::filter_response;
 use super::windows_resolver::WindowsSystemResolver;
 use super::wire_names::expand_names;
 use crate::addr::normalize_ip_addr;
+use crate::host_name::strip_fqdn_dot;
 use crate::netstack::{
     poll::GatewayIps,
     shared::{ResolvedHostnameFamily, SharedState},
@@ -396,7 +397,7 @@ impl DnsForwarder {
         };
         let query_type = question.query_type();
         let domain = question.name().to_string();
-        let domain = domain.trim_end_matches('.').to_owned();
+        let domain = strip_fqdn_dot(&domain).to_owned();
 
         // Refuse queries denied by the network policy. DNS is evaluated
         // as egress over the guest-facing DNS transport, so deny-by-
@@ -1227,14 +1228,12 @@ fn dns_record_ttl(ttl: u32) -> Duration {
 }
 
 fn normalize_dns_name(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
+    strip_fqdn_dot(name).to_ascii_lowercase()
 }
 
 /// Case-insensitive match against [`crate::HOST_ALIAS`] with trailing-dot tolerance.
 fn is_host_alias_query(query_name: &str) -> bool {
-    query_name
-        .trim_end_matches('.')
-        .eq_ignore_ascii_case(crate::HOST_ALIAS)
+    strip_fqdn_dot(query_name).eq_ignore_ascii_case(crate::HOST_ALIAS)
 }
 
 /// Synthesize an A/AAAA response for `host.microsandbox.internal`. Returns
@@ -1288,6 +1287,14 @@ mod tests {
     mod security_tests;
 
     use super::*;
+
+    #[test]
+    fn dns_names_with_extra_trailing_dots_are_not_normalized_away() {
+        assert_eq!(normalize_dns_name("Example.COM."), "example.com");
+        assert_eq!(normalize_dns_name("example.com.."), "example.com.");
+        assert!(is_host_alias_query("host.microsandbox.internal."));
+        assert!(!is_host_alias_query("host.microsandbox.internal.."));
+    }
     use crate::policy::{Action, Destination, NetworkProfile, Protocol, Rule};
     use hickory_net::proto::op::{Edns, MessageType, OpCode, Query};
     use hickory_net::proto::rr::{DNSClass, Name, RecordType};

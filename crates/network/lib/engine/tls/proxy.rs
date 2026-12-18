@@ -19,6 +19,7 @@ use super::sni;
 use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
+use crate::host_name::strip_fqdn_dot;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy};
 use crate::proxy::ResolvedOutboundProxy;
@@ -173,10 +174,10 @@ impl TlsProxy {
         // Canonicalize so byte equality against rule destinations works.
         let has_sni = sni_name.is_some();
         let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
-        let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
+        let sni_name = strip_fqdn_dot(&sni_name).to_ascii_lowercase();
 
         if let Some(expected) = expected_sni.as_deref()
-            && !sni_name.eq_ignore_ascii_case(expected.trim_end_matches('.'))
+            && !sni_name.eq_ignore_ascii_case(expected)
         {
             tracing::debug!(
                 sni = %sni_name,

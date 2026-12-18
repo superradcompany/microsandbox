@@ -14,6 +14,7 @@ use super::connection::ProxyConnectState;
 use super::proxy::{PEEK_BUDGET, PEEK_BUF_SIZE, deny_http_or_close, peek_for_http_request};
 use crate::engine::tls::proxy::{read_client_hello, serve_tls_deny};
 use crate::engine::tls::state::TlsState;
+use crate::host_name::strip_fqdn_dot;
 use crate::netstack::shared::SharedState;
 
 //--------------------------------------------------------------------------------------------------
@@ -97,7 +98,7 @@ async fn respond(
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ClientHello timed out"))??;
     let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
-    let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
+    let sni_name = strip_fqdn_dot(&sni_name).to_ascii_lowercase();
     tracing::debug!(sni = %sni_name, dst = %guest_dst, "TLS egress denied by default policy");
     if tls.should_bypass(&sni_name) {
         return Ok(());

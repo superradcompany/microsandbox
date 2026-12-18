@@ -15,6 +15,7 @@ use tokio_rustls::TlsConnector;
 
 use super::ca::CertAuthority;
 use super::certgen::{self, DomainCert, DomainCertError};
+use crate::host_name::strip_fqdn_dot;
 use crate::secrets::handle::SecretsHandle;
 use microsandbox_types::TlsConfig;
 
@@ -481,7 +482,7 @@ fn load_upstream_ca_certificates(
 
 /// Normalize host patterns and SNI names for matching.
 fn normalize_domain(domain: &str) -> String {
-    domain.trim_end_matches('.').to_ascii_lowercase()
+    strip_fqdn_dot(domain).to_ascii_lowercase()
 }
 
 /// Load or generate a CA based on the TLS configuration.
@@ -597,6 +598,12 @@ fn write_key_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_domain_strips_only_one_trailing_dot() {
+        assert_eq!(normalize_domain("Example.COM."), "example.com");
+        assert_eq!(normalize_domain("example.com.."), "example.com.");
+    }
     use microsandbox_types::{ScopedUpstreamCaCert, ScopedVerifyUpstream};
 
     use crate::secrets::config::SecretsConfig;

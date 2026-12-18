@@ -18,6 +18,7 @@ use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
 use crate::engine::addr::normalize_ip_addr;
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
+use crate::host_name::strip_fqdn_dot;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::secrets::config::{
@@ -2757,24 +2758,24 @@ fn authority_matches_sni(authority: &str, sni: &str) -> bool {
         if let Ok(address) = sni.parse::<IpAddr>() {
             return hostname.parse::<IpAddr>().is_ok_and(|host| host == address);
         }
-        hostname.eq_ignore_ascii_case(sni.trim_end_matches('.'))
+        hostname.eq_ignore_ascii_case(strip_fqdn_dot(sni))
     })
 }
 
 fn authority_hostname(authority: &str) -> Option<&str> {
-    let authority = authority.trim().trim_end_matches('.');
+    let authority = strip_fqdn_dot(authority.trim());
     if authority.is_empty() {
         return None;
     }
 
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, _port) = rest.split_once(']')?;
-        return Some(host.trim_end_matches('.'));
+        return Some(strip_fqdn_dot(host));
     }
 
     match authority.rsplit_once(':') {
         Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => {
-            Some(host.trim_end_matches('.'))
+            Some(strip_fqdn_dot(host))
         }
         _ => Some(authority),
     }
@@ -3602,6 +3603,14 @@ impl SecretViolationReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authority_with_extra_trailing_dots_does_not_match_sni() {
+        assert!(authority_matches_sni("example.com", "example.com"));
+        assert!(authority_matches_sni("example.com.", "example.com."));
+        assert!(!authority_matches_sni("example.com..", "example.com"));
+        assert!(!authority_matches_sni("example.com", "example.com.."));
+    }
     use crate::engine::secrets::hpack::tests::{PANICKING_BLOCKS, Rng, random_block};
     use crate::netstack::shared::{ResolvedHostnameFamily, SharedState};
     use crate::secrets::config::SecretSubstitution;

@@ -821,6 +821,7 @@ mod tests {
         ResolvedSocks5Credentials,
     };
     use crate::engine::dns::forwarder::DnsForwarder;
+    use crate::host_name::strip_fqdn_dot;
     use crate::netstack::poll::GatewayIps;
     use crate::netstack::shared::SharedState;
 
@@ -843,7 +844,7 @@ mod tests {
                 if let Some(question) = query.queries.first() {
                     response.add_query(question.clone());
                     let domain = question.name().to_string();
-                    let answer = match (domain.trim_end_matches('.'), question.query_type()) {
+                    let answer = match (strip_fqdn_dot(&domain), question.query_type()) {
                         ("relay.example.com", RecordType::AAAA) => {
                             Some(RData::AAAA(AAAA::from(relay_ipv6)))
                         }
