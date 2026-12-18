@@ -16,7 +16,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"unsafe"
 )
@@ -57,14 +56,11 @@ func (library *Library) ImagePruneWithOptions(ctx context.Context, options Image
 		if !bool(C.provider_has_msb_image_prune_supports_cache_dir(library.table)) {
 			return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support cache_dir image pruning; update the native SDK"}
 		}
-		if !filepath.IsAbs(options.CacheDir) {
-			wd, err := os.Getwd()
-			if err != nil {
-				return nil, fmt.Errorf("resolve working directory for cache_dir: %w", err)
-			}
-			// Prepend cwd without cleaning `..` across symlink components.
-			options.CacheDir = wd + string(os.PathSeparator) + options.CacheDir
+		absDir, err := filepath.Abs(options.CacheDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve cache_dir: %w", err)
 		}
+		options.CacheDir = absDir
 	}
 	payload, err := json.Marshal(options)
 	if err != nil {

@@ -275,22 +275,6 @@ pub(super) async fn index_upsert(
         lease_paths.push(cache.flat_blob_path(&blob_digest));
     }
     let _image_lease = cache.lease_paths_async(lease_paths).await?;
-    let has_bound_cache = if image_cache_dir.is_some() {
-        true
-    } else {
-        // Preserve an existing isolated-cache marker for the same snapshot generation
-        // when its binding file is temporarily missing or removed, so reindexing cannot
-        // silently drop isolated-cache prune protection.
-        let artifact_path_str = artifact_path.to_string_lossy().to_string();
-        snapshot_entity::Entity::find()
-            .filter(snapshot_entity::Column::ArtifactPath.eq(&artifact_path_str))
-            .filter(snapshot_entity::Column::Digest.eq(digest))
-            .one(local.db().await?.read())
-            .await?
-            .is_some_and(|existing| {
-                existing.storage_binding_id.as_deref() == Some(super::cache_binding::INDEX_BINDING)
-            })
-    };
     index_write(
         local.db().await?.write(),
         artifact_path,
@@ -298,7 +282,7 @@ pub(super) async fn index_upsert(
         manifest,
         "ready",
         None,
-        has_bound_cache,
+        image_cache_dir.is_some(),
     )
     .await
 }
@@ -377,7 +361,28 @@ async fn write_index_rows(
                     .exec(&transaction)
                     .await?;
             }
-            for (row, supersede) in rows {
+            for (mut row, supersede) in rows {
+                // Preserve an existing isolated-cache marker for the same snapshot generation
+                // across reindexing and recovery when its binding file is missing, using the
+                // canonical/requested `supersede` condition inside the replacement transaction.
+                if matches!(row.storage_binding_id, Set(None))
+                    && let Set(ref row_digest) = row.digest
+                {
+                    let had_bound_cache = snapshot_entity::Entity::find()
+                        .filter(supersede.clone())
+                        .filter(snapshot_entity::Column::Digest.eq(row_digest.as_str()))
+                        .all(&transaction)
+                        .await?
+                        .into_iter()
+                        .any(|existing| {
+                            existing.storage_binding_id.as_deref()
+                                == Some(super::cache_binding::INDEX_BINDING)
+                        });
+                    if had_bound_cache {
+                        row.storage_binding_id =
+                            Set(Some(super::cache_binding::INDEX_BINDING.to_owned()));
+                    }
+                }
                 snapshot_entity::Entity::delete_many()
                     .filter(supersede)
                     .exec(&transaction)

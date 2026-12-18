@@ -6490,13 +6490,15 @@ pub unsafe extern "C" fn msb_image_prune_with_options(
                     FfiError::invalid_argument(format!("invalid image prune options: {error}"))
                 })?;
             let cache_dir = match request.cache_dir {
-                Some(path) if path.is_relative() => {
-                    let cwd = std::env::current_dir().map_err(|error| {
-                        FfiError::invalid_argument(format!("resolve cache_dir cwd: {error}"))
-                    })?;
-                    Some(cwd.join(path))
+                Some(path) if path.as_os_str().is_empty() => {
+                    return Err(FfiError::invalid_argument(
+                        "image cache directory must not be empty",
+                    ));
                 }
-                other => other,
+                Some(path) => Some(std::path::absolute(&path).map_err(|error| {
+                    FfiError::invalid_argument(format!("resolve cache_dir: {error}"))
+                })?),
+                None => None,
             };
             let options = microsandbox::image::ImagePruneOptions {
                 dangling_only: request.dangling_only,

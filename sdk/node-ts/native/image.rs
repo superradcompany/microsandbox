@@ -259,12 +259,18 @@ pub async fn image_prune(
     #[cfg(feature = "local")]
     {
         let cache_dir = match cache_dir.map(std::path::PathBuf::from) {
-            Some(path) if path.is_relative() => {
-                let cwd = std::env::current_dir()
-                    .map_err(|e| to_napi_error(microsandbox::MicrosandboxError::Io(e)))?;
-                Some(cwd.join(path))
+            Some(path) if path.as_os_str().is_empty() => {
+                return Err(to_napi_error(
+                    microsandbox::MicrosandboxError::InvalidConfig(
+                        "image cache directory must not be empty".into(),
+                    ),
+                ));
             }
-            other => other,
+            Some(path) => Some(
+                std::path::absolute(&path)
+                    .map_err(|e| to_napi_error(microsandbox::MicrosandboxError::Io(e)))?,
+            ),
+            None => None,
         };
         let backend = resolve_local()?;
         let local = backend.as_local().expect("checked above");

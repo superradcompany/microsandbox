@@ -287,15 +287,19 @@ impl PyImage {
         }
         #[cfg(feature = "local")]
         {
-            // Anchor relative cache_dir synchronously on the calling thread while preserving
+            // Validate and anchor cache_dir synchronously on the calling thread while preserving
             // symlink components so a concurrent chdir during async prune cannot switch caches.
             let cache_dir = match cache_dir {
-                Some(path) if path.is_relative() => {
-                    let cwd = std::env::current_dir()
-                        .map_err(|e| to_py_err(microsandbox::MicrosandboxError::Io(e)))?;
-                    Some(cwd.join(path))
+                Some(path) if path.as_os_str().is_empty() => {
+                    return Err(to_py_err(microsandbox::MicrosandboxError::InvalidConfig(
+                        "image cache directory must not be empty".into(),
+                    )));
                 }
-                other => other,
+                Some(path) => Some(
+                    std::path::absolute(&path)
+                        .map_err(|e| to_py_err(microsandbox::MicrosandboxError::Io(e)))?,
+                ),
+                None => None,
             };
             crate::runtime::future_into_py(py, async move {
                 let backend =

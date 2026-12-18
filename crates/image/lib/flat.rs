@@ -130,27 +130,22 @@ pub(crate) fn read_current_flat_ref(
     read_matching_flat_ref(cache, manifest_digest, &derivation_digest)
 }
 
-/// Async wrapper for [`read_current_flat_ref`] so async cache-hit paths never block
-/// executor threads on synchronous flat storage leases.
+/// Async counterpart to [`read_current_flat_ref`] that acquires flat storage leases
+/// asynchronously without occupying Tokio's blocking pool during lease contention.
 pub async fn read_current_flat_ref_async(
     cache: &GlobalCache,
     manifest_digest: &Digest,
     layer_diff_ids: &[Digest],
     platform: &Platform,
 ) -> ImageResult<Option<FlatRootfsRef>> {
-    let err_path = cache.flat_ref_path(manifest_digest);
-    let cache = cache.clone();
-    let manifest_digest = manifest_digest.clone();
-    let layer_diff_ids = layer_diff_ids.to_vec();
-    let platform = platform.clone();
-    tokio::task::spawn_blocking(move || {
-        read_current_flat_ref(&cache, &manifest_digest, &layer_diff_ids, &platform)
-    })
-    .await
-    .map_err(|error| crate::ImageError::Cache {
-        path: err_path,
-        source: std::io::Error::other(format!("read_current_flat_ref task failed: {error}")),
-    })?
+    let (derivation_digest, _) = flat_derivation_digest(manifest_digest, layer_diff_ids, platform);
+    Ok(cache
+        .read_flat_ref_async(manifest_digest)
+        .await?
+        .filter(|reference| {
+            reference.materializer_abi == EXT4_ROOTFS_MATERIALIZER_ABI
+                && reference.derivation_digest == derivation_digest.to_string()
+        }))
 }
 
 /// Validate both the complete derivation and the ABI explicitly. The ABI is

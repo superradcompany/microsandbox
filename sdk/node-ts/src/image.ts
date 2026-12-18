@@ -1,4 +1,4 @@
-import { isAbsolute, sep } from "node:path";
+import { resolve } from "node:path";
 import { UnsupportedOperationError } from "./errors.js";
 import { withMappedErrors } from "./internal/error-mapping.js";
 import { napi } from "./internal/napi.js";
@@ -141,9 +141,7 @@ export class Image {
       );
     }
     const anchoredCacheDir =
-      cacheDir === undefined || isAbsolute(cacheDir)
-        ? cacheDir
-        : `${process.cwd()}${sep}${cacheDir}`;
+      cacheDir === undefined ? undefined : resolve(cacheDir);
     const raw = await withMappedErrors(() =>
       anchoredCacheDir !== undefined
         ? napi.imagePrune(danglingOnly, anchoredCacheDir)

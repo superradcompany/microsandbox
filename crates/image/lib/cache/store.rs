@@ -765,20 +765,68 @@ impl GlobalCache {
         }
     }
 
-    /// Async wrapper for [`Self::read_flat_ref`] that moves blocking lease acquisition
-    /// and filesystem reads onto Tokio's blocking pool so single-thread executors cannot deadlock.
+    /// Async counterpart to [`Self::read_flat_ref`] that acquires shared storage leases
+    /// asynchronously via [`Self::lease_paths_async`] (never occupying Tokio's blocking pool
+    /// while waiting on prune claims) and uses `spawn_blocking` strictly for fast file I/O.
     pub async fn read_flat_ref_async(
         &self,
         manifest_digest: &Digest,
     ) -> ImageResult<Option<FlatRootfsRef>> {
-        let cache = self.clone();
-        let digest = manifest_digest.clone();
-        tokio::task::spawn_blocking(move || cache.read_flat_ref(&digest))
-            .await
-            .map_err(|error| ImageError::Cache {
-                path: self.flat_ref_path(manifest_digest),
-                source: std::io::Error::other(format!("read_flat_ref task failed: {error}")),
-            })?
+        let path = self.flat_ref_path(manifest_digest);
+        let _ref_lease = self.lease_paths_async(vec![path.clone()]).await?;
+        let read_path = path.clone();
+        let expected_manifest = manifest_digest.to_string();
+        let parsed = tokio::task::spawn_blocking(move || -> ImageResult<Option<FlatRootfsRef>> {
+            let data = match std::fs::read_to_string(&read_path) {
+                Ok(data) => data,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(source) => {
+                    return Err(ImageError::Cache {
+                        path: read_path,
+                        source,
+                    });
+                }
+            };
+            match serde_json::from_str::<FlatRootfsRef>(&data) {
+                Ok(reference)
+                    if reference.schema == 1 && reference.manifest_digest == expected_manifest =>
+                {
+                    Ok(Some(reference))
+                }
+                Ok(_) => Ok(None),
+                Err(error) => {
+                    tracing::warn!(path = %read_path.display(), %error, "corrupt flat rootfs ref, ignoring");
+                    Ok(None)
+                }
+            }
+        })
+        .await
+        .map_err(|error| ImageError::Cache {
+            path: path.clone(),
+            source: std::io::Error::other(format!("read_flat_ref task failed: {error}")),
+        })??;
+
+        let Some(reference) = parsed else {
+            return Ok(None);
+        };
+        let artifact_digest = match reference.artifact_digest.parse::<Digest>() {
+            Ok(digest) => digest,
+            Err(_) => return Ok(None),
+        };
+        let blob_path = self.flat_blob_path(&artifact_digest);
+        let _blob_lease = self.lease_paths_async(vec![blob_path.clone()]).await?;
+        let expected_size = reference.virtual_size_bytes;
+        let stat_path = blob_path.clone();
+        let valid = tokio::task::spawn_blocking(move || match std::fs::metadata(&stat_path) {
+            Ok(metadata) => metadata.len() == expected_size,
+            Err(_) => false,
+        })
+        .await
+        .map_err(|error| ImageError::Cache {
+            path: blob_path,
+            source: std::io::Error::other(format!("stat flat blob task failed: {error}")),
+        })?;
+        Ok(valid.then_some(reference))
     }
 
     /// Atomically replace a flat rootfs reference after its immutable blob is durable.
@@ -1620,6 +1668,56 @@ mod tests {
         cache.write_flat_ref(&manifest, &reference).unwrap();
 
         assert_eq!(cache.read_flat_ref(&manifest).unwrap(), Some(reference));
+    }
+
+    #[test]
+    fn async_flat_ref_read_wait_does_not_occupy_the_blocking_pool() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = GlobalCache::new(directory.path()).unwrap();
+        let manifest = digest('a');
+        let artifact = digest('b');
+        std::fs::write(cache.flat_blob_path(&artifact), [0u8; 8]).unwrap();
+        let reference = FlatRootfsRef {
+            schema: 1,
+            manifest_digest: manifest.to_string(),
+            derivation_digest: digest('c').to_string(),
+            artifact_digest: artifact.to_string(),
+            materializer_abi: 1,
+            uuid: "00".repeat(16),
+            virtual_size_bytes: 8,
+            inode_count: 2,
+            content_bytes: 0,
+        };
+        cache.write_flat_ref(&manifest, &reference).unwrap();
+
+        let held =
+            crate::storage_lease::StorageLease::exclusive(&cache.flat_ref_path(&manifest)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async move {
+            let read_cache = cache.clone();
+            let read_manifest = manifest.clone();
+            let reader =
+                tokio::spawn(async move { read_cache.read_flat_ref_async(&read_manifest).await });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+            // The single blocking worker must remain free so a cleanup worker can release `held`.
+            let marker = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                tokio::task::spawn_blocking(|| 42),
+            )
+            .await
+            .expect("blocking pool was starved by waiting read_flat_ref_async")
+            .unwrap();
+            assert_eq!(marker, 42);
+
+            drop(held);
+            assert_eq!(reader.await.unwrap().unwrap(), Some(reference));
+        });
     }
 
     #[test]
