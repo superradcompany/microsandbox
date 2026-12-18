@@ -672,13 +672,10 @@ pub(super) async fn remove_snapshot_report(
         )));
     }
 
-    let had_released_memory = released_memory.is_some();
-    if let Some(memory_id) = released_memory {
-        super::deletion::record_pending_memory_evictions_before_delete(
-            local,
-            std::collections::BTreeSet::from([memory_id]),
-        )
-        .await;
+    let released_memory_ids: std::collections::BTreeSet<_> = released_memory.into_iter().collect();
+    if !released_memory_ids.is_empty() {
+        super::deletion::record_pending_memory_evictions_before_delete(local, &released_memory_ids)
+            .await;
     }
 
     // Group publication pairs member retirement with its recorded-parent head fallback.
@@ -731,7 +728,9 @@ pub(super) async fn remove_snapshot_report(
     {
         tracing::warn!(%error, source, "checkpoint objects of removed snapshot were kept");
     }
-    if had_released_memory {
+    if !released_memory_ids.is_empty() {
+        super::deletion::record_pending_memory_evictions_before_delete(local, &released_memory_ids)
+            .await;
         super::deletion::evict_pending_snapshot_memory_cache(local).await;
     }
     Ok(Some(report))

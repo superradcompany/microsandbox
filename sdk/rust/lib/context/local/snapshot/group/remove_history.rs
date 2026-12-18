@@ -85,12 +85,10 @@ async fn remove_observed(
             )));
         }
     }
-    let had_memory_ids = !prepared.memory_ids.is_empty();
-    deletion::record_pending_memory_evictions_before_delete(
-        local,
-        std::mem::take(&mut prepared.memory_ids),
-    )
-    .await;
+    let memory_ids = std::mem::take(&mut prepared.memory_ids);
+    if !memory_ids.is_empty() {
+        deletion::record_pending_memory_evictions_before_delete(local, &memory_ids).await;
+    }
     let prepared = super::blocking(move || {
         #[cfg(windows)]
         let mut prepared = prepared;
@@ -140,7 +138,8 @@ async fn remove_observed(
             tracing::warn!(%error, source, "checkpoint objects of removed group were kept");
         }
     }
-    if had_memory_ids {
+    if !memory_ids.is_empty() {
+        deletion::record_pending_memory_evictions_before_delete(local, &memory_ids).await;
         deletion::evict_pending_snapshot_memory_cache(local).await;
     }
     Ok(report)

@@ -295,7 +295,7 @@ async fn recover_parent_owned(
     }
     let recorded = !recovered_memory_ids.is_empty();
     if recorded {
-        record_pending_memory_evictions_before_delete(local, recovered_memory_ids).await;
+        record_pending_memory_evictions_before_delete(local, &recovered_memory_ids).await;
     }
     if recorded || deleted_rows {
         evict_pending_snapshot_memory_cache(local).await;
@@ -427,7 +427,7 @@ async fn clear_pending_memory_evictions(
 
 pub(super) async fn record_pending_memory_evictions_before_delete(
     local: &LocalContext,
-    candidates: BTreeSet<microsandbox_image::checkpoint::ObjectId>,
+    candidates: &BTreeSet<microsandbox_image::checkpoint::ObjectId>,
 ) {
     if candidates.is_empty() || !is_default_cache_path(local).await {
         return;
@@ -439,7 +439,7 @@ pub(super) async fn record_pending_memory_evictions_before_delete(
             return;
         }
     };
-    if let Err(error) = record_pending_memory_evictions(pools.write(), &candidates).await {
+    if let Err(error) = record_pending_memory_evictions(pools.write(), candidates).await {
         tracing::warn!(%error, "could not record pending memory cache eviction");
     }
 }
