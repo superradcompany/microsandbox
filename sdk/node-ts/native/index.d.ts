@@ -2311,6 +2311,8 @@ export interface ImagePruneReportJs {
   layersRemoved: number
   fsmetaRemoved: number
   vmdkRemoved: number
+  flatRefsRemoved: number
+  flatBlobsRemoved: number
   skippedInUse: number
   bytesReclaimed?: number
 }

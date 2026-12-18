@@ -771,6 +771,14 @@ Summarizes the artifacts removed by [`Image.Prune`](#image-prune), [`Image.Prune
     <div className="msb-param-desc">VMDK files removed</div>
   </div>
   <div className="msb-param">
+    <div className="msb-param-key"><code>FlatRefsRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Manifest-keyed flat rootfs reference files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>FlatBlobsRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Content-addressed flat ext4 rootfs blobs removed</div>
+  </div>
+  <div className="msb-param">
     <div className="msb-param-key"><code>BytesReclaimed</code><span className="msb-type">*uint64</span></div>
     <div className="msb-param-desc">Bytes reclaimed, or <code>nil</code> when unknown</div>
   </div>

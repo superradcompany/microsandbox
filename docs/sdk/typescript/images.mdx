@@ -215,11 +215,39 @@ Metadata for one image layer.
 
 Summary of cached image data removed by [`Image.prune()`](#image-prune).
 
-| Property | Type | Description |
-|----------|------|-------------|
-| `imageRefsRemoved` | `number` | Cached image references removed from the local image index |
-| `manifestsRemoved` | `number` | OCI manifests removed from the local image index |
-| `layersRemoved` | `number` | Layer records removed from the local image index |
-| `fsmetaRemoved` | `number` | Merged fsmeta EROFS artifacts removed from disk |
-| `vmdkRemoved` | `number` | VMDK descriptor artifacts removed from disk |
-| `bytesReclaimed` | `number \| null` | Best-effort measured bytes reclaimed from deleted artifacts |
+<p className="msb-label">Properties</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>imageRefsRemoved</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">Cached image references removed from the local image index</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>manifestsRemoved</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">OCI manifests removed from the local image index</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>layersRemoved</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">Layer records removed from the local image index</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>fsmetaRemoved</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">Merged fsmeta EROFS artifacts removed from disk</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>vmdkRemoved</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">VMDK descriptor artifacts removed from disk</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>flatRefsRemoved</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">Manifest-keyed flat rootfs reference files removed from disk</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>flatBlobsRemoved</code><span className="msb-type">number</span></div>
+    <div className="msb-param-desc">Content-addressed flat ext4 rootfs blobs removed from disk</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>bytesReclaimed</code><span className="msb-type">number | null</span></div>
+    <div className="msb-param-desc">Best-effort measured bytes reclaimed from deleted artifacts</div>
+  </div>
+</div>

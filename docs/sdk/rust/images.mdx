@@ -412,16 +412,42 @@ Options for removing cached image data.
 
 Summary of cached image data removed by [`Image::prune()`](#imageprune) and [`Image::prune_with_options()`](#imageprune_with_options).
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `image_refs_removed` | `u32` | Cached image references removed from the local image index |
-| `manifests_removed` | `u32` | OCI manifests removed from the local image index |
-| `layers_removed` | `u32` | Layer records removed from the local image index |
-| `fsmeta_removed` | `u32` | Merged fsmeta EROFS artifacts removed from disk |
-| `vmdk_removed` | `u32` | VMDK descriptor artifacts removed from disk |
-| `flat_refs_removed` | `u32` | Manifest-keyed flat rootfs reference files removed from disk |
-| `flat_blobs_removed` | `u32` | Content-addressed flat ext4 rootfs blobs removed from disk |
-| `bytes_reclaimed` | `Option<u64>` | Best-effort measured bytes reclaimed from deleted artifacts |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>image_refs_removed</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">Cached image references removed from the local image index</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>manifests_removed</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">OCI manifests removed from the local image index</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>layers_removed</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">Layer records removed from the local image index</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>fsmeta_removed</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">Merged fsmeta EROFS artifacts removed from disk</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>vmdk_removed</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">VMDK descriptor artifacts removed from disk</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>flat_refs_removed</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">Manifest-keyed flat rootfs reference files removed from disk</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>flat_blobs_removed</code><span className="msb-type">u32</span></div>
+    <div className="msb-param-desc">Content-addressed flat ext4 rootfs blobs removed from disk</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>bytes_reclaimed</code><span className="msb-type">Option&lt;u64&gt;</span></div>
+    <div className="msb-param-desc">Best-effort measured bytes reclaimed from deleted artifacts</div>
+  </div>
+</div>
 
 ### ImageArchiveFormat
 

@@ -42,6 +42,8 @@ export interface ImagePruneReport {
   readonly layersRemoved: number;
   readonly fsmetaRemoved: number;
   readonly vmdkRemoved: number;
+  readonly flatRefsRemoved: number;
+  readonly flatBlobsRemoved: number;
   readonly bytesReclaimed: number | null;
 }
 
@@ -136,6 +138,8 @@ export class Image {
       layersRemoved: raw.layersRemoved,
       fsmetaRemoved: raw.fsmetaRemoved,
       vmdkRemoved: raw.vmdkRemoved,
+      flatRefsRemoved: raw.flatRefsRemoved ?? 0,
+      flatBlobsRemoved: raw.flatBlobsRemoved ?? 0,
       bytesReclaimed: numOrNull(raw.bytesReclaimed),
       skippedInUse: raw.skippedInUse ?? 0,
     };

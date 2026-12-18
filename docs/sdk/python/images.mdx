@@ -632,14 +632,42 @@ Metadata for a single image layer.
 
 Summary of cached image data removed by [`Image.prune()`](#image-prune).
 
-| Property | Type | Description |
-|----------|------|-------------|
-| `image_refs_removed` | `int` | Number of image refs removed |
-| `manifests_removed` | `int` | Number of manifests removed |
-| `layers_removed` | `int` | Number of layer blobs removed |
-| `fsmeta_removed` | `int` | Number of fsmeta sidecar files removed |
-| `vmdk_removed` | `int` | Number of VMDK files removed |
-| `bytes_reclaimed` | `int \| None` | Measured bytes reclaimed, or `None` when not measured |
+<p className="msb-label">Properties</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>image_refs_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of image refs removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>manifests_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of manifests removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>layers_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of layer blobs removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>fsmeta_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of fsmeta sidecar files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>vmdk_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of VMDK files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>flat_refs_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of manifest-keyed flat rootfs reference files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>flat_blobs_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of content-addressed flat ext4 rootfs blobs removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>bytes_reclaimed</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Measured bytes reclaimed, or <code>None</code> when not measured</div>
+  </div>
+</div>
 
 ### DiskImageFormat
 

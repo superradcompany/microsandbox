@@ -898,6 +898,8 @@ export interface NapiImagePruneReport {
   readonly layersRemoved: number;
   readonly fsmetaRemoved: number;
   readonly vmdkRemoved: number;
+  readonly flatRefsRemoved?: number;
+  readonly flatBlobsRemoved?: number;
   readonly bytesReclaimed: number | null | undefined;
 }
 

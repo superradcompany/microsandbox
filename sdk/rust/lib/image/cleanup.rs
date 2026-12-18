@@ -424,14 +424,18 @@ impl Image {
         let root = cache_dir.to_path_buf();
         let prep_cache = cache.clone();
         let prep_scope = scope.clone();
-        let (mut cleanup, journal, skipped_in_use, metadata_digests_map) =
-            tokio::task::spawn_blocking(move || {
-                prepare_isolated_batch(&root, &prep_cache, &initial_owners, &prep_scope, skipped)
-            })
-            .await
-            .map_err(|error| {
-                MicrosandboxError::Custom(format!("isolated image cleanup preparation: {error}"))
-            })??;
+        let PreparedIsolatedBatch {
+            mut cleanup,
+            journal,
+            skipped_in_use,
+            metadata_map: metadata_digests_map,
+        } = tokio::task::spawn_blocking(move || {
+            prepare_isolated_batch(&root, &prep_cache, &initial_owners, &prep_scope, skipped)
+        })
+        .await
+        .map_err(|error| {
+            MicrosandboxError::Custom(format!("isolated image cleanup preparation: {error}"))
+        })??;
 
         // Recheck durable DB owners AFTER acquiring all exclusive StorageLeases and BEFORE
         // unlinking. Any concurrent sandbox or snapshot either already committed to msb.db
@@ -1323,25 +1327,32 @@ pub(super) fn isolated_cache_manifest_layers_on_disk(
     Ok((manifests, layers, any_unreadable))
 }
 
+struct PreparedIsolatedBatch {
+    cleanup: Cleanup,
+    journal: Option<Journal>,
+    skipped_in_use: u32,
+    metadata_map: HashMap<PathBuf, Option<CachedImageMetadata>>,
+}
+
 fn prepare_isolated_batch(
     root: &Path,
     cache: &GlobalCache,
     owners: &IsolatedOwners,
     scope: &CleanupScope,
     skipped: HashSet<PathBuf>,
-) -> MicrosandboxResult<(
-    Cleanup,
-    Option<Journal>,
-    u32,
-    HashMap<PathBuf, Option<CachedImageMetadata>>,
-)> {
+) -> MicrosandboxResult<PreparedIsolatedBatch> {
     let mut cleanup = Cleanup {
         skipped,
         ..Default::default()
     };
     let mut report = ImagePruneReport::default();
     if owners.incomplete_sandbox_pins {
-        return Ok((cleanup, None, 0, HashMap::new()));
+        return Ok(PreparedIsolatedBatch {
+            cleanup,
+            journal: None,
+            skipped_in_use: 0,
+            metadata_map: HashMap::new(),
+        });
     }
 
     let kept_metadata_paths: HashSet<PathBuf> = scope
@@ -1460,10 +1471,16 @@ fn prepare_isolated_batch(
     }
 
     let journal = Journal::prepare(root, &cleanup.files)?;
-    Ok((cleanup, journal, report.skipped_in_use, metadata_map))
+    Ok(PreparedIsolatedBatch {
+        cleanup,
+        journal,
+        skipped_in_use: report.skipped_in_use,
+        metadata_map,
+    })
 }
 
-/// Filter `approved_files` against freshly loaded DB pins while exclusive StorageLeases are held.
+/// Filter `approved_files` against freshly loaded DB pins and current on-disk `manifests/*.json`
+/// while exclusive StorageLeases are held.
 fn filter_isolated_approved_files(
     cache: &GlobalCache,
     fresh_owners: &IsolatedOwners,
@@ -1475,41 +1492,73 @@ fn filter_isolated_approved_files(
         return Ok(());
     }
 
-    // First drop any manifest metadata, fsmeta, vmdk, or flat ref newly pinned by fresh_owners.
-    let mut newly_retained_digests = fresh_owners.pinned_digests.clone();
-    let mut spared_any_manifest = false;
+    // First drop any manifests/*.json newly pinned by fresh_owners (re-reading from disk under
+    // the held exclusive lease so concurrent tag updates are observed).
     approved_files.retain(|path| {
-        if path.parent() == Some(cache.manifests_dir()) {
-            if fresh_owners.pinned_metadata_paths.contains(path) {
-                if let Some(meta) = metadata_map.get(path).and_then(Option::as_ref) {
-                    newly_retained_digests.insert(meta.manifest_digest.clone());
-                }
-                spared_any_manifest = true;
-                return false;
-            }
-            if let Some(meta) = metadata_map.get(path).and_then(Option::as_ref)
-                && fresh_owners.pinned_digests.contains(&meta.manifest_digest)
-            {
-                spared_any_manifest = true;
-                return false;
-            }
+        if path.parent() != Some(cache.manifests_dir()) {
             return true;
         }
-        if path.parent() == Some(cache.fsmeta_dir())
-            || path.parent() == Some(cache.vmdk_dir())
-            || path.parent() == Some(cache.flat_refs_dir())
-        {
-            if let Some(digest) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(digest_from_path_safe_stem)
-                && newly_retained_digests.contains(&digest.to_string())
-            {
-                spared_any_manifest = true;
-                return false;
-            }
+        if fresh_owners.pinned_metadata_paths.contains(path) {
+            return false;
         }
-        true
+        let fresh_meta = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<CachedImageMetadata>(&bytes).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return false,
+        };
+        let meta = fresh_meta
+            .as_ref()
+            .or_else(|| metadata_map.get(path).and_then(Option::as_ref));
+        !meta.is_some_and(|meta| fresh_owners.pinned_digests.contains(&meta.manifest_digest))
+    });
+
+    // Re-read EVERY surviving manifests/*.json currently on disk (including retained tags that
+    // may have been updated to a newer digest by a concurrent pull before backing-file leases
+    // were acquired).
+    let deleting_manifests: HashSet<&Path> = approved_files
+        .iter()
+        .filter(|path| path.parent() == Some(cache.manifests_dir()))
+        .map(PathBuf::as_path)
+        .collect();
+    let mut retained_digests = fresh_owners.pinned_digests.clone();
+    let mut retained_manifest_layers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut any_unreadable_retained_metadata = false;
+    for path in list_dir_files_with_ext(cache.manifests_dir(), "json")? {
+        if deleting_manifests.contains(path.as_path()) {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<CachedImageMetadata>(&bytes) {
+                Ok(meta) => {
+                    retained_digests.insert(meta.manifest_digest.clone());
+                    retained_manifest_layers
+                        .entry(meta.manifest_digest)
+                        .or_insert_with(|| meta.layers.into_iter().map(|l| l.diff_id).collect());
+                }
+                Err(_) => any_unreadable_retained_metadata = true,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => any_unreadable_retained_metadata = true,
+        }
+    }
+
+    // Drop any fsmeta, vmdk, or flat/refs whose digest is now retained (or fail closed if any
+    // surviving manifest metadata could not be parsed).
+    approved_files.retain(|path| {
+        let is_manifest_derived = path.parent() == Some(cache.fsmeta_dir())
+            || path.parent() == Some(cache.vmdk_dir())
+            || path.parent() == Some(cache.flat_refs_dir());
+        if !is_manifest_derived {
+            return true;
+        }
+        if any_unreadable_retained_metadata {
+            return false;
+        }
+        !path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(digest_from_path_safe_stem)
+            .is_some_and(|digest| retained_digests.contains(&digest.to_string()))
     });
 
     // Re-verify flat/blobs against all surviving flat/refs/*.json (not in approved_files).
@@ -1528,37 +1577,38 @@ fn filter_isolated_approved_files(
         }
     });
 
-    // If any new sandbox/snapshot appeared, re-verify layers fail-closed.
-    if spared_any_manifest {
-        let mut protected_layers = HashSet::new();
-        let mut unknown_layers = false;
-        for digest in &newly_retained_digests {
-            let found = metadata_map
+    // Re-verify layers/*.erofs fail-closed against all retained digests (including any manifest
+    // metadata captured in metadata_map for digests pinned directly in msb.db).
+    let mut protected_layers = HashSet::new();
+    let mut unknown_layers = any_unreadable_retained_metadata;
+    if !unknown_layers {
+        for digest in &retained_digests {
+            if let Some(layers) = retained_manifest_layers.get(digest) {
+                protected_layers.extend(layers.iter().cloned());
+            } else if let Some(meta) = metadata_map
                 .values()
                 .flatten()
-                .find(|meta| &meta.manifest_digest == digest);
-            if let Some(meta) = found {
-                for layer in &meta.layers {
-                    protected_layers.insert(layer.diff_id.clone());
-                }
+                .find(|meta| &meta.manifest_digest == digest)
+            {
+                protected_layers.extend(meta.layers.iter().map(|l| l.diff_id.clone()));
             } else {
                 unknown_layers = true;
                 break;
             }
         }
-        approved_files.retain(|path| {
-            if path.parent() != Some(cache.layers_dir()) {
-                return true;
-            }
-            if unknown_layers {
-                return false;
-            }
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(digest_from_path_safe_stem)
-                .is_some_and(|digest| !protected_layers.contains(&digest.to_string()))
-        });
     }
+    approved_files.retain(|path| {
+        if path.parent() != Some(cache.layers_dir()) {
+            return true;
+        }
+        if unknown_layers {
+            return false;
+        }
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(digest_from_path_safe_stem)
+            .is_some_and(|digest| !protected_layers.contains(&digest.to_string()))
+    });
 
     Ok(())
 }
@@ -3016,5 +3066,112 @@ mod tests {
         .unwrap();
         assert_eq!(report.layers_removed, 0);
         assert!(layer_path.exists());
+    }
+
+    #[tokio::test]
+    async fn isolated_cache_filter_spares_backing_files_when_retained_tag_advances() {
+        let home = tempfile::tempdir().unwrap();
+        let org_cache_dir = home.path().join("orgs").join("org-race");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+
+        let meta_a = metadata('a', '1');
+        let meta_b = metadata('b', '2');
+        let digest_b: Digest = meta_b.manifest_digest.parse().unwrap();
+        let blob_b: Digest = format!("sha256:{}", "f".repeat(64)).parse().unwrap();
+
+        for meta in [&meta_a, &meta_b] {
+            for path in org_cache.metadata_paths(meta).unwrap() {
+                std::fs::write(path, b"payload").unwrap();
+            }
+        }
+        write_flat_artifacts(&org_cache, &digest_b, &blob_b, b"new-flat-rootfs");
+
+        // Initially the retained tag points to A while B's backing files are already on disk.
+        let tag_ref: Reference = "docker.io/acme/app:latest".parse().unwrap();
+        org_cache
+            .write_image_metadata_async(&tag_ref, &meta_a)
+            .await
+            .unwrap();
+
+        let scope = CleanupScope {
+            dangling_only: true,
+            ..Default::default()
+        };
+        let owners = IsolatedOwners::default();
+        let mut prepared =
+            prepare_isolated_batch(&org_cache_dir, &org_cache, &owners, &scope, HashSet::new())
+                .unwrap();
+
+        // Before filtering under held leases, B's backing files were candidates for deletion.
+        let layer_b =
+            org_cache.layer_erofs_path(&format!("sha256:{}", "2".repeat(64)).parse().unwrap());
+        assert!(prepared.cleanup.files.contains(&layer_b));
+        assert!(
+            prepared
+                .cleanup
+                .files
+                .contains(&org_cache.fsmeta_erofs_path(&digest_b))
+        );
+        assert!(
+            prepared
+                .cleanup
+                .files
+                .contains(&org_cache.vmdk_path(&digest_b))
+        );
+        assert!(
+            prepared
+                .cleanup
+                .files
+                .contains(&org_cache.flat_ref_path(&digest_b))
+        );
+        assert!(
+            prepared
+                .cleanup
+                .files
+                .contains(&org_cache.flat_blob_path(&blob_b))
+        );
+
+        // Simulate a concurrent pull that updated the retained tag from A -> B after
+        // prepare_isolated_batch read manifests/*.json and before backing-file leases were taken.
+        std::fs::write(
+            org_cache.image_metadata_path(&tag_ref),
+            serde_json::to_vec(&meta_b).unwrap(),
+        )
+        .unwrap();
+
+        filter_isolated_approved_files(
+            &org_cache,
+            &owners,
+            &prepared.metadata_map,
+            &mut prepared.cleanup.files,
+        )
+        .unwrap();
+
+        // Every backing file for B must now be spared.
+        assert!(!prepared.cleanup.files.contains(&layer_b));
+        assert!(
+            !prepared
+                .cleanup
+                .files
+                .contains(&org_cache.fsmeta_erofs_path(&digest_b))
+        );
+        assert!(
+            !prepared
+                .cleanup
+                .files
+                .contains(&org_cache.vmdk_path(&digest_b))
+        );
+        assert!(
+            !prepared
+                .cleanup
+                .files
+                .contains(&org_cache.flat_ref_path(&digest_b))
+        );
+        assert!(
+            !prepared
+                .cleanup
+                .files
+                .contains(&org_cache.flat_blob_path(&blob_b))
+        );
     }
 }

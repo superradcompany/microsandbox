@@ -18,10 +18,24 @@ it("preserves busy-entry counts and accepts reports from older native libraries"
     imageRefsRemoved: 1, manifestsRemoved: 1, layersRemoved: 0,
     fsmetaRemoved: 1, vmdkRemoved: 1, bytesReclaimed: undefined,
   };
-  native.imagePrune.mockResolvedValue({ ...report, skippedInUse: 3 });
-  expect(await Image.prune()).toMatchObject({ skippedInUse: 3, bytesReclaimed: null });
+  native.imagePrune.mockResolvedValue({
+    ...report,
+    skippedInUse: 3,
+    flatRefsRemoved: 2,
+    flatBlobsRemoved: 1,
+  });
+  expect(await Image.prune()).toMatchObject({
+    skippedInUse: 3,
+    flatRefsRemoved: 2,
+    flatBlobsRemoved: 1,
+    bytesReclaimed: null,
+  });
   native.imagePrune.mockResolvedValue(report);
-  expect((await Image.prune()).skippedInUse).toBe(0);
+  expect(await Image.prune()).toMatchObject({
+    skippedInUse: 0,
+    flatRefsRemoved: 0,
+    flatBlobsRemoved: 0,
+  });
   await Image.prune({ danglingOnly: false });
   expect(native.imagePrune).toHaveBeenLastCalledWith(false);
 });

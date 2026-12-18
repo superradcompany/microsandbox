@@ -79,6 +79,8 @@ pub struct ImagePruneReportJs {
     pub layers_removed: u32,
     pub fsmeta_removed: u32,
     pub vmdk_removed: u32,
+    pub flat_refs_removed: u32,
+    pub flat_blobs_removed: u32,
     pub skipped_in_use: u32,
     pub bytes_reclaimed: Option<f64>,
 }
@@ -385,6 +387,8 @@ fn image_prune_report_to_js(report: ImagePruneReport) -> ImagePruneReportJs {
         layers_removed: report.layers_removed,
         fsmeta_removed: report.fsmeta_removed,
         vmdk_removed: report.vmdk_removed,
+        flat_refs_removed: report.flat_refs_removed,
+        flat_blobs_removed: report.flat_blobs_removed,
         skipped_in_use: report.skipped_in_use,
         bytes_reclaimed: report.bytes_reclaimed.map(|n| n as f64),
     }
