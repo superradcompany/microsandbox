@@ -3319,10 +3319,12 @@ pub enum NetworkRateLimitDirection {
 #[serde(default)]
 pub struct NetworkRateLimiterConfig {
     /// Guest-to-runtime (egress) rate limiter. Missing means unlimited.
+    #[config_patch(nullable)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub egress: Option<RateLimiterConfig>,
 
     /// Runtime-to-guest (ingress) rate limiter. Missing means unlimited.
+    #[config_patch(nullable)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingress: Option<RateLimiterConfig>,
 }
@@ -3370,6 +3372,10 @@ pub struct TokenBucketConfig {
 /// Invalid rate limiter configuration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RateLimitConfigError {
+    /// The network rate limiter configures neither egress nor ingress.
+    #[error("network rate limiter must configure at least one of egress or ingress")]
+    EmptyNetworkLimiter,
+
     /// The limiter has neither a bandwidth nor an ops bucket.
     #[error("rate limiter must configure at least one of bandwidth or ops")]
     EmptyLimiter,
@@ -3387,6 +3393,22 @@ pub enum RateLimitConfigError {
         /// Which bucket is invalid (`bandwidth` or `ops`).
         bucket: &'static str,
     },
+}
+
+impl NetworkRateLimiterConfig {
+    /// Validate that at least one direction is set and every configured direction is valid.
+    pub fn validate(&self) -> Result<(), RateLimitConfigError> {
+        if self.egress.is_none() && self.ingress.is_none() {
+            return Err(RateLimitConfigError::EmptyNetworkLimiter);
+        }
+        if let Some(egress) = &self.egress {
+            egress.validate()?;
+        }
+        if let Some(ingress) = &self.ingress {
+            ingress.validate()?;
+        }
+        Ok(())
+    }
 }
 
 impl RateLimiterConfig {

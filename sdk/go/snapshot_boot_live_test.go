@@ -48,7 +48,7 @@ func TestSnapshotBootOptionsLive(t *testing.T) {
 	}()
 	full := os.Getenv("MSB_BOOT_FULL") == "1"
 	if full {
-		for _, option := range []RestoreOption{WithRestoreInit(Init.Auto()), WithRestoreHostname("child")} {
+		for _, option := range []RestoreOption{WithRestoreInit(Init.Auto())} {
 			child, err := checkpoint.SpawnSandbox(ctx, names[2], option)
 			if err == nil {
 				_ = child.Close()

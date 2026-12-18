@@ -43,6 +43,8 @@ pub(crate) struct RestoreResources {
     pub nested_virt: Option<bool>,
     /// Captured agent advertisement; its policy remains authoritative on memory restore.
     pub agent_ready: Option<Ready>,
+    /// Guest restore-hostname protocol version advertised at original boot.
+    pub restore_hostname_version: Option<u8>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -60,6 +62,7 @@ impl RestoreResources {
         }
         self.portable_defaults_applied = false;
         self.agent_ready = None;
+        self.restore_hostname_version = None;
         self.nested_virt = None;
     }
 
@@ -77,14 +80,16 @@ impl RestoreResources {
                 MicrosandboxError::SnapshotIntegrity("checkpoint has no captured agent".into())
             })?;
 
-        let ready: Ready = serde_json::from_str(agent.binding.get("ready").ok_or_else(|| {
-            MicrosandboxError::SnapshotIntegrity("checkpoint has no captured Ready".into())
-        })?)
-        .map_err(|error| {
-            MicrosandboxError::SnapshotIntegrity(format!("invalid captured Ready: {error}"))
-        })?;
+        let ready: microsandbox_protocol::restore_transport::GuestReady =
+            serde_json::from_str(agent.binding.get("ready").ok_or_else(|| {
+                MicrosandboxError::SnapshotIntegrity("checkpoint has no captured Ready".into())
+            })?)
+            .map_err(|error| {
+                MicrosandboxError::SnapshotIntegrity(format!("invalid captured Ready: {error}"))
+            })?;
 
-        self.agent_ready = Some(ready);
+        self.agent_ready = Some(ready.public);
+        self.restore_hostname_version = ready.restore_hostname_version;
         Ok(())
     }
 
@@ -140,6 +145,14 @@ impl RestoreResources {
                     "a full snapshot must restore with its captured CPU and memory geometry".into(),
                 ));
             }
+        }
+        if self.agent_ready.is_some()
+            && requested.spec.runtime.hostname.is_some()
+            && self.restore_hostname_version != Some(1)
+        {
+            return Err(crate::MicrosandboxError::InvalidConfig(
+                "restored guest cannot replace its hostname before thaw; recreate the full snapshot with an updated agent or restore without a hostname".into(),
+            ));
         }
         Ok(())
     }

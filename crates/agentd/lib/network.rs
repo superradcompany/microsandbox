@@ -9,8 +9,77 @@ use crate::config::NetConfig;
 use crate::error::AgentdResult;
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Boot-time `/etc/hosts` inputs retained so a restore can replace the hostname
+/// without dropping the host alias written at boot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreHostContext {
+    pub(crate) host_alias: Option<String>,
+    pub(crate) gateway_ipv4: Option<Ipv4Addr>,
+    pub(crate) gateway_ipv6: Option<Ipv6Addr>,
+}
+
+pub(crate) struct UncommittedHostnameChange {
+    action: Option<Box<dyn FnOnce() + Send>>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl UncommittedHostnameChange {
+    pub(crate) fn commit(&mut self) {
+        self.action = None;
+    }
+
+    pub(crate) fn restore(mut self) {
+        if let Some(action) = self.action.take() {
+            action();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_callback(action: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            action: Some(Box::new(action)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn noop() -> Self {
+        Self { action: None }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl Drop for UncommittedHostnameChange {
+    fn drop(&mut self) {
+        if let Some(action) = self.action.take() {
+            action();
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+pub(crate) fn apply_restore_hostname(
+    context: &RestoreHostContext,
+    hostname: &str,
+) -> AgentdResult<UncommittedHostnameChange> {
+    linux::apply_hostname_atomic(
+        hostname,
+        context.host_alias.as_deref(),
+        context.gateway_ipv4,
+        context.gateway_ipv6,
+    )
+}
 
 /// Set the guest hostname and provision `/etc/hosts`. Each argument is
 /// optional; omitted pieces are skipped.
@@ -36,13 +105,11 @@ pub(crate) fn apply_hostname(
     gateway_ipv4: Option<Ipv4Addr>,
     gateway_ipv6: Option<Ipv6Addr>,
 ) -> AgentdResult<()> {
-    linux::write_hosts_file(hostname, host_alias, gateway_ipv4, gateway_ipv6)?;
-
     if let Some(name) = hostname {
         linux::set_hostname(name)?;
     }
 
-    Ok(())
+    linux::write_hosts_file(hostname, host_alias, gateway_ipv4, gateway_ipv6)
 }
 
 /// Apply the guest-side network configuration.
@@ -539,8 +606,197 @@ mod linux {
             .map_err(|e| AgentdError::Init(format!("failed to create /etc: {e}")))?;
         fs::write("/etc/hostname", format!("{name}\n"))
             .map_err(|e| AgentdError::Init(format!("failed to write /etc/hostname: {e}")))?;
+        fs::set_permissions(
+            "/etc/hostname",
+            fs::Permissions::from_mode(ETC_NETWORK_FILE_MODE),
+        )
+        .map_err(|e| AgentdError::Init(format!("failed to chmod /etc/hostname: {e}")))?;
 
         Ok(())
+    }
+
+    /// Atomically updates `/etc/hosts`, kernel UTS hostname, and `/etc/hostname`
+    /// during full-memory restore, falling back to in-place writes when a file
+    /// bind mount causes `rename` to return `EBUSY`.
+    pub fn apply_hostname_atomic(
+        hostname: &str,
+        host_alias: Option<&str>,
+        gateway_ipv4: Option<Ipv4Addr>,
+        gateway_ipv6: Option<Ipv6Addr>,
+    ) -> AgentdResult<super::UncommittedHostnameChange> {
+        fs::create_dir_all("/etc")
+            .map_err(|e| AgentdError::Init(format!("failed to create /etc: {e}")))?;
+
+        let hosts_contents =
+            super::hosts_file_contents(Some(hostname), host_alias, gateway_ipv4, gateway_ipv6);
+        let hostname_contents = format!("{hostname}\n");
+        let staged_hosts = stage_etc_file("hosts", &hosts_contents)?;
+        let previous_uts = unistd::gethostname().ok();
+        let previous_hostname_file = fs::read("/etc/hostname").ok();
+        let previous_hosts_file = fs::read("/etc/hosts").ok();
+        let staged_hostname = match stage_etc_file("hostname", &hostname_contents) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = fs::remove_file(&staged_hosts);
+                return Err(error);
+            }
+        };
+
+        if let Err(e) = unistd::sethostname(hostname) {
+            let _ = fs::remove_file(&staged_hosts);
+            let _ = fs::remove_file(&staged_hostname);
+            return Err(AgentdError::Init(format!("sethostname({hostname}): {e}")));
+        }
+
+        if let Err(e) = replace_or_write_mounted(
+            &staged_hostname,
+            "/etc/hostname",
+            hostname_contents.as_bytes(),
+            previous_hostname_file.as_deref(),
+        ) {
+            let _ = fs::remove_file(&staged_hosts);
+            if let Some(prev) = previous_uts {
+                let _ = unistd::sethostname(prev);
+            }
+            return Err(AgentdError::Init(format!(
+                "failed to replace /etc/hostname: {e}"
+            )));
+        }
+
+        if let Err(e) = replace_or_write_mounted(
+            &staged_hosts,
+            "/etc/hosts",
+            hosts_contents.as_bytes(),
+            previous_hosts_file.as_deref(),
+        ) {
+            if let Some(prev) = previous_uts {
+                let _ = unistd::sethostname(prev);
+            }
+            restore_etc_file(
+                "hostname",
+                "/etc/hostname",
+                previous_hostname_file.as_deref(),
+            );
+            return Err(AgentdError::Init(format!(
+                "failed to replace /etc/hosts: {e}"
+            )));
+        }
+
+        Ok(super::UncommittedHostnameChange {
+            action: Some(Box::new(move || {
+                if let Some(prev) = previous_uts {
+                    let _ = unistd::sethostname(prev);
+                }
+                restore_etc_file(
+                    "hostname",
+                    "/etc/hostname",
+                    previous_hostname_file.as_deref(),
+                );
+                restore_etc_file("hosts", "/etc/hosts", previous_hosts_file.as_deref());
+            })),
+        })
+    }
+
+    fn restore_etc_file(label: &str, target: &str, previous: Option<&[u8]>) {
+        if let Some(prev_bytes) = previous {
+            if let Ok(rollback) = stage_etc_bytes(label, prev_bytes) {
+                let _ = replace_or_write_mounted(&rollback, target, prev_bytes, None);
+            } else {
+                let _ = write_mounted_with_rollback(target, prev_bytes, None);
+            }
+        } else {
+            let _ = fs::remove_file(target);
+        }
+    }
+
+    fn replace_or_write_mounted(
+        staged: &std::path::Path,
+        target: &str,
+        contents: &[u8],
+        previous: Option<&[u8]>,
+    ) -> io::Result<()> {
+        match fs::rename(staged, target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                let _ = fs::remove_file(staged);
+                write_mounted_with_rollback(target, contents, previous)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(staged);
+                Err(e)
+            }
+        }
+    }
+
+    fn write_mounted_with_rollback(
+        target: &str,
+        contents: &[u8],
+        previous: Option<&[u8]>,
+    ) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let mut file = fs::OpenOptions::new().write(true).open(target)?;
+        let result = file
+            .write_all(contents)
+            .and_then(|()| file.set_len(contents.len() as u64));
+        if let Err(error) = result {
+            if let Some(prev) = previous
+                && file.seek(SeekFrom::Start(0)).is_ok()
+                && file.write_all(prev).is_ok()
+            {
+                let _ = file.set_len(prev.len() as u64);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn stage_etc_file(label: &str, contents: &str) -> AgentdResult<std::path::PathBuf> {
+        stage_etc_bytes(label, contents.as_bytes())
+    }
+
+    fn stage_etc_bytes(label: &str, contents: &[u8]) -> AgentdResult<std::path::PathBuf> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let pid = std::process::id();
+        for attempt in 0..32u32 {
+            let path = std::path::PathBuf::from(format!("/etc/.msb-{label}-{pid}-{attempt}.tmp"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(ETC_NETWORK_FILE_MODE)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(contents) {
+                        let _ = fs::remove_file(&path);
+                        return Err(AgentdError::Init(format!(
+                            "failed to write staged /etc/{label}: {e}"
+                        )));
+                    }
+                    if let Err(e) =
+                        file.set_permissions(fs::Permissions::from_mode(ETC_NETWORK_FILE_MODE))
+                    {
+                        let _ = fs::remove_file(&path);
+                        return Err(AgentdError::Init(format!(
+                            "failed to chmod staged /etc/{label}: {e}"
+                        )));
+                    }
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(AgentdError::Init(format!(
+                        "failed to stage /etc/{label}: {e}"
+                    )));
+                }
+            }
+        }
+        Err(AgentdError::Init(format!(
+            "failed to allocate staging file for /etc/{label}"
+        )))
     }
 
     /// Writes `/etc/hosts` with localhost aliases and an optional hostname entry.
@@ -552,11 +808,9 @@ mod linux {
     ) -> AgentdResult<()> {
         fs::create_dir_all("/etc")
             .map_err(|e| AgentdError::Init(format!("failed to create /etc: {e}")))?;
-        fs::write(
-            "/etc/hosts",
-            super::hosts_file_contents(hostname, host_alias, gateway_ipv4, gateway_ipv6),
-        )
-        .map_err(|e| AgentdError::Init(format!("failed to write /etc/hosts: {e}")))?;
+        let content = super::hosts_file_contents(hostname, host_alias, gateway_ipv4, gateway_ipv6);
+        fs::write("/etc/hosts", &content)
+            .map_err(|e| AgentdError::Init(format!("failed to write /etc/hosts: {e}")))?;
         fs::set_permissions(
             "/etc/hosts",
             fs::Permissions::from_mode(ETC_NETWORK_FILE_MODE),

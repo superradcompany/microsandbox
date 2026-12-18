@@ -283,7 +283,7 @@ export interface NapiRestoreBuilderSetters {
   init(cmd: string, args?: string[]): this;
   /** Guest PID 1 with arguments and environment, for disk boot only. */
   initWith(cmd: string, configure: (b: NapiInitOptionsBuilder) => NapiInitOptionsBuilder): this;
-  /** Disk boot only; must be nonempty and fit within 64 UTF-8 bytes. */
+  /** Guest hostname; applied on disk boot and full-memory resume. Must be nonempty and fit within 64 UTF-8 bytes. */
   hostname(name: string): this;
   /** Host policy only: does not configure DNS, TLS, or guest bootstrap. */
   networkPolicy(policy: NetworkPolicy | NapiNetworkPolicyBuilder): this;

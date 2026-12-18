@@ -67,6 +67,25 @@ pub fn validate_hostname(hostname: Option<&str>) -> TypesResult<()> {
     Ok(())
 }
 
+/// Validate a replacement hostname applied during a full-memory restore thaw.
+pub fn validate_restore_hostname(hostname: Option<&str>) -> TypesResult<()> {
+    validate_hostname(hostname)?;
+    let Some(hostname) = hostname else {
+        return Ok(());
+    };
+
+    if !hostname
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+    {
+        return Err(TypesError::invalid_config(
+            "hostname must contain only ASCII letters, digits, dots, hyphens, and underscores",
+        ));
+    }
+
+    Ok(())
+}
+
 /// Derive a guest hostname from a sandbox name while fitting within [`MAX_HOSTNAME_BYTES`].
 pub fn hostname_from_sandbox_name(name: &str) -> String {
     if name.len() <= MAX_HOSTNAME_BYTES {
@@ -242,5 +261,26 @@ mod tests {
                 .to_string(),
             "invalid config: hostname is too long: 65 bytes (max 64)"
         );
+    }
+
+    #[test]
+    fn validate_hostname_preserves_legacy_non_ascii_hostnames() {
+        validate_hostname(Some("café")).unwrap();
+    }
+
+    #[test]
+    fn validate_restore_hostname_rejects_injection_control_and_non_ascii_characters() {
+        validate_restore_hostname(None).unwrap();
+        validate_restore_hostname(Some("tenant-01.prod_a")).unwrap();
+        for bad in [
+            "a\n10.0.0.1 evil.internal",
+            "a evil.internal",
+            "a\tb",
+            "a\0b",
+            "a#comment",
+            "café",
+        ] {
+            assert!(validate_restore_hostname(Some(bad)).is_err(), "{bad:?}");
+        }
     }
 }

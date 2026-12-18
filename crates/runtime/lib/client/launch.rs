@@ -142,6 +142,11 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// A full restore can replace the captured guest hostname before thaw.
+    /// Older runtimes omit this capability and reject the restore field.
+    #[serde(default)]
+    pub restore_hostname: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.
@@ -353,6 +358,10 @@ pub struct CheckpointRestoreConfig {
     /// Require private CoW memory rather than eager restoration.
     /// Kept inside the strict restore contract: an unsupported mode must not become a boot.
     pub forked: bool,
+    /// Replacement guest hostname applied before captured execution resumes.
+    /// Absent keeps the captured hostname; older runtimes reject a requested one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
     /// Path to the complete eager checkpoint closure.
     pub closure: PathBuf,
     /// Expected algorithm-qualified composite checkpoint root.
@@ -557,6 +566,10 @@ impl LaunchConfig {
                             .into(),
                     );
                 }
+                if let Some(hostname) = &restore.hostname {
+                    microsandbox_types::validate_restore_hostname(Some(hostname))
+                        .map_err(|error| format!("invalid restore hostname: {error}"))?;
+                }
                 if config.startup.is_some() {
                     return Err("restore cannot execute a fresh startup command".into());
                 }
@@ -656,6 +669,7 @@ mod tests {
                 unavailable_disks: Default::default(),
                 local_branch: false,
                 forked: true,
+                hostname: None,
                 closure: "/owned/child/restore".into(),
                 checkpoint_root: "blake3:captured-root".into(),
                 checkpoint_id: "captured".into(),
@@ -716,6 +730,23 @@ mod tests {
             .unwrap()
             .remove("forked");
         assert!(decode(request).is_err());
+    }
+
+    #[test]
+    fn restore_hostname_is_strict_and_absent_by_default() {
+        let encoded = restore_request();
+        let fields = encoded["checkpoint_restore"].as_object().unwrap();
+        assert!(!fields.contains_key("hostname"));
+
+        let mut request = restore_request();
+        request["checkpoint_restore"]["hostname"] = "tenant-a".into();
+        let decoded = decode(request).unwrap().checkpoint_restore.unwrap();
+        assert_eq!(decoded.hostname.as_deref(), Some("tenant-a"));
+        for invalid in [String::new(), "y".repeat(65)] {
+            let mut request = restore_request();
+            request["checkpoint_restore"]["hostname"] = invalid.clone().into();
+            assert!(decode(request).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

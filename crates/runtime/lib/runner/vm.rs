@@ -1515,6 +1515,11 @@ fn run(
     let relay_exit_handle = exit_handle.clone();
     let relay_exit_reason = Arc::clone(&exit_reason);
     let restore_control = restored_agent.as_ref().map(|_| vm.control_handle());
+    let restore_hostname = config
+        .vm
+        .checkpoint_restore
+        .as_ref()
+        .and_then(|restore| restore.hostname.clone());
     let metrics_vm_control = vm.control_handle();
     let restore_runtime_dir = config.runtime_dir.clone();
     let relay_boot_log_dir = config.log_dir.clone();
@@ -1528,6 +1533,7 @@ fn run(
                 relay.activate_restored(
                     control,
                     restored,
+                    restore_hostname.as_deref(),
                     &restore_runtime_dir,
                     &restore_startup_progress,
                 )?;

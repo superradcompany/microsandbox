@@ -31,9 +31,7 @@ async def test_snapshot_destination_init_and_hostname(sandbox_name, full):
         digest = checkpoint.digest
         before = await checkpoint.verify()
         if full:
-            for options in [
-                {"init": "auto"}, {"hostname": "source-host"},
-            ]:
+            for options in [{"init": "auto"}]:
                 for progress in [False, True]:
                     name = sandbox_name("boot-refuse")
                     names.append(name)

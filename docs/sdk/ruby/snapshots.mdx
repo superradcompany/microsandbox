@@ -224,7 +224,7 @@ Control retrieval of the snapshot's recorded image digest. The default `if-missi
 
 `ports` is an array of `{ host: 8080, guest: 80, bind: "127.0.0.1", protocol: :tcp }` hashes; bind is optional and protocol defaults to TCP. `vsock` is an array of `{ path: "/run/service.sock", port: 5000, datagram: false }`. `volumes` maps guest paths to hashes containing exactly one of `bind`, `named`, or `disk`, with optional `readonly: true`. For example: `volumes: { "/data" => { bind: "./data", readonly: true } }`. `captured_volumes` lists guest paths whose private captured disks should be selected. Explicit local host paths are captured when the method is called; remote backend paths are not resolved against the client directory.
 
-Unknown keywords are rejected. Source/image replacement and automatic startup commands are not accepted; entrypoint/CMD configure future commands only. Full-memory restore preserves captured execution and refuses changes to boot security, init, or hostname before child execution.
+Unknown keywords are rejected. Source/image replacement and automatic startup commands are not accepted; entrypoint/CMD configure future commands only. Full-memory restore preserves captured execution and refuses changes to boot security or init before child execution.
 
 #### init
 
@@ -260,7 +260,7 @@ Attach destination sandbox labels without changing source snapshot labels. Avail
 hostname: "worker"
 ```
 
-Set a nonempty guest hostname of at most 64 UTF-8 bytes for disk boot. Full-memory resume refuses replacement even when the requested name matches the source.
+Set a nonempty guest hostname of at most 64 ASCII bytes (`[A-Za-z0-9._-]`) for disk boot or full-memory resume. On full-memory resume, the guest updates its kernel hostname and rewrites `/etc/hosts` before captured processes run again; older snapshots whose guest agent cannot replace it fail closed.
 
 A capture can publish successfully and then raise `SnapshotSourceRecoveryError` because the source failed to recover. Its `artifact` hash retains the published kind, path, snapshot identity, digest and `head_update` for an installed capture. This head outcome belongs to the capture even if another operation later changes the head. Archive-only capture and older producers omit it. Recovery locators do not prove that the source is running or safe to resume.
 

@@ -424,7 +424,8 @@ pub fn select_network_policy_defaults(
             retain(NetworkPolicyClear::EgressRateLimit),
             &mut observations,
         )
-        .map(rate),
+        .map(rate)
+        .map(Some),
         ingress: project_optional(
             rate_limiter.as_ref(),
             |v| v.ingress.clone(),
@@ -433,7 +434,8 @@ pub fn select_network_policy_defaults(
             retain(NetworkPolicyClear::IngressRateLimit),
             &mut observations,
         )
-        .map(rate),
+        .map(rate)
+        .map(Some),
     };
     if rate_patch.egress.is_some() || rate_patch.ingress.is_some() {
         selected.defaults.rate_limiter = Some(rate_patch);

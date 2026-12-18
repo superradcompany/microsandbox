@@ -145,6 +145,10 @@ pub(super) fn validate_hostname(hostname: Option<&str>) -> MicrosandboxResult<()
     microsandbox_types::validate_hostname(hostname).map_err(Into::into)
 }
 
+pub(super) fn validate_restore_hostname(hostname: Option<&str>) -> MicrosandboxResult<()> {
+    microsandbox_types::validate_restore_hostname(hostname).map_err(Into::into)
+}
+
 pub(crate) fn sandbox_name_validation_message(name: &str) -> Option<String> {
     validate_sandbox_name(name).err().map(|err| err.to_string())
 }

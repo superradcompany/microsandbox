@@ -1213,7 +1213,7 @@ Select the destination host proxy before disk boot or full-memory resume. This p
 hostname: str | None = None
 ```
 
-Set a nonempty guest hostname of at most 64 UTF-8 bytes for disk boot. Full-memory resume refuses replacement even when the requested name matches the source. `None` leaves the choice unspecified.
+Set a nonempty guest hostname of at most 64 UTF-8 bytes. On full-memory resume the restored guest applies it before captured processes run; restoring a snapshot whose guest agent cannot replace its hostname fails instead of keeping the captured name. `None` leaves the choice unspecified.
 
 Image, replacement, and automatic startup-command options are not accepted; entrypoint/CMD configure future commands only. Full restore requires matching CPU and memory settings, keeps captured network devices, and cannot apply a new guest security profile. Use disk-only restore to change these.
 

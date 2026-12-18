@@ -657,6 +657,24 @@ impl SandboxConfig {
             && http.secret_deny_message.is_none()
     }
 
+    #[cfg(feature = "local")]
+    pub(crate) fn will_resume_memory(&self) -> bool {
+        if self.snapshot_restore_mode == SnapshotRestoreMode::DiskOnly {
+            return false;
+        }
+        self.checkpoint_restore.is_some()
+            || self
+                .restore_resources
+                .archive_manifest
+                .as_ref()
+                .is_some_and(|manifest| {
+                    matches!(
+                        manifest.state,
+                        crate::snapshot::SnapshotState::Checkpoint(_)
+                    )
+                })
+    }
+
     /// Validate only caller-supplied boot choices, never resolved defaults.
     pub(crate) fn validate_restore_options(
         &self,
@@ -664,6 +682,12 @@ impl SandboxConfig {
         mode: SnapshotRestoreMode,
     ) -> MicrosandboxResult<()> {
         self.restore_boot_overrides.validate_scope(scope, mode)?;
+        if scope == SnapshotScope::Full
+            && mode == SnapshotRestoreMode::Full
+            && self.restore_boot_overrides.hostname
+        {
+            super::validate_restore_hostname(self.spec.runtime.hostname.as_deref())?;
+        }
         if let Some(options) = &self.caller_config_overrides {
             options.validate_for_restore(scope, mode)?;
         }
@@ -2724,6 +2748,7 @@ mod tests {
                     unavailable_disks: Default::default(),
                     local_branch: false,
                     forked: false,
+                    hostname: None,
                     closure: PathBuf::from("/tmp/checkpoint"),
                     checkpoint_root:
                         "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

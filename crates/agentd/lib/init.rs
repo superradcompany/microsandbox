@@ -24,11 +24,13 @@ pub fn prepare_bootstrap_console() -> AgentdResult<()> {
 /// networking and prepares runtime directories.
 ///
 /// Consumes the [`BootParams`] by value — the data is one-shot and not
-/// needed after init returns.
+/// needed after init returns. Only the `/etc/hosts` inputs a restored guest
+/// needs to replace its hostname are returned.
 pub fn init(
     mut params: BootParams,
     before_user_mounts: impl FnOnce() -> AgentdResult<()>,
-) -> AgentdResult<()> {
+) -> AgentdResult<network::RestoreHostContext> {
+    let restore_host = params.restore_host_context();
     rlimit::apply_baseline(&params.rlimits)?;
     linux::mount_filesystems()?;
     linux::mount_runtime()?;
@@ -47,9 +49,9 @@ pub fn init(
     )?;
     network::apply_hostname(
         params.hostname.as_deref(),
-        params.host_alias.as_deref(),
-        params.net_ipv4.as_ref().map(|v4| v4.gateway),
-        params.net_ipv6.as_ref().map(|v6| v6.gateway),
+        restore_host.host_alias.as_deref(),
+        restore_host.gateway_ipv4,
+        restore_host.gateway_ipv6,
     )?;
     linux::ensure_standard_tmp_permissions()?;
     network::apply_network_config(params.network())?;
@@ -57,7 +59,7 @@ pub fn init(
     tls::install_host_cas()?;
     linux::ensure_scripts_path_in_profile()?;
     linux::create_run_dir()?;
-    Ok(())
+    Ok(restore_host)
 }
 
 fn force_restricted_mount_flags(params: &mut BootParams) {

@@ -234,7 +234,7 @@ impl JsRestoreBuilder {
         Ok(self)
     }
 
-    /// Set the guest hostname for disk boot; full-memory resume rejects replacement.
+    /// Set the guest hostname, including on full-memory resume, where the guest applies it before captured processes run.
     #[napi]
     pub fn hostname(&mut self, hostname: String) -> Result<&Self> {
         self.inner = Some(self.take_inner()?.hostname(hostname));

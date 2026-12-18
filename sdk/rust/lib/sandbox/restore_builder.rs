@@ -7,7 +7,10 @@ use microsandbox_network::policy::NetworkPolicy;
 #[cfg(feature = "net")]
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 #[cfg(feature = "net")]
-use microsandbox_types::{DnsConfigPatch, NetworkSpecPatch, SandboxSpecPatch};
+use microsandbox_types::{
+    DnsConfigPatch, NetworkRateLimiterConfig, NetworkRateLimiterConfigPatch, NetworkSpecPatch,
+    SandboxSpecPatch,
+};
 
 #[cfg(feature = "net")]
 use super::SandboxConfigPatch;
@@ -46,6 +49,7 @@ pub struct RestoreBuilder {
 pub struct RestoreNetworkBuilder {
     policy: Option<NetworkPolicy>,
     patch: NetworkSpecPatch,
+    validation_error: Option<MicrosandboxError>,
 }
 
 /// Explicit boot-policy requests must survive deferred source resolution, even when their
@@ -76,7 +80,6 @@ impl RestoreBootOverrides {
         for (requested, label) in [
             (self.new_command, "starting a new command"),
             (self.init, "init replacement"),
-            (self.hostname, "hostname replacement"),
             (self.thp, "guest THP policy replacement"),
         ] {
             if requested {
@@ -283,8 +286,10 @@ impl RestoreBuilder {
         self
     }
 
-    /// Set the guest hostname for disk boot; full-memory resume rejects replacement.
-    /// The name must be nonempty and fit within Linux's 64-byte hostname limit.
+    /// Set the guest hostname, including on full-memory resume, where the restored guest
+    /// updates the kernel hostname and rewrites `/etc/hosts` before captured processes run again.
+    /// Full resume fails rather than keeping the captured hostname when the snapshot's guest agent
+    /// cannot replace it. The name must be nonempty and fit within Linux's 64-byte hostname limit.
     pub fn hostname(mut self, hostname: impl Into<String>) -> Self {
         self.inner = self.inner.hostname(hostname);
         self.inner
@@ -298,9 +303,8 @@ impl RestoreBuilder {
     /// Set the destination host's network policy before disk boot or captured execution resumes.
     /// This changes traffic admission, not the captured guest interface or TLS trust setup.
     #[cfg(feature = "net")]
-    pub fn network_policy(mut self, policy: NetworkPolicy) -> Self {
-        self.inner = self.inner.network(|network| network.policy(policy));
-        self
+    pub fn network_policy(self, policy: NetworkPolicy) -> Self {
+        self.network(|network| network.policy(policy))
     }
 
     /// Control retrieval of the snapshot's digest-pinned base image.
@@ -325,28 +329,45 @@ impl RestoreBuilder {
     where
         P: OutboundProxyConfig,
     {
-        self.inner = self.inner.proxy(configure);
+        use microsandbox_network::policy::BuildError::InvalidOutboundProxy;
+
+        let proxy = match configure(OutboundProxyBuilder::new()).build() {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                self.inner.build_error.get_or_insert_with(|| {
+                    MicrosandboxError::from(InvalidOutboundProxy {
+                        reason: error.to_string(),
+                    })
+                });
+                return self;
+            }
+        };
+        let proxy: microsandbox_types::OutboundProxy =
+            match serde_json::to_value(proxy).and_then(serde_json::from_value) {
+                Ok(proxy) => proxy,
+                Err(error) => {
+                    self.inner.build_error.get_or_insert(error.into());
+                    return self;
+                }
+            };
+        let patch = SandboxConfigPatch::new()
+            .spec(SandboxSpecPatch::new().network(NetworkSpecPatch::new().outbound_proxy(proxy)));
+        self.inner = self.inner.overlay(patch);
         self
     }
 
     /// Set the destination host's concurrent TCP connection limit; zero explicitly means unlimited.
     /// The limit is applied before disk boot or full-restore network activation.
     #[cfg(feature = "net")]
-    pub fn max_tcp_connections(mut self, limit: usize) -> Self {
-        self.inner = self
-            .inner
-            .network(|network| network.max_tcp_connections(limit));
-        self
+    pub fn max_tcp_connections(self, limit: usize) -> Self {
+        self.network(|network| network.max_tcp_connections(limit))
     }
 
     /// Set the destination host's concurrent UDP session limit; zero explicitly means unlimited.
     /// The limit is applied before disk boot or full-restore network activation.
     #[cfg(feature = "net")]
-    pub fn max_udp_connections(mut self, limit: usize) -> Self {
-        self.inner = self
-            .inner
-            .network(|network| network.max_udp_connections(limit));
-        self
+    pub fn max_udp_connections(self, limit: usize) -> Self {
+        self.network(|network| network.max_udp_connections(limit))
     }
 
     /// Deprecated alias for [`Self::max_tcp_connections`].
@@ -366,6 +387,7 @@ impl RestoreBuilder {
         let settings = configure(RestoreNetworkBuilder {
             policy: None,
             patch: NetworkSpecPatch::new(),
+            validation_error: None,
         });
         let network = match settings.into_patch() {
             Ok(network) => network,
@@ -522,7 +544,27 @@ impl RestoreNetworkBuilder {
         }
     }
 
+    /// Replace destination host network rate limits before disk boot or full-restore network
+    /// activation. Omitted directions (`None`) become unlimited, matching sandbox creation.
+    pub fn rate_limiter(mut self, limiter: NetworkRateLimiterConfig) -> Self {
+        if let Err(error) = limiter.validate() {
+            self.validation_error
+                .get_or_insert_with(|| MicrosandboxError::InvalidConfig(error.to_string()));
+            return self;
+        }
+        let patch = NetworkRateLimiterConfigPatch::new()
+            .set_egress(limiter.egress)
+            .set_ingress(limiter.ingress);
+        Self {
+            patch: self.patch.rate_limiter(patch),
+            ..self
+        }
+    }
+
     fn into_patch(self) -> MicrosandboxResult<NetworkSpecPatch> {
+        if let Some(error) = self.validation_error {
+            return Err(error);
+        }
         let Some(policy) = self.policy else {
             return Ok(self.patch);
         };
@@ -828,7 +870,6 @@ mod tests {
         for builder in [
             Sandbox::restore("saved").init("auto"),
             Sandbox::restore("saved").init_with("/sbin/init", |init| init.arg("--flag")),
-            Sandbox::restore("saved").hostname("child"),
         ] {
             let intent = config(&builder).restore_boot_overrides;
             assert!(
@@ -853,6 +894,31 @@ mod tests {
                 .restore_boot_overrides
                 .validate_scope(SnapshotScope::Full, SnapshotRestoreMode::Full)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn hostname_replacement_is_admitted_for_full_resume_and_recorded_as_explicit() {
+        use crate::snapshot::SnapshotScope;
+
+        let builder = Sandbox::restore("saved").name("child").hostname("tenant-a");
+        let config = config(&builder);
+        assert!(config.restore_boot_overrides.hostname);
+        assert_eq!(config.spec.runtime.hostname.as_deref(), Some("tenant-a"));
+        for (scope, mode) in [
+            (SnapshotScope::Full, SnapshotRestoreMode::Full),
+            (SnapshotScope::Full, SnapshotRestoreMode::DiskOnly),
+            (SnapshotScope::Disk, SnapshotRestoreMode::Full),
+        ] {
+            config
+                .restore_boot_overrides
+                .validate_scope(scope, mode)
+                .unwrap();
+        }
+        assert!(
+            !self::config(&Sandbox::restore("saved"))
+                .restore_boot_overrides
+                .hostname
         );
     }
 
@@ -1003,6 +1069,50 @@ mod tests {
         assert!(!config(&disabled).spec.network.enabled);
     }
 
+    #[cfg(feature = "net")]
+    #[test]
+    fn destination_rate_limiter_applies_to_restore_network_config() {
+        use microsandbox_types::{RateLimiterConfig, TokenBucketConfig};
+
+        let limiter = NetworkRateLimiterConfig {
+            egress: Some(RateLimiterConfig {
+                bandwidth: Some(TokenBucketConfig {
+                    size: 1_048_576,
+                    refill_time_ms: 1_000,
+                    one_time_burst: 524_288,
+                }),
+                ops: None,
+            }),
+            ingress: None,
+        };
+        let restore = Sandbox::restore("saved")
+            .name("child")
+            .network(|network| network.rate_limiter(limiter.clone()));
+
+        assert_eq!(
+            config(&restore).spec.network.rate_limiter,
+            Some(limiter.clone())
+        );
+        assert_eq!(
+            config(&restore)
+                .local_network_config()
+                .unwrap()
+                .rate_limiter,
+            Some(limiter)
+        );
+        assert!(restore.inner.config.spec.security_profile.is_none());
+        assert!(
+            restore
+                .inner
+                .config
+                .validate_for_restore(
+                    crate::snapshot::SnapshotScope::Full,
+                    SnapshotRestoreMode::Full,
+                )
+                .is_ok()
+        );
+    }
+
     #[cfg(all(feature = "cloud", feature = "net"))]
     #[tokio::test]
     async fn restore_dns_rebind_protection_rejects_remote_overrides() {
@@ -1112,5 +1222,84 @@ mod tests {
             other => panic!("expected DiskImage, got {other:?}"),
         }
         assert!(config(&restore).restore_resources.mapped.contains("/data2"));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn restore_rate_limiter_replaces_omitted_direction_and_survives_flat_network_setters() {
+        use microsandbox_types::{RateLimiterConfig, TokenBucketConfig};
+
+        let bucket = RateLimiterConfig {
+            bandwidth: Some(TokenBucketConfig {
+                size: 1_048_576,
+                refill_time_ms: 1_000,
+                one_time_burst: 0,
+            }),
+            ops: None,
+        };
+        let both = NetworkRateLimiterConfig {
+            egress: Some(bucket.clone()),
+            ingress: Some(bucket.clone()),
+        };
+        let egress_only = NetworkRateLimiterConfig {
+            egress: Some(bucket.clone()),
+            ingress: None,
+        };
+
+        let replaced = Sandbox::restore("saved")
+            .network(|n| n.rate_limiter(both))
+            .network(|n| n.rate_limiter(egress_only.clone()))
+            .proxy(|p| p.socks5("127.0.0.1:1080"))
+            .max_tcp_connections(16);
+        assert!(replaced.inner.build_error.is_none());
+        let patch_rate = replaced
+            .inner
+            .config
+            .spec
+            .network
+            .rate_limiter
+            .as_ref()
+            .expect("rate limiter patch recorded");
+        assert_eq!(patch_rate.egress, Some(Some(bucket.clone())));
+        assert_eq!(patch_rate.ingress, Some(None));
+        assert_eq!(
+            config(&replaced).spec.network.rate_limiter,
+            Some(egress_only)
+        );
+        assert!(config(&replaced).spec.network.outbound_proxy.is_some());
+        assert_eq!(config(&replaced).spec.network.max_tcp_connections, Some(16));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn restore_rate_limiter_rejects_empty_and_zero_buckets_at_builder() {
+        use microsandbox_types::{RateLimiterConfig, TokenBucketConfig};
+
+        let empty_both = Sandbox::restore("saved")
+            .network(|n| n.rate_limiter(NetworkRateLimiterConfig::default()));
+        assert!(empty_both.inner.build_error.is_some());
+
+        let empty_dir = Sandbox::restore("saved").network(|n| {
+            n.rate_limiter(NetworkRateLimiterConfig {
+                egress: Some(RateLimiterConfig::default()),
+                ingress: None,
+            })
+        });
+        assert!(empty_dir.inner.build_error.is_some());
+
+        let zero_size = Sandbox::restore("saved").network(|n| {
+            n.rate_limiter(NetworkRateLimiterConfig {
+                egress: Some(RateLimiterConfig {
+                    bandwidth: Some(TokenBucketConfig {
+                        size: 0,
+                        refill_time_ms: 1_000,
+                        one_time_burst: 0,
+                    }),
+                    ops: None,
+                }),
+                ingress: None,
+            })
+        });
+        assert!(zero_size.inner.build_error.is_some());
     }
 }

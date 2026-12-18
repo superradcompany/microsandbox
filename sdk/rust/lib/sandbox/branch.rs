@@ -767,6 +767,7 @@ async fn adopt_capture(
         unavailable_disks: Default::default(),
         local_branch: true,
         forked: true,
+        hostname: None,
         closure,
         checkpoint_root: String::new(),
         checkpoint_id: state.id.clone(),
