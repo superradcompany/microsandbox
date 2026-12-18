@@ -7,6 +7,7 @@
 
 mod create;
 pub(crate) use create::RETAINED_SANDBOX_PREFIX;
+mod inventory;
 #[cfg(target_os = "linux")]
 mod process_exit;
 #[cfg(target_os = "macos")]
@@ -44,6 +45,7 @@ use windows_sys::Win32::Foundation::CloseHandle;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
+use self::inventory::{RuntimeInspection, SandboxInventoryRow};
 use super::{LocalContext, creation};
 use crate::context::local::creation::CreationStorage;
 use crate::context::{
@@ -86,50 +88,10 @@ pub(crate) struct SandboxStartOptions<'a> {
     pub(crate) expected_config: Option<&'a str>,
 }
 
-struct SandboxInventoryRow {
-    model: sandbox_entity::Model,
-    runtime: RuntimeInspection,
-}
-
-enum RuntimeInspection {
-    Available {
-        pid: Option<i32>,
-    },
-    #[cfg(windows)]
-    AccessDenied,
-}
-
 enum RuntimeReconciliationError {
     Other(MicrosandboxError),
     #[cfg(windows)]
     AccessDenied(Box<sandbox_entity::Model>, io::Error),
-}
-
-//--------------------------------------------------------------------------------------------------
-// Methods
-//--------------------------------------------------------------------------------------------------
-
-impl SandboxInventoryRow {
-    async fn into_record(
-        mut self,
-        local: &LocalContext,
-        backend: Arc<dyn Context>,
-    ) -> SandboxRecord {
-        let pid = match self.runtime {
-            RuntimeInspection::Available { pid } => {
-                self.model.status = crate::sandbox::pause::projected_status(
-                    local,
-                    &self.model.name,
-                    self.model.status,
-                )
-                .await;
-                pid
-            }
-            #[cfg(windows)]
-            RuntimeInspection::AccessDenied => None,
-        };
-        SandboxRecord::from_local_model(backend, self.model, pid)
-    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -742,23 +704,6 @@ impl LocalContext {
         Ok((model, run.and_then(|run| run.pid)))
     }
 
-    /// Fetch a record for a lifecycle decision that requires observable runtime state.
-    #[cfg(windows)]
-    pub(crate) async fn get_for_lifecycle(
-        &self,
-        backend: Arc<dyn Context>,
-        name: &str,
-        expected_id: i32,
-    ) -> MicrosandboxResult<SandboxRecord> {
-        self.recover_replacement_for_lookup(name).await?;
-        let (model, pid) = self.sandbox_handle_state(name, Some(expected_id)).await?;
-        let row = SandboxInventoryRow {
-            model,
-            runtime: RuntimeInspection::Available { pid },
-        };
-        Ok(row.into_record(self, backend).await)
-    }
-
     async fn sandbox_handle_state_owned(
         &self,
         name: &str,
@@ -987,39 +932,6 @@ impl LocalContext {
             true,
         )
         .await
-    }
-
-    /// List and lookup can return the catalog row when Windows denies process observation.
-    async fn inspect_sandbox_runtime(
-        &self,
-        pools: &DbPools,
-        sandbox: sandbox_entity::Model,
-    ) -> MicrosandboxResult<SandboxInventoryRow> {
-        let run_dir = self.config().run_dir();
-        let sandboxes_dir = self.config().sandboxes_dir();
-        let result = Self::reconcile_sandbox_runtime(
-            pools,
-            sandbox,
-            Some((&run_dir, &sandboxes_dir)),
-            false,
-        )
-        .await;
-
-        match result {
-            Ok(model) => Ok(SandboxInventoryRow {
-                model,
-                runtime: RuntimeInspection::Available { pid: None },
-            }),
-            #[cfg(windows)]
-            Err(RuntimeReconciliationError::AccessDenied(model, error)) => {
-                tracing::warn!(sandbox = %model.name, %error, "could not verify the recorded runtime process");
-                Ok(SandboxInventoryRow {
-                    model: *model,
-                    runtime: RuntimeInspection::AccessDenied,
-                })
-            }
-            Err(RuntimeReconciliationError::Other(error)) => Err(error),
-        }
     }
 
     /// Reconcile runtime state with optional exact socket roots.
