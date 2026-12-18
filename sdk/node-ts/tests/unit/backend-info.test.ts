@@ -50,18 +50,17 @@ describe("explicit destination selection", () => {
       await run(`
         assert.equal(new RemoteContext({url: process.env.MSB_API_URL, apiKey: "fixture"}).kind, "remote");
         assert.equal(new LocalContext().kind, "local");
-        for (const resource of [Sandbox, Volume, Checkpoint]) {
+        for (const resource of [Sandbox, Volume, Checkpoint, Snapshot]) {
           await assert.rejects(resource.list(), /selected provider/);
         }
-        await assert.rejects(Snapshot.list(), /not supported/);
         await assert.rejects(Sandbox.local().get("absent"), SandboxNotFoundError);
       `, "cloud", "fixture");
-      expect(hits).toHaveLength(3);
+      expect(hits).toHaveLength(4);
       await run(`
         await assert.rejects(Sandbox.get("absent"), SandboxNotFoundError);
         await assert.rejects(Sandbox.remote().get("absent"), /selected provider/);
       `, "local", "fixture");
-      expect(hits).toHaveLength(4);
+      expect(hits).toHaveLength(5);
       await run('await assert.rejects(Sandbox.get("absent"), SandboxNotFoundError)', undefined, "fixture");
       writeFileSync(config, JSON.stringify({
         active_profile: "team",
@@ -69,7 +68,7 @@ describe("explicit destination selection", () => {
       }));
       await run("await assert.rejects(Sandbox.list(), /selected provider/)", undefined, "fixture");
       await run("await assert.rejects(Sandbox.list(), /MSB_API_KEY/)");
-      expect(hits).toHaveLength(5);
+      expect(hits).toHaveLength(6);
     } finally {
       if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
       rmSync(dir, { recursive: true, force: true });

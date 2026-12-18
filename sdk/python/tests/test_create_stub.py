@@ -47,6 +47,7 @@ EXPECTED_KWARGS = [
     "intercept_tls",
     "proxy",
     "secrets",
+    "secret_defaults",
     "secret_violation_action",
     "detached",
 ]

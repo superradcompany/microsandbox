@@ -83,7 +83,7 @@ msb snap import received --file ready.msb
 
 <Accordion title="Snapshot behavior, aliases, and backend support">
 
-Omit `--full` to save disk state for a fresh boot. The first command creates group `devbox-history` and its checkpoint `ready`. Full captures, live forks, groups, and archive operations are local-only. Use `msb fork devbox --names worker-a worker-b` to create children directly from the same live moment. See [Snapshots](/sandboxes/snapshots) for backend limits and resource bindings. Existing top-level `restore` and snapshot `save`/`load` commands remain supported.
+Omit `--full` to save disk state for a fresh boot. The first command creates group `devbox-history` and its checkpoint `ready`. Full captures, live forks, and archive operations are local-only; persistent cloud sandboxes support disk snapshot groups. Use `msb fork devbox --names worker-a worker-b` to create children directly from the same live moment. See [Snapshots](/sandboxes/snapshots) for backend limits and resource bindings. Existing top-level `restore` and snapshot `save`/`load` commands remain supported.
 
 </Accordion>
 

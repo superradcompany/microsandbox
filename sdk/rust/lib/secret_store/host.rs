@@ -28,16 +28,17 @@ impl HostSecretStore {
         SecretStoreStatus::resolve_ambient(None, None).map(|(status, _)| status)
     }
 
+    /// Verify a user-owned secret-store reference without accessing the backing store —
+    /// rejects empty values, null bytes, and the reserved `msb-managed/` prefix.
+    pub fn verify_reference(reference: &str) -> MicrosandboxResult<()> {
+        SecretStore::verify_user_reference(reference)
+    }
+
     /// Stores a secret value under an opaque user-owned reference.
     ///
     /// References starting with the reserved `msb-managed/` prefix are rejected.
     pub fn set(reference: &str, value: &str) -> MicrosandboxResult<()> {
-        SecretStore::verify_user_reference(reference)?;
-        if value.is_empty() {
-            return Err(MicrosandboxError::InvalidConfig(
-                "secret store value must not be empty".to_string(),
-            ));
-        }
+        SecretStore::verify_user_entry(reference, value)?;
 
         let store = SecretStore::from_ambient()?;
 
@@ -70,6 +71,16 @@ mod tests {
 
     #[test]
     fn rejects_invalid_and_reserved_references_before_store_access() {
+        assert!(HostSecretStore::verify_reference("team/api-key").is_ok());
+        assert!(HostSecretStore::verify_reference("").is_err());
+        assert!(HostSecretStore::verify_reference("bad\0reference").is_err());
+        assert!(
+            HostSecretStore::verify_reference("msb-managed/cat/owner/entry")
+                .unwrap_err()
+                .to_string()
+                .contains("msb-managed/")
+        );
+
         assert!(HostSecretStore::set("", "value").is_err());
         assert!(HostSecretStore::set("bad\0reference", "value").is_err());
         assert!(HostSecretStore::set("valid", "").is_err());

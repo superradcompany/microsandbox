@@ -357,7 +357,9 @@ The workdir must be an absolute path. When the change reaches a running sandbox 
 
 ### Rotate secrets
 
-Rotating the value of an existing secret is live because substitution happens at the host network boundary. Guest code keeps using the same placeholder while microsandbox begins injecting the new value:
+You can rotate an existing secret while the sandbox runs. Guest code keeps using the same placeholder because the host substitutes the value.
+
+On a local sandbox, new connections use the rotated value. Requests over existing connections keep using the previous value. If your client uses a connection pool, close its connections to the affected host so the next request uses the new value.
 
 <CodeGroup>
 ```bash CLI

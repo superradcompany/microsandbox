@@ -338,7 +338,9 @@ impl PassthroughFs {
             ));
         }
         // Open the root directory, contained beneath the anchor when one is set.
-        let root_fd = open_root(&cfg)?;
+        // SingleFileFs supplies a `probe_name` and never lists the parent directory;
+        // opening the anchor O_PATH on Linux avoids requiring Landlock READ_DIR on it.
+        let root_fd = open_root_with_mode(&cfg, probe_name.is_some())?;
 
         let probe_file = match probe_name {
             Some(name) => {
@@ -1090,22 +1092,33 @@ pub(crate) fn probe_strict_xattr_support(
 /// RESOLVE_NO_MAGICLINKS`; elsewhere it is a per-component `openat(O_NOFOLLOW)`
 /// walk with the same effect.
 pub(crate) fn open_root(cfg: &PassthroughConfig) -> io::Result<File> {
+    open_root_with_mode(cfg, false)
+}
+
+/// Open the mount root directory, optionally requesting an `O_PATH` handle on Linux.
+fn open_root_with_mode(cfg: &PassthroughConfig, path_only: bool) -> io::Result<File> {
     if cfg.no_symlink_root {
-        open_root_no_symlink(&cfg.root_dir)
+        open_root_no_symlink(&cfg.root_dir, path_only)
     } else {
-        open_dir_follow(&cfg.root_dir)
+        open_dir_follow(&cfg.root_dir, path_only)
     }
 }
 
+/// Choose directory open flags (`O_PATH` on Linux when listing is not needed).
+fn dir_open_flags(path_only: bool) -> i32 {
+    #[cfg(target_os = "linux")]
+    if path_only {
+        return libc::O_PATH | libc::O_DIRECTORY;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path_only;
+    libc::O_RDONLY | libc::O_DIRECTORY
+}
+
 /// Open a directory by path, following symlinks (`O_DIRECTORY`).
-fn open_dir_follow(path: &Path) -> io::Result<File> {
+fn open_dir_follow(path: &Path, path_only: bool) -> io::Result<File> {
     let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| platform::einval())?;
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY,
-        )
-    };
+    let fd = unsafe { libc::open(c.as_ptr(), dir_open_flags(path_only) | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(platform::linux_error(io::Error::last_os_error()));
     }
@@ -1120,7 +1133,7 @@ fn open_dir_follow(path: &Path) -> io::Result<File> {
 /// relative path resolves from the process working directory — in both cases the
 /// base is the only implicitly trusted object and is not attacker-controllable.
 /// A legitimately symlinked prefix must be canonicalized upstream.
-fn open_root_no_symlink(root_dir: &Path) -> io::Result<File> {
+fn open_root_no_symlink(root_dir: &Path, path_only: bool) -> io::Result<File> {
     // Collect the real path segments, refusing `..` and any drive prefix.
     let mut names = Vec::new();
     for comp in root_dir.components() {
@@ -1133,12 +1146,18 @@ fn open_root_no_symlink(root_dir: &Path) -> io::Result<File> {
 
     // Base: the real root for absolute paths, the working directory otherwise.
     // Neither is attacker-controllable and neither can be a symlink component we
-    // follow — resolution of the untrusted tail starts here.
-    let base = open_dir_follow(if root_dir.is_absolute() {
-        Path::new("/")
-    } else {
-        Path::new(".")
-    })?;
+    // follow — resolution of the untrusted tail starts here. When traversing to
+    // child components, open the base O_PATH on Linux so Landlock does not
+    // require READ_DIR on `/` (or `.`).
+    let base_path_only = path_only || !names.is_empty();
+    let base = open_dir_follow(
+        if root_dir.is_absolute() {
+            Path::new("/")
+        } else {
+            Path::new(".")
+        },
+        base_path_only,
+    )?;
     if names.is_empty() {
         return Ok(base);
     }
@@ -1155,7 +1174,7 @@ fn open_root_no_symlink(root_dir: &Path) -> io::Result<File> {
         let fd = platform::open_beneath(
             base.as_raw_fd(),
             rel_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY,
+            dir_open_flags(path_only),
             true,
         );
         if fd < 0 {
@@ -1166,15 +1185,19 @@ fn open_root_no_symlink(root_dir: &Path) -> io::Result<File> {
 
     // Portable fallback: walk one component at a time, each `openat` relative to
     // the previously opened real directory fd, so a component swapped mid-walk
-    // cannot redirect resolution.
+    // cannot redirect resolution. Intermediate components only anchor the next
+    // `openat`, so open them O_PATH on Linux to avoid requiring READ_DIR on
+    // ancestors.
     let mut dir = base;
-    for name in names {
+    let last_idx = names.len() - 1;
+    for (idx, name) in names.into_iter().enumerate() {
         let c = CString::new(name.as_bytes()).map_err(|_| platform::einval())?;
+        let step_path_only = path_only || idx < last_idx;
         let fd = unsafe {
             libc::openat(
                 dir.as_raw_fd(),
                 c.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                dir_open_flags(step_path_only) | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             )
         };
         if fd < 0 {

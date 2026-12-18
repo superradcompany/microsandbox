@@ -316,7 +316,7 @@ network:
 ```
 </CodeGroup>
 
-SOCKS4 accepts `user_id` instead of SOCKS5's `username` and `password_env`. SOCKS5 requires both authentication fields together. Literal password fields are rejected; `password_env` remains a destination environment reference until the existing credential resolver reads it. The same protocol and authentication checks apply to CLI flags and config files.
+SOCKS4 accepts `user_id`. HTTP CONNECT (`http://`) and SOCKS5 (`socks5://`) accept `username` paired with either `password_env` (a host environment variable name) or `password_store` (a user-owned host secret-store reference created with `msb secret set`). `password_env` and `password_store` are mutually exclusive, and literal password fields are rejected. References resolve on the host when the sandbox starts, and `password_store` rejects the reserved `msb-managed/` prefix. The same protocol and authentication checks apply to CLI flags and config files.
 
 A higher-priority file replaces the complete `proxy` value, including authentication; it cannot change the endpoint while inheriting credentials for the previous endpoint. The object therefore always requires `url`. A plain URL selects an unauthenticated proxy. An omitted or null `proxy` leaves lower-priority settings in place. Explicit `--proxy` and its authentication flags replace the file's complete proxy setting. These settings work for image-backed and snapshot-backed create/run. Older CLIs without this additive file field reject the configuration; existing files that omit it retain their behavior.
 
@@ -336,15 +336,30 @@ Ranges pair ports in ascending order and expand into individual mappings before 
 
 ### Secrets
 
-Every secret requires a non-empty destination allowlist. When `value` is omitted, the host environment variable with the same name is used. An exact `${NAME}` value records `NAME` as the host-side source instead of copying its plaintext into durable config.
+Every secret requires a non-empty destination allowlist. Supply its value in one of three ways:
+
+- Omit `value` to read the host environment variable with the same name.
+- Set `value` to a single-key object:
+  - `store`: a user-owned host secret-store reference created with `msb secret set <ref>` (local sandboxes only; rejects the reserved `msb-managed/` prefix; verbatim, no `${...}` interpolation).
+  - `env`: a host environment variable name (verbatim, no `${...}` interpolation).
+  - `literal`: a hardcoded secret value kept verbatim without `${...}` interpolation.
+  - `template`: a secret string with `${NAME}` placeholders interpolated from the host environment at parse time.
+- **Deprecated shorthand:** a bare string `value` (`"${NAME}"` for a deferred env reference, or any other string interpolated as a literal) remains supported for backward compatibility; prefer the explicit `value` object forms above in new files.
+
+In layered configs (`--file` or `--secret-conf`), setting `value` in a higher-priority file replaces the secret's source while preserving `allow` and substitution rules from lower layers.
 
 <CodeGroup>
 ```yaml YAML
 secrets:
   OPENAI_API_KEY:
+    value:
+      store: "openai-key"
     allow: ["api.openai.com"]
+  GITHUB_TOKEN:
+    allow: ["api.github.com"]
   DATABASE_URL:
-    value: "${DB_DSN}"
+    value:
+      env: "DB_DSN"
     allow: ["db.internal"]
     substitution:
       headers: false
@@ -399,7 +414,7 @@ The check uses built-in defaults. It does not select a backend, load global or m
 
 Image and snapshot availability, inherited image/snapshot settings, backend policy, runtime capabilities, host mount availability and disk identity, copy-source existence/type, and guest filesystem checks are skipped. Snapshot selector syntax is checked without opening the snapshot. Explicit `patch_files` are read and validated; patch copy sources are not read or inspected.
 
-Ordinary `${NAME}` references must be set in the checking process, as for `create`. Exact secret `value: "${NAME}"` references and omitted secret values remain unresolved; the secret policy is checked, but secret availability is not. Embedded references such as `prefix-${NAME}` interpolate immediately. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references remain deferred. No credential values are printed on success.
+Ordinary `${NAME}` references (including `secrets.<NAME>.value.template`) must be set in the checking process, as for `create`. Deferred secret references (`value.store`, `value.env`, deprecated exact `value: "${NAME}"`, and omitted `value`) and `value.literal` remain unresolved; reference syntax and secret policy are checked offline, while secret availability in the host environment or credential store is not. `registry.password_env` must be set because creation reads it while loading configuration. Proxy password references (`password_env` and `password_store`) remain deferred, with store reference syntax validated offline. No credential values are printed on success.
 
 </Accordion>
 
@@ -407,7 +422,7 @@ Ordinary `${NAME}` references must be set in the checking process, as for `creat
 
 Sandbox configuration is data, not a templating language. The loader rejects unknown fields, duplicate keys, multiple YAML documents, anchors, aliases, merge keys, and custom tags. Bare YAML 1.1 booleans such as `yes`, `no`, `on`, and `off` are rejected. Quote modes, sizes, durations, ports, domains, image references, and other typed strings.
 
-Only `${NAME}` environment substitution is supported. Substituted variables must exist when the config is loaded; an exact secret `value: "${NAME}"` is the exception because it records a host-side source that is resolved when the sandbox starts. Shell-style operators such as `${NAME:-fallback}`, includes, templates, loops, and expressions are not supported.
+Only `${NAME}` environment substitution is supported. Substituted variables must exist when the config is loaded, including inside `secrets.<NAME>.value.template`. `secrets.<NAME>.value.store`, `secrets.<NAME>.value.env`, `secrets.<NAME>.value.literal`, and `network.proxy.password_store` are kept verbatim without `${...}` expansion; deprecated exact `value: "${NAME}"` also stays deferred until sandbox start. Shell-style operators such as `${NAME:-fallback}`, includes, templates, loops, and expressions are not supported.
 
 Project envelope fields such as `sandboxes`, `volumes`, and `layers`, plus per-project fields such as `depends_on`, are rejected in single-sandbox configuration.
 

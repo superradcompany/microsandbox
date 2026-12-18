@@ -5,15 +5,15 @@ description: Create snapshots, fork sandboxes, and restore snapshots with the Go
 keywords: ["Go SDK", "Go snapshots", "microsandbox snapshots"]
 ---
 
-<Tooltip tip="Cloud supports disk capture from stopped persistent sandboxes, lookup, listing, removal, and restore. Live capture, full snapshots, groups, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud supports disk snapshot groups, live disk capture on persistent sandboxes, lookup, listing, removal, and restore. Full snapshots, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 See the [snapshot guide](/sandboxes/snapshots) for workflows and examples.
 
-Use snapshot objects or references on cloud. Local operations also accept a group head, `group:member`, or artifact path.
+Use snapshot objects, group names, `group:member` selectors, or managed IDs on cloud. Local operations also accept artifact paths.
 
 <span id="group-lifecycle-and-08-migration" />
 
-Use `provider.Snapshots().Get(ctx, name)` for a history and `provider.Checkpoints().Get(ctx, id)` for one checkpoint. A `*Snapshot` now represents a history. Code that previously used that type for an artifact should use `*Checkpoint`. Package-level artifact helpers such as `GetSnapshot` return a `*Checkpoint`. Both collections retain the selected provider. Cloud supports individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID. An explicit host-volume path restore selects the contents currently at that path.
+`*Snapshot` represents a history; code that previously used that type for an artifact should use `*Checkpoint`. See the [v0.8 migration](/migrations/v0.8) for the rename.
 
 ## Sandbox capture
 
@@ -54,7 +54,7 @@ if err != nil { return err }
 
 </Accordion>
 
-Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows, where local group operations return unsupported.
+Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows.
 
 ## Snapshot group methods
 
@@ -75,7 +75,7 @@ Open an existing local history directory, including groups captured or imported 
 func (s *Snapshots) Get(ctx context.Context, name string) (*SnapshotGroup, error)
 ```
 
-Open a named local history, including a headless group. Group operations on cloud return unsupported.
+Open a named history, including a headless group.
 
 <span id="group-list" />
 
@@ -167,6 +167,8 @@ func (group *SnapshotGroup) SpawnSandbox(ctx context.Context, name string, opts 
 
 Select the group head once and retain it throughout destination preparation. A headless group refuses spawning. The same methods on an exact checkpoint retain that checkpoint instead. Full checkpoints resume execution by default; disk checkpoints boot fresh. Destination options cannot change the source selector or backend. Empty `name` requests a generated destination name. See [Restore](#restore) for destination options.
 
+Spawning from an exact remote checkpoint requires a managed ID or a `group:member` selector.
+
 <span id="group-spawn-progress" />
 
 #### <span className="msb-recv">group.</span><span className="msb-hn">SpawnSandboxWithProgress()</span>
@@ -229,7 +231,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 func (g *SnapshotGroup) Inspect(ctx context.Context) (*SnapshotGroupInfo, error)
 ```
 
-Returns the group's name, backend path, optional head, member count and optional saved source binding. Head and count come from one protected metadata read. Field names include `CheckpointCount`, `Source.RecordedName`, `Source.CurrentName`, `Source.DatabaseUUID`, `Source.SandboxID`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox` or `different_catalog`. Saved and current names distinguish renames; identity is the catalog UUID plus sandbox row ID, so deleting and recreating the same name does not rebind the group.
+Returns the group's name, optional backend path (`nil` on cloud), optional head, member count, and optional saved source binding. Head and count come from one protected metadata read. Field names include `CheckpointCount`, `Source.RecordedName`, `Source.CurrentName`, optional `Source.DatabaseUUID`, and optional `Source.SandboxID`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox`, or `different_catalog`. Saved and current names distinguish renames; deleting and recreating a sandbox with the same name does not rebind the group.
 
 Source availability is observed separately from group metadata and is not a guarantee of later capture readiness. Inspection does not change the selected head or create a missing catalog identity. Invalid metadata and database failures remain errors, rather than being reported as unbound. Obtain a member with `GetCheckpoint` for its immutable metadata.
 
@@ -286,6 +288,8 @@ If removal commits but catalog cleanup fails, the call returns `*SnapshotRemoval
 
 ### SnapshotCaptureConfig
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>Name</code><span className="msb-type">string</span></div>
@@ -329,6 +333,8 @@ Pass the returned option to initial capture or group append. This option replace
 
 `MaximumDiskBytes` (`*uint64`) limits total logical file bytes, including metadata, dependencies, and sparse holes. Each declared file disk must also fit. Leave it nil for no size limit. Legacy `SnapshotLoadOptions` accepts the same field.
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>Dest</code><span className="msb-type">string</span></div>
@@ -347,6 +353,8 @@ Pass the returned option to initial capture or group append. This option replace
 <span id="group-create-result" />
 
 ### SnapshotCreateResult
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
@@ -367,6 +375,8 @@ Pass the returned option to initial capture or group append. This option replace
 
 ### CheckpointCaptureResult
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>Checkpoint</code><span className="msb-type">*Checkpoint</span></div>
@@ -381,6 +391,8 @@ Pass the returned option to initial capture or group append. This option replace
 <span id="group-import-result" />
 
 ### SnapshotImportResult
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
@@ -416,6 +428,8 @@ Pass the returned option to initial capture or group append. This option replace
 <span id="group-head-outcome" />
 
 ### SnapshotHeadUpdate
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
@@ -864,7 +878,7 @@ func SnapshotGroupHead(ctx context.Context, group string) (*string, error)
 func SetSnapshotGroupHead(ctx context.Context, group, id string) (*SnapshotHeadUpdate, error)
 ```
 
-Read the selected ID from a local group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
+Read the selected ID from a group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
 
 <span id="snapshot-groups" />
 
@@ -874,18 +888,34 @@ Read the selected ID from a local group, or explicitly set it to an installed me
 
 Options for `SnapshotLoadOptions`.
 
-| Option | Purpose |
-| --- | --- |
-| `Dest` | Parent directory containing groups. Defaults to the local snapshot store. |
-| `Base` | External snapshot or standalone archive for missing dependencies. |
-| `Group` | Destination group. Omit to create one group for the import. |
-| `SetHead` | Select the imported tip, even with divergent ancestry. Defaults to false; requires a unique tip. |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Dest</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Parent directory containing groups. Defaults to the local snapshot store.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Base</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">External snapshot or standalone archive for missing dependencies.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Group</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Destination group. Omit to create one group for the import.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SetHead</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Select the imported tip, even with divergent ancestry. Defaults to false; requires a unique tip.</div>
+  </div>
+</div>
 
 With divergent tips, the existing head stays selected; a new group has no head. Select a member explicitly. Identical members may be reused; conflicting identities fail. See [archive imports](/sandboxes/snapshots#import-archives).
 
 ## Sandbox methods
 
-Snapshots are taken from a resource returned by [`GetSandbox`](/sdk/go/sandbox#m-getsandbox). Local disk capture also supports a running or paused sandbox. Cloud requires a stopped persistent source.
+Snapshots are taken from a resource returned by [`GetSandbox`](/sdk/go/sandbox#m-getsandbox). Local disk capture supports running, paused, stopped, or crashed sandboxes. Cloud supports disk capture from running or stopped persistent sandboxes.
+
+<Accordion title="Example">
 
 ```go
 _ = sb.Stop(ctx)
@@ -898,13 +928,15 @@ if err != nil {
 snap, err := h.Checkpoint(ctx, "deps")
 ```
 
+</Accordion>
+
 #### <span className="msb-recv">h.</span><span className="msb-hn">Checkpoint()</span>
 
 ```go
 func (h *Sandbox) Checkpoint(ctx context.Context, name string) (*Checkpoint, error)
 ```
 
-Snapshot this sandbox into its default group with the given member name. Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later.
+Snapshot this sandbox into its default group with the given member name. Live disk captures preserve a running source's state. Cloud requires a persistent source sandbox. Use the returned reference or `group:member` to open it later.
 
 <p className="msb-label">Parameters</p>
 
@@ -992,11 +1024,15 @@ func (s *Checkpoint) SaveTo(
 
 Bundle this snapshot through its retained context and typed identifier-or-path reference. Cloud returns `ErrUnsupportedOperation`.
 
+<Accordion title="Example">
+
 ```go
 err := snap.SaveTo(ctx, "/tmp/snap.tar.zst", m.SnapshotSaveOptions{
     WithImage: true,
 })
 ```
+
+</Accordion>
 
 #### <span className="msb-recv">s.</span><span className="msb-hn">CopyTo()</span>
 
@@ -1008,12 +1044,16 @@ Create a new archive from this snapshot's disk data while replacing its labels
 and integrity metadata. The source snapshot is unchanged. Cloud returns
 `ErrUnsupportedOperation` when `Save` is called.
 
+<Accordion title="Example">
+
 ```go
 err := snap.CopyTo("/tmp/snap-copy.tar.zst").
     Labels(map[string]string{"environment": "test"}).
     RecordIntegrity(true).
     Save(ctx)
 ```
+
+</Accordion>
 
 #### <span className="msb-recv">s.</span><span className="msb-hn">ID()</span>
 
@@ -1230,6 +1270,8 @@ The `Branch` names remain deprecated aliases; use fork option functions in place
 ## Restore
 
 Restore into a new detached sandbox. Disk boots fresh; full resumes execution. See [restore examples](/sandboxes/snapshots#disk-snapshots) and [progress](/sandboxes/snapshots#restore-progress).
+
+An explicit host-volume path restore selects the contents currently at that path.
 
 <Accordion title="Example">
 
@@ -1689,7 +1731,7 @@ Destination snapshot group; defaults to the source sandbox's name
 
 `string`
 
-Name of the source sandbox; local disk capture supports running, paused, stopped, and crashed sources. Cloud requires a stopped persistent source
+Name of the source sandbox; local disk capture supports running, paused, stopped, and crashed sources. Cloud supports running or stopped persistent sources.
 
 #### <span className="msb-hn">DestDir</span>
 
@@ -1719,7 +1761,7 @@ Record content hashes so [`Verify`](#s-verify) can recompute them later
 
 `bool`
 
-Local-only when `true`: include memory and execution state from a running or paused source. With `false`, local disk capture supports running, paused, stopped, or crashed sources. Cloud requires `false` and a stopped persistent source
+Local-only when `true`: include memory and execution state from a running or paused source. With `false`, local disk capture supports running, paused, stopped, or crashed sources, and cloud supports running or stopped persistent sources.
 
 #### <span className="msb-hn">GuestFlush</span>
 
@@ -1730,6 +1772,8 @@ Guest writeback policy; defaults to `GuestFlushAuto`. See [guest writeback](#gue
 ### SnapshotSaveOptions<span className="msb-tag is-type" style={{marginLeft: "8px"}}>struct</span>
 
 Configures [`Checkpoint.Save`](#snapshot-save) and instance `SaveTo()` methods.
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
@@ -1762,6 +1806,8 @@ Configures [`Checkpoint.Save`](#snapshot-save) and instance `SaveTo()` methods.
 
 Result of [`Verify`](#s-verify).
 
+<p className="msb-label">Fields</p>
+
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key">Digest<span className="msb-type"><code>string</code></span></div>
@@ -1788,6 +1834,8 @@ Result of [`Verify`](#s-verify).
 ### SnapshotUpperVerifyStatus<span className="msb-tag is-type" style={{marginLeft: "8px"}}>struct</span>
 
 Upper-layer integrity details inside a [`SnapshotVerifyReport`](#snapshotverifyreportstruct).
+
+<p className="msb-label">Fields</p>
 
 <div className="msb-params">
   <div className="msb-param">
