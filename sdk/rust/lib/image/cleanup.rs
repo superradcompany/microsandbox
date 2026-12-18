@@ -449,6 +449,9 @@ impl Image {
                 &metadata_digests_map,
                 &mut cleanup.files,
             )?;
+            if cleanup.files.is_empty() {
+                cleanup.more = false;
+            }
             let report = ImagePruneReport {
                 skipped_in_use,
                 ..Default::default()
@@ -1406,42 +1409,46 @@ fn prepare_isolated_batch(
         }
     }
 
-    // Reclaim unretained fsmeta, vmdk, and flat/refs files.
-    for (dir, ext) in [
-        (cache.fsmeta_dir(), "erofs"),
-        (cache.vmdk_dir(), "vmdk"),
-        (cache.flat_refs_dir(), "json"),
-    ] {
-        for path in list_dir_files_with_ext(dir, ext)? {
-            let Some(digest) = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(digest_from_path_safe_stem)
-            else {
-                continue;
-            };
-            if retained_digests.contains(&digest.to_string()) {
-                continue;
+    // Reclaim unretained fsmeta, vmdk, flat/refs, and flat/blobs only when all retained
+    // manifests/*.json files were readable (fail closed so we never delete backing files of a
+    // retained image whose manifest metadata cannot be parsed, and never churn batches).
+    if !any_unreadable_retained_metadata {
+        for (dir, ext) in [
+            (cache.fsmeta_dir(), "erofs"),
+            (cache.vmdk_dir(), "vmdk"),
+            (cache.flat_refs_dir(), "json"),
+        ] {
+            for path in list_dir_files_with_ext(dir, ext)? {
+                let Some(digest) = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(digest_from_path_safe_stem)
+                else {
+                    continue;
+                };
+                if retained_digests.contains(&digest.to_string()) {
+                    continue;
+                }
+                cleanup.claim(vec![path], &mut report)?;
             }
-            cleanup.claim(vec![path], &mut report)?;
         }
-    }
 
-    // Reclaim flat/blobs not referenced by any surviving flat/refs/*.json.
-    let claimed_ref_set: HashSet<&Path> = cleanup
-        .files
-        .iter()
-        .filter(|path| path.parent() == Some(cache.flat_refs_dir()))
-        .map(PathBuf::as_path)
-        .collect();
-    let (live_flat_blobs, flat_blobs_unsafe) =
-        collect_referenced_flat_blobs(cache, &claimed_ref_set)?;
-    if !flat_blobs_unsafe {
-        for blob_path in list_dir_files_with_ext(cache.flat_blobs_dir(), "raw")? {
-            if live_flat_blobs.contains(&blob_path) {
-                continue;
+        // Reclaim flat/blobs not referenced by any surviving flat/refs/*.json.
+        let claimed_ref_set: HashSet<&Path> = cleanup
+            .files
+            .iter()
+            .filter(|path| path.parent() == Some(cache.flat_refs_dir()))
+            .map(PathBuf::as_path)
+            .collect();
+        let (live_flat_blobs, flat_blobs_unsafe) =
+            collect_referenced_flat_blobs(cache, &claimed_ref_set)?;
+        if !flat_blobs_unsafe {
+            for blob_path in list_dir_files_with_ext(cache.flat_blobs_dir(), "raw")? {
+                if live_flat_blobs.contains(&blob_path) {
+                    continue;
+                }
+                cleanup.claim(vec![blob_path], &mut report)?;
             }
-            cleanup.claim(vec![blob_path], &mut report)?;
         }
     }
 
@@ -3172,6 +3179,41 @@ mod tests {
                 .cleanup
                 .files
                 .contains(&org_cache.flat_blob_path(&blob_b))
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_cache_prune_terminates_with_unreadable_metadata_and_many_backing_files() {
+        let home = tempfile::tempdir().unwrap();
+        let local = local(home.path()).await;
+        let org_cache_dir = local.cache_dir().join("orgs").join("org-corrupt");
+        let org_cache = GlobalCache::new(&org_cache_dir).unwrap();
+
+        // Corrupt retained manifest file.
+        std::fs::write(org_cache.manifests_dir().join("corrupt.json"), b"{bad json").unwrap();
+
+        // More than MAX_FILES_PER_BATCH (48) unretained backing files across fsmeta.
+        for i in 0..60u32 {
+            let digest: Digest = format!("sha256:{i:064x}").parse().unwrap();
+            std::fs::write(org_cache.fsmeta_erofs_path(&digest), b"fsmeta").unwrap();
+        }
+
+        let report = Image::prune_local_with_options(
+            &local,
+            &ImagePruneOptions {
+                cache_dir: Some(org_cache_dir),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.fsmeta_removed, 0);
+        assert_eq!(
+            list_dir_files_with_ext(org_cache.fsmeta_dir(), "erofs")
+                .unwrap()
+                .len(),
+            60
         );
     }
 }
