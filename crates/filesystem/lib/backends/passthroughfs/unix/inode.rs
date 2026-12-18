@@ -156,6 +156,19 @@ pub(crate) fn store_unlinked_fd(data: &InodeData, fd: i32) {
     let _ = retained.replace(new_file);
 }
 
+/// Retain a deleted directory's descriptor and unindex its host identity so a
+/// newly created directory that reuses the same `(ino, dev, mnt_id)` (for
+/// example on NFS) does not collide with the detached entry.
+#[cfg(target_os = "linux")]
+pub(crate) fn detach_directory_inode_locked(
+    inodes: &mut MultikeyBTreeMap<u64, InodeAltKey, Arc<InodeData>>,
+    data: &InodeData,
+    fd: i32,
+) {
+    store_unlinked_fd(data, fd);
+    inodes.detach_alt(&data.inode);
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn store_unlinked_fd(data: &InodeData, fd: i32) {
     let previous = data.unlinked_fd.swap(fd as i64, Ordering::AcqRel);
@@ -826,7 +839,7 @@ pub(crate) fn linux_alt_key_from_fd(fd: RawFd) -> io::Result<InodeAltKey> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_stat_from_fd(fd: RawFd) -> io::Result<(stat64, InodeAltKey)> {
+pub(crate) fn linux_stat_from_fd(fd: RawFd) -> io::Result<(stat64, InodeAltKey)> {
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
     let ret = unsafe {
         libc::statx(
