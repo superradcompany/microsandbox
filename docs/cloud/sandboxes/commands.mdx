@@ -1,0 +1,383 @@
+---
+title: Commands
+sidebarTitle: Commands
+"og:title": Run commands in Microsandbox Cloud - Microsandbox
+description: "Run programs, shell pipelines, streaming output, and interactive PTYs."
+icon: "terminal"
+---
+
+Run commands, stream stdout and stderr, and open interactive PTY sessions inside a running Cloud sandbox over the agent channel, without configuring SSH or opening inbound ports.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and start a [named sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox) before running these examples.
+
+## Run a command
+
+Pass an executable and its arguments separately to run a command directly (no shell interpretation) and wait for its buffered stdout, stderr, and exit code.
+
+<CodeGroup>
+```bash CLI
+msb exec --remote workshop -- python -c "print('hello')"
+```
+
+```typescript TypeScript
+const output = await sb.exec("python", ["-c", "print('hello')"]);
+console.log(output.stdout().trimEnd());
+console.log(output.success, output.code);
+```
+
+```rust Rust
+let output = sb.exec("python", ["-c", "print('hello')"]).await?;
+print!("{}", output.stdout()?);
+println!("{}", output.status().code);
+```
+
+```python Python
+output = await sb.exec("python", ["-c", "print('hello')"])
+print(output.stdout_text, end="")
+print(output.success, output.exit_code)
+```
+
+```go Go
+output, err := sb.Exec(ctx, "python", []string{"-c", "print('hello')"})
+if err != nil {
+    return err
+}
+fmt.Print(output.Stdout())
+fmt.Println(output.Success(), output.ExitCode())
+```
+
+```ruby Ruby
+output = sb.exec("python", ["-c", "print('hello')"])
+puts output.stdout
+puts output.success?
+puts output.exit_code
+```
+
+```swift Swift
+let output = try await sb.exec("python", args: ["-c", "print('hello')"])
+print(output.stdout(), terminator: "")
+print(output.success, output.code)
+```
+
+```kotlin Kotlin
+val output = sb.exec("python", "-c", "print('hello')")
+print(output.stdout())
+println("${output.success} ${output.code}")
+```
+
+```dart Dart
+final output = context.client.exec('workshop', 'python', ['-c', "print('hello')"]);
+print(output.stdout().trimRight());
+print('${output.success} ${output.code}');
+```
+</CodeGroup>
+
+For a single one-off command in a temporary sandbox that deletes itself on exit, use `msb run --remote alpine -- uname -s`. Running `msb exec --remote` targets an existing sandbox and leaves it running after the process exits.
+
+## Per-command options
+
+Override the working directory, environment variables, guest user, timeout, or resource limits for one execution without changing the sandbox defaults.
+
+<CodeGroup>
+```bash CLI
+msb exec --remote workshop \
+  -w /app \
+  -e PYTHONPATH=/app/lib \
+  --timeout 30s \
+  --rlimit nofile=1024 \
+  -- python compute.py
+```
+
+```typescript TypeScript
+const output = await sb.execWith("python", (e) =>
+  e
+    .args(["compute.py"])
+    .cwd("/app")
+    .env("PYTHONPATH", "/app/lib")
+    .timeoutMilliseconds(30_000)
+    .rlimit("nofile", 1024),
+);
+```
+
+```rust Rust
+use std::time::Duration;
+use microsandbox::sandbox::RlimitResource;
+
+let output = sb
+    .exec_with("python", |e| {
+        e.args(["compute.py"])
+            .cwd("/app")
+            .env("PYTHONPATH", "/app/lib")
+            .timeout(Duration::from_secs(30))
+            .rlimit(RlimitResource::Nofile, 1024)
+    })
+    .await?;
+```
+
+```python Python
+from microsandbox import Rlimit
+
+output = await sb.exec(
+    "python",
+    ["compute.py"],
+    cwd="/app",
+    env={"PYTHONPATH": "/app/lib"},
+    timeout=30.0,
+    rlimits=[Rlimit.nofile(1024)],
+)
+```
+
+```go Go
+output, err := sb.Exec(ctx, "python", []string{"compute.py"},
+    m.WithExecCwd("/app"),
+    m.WithExecEnv(map[string]string{"PYTHONPATH": "/app/lib"}),
+    m.WithExecTimeout(30*time.Second),
+)
+```
+
+```ruby Ruby
+output = sb.exec(
+  "python", ["compute.py"],
+  cwd: "/app",
+  env: { "PYTHONPATH" => "/app/lib" },
+  timeout: 30.0,
+  rlimits: { nofile: 1024 }
+)
+```
+
+```swift Swift
+let output = try await sb.execWith("python") {
+    $0.args(["compute.py"])
+        .cwd("/app")
+        .env("PYTHONPATH", "/app/lib")
+        .timeoutMilliseconds(30_000)
+}
+```
+
+```kotlin Kotlin
+val output = sb.execWith("python") {
+    args("compute.py")
+    cwd("/app")
+    env("PYTHONPATH", "/app/lib")
+    timeoutMilliseconds(30_000)
+}
+```
+
+```dart Dart
+final output = context.client.exec('workshop', 'python', ['compute.py'], {
+  'cwd': '/app',
+  'env': {'PYTHONPATH': '/app/lib'},
+  'timeoutMs': 30000,
+});
+```
+</CodeGroup>
+
+## Shell pipelines
+
+Use `shell` to run scripts through the sandbox's configured shell (`/bin/sh` by default) when you need pipes, redirects, variable expansion, or `&&` chains.
+
+<CodeGroup>
+```bash CLI
+msb exec --remote workshop -- sh -c "ls -la /app && echo done"
+```
+
+```typescript TypeScript
+const output = await sb.shell("ls -la /app && echo done");
+```
+
+```rust Rust
+let output = sb.shell("ls -la /app && echo done").await?;
+```
+
+```python Python
+output = await sb.shell("ls -la /app && echo done")
+```
+
+```go Go
+output, err := sb.Shell(ctx, "ls -la /app && echo done")
+```
+
+```ruby Ruby
+output = sb.shell("ls -la /app && echo done")
+```
+
+```swift Swift
+let output = try await sb.shell("ls -la /app && echo done")
+```
+
+```kotlin Kotlin
+val output = sb.shell("ls -la /app && echo done")
+```
+
+```dart Dart
+final output = context.client.shell('workshop', 'ls -la /app && echo done');
+```
+</CodeGroup>
+
+## Stream output
+
+For long-running commands or large output, stream stdout, stderr, and exit events as they arrive instead of buffering everything until exit. Use `shellStream` (or `shell_stream` / `ShellStream`) to stream shell pipelines.
+
+<Note>Ruby and Dart collect command output with buffered `exec` and `shell` only; they do not expose streaming execution handles.</Note>
+
+<CodeGroup>
+```bash CLI
+msb exec --remote workshop --stream --no-stdin -- sh -c 'for i in 1 2 3; do echo "$i"; sleep 1; done'
+```
+
+```typescript TypeScript
+const handle = await sb.execStream("sh", ["-c", "for i in 1 2 3; do echo $i; sleep 1; done"]);
+
+for await (const event of handle) {
+  switch (event.kind) {
+    case "stdout":
+      process.stdout.write(event.data);
+      break;
+    case "stderr":
+      process.stderr.write(event.data);
+      break;
+    case "exited":
+      console.log(`Exited: ${event.code}`);
+      break;
+  }
+}
+```
+
+```rust Rust
+use microsandbox::sandbox::ExecEvent;
+
+let mut handle = sb
+    .exec_stream("sh", ["-c", "for i in 1 2 3; do echo $i; sleep 1; done"])
+    .await?;
+
+while let Some(event) = handle.recv().await {
+    match event {
+        ExecEvent::Stdout(data) => print!("{}", String::from_utf8_lossy(&data)),
+        ExecEvent::Stderr(data) => eprint!("{}", String::from_utf8_lossy(&data)),
+        ExecEvent::Exited { code } => println!("Exited: {code}"),
+        _ => {}
+    }
+}
+```
+
+```python Python
+import sys
+from microsandbox import ExecEventType
+
+handle = await sb.exec_stream("sh", ["-c", "for i in 1 2 3; do echo $i; sleep 1; done"])
+
+async for event in handle:
+    match event.event_type:
+        case ExecEventType.STDOUT:
+            print(event.data.decode(), end="")
+        case ExecEventType.STDERR:
+            print(event.data.decode(), end="", file=sys.stderr)
+        case ExecEventType.EXITED:
+            print(f"Exited: {event.code}")
+```
+
+```go Go
+handle, err := sb.ExecStream(ctx, "sh", []string{"-c", "for i in 1 2 3; do echo $i; sleep 1; done"})
+if err != nil {
+    return err
+}
+defer handle.Close()
+
+for {
+    event, err := handle.Recv(ctx)
+    if err != nil {
+        return err
+    }
+    switch event.Kind {
+    case m.ExecEventStdout:
+        os.Stdout.Write(event.Data)
+    case m.ExecEventStderr:
+        os.Stderr.Write(event.Data)
+    case m.ExecEventExited:
+        fmt.Printf("Exited: %d\n", event.ExitCode)
+    case m.ExecEventDone:
+        return nil
+    }
+}
+```
+
+```swift Swift
+let stream = try await sb.execStream("sh", args: ["-c", "for i in 1 2 3; do echo $i; sleep 1; done"])
+
+for try await event in stream {
+    switch event {
+    case let .stdout(data):
+        print(String(decoding: data, as: UTF8.self), terminator: "")
+    case let .stderr(data):
+        FileHandle.standardError.write(data)
+    case let .exited(code):
+        print("Exited: \(code)")
+    case .started:
+        break
+    }
+}
+```
+
+```kotlin Kotlin
+val handle = sb.execStream("sh", "-c", "for i in 1 2 3; do echo \$i; sleep 1; done")
+
+handle.events.collect { event ->
+    when (event) {
+        is ExecEvent.Stdout -> print(event.text())
+        is ExecEvent.Stderr -> System.err.print(event.text())
+        is ExecEvent.Exited -> println("Exited: ${event.code}")
+        else -> Unit
+    }
+}
+```
+</CodeGroup>
+
+To pipe stdin into a streaming command, enable a stdin pipe (for example `stdinPipe()` in TypeScript/Rust/Swift/Kotlin, `stdin=Stdin.pipe()` in Python, or `m.WithExecStdinPipe()` in Go), call `takeStdin()` to write chunks, and call `close()` when done writing. Use `signal()` or `kill()` on the handle to stop a running process.
+
+## Interactive PTY sessions
+
+Allocate a pseudo-terminal over the Cloud agent channel to attach your terminal directly to a shell or REPL inside the sandbox.
+
+<CodeGroup>
+```bash CLI
+# Attach to the default shell
+msb exec --remote -t workshop
+
+# Attach to a specific interactive command
+msb exec --remote -t workshop -w /app -- python
+```
+
+```typescript TypeScript
+const exitCode = await sb.attachShell();
+```
+
+```rust Rust
+let exit_code = sb.attach_shell().await?;
+```
+
+```python Python
+exit_code = await sb.attach_shell()
+```
+
+```go Go
+exitCode, err := sb.AttachShell(ctx)
+```
+</CodeGroup>
+
+To drive a PTY programmatically without attaching a host terminal, start a streaming command with TTY enabled (`.tty(true)` / `tty=True` / `m.WithExecTTY(true)`), write input through `takeStdin()`, and call `resize(rows, cols)` if terminal dimensions change.
+
+For standard OpenSSH clients, hosted SSH keys at `msb.run`, or in-process native SSH (`msb ssh --remote workshop` and SDK `ssh` / `sshExec`), see [SSH](/cloud/sandboxes/ssh).
+
+## Background jobs on Cloud
+
+Detached background jobs (`execDetached`, `msb exec -d`, `msb jobs`) are **not supported** on Cloud and return an `unsupported_feature` error at runtime.
+
+For long-running workloads or servers:
+- Keep a persistent named sandbox running and stream output with `execStream`, or inspect sandbox logs with `msb logs --remote workshop --follow`.
+- Run an HTTP server inside the sandbox and expose it over HTTPS with [Cloud Services](/cloud/sandboxes/services).
+
+## Reference
+
+- **CLI**: [Sandbox commands](/cloud/cli/sandbox-commands) · [SSH commands](/cloud/cli/ssh-commands)
+- **Guides**: [SSH](/cloud/sandboxes/ssh) · [Services](/cloud/sandboxes/services)
+- **Execution SDKs**: [TypeScript](/cloud/sdk/typescript/execution) · [Rust](/cloud/sdk/rust/execution) · [Python](/cloud/sdk/python/execution) · [Go](/cloud/sdk/go/execution) · [Ruby](/cloud/sdk/ruby/execution) · [Swift](/cloud/sdk/swift/execution) · [Kotlin](/cloud/sdk/kotlin/execution) · [Dart](/cloud/sdk/dart/execution)

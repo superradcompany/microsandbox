@@ -1,7 +1,7 @@
 ---
 title: Configuration
-"og:title": Microsandbox configuration precedence
-description: Understand how global defaults, sandbox YAML, CLI flags, SDK inputs, and managed settings determine sandbox configuration.
+"og:title": Desktop Wasm configuration precedence - Microsandbox
+description: "How defaults, sandbox YAML, CLI flags, and SDK options merge."
 icon: "sliders"
 ---
 
@@ -29,7 +29,7 @@ same value, the later layer wins.
 
 These defaults apply to local creation, subject to backend support.
 
-        [Global sandbox defaults reference](/desktop/wasm/configuration#sandbox_defaults)
+        [Sandbox defaults](/desktop/wasm/configuration#sandbox_defaults)
       </Step>
 
       <Step title="Sandbox configuration files">
@@ -65,7 +65,7 @@ These defaults apply to local creation, subject to backend support.
         Local contexts automatically load `sandbox_defaults` from
         `~/.microsandbox/config.json`, subject to backend support.
 
-        [Global sandbox defaults reference](/desktop/wasm/configuration#sandbox_defaults)
+        [Sandbox defaults](/desktop/wasm/configuration#sandbox_defaults)
       </Step>
 
       <Step title="SDK input">
@@ -80,7 +80,7 @@ These defaults apply to local creation, subject to backend support.
     </Steps>
 
     <Note>
-      The CLI loads YAML from a `Sandboxfile` or scoped configuration files. SDKs accept configuration through their APIs. See the [Rust configuration reference](/desktop/wasm/sdk/rust/configuration#sandbox-configuration-patches) for typed sparse patches.
+      The CLI loads YAML from a `Sandboxfile` or scoped configuration files. SDKs accept configuration through their APIs. See the [Rust configuration](/desktop/wasm/sdk/rust/configuration#sandbox-configuration-patches) for typed sparse patches.
     </Note>
   </Tab>
 </Tabs>
@@ -115,7 +115,7 @@ The CLI chooses a local connection from environment variables, profiles, and the
 
 Registry authentication resolves across explicit secret names, environment
 variables, and the operating-system keyring. See the
-[authentication resolution order](/desktop/wasm/configuration#auth-resolution-order).
+[auth resolution order](/desktop/wasm/configuration#auth-resolution-order).
 Registry and backend credentials should use environment or keyring references
 rather than workload files.
 

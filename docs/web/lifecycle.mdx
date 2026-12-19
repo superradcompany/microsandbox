@@ -1,0 +1,221 @@
+---
+title: Lifecycle
+sidebarTitle: Lifecycle
+"og:title": Browser sandbox lifecycle - Microsandbox
+description: "Configure, create, look up, monitor, restart, and remove browser sandboxes."
+icon: "rotate"
+---
+
+Create a browser sandbox when a user starts a session, check its health while it runs, and stop or remove it when finished. Browser sandboxes live in memory for the active tab session.
+
+## Create a sandbox
+
+Build a sandbox and call `create()` to boot Linux and wait for the guest agent. Call `stop()` or `destroy()` in a `finally` block to release VM memory.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("workspace").image("alpine").create();
+try {
+  const out = await sb.exec("uname", ["-s"]);
+  console.log(out.stdout().trim());
+} finally {
+  await sb.destroy();
+}
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('workspace').image('alpine').create();
+try {
+  final out = await sb.exec('uname', ['-s']);
+  print(out.stdout().trim());
+} finally {
+  await sb.destroy();
+}
+```
+</CodeGroup>
+
+You can configure virtual CPUs, memory, hostname, working directory, default shell, environment variables, and labels on the builder before calling `create()`:
+
+<CodeGroup>
+```typescript TypeScript
+import { MiB, Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("app-box")
+  .image("alpine")
+  .cpus(1)
+  .memory(MiB(256))
+  .hostname("app-box")
+  .workdir("/tmp")
+  .shell("/bin/sh")
+  .env("APP_ENV", "staging")
+  .envs({ LOG_LEVEL: "info" })
+  .label("team", "frontend")
+  .labels({ env: "staging" })
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('app-box')
+    .image('alpine')
+    .cpus(1)
+    .memory(256.mib)
+    .hostname('app-box')
+    .workdir('/tmp')
+    .shell('/bin/sh')
+    .env('APP_ENV', 'staging')
+    .env('LOG_LEVEL', 'info')
+    .label('team', 'frontend')
+    .label('env', 'staging')
+    .create();
+```
+</CodeGroup>
+
+Multi-vCPU sandboxes (`cpus > 1`) require native WebAssembly JSPI and cross-origin isolation headers. See [Modify](/web/modify) for browser capability detection.
+
+## Suspend and resume
+
+Stopping a sandbox or reloading the page discards in-memory VM state. To save live memory and resume a session later across page reloads, see [Snapshots](/web/snapshots).
+
+## Stop and start again
+
+Stopping powers off the guest and releases VM resources while keeping its entry in the active session registry. Starting boots a fresh VM from that saved configuration rather than resuming old processes.
+
+In TypeScript, `stop()` accepts an optional timeout (5,000 ms by default), `Sandbox.start(name)` boots a stopped registry entry, and `restart()` stops the guest and starts a fresh VM in one call.
+
+<CodeGroup>
+```typescript TypeScript
+await sb.stop();
+const started = await Sandbox.start("workspace");
+
+const fresh = await started.restart();
+```
+
+```dart Dart
+await sb.stop();
+```
+</CodeGroup>
+
+## Reuse or create a named sandbox
+
+Calling `create()` with a name that is already running throws `SandboxAlreadyExistsError` unless you chain `.replace()`. In TypeScript, call `connectOrCreate()` to reuse an existing running handle or create a new sandbox if absent.
+
+<CodeGroup>
+```typescript TypeScript
+// Reuse the existing running handle if already booted, or create a new one
+const reused = await Sandbox.builder("workspace")
+  .image("alpine")
+  .connectOrCreate();
+
+// Or replace any running sandbox with the same name
+const replaced = await Sandbox.builder("workspace")
+  .image("alpine")
+  .replace()
+  .create();
+```
+
+```dart Dart
+// Replace any running sandbox with the same name
+final replaced = await Sandbox.builder('workspace')
+    .image('alpine')
+    .replace()
+    .create();
+```
+</CodeGroup>
+
+`connectOrCreate()` is exposed in TypeScript.
+
+## List and inspect
+
+Query the active session registry with `Sandbox.list()` and inspect live metadata with `info()`. In TypeScript, you can also look up a handle directly by name with `Sandbox.get()` or `Sandbox.getRunning()` and check lifecycle state with `status()`.
+
+<CodeGroup>
+```typescript TypeScript
+const page = await Sandbox.list();
+for (const item of page.items) {
+  console.log(item.name, item.status, item.memoryMib, item.labels);
+}
+
+const staging = page.items.filter((item) => item.labels.env === "staging");
+console.log("Staging sandboxes:", staging.map((item) => item.name));
+
+const existing = await Sandbox.get("workspace");
+const running = await Sandbox.getRunning("workspace");
+const info = await running.info();
+const status = await running.status();
+console.log(info.hostname, status);
+```
+
+```dart Dart
+final items = await Sandbox.list();
+for (final item in items) {
+  print('${item.name}: ${item.status.wireValue} (${item.memoryMib} MiB)');
+}
+
+final staging = items.where((item) => item.labels['env'] == 'staging');
+print('Staging sandboxes: ${staging.map((item) => item.name).toList()}');
+
+final info = await sb.info();
+print('${info.hostname}: ${info.status.wireValue} (${info.cpus} vCPU, ${info.memoryMib} MiB)');
+```
+</CodeGroup>
+
+`Sandbox.get()` throws `SandboxNotFoundError` when the name is not in the registry. `Sandbox.getRunning()` also throws `SandboxNotRunningError` if the sandbox is stopped or suspended.
+
+## Check health and keep a sandbox active
+
+Use `ping()` to verify that a running sandbox's guest agent is reachable and measure latency. A ping does not reset the idle timer; call `touch()` when you intentionally want to keep the sandbox active. Both methods are exposed in TypeScript.
+
+```typescript
+const ping = await sb.ping();
+console.log(`agent reachable in ${ping.latencyMs} ms`);
+
+const activity = await sb.touch();
+console.log("activity sequence:", activity.activitySeq);
+```
+
+## Destroy or remove
+
+Use `destroy()` to stop a running sandbox and remove its entry from the active registry in one step, or call `Sandbox.remove(name)` to remove a sandbox by name without holding a handle.
+
+<CodeGroup>
+```typescript TypeScript
+await sb.destroy();
+
+// Or remove by name without holding a handle
+await Sandbox.remove("other-sandbox");
+```
+
+```dart Dart
+await sb.destroy();
+
+// Or remove by name without holding a handle
+await Sandbox.remove('other-sandbox');
+```
+</CodeGroup>
+
+## Automatic lifecycle policies
+
+Configure a maximum lifetime or idle timeout on the builder so abandoned browser sandboxes stop automatically. Automatic lifetime policies are exposed in TypeScript.
+
+```typescript
+const sb = await Sandbox.builder("ephemeral")
+  .image("alpine")
+  .maxDurationSeconds(300)
+  .idleTimeoutSeconds(60)
+  .create();
+
+// Extend the idle window during user activity
+await sb.touch();
+```
+
+`maxDurationSeconds` caps total runtime from boot. `idleTimeoutSeconds` stops the sandbox after a period without command execution or `touch()` calls.
+
+## Reference
+
+For exact lifecycle APIs, see the [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox) and [Dart Sandbox SDK](/web/sdk/dart/sandbox).

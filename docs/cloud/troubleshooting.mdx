@@ -1,7 +1,9 @@
 ---
-title: Troubleshoot Cloud
+title: Troubleshooting
 sidebarTitle: Troubleshooting
-description: Diagnose API key, profile, sandbox lifecycle, Service, and timeout issues on our cloud.
+"og:title": Microsandbox Cloud troubleshooting - Microsandbox
+description: "Fix API key, profile, sandbox lifecycle, Service, and timeout issues."
+icon: "wrench"
 ---
 
 ## The API rejects my key or uses the wrong organization
@@ -9,11 +11,11 @@ description: Diagnose API key, profile, sandbox lifecycle, Service, and timeout 
 Run `msb context` and `msb ls --remote` in the same shell where you [set your API key](/cloud/quickstart#set-your-api-key):
 
 - Each API key belongs to one organization. Verify that the key is active in the dashboard and belongs to the expected org.
-- Check whether `MSB_API_URL` is overriding your default endpoint (see [Connect](/cloud/connect#another-endpoint)).
+- Check whether `MSB_API_URL` is overriding your default endpoint (see [Connect](/cloud/overview#another-endpoint)).
 
 ## Commands target local instead of our cloud
 
-Pass `--remote` on the CLI, call `Sandbox.remote()` in an SDK, or set `MSB_BACKEND=remote` in your shell. To make our cloud the default across sessions, switch your active profile with `msb context use <profile>` (see [Connect](/cloud/connect#switch-to-cloud)).
+Pass `--remote` on the CLI, call `Sandbox.remote()` in an SDK, or set `MSB_BACKEND=remote` in your shell. To make our cloud the default across sessions, switch your active profile with `msb context use <profile>` (see [Connect](/cloud/overview#switch-to-cloud)).
 
 ## The sandbox disappeared
 

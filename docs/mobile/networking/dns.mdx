@@ -1,0 +1,141 @@
+---
+title: DNS
+sidebarTitle: DNS
+"og:title": Mobile sandbox DNS configuration - Microsandbox
+description: "Configure custom resolvers, query timeouts, and DNS rebind protection."
+icon: "magnifying-glass"
+---
+
+The native networking engine handles guest DNS queries inside your mobile app instead of letting the guest contact resolvers directly. This enables domain-based egress rules, custom upstream resolvers, and DNS rebinding protection.
+
+## DNS as egress
+
+Every DNS query must pass the sandbox's egress policy.
+
+| Rule | How it applies to DNS |
+| --- | --- |
+| Domain or domain suffix | Matches the requested name directly. Protocol and port filters do not apply. |
+| Any destination | Matches the protocol and port used for the query. |
+| Host gateway | Matches the gateway that handles the query. |
+| IP or CIDR | Does not match because the name has not been resolved yet. |
+
+The default public policy allows DNS through the gateway. With a custom deny-by-default policy, allow UDP and TCP port 53 to the host gateway so guest lookups succeed. DNS over TLS uses TCP port 853 and requires [TLS inspection](/mobile/networking/tls).
+
+DNS rebinding protection is enabled by default (`rebindProtection(true)`). Even under an allow-by-default policy, the native engine filters private, loopback, link-local, and metadata IP addresses from DNS answers unless an explicit address rule allows them. Disable rebinding protection only when your app intentionally resolves private internal hostnames on a trusted network and cannot express them with explicit IP or CIDR rules.
+
+## Blocking domains
+
+Denied domains receive a local `NXDOMAIN` response from the native engine and are never forwarded to an upstream resolver. The same rules also protect connections that use TLS SNI or a recently resolved IP address.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let policy = NetworkPolicy.builder()
+    .defaultAllow()
+    .egress {
+        $0.denyDomain("malware.example.com")
+            .denyDomainSuffix("tracking.example.com")
+    }
+
+let sandbox = try await Sandbox.builder("safe-agent")
+    .image("alpine")
+    .network { $0.policy(policy) }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("safe-agent")
+    .image("alpine")
+    .network {
+        policy {
+            defaultAllow()
+            egress {
+                denyDomain("malware.example.com")
+                denyDomainSuffix("tracking.example.com")
+            }
+        }
+    }
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final policy = NetworkPolicy.builder()
+    .defaultAllow()
+    .egress((r) => r.denyDomain('malware.example.com'));
+
+final sandbox = await Sandbox.builder('safe-agent')
+    .image('alpine')
+    .network((n) => n.policy(policy))
+    .create();
+```
+</CodeGroup>
+
+Dart supports exact `denyDomain()` rules on the rule builder and does not expose `denyDomainSuffix()` yet.
+
+## Pinning nameservers
+
+By default, the native networking engine uses the device's configured DNS resolvers. Set custom nameservers when you need specific upstream resolvers. Nameservers can be IP addresses, hostnames, or either form with a port.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("custom-dns")
+    .image("alpine")
+    .network {
+        $0.dns {
+            $0.nameservers(["1.1.1.1", "8.8.8.8"])
+                .rebindProtection(true)
+                .queryTimeoutMs(3_000)
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("custom-dns")
+    .image("alpine")
+    .network {
+        dns {
+            nameservers("1.1.1.1", "8.8.8.8")
+            rebindProtection(true)
+            queryTimeoutMs(3_000L)
+        }
+    }
+    .create()
+```
+</CodeGroup>
+
+Dart does not expose the DNS builder for custom nameservers, rebinding protection, or query timeouts yet.
+
+Resolvers are tried in order. A timeout or connection failure advances to the next resolver, while explicit DNS responses such as `SERVFAIL` and `REFUSED` return immediately. Each unreachable resolver can delay a query by up to the configured timeout.
+
+## DNS over alternative transports
+
+| Transport | Behavior |
+| --- | --- |
+| Plain DNS on UDP or TCP port 53 | Intercepted and checked against egress policy |
+| DNS over TLS on TCP port 853 | Intercepted when TLS inspection is enabled |
+| DNS over QUIC, mDNS, LLMNR, and NetBIOS-NS | Refused so guest clients fall back to regular DNS |
+| DNS over HTTPS | Treated as normal HTTPS traffic |
+
+Domain blocking and rebinding protection apply only to DNS traffic that the engine can identify. Use [TLS inspection](/mobile/networking/tls) to inspect DNS over TLS or add egress rules to restrict DNS over HTTPS resolvers.
+
+## Domain-based policy rules
+
+The native networking engine records the IP addresses returned for each resolved domain. A domain rule matches a later connection only when that sandbox resolved the domain to that IP.
+
+Bindings follow the shortest TTL across the addresses and alias chain in each DNS answer, with a one-second minimum. Later answers extend matching addresses without invalidating active connections to earlier CDN addresses. After a binding expires, a TLS reconnect with SNI can re-resolve the hostname and proceed if the fresh, policy-filtered answer still contains the destination IP.
+
+An application that connects directly to a hard-coded IP address without an allowed SNI hostname does not match a domain rule. Use an IP or CIDR rule for that traffic.
+
+## Reference
+
+For exact DNS and policy builder APIs, see [Swift](/mobile/sdk/swift/networking), [Kotlin](/mobile/sdk/kotlin/networking), or [Dart](/mobile/sdk/dart/networking). Return to [Networking overview](/mobile/networking) or see [TLS](/mobile/networking/tls) and [Proxies](/mobile/networking/outbound-proxy).

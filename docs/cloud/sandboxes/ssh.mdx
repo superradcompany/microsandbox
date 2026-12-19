@@ -1,10 +1,12 @@
 ---
-title: "Open a shell over SSH"
-sidebarTitle: "SSH"
-description: "Connect to a running sandbox from your terminal."
+title: SSH
+sidebarTitle: SSH
+"og:title": SSH into Cloud sandboxes - Microsandbox
+description: "Connect to running Cloud sandboxes from the CLI, SDKs, or OpenSSH."
+icon: "computer"
 ---
 
-Use [a named sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox) and [select Cloud](/cloud/connect#switch-to-cloud) in your terminal.
+Use [a named sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox) and [select Cloud](/cloud/overview#switch-to-cloud) in your terminal.
 
 ```bash
 msb ssh workshop
@@ -12,13 +14,119 @@ msb ssh workshop
 
 Type `exit` to close the session. The sandbox keeps running.
 
-To run one command, pass it after `--`.
+## Run a command over native SSH
 
-```bash
-msb ssh workshop -- uname -a
+You can run commands over an in-process native SSH session without opening a TCP listener or requiring a local `ssh` binary.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote().get("workshop");
+const client = await sb.ssh().openClient();
+try {
+  const out = await client.exec("uname -a");
+  console.log(out.stdout.toString("utf8").trimEnd());
+} finally {
+  await client.close();
+}
 ```
 
-Stop the sandbox with `msb stop workshop` when you finish.
+```rust Rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::remote()?.get("workshop").await?;
+let client = sb.ssh().connect().await?;
+let out = client.exec("uname -a").await?;
+print!("{}", String::from_utf8_lossy(&out.stdout));
+client.close().await?;
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sb = await Sandbox.remote().get("workshop")
+client = await sb.ssh().open_client()
+try:
+    out = await client.exec("uname -a")
+    print(out.stdout_text, end="")
+finally:
+    await client.close()
+```
+
+```go Go
+import (
+    "fmt"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+sandboxes, err := m.SandboxRemote()
+if err != nil {
+    return err
+}
+sb, err := sandboxes.Get(ctx, "workshop")
+if err != nil {
+    return err
+}
+client, err := sb.SSH().OpenClient(ctx)
+if err != nil {
+    return err
+}
+defer client.Close(ctx)
+
+out, err := client.Exec(ctx, "uname -a")
+if err != nil {
+    return err
+}
+fmt.Print(string(out.Stdout))
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sb = Microsandbox::Sandbox.remote.get("workshop")
+out = sb.ssh_exec("uname -a")
+puts out["stdout"]
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await Sandbox.get("workshop", engine: remote.engine)
+let out = try await sb.sshExec("uname -a")
+print(out.stdout(), terminator: "")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+import dev.microsandbox.Sandbox
+
+RemoteContext.fromEnv().use { remote ->
+    val sb = Sandbox.get("workshop", remote.engine)
+    val out = sb.sshExec("uname -a")
+    print(out.stdout())
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final out = context.client.sshExec('workshop', 'uname -a');
+  print(out.stdout().trimRight());
+} finally {
+  context.close();
+}
+```
+
+```bash CLI
+msb ssh --remote workshop -- uname -a
+```
+</CodeGroup>
+
+Stop the sandbox with `msb stop --remote workshop` when you finish.
 
 ## Hosted SSH
 
@@ -38,4 +146,8 @@ Use a sandbox key for access to just that sandbox. Admins and owners can add key
 
 ## Inactivity timeout
 
-Native SSH sessions disconnect after 10 minutes without traffic by default. Input or output resets that timer. To set a different timeout for one session, use `msb ssh workshop --inactivity-timeout 30m`. Closing the SSH connection leaves the sandbox running.
+Native SSH sessions disconnect after 10 minutes without traffic by default. Input or output resets that timer. To set a different timeout for one session, use `msb ssh workshop --inactivity-timeout 30m` (or pass `inactivityTimeoutSecs` in Swift, Kotlin, or Dart, where `0` disables the timeout). Closing the SSH connection leaves the sandbox running.
+
+## Reference
+
+- **SSH SDKs**: [TypeScript](/cloud/sdk/typescript/ssh) · [Rust](/cloud/sdk/rust/ssh) · [Python](/cloud/sdk/python/ssh) · [Go](/cloud/sdk/go/ssh) · [Ruby](/cloud/sdk/ruby/ssh) · [Swift](/cloud/sdk/swift/execution#native-ssh) · [Kotlin](/cloud/sdk/kotlin/execution#native-ssh) · [Dart](/cloud/sdk/dart/execution#ssh)

@@ -1,0 +1,126 @@
+---
+title: Bootstrap
+sidebarTitle: Bootstrap
+"og:title": Browser sandbox bootstrap and init - Microsandbox
+description: "Seed startup scripts, guest patches, and default commands in the browser."
+icon: "power-off"
+---
+
+Prepare a browser sandbox before running application workloads. Seed executable scripts into the guest runtime share, apply guest filesystem patches right after boot, and configure a default command for `execDefault()`.
+
+## Scripts
+
+Scripts are written into the guest runtime share before the VM boots and mounted executable at `/.msb/scripts/`, which is included on `PATH`. Invoke any script by name through `shell()` or `exec()`.
+
+Script names must be plain filenames without slashes (empty names, `.`, and `..` are rejected with `InvalidConfigError`). TypeScript supports `.script()` and `.scripts()`; Dart supports repeatable `.script()` calls.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("worker")
+  .image("alpine")
+  .script("setup", "#!/bin/sh\nmkdir -p /app && echo ready > /app/status\n")
+  .scripts({
+    check: "#!/bin/sh\ncat /app/status\n",
+  })
+  .create();
+
+await sb.shell("setup");
+const out = await sb.exec("check");
+console.log(out.stdout().trim());
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('worker')
+    .image('alpine')
+    .script('setup', '#!/bin/sh\nmkdir -p /app && echo ready > /app/status\n')
+    .script('check', '#!/bin/sh\ncat /app/status\n')
+    .create();
+
+await sb.shell('setup');
+final out = await sb.exec('check');
+print(out.stdout().trim());
+```
+</CodeGroup>
+
+## Patches
+
+Use `.patch()` to stage directories, text or binary files, appends, symlinks, copies, and removals automatically during sandbox creation. In the browser WebAssembly runtime, patches are applied in order right after the guest agent connects and before `create()` resolves. Patches are skipped when restoring a snapshot, and any failed operation throws `PatchFailedError`.
+
+Filesystem patches are exposed in TypeScript. The Flutter Web SDK does not expose `.patch()` yet.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const payload = new Uint8Array([0x01, 0x02, 0x03]);
+
+const sb = await Sandbox.builder("patched")
+  .image("alpine")
+  .patch((p) =>
+    p
+      .mkdir("/app", { mode: 0o755 })
+      .text("/app/config.json", '{"debug":true}\n', { mode: 0o644 })
+      .file("/app/data.bin", payload, { mode: 0o644 })
+      .append("/etc/hosts", "127.0.0.1 myapp.local\n")
+      .symlink("/app/config.json", "/etc/app.json", { replace: true })
+      .copyFile("/app/config.json", "/app/config.bak")
+      .remove("/tmp/stale"),
+  )
+  .create();
+```
+
+Keep two browser-specific behaviors in mind when writing patches:
+
+- **In-guest copies:** `copyFile()` and `copyDir()` copy paths inside the guest filesystem because browser tabs do not have ambient host filesystem paths. To inject browser-side content, use `text()` or `file()`.
+- **Overwrite behavior:** `text()` and `file()` overwrite existing files at the target path. For `symlink()`, pass `{ replace: true }` to replace an existing link.
+
+## Default command
+
+Configure an image-style default command with `.entrypoint()` and `.cmd()`, then invoke it with `execDefault()`. The runtime concatenates both arrays, running the first token as the executable and passing the rest as arguments. Calling `execDefault()` when neither is set throws `NoDefaultCommandError`.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("runner")
+  .image("alpine")
+  .entrypoint(["/bin/sh", "-c"])
+  .cmd(["echo hello from $STAGE"])
+  .env("STAGE", "browser")
+  .create();
+
+const out = await sb.execDefault();
+console.log(out.stdout().trim());
+
+// Override execution options or stream output in TypeScript
+const custom = await sb.execDefaultWith((e) => e.env("STAGE", "preview"));
+const handle = await sb.execDefaultStream();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('runner')
+    .image('alpine')
+    .entrypoint(['/bin/sh', '-c'])
+    .cmd(['echo hello from \$STAGE'])
+    .env('STAGE', 'flutter')
+    .create();
+
+final out = await sb.execDefault();
+print(out.stdout().trim());
+```
+</CodeGroup>
+
+`execDefaultWith()`, `execDefaultStream()`, and `execDefaultStreamWith()` are exposed in TypeScript. Dart exposes `execDefault()`.
+
+## Custom init system
+
+On the browser WebAssembly kernel, Microsandbox always boots `agentd` as PID 1 from the bundled initrd (`rdinit=/init`). TypeScript accepts `.init()` and `.initWith()` on the builder and preserves the configuration in `sb.config()` for cross-platform config parity, but custom init binaries are ignored at runtime on the WebAssembly guest kernel. Dart does not expose `.init()`.
+
+## Reference
+
+For exact bootstrap, patch, and default-command APIs, see the [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox) and [Dart Sandbox SDK](/web/sdk/dart/sandbox). See also [Commands](/web/commands) and [Filesystem](/web/files).

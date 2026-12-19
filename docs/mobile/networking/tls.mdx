@@ -1,0 +1,206 @@
+---
+title: TLS
+sidebarTitle: TLS
+"og:title": Mobile sandbox TLS inspection - Microsandbox
+description: "Inspect HTTPS traffic, trust device CAs, and configure TLS bypass rules."
+icon: "lock"
+---
+
+TLS inspection lets the native networking engine inspect HTTPS traffic outside the Linux guest. Enable it when hostname-scoped HTTPS rules need HTTP authority checks, when you want custom [HTTP denial responses](/mobile/networking#http-denial-responses), or when injecting [Secrets](/mobile/secrets) over HTTPS.
+
+## How it works
+
+When interception is enabled, the native networking engine:
+
+1. Generates a dedicated interception certificate authority for the sandbox, keeping its private key inside your native app process.
+2. Seeds the public certificate into the guest runtime share at `/.msb/tls/ca.pem` and adds it to the guest trust store.
+3. Issues a leaf certificate for each intercepted host.
+4. Opens a separate verified TLS connection to the upstream server.
+
+## Enabling interception
+
+Call `interceptTls()` in Swift or Kotlin for default interception on port 443. Configuring options inside the `tls` network block also enables interception automatically.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("tls-client")
+    .image("alpine")
+    .interceptTls()
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("tls-client")
+    .image("alpine")
+    .interceptTls()
+    .create()
+```
+</CodeGroup>
+
+Dart does not expose `interceptTls()` or a TLS builder yet. When you attach a secret with `secretEnv()` in Dart, the native engine enables TLS interception automatically so HTTPS secret substitution works.
+
+## Intercepted ports
+
+TLS interception covers TCP port 443 and blocks QUIC on UDP port 443 by default so HTTPS clients fall back to TCP. Setting custom ports replaces the default list, so include 443 whenever standard HTTPS should remain intercepted.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("custom-ports")
+    .image("alpine")
+    .network {
+        $0.tls {
+            $0.interceptedPorts([443, 8443])
+                .blockQuic(true)
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("custom-ports")
+    .image("alpine")
+    .network {
+        tls {
+            interceptedPorts(listOf(443, 8443))
+            blockQuic(true)
+        }
+    }
+    .create()
+```
+</CodeGroup>
+
+## Bypass patterns
+
+Clients that pin a specific server certificate or public key reject the sandbox's interception CA. Add their hosts to the bypass list using exact domains or wildcard patterns so those connections pass through encrypted without interception.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("pinned-client")
+    .image("alpine")
+    .network {
+        $0.tls {
+            $0.bypass("pinned-api.example.com")
+                .bypass("*.apple.com")
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("pinned-client")
+    .image("alpine")
+    .network {
+        tls {
+            bypass("pinned-api.example.com")
+            bypass("*.apple.com")
+        }
+    }
+    .create()
+```
+</CodeGroup>
+
+Bypassed traffic stays encrypted between the guest and upstream server, so HTTP policy checks, custom denial responses, and secret substitution do not apply to it.
+
+## Upstream CA trust
+
+The native engine verifies upstream server certificates against the device's trusted roots by default. To trust an internal or staging certificate authority for intercepted connections, pass a PEM file path from your app bundle or storage to `upstreamCaCert()`.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("internal-api")
+    .image("alpine")
+    .network {
+        $0.tls {
+            $0.upstreamCaCert(corpRootCertPath)
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("internal-api")
+    .image("alpine")
+    .network {
+        tls {
+            upstreamCaCert(corpRootCertPath)
+        }
+    }
+    .create()
+```
+</CodeGroup>
+
+For local development only, you can disable upstream certificate verification with `verifyUpstream(false)` inside the TLS block.
+
+<Note>
+Swift and Kotlin also declare per-host CA overrides (`upstreamCaCertFor`, `verifyUpstreamFor`) and custom interception CA setters on the TLS builder for Desktop parity. The mobile native bridge does not forward those four options yet.
+</Note>
+
+## Limits
+
+- Clients that pin certificates or public keys must be bypassed.
+- Bypassed hosts cannot use content-based policy checks, custom HTTP denial responses, or [secret substitution](/mobile/secrets).
+- Guest client certificates (mTLS) are not proxied; bypass hosts that require guest mTLS.
+- QUIC and HTTP/3 traffic is not intercepted.
+
+## Trusting host CAs
+
+Corporate networks and mobile device management profiles often install custom root certificates on iOS or Android. Enable `trustHostCAs(true)` to copy the device's trusted root certificates into the guest at `/.msb/tls/host-cas.pem`.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("corp-client")
+    .image("alpine")
+    .network {
+        $0.trustHostCAs(true)
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("corp-client")
+    .image("alpine")
+    .network {
+        trustHostCAs(true)
+    }
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('corp-client')
+    .image('alpine')
+    .network((n) => n.trustHostCAs(true))
+    .create();
+```
+</CodeGroup>
+
+<Note>
+Host CA trust gives the guest every root certificate trusted by the device. Enable it only when you trust the device's CA store.
+</Note>
+
+You can combine `trustHostCAs(true)` with `interceptTls()` when bypassed connections inside the sandbox also need the device's enterprise roots. When TLS interception is active, you can also configure custom [HTTP denial responses](/mobile/networking#http-denial-responses) for blocked HTTPS requests.
+
+## Reference
+
+For exact TLS and network builder APIs, see [Swift](/mobile/sdk/swift/networking), [Kotlin](/mobile/sdk/kotlin/networking), or [Dart](/mobile/sdk/dart/networking). Return to [Networking overview](/mobile/networking) or see [DNS](/mobile/networking/dns) and [Proxies](/mobile/networking/outbound-proxy).

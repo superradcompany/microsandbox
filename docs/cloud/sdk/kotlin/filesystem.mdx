@@ -1,6 +1,6 @@
 ---
 title: "Filesystem"
-description: "Read and write guest files with Kotlin on Microsandbox Cloud."
+description: "Read and write guest files with Kotlin on our cloud."
 ---
 
 ## SandboxFsOps (`sb.fs()`)
@@ -32,8 +32,8 @@ Inspect guest directory contents and file metadata.
 suspend fun mkdir(path: String)
 suspend fun remove(path: String)
 suspend fun removeDir(path: String)
-suspend fun copy(src: String, dst: String)
-suspend fun rename(src: String, dst: String)
+suspend fun copy(from: String, to: String)
+suspend fun rename(from: String, to: String)
 ```
 
 Manage guest files and directories directly.
@@ -42,10 +42,12 @@ Manage guest files and directories directly.
 
 ```kotlin
 suspend fun copyFromHost(hostFile: File, guestPath: String)
+suspend fun copyFromHost(hostPath: String, guestPath: String)
 suspend fun copyToHost(guestPath: String, hostFile: File)
+suspend fun copyToHost(guestPath: String, hostPath: String)
 ```
 
-Transfer files between the host filesystem (`File`) and the sandbox guest filesystem.
+Transfer files between the host filesystem (`File` or path string) and the sandbox guest filesystem.
 
 <Accordion title="Example">
 

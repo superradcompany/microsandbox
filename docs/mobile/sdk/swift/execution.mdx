@@ -11,11 +11,11 @@ Start with the `sb` returned by [creating a sandbox](/mobile/sdk/swift/sandbox).
 
 ```swift
 public func exec(_ cmd: String, args: [String] = []) async throws -> ExecOutput
-public func execWith(_ cmd: String, _ configure: (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecOutput
+public func execWith(_ cmd: String, _ configure: @Sendable (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecOutput
 public func shell(_ script: String) async throws -> ExecOutput
 ```
 
-Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutData`, `stderrData`).
+Run a command and return `ExecOutput` (`code`, `success`, `status`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
 
 <Accordion title="Example">
 
@@ -31,26 +31,28 @@ print(out.stdout())
 
 </Accordion>
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span> / <span className="msb-hn">execDefaultStreamWith()</span>
 
 ```swift
 public func execDefault() async throws -> ExecOutput
-public func execDefaultWith(_ configure: (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecOutput
+public func execDefaultWith(_ configure: @Sendable (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecOutput
 public func execDefaultStream() async throws -> ExecHandle
+public func execDefaultStreamWith(_ configure: @Sendable (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecHandle
 ```
 
-Run the sandbox's configured `entrypoint` + `cmd`.
+Run or stream the sandbox's configured `entrypoint` and `cmd`. Throws `MicrosandboxError` with code `.noDefaultCommand` when neither is configured.
 
 ## Streaming and PTY
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span> / <span className="msb-hn">shellStream()</span>
 
 ```swift
 public func execStream(_ cmd: String, args: [String] = []) async throws -> ExecHandle
-public func execStreamWith(_ cmd: String, _ configure: (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecHandle
+public func execStreamWith(_ cmd: String, _ configure: @Sendable (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecHandle
+public func shellStream(_ script: String) async throws -> ExecHandle
 ```
 
-Iterate over `ExecEvent` values (`started`, `stdout`, `stderr`, `exited`) using Swift `for try await`. Use `handle.takeStdin()` to write stdin data, `handle.resize(rows:cols:)` for PTY sessions, `handle.signal(_:)` / `handle.kill()`, and `handle.wait()`.
+`ExecHandle` conforms directly to `AsyncSequence` with `ExecEvent` elements (`.started(pid:)`, `.stdout(Data)`, `.stderr(Data)`, `.exited(code:)`). Iterate over `stream` directly with `for try await`, or pull events with `recv()`. Use `takeStdin()` to write stdin via `ExecSink`, `resize(rows:cols:)` for PTY sessions, `signal(_:)` or `kill()`, and `wait()` or `collect()`.
 
 <Accordion title="Example">
 
@@ -61,7 +63,7 @@ let stream = try await sb.execStreamWith("sh") {
 if let stdin = await stream.takeStdin() {
     try await stdin.write("uname -a\nexit\n")
 }
-for try await event in stream.events {
+for try await event in stream {
     if case let .stdout(data) = event, let text = String(data: data, encoding: .utf8) {
         print(text, terminator: "")
     }
@@ -70,15 +72,35 @@ for try await event in stream.events {
 
 </Accordion>
 
+## Execution options (`ExecOptionsBuilder`)
+
+Configure `execWith`, `execStreamWith`, `execDefaultWith`, `execDefaultStreamWith`, and `execDetachedWith` with `ExecOptionsBuilder`:
+
+| Method | Purpose |
+| --- | --- |
+| `.arg(_:)` / `.args(_:)` | Append command arguments. |
+| `.cwd(_:)` / `.user(_:)` | Set working directory or guest user. |
+| `.env(_:_:)` / `.envs(_:)` | Set per-command environment variables. |
+| `.timeoutMilliseconds(_:)` | Set an execution timeout in milliseconds. |
+| `.stdinNull()` / `.stdinPipe()` | Attach `/dev/null` or a writable stdin pipe. |
+| `.stdinBytes(_: Data)` / `.stdinBytes(_: String)` | Provide buffered stdin bytes or UTF-8 text. |
+| `.tty(_:)` / `.ttySize(rows:cols:)` | Enable a pseudo-terminal and set its initial dimensions. |
+| `.rlimit(_:_:)` / `.rlimitRange(_:soft:hard:)` | Apply POSIX resource limits to the process. |
+
+<Note>
+`sshExec(_:inactivityTimeoutSecs:)` is only supported by desktop (macOS/Linux) and Cloud engines. On iOS `WKWebViewEngine`, calling `sshExec` throws `MicrosandboxError` with code `.unsupportedOperation`.
+</Note>
+
 ## Background jobs
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span> / <span className="msb-hn">getJob()</span> / <span className="msb-hn">listJobsWith()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span> / <span className="msb-hn">getJob()</span> / <span className="msb-hn">listJobs()</span> / <span className="msb-hn">listJobsWith()</span>
 
 ```swift
 public func execDetached(_ cmd: String, args: [String] = []) async throws -> Job
-public func execDetachedWith(_ cmd: String, _ configure: (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> Job
-public func getJob(_ id: String) async throws -> Job
-public func listJobsWith(_ configure: (JobListBuilder) -> JobListBuilder) async throws -> JobPage
+public func execDetachedWith(_ cmd: String, _ configure: @Sendable (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> Job
+public func getJob(_ jobId: String) async throws -> Job
+public func listJobs() async throws -> JobPage
+public func listJobsWith(_ configure: @Sendable (JobListBuilder) -> JobListBuilder) async throws -> JobPage
 ```
 
-Manage detached processes with `job.inspect()`, `job.wait()`, `job.logs()`, `job.signal(_:)`, and `job.kill()`.
+Manage detached processes with `job.inspect()`, `job.wait()`, `job.logs(_:)`, `job.signal(_:)`, and `job.kill()`.

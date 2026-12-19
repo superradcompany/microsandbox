@@ -1,53 +1,224 @@
 ---
-title: Run commands
-sidebarTitle: Run commands
-description: Pass arguments to a Linux program and read the exit code, standard output, and error output.
+title: Commands
+sidebarTitle: Commands
+"og:title": Run commands in a mobile sandbox - Microsandbox
+description: "Run programs, set options, stream output, and attach PTYs on mobile."
+icon: "terminal"
 ---
 
-Use `exec()` for a command whose output you can read when it finishes. Use `shell()` when the command needs pipes, redirection, or variable expansion.
+Run Linux programs inside a mobile sandbox over the host-to-guest control channel, even when networking is disabled. Use `exec()` for buffered output, `shell()` for shell syntax, and `execStream()` or `execStreamWith()` for streaming output and interactive PTY sessions.
 
-## Read the result
+## Execute a command
 
-Use the sandbox returned by [SDK setup](/mobile/sdk-setup). Check the exit code before using the output.
+Run a command and wait for it to complete. Check `success` or `code` alongside stdout and stderr.
 
 <CodeGroup>
 ```swift Swift
 let output = try await sandbox.exec("uname", args: ["-s"])
-print(output.code == 0 ? output.stdout() : output.stderr())
+print(output.success ? output.stdout() : output.stderr())
+print("Exit code:", output.code)
 ```
 
 ```kotlin Kotlin
 val output = sandbox.exec("uname", "-s")
-println(if (output.code == 0) output.stdout() else output.stderr())
+println(if (output.success) output.stdout() else output.stderr())
+println("Exit code: ${output.code}")
 ```
 
 ```dart Dart
 final output = await sandbox.exec('uname', ['-s']);
-print(output.code == 0 ? output.stdout() : output.stderr());
+print(output.success ? output.stdout() : output.stderr());
+print('Exit code: ${output.code}');
 ```
 </CodeGroup>
 
-## Stream output or open a terminal
+## Execution options
 
-Use `execStream()` to receive stdout, stderr, and the exit status as events. For an interactive shell from your app UI, use `execStreamWith()` with a PTY. Forward the user's input to stdin and resize the PTY when the view changes. See [Reference](#reference) for streaming examples.
-
-## Run a background job
-
-In Swift and Kotlin, `execDetached()` starts a job and returns immediately. Keep the handle to check its status, wait for its exit code, or read its output. The job runs inside the guest while the VM is running. Use [suspend and resume](/mobile/snapshots) when the app moves through the device lifecycle.
+These options apply to a single execution and do not change the sandbox's defaults. Pass arguments, a working directory, environment variables, and a timeout in milliseconds through `execWith()`.
 
 <CodeGroup>
 ```swift Swift
-let job = try await sandbox.execDetached("sh", args: ["-c", "echo ready"])
-let exit = try await job.wait()
-print(exit.code)
+let output = try await sandbox.execWith("sh") {
+    $0.args(["-c", "pwd && echo $STAGE"])
+        .cwd("/tmp")
+        .env("STAGE", "preview")
+        .timeoutMilliseconds(10_000)
+}
+print(output.stdout())
 ```
 
 ```kotlin Kotlin
-val job = sandbox.execDetached("sh", "-c", "echo ready")
-val exit = job.wait()
-println(exit.code)
+val output = sandbox.execWith("sh") {
+    args("-c", "pwd && echo \$STAGE")
+    cwd("/tmp")
+    env("STAGE", "preview")
+    timeoutMilliseconds(10_000)
+}
+println(output.stdout())
+```
+
+```dart Dart
+final output = await sandbox.execWith(
+  'sh',
+  (e) => e
+      .args(['-c', r'pwd && echo $STAGE'])
+      .cwd('/tmp')
+      .env('STAGE', 'preview')
+      .timeoutMilliseconds(10000),
+);
+print(output.stdout());
 ```
 </CodeGroup>
+
+In Swift and Kotlin, `execWith()` also supports buffered stdin (`stdinBytes`) and POSIX resource limits (`rlimit`).
+
+## Shell commands
+
+Run a command through the sandbox's configured shell (`/bin/sh` by default). Useful for pipes, redirection, and variable expansion that `exec()` does not interpret.
+
+<CodeGroup>
+```swift Swift
+let output = try await sandbox.shell("uname -s > /tmp/kernel && cat /tmp/kernel")
+print(output.stdout().trimmingCharacters(in: .whitespacesAndNewlines))
+```
+
+```kotlin Kotlin
+val output = sandbox.shell("uname -s > /tmp/kernel && cat /tmp/kernel")
+println(output.stdout().trim())
+```
+
+```dart Dart
+final output = await sandbox.shell('uname -s > /tmp/kernel && cat /tmp/kernel');
+print(output.stdout().trim());
+```
+</CodeGroup>
+
+<span id="stream-output-or-open-a-terminal" />
+
+## Stream output
+
+For long-running commands or incremental output, streaming delivers stdout, stderr, and exit events as they arrive instead of buffering until the process exits.
+
+<CodeGroup>
+```swift Swift
+let stream = try await sandbox.execStream("sh", args: ["-c", "for i in 1 2 3; do echo line $i; sleep 1; done"])
+
+for try await event in stream {
+    switch event {
+    case let .stdout(data):
+        print(String(decoding: data, as: UTF8.self), terminator: "")
+    case let .stderr(data):
+        print(String(decoding: data, as: UTF8.self), terminator: "")
+    case let .exited(code):
+        print("Exited with \(code)")
+    case .started:
+        break
+    }
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ExecEvent
+
+val stream = sandbox.execStream("sh", "-c", "for i in 1 2 3; do echo line \$i; sleep 1; done")
+
+stream.events.collect { event ->
+    when (event) {
+        is ExecEvent.Stdout -> print(event.text())
+        is ExecEvent.Stderr -> System.err.print(event.text())
+        is ExecEvent.Exited -> println("Exited with ${event.code}")
+        is ExecEvent.Started -> Unit
+    }
+}
+```
+
+```dart Dart
+final handle = await sandbox.execStream(
+  'sh',
+  ['-c', r'for i in 1 2 3; do echo line $i; sleep 1; done'],
+);
+
+await for (final event in handle.events) {
+  if (event.isStdout || event.isStderr) {
+    print(event.text ?? '');
+  } else if (event.isExited) {
+    print('Exited with ${event.code}');
+  }
+}
+```
+</CodeGroup>
+
+Use `execStreamWith()` when a streaming command needs custom `cwd`, `env`, `timeoutMilliseconds`, or a writable `stdinPipe()`. In Swift and Kotlin, `shellStream()` streams a shell script directly through the sandbox shell.
+
+## Interactive attach
+
+Enable `tty(true)` and set initial dimensions with `ttySize()` in `execStreamWith()` to open an interactive PTY session for a shell or REPL. Forward keystrokes to stdin and call `resize()` whenever your terminal view changes size.
+
+<CodeGroup>
+```swift Swift
+let pty = try await sandbox.execStreamWith("sh") {
+    $0.tty(true).ttySize(rows: 24, cols: 80)
+}
+
+try await pty.resize(rows: 30, cols: 100)
+
+if let stdin = await pty.takeStdin() {
+    try await stdin.write("uname -a\nexit\n")
+    try await stdin.close()
+}
+
+for try await event in pty {
+    if case let .stdout(data) = event {
+        print(String(decoding: data, as: UTF8.self), terminator: "")
+    }
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ExecEvent
+
+val pty = sandbox.execStreamWith("sh") {
+    tty(true)
+    ttySize(24, 80)
+}
+
+pty.resize(30, 100)
+
+pty.takeStdin()?.use { stdin ->
+    stdin.write("uname -a\nexit\n")
+}
+
+pty.events.collect { event ->
+    if (event is ExecEvent.Stdout) {
+        print(event.text())
+    }
+}
+```
+
+```dart Dart
+final pty = await sandbox.execStreamWith(
+  'sh',
+  (e) => e.tty(true).ttySize(24, 80),
+);
+
+await pty.resize(30, 100);
+await pty.writeStdinString('uname -a\nexit\n');
+await pty.closeStdin();
+
+await for (final event in pty.events) {
+  if (event.isStdout) {
+    print(event.text ?? '');
+  }
+}
+final exitCode = await pty.wait();
+```
+</CodeGroup>
+
+Use `signal()` (for example `2` for `SIGINT` or `15` for `SIGTERM`) or `kill()` on the streaming handle to interrupt or stop the guest process.
+
+## Background jobs
+
+For commands that keep running without blocking the caller so your app can inspect state, read logs, wait for exit, or send signals later, see [Background jobs](/mobile/jobs).
 
 <Accordion title="Run commands in a custom WebView">
 
@@ -87,4 +258,4 @@ This prints `Linux`. For a long-running command, [stream its output](/mobile/sdk
 
 ## Reference
 
-For streaming and execution APIs, see [Swift](/mobile/sdk/swift/execution), [Kotlin](/mobile/sdk/kotlin/execution), or [Dart](/mobile/sdk/dart/execution).
+For exact execution and streaming APIs, see [Swift](/mobile/sdk/swift/execution), [Kotlin](/mobile/sdk/kotlin/execution), or [Dart](/mobile/sdk/dart/execution).

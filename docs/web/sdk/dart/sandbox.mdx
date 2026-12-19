@@ -10,21 +10,40 @@ description: "Create and manage a Linux sandbox in Flutter Web."
 #### <span className="msb-hn">Microsandbox</span> &amp; <span className="msb-hn">WebViewBridgeEngine</span>
 
 ```dart
-Microsandbox.setDefaultEngine(WebViewBridgeEngine? engine)
-WebViewBridgeEngine(WebViewRpcChannel channel)
+static WebViewBridgeEngine? get defaultEngine
+static void setDefaultEngine(WebViewBridgeEngine? engine)
+static void registerDefaultEngineFactory(WebViewBridgeEngine Function()? factory)
+static WebViewBridgeEngine requireDefaultEngine()
+
+WebViewBridgeEngine(WebViewRpcChannel channel, {RustCore? rustCore})
 ```
 
-The Flutter plugin registers the default engine. To use a custom channel, pass `WebViewBridgeEngine(channel)` to `create` or register it with `Microsandbox.setDefaultEngine(engine)`.
+On Flutter Web, `MicrosandboxFlutterWeb` registers a default `WebViewBridgeEngine(BrowserRpcChannel())` automatically, bridging `msb.v1` RPC calls to `window.__msbWebBridge` (mounted by `attachFlutterWebBridge()`). To use a custom `WebViewRpcChannel`, pass `WebViewBridgeEngine(channel)` to `.create(engine)` or register it once with `Microsandbox.setDefaultEngine(engine)`.
 
 ## Sandbox
 
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
 
 ```dart
-static SandboxBuilder builder(String name)
+static SandboxBuilder builder([String name = 'sandbox'])
 ```
 
-Build a validated `SandboxConfig` using chainable setters (`image`, `cpus`, `maxCpus`, `memory`, `maxMemory`, `hostname`, `workdir`, `shell`, `env`, `label`, `script`, `volume`, `disableNetwork`, `network`), then call `.create([engine])` or `.resume({snapshotId, engine})`.
+Build a `SandboxConfig` using chainable setters, then call `.create([engine])` or `.resume({snapshotId, engine})`.
+
+| Method | Description |
+|---|---|
+| `.image(ref)` | Select an image preset (for example `'alpine'`) or URL. |
+| `.runtime(rt)` | Select the runtime (`'wasm'` or `'auto'`). |
+| `.cpus(n)` / `.maxCpus(n)` | Set initial vCPU count (default `1`) and live hotplug ceiling. Multi-vCPU requires COOP/COEP headers and native JSPI. |
+| `.memory(size)` / `.maxMemory(size)` | Set guest memory using `Size` helpers (`256.mib`, `2.gib`, `Size.mib(...)`, `Size.gib(...)`). Default `256.mib`. |
+| `.hostname(value)` / `.workdir(path)` / `.shell(path)` / `.user(value)` | Set guest hostname, working directory, default shell (`'/bin/sh'`), and user. |
+| `.env(key, value)` / `.label(key, value)` | Add environment variables and metadata labels. |
+| `.entrypoint(argv)` / `.cmd(argv)` | Configure the default command run by `execDefault()`. |
+| `.script(name, content)` | Mount an executable script into `/.msb/scripts/`. |
+| `.volume(guestPath, configure)` | Mount named, bind, or tmpfs volumes through `MountBuilder`. |
+| `.disableNetwork()` / `.network(configure)` | Disable guest networking or configure `NetworkBuilder` rules and secrets. |
+| `.security(profile)` | Set the guest security profile (`'default'` or `'restricted'`). |
+| `.ephemeral(bool)` / `.replace()` | Mark the sandbox ephemeral or replace an existing sandbox with the same name. |
 
 <Accordion title="Example">
 
@@ -45,7 +64,7 @@ final sb = await Sandbox.builder('workspace')
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">remove()</span>
 
 ```dart
-static Future<SandboxPage> list([WebViewBridgeEngine? engine])
+static Future<List<SandboxInfo>> list([WebViewBridgeEngine? engine])
 static Future<void> remove(String name, [WebViewBridgeEngine? engine])
 ```
 
@@ -56,18 +75,22 @@ List active sandboxes or remove a sandbox by name through the default or provide
 ```dart
 Future<SandboxInfo> info()
 Future<SandboxMetrics> metrics()
-Future<void> stop({int? timeoutMs})
+Future<void> stop()
 Future<void> destroy()
 ```
 
-Inspect sandbox metadata and resource metrics, stop cleanly, or destroy the sandbox.
+Inspect sandbox metadata (`id`, `name`, `status`, `cpus`, `memoryMib`, `hostname`, `labels`) and resource metrics (`cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `uptimeMs`), stop cleanly, or destroy the sandbox.
+
+<Note>
+In Flutter Web's Wasm runtime, `cpuPercent` returns `0.0` and `memoryBytes` reports the configured `memoryLimitBytes` rather than live guest RSS. `uptimeMs` reports actual elapsed uptime.
+</Note>
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
 
 ```dart
-Future<void> rotateSecret(String name, String value)
-Future<void> removeSecret(String name)
-Future<void> setSecretAllowedHosts(String name, List<String> hosts)
+Future<void> rotateSecret(String secretName, String value)
+Future<void> removeSecret(String secretName)
+Future<void> setSecretAllowedHosts(String secretName, List<String> hosts)
 ```
 
-Rotate a secret's real host-side value, revoke a secret, or update its host allow-list on a running sandbox without restarting the guest.
+Rotate a secret's real host-side value, revoke a secret, or update its host allow-list on a running sandbox without restarting the guest. Requires an active browser Wisp relay and secrets engine; throws `MicrosandboxException` with `MicrosandboxErrorCode.unsupported` otherwise.

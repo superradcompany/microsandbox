@@ -1,14 +1,19 @@
 ---
-title: Run commands in a browser tab
-sidebarTitle: Run commands
-description: Pass arguments to a Linux program and read the exit code, standard output, and error output.
+title: Commands
+sidebarTitle: Commands
+"og:title": Run commands in a browser sandbox - Microsandbox
+description: "Run programs, set options, stream output, and attach an xterm.js PTY."
+icon: "terminal"
 ---
 
-Start with the [browser quickstart](/web/quickstart). Put this example in your app’s entry module and open the browser console.
+Start with the [browser quickstart](/web/quickstart). Commands run over the direct host-to-guest agent channel inside your browser tab, so they work even with networking disabled.
 
-## Run a program
+## Execute a command
 
-```typescript
+Pass the executable path and argument list separately to `exec()`, then inspect the exit code, stdout, and stderr.
+
+<CodeGroup>
+```typescript TypeScript
 import { Sandbox } from "@microsandbox/wasm";
 
 const sb = await Sandbox.builder("demo").image("alpine").create();
@@ -24,15 +29,143 @@ try {
 }
 ```
 
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('demo').image('alpine').create();
+try {
+  final result = await sb.exec('cat', ['/etc/alpine-release']);
+  if (result.code == 0) {
+    print(result.stdout().trim());
+  } else {
+    print(result.stderr());
+  }
+} finally {
+  await sb.destroy();
+}
+```
+</CodeGroup>
+
 You should see the Alpine version. The VM stops when the `finally` block runs.
 
-## Run a shell script
+## Execution options
 
-Use `sb.shell()` for pipes and redirection. Try these lines inside the `try` block above.
+Use `execWith()` to override arguments, working directory, environment variables, timeout, and (in TypeScript) standard input bytes for a single execution without changing sandbox defaults.
 
-```typescript
+<CodeGroup>
+```typescript TypeScript
+const out = await sb.execWith("sh", (e) =>
+  e
+    .args(["-c", "pwd; echo $GREETING; cat"])
+    .cwd("/tmp")
+    .env("GREETING", "hello")
+    .stdinBytes("from stdin\n")
+    .timeoutMilliseconds(5_000),
+);
+console.log(out.stdout().trim());
+```
+
+```dart Dart
+final out = await sb.execWith(
+  'sh',
+  (e) => e
+      .args(['-c', 'pwd; echo \$GREETING'])
+      .cwd('/tmp')
+      .env('GREETING', 'hello')
+      .timeoutMilliseconds(5000),
+);
+print(out.stdout().trim());
+```
+</CodeGroup>
+
+In TypeScript, `stdinBytes()` sends input directly to a buffered command and `ExecTimeoutError` is thrown if the command exceeds the configured timeout. In Dart, send stdin to a running process with `execStreamWith()` and `writeStdinString()`.
+
+## Shell commands
+
+Use `shell()` when you need shell features such as pipes, redirection, or command chaining through the sandbox's default shell.
+
+<CodeGroup>
+```typescript TypeScript
 const output = await sb.shell("uname -s > /tmp/kernel && cat /tmp/kernel");
 console.log(output.stdout().trim());
 ```
 
-This prints `Linux`. For a long-running command, [stream its output](/web/sdk/typescript/execution#stream-output) as it arrives.
+```dart Dart
+final output = await sb.shell('uname -s > /tmp/kernel && cat /tmp/kernel');
+print(output.stdout().trim());
+```
+</CodeGroup>
+
+This prints `Linux`.
+
+## Stream output
+
+For long-running commands or large output, stream stdout and stderr chunks as they arrive instead of buffering until exit.
+
+<CodeGroup>
+```typescript TypeScript
+const handle = await sb.execStream("sh", ["-c", "echo one; sleep 1; echo two"]);
+const decoder = new TextDecoder();
+
+for await (const ev of handle) {
+  if (ev.kind === "stdout") {
+    console.log(decoder.decode(ev.data, { stream: true }));
+  }
+}
+const status = await handle.wait();
+```
+
+```dart Dart
+final handle = await sb.execStream('sh', ['-c', 'echo one; sleep 1; echo two']);
+
+await for (final ev in handle.events) {
+  if (ev.isStdout) {
+    print(ev.text ?? '');
+  }
+}
+final exitCode = await handle.wait();
+```
+</CodeGroup>
+
+## Interactive attach
+
+Attach an `xterm.js` terminal to a guest shell with `attachXterm()` from `@microsandbox/wasm/xterm`, or open a PTY stream directly in Dart.
+
+<CodeGroup>
+```typescript TypeScript
+import { Terminal } from "@xterm/xterm";
+import { attachXterm } from "@microsandbox/wasm/xterm";
+
+const term = new Terminal({ convertEol: false });
+term.open(document.getElementById("terminal")!);
+
+const session = await attachXterm(sb, term, {
+  cmd: "/bin/sh",
+  cwd: "/root",
+  env: { TERM: "xterm-256color" },
+});
+const exit = await session.exited;
+console.log("Shell exited with code", exit.code);
+```
+
+```dart Dart
+final handle = await sb.execStreamWith(
+  'sh',
+  (e) => e.tty(true).ttySize(24, 80),
+);
+
+await handle.writeStdinString('uname -a\nexit\n');
+await for (final ev in handle.events) {
+  if (ev.isStdout) print(ev.text ?? '');
+}
+final exitCode = await handle.wait();
+```
+</CodeGroup>
+
+## Background jobs
+
+For detached commands that keep running while your app performs other work, list active jobs, read captured logs, or stop jobs early, see [Background jobs](/web/jobs).
+
+## Reference
+
+For exact execution and terminal APIs, see the [TypeScript Execution SDK](/web/sdk/typescript/execution), [TypeScript Terminal SDK](/web/sdk/typescript/terminal), and [Dart Execution SDK](/web/sdk/dart/execution).

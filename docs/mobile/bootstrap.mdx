@@ -1,0 +1,170 @@
+---
+title: Bootstrap
+sidebarTitle: Bootstrap
+"og:title": Mobile sandbox bootstrap and init - Microsandbox
+description: "Configure startup scripts, guest patches, and default commands on mobile."
+icon: "power-off"
+---
+
+Prepare a mobile sandbox's environment as part of its builder configuration. You can seed named scripts onto `PATH`, apply guest filesystem patches right after boot, and declare a default command to run with `execDefault()`.
+
+## Scripts
+
+Named scripts are seeded into the sandbox's runtime share at `/.msb/scripts/` with executable permissions before the guest boots. Because that directory is on `PATH`, you can invoke each script directly by name from `shell()` or `exec()`.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("workspace")
+    .image("alpine")
+    .script("hello", "#!/bin/sh\necho \"Hello from $1\"")
+    .scripts([
+        "info": "#!/bin/sh\nuname -a",
+    ])
+    .create()
+
+let out = try await sandbox.exec("hello", args: ["iOS"])
+print(out.stdout())
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("workspace")
+    .image("alpine")
+    .script("hello", "#!/bin/sh\necho \"Hello from \$1\"")
+    .scripts(
+        mapOf(
+            "info" to "#!/bin/sh\nuname -a",
+        )
+    )
+    .create()
+
+val out = sandbox.exec("hello", "Android")
+println(out.stdout())
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('workspace')
+    .image('alpine')
+    .script('hello', '#!/bin/sh\necho "Hello from \$1"')
+    .script('info', '#!/bin/sh\nuname -a')
+    .create();
+
+final out = await sandbox.exec('hello', ['Flutter']);
+print(out.stdout());
+```
+</CodeGroup>
+
+Script names must be plain filenames without `/` or relative segments (`.` or `..`). Dart accepts one script per call; chain `script()` to register multiple scripts.
+
+## Patches
+
+Use `patch()` in Swift and Kotlin to create directories, write files, append lines, create symlinks, copy guest files, or remove paths automatically on every fresh boot. On mobile, the WebView runtime applies patches in order right after the guest agent connects, before `create()` returns. Patches are not re-applied when resuming a snapshot.
+
+<CodeGroup>
+```swift Swift
+import Foundation
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("patched")
+    .image("alpine")
+    .patch {
+        $0.mkdir("/app", mode: 0o755)
+            .text("/app/config.json", "{\"debug\": true}\n", mode: 0o644)
+            .file("/app/banner.bin", Data([0x4d, 0x53, 0x42]), mode: 0o644)
+            .append("/etc/hosts", "127.0.0.1 app.local\n")
+            .symlink(target: "/app/config.json", link: "/etc/app-config.json", replace: true)
+            .remove("/tmp/unused")
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("patched")
+    .image("alpine")
+    .patch {
+        mkdir("/app", mode = 0b111_101_101)
+        text("/app/config.json", "{\"debug\": true}\n", mode = 0b110_100_100)
+        file("/app/banner.bin", byteArrayOf(0x4d, 0x53, 0x42), mode = 0b110_100_100)
+        append("/etc/hosts", "127.0.0.1 app.local\n")
+        symlink(target = "/app/config.json", link = "/etc/app-config.json", replace = true)
+        remove("/tmp/unused")
+    }
+    .create()
+```
+</CodeGroup>
+
+Dart does not expose `patch()` on `SandboxBuilder` yet. In Flutter, write initial guest files with `sandbox.fs()` right after `create()`.
+
+In Swift and Kotlin, `PatchBuilder` also exposes `copyFile` and `copyDir`. On the mobile Wasm runtime, both copy between paths inside the guest filesystem rather than from host app storage. To transfer files from the mobile app into the guest, use [guest filesystem APIs](/mobile/files) or bind-mount an [app-owned folder](/mobile/volumes).
+
+## Default command
+
+Set `entrypoint()` and `cmd()` on the builder to define a default command for the sandbox. Calling `execDefault()` runs the combined argument list (`entrypoint` followed by `cmd`) and fails with a no-default-command error if neither was configured.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("runner")
+    .image("alpine")
+    .entrypoint(["/bin/sh", "-c"])
+    .cmd(["echo \"Stage: $STAGE\""])
+    .create()
+
+let first = try await sandbox.execDefault()
+let override = try await sandbox.execDefaultWith {
+    $0.env("STAGE", "production")
+}
+print(first.stdout(), override.stdout())
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("runner")
+    .image("alpine")
+    .entrypoint("/bin/sh", "-c")
+    .cmd("echo \"Stage: \$STAGE\"")
+    .create()
+
+val first = sandbox.execDefault()
+val override = sandbox.execDefaultWith {
+    env("STAGE", "production")
+}
+println(first.stdout() + override.stdout())
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('runner')
+    .image('alpine')
+    .entrypoint(['/bin/sh', '-c'])
+    .cmd(['echo "Hello from default command"'])
+    .create();
+
+final output = await sandbox.execDefault();
+print(output.stdout());
+```
+</CodeGroup>
+
+Swift and Kotlin also expose `execDefaultWith()`, `execDefaultStream()`, and `execDefaultStreamWith()` for per-call environment, working directory, timeout, or streaming overrides. Dart exposes `execDefault()` without per-call options yet.
+
+## Custom init system
+
+<Note>
+Custom PID 1 init systems are not supported in the mobile WebView runtime. The Wasm guest kernel always boots with Microsandbox's built-in agent as PID 1.
+</Note>
+
+Swift and Kotlin accept `init()` and `initWith()` on the sandbox builder for API compatibility with Desktop, while Dart omits them. The mobile Wasm runtime ignores custom init settings during boot. To start long-running processes inside a mobile sandbox, launch them with [background jobs](/mobile/jobs) or invoke a named script after creation.
+
+## Reference
+
+For exact builder and execution APIs, see [Swift](/mobile/sdk/swift/sandbox), [Kotlin](/mobile/sdk/kotlin/sandbox), or [Dart](/mobile/sdk/dart/sandbox).

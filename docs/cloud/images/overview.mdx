@@ -1,15 +1,56 @@
 ---
-title: "Container images"
-sidebarTitle: "Images"
-description: "Start a Cloud sandbox with the tools your job needs."
+title: Images
+sidebarTitle: Images
+"og:title": Cloud container images - Microsandbox
+description: "Run public or private OCI images, set pull policies, and size root disks."
+icon: "layer-group"
 ---
 
-Supply an OCI image name when you create a sandbox. Use a tag to specify the version your application expects.
+Supply an OCI image reference when you create a sandbox on our cloud. Pin an explicit tag or digest so builds stay reproducible.
 
 ```bash
 msb run --remote python:3.12 -- python --version
 ```
 
-Cloud pulls the image and starts the guest. The command prints the interpreter version. The temporary sandbox is removed when the command finishes.
+Our cloud pulls the image, boots the guest, prints the interpreter version, and removes the temporary sandbox when the command finishes.
 
-To keep packages you install after boot, use a [persistent sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox). Stop it and [capture the disk](/cloud/sandboxes/lifecycle) once you have the environment you need.
+## Pull policies
+
+Control when the worker checks the registry for a newer manifest using `--pull` in the CLI or `pull_policy` / `pullPolicy` in an SDK:
+
+| Policy | Behavior |
+| --- | --- |
+| `if-missing` (default) | Use a cached image on the worker when available; pull otherwise. |
+| `always` | Check the registry on every sandbox creation. |
+| `never` | Use only an already-cached image and fail if it is not present. |
+
+```bash
+msb create --remote python:3.12 --name workshop --pull always
+```
+
+## Public and private registries
+
+Our cloud supports three registry credential modes per sandbox creation:
+
+- **Stored organization credentials (default)**: omit per-sandbox registry credentials to let our cloud select the stored credential configured for the image's registry host.
+- **Inline credentials**: pass a username and password or access token on the sandbox builder (`RegistryAuth::Basic` in Rust, `RegistryAuth.basic(...)` in Python, `WithRegistryAuth(...)` in Go, or `registry((r) => r.auth(...))` in TypeScript). Our cloud applies them only to that pull and never stores them with your organization's credentials.
+- **Anonymous pull**: select anonymous auth (`RegistryAuth::Anonymous`) to pull without authentication even when a stored credential matches the registry host.
+
+## Root disk and image limits
+
+Cloud sandboxes boot from OCI images backed by a managed root disk. You can size the managed root disk in MiB when creating a sandbox.
+
+<Accordion title="Unsupported local image options on Cloud">
+
+Because our cloud manages image caching, TLS trust, and worker storage, local image options fail validation before creation:
+
+- Insecure registry TLS bypass (`insecure`) and custom registry CA bundles (`ca_certs`).
+- Custom local image cache directories (`image_cache_dir`).
+- Non-managed root disk kinds (`tmpfs`, `flat`, or local host `disk` images).
+- Host bind-mounted rootfs options such as `follow_root_symlinks`.
+
+</Accordion>
+
+## Keep installed packages
+
+Packages installed inside a temporary sandbox are discarded when it stops. To keep an environment across sessions, create a [persistent sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox), install what you need, stop it, and [capture a disk snapshot](/cloud/sandboxes/lifecycle#disk-snapshots) to reuse as a starting point for new sandboxes.

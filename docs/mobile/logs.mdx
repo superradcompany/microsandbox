@@ -1,0 +1,107 @@
+---
+title: Logs
+sidebarTitle: Logs
+"og:title": Mobile sandbox logs - Microsandbox
+description: "Read in-memory guest console logs and Android live callbacks."
+icon: "scroll"
+---
+
+Mobile sandboxes keep recent guest console output in an in-memory buffer inside the active WebView. Read buffered lines on demand with `logs()` in Swift and Kotlin, or subscribe to live console and boot events on Android.
+
+Because logs stay in memory only, they are cleared when the WebView closes or the app restarts. Copy entries into your app's own diagnostics storage if you need them later.
+
+## Read from the SDK
+
+Call `logs()` to fetch recent lines from the sandbox's ring buffer, which retains up to 2,000 lines in memory. Pass `LogReadOptions` to limit the line count with `tail`, filter by a millisecond timestamp with `since`, or restrict streams by source.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let entries = try await sandbox.logs(
+    LogReadOptions(tail: 50, sources: [.console, .stderr])
+)
+for entry in entries {
+    print("[\(entry.source.rawValue)] \(entry.line)")
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.LogReadOptions
+import dev.microsandbox.LogSource
+
+val entries = sandbox.logs(
+    LogReadOptions(tail = 50, sources = listOf(LogSource.CONSOLE, LogSource.STDERR))
+)
+for (entry in entries) {
+    println("[${entry.source}] ${entry.line}")
+}
+```
+</CodeGroup>
+
+Dart does not expose `logs()` on `Sandbox` yet. To capture command output in Flutter or any mobile SDK, use [streaming command execution](/mobile/commands#stream-output).
+
+Pass a Unix timestamp in milliseconds to `since` to fetch only lines recorded after a previous read when polling during an active session:
+
+<CodeGroup>
+```swift Swift
+import Foundation
+import Microsandbox
+
+let sinceMs = Int64(Date().timeIntervalSince1970 * 1000) - 60_000
+let recent = try await sandbox.logs(LogReadOptions(since: sinceMs))
+for entry in recent {
+    print(entry.timestamp, entry.line)
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.LogReadOptions
+
+val sinceMs = System.currentTimeMillis() - 60_000L
+val recent = sandbox.logs(LogReadOptions(since = sinceMs))
+for (entry in recent) {
+    println("${entry.timestamp} ${entry.line}")
+}
+```
+</CodeGroup>
+
+## Sources
+
+| Source | Meaning |
+| --- | --- |
+| Console | Guest kernel and serial console output recorded by the mobile WebView |
+| Stdout | Standard output captured from guest command execution |
+| Stderr | Standard error captured from guest command execution |
+| System | Runtime lifecycle and diagnostic messages |
+
+On mobile WebViews, guest kernel and serial output is recorded under the console log source. Swift filters by `sources` locally on returned entries. Android currently forwards `tail` and `since` and returns all buffered entries, so filter by `entry.source` in Kotlin if needed.
+
+## Live console events on Android
+
+On Android, `AndroidWebViewEngineConfig` accepts optional `onConsoleOutput` and `onBootProgress` callbacks. Register them before creating sandboxes to receive raw console bytes and boot stage updates as they arrive from the WebView.
+
+```kotlin Kotlin
+import dev.microsandbox.Microsandbox
+import dev.microsandbox.android.AndroidWebViewEngine
+import dev.microsandbox.android.AndroidWebViewEngineConfig
+
+val engine = AndroidWebViewEngine(
+    context = applicationContext,
+    config = AndroidWebViewEngineConfig(
+        onConsoleOutput = { sandboxName, data ->
+            print("[$sandboxName] ${data.decodeToString()}")
+        },
+        onBootProgress = { sandboxName, progress ->
+            println("[$sandboxName] boot: $progress")
+        },
+    ),
+)
+Microsandbox.setDefaultEngine(engine)
+```
+
+iOS (`WKWebViewEngine`) and Flutter do not expose engine-level console callbacks or continuous log streams yet. Poll `logs()` on demand in Swift, or stream per-command output with `execStream()`.
+
+## Reference
+
+For exact log types and sandbox APIs, see [Swift](/mobile/sdk/swift/sandbox), [Kotlin](/mobile/sdk/kotlin/sandbox), or [Dart](/mobile/sdk/dart/sandbox).

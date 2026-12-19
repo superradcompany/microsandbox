@@ -1,0 +1,178 @@
+---
+title: Images
+sidebarTitle: Images
+"og:title": Mobile sandbox images - Microsandbox
+description: "Boot built-in presets, bundle custom EROFS images, and size overlays."
+icon: "layer-group"
+---
+
+Mobile sandboxes boot from read-only `aarch64` EROFS root filesystem images paired with a writable in-memory tmpfs overlay. You can boot a built-in preset from your bundled runtime folder, ship your own `.erofs` image, or stream an image from a remote HTTPS URL.
+
+## Built-in presets
+
+Pass `alpine` or `debian` to `image()` to boot the corresponding bundled rootfs. The default mobile runtime bundle resolves presets from its local `images/` directory over byte-range requests.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("demo")
+    .image("alpine")
+    .memory(256.mib)
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("demo")
+    .image("alpine")
+    .memory(256.MiB)
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('demo')
+    .image('alpine')
+    .memory(256.mib)
+    .create();
+```
+</CodeGroup>
+
+The preview bundle prepared by [SDK setup](/mobile/sdk-setup) includes `images/alpine.erofs`. To use `debian`, add `debian.erofs` to your app's `images/` directory or load it from a URL.
+
+## Bundle custom EROFS images
+
+Place any compatible arm64 EROFS image inside your runtime bundle's `images/` folder, then pass its filename or preset name to `image()`.
+
+You can also customize where the native WebView engine loads bundled assets or local image files before creating the first sandbox:
+
+<CodeGroup>
+```swift Swift
+import Foundation
+import Microsandbox
+
+let engine = WKWebViewEngine(configuration: WKWebViewEngineConfiguration(
+    assetsDirectory: bundleDirURL,
+    shareRootDirectory: sharesDirURL,
+    snapshotDirectory: snapshotsDirURL
+))
+Sandbox.setDefaultEngine(engine)
+
+let sandbox = try await Sandbox.builder("custom")
+    .image("custom.erofs")
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Microsandbox
+import dev.microsandbox.Sandbox
+import dev.microsandbox.android.AndroidWebViewEngine
+import dev.microsandbox.android.AndroidWebViewEngineConfig
+import java.io.File
+
+val engine = AndroidWebViewEngine(
+    context = applicationContext,
+    config = AndroidWebViewEngineConfig(
+        assetPrefix = "msb-runtime",
+        imagesDir = File(applicationContext.filesDir, "images"),
+    ),
+)
+Microsandbox.setDefaultEngine(engine)
+
+val sandbox = Sandbox.builder("custom")
+    .image("custom.erofs")
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+await MicrosandboxFlutter.configure(
+  assetsDirectory: iosBundlePath,
+  assetPrefix: 'msb-runtime',
+  imagesDirectory: androidImagesDirPath,
+);
+
+final sandbox = await Sandbox.builder('custom')
+    .image('custom.erofs')
+    .create();
+```
+</CodeGroup>
+
+How each platform resolves bundled images:
+
+- **iOS:** `WKWebViewEngine` serves `<assetsDirectory>/images/` under `msb-app://local/images/` with HTTP byte-range support. When you do not set a custom engine, it auto-discovers `WebViewBundle` in `Bundle.main`.
+- **Android:** `AndroidWebViewEngine` serves images from `imagesDir` first when configured, then falls back to APK assets under your configured asset prefix. Keep EROFS files uncompressed in Gradle (`androidResources.noCompress`) so Android serves byte ranges without reading the whole file into memory.
+- **Flutter:** `MicrosandboxFlutter.configure()` forwards the bundle directory on iOS and the asset prefix plus local images directory on Android. On iOS, place custom EROFS files inside the configured bundle's `images/` subfolder.
+
+## Stream a remote image URL
+
+Pass a full HTTPS URL to `image()` to stream blocks on demand over HTTP byte-range requests instead of bundling the image inside your app binary. Swift also accepts a `URL` directly.
+
+<CodeGroup>
+```swift Swift
+import Foundation
+import Microsandbox
+
+let url = URL(string: "https://cdn.example.com/images/alpine.erofs")!
+let sandbox = try await Sandbox.builder("remote")
+    .image(url)
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("remote")
+    .image("https://cdn.example.com/images/alpine.erofs")
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('remote')
+    .image('https://cdn.example.com/images/alpine.erofs')
+    .create();
+```
+</CodeGroup>
+
+Remote servers must support HTTP `Range` requests (`Accept-Ranges: bytes`) and return CORS headers along with `Cross-Origin-Resource-Policy: cross-origin` so the isolated WebView can read the response. On Android, declare `android.permission.INTERNET` in your manifest.
+
+## Size the writable overlay
+
+Changes written inside the guest go to an in-memory tmpfs overlay that defaults to 64 MiB. In Swift and Kotlin, increase the overlay limit with `rootDisk()` or `imageWith()` when a workload writes larger temporary files.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("build")
+    .imageWith { $0.oci("alpine").upperSize(128.mib) }
+    .memory(512.mib)
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("build")
+    .imageWith {
+        oci("alpine")
+        upperSize(128.MiB)
+    }
+    .memory(512.MiB)
+    .create()
+```
+</CodeGroup>
+
+Dart does not expose `imageWith()` or `rootDisk()` on `SandboxBuilder` yet, so Flutter sandboxes use the default 64 MiB writable overlay. Because the overlay lives in guest RAM, keep its size well below the sandbox's `memory()` limit and use [volumes](/mobile/volumes) for larger persistent files.
+
+## Reference
+
+For engine setup and builder signatures, see [Swift](/mobile/sdk/swift/sandbox), [Kotlin](/mobile/sdk/kotlin/sandbox), or [Dart](/mobile/sdk/dart/sandbox).

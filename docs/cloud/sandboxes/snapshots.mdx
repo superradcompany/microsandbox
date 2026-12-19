@@ -1,0 +1,308 @@
+---
+title: Snapshots
+sidebarTitle: Snapshots
+"og:title": Cloud disk snapshots - Microsandbox
+description: "Capture, list, restore, and delete disk snapshots of stopped sandboxes."
+icon: "code-branch"
+---
+
+Capture a disk snapshot of a prepared persistent sandbox so you can boot new sandboxes with dependencies and workspace files already installed.
+
+[Set your API key](/cloud/quickstart#set-your-api-key). Persistent sandboxes require a [paid plan](/cloud/pricing).
+
+## Cloud snapshot limits
+
+| Capability | Cloud behavior |
+| --- | --- |
+| **Snapshot scope** | Disk-only. Full memory checkpoints (`full: true`) and live forking (`forked`) are not supported. |
+| **Source sandbox** | Must be a persistent sandbox and stopped before capture so pending disk writes are flushed cleanly. |
+| **Restore target** | Always boots a new sandbox with its own independent disk. Do not also pass an OCI `image` when restoring. |
+| **Local-only features** | Snapshot groups, non-`auto` `guest_flush`, local `verify` / `reindex`, `.msb` archive `save` / `load`, and archive restore flags (`disk_only`, `forked`, `snapshot_base`, `inherit_resources`) are rejected on Cloud. |
+| **SDK and CLI coverage** | Create, list, inspect, restore, and delete are supported in TypeScript, Rust, Python, Go, and Ruby (Swift, Kotlin, and Dart cloud clients do not expose Cloud snapshot CRUD). On the CLI, `msb snap restore` supports `--remote`; snapshot creation, listing, and deletion use the SDKs or REST API. |
+
+## Capture a disk snapshot
+
+Stop the persistent sandbox first, then capture its disk.
+
+The SDK sends `POST /v1/snapshots` and polls `GET /v1/snapshot-operations/:id` with exponential backoff (starting at 250 ms up to 5 seconds, with a 30-minute client timeout) until the operation status reaches `succeeded`.
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint, Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote().get("workshop");
+await sb.stop();
+
+const snap = await Checkpoint.remote()
+  .builder("workshop-base")
+  .fromSandbox("workshop")
+  .create();
+console.log(snap.id, snap.reference);
+```
+
+```rust Rust
+use microsandbox::{Checkpoint, Sandbox};
+
+let sb = Sandbox::remote()?.get("workshop").await?;
+sb.stop().await?;
+
+let snap = Checkpoint::remote()?
+    .builder("workshop-base")
+    .from_sandbox("workshop")
+    .create()
+    .await?;
+println!("{} {}", snap.id(), snap.reference().value());
+```
+
+```python Python
+from microsandbox import Checkpoint, Sandbox
+
+sb = await Sandbox.remote().get("workshop")
+await sb.stop()
+
+snap = await Checkpoint.remote().create(
+    "workshop-base",
+    from_sandbox="workshop",
+)
+print(snap.id, snap.reference)
+```
+
+```go Go
+import (
+    "fmt"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+sb, err := remote.Sandboxes().Get(ctx, "workshop")
+if err != nil {
+    return err
+}
+if err := sb.Stop(ctx); err != nil {
+    return err
+}
+
+snap, err := remote.Checkpoints().Create(ctx, m.SnapshotCreateOptions{
+    Name:        "workshop-base",
+    FromSandbox: "workshop",
+})
+if err != nil {
+    return err
+}
+fmt.Println(snap.ID(), snap.Reference())
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sb = Microsandbox::Sandbox.remote.get("workshop")
+sb.stop
+
+snap = Microsandbox::Checkpoint.remote
+  .builder("workshop-base")
+  .from_sandbox("workshop")
+  .create
+puts "#{snap.id} #{snap.reference}"
+```
+</CodeGroup>
+
+<Note>
+If your client times out or disconnects during capture, server-side snapshot work may still be running. Poll `GET /v1/snapshot-operations/:id` or list your organization's snapshots before retrying creation.
+</Note>
+
+## List and inspect snapshots
+
+List all snapshots in your organization or look up one snapshot by name or ID. Use the snapshot ID when you need an exact lookup.
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint } from "microsandbox";
+
+const checkpoints = Checkpoint.remote();
+
+const all = await checkpoints.list();
+for (const item of all) {
+  console.log(item.id, item.name, item.imageRef, item.sizeBytes);
+}
+
+const snap = await checkpoints.get("workshop-base");
+console.log(snap.id, snap.reference);
+```
+
+```rust Rust
+use microsandbox::Checkpoint;
+
+let checkpoints = Checkpoint::remote()?;
+
+for item in checkpoints.list().await? {
+    println!(
+        "{} {:?} {} {:?}",
+        item.id(),
+        item.name(),
+        item.image_ref(),
+        item.size_bytes(),
+    );
+}
+
+let snap = checkpoints.get("workshop-base").await?;
+println!("{} {}", snap.id(), snap.reference().value());
+```
+
+```python Python
+from microsandbox import Checkpoint
+
+checkpoints = Checkpoint.remote()
+
+for item in await checkpoints.list():
+    print(item.id, item.name, item.image_ref, item.size_bytes)
+
+snap = await checkpoints.get("workshop-base")
+print(snap.id, snap.reference)
+```
+
+```go Go
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+checkpoints := remote.Checkpoints()
+
+all, err := checkpoints.List(ctx)
+if err != nil {
+    return err
+}
+for _, item := range all {
+    info, err := item.Info(ctx)
+    if err != nil {
+        return err
+    }
+    fmt.Println(item.ID(), info.ImageRef, info.SizeBytes)
+}
+
+snap, err := checkpoints.Get(ctx, "workshop-base")
+if err != nil {
+    return err
+}
+fmt.Println(snap.ID(), snap.Reference())
+```
+
+```ruby Ruby
+require "microsandbox"
+
+checkpoints = Microsandbox::Checkpoint.remote
+
+checkpoints.list.each do |item|
+  puts "#{item.id} #{item.name} #{item.image_ref} #{item.size_bytes}"
+end
+
+snap = checkpoints.get("workshop-base")
+puts "#{snap.id} #{snap.reference}"
+```
+</CodeGroup>
+
+## Restore a new sandbox
+
+Restore a snapshot by its reference, ID, or name into a new sandbox. The restored sandbox boots with an independent disk; writing to it never modifies the snapshot or the original sandbox.
+
+<CodeGroup>
+```bash CLI
+msb snap restore workshop-base --remote --name workshop-clone
+```
+
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const child = await Sandbox.remote()
+  .restore(snap.reference)
+  .name("workshop-clone")
+  .restore();
+```
+
+```rust Rust
+use microsandbox::Sandbox;
+
+let child = Sandbox::remote()?
+    .restore_ref(snap.reference())
+    .name("workshop-clone")
+    .restore()
+    .await?;
+```
+
+```python Python
+from microsandbox import Sandbox
+
+child = await Sandbox.remote().restore(
+    snap.reference,
+    name="workshop-clone",
+)
+```
+
+```go Go
+child, err := remote.Sandboxes().Restore(ctx, snap.Reference(), "workshop-clone")
+if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+child = snap.spawn_sandbox(name: "workshop-clone")
+```
+</CodeGroup>
+
+## Delete a snapshot
+
+Delete a managed snapshot by its captured handle (`destroy`) to avoid deleting a different snapshot if the name was reused, or remove by name or ID through `Checkpoint.remote().remove(...)`.
+
+<CodeGroup>
+```typescript TypeScript
+// Delete this captured snapshot by ID
+await snap.destroy();
+
+// Or delete by name or ID
+await Checkpoint.remote().remove("workshop-base");
+```
+
+```rust Rust
+// Delete this captured snapshot by ID
+snap.destroy(false).await?;
+
+// Or delete by name or ID
+Checkpoint::remote()?.remove("workshop-base", false).await?;
+```
+
+```python Python
+# Delete this captured snapshot by ID
+await snap.destroy()
+
+# Or delete by name or ID
+await Checkpoint.remote().remove("workshop-base")
+```
+
+```go Go
+// Delete this captured snapshot by ID
+if err := snap.Destroy(ctx, false); err != nil {
+    return err
+}
+
+// Or delete by name or ID
+if err := remote.Checkpoints().Remove(ctx, "workshop-base", false); err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+# Delete this captured snapshot by ID
+snap.destroy(false)
+
+# Or delete by name or ID
+Microsandbox::Checkpoint.remote.remove("workshop-base")
+```
+</CodeGroup>
+
+## Reference
+
+- **Guides**: [Sandbox lifecycle](/cloud/sandboxes/lifecycle)
+- **Disk snapshots SDKs**: [TypeScript](/cloud/sdk/typescript/snapshots) · [Rust](/cloud/sdk/rust/snapshots) · [Python](/cloud/sdk/python/snapshots) · [Go](/cloud/sdk/go/snapshots) · [Ruby](/cloud/sdk/ruby/snapshots)

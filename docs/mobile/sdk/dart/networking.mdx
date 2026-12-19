@@ -8,34 +8,74 @@ See [Mobile networking](/mobile/networking) for app setup and testing a policy.
 ## Disable networking
 
 ```dart
-final config = Sandbox.builder('offline')
+final sb = await Sandbox.builder('offline')
     .image('alpine')
     .disableNetwork()
-    .build();
+    .create();
 ```
 
-## Custom network policies
+## NetworkBuilder options
 
-#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
+Configure networking inside `.network((n) => ...)` using `NetworkBuilder`:
+
+| Method | Signature | Purpose |
+| --- | --- | --- |
+| `enabled` | `NetworkBuilder enabled(bool value)` | Enable or disable guest networking. |
+| `policy` | `NetworkBuilder policy(Object value)` | Attach a `NetworkPolicy`, `NetworkPolicyBuilder`, or `BuiltNetworkPolicy`. |
+| `port` | `NetworkBuilder port(int host, int guest)` | Publish a TCP port from host to guest. |
+| `secretEnv` | `NetworkBuilder secretEnv(String envVar, String value, String allowedHost)` | Inject a creation-time secret placeholder (`__MSB_SECRET_<envVar>__`) bound to `allowedHost`. |
+| `strict` | `NetworkBuilder strict(bool value)` | Enable strict network policy enforcement. |
+| `trustHostCAs` | `NetworkBuilder trustHostCAs(bool value)` | Trust host root CAs for upstream TLS verification. |
+
+<Accordion title="Example">
+
+```dart
+final sb = await Sandbox.builder('api-client')
+    .image('alpine')
+    .network((n) => n
+        .policy(NetworkPolicy.publicOnly())
+        .port(8080, 80)
+        .secretEnv('API_TOKEN', token, 'api.example.com')
+        .strict(true)
+        .trustHostCAs(true))
+    .create();
+```
+
+</Accordion>
+
+## Network policies and rules
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">publicOnly()</span> / <span className="msb-hn">allowAll()</span> / <span className="msb-hn">none()</span>
 
 ```dart
 static NetworkPolicyBuilder builder()
+static NetworkPolicy publicOnly()
+static NetworkPolicy allowAll()
+static NetworkPolicy none()
 ```
 
-Build allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol, and port range, then pass the policy into `.network((n) => n.policy(policy))`:
+`NetworkPolicyBuilder` exposes `defaultAllow()`, `defaultDeny()`, `egress((RuleBuilder) => RuleBuilder)`, `ingress((RuleBuilder) => RuleBuilder)`, and `build()`.
+
+`RuleBuilder` supports:
+
+- Direction: `egress()`, `ingress()`, `any()`
+- Protocols: `tcp()`, `udp()`
+- Ports: `port(int p)`, `portRange(int lo, int hi)`
+- Destinations and verdicts: `allowDomain(String)`, `denyDomain(String)`, `allowDomainSuffix(String)`, `allowIp(String)`, `allowCidr(String)`, `allowPublic()`, `denyPrivate()`
 
 ```dart
 final policy = NetworkPolicy.builder()
     .defaultDeny()
     .egress((e) => e.tcp().port(443).allowDomain('api.example.com'))
+    .egress((e) => e.tcp().port(443).allowDomainSuffix('alpinelinux.org'))
     .build();
 
-final config = Sandbox.builder('restricted')
+final sb = await Sandbox.builder('restricted')
     .image('alpine')
     .network((n) => n.policy(policy))
-    .build();
+    .create();
 ```
 
 <Note>
-Outbound network enforcement is applied by the host WebView integration backing your `WebViewRpcChannel`.
+Outbound network enforcement is applied by the host WebView integration backing your `WebViewRpcChannel`. Advanced builders (`dns`, `tls`, `http`, `proxy`, and `rateLimiter`) are exposed in the Swift and Kotlin SDKs and are not available on Dart's `NetworkBuilder`.
 </Note>

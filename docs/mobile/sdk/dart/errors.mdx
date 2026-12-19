@@ -8,6 +8,16 @@ description: "Handle configuration and runtime errors in Flutter."
 The SDK reports validation and runtime failures through `MicrosandboxException`, carrying a typed `MicrosandboxErrorCode` (`code`) and human-readable `message`:
 
 ```dart
+class MicrosandboxException implements Exception {
+  final MicrosandboxErrorCode code;
+  final String message;
+
+  const MicrosandboxException(this.code, this.message);
+  factory MicrosandboxException.fromWire(String? code, String message);
+}
+```
+
+```dart
 import 'package:microsandbox/microsandbox.dart';
 
 try {
@@ -22,11 +32,42 @@ try {
     case MicrosandboxErrorCode.sandboxNotFound:
       print('Sandbox not found: ${e.message}');
     default:
-      print('${e.code}: ${e.message}');
+      print('${e.code.wireCode}: ${e.message}');
   }
 }
 ```
 
+## MicrosandboxErrorCode
+
+`MicrosandboxErrorCode` defines 24 typed error codes matching the `msb.v1` wire protocol. `MicrosandboxErrorCode.fromWire(String? raw)` parses camelCase wire codes as well as `snake_case` and `SCREAMING_SNAKE_CASE` variants (mapping `null` or empty strings to `runtime`, and unrecognized values to `custom`).
+
+| Enum value | Wire code | Meaning |
+| --- | --- | --- |
+| `agentClient` | `agentClient` | Host-to-guest agent communication failed. |
+| `bootStart` | `bootStart` | Sandbox boot failed before readiness. |
+| `execFailed` | `execFailed` | Command execution or streaming exec failed. |
+| `execTimeout` | `execTimeout` | Command exceeded its execution timeout. |
+| `invalidConfig` | `invalidConfig` | Sandbox, volume, or engine configuration is invalid. |
+| `io` | `io` | Host or bridge I/O failure. |
+| `networkBuilder` | `networkBuilder` | Invalid network policy or builder input. |
+| `noDefaultCommand` | `noDefaultCommand` | Sandbox has no configured entrypoint or cmd. |
+| `patchFailed` | `patchFailed` | Pre-boot rootfs patch failed. |
+| `protocol` | `protocol` | `msb.v1` RPC framing or payload error. |
+| `runtime` | `runtime` | General runtime or unclassified engine error. |
+| `sandboxAlreadyExists` | `sandboxAlreadyExists` | A sandbox with the requested name already exists. |
+| `sandboxFsOps` | `sandboxFsOps` | Guest filesystem operation failed. |
+| `sandboxNotFound` | `sandboxNotFound` | Referenced sandbox was not found. |
+| `sandboxNotRunning` | `sandboxNotRunning` | Operation requires a running sandbox. |
+| `sandboxStillRunning` | `sandboxStillRunning` | Operation requires the sandbox to be stopped. |
+| `snapshotAlreadyExists` | `snapshotAlreadyExists` | A snapshot with the requested name already exists. |
+| `snapshotNotFound` | `snapshotNotFound` | Referenced snapshot was not found. |
+| `stopTimeout` | `stopTimeout` | Sandbox did not stop within the timeout. |
+| `unsupported` | `unsupported` | Requested feature is not supported on this platform. |
+| `unsupportedOperation` | `unsupportedOperation` | Operation is not supported by the active engine. |
+| `volumeAlreadyExists` | `volumeAlreadyExists` | A volume with the requested name already exists. |
+| `volumeNotFound` | `volumeNotFound` | Referenced volume was not found. |
+| `custom` | `custom` | Custom or unrecognized wire error code. |
+
 ### Error sources
 
-Invalid settings can fail before the sandbox starts. Check `e.code` for `invalidConfig` or `networkBuilder`. If a command ran, check its exit code and read `out.stderr()`.
+Invalid settings can fail before the sandbox starts. Check `e.code` for `invalidConfig` or `networkBuilder`. If a command ran, check `out.success` or `out.code` and read `out.stderr()`.

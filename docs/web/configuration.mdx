@@ -1,16 +1,21 @@
 ---
-title: "Browser configuration"
-sidebarTitle: "Configuration"
-description: "Choose the image, size the VM, and report startup progress to your users."
+title: Configuration
+sidebarTitle: Configuration
+"og:title": Browser sandbox configuration - Microsandbox
+description: "Size VM resources, supply custom assets, and track startup progress."
+icon: "gear"
 ---
 
 ## Resources
 
-The builder defaults to one CPU and 256 MiB of memory. `cpus(n)` and `memory(mib)` set the initial allocation. For multiple CPUs check `window.crossOriginIsolated` and `SharedArrayBuffer` first. Use `upperTmpfsSize(mib)` to set the writable layer size. It defaults to 64 MiB.
+The builder defaults to one CPU and 256 MiB of memory. `cpus(n)` and `memory(mib)` set the initial allocation. For multiple CPUs check `window.crossOriginIsolated` and `SharedArrayBuffer` first. Set the writable layer size (default 64 MiB) with `.rootDisk(mib)` or `.imageWith((img) => img.upperSize(mib))`.
 
 ## Assets
 
-Use `image("alpine")` for a prepared filesystem or `image(url)` for an image you host. You can pass bytes to `kernel(bytes)` and `agentd(bytes)`. Supply `rootBlockDevice(memoryRoDisk(bytes))` for a filesystem you’ve already downloaded. In that case run the builder inside your own Web Worker with `worker(false)`.
+Pass a built-in preset like `alpine` or a self-hosted `.erofs` URL to `image()`. You can also supply pre-fetched bytes directly:
+
+- `kernel(bytes)` and `agentd(bytes)` for custom guest binaries
+- `.imageWith((img) => img.blockDevice(memoryRoDisk(bytes)))` for an in-memory filesystem (run inline or inside your own Web Worker with `.worker(false)`)
 
 ## Startup progress
 
@@ -29,3 +34,7 @@ const sb = await Sandbox.builder("lesson")
 ```
 
 Report bytes as they arrive. If the image uses range requests, the guest can continue fetching blocks after boot. Show the shell when `create()` resolves. To cancel startup, call `controller.abort()` from your cancel button.
+
+## Reference
+
+For exact builder options, see the [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox) and [Images](/web/images).

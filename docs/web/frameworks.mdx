@@ -1,15 +1,14 @@
 ---
 title: Vite and Next.js
-"og:title": Browser SDK Vite and Next.js integration
-description: Configure Vite and Next.js for cross-origin isolation and runtime asset serving.
+"og:title": Vite and Next.js browser sandbox setup - Microsandbox
+description: Configure COOP/COEP headers and asset serving for Vite and Next.js.
 keywords: ["Browser SDK", "Vite", "Next.js", "COOP", "COEP"]
+icon: "cubes"
 ---
 
 Multi-vCPU browser sandboxes need `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, plus clean serving of `.wasm` and `.erofs` assets with HTTP Range support.
 
-## Vite (`@microsandbox/wasm/vite`)
-
-#### <span className="msb-hn">microsandboxVitePlugin()</span>
+## Vite
 
 ```typescript
 microsandboxVitePlugin(options?: MicrosandboxVitePluginOptions): Plugin
@@ -26,9 +25,7 @@ export default defineConfig({
 });
 ```
 
-## Next.js (`@microsandbox/wasm/next`)
-
-#### <span className="msb-hn">withMicrosandbox()</span> / <span className="msb-hn">microsandboxHeaders()</span>
+## Next.js
 
 ```typescript
 withMicrosandbox(nextConfig?: NextConfig): NextConfig

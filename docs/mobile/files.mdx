@@ -1,56 +1,145 @@
 ---
-title: Files and storage
-sidebarTitle: Files
-description: Read and write guest files, share a folder with the app, and choose when data should persist.
+title: Filesystem
+sidebarTitle: Filesystem
+"og:title": Mobile sandbox filesystem API - Microsandbox
+description: "Read, write, copy, list, and delete files inside a mobile sandbox."
+icon: "folder-open"
 ---
 
-Use `fs()` to read and write files inside the guest. Choose where to put each file based on how long it needs to live.
+Use `fs()` to read, write, list, inspect, and manage files inside the guest without mounting a volume. All guest paths are absolute (for example `/tmp/note.txt`), and parent directories must exist before writing a file.
 
-| Location | Use it for | Lifetime |
+<span id="keep-files-in-the-app" />
+
+| Storage | Best for | Lifetime |
 | --- | --- | --- |
-| Guest filesystem | Scratch files and installed tools | Save a checkpoint to resume with guest state. |
-| App-owned folder | User files that both the app and guest need | Files live in app storage across sandbox and app restarts. |
-| Named volume | Sharing files between sandboxes in the same WebView | The default volume is in memory and lasts until removal or WebView shutdown. |
+| **Guest filesystem** | Ad-hoc reads, writes, generated code, and scratch files | Lives inside the guest; save a [snapshot](/mobile/snapshots) to resume with guest state. |
+| [App-owned folder](/mobile/volumes) | User files shared between the app and guest | Lives in app storage across sandbox and app restarts. |
+| [Named volume](/mobile/volumes#named-volumes) | Sharing files between sandboxes in the same WebView | Lives in memory until removed or the WebView shuts down. |
 
-## Keep files in the app
+## Read and write files
 
-Create a `workspace` directory under the app's configured share root. Bind it to `/workspace` in the guest. Use a dedicated directory for the files you want the guest to access.
-
-For a known share root, configure `shareRootDirectory` in the [Swift engine](/mobile/sdk/swift/sandbox), `shareRootDir` in the [Kotlin engine](/mobile/sdk/kotlin/sandbox), or `shareRootDirectory` in `MicrosandboxFlutter.configure()` before creating the first sandbox.
+Write creates a file if missing and overwrites it if present. Use the raw bytes methods for binary payloads such as images or archives.
 
 <CodeGroup>
 ```swift Swift
-import Microsandbox
+let fs = sandbox.fs()
+try await fs.write("/tmp/note.txt", text: "hello from the sandbox")
 
-let sandbox = try await Sandbox.builder("files")
-    .image("alpine")
-    .volume("/workspace") { $0.bind("workspace") }
-    .create()
-try await sandbox.fs().write("/workspace/note.txt", text: "hello from the sandbox")
+let text = try await fs.readToString("/tmp/note.txt")
+let bytes = try await fs.read("/tmp/note.txt")
 ```
 
 ```kotlin Kotlin
-import dev.microsandbox.Sandbox
+val fs = sandbox.fs()
+fs.write("/tmp/note.txt", "hello from the sandbox")
 
-val sandbox = Sandbox.builder("files")
-    .image("alpine")
-    .volume("/workspace") { bind("workspace") }
-    .create()
-sandbox.fs().write("/workspace/note.txt", "hello from the sandbox")
+val text = fs.readToString("/tmp/note.txt")
+val bytes = fs.read("/tmp/note.txt")
 ```
 
 ```dart Dart
-import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+final fs = sandbox.fs();
+await fs.writeString('/tmp/note.txt', 'hello from the sandbox');
 
-final sandbox = await Sandbox.builder('files')
-    .image('alpine')
-    .volume('/workspace', (volume) => volume.bind('workspace'))
-    .create();
-await sandbox.fs().writeString('/workspace/note.txt', 'hello from the sandbox');
+final text = await fs.readToString('/tmp/note.txt');
+final bytes = await fs.read('/tmp/note.txt');
 ```
 </CodeGroup>
 
-Check for `note.txt` in the app's share directory. Add `readonly()` to the mount when the guest only needs to read bundled inputs.
+## Copy between host and sandbox
+
+In Swift and Kotlin, `copyFromHost()` and `copyToHost()` transfer files between your app's container on disk and the guest filesystem in a single call. Flutter apps read and write bytes directly with `read()` and `write()`.
+
+<CodeGroup>
+```swift Swift
+let fs = sandbox.fs()
+try await fs.copyFromHost(hostPath: inputURL.path, guestPath: "/tmp/input.bin")
+try await fs.copyToHost(guestPath: "/tmp/output.bin", hostPath: outputURL.path)
+```
+
+```kotlin Kotlin
+import java.io.File
+
+val fs = sandbox.fs()
+fs.copyFromHost(File(filesDir, "input.bin"), "/tmp/input.bin")
+fs.copyToHost("/tmp/output.bin", File(filesDir, "output.bin"))
+```
+</CodeGroup>
+
+## List and inspect
+
+List directory entries, check whether a path exists, or inspect file metadata (kind, size, and mode).
+
+<CodeGroup>
+```swift Swift
+let fs = sandbox.fs()
+for entry in try await fs.list("/tmp") {
+    print("\(entry.path): \(entry.kind)")
+}
+
+if try await fs.exists("/tmp/note.txt") {
+    let meta = try await fs.stat("/tmp/note.txt")
+    print(meta.size, meta.mode)
+}
+```
+
+```kotlin Kotlin
+val fs = sandbox.fs()
+for (entry in fs.list("/tmp")) {
+    println("${entry.path}: ${entry.kind}")
+}
+
+if (fs.exists("/tmp/note.txt")) {
+    val meta = fs.stat("/tmp/note.txt")
+    println("${meta.size} ${meta.mode}")
+}
+```
+
+```dart Dart
+final fs = sandbox.fs();
+for (final entry in await fs.list('/tmp')) {
+  print('${entry.name}: ${entry.kind}');
+}
+
+if (await fs.exists('/tmp/note.txt')) {
+  final meta = await fs.stat('/tmp/note.txt');
+  print('${meta.size} ${meta.mode}');
+}
+```
+</CodeGroup>
+
+## Create, move, and delete
+
+Create directories, copy or rename guest files, and remove files or directories.
+
+<CodeGroup>
+```swift Swift
+let fs = sandbox.fs()
+try await fs.mkdir("/tmp/out")
+try await fs.copy(from: "/tmp/note.txt", to: "/tmp/out/note.txt")
+try await fs.rename(from: "/tmp/out/note.txt", to: "/tmp/out/final.txt")
+try await fs.remove("/tmp/out/final.txt")
+try await fs.removeDir("/tmp/out")
+```
+
+```kotlin Kotlin
+val fs = sandbox.fs()
+fs.mkdir("/tmp/out")
+fs.copy("/tmp/note.txt", "/tmp/out/note.txt")
+fs.rename("/tmp/out/note.txt", "/tmp/out/final.txt")
+fs.remove("/tmp/out/final.txt")
+fs.removeDir("/tmp/out")
+```
+
+```dart Dart
+final fs = sandbox.fs();
+await fs.mkdir('/tmp/out');
+await fs.copy('/tmp/note.txt', '/tmp/out/note.txt');
+await fs.rename('/tmp/out/note.txt', '/tmp/out/final.txt');
+await fs.remove('/tmp/out/final.txt');
+await fs.removeDir('/tmp/out');
+```
+</CodeGroup>
 
 <Accordion title="Write a temporary file in a custom WebView">
 
@@ -74,8 +163,8 @@ The [mobile example](/mobile/bridge#files) mounts an app-owned workspace at `/wo
 
 </Accordion>
 
-[Save a session](/mobile/snapshots) if you need to keep running processes as well.
+Use [Volumes](/mobile/volumes) to mount an app-owned folder that persists across restarts or share an in-memory named volume between sandboxes. [Save a snapshot](/mobile/snapshots) when you also need to preserve running guest processes.
 
 ## Reference
 
-For volume and mount APIs, see [Swift](/mobile/sdk/swift/volumes), [Kotlin](/mobile/sdk/kotlin/volumes), or [Dart](/mobile/sdk/dart/volumes).
+For exact filesystem APIs, see [Swift](/mobile/sdk/swift/filesystem), [Kotlin](/mobile/sdk/kotlin/filesystem), or [Dart](/mobile/sdk/dart/filesystem).

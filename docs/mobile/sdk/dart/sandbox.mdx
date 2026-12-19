@@ -7,24 +7,51 @@ description: "Create and manage a Linux sandbox in Flutter."
 
 ## Configure the engine
 
-#### <span className="msb-hn">Microsandbox</span> &amp; <span className="msb-hn">WebViewBridgeEngine</span>
+#### <span className="msb-hn">Microsandbox</span>, <span className="msb-hn">WebViewBridgeEngine</span>, &amp; <span className="msb-hn">WebViewRpcChannel</span>
 
 ```dart
+abstract class WebViewRpcChannel {
+  Future<Map<String, dynamic>> call(String method, Map<String, dynamic> params);
+  Stream<WebViewRpcEvent> get events => const Stream.empty();
+}
+
+class WebViewBridgeEngine {
+  WebViewBridgeEngine(WebViewRpcChannel channel, {RustCore? rustCore});
+}
+
 Microsandbox.setDefaultEngine(WebViewBridgeEngine? engine)
-WebViewBridgeEngine(WebViewRpcChannel channel)
 ```
 
-The Flutter plugin registers the default engine. To use a custom channel, pass `WebViewBridgeEngine(channel)` to `create` or register it with `Microsandbox.setDefaultEngine(engine)`.
+`microsandbox_flutter` registers `FlutterPlatformRpcChannel` as the default `WebViewBridgeEngine` automatically on iOS, Android, and Flutter Web. To customize host directories or background suspend behavior before the first sandbox starts, call `MicrosandboxFlutter.configure(...)`.
+
+To plug in a custom `msb.v1` transport or test double, implement `WebViewRpcChannel`, wrap it in `WebViewBridgeEngine(channel)`, and either pass it to `.create(engine)` or register it globally with `Microsandbox.setDefaultEngine(engine)`.
+
+<Accordion title="Example">
+
+```dart
+import 'package:microsandbox/microsandbox.dart';
+
+final engine = WebViewBridgeEngine(myCustomRpcChannel);
+Microsandbox.setDefaultEngine(engine);
+```
+
+</Accordion>
 
 ## Sandbox
 
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
 
 ```dart
-static SandboxBuilder builder(String name)
+static SandboxBuilder builder([String name = 'sandbox'])
 ```
 
-Build a validated `SandboxConfig` using chainable setters (`image`, `cpus`, `maxCpus`, `memory`, `maxMemory`, `hostname`, `workdir`, `shell`, `env`, `label`, `script`, `volume`, `disableNetwork`, `network`), then call `.create([engine])` or `.resume({snapshotId, engine})`.
+Build a `SandboxConfig` using chainable setters (`image`, `runtime`, `cpus`, `maxCpus`, `memory`, `maxMemory`, `hostname`, `workdir`, `shell`, `user`, `env`, `label`, `entrypoint`, `cmd`, `script`, `volume`, `disableNetwork`, `network`, `security`, `ephemeral`, `replace`), then finish with:
+
+```dart
+Future<Sandbox> create([WebViewBridgeEngine? engine])
+Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine})
+SandboxConfig build()
+```
 
 <Accordion title="Example">
 
@@ -45,29 +72,52 @@ final sb = await Sandbox.builder('workspace')
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">remove()</span>
 
 ```dart
-static Future<SandboxPage> list([WebViewBridgeEngine? engine])
+static Future<List<SandboxInfo>> list([WebViewBridgeEngine? engine])
 static Future<void> remove(String name, [WebViewBridgeEngine? engine])
 ```
 
-List active sandboxes or remove a sandbox by name through the default or provided engine.
+List registered sandboxes (`SandboxInfo` with `id`, `name`, `status`, `cpus`, `memoryMib`, `hostname`, `labels`) or remove a sandbox by name through the default or provided engine.
+
+To re-attach to an already-running sandbox discovered via `Sandbox.list()`, construct a `Sandbox` handle directly with `Sandbox(id: info.id, name: info.name, engine: engine)` (Dart does not define a separate `Sandbox.get()` or `Sandbox.connect()` helper).
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">stop()</span> / <span className="msb-hn">destroy()</span>
 
 ```dart
 Future<SandboxInfo> info()
 Future<SandboxMetrics> metrics()
-Future<void> stop({int? timeoutMs})
+Future<void> stop()
 Future<void> destroy()
 ```
 
-Inspect sandbox metadata and [runtime counters](/mobile/logs-and-metrics), stop cleanly, or destroy the sandbox.
+Inspect sandbox metadata and [runtime counters](/mobile/metrics) (`cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `uptimeMs`), stop cleanly, or destroy the sandbox.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```dart
+Future<SuspendResult> suspend({String? snapshotId})
+Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine})
+Future<Sandbox> fork(String newName)
+Future<SnapshotMetadata> snapshot(String group)
+```
+
+Save guest memory and disk state to storage with `suspend()` and restore later with `Sandbox.builder(...).resume(...)` (defaults `snapshotId` to the sandbox name), or create an independent copy of a running sandbox with `fork(newName)`. See [Snapshots](/mobile/sdk/dart/snapshots) for examples.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
 
 ```dart
-Future<void> rotateSecret(String name, String value)
-Future<void> removeSecret(String name)
-Future<void> setSecretAllowedHosts(String name, List<String> hosts)
+Future<void> rotateSecret(String secretName, String value)
+Future<void> removeSecret(String secretName)
+Future<void> setSecretAllowedHosts(String secretName, List<String> hosts)
 ```
 
-Rotate a secret's real host-side value, revoke a secret, or update its host allow-list on a running sandbox without restarting the guest.
+Rotate a secret's real host-side value, revoke a secret, or replace its host allow-list on a running sandbox without restarting the guest.
+
+<Accordion title="Example">
+
+```dart
+await sb.rotateSecret('GITHUB_TOKEN', nextToken);
+await sb.setSecretAllowedHosts('GITHUB_TOKEN', ['api.github.com']);
+await sb.removeSecret('GITHUB_TOKEN');
+```
+
+</Accordion>

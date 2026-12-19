@@ -216,22 +216,12 @@ h2 + .msb-member-group { margin-top: 1.5rem; }
 .msb-backref a { font-family: var(--font-mono, monospace); font-size: 12.5px; text-decoration: none; }
 
 /* ----------------------------------------------------------------------------
- * Tables: allow horizontal scroll when tables have wider reference content so
- * description columns stay readable instead of cramping vertically. Code spans
- * stay on one line so tokens never break mid-token.
+ * Tables: let Mintlify's ScrollArea handle horizontal overflow cleanly (one
+ * scrollbar, no clipping). Keep cells top-aligned and inline code tokens
+ * unbroken.
  * -------------------------------------------------------------------------- */
-[aria-label="Scrollable table"] {
-  overflow-x: auto;
-  scrollbar-width: thin;
-  -webkit-overflow-scrolling: touch;
-}
-:has(> table) { overflow-x: auto; max-width: 100%; }
-table { table-layout: auto; }
 table th, table td { vertical-align: top; }
 table th { white-space: nowrap; }
-[aria-label="Scrollable table"] table td { min-width: 9rem; max-width: 56ch; }
-[aria-label="Scrollable table"] table td:first-child { min-width: 8rem; }
-[aria-label="Scrollable table"] table tr:has(> td:nth-child(3)) > td:last-child { min-width: 24rem; }
 table th code, table td code { white-space: nowrap; }
 
 /* ----------------------------------------------------------------------------

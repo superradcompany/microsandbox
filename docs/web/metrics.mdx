@@ -1,0 +1,70 @@
+---
+title: Metrics
+sidebarTitle: Metrics
+"og:title": Browser sandbox metrics - Microsandbox
+description: "Read point-in-time and streaming resource metrics in the browser."
+icon: "chart-line"
+---
+
+Query runtime metrics for a running browser sandbox with a single point-in-time snapshot or a periodic streaming subscription.
+
+## Point-in-time
+
+Call `metrics()` to read the current uptime, configured memory ceiling, and available I/O counters.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("worker").image("alpine").create();
+const snapshot = await sb.metrics();
+
+console.log({
+  uptimeMs: snapshot.uptimeMs,
+  memoryLimitBytes: snapshot.memoryLimitBytes,
+  diskReadBytes: snapshot.diskReadBytes,
+  netRxBytes: snapshot.netRxBytes,
+});
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('worker').image('alpine').create();
+final snapshot = await sb.metrics();
+
+print('${snapshot.uptimeMs} ms uptime, ${snapshot.memoryLimitBytes} bytes limit');
+```
+</CodeGroup>
+
+## Streaming
+
+Subscribe to periodic metric samples with `metricsStream(intervalMs?)`. Sampling defaults to every 1,000 milliseconds.
+
+Streaming metrics are exposed in TypeScript. The Flutter Web SDK exposes point-in-time `metrics()` only.
+
+```typescript
+const stream = await sb.metricsStream(2_000);
+
+for await (const sample of stream) {
+  console.log(sample.uptimeMs, sample.netRxBytes, sample.netTxBytes);
+  break; // Exiting the loop or calling stream.close() stops sampling
+}
+```
+
+The TypeScript builder also accepts `.metricsSampleIntervalMs(ms)` and `.disableMetricsSample()` for portable `SandboxConfig` compatibility. In the browser runtime, pass the desired interval directly to `metricsStream(intervalMs)` to control sampling frequency.
+
+## Metrics reports
+
+WebAssembly sandboxes do not expose host kernel CPU accounting or live guest RSS counters to the browser tab:
+
+- **Uptime:** `uptimeMs` reports live elapsed VM uptime in milliseconds.
+- **Memory:** `memoryBytes` mirrors `memoryLimitBytes`, reflecting the sandbox's configured memory ceiling rather than live guest RSS. Both values update after a live memory resize.
+- **CPU:** `cpuPercent` (and `vcpuTimeNs` in TypeScript) always report `0`.
+- **Disk and network counters:** in TypeScript, block read/write and network receive/transmit counters report available runtime totals, or `0` when the active device does not track them.
+
+Use your browser's DevTools Performance and Memory panels to measure actual tab CPU and heap usage.
+
+## Reference
+
+For exact metrics APIs, see the [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox) and [Dart Sandbox SDK](/web/sdk/dart/sandbox). See also [Logs](/web/logs).

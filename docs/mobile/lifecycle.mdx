@@ -1,67 +1,246 @@
 ---
-title: Sandbox lifecycle
-description: Choose when to boot, stop, suspend, or remove an on-device sandbox.
+title: Lifecycle
+sidebarTitle: Lifecycle
+"og:title": Mobile sandbox lifecycle - Microsandbox
+description: "Create, reuse, inspect, stop, suspend, and remove on-device sandboxes."
+icon: "rotate"
 ---
 
-Create a sandbox when the user starts work. Destroy it when the session is finished. When the user needs to continue where they left off, [suspend and resume](/mobile/snapshots) to save the running guest to app storage.
+Create a sandbox when a user session starts, inspect or reuse it while active, and destroy it when finished. When the user needs to pick up where they left off, [suspend and resume](/mobile/snapshots) to persist the running guest to app storage.
 
-| Operation | What happens |
-| --- | --- |
-| `create()` | Boots a fresh guest. A running sandbox with the same name causes a conflict. |
-| `stop()` | Shuts down the guest. Copy out files or write them to an [app-owned folder](/mobile/files#keep-files-in-the-app) before stopping. |
-| `restart()` | Boots a fresh guest with the same configuration and returns its new handle. Available in Swift and Kotlin. In Flutter, destroy the current sandbox, then create a fresh one. |
-| `destroy()` | Stops the guest and removes it from the running app's sandbox registry. |
-| `suspend()` and `resume()` | Save guest state, stop the VM, then resume from the saved checkpoint. |
+The app's WebView owns the in-memory sandbox registry. After an app process restart, resume from a saved checkpoint to recover guest state, or mount an [app-owned folder](/mobile/volumes) to keep files across fresh boots.
 
-## Finish a session
+## Create a sandbox
 
-After [setting up the SDK](/mobile/sdk-setup), run a command and release the sandbox when it finishes.
+Configure the image, vCPU count, memory limit, working directory, environment variables, and labels, then call `create()`. Creating a sandbox with the same name as an already-running sandbox fails with a conflict error.
 
 <CodeGroup>
 ```swift Swift
 import Microsandbox
 
-let sandbox = try await Sandbox.builder("session").image("alpine").create()
-do {
-    let output = try await sandbox.exec("uname", args: ["-s"])
-    print(output.stdout())
-} catch {
-    try? await sandbox.destroy()
-    throw error
-}
-try await sandbox.destroy()
+let sandbox = try await Sandbox.builder("session")
+    .image("alpine")
+    .cpus(1)
+    .memory(256.mib)
+    .workdir("/workspace")
+    .env("APP_ENV", "mobile")
+    .label("feature", "editor")
+    .create()
 ```
 
 ```kotlin Kotlin
+import dev.microsandbox.MiB
 import dev.microsandbox.Sandbox
 
-val sandbox = Sandbox.builder("session").image("alpine").create()
-try {
-    println(sandbox.exec("uname", "-s").stdout())
-} finally {
-    sandbox.destroy()
-}
+val sandbox = Sandbox.builder("session")
+    .image("alpine")
+    .cpus(1)
+    .memory(256.MiB)
+    .workdir("/workspace")
+    .env("APP_ENV", "mobile")
+    .label("feature", "editor")
+    .create()
 ```
 
 ```dart Dart
 import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
-final sandbox = await Sandbox.builder('session').image('alpine').create();
-try {
-  final output = await sandbox.exec('uname', ['-s']);
-  print(output.stdout());
-} finally {
-  await sandbox.destroy();
-}
+final sandbox = await Sandbox.builder('session')
+    .image('alpine')
+    .cpus(1)
+    .memory(256.mib)
+    .workdir('/workspace')
+    .env('APP_ENV', 'mobile')
+    .label('feature', 'editor')
+    .create();
 ```
 </CodeGroup>
 
-The app's WebView owns the sandbox registry. After an app process restart, use a saved checkpoint to recover the session. After a fresh boot, use an app-owned folder to recover files.
+The preview runtime bundle includes `images/alpine.erofs` for `image("alpine")`. To ship a custom guest filesystem, bundle a compatible arm64 EROFS image under `images/` and pass its filename to `image()`.
 
-## Choose an image and size the guest
+Use `env()` for ordinary guest environment variables and `script()` to register named scripts. Use [Secrets](/mobile/secrets) for credentials. Start with one vCPU and size memory for the workload, then check [uptime and memory limits](/mobile/metrics#read-uptime-and-memory-limits) on the lowest-memory device you support.
 
-The preview runtime bundle includes `images/alpine.erofs` for `image("alpine")`. To ship your own guest filesystem, bundle a compatible arm64 EROFS image under `images/` and pass its filename to `image()`. Image names resolve against the WebView runtime's image directory.
+## Suspend and resume
 
-Use `env()` for ordinary guest environment variables, `workdir()` for the initial working directory, and `script()` to register a file you can run by name. Use [Secrets](/mobile/secrets) for credentials.
+Suspend persists guest memory and filesystem state to app-private storage before releasing RAM. Resume restores the sandbox with the same name, image, and checkpoint ID.
 
-Start with one vCPU and size memory for the job. Check [uptime and the configured memory limit](/mobile/logs-and-metrics#read-uptime-and-the-memory-limit) from the app. Test startup and suspend on the lowest-memory device you support.
+<CodeGroup>
+```swift Swift
+let saved = try await sandbox.suspend(snapshotId: "primary")
+let resumed = try await Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.mib)
+    .resume(snapshotId: saved.snapshotId)
+```
+
+```kotlin Kotlin
+val saved = sandbox.suspend("primary")
+val resumed = Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.MiB)
+    .resume(saved.snapshotId)
+```
+
+```dart Dart
+final saved = await sandbox.suspend(snapshotId: 'primary');
+final resumed = await Sandbox.builder('session')
+    .image('alpine')
+    .memory(256.mib)
+    .resume(snapshotId: saved.snapshotId);
+```
+</CodeGroup>
+
+See [Snapshots](/mobile/snapshots) for live checkpoints, restoring, and forking. To resize CPU count or memory on a running sandbox without recreating it, see [Modify a sandbox](/mobile/modify).
+
+## Stop and start again
+
+Stopping shuts down the guest cleanly without saving a checkpoint. Copy out generated files or write them to an [app-owned folder](/mobile/volumes) before stopping. In Swift and Kotlin, `restart()` stops and boots a fresh guest with the same configuration in one call.
+
+<CodeGroup>
+```swift Swift
+try await sandbox.stop()
+
+let restarted = try await sandbox.restart()
+```
+
+```kotlin Kotlin
+sandbox.stop()
+
+val restarted = sandbox.restart()
+```
+
+```dart Dart
+await sandbox.stop();
+```
+</CodeGroup>
+
+`restart()` is available in Swift and Kotlin. In Dart, destroy the stopped sandbox and create a fresh one with `Sandbox.builder(...)`.
+
+## Reuse or create a named sandbox
+
+Use `connectOrCreate()` to attach to an existing running sandbox with the same name or boot a new one if absent. Look up an existing sandbox with `get()` or `getRunning()`.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.mib)
+    .connectOrCreate()
+
+let existing = try await Sandbox.get("session")
+let running = try await Sandbox.getRunning("session")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.MiB)
+    .connectOrCreate()
+
+val existing = Sandbox.get("session")
+val running = Sandbox.getRunning("session")
+```
+</CodeGroup>
+
+In Dart, call `Sandbox.list()` to discover registered sandboxes and construct a handle directly with `Sandbox(id: info.id, name: info.name, engine: engine)`. `connectOrCreate()`, `get()`, and `getRunning()` are available in Swift and Kotlin.
+
+<Warning>
+Creation options passed to `connectOrCreate()` apply only to new sandboxes. An already-running sandbox keeps its existing configuration.
+</Warning>
+
+## List and inspect
+
+List sandboxes registered in the active WebView, or inspect a sandbox's current lifecycle state and metadata with `status()` and `info()`.
+
+<CodeGroup>
+```swift Swift
+let page = try await Sandbox.list()
+for item in page.items {
+    print("\(item.name): \(item.status.rawValue)")
+}
+
+let state = try await sandbox.status()
+let details = try await sandbox.info()
+print(state.rawValue, details.cpus)
+```
+
+```kotlin Kotlin
+val page = Sandbox.list()
+for (item in page.items) {
+    println("${item.name}: ${item.status}")
+}
+
+val state = sandbox.status()
+val details = sandbox.info()
+println("$state, ${details.cpus} vCPUs")
+```
+
+```dart Dart
+final sandboxes = await Sandbox.list();
+for (final item in sandboxes) {
+  print('${item.name}: ${item.status}');
+}
+
+final details = await sandbox.info();
+print('${details.status}, ${details.cpus} vCPUs');
+```
+</CodeGroup>
+
+In Dart, read `info().status` to check lifecycle state; a standalone `status()` helper is available in Swift and Kotlin.
+
+## Check health and keep a sandbox active
+
+Use `ping()` to check that a running sandbox's guest agent is reachable and measure round-trip latency without resetting the idle timer. Call `touch()` when you intentionally want to refresh the sandbox's activity timer.
+
+<CodeGroup>
+```swift Swift
+let ping = try await sandbox.ping()
+print("Agent reachable in \(ping.latencyMs) ms")
+
+let touched = try await sandbox.touch()
+print("Activity sequence:", touched.activitySeq)
+```
+
+```kotlin Kotlin
+val ping = sandbox.ping()
+println("Agent reachable in ${ping.latencyMs} ms")
+
+val touched = sandbox.touch()
+println("Activity sequence: ${touched.activitySeq}")
+```
+</CodeGroup>
+
+`ping()` and `touch()` are available in Swift and Kotlin. Dart does not expose these helpers yet.
+
+## Destroy or remove
+
+Use `destroy()` to stop and unregister a sandbox in one operation, or call `Sandbox.remove()` to delete a stopped sandbox by name.
+
+<CodeGroup>
+```swift Swift
+try await sandbox.destroy()
+
+try await Sandbox.remove("session")
+```
+
+```kotlin Kotlin
+sandbox.destroy()
+
+Sandbox.remove("session")
+```
+
+```dart Dart
+await sandbox.destroy();
+
+await Sandbox.remove('session');
+```
+</CodeGroup>
+
+## Reference
+
+For exact sandbox lifecycle APIs, see [Swift](/mobile/sdk/swift/sandbox), [Kotlin](/mobile/sdk/kotlin/sandbox), or [Dart](/mobile/sdk/dart/sandbox).

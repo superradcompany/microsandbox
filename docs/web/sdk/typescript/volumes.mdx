@@ -35,26 +35,41 @@ const sb = await Sandbox.builder("app")
 
 </Accordion>
 
-## In-memory and OPFS mounts
+## Browser share mounts
 
-#### <span className="msb-recv">builder.</span><span className="msb-hn">mount()</span>
+#### <span className="msb-recv">mount.</span><span className="msb-hn">memory()</span> / <span className="msb-hn">opfs()</span> / <span className="msb-hn">file()</span> / <span className="msb-hn">share()</span>
 
 ```typescript
-mount(mount: SandboxMount): SandboxBuilder
+memory(initial?: Record<string, MemoryTreeEntry>): this
+opfs(directory: FileSystemDirectoryHandle): this
+file(content: string | Uint8Array, filename?: string): this
+share(backend: ShareBackend, options?: { singleFile?: { filename: string } }): this
 ```
 
-Mount a `MemoryShare` (in-memory directory), `SingleFileShare`, or `OpfsShare` (browser Origin Private File System directory) directly into the guest:
+Configure in-memory trees, browser Origin Private File System (OPFS) directories, single files, or custom `ShareBackend` implementations directly on `MountBuilder` inside `.volume(guestPath, configure)`:
+
+- `memory(initial?)` mounts an in-memory `MemoryShare` seeded with optional file and directory entries.
+- `opfs(directory)` mounts a browser `FileSystemDirectoryHandle` via `OpfsShare` so files persist across page reloads.
+- `file(content, filename?)` mounts a single string or byte buffer at `guestPath`, defaulting `filename` to the basename of `guestPath`.
+- `share(backend, options?)` attaches any custom `ShareBackend` (such as a `MemoryShare`, `OpfsShare`, or custom 9P share).
+
+Chain `.readonly()`, `.noexec()`, `.nosuid()`, or `.nodev()` to enforce mount flags inside the guest.
 
 ```typescript
-import { MemoryShare, Sandbox } from "@microsandbox/wasm";
+import { Sandbox } from "@microsandbox/wasm";
 
-const share = new MemoryShare({
-  "README.md": "# Hello from browser memory\n",
-});
+const opfsRoot = await navigator.storage.getDirectory();
+const dirHandle = await opfsRoot.getDirectoryHandle("project-data", { create: true });
 
 const sb = await Sandbox.builder("app")
   .image("alpine")
-  .worker(false)
-  .mount({ tag: "work", guestPath: "/workspace", share })
+  .volume("/workspace", (v) =>
+    v.memory({
+      "README.md": "# Hello from browser memory\n",
+    }),
+  )
+  .volume("/data", (v) => v.opfs(dirHandle))
+  .volume("/etc/app.toml", (v) => v.file('mode = "web"\n').readonly())
+  .volume("/shared", (v) => v.share(customShare))
   .create();
 ```

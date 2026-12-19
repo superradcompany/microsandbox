@@ -1,9 +1,9 @@
 ---
 title: "Sandbox"
-description: "Create a sandbox with the Dart native client."
+description: "Create and manage cloud sandboxes, guest files, and errors with the Dart native client."
 ---
 
-[Configure Cloud access](/cloud/connect) and set `MSB_API_KEY`. The Dart SDK calls the native client through `dart:ffi`. Close the context when you finish using it.
+[Configure Cloud access](/cloud/overview) and set `MSB_API_KEY`. The Dart SDK calls the native Rust cloud client synchronously through `dart:ffi`. Always close the `RemoteContext` in a `finally` block.
 
 ```dart
 import 'package:microsandbox/microsandbox.dart';
@@ -17,7 +17,7 @@ try {
   context.client.createSandbox(config);
   try {
     final out = context.client.exec('workspace', 'uname', ['-s']);
-    print(out.stdout());
+    print(out.stdout().trimRight());
   } finally {
     context.client.destroySandbox('workspace');
   }
@@ -26,6 +26,93 @@ try {
 }
 ```
 
-## Manage the sandbox
+## RemoteContext
 
-Use `context.client.listSandboxes()` to find names and `context.client.sandboxStatus(name)` to check a sandbox. Call `stopSandbox(name)` to stop it and `startSandbox(name)` to use it again. `destroySandbox(name)` removes it.
+Construct a cloud context from explicit credentials or from environment variables (`MSB_API_KEY` and optional `MSB_API_URL`):
+
+```dart
+RemoteContext({
+  required String apiKey,
+  String? url,
+  int? requestTimeoutMs,
+  RustCore? core,
+})
+
+RemoteContext.fromEnv({RustCore? core})
+void close()
+```
+
+## Manage sandboxes
+
+All `context.client` lifecycle calls are synchronous and return decoded JSON maps or status strings:
+
+```dart
+Map<String, dynamic> createSandbox(SandboxConfig config)
+Map<String, dynamic> getSandbox(String name)
+Map<String, dynamic> listSandboxes()
+Map<String, dynamic> startSandbox(String name)
+void stopSandbox(String name)
+void destroySandbox(String name)
+void removeSandbox(String name)
+String sandboxStatus(String name)
+```
+
+Use `Sandbox.builder(name)` to configure `image`, `cpus`, `memory`, `env`, `label`, `workdir`, `shell`, `ephemeral`, named volume mounts (`.volume('/data', (m) => m.named('reports'))`), outbound network policies (`.network((n) => n.policy(...))`), and host-bound secrets (`.network((n) => n.secretEnv(...))`).
+
+<Note>
+The Dart native cloud client does not expose Cloud snapshots, volume CRUD, live log streams, Services, or sandbox modification. Use the CLI, REST API, or another Cloud SDK for those operations.
+</Note>
+
+## Guest filesystem
+
+Read, write, and list files inside a running cloud sandbox through `context.client`:
+
+```dart
+Uint8List fsRead(String name, String path)
+void fsWrite(String name, String path, Uint8List data)
+List<Map<String, dynamic>> fsList(String name, String path)
+```
+
+<Accordion title="Example">
+
+```dart
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  context.client.fsWrite(
+    'workspace',
+    '/tmp/note.txt',
+    Uint8List.fromList(utf8.encode('hello from dart\n')),
+  );
+  final bytes = context.client.fsRead('workspace', '/tmp/note.txt');
+  print(utf8.decode(bytes).trimRight());
+
+  final entries = context.client.fsList('workspace', '/tmp');
+  for (final entry in entries) {
+    print(entry['path']);
+  }
+} finally {
+  context.close();
+}
+```
+
+</Accordion>
+
+## Error handling
+
+Native client failures throw `MicrosandboxException`, which carries a typed `MicrosandboxErrorCode` (`code`) and human-readable `message`:
+
+```dart
+try {
+  context.client.getSandbox('missing');
+} on MicrosandboxException catch (e) {
+  if (e.code == MicrosandboxErrorCode.sandboxNotFound) {
+    print('Sandbox does not exist: ${e.message}');
+  } else {
+    rethrow;
+  }
+}
+```

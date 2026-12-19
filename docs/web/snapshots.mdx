@@ -1,19 +1,38 @@
 ---
-title: Suspend a browser sandbox
-sidebarTitle: Suspend and resume
-description: Save VM memory in the browser, release the RAM, and resume the session later.
+title: Snapshots
+sidebarTitle: Snapshots
+"og:title": Browser sandbox snapshots and suspend/resume - Microsandbox
+description: "Save VM memory in OPFS or IndexedDB, resume across reloads, and fork."
+icon: "code-branch"
 ---
 
-Use the [preview browser SDK](/web/quickstart) to save and resume VM memory in the browser. By default, the snapshot store tries the Origin Private File System (OPFS), falls back to IndexedDB, and finally falls back to an **in-memory store**. Only OPFS and IndexedDB survive a page reload (and clearing site data can delete them); if the browser falls back to memory, a successful `suspend()` will not survive a reload. Open `OpfsSnapshotStore.open()` explicitly when reload persistence is required.
+Use the [browser SDK](/web/quickstart) to suspend and resume VM memory across page reloads, capture live checkpoints, or fork a running sandbox into independent copies.
 
-## Save a session
+<span id="default-snapshot-storage-fallback" />
 
-This example writes a file to the VM’s temporary filesystem, saves the VM’s memory, then resumes it. Use a new session ID if you already have one called `lesson-1`.
+## Storage backends
 
-```typescript
-import { OpfsSnapshotStore, Sandbox } from "@microsandbox/wasm";
+When you omit an explicit store, `SnapshotStore.open()` selects the first working backend in order:
 
-const store = await OpfsSnapshotStore.open();
+1. **Origin Private File System:** backed by `OpfsSnapshotStore`, persistent across page reloads in Chromium, Firefox, and supporting contexts.
+2. **IndexedDB:** backed by `IndexedDbSnapshotStore`, persistent across page reloads and selected automatically on Safari and iOS WebKit main threads where OPFS writable streams are unavailable.
+3. **In-memory fallback:** backed by `MemorySnapshotStore` when persistent browser storage is blocked or unavailable. Snapshots saved here do not survive a page reload.
+
+Open `OpfsSnapshotStore.open()` or `IndexedDbSnapshotStore.open()` explicitly when reload persistence is required.
+
+<span id="suspend-and-resume-a-session" />
+
+## Suspend and resume
+
+Write state inside the guest, suspend the VM to persistent browser storage, and resume it in a new sandbox handle later.
+
+<CodeGroup>
+```typescript TypeScript
+import { IndexedDbSnapshotStore, OpfsSnapshotStore, Sandbox } from "@microsandbox/wasm";
+
+const store = await OpfsSnapshotStore.open().catch(() =>
+  IndexedDbSnapshotStore.open(),
+);
 const build = () => Sandbox.builder("lesson").image("alpine");
 const sb = await build().create();
 
@@ -24,18 +43,122 @@ try {
   await sb.stop();
 }
 
-const resumed = await build().resume(store, "lesson-1");
-try {
-  console.log(await resumed.fs().readToString("/tmp/progress"));
-} finally {
-  await resumed.stop();
+const saved = await Sandbox.loadSnapshot(store, "lesson-1");
+if (saved) {
+  const resumed = await build().resume(store, "lesson-1");
+  try {
+    console.log(await resumed.fs().readToString("/tmp/progress"));
+  } finally {
+    await resumed.stop();
+  }
 }
 ```
 
-The console should print `step 2`. A successful `suspend` releases the original VM’s RAM. Use the new sandbox object after resuming.
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
-## What you need to keep
+final sb = await Sandbox.builder('lesson')
+    .image('alpine')
+    .memory(256.mib)
+    .create();
 
-Use the same image when you resume. If you supplied a writable disk or a shared directory, keep its contents separately and reconnect it when rebuilding the sandbox.
+await sb.fs().writeString('/tmp/progress', 'step 2');
+final saved = await sb.suspend(snapshotId: 'lesson-1');
+print('Suspended ${saved.snapshotId} (${saved.bytes} bytes)');
 
-When you’re done with the saved session, call `await store.remove("lesson-1")`. This removes the saved memory from browser storage.
+final resumed = await Sandbox.builder('lesson')
+    .image('alpine')
+    .memory(256.mib)
+    .resume(snapshotId: 'lesson-1');
+try {
+  print(await resumed.fs().readToString('/tmp/progress'));
+} finally {
+  await resumed.destroy();
+}
+```
+</CodeGroup>
+
+The console prints `step 2`. A successful `suspend()` releases the original VM's RAM. Use the new sandbox handle returned by `resume()`.
+
+<span id="live-checkpoints-and-forking" />
+
+## Full snapshots
+
+Capture a live checkpoint of a running sandbox without stopping it. Use `snapshot()` in TypeScript or Dart, or `snapshotWith()` in TypeScript when you need a custom checkpoint name or labels.
+
+<CodeGroup>
+```typescript TypeScript
+const created = await sb.snapshotWith("lessons", (opts) => ({
+  ...opts,
+  name: "step-1",
+  labels: { stage: "setup" },
+}));
+console.log(created.snapshot.id, created.snapshot.metadata.sizeBytes);
+```
+
+```dart Dart
+final created = await sb.snapshot('lessons');
+print('Captured ${created.name} (${created.sizeBytes} bytes)');
+```
+</CodeGroup>
+
+## Forking
+
+Start an independent running copy directly from a running sandbox with `fork()`, or restore a captured checkpoint into a new named sandbox with `Sandbox.restoreFrom()` in TypeScript.
+
+<CodeGroup>
+```typescript TypeScript
+// Restore from a saved live checkpoint with restore-time overrides
+const branch = await Sandbox.restoreFrom(created.snapshot)
+  .name("lesson-branch")
+  .restore();
+
+// Or snapshot and start an independent running copy in one step
+const copy = await sb.fork("lesson-copy");
+```
+
+```dart Dart
+// Snapshot and start an independent running copy in one step
+final copy = await sb.fork('lesson-copy');
+```
+</CodeGroup>
+
+`snapshotWith()` and `Sandbox.restoreFrom()` with restore-time overrides are exposed in TypeScript.
+
+<span id="list-and-remove-snapshots" />
+
+## Manage snapshots
+
+Inspect registered live checkpoints with `Snapshot.list()` and `Snapshot.get()`, remove them with `Snapshot.remove()` or `snapshot.destroy()`, and delete saved suspend sessions from a `SnapshotStore` with `store.remove()`.
+
+Snapshot listing and deletion helpers are exposed in TypeScript.
+
+```typescript
+import { Snapshot } from "@microsandbox/wasm";
+
+const snapshots = await Snapshot.list();
+for (const snap of snapshots) {
+  console.log(snap.id, snap.group, snap.metadata.sizeBytes);
+}
+
+const checkpoint = await Snapshot.get("step-1");
+await checkpoint.destroy();
+
+// Or remove a registered checkpoint by name or group
+await Snapshot.remove("lessons");
+
+// Free a saved suspend snapshot from a SnapshotStore
+await store.remove("lesson-1");
+```
+
+<span id="what-you-need-to-keep" />
+
+## Mount behavior
+
+Use the same root image when you resume a suspended session. If you supplied a writable disk or a shared directory (such as a `MemoryShare` or `OpfsShare`), keep its contents separately and reconnect the share when rebuilding the sandbox.
+
+When you are finished with a suspended session, call `await store.remove("lesson-1")` to free browser storage.
+
+## Reference
+
+For exact snapshot APIs, see the [TypeScript Snapshots SDK](/web/sdk/typescript/snapshots) and [Dart Snapshots SDK](/web/sdk/dart/snapshots).

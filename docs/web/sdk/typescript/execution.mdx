@@ -55,12 +55,13 @@ shell(script: string): Promise<ExecOutput>
 
 Run a command string through the sandbox's configured shell (defaults to `/bin/sh`).
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span> / <span className="msb-hn">execDefaultStreamWith()</span>
 
 ```typescript
 execDefault(): Promise<ExecOutput>
 execDefaultWith(configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder): Promise<ExecOutput>
 execDefaultStream(): Promise<ExecHandle>
+execDefaultStreamWith(configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder): Promise<ExecHandle>
 ```
 
 Run the configured `entrypoint` and `cmd`. Throws `NoDefaultCommandError` when neither is configured.
@@ -103,7 +104,7 @@ const status = await stream.wait();
 
 ## Background jobs
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span> / <span className="msb-hn">getJob()</span> / <span className="msb-hn">listJobs()</span> / <span className="msb-hn">listJobsWith()</span>
 
 ```typescript
 execDetached(cmd: string, args?: CommandArgs): Promise<Job>
@@ -111,9 +112,43 @@ execDetachedWith(
   cmd: string,
   configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
 ): Promise<Job>
+getJob(id: string): Promise<Job>
+listJobs(): Promise<JobPage>
+listJobsWith(configure: (b: JobListBuilder) => JobListBuilder): Promise<JobPage>
 ```
 
-Start a detached command inside the sandbox and manage it via `job.inspect()`, `job.wait()`, `job.logs()`, `job.signal(sig)`, and `job.kill()`. Look up or list jobs with `sb.getJob(id)` and `sb.listJobsWith(...)`.
+Start a detached command inside the sandbox without blocking on completion. `listJobs()` returns currently starting or running jobs (`{ items: JobInfo[], nextCursor }`); pass `.listJobsWith((b) => b.all().limit(20))` to include exited or failed jobs. `getJob(id)` looks up a tracked job by ID.
+
+Control a returned `Job` with:
+
+| Method | Signature |
+|---|---|
+| `inspect()` | `inspect(): Promise<JobInfo>` |
+| `wait()` | `wait(): Promise<JobExit>` |
+| `logs()` | `logs(options?: JobLogOptions): Promise<JobLogEntry[]>` |
+| `signal()` / `kill()` | `signal(signal: number): Promise<void>` / `kill(): Promise<void>` |
+| `eof()` | `eof(): Promise<void>` |
+
+`JobLogOptions` supports `tail`, `since`, `until`, `sources` (`"stdout" | "stderr" | "output" | "stdin_error"`), and `fromCursor`.
+
+<Accordion title="Example">
+
+```typescript
+const job = await sb.execDetachedWith("sh", (e) =>
+  e.args(["-c", "echo working; sleep 1; echo complete"]).cwd("/tmp"),
+);
+
+const running = await sb.listJobs();
+console.log("Running jobs:", running.items.map((j) => j.id));
+
+const handle = await sb.getJob(job.id);
+const exit = await handle.wait();
+const entries = await handle.logs({ sources: ["stdout"], tail: 10 });
+const decoder = new TextDecoder();
+console.log(exit.code, entries.map((e) => decoder.decode(e.data)).join(""));
+```
+
+</Accordion>
 
 ## Stream output
 

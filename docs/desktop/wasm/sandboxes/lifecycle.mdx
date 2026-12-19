@@ -1,6 +1,7 @@
 ---
 title: Lifecycle
-description: Create, start, stop, and manage sandbox state
+"og:title": Desktop Wasm sandbox lifecycle - Microsandbox
+description: "Create, start, stop, restart, and remove Wasm sandboxes."
 icon: "rotate"
 ---
 
@@ -64,7 +65,7 @@ msb create python --name worker
 
 Pause freezes a local sandbox in memory. Resume continues where it left off. New commands are rejected while paused, and network connections may time out.
 
-Time spent paused does not count toward the [60-second limit for waiting input](#when-input-gets-stuck).
+Time spent paused does not count toward the [60-second input timeout](#when-input-gets-stuck).
 If new connections were already blocked, they stay blocked until input starts flowing again.
 
 <CodeGroup>
@@ -184,7 +185,7 @@ val restarted = sb.restart()
 
 Larger values fail before the restart request is sent.
 
-If graceful shutdown times out, restart fails without starting a new VM. For a sandbox that will not stop, see [Stop an unresponsive sandbox](#stop-an-unresponsive-sandbox).
+If graceful shutdown times out, restart fails without starting a new VM. For a sandbox that will not stop, see [stopping stuck sandboxes](#stop-an-unresponsive-sandbox).
 
 ## Reuse or create a named sandbox
 
@@ -732,7 +733,7 @@ For a local sandbox, removal deletes sandbox-owned state while leaving independe
 | Removed | Kept |
 |---------|------|
 | Sandbox record, configuration, status, labels, and run history | Cached OCI images and layers |
-| Managed OCI writable root disk (`upper.ext4`) and its guest filesystem changes | Named volumes and their contents |
+| Managed OCI writable root disk and its guest filesystem changes | Named volumes and their contents |
 | Captured sandbox logs | Snapshots created from the sandbox |
 | Runtime staging files, including generated scripts | Bind-mounted host files or directories |
 | Root filesystem pin metadata for this sandbox | User-supplied root disk images |

@@ -8,35 +8,88 @@ description: "Save a running sandbox and resume it later in Android."
 #### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
 
 ```kotlin
-suspend fun suspend(snapshotId: String): SuspendResult
+suspend fun suspend(snapshotId: String = name): SuspendResult
 suspend fun resume(snapshotId: String): Sandbox
 ```
 
-Persist guest memory to your app's `snapshotDir` (`<filesDir>/msb-snapshots` by default) and release RAM when backgrounding, then resume later without cold-booting.
+Persist guest memory to your app's `snapshotDir` (`<filesDir>/msb-snapshots` by default) and release RAM when backgrounding, then resume later without cold-booting. `suspend` returns `SuspendResult` (`snapshotId`, `bytes`).
 
 <Accordion title="Example">
 
 ```kotlin
-sb.suspend("primary")
+val saved = sb.suspend("primary")
+println("Saved ${saved.snapshotId} (${saved.bytes} bytes)")
 
 val resumed = Sandbox.builder("workspace")
     .image("alpine")
     .memory(256.MiB)
-    .resume("primary")
+    .resume(saved.snapshotId)
 ```
 
 </Accordion>
 
-## Live snapshots and forking
+## Live snapshots
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-hn">snapshotWith()</span>
 
 ```kotlin
 suspend fun snapshot(group: String): SnapshotCreateResult
-fun restoreFrom(snapshot: Snapshot): RestoreBuilder
+suspend fun snapshotWith(group: String, configure: SnapshotCaptureOptions.() -> Unit): SnapshotCreateResult
+```
+
+Capture a live checkpoint while the parent sandbox keeps running. Configure `SnapshotCaptureOptions` inside `snapshotWith`:
+
+| Method / Property | Type | Purpose |
+| --- | --- | --- |
+| `name(value)` | `String?` | Explicit snapshot name within the group. |
+| `full(value)` | `Boolean` | Capture full memory and disk state (default `true`). |
+| `recordIntegrity(value)` | `Boolean?` | Record integrity metadata with the checkpoint. |
+| `guestFlush(mode)` | `GuestFlushMode?` | Guest filesystem flush mode: `AUTO`, `REQUIRED`, or `SKIP`. |
+| `label(key, value)` / `labels(map)` | `MutableMap<String, String>` | Key-value metadata labels stored on the snapshot. |
+
+<Accordion title="Example">
+
+```kotlin
+val result = sb.snapshotWith("baseline") {
+    name("after-deps")
+    full(true)
+    recordIntegrity(true)
+    guestFlush(GuestFlushMode.AUTO)
+    label("stage", "ready")
+}
+println("Captured ${result.group}/${result.name} (${result.sizeBytes} bytes)")
+```
+
+</Accordion>
+
+## Restore and fork
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```kotlin
+fun restoreFrom(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder
+fun restoreFrom(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder
 suspend fun fork(newName: String): Sandbox
 ```
 
-Capture a live checkpoint while the parent keeps running, restore with overrides (`.name(...)`, `.hostname(...)`, `.workdir(...)`, `.env(...)`, `.disableNetwork()`, `.networkPolicy(...)`), or fork in one step.
+Boot a new sandbox from a `Snapshot` handle or by snapshot name/ID with `Sandbox.restoreFrom(...)`, apply overrides on `RestoreBuilder` (`.name(...)`, `.hostname(...)`, `.workdir(...)`, `.shell(...)`, `.entrypoint(...)`, `.cmd(...)`, `.env(...)`, `.envs(...)`, `.label(...)`, `.labels(...)`, `.cpus(...)`, `.memory(...)`, `.maxCpus(...)`, `.maxMemory(...)`, `.disableNetwork()`, `.networkPolicy(...)`, `.proxy { ... }`, `.security(...)`, `.maxDurationSeconds(...)`, `.idleTimeoutSeconds(...)`, `.diskOnly()`), and call `.restore()`. Use `sb.fork(newName)` to clone a running sandbox in one step.
 
-Manage checkpoints with `Snapshot.list()`, `Snapshot.get(name)`, and `Snapshot.remove(name)`.
+<Accordion title="Example">
+
+```kotlin
+val restored = Sandbox.restoreFrom(result.snapshot)
+    .name("workspace-branch")
+    .env("MODE", "test")
+    .disableNetwork()
+    .restore()
+
+val byId = Sandbox.restoreFrom("baseline/after-deps")
+    .name("workspace-branch-2")
+    .restore()
+
+val forked = sb.fork("workspace-copy")
+```
+
+</Accordion>
+
+Manage checkpoints with `Snapshot.list()`, `Snapshot.get(nameOrGroup)`, `Snapshot.remove(nameOrGroup)`, and `snapshot.remove()`.

@@ -1,0 +1,92 @@
+---
+title: Modify
+sidebarTitle: Modify
+"og:title": Modify a running mobile sandbox - Microsandbox
+description: Resize CPU and memory live within boot-time headroom on mobile.
+icon: "pen-to-square"
+---
+
+Use `modify()`, `setCpus()`, or `setMemory()` to adjust CPU count or memory on a running sandbox without recreating it. Live targets must stay within the `maxCpus` and `maxMemory` ceilings configured when the sandbox boots.
+
+<Note>
+Live resizing is available in Swift and Kotlin. Flutter/Dart does not yet expose `modify()`, `setCpus()`, or `setMemory()`; set `cpus` and `memory` on `Sandbox.builder(...)` when creating a sandbox in Flutter.
+</Note>
+
+## Reserve resize headroom at boot
+
+Set `maxCpus` and `maxMemory` above your initial `cpus` and `memory` values when creating a sandbox that may scale up later. Changing those ceilings requires recreating the sandbox.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("workspace")
+    .image("alpine")
+    .cpus(1)
+    .maxCpus(2)
+    .memory(256.mib)
+    .maxMemory(512.mib)
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("workspace")
+    .image("alpine")
+    .cpus(1)
+    .maxCpus(2)
+    .memory(256.MiB)
+    .maxMemory(512.MiB)
+    .create()
+```
+</CodeGroup>
+
+## Update CPU and memory together
+
+Pass `ModifyOptions` to `modify()` to change CPU count, memory, or both in a single call. The returned `SandboxModificationPlan` reports the applied `cpus` and `memoryMib`.
+
+<CodeGroup>
+```swift Swift
+let plan = try await sandbox.modify(ModifyOptions(cpus: 2, memory: 512.mib))
+print(plan.cpus ?? 0, plan.memoryMib ?? 0)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.ModifyOptions
+
+val plan = sandbox.modify(ModifyOptions(cpus = 2, memory = 512.MiB))
+println("${plan.cpus} vCPUs, ${plan.memoryMib} MiB")
+```
+</CodeGroup>
+
+## Update one limit at a time
+
+Use `setCpus()` or `setMemory()` when updating a single resource limit.
+
+<CodeGroup>
+```swift Swift
+let cpuPlan = try await sandbox.setCpus(2)
+let memPlan = try await sandbox.setMemory(512.mib)
+print(cpuPlan.cpus ?? 0, memPlan.memoryMib ?? 0)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+
+val cpus = sandbox.setCpus(2)
+val memoryMib = sandbox.setMemory(512.MiB)
+println("$cpus vCPUs, $memoryMib MiB")
+```
+</CodeGroup>
+
+- **Swift:** both helpers return a `SandboxModificationPlan`.
+- **Kotlin:** `setCpus()` returns the applied vCPU count, and `setMemory()` accepts `Mebibytes` (such as `512.MiB`) or a raw MiB integer and returns the applied MiB count.
+
+Check the current configured limit and uptime with [Metrics](/mobile/metrics).
+
+## Reference
+
+For exact sandbox and resize APIs, see [Swift](/mobile/sdk/swift/sandbox) or [Kotlin](/mobile/sdk/kotlin/sandbox).

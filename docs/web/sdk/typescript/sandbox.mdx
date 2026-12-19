@@ -17,7 +17,7 @@ Microsandbox.reset(): void
 Microsandbox.capabilities(): RuntimeCapabilities
 ```
 
-Configure app-wide defaults shared across `Sandbox`, `Volume`, and `Snapshot` (such as `snapshotStore`, `net`, `imageBaseUrl`, `imageCache`, `agentd`, `worker`, `memory64`, and `fetchImpl`). Any option set directly on a `SandboxBuilder` overrides the global default.
+Configure app-wide defaults shared across `Sandbox`, `Volume`, and `Snapshot` (such as `snapshotStore`, `network`, `imageBaseUrl`, `imageCache`, `agentd`, `worker`, `memory64`, `fetchImpl`, `hostShareResolver`, and `onAssetProgress`). Any option set directly on a `SandboxBuilder` overrides the global default, while per-sandbox `.network(...)` calls layer on top of a global `network` callback.
 
 <Accordion title="Example">
 
@@ -53,13 +53,14 @@ static list(): Promise<SandboxPage>
 
 List sandboxes currently tracked in the active browser runtime.
 
-#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">get()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span>
 
 ```typescript
 static get(name: string): Promise<Sandbox>
+static getRunning(name: string): Promise<Sandbox>
 ```
 
-Look up a sandbox by name in the active browser session. Throws `SandboxNotFoundError` if missing.
+Look up a sandbox by name in the active browser session. `get()` throws `SandboxNotFoundError` if missing. `getRunning()` also throws `SandboxNotRunningError` when the sandbox exists in the registry but is stopped or suspended.
 
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">start()</span>
 
@@ -82,10 +83,19 @@ Stop (if running) and remove a sandbox entry from the registry.
 ```typescript
 info(): Promise<SandboxInfo>
 status(): Promise<SandboxStatus>
-config(): SandboxConfig
+config(): Promise<SandboxConfig>
 ```
 
-Inspect live metadata (`id`, `name`, `status`, `cpus`, `memoryMib`, `hostname`, `labels`, `createdAt`), current lifecycle status (`"running" | "stopped" | "suspended"`), and effective configuration.
+Inspect live metadata (`id`, `name`, `status`, `runtime`, `inWorker`, `cpus`, `memoryMib`, `hostname`, `labels`, `createdAt`), current lifecycle status (`"running" | "stopped" | "suspended"`), and effective configuration.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+
+```typescript
+ping(): Promise<SandboxPingResult>
+touch(): Promise<SandboxTouchResult>
+```
+
+`ping()` checks guest agent responsiveness and returns `{ name, latencyMs }`. `touch()` resets the idle timeout timer (when configured via `.idleTimeoutSeconds(...)`) and returns `{ name, activitySeq }`.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">metrics()</span> / <span className="msb-hn">metricsStream()</span>
 
@@ -103,20 +113,29 @@ In the browser and WebView Wasm runtime, `cpuPercent` and `vcpuTimeNs` return `0
 #### <span className="msb-recv">sb.</span><span className="msb-hn">logs()</span> / <span className="msb-hn">logStream()</span>
 
 ```typescript
-logs(options?: LogReadOptions): Promise<LogEntry[]>
-logStream(options?: LogStreamOptions): LogStream
+logs(opts?: LogReadOptions): Promise<LogEntry[]>
+logStream(opts?: LogStreamOptions): Promise<LogStream>
 ```
 
 Read buffered sandbox logs or follow live log entries.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">setMemory()</span> / <span className="msb-hn">modify()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">setCpus()</span> / <span className="msb-hn">setMemory()</span> / <span className="msb-hn">modify()</span>
 
 ```typescript
-setMemory(memoryMiB: number): Promise<number>
+setCpus(target: number, opts?: { timeout?: number }): Promise<number>
+setMemory(targetMiB: number, opts?: { timeout?: number }): Promise<number>
 modify(opts?: ModifyOptions): Promise<SandboxModificationPlan>
 ```
 
-Resize guest memory dynamically within configured headroom (`maxMemory`).
+Resize virtual CPUs or guest memory dynamically within the configured `.maxCpus(...)` and `.maxMemory(...)` headroom. `modify({ cpus?, memory? })` applies both changes in one call and returns `{ cpus?, memoryMib? }`. Throws `UnsupportedError` when the active runtime instance does not support live CPU hotplug or memory resize.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```typescript
+fork(newName: string): Promise<Sandbox>
+```
+
+Capture a live checkpoint of the running sandbox and restore an independent running copy named `newName`. See [Snapshots](/web/sdk/typescript/snapshots) for `snapshot()`, `snapshotWith()`, `suspend()`, and `Sandbox.restoreFrom()`.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / restart() / destroy()
 
@@ -157,27 +176,58 @@ The framebuffer and input devices. This property is `undefined` unless you enabl
 
 | Method | Description |
 |---|---|
-| `.image(ref)` | Select an image preset (for example `"alpine"`) or URL. |
-| `.imageBaseUrl(url)` | Override the base URL used to resolve preset `.erofs` images. |
-| `.imageCache("range" \| "opfs" \| "memory")` | Stream over HTTP Range requests (default), cache in OPFS, or buffer in memory. |
-| `.cpus(n)` / `.maxCpus(n)` | Set virtual CPU count (multiple CPUs require cross-origin isolation). |
-| `.memory(size)` / `.maxMemory(size)` | Set guest memory using `MiB(...)` or `GiB(...)`. |
-| `.worker(boolean)` | Run in a Web Worker (default when using Range-streamed images). |
+| `.image(ref)` | Select an image preset (for example `"alpine"` or `"debian"`) or URL. |
+| `.imageWith(configure)` | Configure the image through `ImageBuilder` (presets, URLs, base URL, caching, SHA-256 verification, block devices, and overlay size). |
+| `.rootDisk(sizeOrConfigure)` | Configure the writable root overlay size in MiB or via `RootDiskBuilder` (`.size(mib)`, `.tmpfs()`, `.flat()`, `.disk(path)`, `.format("raw" \| "qcow2")`, `.fstype(fs)`, `.cloneStrategy(...)`). |
+| `.cpus(n)` / `.maxCpus(n)` | Set initial vCPU count (default `1`) and live hotplug ceiling. Multi-vCPU requires native JSPI and cross-origin isolation. |
+| `.memory(mib)` / `.maxMemory(mib)` | Set initial guest memory in MiB (default `256`, accepts numbers or `MiB(...)` / `GiB(...)`) and live resize ceiling. |
+| `.memory64(enabled)` | Enable WebAssembly Memory64 for sandboxes exceeding 4 GiB of guest memory. |
+| `.worker(enabled, opts?)` | Control internal Web Worker execution (`opts`: `{ shared?, compileInWorker? }`). Auto-selected in compatible browsers when options allow it; see worker constraints below. |
+| `.hostShareResolver(fn)` | Resolve `(hostPath, readonly) => ShareBackend` for `.volume(guestPath, (m) => m.bind(hostPath))` bind mounts. |
+| `.onAssetProgress(cb)` | Observe download progress (`{ asset, url, loaded, total, fromCache? }`) for `agentd` and hosted images. |
+| `.onProgress(cb)` | Observe kernel boot stage updates (`BootProgress`). |
+| `.onConsole(cb)` | Receive raw kernel and guest console bytes (`Uint8Array`). |
 | `.env(key, value)` / `.workdir(path)` / `.shell(path)` | Configure default command environment, working directory, and shell. |
 | `.label(key, value)` | Attach metadata labels. |
 | `.script(name, content)` | Mount an executable script into `/.msb/scripts/` on `PATH`. |
-| `.patch(configure)` | Apply boot-time filesystem patches (`text`, `mkdir`, `append`, `symlink`). |
-| `.volume(guestPath, configure)` | Mount named, owned, or tmpfs volumes. |
+| `.patch(configure)` | Apply boot-time filesystem patches (`text`, `file`, `mkdir`, `append`, `remove`, `symlink`, `copyFile`, `copyDir`). |
+| `.volume(guestPath, configure)` | Mount named, owned, bind, tmpfs, or browser share volumes (`memory()`, `opfs()`, `file()`, `share()`). |
 | `.security("default" \| "restricted")` | Select the guest security profile. |
-| `.disableNetwork()` / `.network(configure)` | Disable guest networking or configure network policy rules. |
+| `.disableNetwork()` / `.network(configure)` | Disable guest networking or configure Wisp relays, policies, DNS, TLS, proxies, and secrets. |
+| `.secretEnv(envVar, value, host)` / `.secret(configure)` | Inject host-managed HTTPS secrets with placeholder substitution. |
 
-#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span>
+#### <span className="msb-recv">image.</span><span className="msb-hn">ImageBuilder</span>
+
+```typescript
+oci(reference: string): this
+url(url: string | URL): this
+baseUrl(url: string | URL): this
+cache(mode: "range" | "opfs" | "memory", store?: ImageCacheStore): this
+sha256(hex: string): this
+blockDevice(disk: BlockDevice | DiskSpec): this
+upperBlockDevice(disk: BlockDevice | DiskSpec): this
+rootDisk(sizeOrConfigure: number | ((d: RootDiskBuilder) => RootDiskBuilder)): this
+upperSize(sizeMiB: number): this
+```
+
+Use `.imageWith()` to combine image sources with browser caching, integrity verification, preloaded block devices, and overlay sizing:
+
+- **Image sources:** call `oci(reference)` or `url(url)` to select a preset or `.erofs` URL, and `baseUrl(url)` to override the preset base URL for a single sandbox.
+- **Caching and verification:** call `cache(mode, store?)` to choose range streaming (default), OPFS caching, or memory buffering, and `sha256(hex)` to verify the image digest.
+- **Block devices and overlay:** call `blockDevice(disk)` for a custom root disk (such as `memoryRoDisk(bytes)`), `upperBlockDevice(disk)` for a writable upper disk, and `upperSize(sizeMiB)` to size the writable tmpfs overlay (default 64 MiB).
+
+<Note>
+In compatible browsers, the SDK automatically runs the kernel in an internal Web Worker when every disk is a worker-compatible `DiskSpec` and networking is omitted or uses a plain Wisp relay. Setting `.worker(true)` explicitly throws `InvalidConfigError` with inline JS block devices (OPFS or memory cache modes, or custom block devices) or a JS `NetBackend`, and throws `UnsupportedError` when combined with the main-thread Wasm networking engine (policies, TLS inspection, secrets, proxies, DNS, rate limits, or HTTP deny responses). Pass `.worker(false)` when running inline or inside your own dedicated Web Worker.
+</Note>
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span> / <span className="msb-hn">connectOrCreate()</span>
 
 ```typescript
 create(): Promise<Sandbox>
+connectOrCreate(): Promise<Sandbox>
 ```
 
-Load the guest assets, boot Linux, and wait for the agent to connect. The returned sandbox can [run a command](/web/sdk/typescript/execution) or [open the filesystem](/web/sdk/typescript/filesystem).
+`create()` loads guest assets, boots Linux, and waits for `agentd` to connect. `connectOrCreate()` returns the existing running sandbox with the same name in the active session if one is already running, or calls `create()` otherwise. The returned sandbox can [run a command](/web/sdk/typescript/execution) or [open the filesystem](/web/sdk/typescript/filesystem).
 
 #### <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
 
@@ -261,3 +311,70 @@ releaseAll(): void
 Use `KeyboardEvent.code` for keys and `PointerEvent.button` for buttons. Pass `true` on press and `false` on release. `moveTo()` uses tablet coordinates from 0 to 1, starting at the top left. `move()` sends relative motion to the mouse. Buttons and wheel steps go to the tablet when open and otherwise to the mouse. Positive wheel steps scroll up.
 
 A return value of `false` means the input could not be sent. Call `releaseAll()` when the view loses focus so keys and buttons do not stick.
+
+## Runtime limits
+
+Browser capabilities determine how many virtual CPUs and which execution mode a sandbox can use. Call `Microsandbox.capabilities()` (or `hasNativeJspi()` and `isAsyncifyJspiActive()`) to inspect the active environment before sizing a sandbox.
+
+| Mode | Engines | vCPU &amp; memory requirements |
+|---|---|---|
+| Native WebAssembly JSPI | Chrome, Firefox, Safari/iOS 27+ | Supports multi-vCPU (`cpus > 1`) and `maxCpus` hotplug when `window.crossOriginIsolated` is `true`, `SharedArrayBuffer` is available, and Web Workers are supported. |
+| Asyncify fallback | Safari / `WKWebView` on iOS/macOS 26 and earlier | Installed via `installAsyncifyJspiPolyfill()`. Limited to `cpus = 1`; requesting `cpus > 1` throws `UnsupportedError` and `maxCpus` is ignored. |
+
+For multi-vCPU sandboxes in production, serve your page with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` so `SharedArrayBuffer` is enabled.
+
+## Errors
+
+All typed SDK errors extend `MicrosandboxError` (with `readonly code: MicrosandboxErrorCode`), except detached job failures which throw `JobError` (`readonly code: string`, `readonly jobId?: string`).
+
+| Class | `code` | When thrown |
+|---|---|---|
+| `AgentClientError` | `"agentClient"` | Guest agent transport or RPC failure. |
+| `BootStartError` | `"bootStart"` | Guest kernel or init startup failure. |
+| `ExecFailedError` | `"execFailed"` | Guest command failed to start or crashed at the agent layer. |
+| `ExecTimeoutError` | `"execTimeout"` | Command exceeded `.timeoutMilliseconds(...)`. |
+| `InvalidConfigError` | `"invalidConfig"` | Invalid sandbox configuration, missing image/disk, or incompatible `worker: true` options. |
+| `NetworkBuilderError` | `"networkBuilder"` | Invalid network policy or builder configuration. |
+| `NoDefaultCommandError` | `"noDefaultCommand"` | `execDefault*()` called with no configured `entrypoint` or `cmd`. |
+| `PatchFailedError` | `"patchFailed"` | A boot-time `.patch(...)` operation failed. |
+| `SandboxAlreadyExistsError` | `"sandboxAlreadyExists"` | Creating a sandbox whose name is already running without `.replace()`. |
+| `SandboxNotFoundError` | `"sandboxNotFound"` | Lookup, start, or removal of an unknown sandbox name. |
+| `SandboxNotRunningError` | `"sandboxNotRunning"` | `Sandbox.getRunning()` called on a stopped or suspended sandbox. |
+| `SnapshotAlreadyExistsError` | `"snapshotAlreadyExists"` | Registering a snapshot whose `group/name` already exists. |
+| `SnapshotNotFoundError` | `"snapshotNotFound"` | Lookup or removal of an unknown snapshot. |
+| `VolumeAlreadyExistsError` | `"volumeAlreadyExists"` | Creating a volume whose name already exists. |
+| `VolumeNotFoundError` | `"volumeNotFound"` | Lookup or removal of an unknown volume. |
+| `UnsupportedError` | `"unsupported"` | Unsupported runtime feature (for example `cpus > 1` under Asyncify, `runtime("vm")`, bind mounts without `hostShareResolver`, or secret rotation without an active secrets engine). |
+| `UnsupportedOperationError` | `"unsupportedOperation"` | Operation unsupported by the current backend or bridge. |
+| `JobError` | string (for example `"job_failed"`) | Detached `Job` execution failure (extends `Error`, carries `jobId`). |
+
+`MicrosandboxErrorCode` also defines `"io"`, `"protocol"`, `"runtime"`, `"sandboxFsOps"`, `"sandboxStillRunning"`, `"stopTimeout"`, and `"custom"` for direct `MicrosandboxError` instances.
+
+<Accordion title="Example">
+
+```typescript
+import {
+  ExecTimeoutError,
+  InvalidConfigError,
+  MicrosandboxError,
+  Sandbox,
+  UnsupportedError,
+} from "@microsandbox/wasm";
+
+try {
+  const sb = await Sandbox.builder("demo").image("alpine").cpus(2).create();
+  await sb.execWith("sleep", (e) => e.args(["10"]).timeoutMilliseconds(1_000));
+} catch (err) {
+  if (err instanceof ExecTimeoutError) {
+    console.error("Timed out:", err.message);
+  } else if (err instanceof UnsupportedError) {
+    console.error("Unsupported in this browser:", err.message);
+  } else if (err instanceof InvalidConfigError) {
+    console.error("Bad config:", err.message);
+  } else if (err instanceof MicrosandboxError) {
+    console.error(`[${err.code}]`, err.message);
+  }
+}
+```
+
+</Accordion>

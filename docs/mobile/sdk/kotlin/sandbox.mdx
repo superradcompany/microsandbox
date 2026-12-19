@@ -39,10 +39,18 @@ Microsandbox.setDefaultEngine(engine)
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
 
 ```kotlin
-fun builder(name: String): SandboxBuilder
+fun builder(name: String = "sandbox", engine: SandboxEngine? = null): SandboxBuilder
 ```
 
-Configure a sandbox with chainable setters (`.image(...)`, `.cpus(...)`, `.maxCpus(...)`, `.memory(...)`, `.maxMemory(...)`, `.env(...)`, `.label(...)`, `.workdir(...)`, `.shell(...)`, `.script(...)`, `.patch { ... }`, `.volume(...) { ... }`, `.security(...)`, `.disableNetwork()`, `.network { ... }`), then call `create()` or `resume(snapshotId)`.
+Configure a sandbox with chainable setters (`.image(...)`, `.cpus(...)`, `.maxCpus(...)`, `.memory(...)`, `.maxMemory(...)`, `.env(...)`, `.label(...)`, `.workdir(...)`, `.shell(...)`, `.script(...)`, `.patch { ... }`, `.volume(...) { ... }`, `.security(...)`, `.disableNetwork()`, `.network { ... }`), then finish with one of the builder's terminal methods:
+
+```kotlin
+suspend fun create(): Sandbox
+suspend fun connectOrCreate(): Sandbox
+suspend fun resume(snapshotId: String): Sandbox
+```
+
+`connectOrCreate()` connects to an existing running sandbox with the same name, or boots a new one if absent.
 
 <Accordion title="Example">
 
@@ -50,10 +58,12 @@ Configure a sandbox with chainable setters (`.image(...)`, `.cpus(...)`, `.maxCp
 val sb = Sandbox.builder("workspace")
     .image("alpine")
     .cpus(1)
+    .maxCpus(2)
     .memory(256.MiB)
+    .maxMemory(512.MiB)
     .env("APP_ENV", "mobile")
     .label("feature", "editor")
-    .create()
+    .connectOrCreate()
 ```
 
 </Accordion>
@@ -61,26 +71,47 @@ val sb = Sandbox.builder("workspace")
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span> / <span className="msb-hn">start()</span> / <span className="msb-hn">remove()</span>
 
 ```kotlin
-suspend fun list(): SandboxPage
-suspend fun get(name: String): Sandbox
-suspend fun getRunning(name: String): Sandbox
-suspend fun start(name: String): Sandbox
-suspend fun remove(name: String)
+suspend fun list(engine: SandboxEngine? = null): SandboxPage
+suspend fun get(name: String, engine: SandboxEngine? = null): Sandbox
+suspend fun getRunning(name: String, engine: SandboxEngine? = null): Sandbox
+suspend fun start(name: String, engine: SandboxEngine? = null): Sandbox
+suspend fun remove(name: String, engine: SandboxEngine? = null)
 ```
 
-Inspect and manage sandboxes registered in the active engine.
+Inspect and manage sandboxes registered in the active engine. `getRunning(name)` throws `SandboxNotRunningException` if the sandbox exists but is stopped, or `SandboxNotFoundException` if absent.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">configJson()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
 
 ```kotlin
 suspend fun info(): SandboxInfo
 suspend fun status(): SandboxStatus
 fun config(): SandboxConfig
+suspend fun configJson(): JsonObject
 suspend fun metrics(): SandboxMetrics
 suspend fun logs(options: LogReadOptions = LogReadOptions()): List<LogEntry>
 ```
 
-Inspect live metadata, lifecycle state, runtime counters, and recent guest console logs. See [Logs and metrics](/mobile/logs-and-metrics) for the available samples.
+Inspect live metadata, lifecycle state (`RUNNING`, `STOPPED`, `SUSPENDED`), cached local `SandboxConfig`, live wire configuration (`configJson()`), runtime counters (`SandboxMetrics`), and recent guest logs. Filter `logs(options)` with `LogReadOptions(tail, since, sources)` using `LogSource` values (`CONSOLE`, `STDOUT`, `STDERR`, `SYSTEM`). See [Logs](/mobile/logs) and [Metrics](/mobile/metrics) for usage guides.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span> / <span className="msb-hn">setCpus()</span> / <span className="msb-hn">setMemory()</span>
+
+```kotlin
+suspend fun modify(options: ModifyOptions): SandboxModificationPlan
+suspend fun setCpus(target: Int): Int
+suspend fun setMemory(target: Mebibytes): Int
+suspend fun setMemory(targetMiB: Int): Int
+```
+
+Resize guest CPU count or memory on a running sandbox within the configured `maxCpus` and `maxMemory` bounds. Pass `ModifyOptions(cpus, memory)` to update both fields together.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+
+```kotlin
+suspend fun ping(): SandboxPingResult
+suspend fun touch(): SandboxTouchResult
+```
+
+Measure guest agent liveness (`latencyMs`) or refresh the sandbox's idle activity timer (`activitySeq`).
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
 
@@ -90,4 +121,41 @@ suspend fun restart(): Sandbox
 suspend fun destroy()
 ```
 
-Gracefully stop, cleanly restart, or permanently destroy the sandbox.
+Gracefully stop, cleanly restart, or permanently destroy the sandbox. `Sandbox` also implements `Closeable`.
+
+## Errors
+
+#### <span className="msb-hn">MicrosandboxException</span> &amp; typed subclasses
+
+All SDK failures extend `MicrosandboxException` (`code: MicrosandboxErrorCode`, `message: String`, `cause: Throwable?`). Wire errors from `msb.v1` map automatically to typed subclasses, and detached job operations can raise `JobException` (`jobErrorCode`, `message`, `jobId`).
+
+| Typed subclass | `MicrosandboxErrorCode` |
+| --- | --- |
+| `AgentClientException`, `ProtocolException` | `AGENT_CLIENT`, `PROTOCOL` |
+| `BootStartException`, `SandboxRuntimeException` | `BOOT_START`, `RUNTIME` |
+| `ExecFailedException`, `ExecTimeoutException`, `NoDefaultCommandException` | `EXEC_FAILED`, `EXEC_TIMEOUT`, `NO_DEFAULT_COMMAND` |
+| `InvalidConfigException`, `NetworkBuilderException`, `PatchFailedException` | `INVALID_CONFIG`, `NETWORK_BUILDER`, `PATCH_FAILED` |
+| `SandboxIoException`, `SandboxFsOpsException` | `IO`, `SANDBOX_FS_OPS` |
+| `SandboxAlreadyExistsException`, `SandboxNotFoundException`, `SandboxNotRunningException`, `SandboxStillRunningException` | `SANDBOX_ALREADY_EXISTS`, `SANDBOX_NOT_FOUND`, `SANDBOX_NOT_RUNNING`, `SANDBOX_STILL_RUNNING` |
+| `SnapshotAlreadyExistsException`, `SnapshotNotFoundException` | `SNAPSHOT_ALREADY_EXISTS`, `SNAPSHOT_NOT_FOUND` |
+| `VolumeAlreadyExistsException`, `VolumeNotFoundException` | `VOLUME_ALREADY_EXISTS`, `VOLUME_NOT_FOUND` |
+| `StopTimeoutException` | `STOP_TIMEOUT` |
+| `UnsupportedException`, `UnsupportedOperationMicrosandboxException` | `UNSUPPORTED`, `UNSUPPORTED_OPERATION` |
+| `MicrosandboxException` | `CUSTOM` |
+
+<Accordion title="Example">
+
+```kotlin
+try {
+    val sb = Sandbox.getRunning("workspace")
+    println(sb.exec("uname", "-s").stdout())
+} catch (e: SandboxNotFoundException) {
+    println("Sandbox not found: ${e.message}")
+} catch (e: ExecTimeoutException) {
+    println("Command timed out: ${e.message}")
+} catch (e: MicrosandboxException) {
+    println("[${e.code.wireCode}] ${e.message}")
+}
+```
+
+</Accordion>

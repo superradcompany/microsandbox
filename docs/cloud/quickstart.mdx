@@ -1,7 +1,9 @@
 ---
 title: Quickstart
 sidebarTitle: Quickstart
-description: Use an API key to boot a Linux sandbox and run commands on our cloud from the CLI or an SDK.
+"og:title": Microsandbox Cloud quickstart - Microsandbox
+description: Boot a hosted Linux sandbox with an API key from the CLI or an SDK.
+icon: "rocket"
 ---
 
 [Create an API key](https://dashboard.microsandbox.dev/api-keys) in your organization. You can run these examples on the Free plan.
@@ -11,22 +13,16 @@ description: Use an API key to boot a Linux sandbox and run commands on our clou
 Keep the key in your shell or on your application server. Do not put it in browser code.
 
 <CodeGroup>
-```bash Bash
-read -rsp "API key: " MSB_API_KEY && echo
-export MSB_API_KEY
+```bash macOS & Linux
+export MSB_API_KEY="msb_..."
 ```
 
-```bash Zsh
-read -rs 'MSB_API_KEY?API key: ' && echo
-export MSB_API_KEY
-```
-
-```powershell PowerShell 7
-$env:MSB_API_KEY = Read-Host "API key" -MaskInput
+```powershell Windows
+$env:MSB_API_KEY = "msb_..."
 ```
 </CodeGroup>
 
-Paste your key at the prompt and keep this terminal open. To default all SDK and CLI commands to our cloud, also follow [Connect](/cloud/connect#switch-to-cloud).
+Keep this terminal open for the steps below. To default all CLI and SDK commands to Cloud, see [Connect](/cloud/overview#switch-to-cloud).
 
 <span id="install-microsandbox" />
 
@@ -114,7 +110,7 @@ use microsandbox::Sandbox;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let sb = Sandbox::remote().builder("hello")
+    let sb = Sandbox::remote()?.builder("hello")
         .image("python")
         .memory(512)
         .ephemeral(true)
@@ -198,16 +194,82 @@ Microsandbox::Sandbox.with("hello", image: "python", memory: 512, ephemeral: tru
 end
 ```
 
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await remote.sandbox("hello")
+    .image("python")
+    .memory(512.mib)
+    .ephemeral(true)
+    .create()
+
+do {
+    let output = try await sb.exec("python", args: ["-c", "print('Hello from Linux!')"])
+    print(output.stdout(), terminator: "")
+    try await sb.stop()
+} catch {
+    try? await sb.stop()
+    throw error
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.RemoteContext
+
+RemoteContext.fromEnv().use { remote ->
+    val sb = remote.sandbox("hello")
+        .image("python")
+        .memory(512.MiB)
+        .ephemeral(true)
+        .create()
+
+    try {
+        val output = sb.exec("python", "-c", "print('Hello from Linux!')")
+        print(output.stdout())
+    } finally {
+        sb.stop()
+    }
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final config = Sandbox.builder('hello')
+      .image('python')
+      .memory(512.mib)
+      .ephemeral(true)
+      .build();
+  context.client.createSandbox(config);
+  try {
+    final output = context.client.exec(
+      'hello',
+      'python',
+      ['-c', "print('Hello from Linux!')"],
+    );
+    print(output.stdout().trimRight());
+  } finally {
+    context.client.stopSandbox('hello');
+  }
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb run --remote python -- python3 -c "print('Hello from Linux!')"
 ```
 </CodeGroup>
 
-The example prints `Hello from Linux!` and removes the temporary sandbox when it stops. `--remote` and `Sandbox.remote()` select our cloud explicitly. If you previously set `MSB_API_URL` for a different server, check [Connect](/cloud/connect#another-endpoint).
+The example prints `Hello from Linux!` and removes the temporary sandbox when it stops. `--remote` and `Sandbox.remote()` select our cloud explicitly. If you previously set `MSB_API_URL` for a different server, check [Connect](/cloud/overview#another-endpoint).
 
 ## Next steps
 
-- [Connect](/cloud/connect#save-a-connection): save a profile for future sessions.
+- [Connect](/cloud/overview#save-a-connection): save a profile for future sessions.
 - [Lifecycle](/cloud/sandboxes/lifecycle): manage persistent sandboxes.
 - [Services](/cloud/sandboxes/services): publish a guest port on HTTPS.
 - [SDK reference](/cloud/sdk/overview#reference): look up methods for your language.

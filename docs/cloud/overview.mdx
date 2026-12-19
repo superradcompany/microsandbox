@@ -1,68 +1,386 @@
 ---
-title: Microsandbox Cloud
-sidebarTitle: Cloud overview
-description: Run Linux sandboxes on managed hosts and share them with your team.
+title: Connect
+sidebarTitle: Connect
+"og:title": Connect CLI and SDKs to Microsandbox Cloud - Microsandbox
+description: Switch the CLI and SDKs to Cloud, save profiles, and configure custom endpoints.
+icon: "plug"
 ---
 
 <span id="what-you-can-do" />
 <span id="what-you-get" />
 <span id="get-started" />
 <span id="run-a-cloud-sandbox" />
-
-To [run your first command](/cloud/quickstart), you need an organization API key and either the CLI or an SDK. Your machine sends the command to Cloud and receives the output.
-
 <span id="pricing" />
 <span id="plan-your-workload" />
 <span id="create-a-named-sandbox" />
 
-## What happens when a sandbox stops?
+[Set your API key](/cloud/quickstart#set-your-api-key) first. To run a single command on Cloud without changing your default backend, pass `--remote`:
 
-A temporary sandbox disappears when it stops. [Copy any files you need](/cloud/sandboxes/volumes) before then. On the Free plan, sandboxes are temporary and can run for up to an hour each.
-
-A [persistent sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox) keeps its disk when you stop it. You can restart it later or [save a disk snapshot](/cloud/sandboxes/lifecycle). Check [pricing](/cloud/pricing) for compute and storage costs.
+```bash
+msb run --remote alpine -- uname -s
+```
 
 <span id="start-locally-switch-when-you-need-to" />
 <span id="switch-connections" />
 <span id="keep-the-same-sandbox-code" />
 <span id="use-the-same-cli-commands" />
 <span id="connect-remotely" />
-<span id="switch-to-cloud" />
+<span id="connect" />
+
+## Switch to cloud
+
+Use `msb run --remote alpine -- uname -a` for a single command, or set `MSB_BACKEND=remote` to send subsequent CLI commands and SDK calls to Cloud in this shell:
+
 <span id="sdk-contexts" />
+
+```bash
+export MSB_BACKEND=remote
+```
+
+The examples below create a persistent sandbox named `task`. Use a [plan with persistent storage](/cloud/pricing) or try a [temporary sandbox](/cloud/quickstart#run-a-command) on the Free plan. Stop the sandbox when finished to end compute charges.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.builder("task")
+  .image("python")
+  .create();
+```
+
+```rust Rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::builder("task")
+    .image("python")
+    .create()
+    .await?;
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sb = await Sandbox.create("task", image="python")
+```
+
+```go Go
+sb, err := microsandbox.CreateSandbox(ctx, "task", microsandbox.WithImage("python"))
+if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sb = Microsandbox::Sandbox.create("task", image: "python")
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await remote.sandbox("task")
+    .image("python")
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+
+val remote = RemoteContext.fromEnv()
+val sb = remote.sandbox("task")
+    .image("python")
+    .create()
+```
+
+```bash CLI
+msb create python --name task
+```
+</CodeGroup>
+
 <span id="choose-at-startup" />
 <span id="switch-back" />
 <span id="start-locally" />
+
+New builders and lookups use the configured destination. Use an explicit [resource selector](#resource-selectors) to override it for one workflow. Existing builders and resources keep their original connection.
+
+<span id="profiles" />
 <span id="connect-from-an-sdk" />
 <span id="connect-the-cli" />
 <span id="cli-environment" />
 
-## Connect
+## Save a connection
 
-Use `--remote` for a single command. To make Cloud the default for your terminal or application, [set the backend](/cloud/connect#switch-to-cloud).
+Save a connection as a profile in `~/.microsandbox/config.json` when you work across multiple organizations or endpoints.
 
-<span id="profiles" />
-<span id="save-a-connection" />
-<span id="view-and-switch" />
-<span id="load-a-profile-in-code" />
-<span id="more-options" />
-<span id="another-endpoint" />
+<Accordion title="Add profiles to config.json">
+```json
+{
+  "profiles": {
+    "work": {
+      "kind": "remote",
+      "api_key_ref": "env:MSB_API_KEY"
+    }
+  }
+}
+```
+
+Set `url` on a remote profile for a self-hosted API. See [Cloud configuration](/cloud/configuration#profiles) for all fields and credential sources. Readers accept the previous `backend` and `cloud` spellings; older SDKs may reject profiles rewritten with `kind` and `remote`.
+</Accordion>
+
+### View and switch
+
+<CodeGroup>
+```bash List profiles
+msb context list
+```
+
+```bash Use work
+msb context use work
+```
+
+```bash Show current
+msb context
+```
+
+```bash Reset
+msb context reset
+```
+</CodeGroup>
+
+For one command, pass `MSB_PROFILE`:
+
+```bash
+MSB_PROFILE=work msb ls
+```
+
+### Load a profile in code
+
+New SDK calls honor the active profile. To load a specific named profile explicitly:
+
+<CodeGroup>
+```typescript TypeScript
+const remote = RemoteContext.fromProfile("work");
+```
+
+```rust Rust
+let remote = RemoteContext::from_profile("work")?;
+```
+
+```python Python
+remote = RemoteContext.from_profile("work")
+```
+
+```go Go
+remote, err := m.RemoteContextFromProfile("work")
+if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+remote = Microsandbox::RemoteContext.from_profile("work")
+```
+
+```swift Swift
+let remote = try RemoteContext.fromProfile("work")
+```
+
+```kotlin Kotlin
+val remote = RemoteContext.fromProfile("work")
+```
+</CodeGroup>
+
+## More options
+
+### Another endpoint
+
+The default endpoint is `https://api.microsandbox.dev`. Set an explicit URL to target another compatible API; an empty URL is an error.
+
+<Accordion title="Set another endpoint">
+<CodeGroup>
+```typescript TypeScript
+const remote = RemoteContext.withUrl("https://sandbox.example.com", apiKey);
+```
+
+```rust Rust
+let remote = RemoteContext::with_url("https://sandbox.example.com", api_key)?;
+```
+
+```python Python
+remote = RemoteContext.with_url("https://sandbox.example.com", api_key)
+```
+
+```go Go
+remote, err := m.NewRemoteContextWithURL("https://sandbox.example.com", apiKey)
+if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+remote = Microsandbox::RemoteContext.with_url("https://sandbox.example.com", api_key)
+```
+
+```swift Swift
+let remote = try RemoteContext(apiKey: apiKey, url: "https://sandbox.example.com")
+```
+
+```kotlin Kotlin
+val remote = RemoteContext(apiKey = apiKey, url = "https://sandbox.example.com")
+```
+
+```dart Dart
+final remote = RemoteContext(apiKey: apiKey, url: 'https://sandbox.example.com');
+```
+</CodeGroup>
+</Accordion>
+
+Explicit remote context options take precedence over `MSB_API_KEY` and `MSB_API_URL` independently. A key is required; the URL defaults to `https://api.microsandbox.dev`.
+
 <span id="remote-endpoints" />
 <span id="compute-type" />
+
+For Shared and Performance options, see [compute types](/cloud/pricing#choose-a-compute-type).
+
 <span id="deriving-a-remote-context" />
+<Accordion title="Change a remote context">
+
+Create a copy of a context to change its endpoint, credentials, or options. Settings you leave out stay the same. Existing resources keep their original connection. Copying a context does not reload profiles or configuration.
+
+<CodeGroup>
+```typescript TypeScript
+import { RemoteContext } from "microsandbox";
+
+const remote = RemoteContext.fromEnv();
+const other = remote.toBuilder()
+  .url("https://other-provider.example")
+  .apiKey(process.env.OTHER_API_KEY!)
+  .build();
+```
+
+```rust Rust
+use microsandbox::RemoteContext;
+
+let remote = RemoteContext::from_env()?;
+let other = remote.to_builder()
+    .url("https://other-provider.example")
+    .api_key(std::env::var("OTHER_API_KEY")?)
+    .build()?;
+```
+
+```python Python
+import os
+from microsandbox import RemoteContext
+
+remote = RemoteContext.from_env()
+other = remote.replace(
+    url="https://other-provider.example",
+    api_key=os.environ["OTHER_API_KEY"],
+)
+```
+
+```go Go
+import (
+    "os"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+other, err := remote.WithOptions(
+    m.WithRemoteURL("https://other-provider.example"),
+    m.WithRemoteAPIKey(os.Getenv("OTHER_API_KEY")),
+)
+if err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+require "microsandbox"
+
+remote = Microsandbox::RemoteContext.from_env
+other = remote.with(
+  url: "https://other-provider.example",
+  api_key: ENV.fetch("OTHER_API_KEY")
+)
+```
+</CodeGroup>
+
+Empty URLs and keys are errors. Changing a connection does not contact the server.
+
+</Accordion>
+
+<Accordion title="HTTP settings">
+Request timeouts and user agents can be set when constructing or deriving a context. See the SDK references for options and validation. Custom HTTP client behavior is documented in the [Rust configuration](/cloud/sdk/rust/configuration#to_builder).
+</Accordion>
+
 <span id="cli-profiles" />
 <span id="precedence" />
 <span id="explicit-cli-selection" />
-<span id="check-your-connection" />
-<span id="resource-selectors" />
-<span id="agent-connection-timeouts" />
 
-If you use more than one organization, [save a profile](/cloud/connect#save-a-connection) for each one. You can [check your connection](/cloud/connect#check-your-connection) before starting a sandbox.
+## Check your connection
+
+`msb context` shows where CLI commands run. To check an object’s connection in code, see the [SDK overview](/cloud/sdk/overview#reference).
+
+## Resource selectors
+
+To use the API key in your environment for one operation, call `remote()` on the resource. In Go use `SandboxRemote()` or `VolumeRemote()`.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox, Volume } from "microsandbox";
+
+const sb = await Sandbox.remote().get("worker");
+const volumes = await Volume.remote().list();
+```
+
+```rust Rust
+use microsandbox::{Sandbox, Volume};
+
+let sb = Sandbox::remote()?.get("worker").await?;
+let volumes = Volume::remote()?.list().await?;
+```
+
+```python Python
+from microsandbox import Sandbox, Volume
+
+sb = await Sandbox.remote().get("worker")
+volumes = await Volume.remote().list()
+```
+
+```go Go
+import msb "github.com/superradcompany/microsandbox/sdk/go"
+
+sandboxes, err := msb.SandboxRemote()
+if err != nil { return err }
+sb, err := sandboxes.Get(ctx, "worker")
+if err != nil { return err }
+volumes, err := msb.VolumeRemote()
+if err != nil { return err }
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sb = Microsandbox::Sandbox.remote.get("worker")
+volumes = Microsandbox::Volume.remote.list
+```
+</CodeGroup>
+
+A resource keeps the credentials and endpoint it captured when you created it.
+
+### Agent connection timeouts
+
+Agent connection timeout errors identify the phase that exhausted the connection deadline: `identity` is the sandbox lookup, `websocket` covers connection establishment and upgrade, and `handshake` is the guest-agent protocol handshake. The deadline covers the whole attempt. A timeout does not retry the command or change TLS verification; retain the phase when reporting an intermittent connection failure.
 
 <span id="compatibility" />
 <span id="local-and-cloud" />
 <span id="cloud-limitations" />
-
-Moving an existing workload to Cloud? [Check the limits](/cloud/limitations) on features such as networking, mounts, and snapshots.
-
 <span id="publish-and-manage" />
 <span id="rest-api" />
 <span id="account-and-policy" />
@@ -70,7 +388,7 @@ Moving an existing workload to Cloud? [Check the limits](/cloud/limitations) on 
 
 ## Next steps
 
-- [Give a port a public HTTPS URL](/cloud/sandboxes/services) so someone else can try your app.
-- [Check metrics and logs](/cloud/monitoring) when a sandbox is slow or a command fails.
-- [Invite a teammate](/cloud/team-access) or [review account activity](/cloud/audit-logs).
-- [Use the REST API](/cloud/api-reference/overview) to manage sandboxes and track usage from your application.
+- [Check Cloud limitations](/cloud/limitations) when moving an existing local workload to Cloud.
+- [Publish a port](/cloud/sandboxes/services) on a public HTTPS URL with a Cloud Service.
+- [Monitor logs and metrics](/cloud/monitoring) or [review audit logs](/cloud/audit-logs).
+- [Use the REST API](/cloud/api-reference/overview) to manage sandboxes and track usage directly.

@@ -1,0 +1,113 @@
+---
+title: Labels
+sidebarTitle: Labels
+"og:title": Mobile sandbox labels - Microsandbox
+description: "Attach metadata labels at creation and filter active mobile sandboxes."
+icon: "tags"
+---
+
+Labels are string key-value pairs attached to a sandbox when it is created. Use them to tag sandboxes by user, workspace, feature, or session so your app can inspect and filter active instances in the WebView registry.
+
+## Keys
+
+Label keys cannot start with the reserved prefixes `sandbox.`, `microsandbox.`, or `service.`. Configuration validation rejects sandboxes that use those prefixes. Empty values are allowed when you only need a marker label.
+
+## Add at create time
+
+Attach individual labels with `label()` in Swift, Kotlin, and Dart. Swift and Kotlin also provide a plural `labels()` helper to attach a dictionary or map in one call.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("editor-session")
+    .image("alpine")
+    .label("feature", "editor")
+    .labels([
+        "user": "alice",
+        "tier": "preview",
+    ])
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("editor-session")
+    .image("alpine")
+    .label("feature", "editor")
+    .labels(
+        mapOf(
+            "user" to "alice",
+            "tier" to "preview",
+        )
+    )
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('editor-session')
+    .image('alpine')
+    .label('feature', 'editor')
+    .label('user', 'alice')
+    .label('tier', 'preview')
+    .create();
+```
+</CodeGroup>
+
+Dart accepts one label per call; chain `label()` to attach multiple pairs. To inspect labels on an existing sandbox handle, read `info().labels`.
+
+## Select in bulk
+
+Mobile SDKs do not expose a server-side filtered list call yet. Call `Sandbox.list()` to read all sandboxes registered in the active WebView and filter the returned items by their `labels` map.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let page = try await Sandbox.list()
+let editorSandboxes = page.items.filter { item in
+    item.labels["feature"] == "editor" && item.labels["user"] == "alice"
+}
+for item in editorSandboxes {
+    print(item.name, item.status.rawValue)
+}
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val page = Sandbox.list()
+val editorSandboxes = page.items.filter { item ->
+    item.labels["feature"] == "editor" && item.labels["user"] == "alice"
+}
+for (item in editorSandboxes) {
+    println("${item.name}: ${item.status}")
+}
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final items = await Sandbox.list();
+final editorSandboxes = items
+    .where((item) =>
+        item.labels['feature'] == 'editor' && item.labels['user'] == 'alice')
+    .toList();
+for (final item in editorSandboxes) {
+  print('${item.name}: ${item.status}');
+}
+```
+</CodeGroup>
+
+Swift and Kotlin return a `SandboxPage` whose entries live under `page.items`. Dart returns `List<SandboxInfo>` directly. You can also inspect labels on a single handle by calling `info()` and reading `info.labels`.
+
+## Change while running
+
+Live modification on mobile currently updates CPU count and memory only, not labels. To attach updated labels to a new sandbox instance in Swift or Kotlin, pass `label()` or `labels()` on `RestoreBuilder` when restoring from a [snapshot](/mobile/snapshots).
+
+## Reference
+
+For exact builder and metadata types, see [Swift](/mobile/sdk/swift/sandbox), [Kotlin](/mobile/sdk/kotlin/sandbox), or [Dart](/mobile/sdk/dart/sandbox).

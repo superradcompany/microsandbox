@@ -1,0 +1,88 @@
+---
+title: Modify
+sidebarTitle: Modify
+"og:title": Modify a running browser sandbox - Microsandbox
+description: Resize memory and vCPUs live on WebAssembly within JSPI/Asyncify limits.
+icon: "pen-to-square"
+---
+
+Resize memory or virtual CPUs on a running browser sandbox without restarting the guest. Declare the maximum headroom when creating the sandbox with `.maxMemory()` and `.maxCpus()`, then adjust live with `setMemory()`, `setCpus()`, or `modify()`.
+
+## Configure headroom at creation
+
+Set both the initial allocation and the upper ceiling before calling `create()`. Memory setters accept raw MiB numbers or `MiB(...)` / `GiB(...)` helpers in TypeScript, and `Size` extensions (`128.mib`, `1.gib`) in Dart.
+
+<CodeGroup>
+```typescript TypeScript
+import { MiB, Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("resizable")
+  .image("alpine")
+  .cpus(1)
+  .maxCpus(2)
+  .memory(MiB(128))
+  .maxMemory(MiB(512))
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('resizable')
+    .image('alpine')
+    .cpus(1)
+    .maxCpus(2)
+    .memory(128.mib)
+    .maxMemory(512.mib)
+    .create();
+```
+</CodeGroup>
+
+Live resize calls (`setMemory()`, `setCpus()`, and `modify()`) are exposed in TypeScript.
+
+## Resize memory and CPUs live
+
+Call `setMemory()` or `setCpus()` to update one resource, or `modify()` to apply both in a single call:
+
+```typescript
+import { MiB } from "@microsandbox/wasm";
+
+// Grow guest memory to 256 MiB
+const appliedMemory = await sb.setMemory(MiB(256), { timeout: 5_000 });
+
+// Scale to 2 vCPUs (requires native JSPI and cross-origin isolation)
+const appliedCpus = await sb.setCpus(2);
+
+// Update both together
+const plan = await sb.modify({ cpus: 2, memory: MiB(384) });
+console.log(appliedMemory, appliedCpus, plan.cpus, plan.memoryMib);
+```
+
+- `setMemory(targetMiB, opts?)` and `setCpus(target, opts?)` accept an optional `{ timeout?: number }` and resolve with the applied allocation.
+- `modify({ cpus?, memory? })` applies both updates and returns `{ cpus?, memoryMib? }`.
+- All three throw `UnsupportedError` if the active runtime instance does not support live CPU hotplug or memory resize.
+
+## JSPI vs. Asyncify constraints
+
+Browser capabilities determine which live resize operations are available:
+
+| Runtime mode | Browsers | Memory resize | Multi-vCPU and CPU hotplug |
+| --- | --- | --- | --- |
+| Native WebAssembly JSPI | Chrome, Firefox, Safari and iOS 27+ | Supported within the configured maximum memory. | Supported when cross-origin isolation headers (COOP/COEP), SharedArrayBuffer, and Web Workers are available. |
+| Asyncify fallback | Safari and WKWebView on iOS and macOS 26 and earlier | Supported within the configured maximum memory. | Single-vCPU only. Capped at 1 vCPU so `maxCpus` stays portable; `cpus` or `setCpus()` above 1 throws `UnsupportedError`. |
+
+Inspect the active environment before requesting multiple vCPUs:
+
+```typescript
+import { hasNativeJspi, isAsyncifyJspiActive, Microsandbox } from "@microsandbox/wasm";
+
+const caps = Microsandbox.capabilities();
+const canHotplugCpus =
+  hasNativeJspi() && !isAsyncifyJspiActive() && caps.crossOriginIsolated && caps.sharedArrayBuffer;
+console.log(caps.recommendedCpus, canHotplugCpus);
+```
+
+## Reference
+
+- [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox)
+- [Dart Sandbox SDK](/web/sdk/dart/sandbox)

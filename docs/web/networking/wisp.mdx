@@ -1,0 +1,180 @@
+---
+title: Wisp
+sidebarTitle: Wisp
+"og:title": Browser Wisp relay configuration - Microsandbox
+description: Configure a Wisp WebSocket relay globally or per sandbox for browser TCP and UDP networking.
+icon: "tower-broadcast"
+---
+
+Browser tabs cannot open raw TCP or UDP sockets directly, so browser sandboxes start offline by default. Wisp multiplexes guest TCP and UDP streams over a single `wss://` WebSocket connection so code inside the Linux VM can reach external hosts.
+
+## Configure globally
+
+Call `Microsandbox.configure()` once during app startup to set a default Wisp relay for every sandbox created in the page.
+
+- Every sandbox inherits the global relay automatically.
+- Per-sandbox `.network(...)` calls layer policies, TLS inspection, DNS, outbound proxies, rate limits, and secrets on top of the global relay.
+- Calling `.network((n) => n.wisp(...))` on a sandbox replaces the global relay for that sandbox.
+- Calling `.disableNetwork()` keeps a sandbox offline even when a global relay is configured.
+
+<CodeGroup>
+```typescript TypeScript
+import { Microsandbox, NetworkPolicy, Sandbox } from "@microsandbox/wasm";
+
+Microsandbox.configure({
+  network: (n) => n.wisp("wss://wisp.example.com/"),
+});
+
+// Inherits the global Wisp relay
+const online = await Sandbox.builder("online").image("alpine").create();
+
+// Layers a network policy on top of the global relay
+const restricted = await Sandbox.builder("restricted")
+  .image("alpine")
+  .network((n) => n.policy(NetworkPolicy.publicOnly()))
+  .create();
+
+// Overrides the relay for a single sandbox
+const dedicated = await Sandbox.builder("dedicated")
+  .image("alpine")
+  .network((n) => n.wisp("wss://dedicated-wisp.example.com/"))
+  .create();
+
+// Stays offline despite the global default
+const offline = await Sandbox.builder("offline")
+  .image("alpine")
+  .disableNetwork()
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+// Configure the Wisp relay in the browser host before attachFlutterWebBridge().
+final online = await Sandbox.builder('online')
+    .image('alpine')
+    .create();
+
+// Layer a network policy on top of the host relay
+final restricted = await Sandbox.builder('restricted')
+    .image('alpine')
+    .network((n) => n.policy(NetworkPolicy.publicOnly()))
+    .create();
+
+// Stay offline despite the host default
+final offline = await Sandbox.builder('offline')
+    .image('alpine')
+    .disableNetwork()
+    .create();
+```
+</CodeGroup>
+
+In Flutter Web, call `Microsandbox.configure()` in your web bootstrap module before `attachFlutterWebBridge()`:
+
+```javascript
+import { Microsandbox } from "@microsandbox/wasm";
+import { attachFlutterWebBridge } from "@microsandbox/wasm/webview-host";
+
+Microsandbox.configure({
+  network: (n) => n.wisp("wss://wisp.example.com/"),
+});
+
+attachFlutterWebBridge();
+```
+
+## Configure per sandbox
+
+Pass a single relay URL or an ordered array of failover URLs to `.wisp()` inside `.network(...)`. When multiple URLs are provided, the runtime connects to the next relay if the previous one fails.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+// Single relay
+const single = await Sandbox.builder("single")
+  .image("alpine")
+  .network((n) => n.wisp("wss://wisp.example.com/"))
+  .create();
+
+// Failover relay list
+const failover = await Sandbox.builder("failover")
+  .image("alpine")
+  .network((n) =>
+    n.wisp([
+      "wss://wisp-1.example.com/",
+      "wss://wisp-2.example.com/",
+    ]),
+  )
+  .create();
+
+// Optional upgrade headers (Node and custom WebSocket transports)
+const authenticated = await Sandbox.builder("authenticated")
+  .image("alpine")
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/", {
+      headers: { Authorization: "Bearer my-wisp-token" },
+    }),
+  )
+  .create();
+```
+
+Standard browser `WebSocket` APIs do not support custom HTTP headers on the upgrade request. In browser tabs, pass session tokens via cookies or a short-lived query parameter on the `wss://` URL instead, and reserve `{ headers }` for Node or custom transports.
+
+## Combine with policies and secrets
+
+Chain `.wisp()` with policies, TLS inspection, DNS, outbound proxies, rate limits, and secrets inside the same `.network(...)` callback:
+
+```typescript
+import { NetworkPolicy, Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("api-agent")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .policy(NetworkPolicy.publicOnly())
+      .secretEnvSimple("GITHUB_TOKEN", ghToken, "api.github.com"),
+  )
+  .create();
+```
+
+When only `.wisp(...)` is configured, the SDK runs the kernel in an internal Web Worker automatically in compatible browsers. Adding policies, TLS inspection, DNS, outbound proxies, rate limits, connection limits, HTTP deny responses, strict mode, or secrets switches to inline mode automatically when `.worker()` is unset, and throws `UnsupportedError` if `.worker(true)` is set explicitly.
+
+## Custom network backends
+
+Supply a custom low-level network backend with `.backend()`, or use direct host sockets in Node with `.direct()`:
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+// Custom NetBackend implementation (runs inline when worker is unset or false)
+const custom = await Sandbox.builder("custom-net")
+  .image("alpine")
+  .network((n) => n.backend(customBackend))
+  .create();
+
+// Direct host TCP and UDP sockets (Node only)
+const nodeSandbox = await Sandbox.builder("node-direct")
+  .image("alpine")
+  .network((n) => n.direct())
+  .create();
+```
+
+## Self-hosting a relay
+
+When operating your own Wisp relay in production, configure the server with the following baseline controls:
+
+- **TLS termination:** serve the relay over `wss://` so browser pages loaded over HTTPS can connect and traffic between the tab and relay stays encrypted.
+- **TCP and UDP forwarding:** enable both TCP and UDP stream types if sandboxes use custom pinned DNS nameservers or UDP workloads.
+- **Upgrade authentication:** validate a session cookie, origin header, or short-lived token during the WebSocket handshake so the relay cannot be abused as an open proxy.
+- **Server-side SSRF filtering:** block loopback, RFC 1918 private networks, link-local ranges, and cloud metadata endpoints (`169.254.169.254`) on the relay itself in addition to client-side policies.
+- **Connection and port limits:** cap concurrent streams per WebSocket connection, enforce bandwidth quotas, and restrict egress ports to what your workloads need.
+
+## Reference
+
+- [Networking overview](/web/networking)
+- [TLS](/web/networking/tls)
+- [DNS](/web/networking/dns)
+- [Proxies](/web/networking/outbound-proxy)
+- [Secrets](/web/secrets)
+- [TypeScript Networking SDK](/web/sdk/typescript/networking)
+- [Dart Networking SDK](/web/sdk/dart/networking)

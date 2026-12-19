@@ -1,15 +1,41 @@
 ---
 title: Monitoring
-description: Inspect cloud sandbox metrics and logs, export metrics, and subscribe to events
+"og:title": "Cloud sandbox logs, metrics, and events - Microsandbox"
+description: "Stream live logs, query metrics, and export OpenTelemetry data on Cloud."
+icon: "chart-line"
 ---
 
-Use metrics to see how a sandbox uses resources, logs to see what it wrote, and webhooks to notify your system when something changes.
+Use live log streaming to inspect output from a running sandbox, hosted metrics to track resource usage, and webhooks to notify your system when lifecycle state changes.
 
-## Inspect a workload
+## Stream live logs
 
-In the dashboard, open a sandbox's **Metrics** tab to see CPU, memory, disk, and network activity. Use the **Logs** tab or [follow logs from the CLI](/cloud/cli/sandbox-commands#msb-logs) for output from a running sandbox. Save the stream to your own log destination when you need history.
+Our cloud exposes sandbox logs as a Server-Sent Events stream (`GET /v1/sandboxes/:id/logs`) while a sandbox is running. Follow output from the CLI or open the **Logs** tab in the dashboard:
 
-For automation, query [sandbox metrics](/cloud/api-reference/endpoints/sandboxes/get-sandbox-metrics) or [volume metrics](/cloud/api-reference/endpoints/volumes/get-volume-metrics) for the time range you need.
+```bash
+msb logs --remote workshop -f
+```
+
+Filter or format the stream with CLI flags:
+
+- `--source stdout,stderr,output,system` (defaults to `stdout,stderr,output` for user-program output; pass `--source all` to include system events).
+- `--timestamps` to prefix each entry with its UTC timestamp.
+- `--grep <REGEX>` to filter matching lines locally.
+- `--json` to emit raw JSON Lines for log shippers.
+
+<Note>
+Cloud log access is streaming-only. Bounded historical `logs()` reads, non-follow `log_stream` requests, and bounded follow filters (`--tail`, `--since`, `--until`) return an unsupported-operation error. Forward or save the live stream to your own logging backend when you need log history after a sandbox stops.
+</Note>
+
+## View and query metrics
+
+Our cloud collects sandbox and volume metrics on the control plane rather than inside the calling SDK process:
+
+- **Dashboard**: open a sandbox's **Metrics** tab to view CPU, memory, disk, and network activity.
+- **REST API**: query [sandbox metrics](/cloud/api-reference/endpoints/sandboxes/get-sandbox-metrics) or [volume metrics](/cloud/api-reference/endpoints/volumes/get-volume-metrics) for a time range in automation and billing workflows.
+
+<Note>
+Local SDK `metrics()` and `metrics_stream()` calls return a local-only error on Cloud. Setting `metrics_sample_interval` or `disable_metrics_sample` on sandbox creation is also rejected because our cloud owns guest metrics sampling.
+</Note>
 
 ## Export metrics to OpenTelemetry
 

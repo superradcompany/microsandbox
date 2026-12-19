@@ -1,0 +1,135 @@
+---
+title: Proxies
+sidebarTitle: Proxies
+"og:title": Browser sandbox outbound proxies - Microsandbox
+description: "Route browser sandbox traffic through HTTP CONNECT or SOCKS proxies."
+icon: "route"
+---
+
+Configure one HTTP CONNECT, SOCKS4, or SOCKS5 proxy for outbound browser sandbox traffic. The WebAssembly networking engine completes the proxy handshake inside the browser and tunnels guest sockets through your Wisp relay.
+
+Outbound proxy configuration is exposed in TypeScript. The Flutter Web SDK does not expose outbound proxy settings yet.
+
+## Supported proxies
+
+| Proxy | Authentication | Traffic |
+| --- | --- | --- |
+| HTTP CONNECT | Optional username and password | TCP |
+| SOCKS4 | Optional user ID | TCP (IPv4) |
+| SOCKS5 | Optional username and password | TCP and non-DNS UDP |
+
+You can configure only one proxy for a sandbox. A SOCKS4 user ID identifies the caller; it is not a password.
+
+## Configure a proxy
+
+Pass an `IP:port` proxy address reachable from your Wisp relay server inside `.network(...)`:
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("proxied")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .proxy((p) => p.socks5("127.0.0.1:1080")),
+  )
+  .create();
+```
+
+When a global Wisp relay is configured with `Microsandbox.configure()`, you can also use the top-level `.proxy(...)` shorthand on `SandboxBuilder`.
+
+## HTTP CONNECT
+
+HTTP CONNECT opens a TCP tunnel through an HTTP proxy. It supports optional HTTP Basic authentication and TCP only; non-DNS UDP is blocked.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("http-proxied")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .proxy((p) => p.httpConnect("127.0.0.1:3128")),
+  )
+  .create();
+```
+
+## SOCKS4 user ID
+
+Add an optional caller user ID when your SOCKS4 proxy expects one. Omit `.userId(...)` to connect without a user ID.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("socks4-proxied")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .proxy((p) => p.socks4("127.0.0.1:1080").userId("sandbox")),
+  )
+  .create();
+```
+
+## SOCKS5 credentials
+
+SOCKS5 supports optional username and password authentication by referencing an environment variable name:
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("socks5-auth")
+  .image("alpine")
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/").proxy((p) =>
+      p.socks5("127.0.0.1:1080").credentials("sandbox", {
+        kind: "env",
+        var: "SOCKS5_PASSWORD",
+      }),
+    ),
+  )
+  .create();
+```
+
+<Warning>
+  SOCKS5 authentication does not encrypt credentials in transit. Use a trusted proxy behind your Wisp relay or encrypt the upstream connection separately.
+</Warning>
+
+## HTTP CONNECT credentials
+
+HTTP CONNECT supports optional HTTP Basic authentication using the same environment-variable reference shape:
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("http-auth")
+  .image("alpine")
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/").proxy((p) =>
+      p.httpConnect("127.0.0.1:3128").credentials("sandbox", {
+        kind: "env",
+        var: "HTTP_CONNECT_PASSWORD",
+      }),
+    ),
+  )
+  .create();
+```
+
+<Warning>
+  HTTP Basic authentication does not encrypt credentials in transit. Use a trusted proxy behind your Wisp relay or encrypt the upstream connection separately.
+</Warning>
+
+## Behavior and limits
+
+- Network policy is evaluated against the sandbox's actual destination before the proxy connection is opened.
+- HTTP CONNECT and SOCKS4 forward TCP only. Non-DNS UDP is blocked while either is configured, and SOCKS4 cannot reach IPv6 destinations.
+- SOCKS5 uses `CONNECT` for TCP and `UDP ASSOCIATE` for non-DNS UDP over Wisp.
+- Inline TLS inspection and secret substitution continue to work alongside an outbound proxy.
+- Proxy handshakes run inside the WebAssembly networking engine over Wisp. Leave worker mode automatic or pass `.worker(false)`. Combining `.worker(true)` with an outbound proxy throws `UnsupportedError`.
+- In `@microsandbox/wasm`, `.credentials()` resolves the named variable from `process.env` when creating the network session. Plain browser tabs do not provide `process.env` by default, so browser apps typically authenticate at the Wisp relay using `headers` on `.wisp(url, { headers })` (in Node or custom transports), session cookies on the relay URL, or an unauthenticated proxy behind the relay. OS credential stores are not supported in WebAssembly.
+
+## Reference
+
+For exact proxy APIs, see the [TypeScript Networking SDK](/web/sdk/typescript/networking). See also [Networking overview](/web/networking), [TLS](/web/networking/tls), and [DNS](/web/networking/dns).

@@ -10,12 +10,13 @@ Start with the `sb` returned by [creating a sandbox](/mobile/sdk/kotlin/sandbox)
 #### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span> / <span className="msb-hn">execWith()</span> / <span className="msb-hn">shell()</span>
 
 ```kotlin
-suspend fun exec(cmd: String, vararg args: String): ExecOutput
+suspend fun exec(cmd: String, args: List<String> = emptyList()): ExecOutput
+suspend fun exec(cmd: String, firstArg: String, vararg moreArgs: String): ExecOutput
 suspend fun execWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): ExecOutput
 suspend fun shell(script: String): ExecOutput
 ```
 
-Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
+Run a command and return `ExecOutput` (`code`, `success`, `status`, `stdout()`, `stderr()`, `stdoutBytes()`, `stderrBytes()`).
 
 <Accordion title="Example">
 
@@ -24,33 +25,36 @@ val out = sb.execWith("sh") {
     args("-c", "echo \$MSG")
     cwd("/tmp")
     env("MSG", "hello")
-    timeoutMs(5_000)
+    timeoutMilliseconds(5_000)
 }
 println(out.stdout())
 ```
 
 </Accordion>
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span> / <span className="msb-hn">execDefaultStreamWith()</span>
 
 ```kotlin
 suspend fun execDefault(): ExecOutput
 suspend fun execDefaultWith(configure: ExecOptionsBuilder.() -> Unit): ExecOutput
 suspend fun execDefaultStream(): ExecHandle
+suspend fun execDefaultStreamWith(configure: ExecOptionsBuilder.() -> Unit): ExecHandle
 ```
 
-Execute the configured `entrypoint` + `cmd`.
+Run or stream the sandbox's configured `entrypoint` and `cmd`. Throws `NoDefaultCommandException` when neither is configured.
 
 ## Streaming and PTY
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span> / <span className="msb-hn">shellStream()</span>
 
 ```kotlin
-suspend fun execStream(cmd: String, vararg args: String): ExecHandle
+suspend fun execStream(cmd: String, args: List<String> = emptyList()): ExecHandle
+suspend fun execStream(cmd: String, firstArg: String, vararg moreArgs: String): ExecHandle
 suspend fun execStreamWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): ExecHandle
+suspend fun shellStream(script: String): ExecHandle
 ```
 
-Collect `ExecEvent` values (`Started`, `Stdout`, `Stderr`, `Exited`) from `handle.events` as a Kotlin `Flow`. Use `handle.takeStdin()` to write stdin, `handle.resize(rows, cols)` for PTY sessions, `handle.signal(sig)` / `handle.kill()`, and `handle.wait()` or `handle.collect()`.
+Collect `ExecEvent` values (`Started`, `Stdout`, `Stderr`, `Exited`) from `handle.events` as a Kotlin `Flow`, or pull events with `handle.recv()`. Use `handle.takeStdin()` to write stdin via `ExecSink`, `handle.resize(rows, cols)` for PTY sessions, `handle.signal(sig)` or `handle.kill()`, and `handle.wait()` or `handle.collect()`.
 
 <Accordion title="Example">
 
@@ -65,15 +69,36 @@ println(output.stdout())
 
 </Accordion>
 
+## Execution options (`ExecOptionsBuilder`)
+
+Configure `execWith`, `execStreamWith`, `execDefaultWith`, `execDefaultStreamWith`, and `execDetachedWith` with `ExecOptionsBuilder`:
+
+| Method | Purpose |
+| --- | --- |
+| `arg(arg)` / `args(...)` | Append command arguments (`List<String>` or `vararg String`). |
+| `cwd(cwd)` / `user(user)` | Set working directory or guest user. |
+| `env(key, value)` / `envs(map)` | Set per-command environment variables. |
+| `timeoutMilliseconds(ms)` | Set an execution timeout in milliseconds (`Long`). |
+| `stdinNull()` / `stdinPipe()` | Attach `/dev/null` or a writable stdin pipe. |
+| `stdinBytes(ByteArray)` / `stdinBytes(String)` | Provide buffered stdin bytes or UTF-8 text. |
+| `tty(enabled)` / `ttySize(rows, cols)` | Enable a pseudo-terminal and set its initial dimensions. |
+| `rlimit(resource, limit)` / `rlimitRange(resource, soft, hard)` | Apply POSIX resource limits to the process. |
+
+<Note>
+`sshExec(command, inactivityTimeoutSecs)` is only supported by JVM desktop and Cloud engines. On `AndroidWebViewEngine`, calling `sshExec` throws `UnsupportedOperationException`.
+</Note>
+
 ## Background jobs
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span> / <span className="msb-hn">getJob()</span> / <span className="msb-hn">listJobs()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span> / <span className="msb-hn">getJob()</span> / <span className="msb-hn">listJobs()</span> / <span className="msb-hn">listJobsWith()</span>
 
 ```kotlin
-suspend fun execDetached(cmd: String, vararg args: String): Job
+suspend fun execDetached(cmd: String, args: List<String> = emptyList()): Job
+suspend fun execDetached(cmd: String, firstArg: String, vararg moreArgs: String): Job
 suspend fun execDetachedWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): Job
-suspend fun getJob(id: String): Job
+suspend fun getJob(jobId: String): Job
 suspend fun listJobs(): JobPage
+suspend fun listJobsWith(configure: JobListBuilder.() -> Unit): JobPage
 ```
 
-Manage detached processes with `job.inspect()`, `job.wait()`, `job.logs()`, `job.signal(sig)`, and `job.kill()`.
+Manage detached processes with `job.inspect()`, `job.wait()`, `job.logs(options)`, `job.signal(sig)`, and `job.kill()`.

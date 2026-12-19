@@ -1,7 +1,7 @@
 ---
 title: "Cloud SDKs"
 sidebarTitle: "Overview"
-description: "Choose a language and connect your application to an organization."
+description: "Choose a language and connect your application to our cloud."
 ---
 
 ## Installation
@@ -26,20 +26,34 @@ go get github.com/superradcompany/microsandbox/sdk/go
 ```bash Ruby
 gem install microsandbox
 ```
+
+```swift Swift
+// Package.swift
+.package(url: "https://github.com/superradcompany/microsandbox.git", from: "0.8.5")
+```
+
+```kotlin Kotlin
+// build.gradle.kts
+implementation("dev.microsandbox:microsandbox:0.8.5")
+```
+
+```bash Dart
+dart pub add microsandbox
+```
 </CodeGroup>
 
 ## Connect
 
-[Set your API key](/cloud/quickstart#set-your-api-key) in the application’s environment and set `MSB_BACKEND=remote`. Follow the [SDK quickstart](/cloud/quickstart) to create a temporary sandbox and run Python.
+[Set your API key](/cloud/quickstart#set-your-api-key) in the application's environment and set `MSB_BACKEND=remote` for ambient selection, or construct an explicit `RemoteContext` (`RemoteContext.fromEnv()` or `RemoteContext.fromProfile(...)` in Swift and Kotlin; `RemoteContext.fromEnv()` in Dart). Follow the [SDK quickstart](/cloud/quickstart) to create a temporary sandbox and run Python.
 
 ## Reference
 
-- **Sandbox** — [TypeScript](/cloud/sdk/typescript/sandbox) · [Rust](/cloud/sdk/rust/sandbox) · [Python](/cloud/sdk/python/sandbox) · [Go](/cloud/sdk/go/sandbox) · [Ruby](/cloud/sdk/ruby/sandbox)
-- **Execution** — [TypeScript](/cloud/sdk/typescript/execution) · [Rust](/cloud/sdk/rust/execution) · [Python](/cloud/sdk/python/execution) · [Go](/cloud/sdk/go/execution) · [Ruby](/cloud/sdk/ruby/execution)
-- **Filesystem** — [TypeScript](/cloud/sdk/typescript/filesystem) · [Rust](/cloud/sdk/rust/filesystem) · [Python](/cloud/sdk/python/filesystem) · [Go](/cloud/sdk/go/filesystem) · [Ruby](/cloud/sdk/ruby/filesystem)
-- **Volumes** — [TypeScript](/cloud/sdk/typescript/volumes) · [Rust](/cloud/sdk/rust/volumes) · [Python](/cloud/sdk/python/volumes) · [Go](/cloud/sdk/go/volumes) · [Ruby](/cloud/sdk/ruby/volumes)
-- **Services** — [TypeScript](/cloud/sdk/typescript/services) · [Rust](/cloud/sdk/rust/services) · [Python](/cloud/sdk/python/services) · [Go](/cloud/sdk/go/services) · [Ruby](/cloud/sdk/ruby/services)
-- **Networking** — [TypeScript](/cloud/sdk/typescript/networking) · [Rust](/cloud/sdk/rust/networking) · [Python](/cloud/sdk/python/networking) · [Go](/cloud/sdk/go/networking) · [Ruby](/cloud/sdk/ruby/networking)
-- **Secrets** — [TypeScript](/cloud/sdk/typescript/secrets) · [Rust](/cloud/sdk/rust/secrets) · [Python](/cloud/sdk/python/secrets) · [Go](/cloud/sdk/go/secrets)
-- **Ssh** — [TypeScript](/cloud/sdk/typescript/ssh) · [Rust](/cloud/sdk/rust/ssh) · [Python](/cloud/sdk/python/ssh) · [Go](/cloud/sdk/go/ssh) · [Ruby](/cloud/sdk/ruby/ssh)
-- **Snapshots** — [TypeScript](/cloud/sdk/typescript/snapshots) · [Rust](/cloud/sdk/rust/snapshots) · [Python](/cloud/sdk/python/snapshots) · [Go](/cloud/sdk/go/snapshots) · [Ruby](/cloud/sdk/ruby/snapshots)
+- **Sandbox**: [TypeScript](/cloud/sdk/typescript/sandbox) · [Rust](/cloud/sdk/rust/sandbox) · [Python](/cloud/sdk/python/sandbox) · [Go](/cloud/sdk/go/sandbox) · [Ruby](/cloud/sdk/ruby/sandbox) · [Swift](/cloud/sdk/swift/sandbox) · [Kotlin](/cloud/sdk/kotlin/sandbox) · [Dart](/cloud/sdk/dart/sandbox)
+- **Execution**: [TypeScript](/cloud/sdk/typescript/execution) · [Rust](/cloud/sdk/rust/execution) · [Python](/cloud/sdk/python/execution) · [Go](/cloud/sdk/go/execution) · [Ruby](/cloud/sdk/ruby/execution) · [Swift](/cloud/sdk/swift/execution) · [Kotlin](/cloud/sdk/kotlin/execution) · [Dart](/cloud/sdk/dart/execution)
+- **Filesystem**: [TypeScript](/cloud/sdk/typescript/filesystem) · [Rust](/cloud/sdk/rust/filesystem) · [Python](/cloud/sdk/python/filesystem) · [Go](/cloud/sdk/go/filesystem) · [Ruby](/cloud/sdk/ruby/filesystem) · [Swift](/cloud/sdk/swift/filesystem) · [Kotlin](/cloud/sdk/kotlin/filesystem)
+- **Volumes**: [TypeScript](/cloud/sdk/typescript/volumes) · [Rust](/cloud/sdk/rust/volumes) · [Python](/cloud/sdk/python/volumes) · [Go](/cloud/sdk/go/volumes) · [Ruby](/cloud/sdk/ruby/volumes)
+- **Services**: [TypeScript](/cloud/sdk/typescript/services) · [Rust](/cloud/sdk/rust/services) · [Python](/cloud/sdk/python/services) · [Go](/cloud/sdk/go/services) · [Ruby](/cloud/sdk/ruby/services)
+- **Networking**: [TypeScript](/cloud/sdk/typescript/networking) · [Rust](/cloud/sdk/rust/networking) · [Python](/cloud/sdk/python/networking) · [Go](/cloud/sdk/go/networking) · [Ruby](/cloud/sdk/ruby/networking) · [Swift](/cloud/sdk/swift/networking) · [Kotlin](/cloud/sdk/kotlin/networking)
+- **Secrets**: [TypeScript](/cloud/sdk/typescript/secrets) · [Rust](/cloud/sdk/rust/secrets) · [Python](/cloud/sdk/python/secrets) · [Go](/cloud/sdk/go/secrets)
+- **SSH**: [TypeScript](/cloud/sdk/typescript/ssh) · [Rust](/cloud/sdk/rust/ssh) · [Python](/cloud/sdk/python/ssh) · [Go](/cloud/sdk/go/ssh) · [Ruby](/cloud/sdk/ruby/ssh)
+- **Snapshots**: [TypeScript](/cloud/sdk/typescript/snapshots) · [Rust](/cloud/sdk/rust/snapshots) · [Python](/cloud/sdk/python/snapshots) · [Go](/cloud/sdk/go/snapshots) · [Ruby](/cloud/sdk/ruby/snapshots)

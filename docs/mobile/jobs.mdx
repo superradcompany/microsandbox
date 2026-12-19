@@ -1,0 +1,128 @@
+---
+title: Background jobs
+sidebarTitle: Background jobs
+"og:title": Mobile sandbox background jobs - Microsandbox
+description: "Run detached commands, read logs, wait for exit, and send signals."
+icon: "list-check"
+---
+
+Use a detached background job when a command needs to run inside the guest while your app continues other work. Starting a job returns a `Job` handle with an ID you can use to inspect progress, read recent output, wait for completion, or stop the process.
+
+Background jobs run while the sandbox VM is running. Stopping the sandbox ends its jobs; use [Snapshots](/mobile/snapshots) when the app moves through the device lifecycle.
+
+<Note>
+Full background job management (`execDetached`, `execDetachedWith`, `listJobs`, `getJob`, and `logs`) is available in Swift and Kotlin. In Flutter/Dart, `execDetached()` exists on `Sandbox`, but the preview mobile bridge does not yet return a usable job ID to the Dart handle and does not expose `execDetachedWith`, `listJobs`, `getJob`, or `logs`. Use [streaming execution](/mobile/commands#stream-output-or-open-a-terminal) to manage long-running commands from Flutter.
+</Note>
+
+## Start a background job
+
+Use `execDetached()` for a command with arguments, or `execDetachedWith()` to set working directory, environment variables, stdin mode, or a timeout.
+
+<CodeGroup>
+```swift Swift
+let job = try await sandbox.execDetached("sh", args: ["-c", "echo ready; sleep 5; echo done"])
+print(job.id)
+
+let configured = try await sandbox.execDetachedWith("sh") {
+    $0.args(["-c", "echo $STAGE; sleep 5"])
+        .cwd("/tmp")
+        .env("STAGE", "build")
+        .timeoutMilliseconds(30_000)
+}
+```
+
+```kotlin Kotlin
+val job = sandbox.execDetached("sh", "-c", "echo ready; sleep 5; echo done")
+println(job.id)
+
+val configured = sandbox.execDetachedWith("sh") {
+    args("-c", "echo \$STAGE; sleep 5")
+    cwd("/tmp")
+    env("STAGE", "build")
+    timeoutMilliseconds(30_000)
+}
+```
+</CodeGroup>
+
+## List and retrieve jobs
+
+List active jobs with `listJobs()`, include finished jobs or cap page size with `listJobsWith()`, and look up a job handle by ID with `getJob()`.
+
+<CodeGroup>
+```swift Swift
+let active = try await sandbox.listJobs()
+for item in active.items {
+    print(item.id, item.state)
+}
+
+let history = try await sandbox.listJobsWith { $0.all().limit(20) }
+let handle = try await sandbox.getJob(job.id)
+```
+
+```kotlin Kotlin
+val active = sandbox.listJobs()
+for (item in active.items) {
+    println("${item.id}: ${item.state}")
+}
+
+val history = sandbox.listJobsWith {
+    all()
+    limit(20)
+}
+val handle = sandbox.getJob(job.id)
+```
+</CodeGroup>
+
+## Inspect, read logs, and wait
+
+Check a job's current state with `inspect()`, fetch captured output with `logs()`, and wait for completion with `wait()`.
+
+<CodeGroup>
+```swift Swift
+let info = try await job.inspect()
+print(info.state, info.pid ?? 0)
+
+let entries = try await job.logs(JobLogOptions(tail: 50))
+for entry in entries {
+    print(entry.text(), terminator: "")
+}
+
+let exit = try await job.wait()
+print(exit.code, exit.success)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.JobLogOptions
+
+val info = job.inspect()
+println("${info.state} (pid=${info.pid})")
+
+val entries = job.logs(JobLogOptions(tail = 50))
+for (entry in entries) {
+    print(entry.text())
+}
+
+val exit = job.wait()
+println("${exit.code} (success=${exit.success})")
+```
+</CodeGroup>
+
+## Signal or kill a job
+
+Send a POSIX signal number with `signal()` (for example `15` for `SIGTERM` or `2` for `SIGINT`), or force immediate termination (`SIGKILL`) with `kill()`.
+
+<CodeGroup>
+```swift Swift
+try await job.signal(15)
+try await job.kill()
+```
+
+```kotlin Kotlin
+job.signal(15)
+job.kill()
+```
+</CodeGroup>
+
+## Reference
+
+For exact execution and job APIs, see [Swift](/mobile/sdk/swift/execution), [Kotlin](/mobile/sdk/kotlin/execution), or [Dart](/mobile/sdk/dart/execution).

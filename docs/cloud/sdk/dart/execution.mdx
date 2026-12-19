@@ -1,18 +1,43 @@
 ---
 title: "Execution"
-description: "Run Linux commands through the Dart client."
+description: "Run Linux commands, SSH commands, and guest file operations through the Dart cloud client."
 ---
 
-Use `context.client` from the [sandbox example](/cloud/sdk/dart/sandbox) while the sandbox is running.
+Create a `RemoteContext` with `RemoteContext.fromEnv()` or `RemoteContext(apiKey: ...)` (see [Dart sandbox](/cloud/sdk/dart/sandbox)), then call the synchronous execution methods on `context.client` while the sandbox is running.
 
 ## Run a command
 
-Pass arguments separately to `exec`. Use `shell` when the script needs shell features like pipes.
+#### <span className="msb-recv">client.</span><span className="msb-hn">exec()</span> / <span className="msb-hn">shell()</span>
 
 ```dart
-final client = context.client;
-final result = client.exec('workspace', 'cat', ['/etc/alpine-release']);
-print(result.stdout());
+ExecOutput exec(String name, String cmd, [List<String> args = const [], Map<String, dynamic>? options])
+ExecOutput shell(String name, String script)
+```
+
+Pass arguments separately to `exec`, or pass an `options` map (`cwd`, `user`, `env`, `timeoutMs`). Use `shell` when a command needs shell pipelines or redirection. Both return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
+
+```dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final result = context.client.exec(
+    'workspace',
+    'cat',
+    ['/etc/alpine-release'],
+    {'cwd': '/tmp', 'timeoutMs': 5000},
+  );
+  if (result.success) {
+    print(result.stdout().trimRight());
+  } else {
+    print(result.stderr());
+  }
+
+  final piped = context.client.shell('workspace', 'ls /tmp | wc -l');
+  print(piped.stdout().trimRight());
+} finally {
+  context.close();
+}
 ```
 
 ## SSH
@@ -23,9 +48,44 @@ print(result.stdout());
 ExecOutput sshExec(String name, String command, {int? inactivityTimeoutSecs})
 ```
 
-Run a command over the sandbox’s SSH session. Set `inactivityTimeoutSecs` to change the idle timeout.
+Run a command over a native in-process SSH session. Set `inactivityTimeoutSecs` to change the idle timeout, or pass `0` to disable it.
 
 ```dart
-final output = context.client.sshExec('workspace', 'uname -a');
-print(output.stdout());
+final output = context.client.sshExec(
+  'workspace',
+  'uname -a',
+  inactivityTimeoutSecs: 1800,
+);
+print(output.stdout().trimRight());
+```
+
+## Guest files
+
+Read, write, and list guest files alongside command execution using `fsRead`, `fsWrite`, and `fsList`:
+
+```dart
+import 'dart:convert';
+import 'dart:typed_data';
+
+context.client.fsWrite(
+  'workspace',
+  '/tmp/input.txt',
+  Uint8List.fromList(utf8.encode('payload\n')),
+);
+final bytes = context.client.fsRead('workspace', '/tmp/input.txt');
+print(utf8.decode(bytes).trimRight());
+final entries = context.client.fsList('workspace', '/tmp');
+print(entries.length);
+```
+
+## Error handling
+
+Wrap native client calls in `on MicrosandboxException` to inspect `e.code` (`MicrosandboxErrorCode`) and `e.message`:
+
+```dart
+try {
+  context.client.exec('workspace', 'false');
+} on MicrosandboxException catch (e) {
+  print('${e.code.wireCode}: ${e.message}');
+}
 ```

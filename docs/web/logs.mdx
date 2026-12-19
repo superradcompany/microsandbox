@@ -1,0 +1,81 @@
+---
+title: Logs
+sidebarTitle: Logs
+"og:title": Browser sandbox logs - Microsandbox
+description: "Capture, read, and stream guest console logs in the browser."
+icon: "scroll"
+---
+
+Inspect guest console output directly from your web app. Browser sandboxes buffer console output in memory for the active tab session and do not persist logs across page reloads.
+
+Console log APIs are exposed in TypeScript. The Flutter Web SDK does not expose log reading or streaming yet.
+
+## Read from the SDK
+
+Call `logs()` to read buffered log entries for a running or stopped sandbox. Pass optional `tail`, `since`, and `sources` filters to narrow the returned entries.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("debug").image("alpine").create();
+
+// Read the last 50 console lines
+const recent = await sb.logs({
+  tail: 50,
+  sources: ["console"],
+});
+
+for (const entry of recent) {
+  console.log(new Date(entry.timestamp).toISOString(), entry.line);
+}
+
+// Read entries recorded since a Unix epoch timestamp in milliseconds
+const sinceMs = Date.now() - 60_000;
+const lastMinute = await sb.logs({ since: sinceMs });
+```
+
+To observe raw kernel and guest console bytes while the VM is still booting, attach an `.onConsole()` callback on the builder:
+
+```typescript
+const decoder = new TextDecoder();
+
+const booting = await Sandbox.builder("boot-debug")
+  .image("alpine")
+  .onConsole((chunk) => {
+    console.debug(decoder.decode(chunk, { stream: true }));
+  })
+  .create();
+```
+
+## Stream logs
+
+Call `logStream()` to replay matching buffered lines and continue receiving new lines as they arrive. Follow mode is enabled by default; set `follow: false` to read buffered entries through the stream interface and close immediately.
+
+```typescript
+const stream = await sb.logStream({ tail: 10, follow: true });
+
+for await (const entry of stream) {
+  console.log(`[${entry.source}] ${entry.line}`);
+  if (entry.line.includes("ready")) {
+    break; // Exiting the loop or calling stream.close() unsubscribes
+  }
+}
+```
+
+Stopping the sandbox automatically closes all active log streams. `LogStream` also supports `await using` cleanup.
+
+## Sources
+
+| Source | Meaning |
+| --- | --- |
+| Console | Kernel and guest console output recorded under `"console"` |
+
+Each log entry includes a millisecond `timestamp`, a `source` label, and the decoded `line` text.
+
+## Retention limits
+
+The browser runtime keeps an in-memory ring buffer of up to 2,000 non-empty log lines per sandbox. When the buffer fills, older lines are dropped first. Copy entries to your own storage or telemetry pipeline if you need them after the sandbox stops or the page reloads.
+
+## Reference
+
+For exact log APIs, see the [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox). See also [Metrics](/web/metrics).

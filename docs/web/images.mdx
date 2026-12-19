@@ -1,0 +1,128 @@
+---
+title: Images
+sidebarTitle: Images
+"og:title": Browser sandbox images and caching - Microsandbox
+description: "Use built-in images, self-host EROFS URLs, and tune browser caching."
+icon: "layer-group"
+---
+
+Browser sandboxes boot from read-only `aarch64` EROFS root filesystem images paired with a writable in-memory overlay. Use a built-in preset to start quickly, or serve your own `.erofs` image from your app or CDN.
+
+## Built-in images
+
+The SDK recognizes `alpine` and `debian` as built-in presets (`alpine.erofs` and `debian.erofs`). By default, the runtime streams only the blocks Linux reads over HTTP `Range` requests.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("demo").image("alpine").create();
+try {
+  console.log(await sb.fs().readToString("/etc/alpine-release"));
+} finally {
+  await sb.stop();
+}
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('demo').image('alpine').create();
+try {
+  print(await sb.fs().readToString('/etc/alpine-release'));
+} finally {
+  await sb.destroy();
+}
+```
+</CodeGroup>
+
+## Self-host an EROFS image
+
+Pass a URL or same-origin path directly to `.image()`, or configure a global image base URL for presets via `Microsandbox.configure({ imageBaseUrl })` (or `attachFlutterWebBridge({ defaultImageBaseUrl })` in Flutter Web).
+
+<CodeGroup>
+```typescript TypeScript
+import { Microsandbox, Sandbox } from "@microsandbox/wasm";
+
+// Option 1: pass a direct URL for one sandbox
+const imageUrl = new URL("/images/alpine.erofs", window.location.origin);
+const sb = await Sandbox.builder("self-hosted").image(imageUrl).create();
+
+// Option 2: override the base URL for all presets globally
+Microsandbox.configure({ imageBaseUrl: "/images/" });
+const fromBase = await Sandbox.builder("debian-box").image("debian").create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+// Pass a direct URL, or resolve presets from attachFlutterWebBridge({ defaultImageBaseUrl })
+final sb = await Sandbox.builder('self-hosted')
+    .image('https://cdn.example.com/images/alpine.erofs')
+    .create();
+```
+</CodeGroup>
+
+Serve self-hosted `aarch64` `.erofs` files with HTTP `Range` request support (`Accept-Ranges: bytes`). When hosting on a separate origin, also send CORS headers (and `Cross-Origin-Resource-Policy: cross-origin` if your app uses COOP/COEP headers).
+
+## Caching and integrity verification
+
+Use `.imageWith()` to choose how the browser fetches and caches the image with `.cache()`, and verify the SHA-256 hex digest of a range-streamed HTTP image with `.sha256()`. Caching mode and integrity verification builders are exposed in TypeScript.
+
+```typescript
+const sb = await Sandbox.builder("verified")
+  .imageWith((img) =>
+    img
+      .oci("alpine")
+      .cache("range")
+      .sha256("0123456789abcdef..."),
+  )
+  .create();
+```
+
+- **Range streaming:** pass `"range"` (the default) to stream blocks on demand over HTTP `Range` requests for the fastest first boot. Compatible with internal Web Workers.
+- **OPFS cache:** pass `"opfs"` (optionally with an `OpfsImageCache` or custom `ImageCacheStore`) to download and cache the full image in the Origin Private File System. Runs inline and throws `InvalidConfigError` if combined with `.worker(true)`.
+- **In-memory cache:** pass `"memory"` to buffer the full image in tab memory as a read-only block device. Runs inline and throws `InvalidConfigError` if combined with `.worker(true)`.
+
+## Overlay size and preloaded disks
+
+Adjust the writable tmpfs overlay size (default 64 MiB) or pass an already-fetched `.erofs` byte buffer directly inside `.imageWith()`. Both options are exposed in TypeScript.
+
+```typescript
+import { memoryRoDisk, Sandbox } from "@microsandbox/wasm";
+
+// Configure image preset and writable overlay size together
+const sized = await Sandbox.builder("build")
+  .imageWith((img) => img.oci("alpine").upperSize(128))
+  .create();
+
+// Boot from an in-memory EROFS buffer (run inline or in your own Web Worker)
+const bytes = new Uint8Array(await (await fetch("/images/alpine.erofs")).arrayBuffer());
+const preloaded = await Sandbox.builder("preloaded")
+  .worker(false)
+  .imageWith((img) => img.blockDevice(memoryRoDisk(bytes)))
+  .create();
+```
+
+## Track download and boot progress
+
+Use `.onAssetProgress()` to track `agentd` and hosted image downloads, `.onProgress()` for kernel boot stages, and `.signal()` to cancel startup with an `AbortController`. Progress callbacks and abort signals are exposed in TypeScript.
+
+```typescript
+const controller = new AbortController();
+
+const sb = await Sandbox.builder("progress-demo")
+  .image("alpine")
+  .onAssetProgress(({ asset, loaded, total, fromCache }) => {
+    console.log(asset, loaded, total ?? "unknown", fromCache ? "(cached)" : "");
+  })
+  .onProgress(({ stage }) => console.log("boot:", stage))
+  .signal(controller.signal)
+  .create();
+```
+
+## Reference
+
+- [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox)
+- [Dart Sandbox SDK](/web/sdk/dart/sandbox)
+- [Browser configuration](/web/configuration)

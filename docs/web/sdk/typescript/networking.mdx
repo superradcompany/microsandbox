@@ -34,43 +34,105 @@ const sb = await Sandbox.builder("offline")
 
 ## Connecting through a Wisp relay
 
-#### <span className="msb-recv">builder.</span><span className="msb-hn">net()</span>
+#### <span className="msb-recv">network.</span><span className="msb-hn">wisp()</span> / <span className="msb-hn">direct()</span> / <span className="msb-hn">backend()</span>
 
 ```typescript
-net(backend: NetBackend | NetSpec): SandboxBuilder
+wisp(servers: string | readonly string[], options?: WispOptions): this
+direct(): this
+backend(net: NetBackend | NetSpec): this
 ```
 
-To allow outbound guest TCP/UDP traffic from a browser tab, point `.net(...)` at a Wisp WebSocket relay server:
+Use `wisp()` inside `.network(...)` to route outbound guest TCP and UDP traffic through a Wisp WebSocket relay server (or an ordered failover list of relay URLs). Pass optional `{ headers }` for Node or custom WebSocket transports. Use `direct()` for direct host sockets in Node, or `backend()` to plug in a custom low-level `NetBackend` or `NetSpec`.
 
 ```typescript
 const sb = await Sandbox.builder("online")
   .image("alpine")
-  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/", {
+      headers: { Authorization: "Bearer my-wisp-token" },
+    }),
+  )
   .create();
 ```
 
-<Note>
-Configuring `NetworkPolicy`, TLS inspection, HTTPS secrets, pinned DNS nameservers, rate limiting, connection limits, HTTP 403 deny responses, or outbound proxies (HTTP CONNECT, SOCKS4, SOCKS5 TCP and UDP) with a Wisp relay automatically converts the inline Wisp configuration and runs the shared networking engine in WebAssembly on the main thread. In compatible browsers, the SDK automatically selects a Web Worker when options allow it; passing explicit `worker: true` requires an unwrapped `NetSpec` and cannot run the full main-thread network policy engine or callbacks.
-</Note>
+You can also set a default relay once for all sandboxes via `Microsandbox.configure({ network: (n) => n.wisp("wss://wisp.example.com/") })`. Per-sandbox `.network(...)` calls layer policies, TLS inspection, DNS, proxies, rate limits, and secrets on top of the global relay. See [Wisp](/web/networking/wisp) for failover lists and self-hosting details.
+
+### Worker mode and policy engine constraints
+
+When you configure `NetworkPolicy`, inline TLS inspection, HTTPS secrets, pinned DNS nameservers, rate limiting, connection limits, HTTP deny responses, `strict` mode, or outbound proxies alongside `.wisp(...)`, the SDK automatically wraps the relay with the WebAssembly networking engine on the main thread.
+
+| Worker mode | Behavior with Wisp and networking engine |
+|---|---|
+| Unset (default) | Auto-selects a Web Worker for plain `.wisp(...)`, and automatically runs inline when policy, TLS, proxy, DNS, rate limits, or secrets are enabled. |
+| Inline | Pass `.worker(false)` to run on the main thread or inside your own dedicated Web Worker with full networking engine support. |
+| Explicit worker | Pass `.worker(true)` only for plain `.wisp(...)`. Throws `UnsupportedError` when combined with any networking engine feature, and throws `InvalidConfigError` with a JS `NetBackend`. |
 
 ## TLS inspection and secrets
 
-Enable inline TLS inspection and secret placeholder substitution directly in the browser. Microsandbox generates an ephemeral CA per sandbox, installs it into the guest trust store at `/.msb/tls/ca.pem`, and substitutes placeholders only for allowed hosts.
+Enable inline TLS inspection and secret placeholder substitution directly in the browser. Microsandbox generates an ephemeral CA per sandbox, installs it into the guest trust store at `/.msb/tls/ca.pem`, injects placeholders into the guest environment, and substitutes real values only on allowed hosts.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">secretEnv()</span> / <span className="msb-hn">secret()</span>
+
+```typescript
+secretEnv(envVar: string, value: string, allowedHost: string): this
+secret(configure: (b: SecretBuilder) => SecretBuilder): this
+```
+
+Use `secretEnv(envVar, value, allowedHost)` for the common case: it binds `envVar` in the guest to `__MSB_SECRET_<ENV_VAR>__` and substitutes `value` only for `allowedHost`.
+
+Use `secret((s) => ...)` for fine-grained control through `SecretBuilder`:
+
+- **Credential &amp; placeholder**: `.env(varName)`, `.value(value)`, `.placeholder(customPlaceholder)`
+- **Host permissions**: `.allow(host)` (exact host or wildcard pattern containing `*`), `.allowAnyHostDangerous(true)`, and `.allowPlaceholderFor(host)` (or `.allowPassthroughFor(host)`) to send the placeholder untouched to a host without triggering a violation
+- **Substitution scope**: `.requireTlsIdentity(bool)` (default `true`), `.substituteInHeaders(bool)` (default `true`), `.substituteInHeaderFields(fields)`, `.substituteInQuery(bool)` (default `false`), `.substituteInBody(bool)` (default `false`)
+- **Violation action**: per-secret `.violationAction("block" | "block-and-log" | "block-and-terminate")` overrides the sandbox-wide default configured with `.network((n) => n.secretViolationAction(...))`
 
 ```typescript
 const sb = await Sandbox.builder("api-agent")
   .image("alpine")
-  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
-  .secret((s) =>
-    s
-      .env("OPENAI_API_KEY")
-      .value(apiKey)
-      .allow("api.openai.com"),
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .secretEnvSimple("GITHUB_TOKEN", ghToken, "api.github.com")
+      .secret((s) =>
+        s
+          .env("OPENAI_API_KEY")
+          .value(apiKey)
+          .allow("api.openai.com")
+          .violationAction("block-and-log"),
+      ),
   )
   .create();
+```
 
+#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+
+```typescript
+rotateSecret(name: string, value: string): Promise<void>
+removeSecret(name: string): Promise<void>
+setSecretAllowedHosts(name: string, hosts: readonly string[]): Promise<void>
+```
+
+Manage configured secrets on a running sandbox without restarting the guest:
+
+- `rotateSecret(name, value)` replaces the real host-side secret value for future guest connections.
+- `setSecretAllowedHosts(name, hosts)` replaces the allowed host list for `name`.
+- `removeSecret(name)` revokes `name` so future connections stop substituting it.
+
+All three methods throw `UnsupportedError` if the sandbox was started without an active network secrets engine.
+
+```typescript
 // Rotate credentials live without restarting the sandbox
 await sb.rotateSecret("OPENAI_API_KEY", nextApiKey);
+
+// Restrict or expand allowed hosts dynamically
+await sb.setSecretAllowedHosts("OPENAI_API_KEY", [
+  "api.openai.com",
+  "eu.api.openai.com",
+]);
+
+// Revoke a secret when the task finishes
+await sb.removeSecret("GITHUB_TOKEN");
 ```
 
 ## Outbound proxies
@@ -80,8 +142,11 @@ Route guest TCP and UDP traffic through an HTTP CONNECT, SOCKS4, or SOCKS5 proxy
 ```typescript
 const sb = await Sandbox.builder("proxied")
   .image("alpine")
-  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
-  .proxy((p) => p.socks5("127.0.0.1:1080"))
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .proxy((p) => p.socks5("127.0.0.1:1080")),
+  )
   .create();
 ```
 
@@ -92,9 +157,9 @@ Pin explicit UDP DNS resolvers (with automatic DNS rebinding protection), cap co
 ```typescript
 const sb = await Sandbox.builder("bounded")
   .image("alpine")
-  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
   .network((n) =>
     n
+      .wisp("wss://wisp.example.com/")
       .dns((d) => d.nameservers(["1.1.1.1:53"]).rebindProtection(true))
       .maxTcpConnections(64)
       .rateLimiter((r) => r.egress((b) => b.bandwidth(1024 * 1024, 1000))),

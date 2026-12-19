@@ -1,44 +1,142 @@
 ---
-title: Work with files in a browser sandbox
-sidebarTitle: Files
-description: Read and write files from JavaScript and choose where the browser loads Alpine.
+title: Filesystem
+sidebarTitle: Filesystem
+"og:title": Browser sandbox filesystem API - Microsandbox
+description: "Read, write, list, manage, and stream files inside a browser sandbox."
+icon: "folder-open"
 ---
 
-Start with the [browser SDK](/web/quickstart). The paths you pass to `sb.fs()` are inside Linux. A path like `/tmp/note.txt` belongs to the sandbox, even when the VM runs in your own tab.
+Start with the [browser quickstart](/web/quickstart). The filesystem API runs over the direct host-to-guest agent channel, so all paths belong to the Linux guest filesystem and work even when networking is disabled.
 
-## Write and read a file
+<span id="choose-an-image" />
 
-```typescript
+By default, guest writes live in an in-memory tmpfs upper layer until the sandbox stops. To share directories across sandboxes, see [Volumes](/web/volumes); to preserve VM state across page reloads, see [Snapshots](/web/snapshots); to choose or self-host the root filesystem image, see [Images](/web/images).
+
+## Read and write files
+
+Write creates a file if missing and overwrites it if present. Use byte arrays for binary payloads such as images or archives, and string helpers for UTF-8 text.
+
+<CodeGroup>
+```typescript TypeScript
 import { Sandbox } from "@microsandbox/wasm";
 
 const sb = await Sandbox.builder("notes").image("alpine").create();
-
 try {
-  await sb.fs().write("/tmp/note.txt", "hello from the page");
-  const text = await sb.fs().readToString("/tmp/note.txt");
-  console.log(text);
+  const fs = sb.fs();
+  await fs.write("/tmp/note.txt", "hello from the page");
+  await fs.write("/tmp/raw.bin", new Uint8Array([0x4d, 0x53, 0x42]));
+
+  const text = await fs.readToString("/tmp/note.txt");
+  const bytes = await fs.read("/tmp/raw.bin");
+  console.log(text, bytes.length);
 } finally {
   await sb.stop();
 }
 ```
 
-The browser console should print `hello from the page`. The VM stores changes in memory by default. Read the files you want to keep before calling `stop()`, or [suspend the session](/web/snapshots).
+```dart Dart
+import 'dart:typed_data';
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
-## Choose an image
+final sb = await Sandbox.builder('notes').image('alpine').create();
+try {
+  final fs = sb.fs();
+  await fs.writeString('/tmp/note.txt', 'hello from Flutter');
+  await fs.write('/tmp/raw.bin', Uint8List.fromList([0x4d, 0x53, 0x42]));
 
-The browser SDK recognizes `alpine` and `debian` as names for prepared filesystem images. It fetches the parts it needs over HTTP. If you host the image yourself, pass its URL.
+  final text = await fs.readToString('/tmp/note.txt');
+  final bytes = await fs.read('/tmp/raw.bin');
+  print('$text (${bytes.length} bytes)');
+} finally {
+  await sb.destroy();
+}
+```
+</CodeGroup>
+
+## List and inspect
+
+Check whether a path exists, inspect file metadata such as kind, size, and mode, or list directory entries.
+
+<CodeGroup>
+```typescript TypeScript
+const fs = sb.fs();
+
+if (await fs.exists("/tmp/note.txt")) {
+  const meta = await fs.stat("/tmp/note.txt");
+  console.log(meta.kind, meta.size, meta.mode, meta.readonly);
+}
+
+const entries = await fs.list("/tmp");
+for (const entry of entries) {
+  console.log(entry.path, entry.kind, entry.size);
+}
+```
+
+```dart Dart
+final fs = sb.fs();
+
+if (await fs.exists('/tmp/note.txt')) {
+  final meta = await fs.stat('/tmp/note.txt');
+  print('${meta.kind}: ${meta.size} bytes (mode ${meta.mode})');
+}
+
+final entries = await fs.list('/tmp');
+for (final entry in entries) {
+  print('${entry.name} (${entry.kind}, ${entry.size} bytes)');
+}
+```
+</CodeGroup>
+
+## Create, move, and delete
+
+Create directories, copy or rename files inside the guest, and remove files or directories without spawning a shell.
+
+<CodeGroup>
+```typescript TypeScript
+const fs = sb.fs();
+
+await fs.mkdir("/tmp/work");
+await fs.write("/tmp/work/a.txt", "draft");
+await fs.copy("/tmp/work/a.txt", "/tmp/work/b.txt");
+await fs.rename("/tmp/work/b.txt", "/tmp/work/final.txt");
+await fs.remove("/tmp/work/a.txt");
+await fs.removeDir("/tmp/work");
+```
+
+```dart Dart
+final fs = sb.fs();
+
+await fs.mkdir('/tmp/work');
+await fs.writeString('/tmp/work/a.txt', 'draft');
+await fs.copy('/tmp/work/a.txt', '/tmp/work/b.txt');
+await fs.rename('/tmp/work/b.txt', '/tmp/work/final.txt');
+await fs.remove('/tmp/work/a.txt');
+await fs.removeDir('/tmp/work');
+```
+</CodeGroup>
+
+## Stream large files
+
+For files too large to buffer in memory, stream reads and writes in chunks. Always close write streams to flush and finalize the file. File streaming is exposed in TypeScript.
 
 ```typescript
-import { Sandbox } from "@microsandbox/wasm";
+const fs = sb.fs();
 
-const image = new URL("/images/alpine.erofs", window.location.origin);
-const sb = await Sandbox.builder("local-image").image(image).create();
-
+const sink = await fs.writeStream("/tmp/large.bin");
 try {
-  console.log(await sb.fs().readToString("/etc/alpine-release"));
+  await sink.write(new TextEncoder().encode("chunk-1\n"));
+  await sink.write(new TextEncoder().encode("chunk-2\n"));
 } finally {
-  await sb.stop();
+  await sink.close();
+}
+
+const stream = await fs.readStream("/tmp/large.bin");
+const decoder = new TextDecoder();
+for await (const chunk of stream) {
+  console.log(decoder.decode(chunk, { stream: true }));
 }
 ```
 
-Serve the arm64 image at that path with HTTP range support.
+## Reference
+
+For exact filesystem APIs, see the [TypeScript Filesystem SDK](/web/sdk/typescript/filesystem) and [Dart Filesystem SDK](/web/sdk/dart/filesystem).

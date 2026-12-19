@@ -1,7 +1,9 @@
 ---
 title: Background jobs
 sidebarTitle: Background jobs
-description: Run detached commands that survive disconnects, stream logs, reattach, and control lifecycle
+"og:title": Desktop Wasm background jobs - Microsandbox
+description: "Run detached commands, stream logs, reattach, and control lifecycle."
+icon: "list-check"
 ---
 
 Use a background job for a command that should keep running after you disconnect. The local sandbox must already be running. Starting a job returns an ID you can use to inspect progress, stream logs, send signals, or reconnect later.
@@ -94,16 +96,27 @@ msb wait worker --job "$job"
 
 ## Manage jobs
 
-| Command | Purpose |
-| --- | --- |
-| `msb jobs <sandbox>` | List active jobs; `--all` includes retained history |
-| `msb logs <sandbox> --job ID` | Read output; add `--follow` to stream it |
-| `msb inspect <sandbox> --job ID` | Show command, state, input mode, and exit result |
-| `msb attach <sandbox> --job ID` | Reconnect; `Ctrl-]` detaches without stopping the job |
-| `msb wait <sandbox> --job ID` | Wait for exit; `--timeout 30s` limits the wait, not the job |
-| `msb signal <sandbox> --job ID --signal TERM` | Send a Linux signal to the process group |
-| `msb kill <sandbox> --job ID` | Request `SIGKILL`; use `wait` to confirm exit |
-| `msb eof <sandbox> --job ID` | Close pipe input permanently; use `Ctrl-D` for a terminal |
+Use `--job <ID>` with the standard sandbox commands to inspect, stream, attach, wait on, or stop a detached job:
+
+```bash
+# List active jobs (add --all for retained history)
+msb jobs worker --all
+
+# Read or follow output, and inspect command state and exit status
+msb logs worker --job "$job" --follow
+msb inspect worker --job "$job"
+
+# Reconnect to a running job (Ctrl-] detaches without stopping it)
+msb attach worker --job "$job"
+
+# Wait for exit (optional --timeout limits the wait, not the job)
+msb wait worker --job "$job" --timeout 30s
+
+# Signal, force-kill, or close pipe stdin permanently
+msb signal worker --job "$job" --signal TERM
+msb kill worker --job "$job"
+msb eof worker --job "$job"
+```
 
 Job IDs belong to one sandbox and are separate from process IDs. Without `--job`, `logs`, `inspect`, and `wait` refer to the sandbox itself. All commands also support the `msb sandbox ...` form.
 

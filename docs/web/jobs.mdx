@@ -1,0 +1,96 @@
+---
+title: Background jobs
+sidebarTitle: Background jobs
+"og:title": Browser sandbox background jobs - Microsandbox
+description: "Run detached commands in the browser, read logs, and signal or kill jobs."
+icon: "list-check"
+---
+
+Start a detached background job when a command should keep running inside the guest while your app performs other work. Jobs are tracked in memory for the running sandbox: stopping the sandbox stops its active jobs, and restarting does not rerun them.
+
+## Start a background job
+
+Call `execDetached()` for a command and arguments, or `execDetachedWith()` in TypeScript to set options such as working directory, environment variables, stdin mode, or timeouts.
+
+<CodeGroup>
+```typescript TypeScript
+const job = await sb.execDetachedWith("sh", (e) =>
+  e
+    .args(["-c", "echo started; sleep 2; echo done"])
+    .cwd("/tmp")
+    .env("STAGE", "build"),
+);
+console.log(job.id);
+```
+
+```dart Dart
+final job = await sb.execDetached('sh', ['-c', 'echo started; sleep 2; echo done']);
+print(job.id);
+```
+</CodeGroup>
+
+## List and look up jobs
+
+List active jobs with `listJobs()`, include finished jobs with `listJobsWith()`, or look up a job by ID with `getJob()` (available in TypeScript):
+
+```typescript
+const active = await sb.listJobs();
+console.log("Active jobs:", active.items.map((j) => j.id));
+
+const history = await sb.listJobsWith((b) => b.all().limit(20));
+const handle = await sb.getJob(job.id);
+```
+
+## Inspect, read logs, and wait
+
+Check live job metadata with `inspect()`, wait for completion with `wait()`, read buffered output with `logs()`, and close a detached job's stdin pipe with `eof()`.
+
+<CodeGroup>
+```typescript TypeScript
+// Close the job's stdin pipe when it reads input until EOF
+await job.eof();
+
+const info = await job.inspect();
+console.log(info.id, info.state, info.pid, info.command);
+
+const exit = await job.wait();
+const entries = await job.logs({ sources: ["stdout"], tail: 20 });
+const decoder = new TextDecoder();
+console.log(exit.code, exit.success, entries.map((e) => decoder.decode(e.data)).join(""));
+```
+
+```dart Dart
+final info = await job.inspect();
+print('${info.id}: ${info.state} (exitCode: ${info.exitCode})');
+
+final exitCode = await job.wait();
+print('exit: $exitCode');
+```
+</CodeGroup>
+
+- **Status metadata:** `inspect()` returns `JobInfo` with `id`, `state`, and `exitCode`. In TypeScript, `JobInfo` also includes `command`, `pid`, `tty`, `stdinClosed`, timestamps, `timedOut`, and `error`.
+- **Completion status:** `wait()` resolves with `{ code, success, timedOut }` in TypeScript and the `int` exit code in Dart.
+- **Buffered logs and stdin EOF:** in TypeScript, `logs()` accepts `{ tail, since, until, sources, fromCursor }` where `sources` filters `"stdout"`, `"stderr"`, `"output"`, or `"stdin_error"`, and `eof()` closes the job's stdin stream. Both are TypeScript-only.
+
+## Stop a running job
+
+Send a POSIX signal with `signal()` or terminate immediately with `kill()`.
+
+<CodeGroup>
+```typescript TypeScript
+await job.signal(15); // SIGTERM
+await job.kill();     // SIGKILL
+const exit = await job.wait();
+```
+
+```dart Dart
+await job.signal(15); // SIGTERM
+await job.kill();     // SIGKILL
+final exitCode = await job.wait();
+```
+</CodeGroup>
+
+## Reference
+
+- [TypeScript Execution SDK](/web/sdk/typescript/execution)
+- [Dart Execution SDK](/web/sdk/dart/execution)

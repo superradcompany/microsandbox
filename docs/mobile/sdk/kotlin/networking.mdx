@@ -20,23 +20,113 @@ val sb = Sandbox.builder("offline")
 
 ## Custom network policies
 
-#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">publicOnly()</span> / <span className="msb-hn">allowAll()</span> / <span className="msb-hn">none()</span>
 
 ```kotlin
 fun builder(): NetworkPolicyBuilder
+fun build(configure: NetworkPolicyBuilder.() -> Unit): NetworkPolicy
+fun publicOnly(): NetworkPolicy
+fun allowAll(): NetworkPolicy
+fun none(): NetworkPolicy
 ```
 
-Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp()`, `udp()`), and port range, then attach via `.network { policy(...) }`:
+Define allow and deny rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp()`, `udp()`, `icmpv4()`, `icmpv6()`), and port or port range. Attach a policy via `.network { policy { ... } }`, `.network { policy(NetworkPolicy.publicOnly()) }`, `.network { policy(policyBuilder) }`, or `.network { policyJson(json) }`.
 
 ```kotlin
-val policy = NetworkPolicy.builder()
-    .defaultDeny()
-    .egress { tcp().port(443).allowDomain("api.example.com") }
-    .egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
-    .build()
-
 val sb = Sandbox.builder("restricted")
     .image("alpine")
-    .network { policy(NetworkPolicy(policy)) }
+    .network {
+        policy {
+            defaultDeny()
+            egress { tcp().port(443).allowDomain("api.example.com") }
+            egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+        }
+    }
     .create()
 ```
+
+## DNS, TLS, HTTP, proxy, and rate limiting
+
+Use `.network { ... }` (`NetworkBuilder`) to configure advanced networking controls on the native engine:
+
+| Builder method | Options |
+| --- | --- |
+| `dns { ... }` (`DnsBuilder`) | `rebindProtection(Boolean)`, `nameservers(...)`, `queryTimeoutMs(Long)` |
+| `tls { ... }` (`TlsBuilder`) | `bypass(pattern)`, `verifyUpstream(Boolean)`, `verifyUpstreamFor(pattern, Boolean)`, `interceptedPorts(List<Int>)`, `blockQuic(Boolean)`, `upstreamCaCert(path)`, `upstreamCaCertFor(pattern, path)`, `interceptCaCert(path)`, `interceptCaKey(path)` |
+| `http { ... }` (`HttpBuilder`) | `denyResponse(Boolean)`, `denyResponseFormat(DenyResponseFormat)` (`TEXT` or `JSON`), `networkDenyMessage(String)` / `denyMessage(String)`, `secretDenyMessage(String)` |
+| `proxy { ... }` (`OutboundProxyBuilder`) | `httpConnect(address)`, `socks4(address)` (`userId(...)`), `socks5(address)` (`credentials(username, ProxyPasswordEnv.env("..."))`) |
+| `rateLimiter { ... }` (`NetworkRateLimiterBuilder`) | `egress { ... }` and `ingress { ... }` with `bandwidth(sizeBytes, refillTimeMs)`, `bandwidthBurst(sizeBytes)`, `ops(count, refillTimeMs)`, `opsBurst(count)` |
+| `strict(Boolean)` / `trustHostCAs(Boolean)` | Enforce strict policy checks or trust host root CAs for upstream TLS verification. |
+
+<Accordion title="Example">
+
+```kotlin
+val sb = Sandbox.builder("controlled")
+    .image("alpine")
+    .network {
+        policy(NetworkPolicy.publicOnly())
+        strict(true)
+        trustHostCAs(true)
+        dns {
+            rebindProtection(true)
+            queryTimeoutMs(3_000L)
+        }
+        tls {
+            interceptedPorts(listOf(443, 8443))
+            blockQuic(true)
+        }
+        http {
+            denyResponse(true)
+            denyResponseFormat(DenyResponseFormat.JSON)
+            networkDenyMessage("Blocked by network policy")
+            secretDenyMessage("Blocked by secret policy")
+        }
+        proxy {
+            httpConnect("127.0.0.1:8080")
+                .credentials("app", ProxyPasswordEnv.env("PROXY_PASS"))
+        }
+        rateLimiter {
+            egress {
+                bandwidth(1_048_576L, 1_000L)
+                bandwidthBurst(2_097_152L)
+            }
+        }
+    }
+    .create()
+```
+
+</Accordion>
+
+## Creation-time secrets
+
+Bind credentials when creating a sandbox with `secretEnv(...)` or `secret { ... }` (`SecretBuilder`) on `SandboxBuilder` or `NetworkBuilder`.
+
+```kotlin
+fun secretEnv(envVar: String, value: String, allowedHost: String): NetworkBuilder
+fun secretEnv(envVar: String, value: String, placeholder: String, allowedHost: String): NetworkBuilder
+fun secret(configure: SecretBuilder.() -> Unit): NetworkBuilder
+fun secretViolationAction(action: ViolationAction): NetworkBuilder
+```
+
+`SecretBuilder` supports `env(varName)`, `value(value)`, `placeholder(placeholder)`, `allow(host)` (exact host or wildcard pattern), `allowPlaceholderFor(host)`, `requireTlsIdentity(Boolean)`, `substituteInHeaders(Boolean)`, `substituteInHeaderFields(List<String>)`, `substituteInQuery(Boolean)`, `substituteInBody(Boolean)`, and `violationAction(ViolationAction)` (`BLOCK`, `BLOCK_AND_LOG`, `BLOCK_AND_TERMINATE`).
+
+<Accordion title="Example">
+
+```kotlin
+val sb = Sandbox.builder("api-client")
+    .image("alpine")
+    .secret {
+        env("API_TOKEN")
+        value(token)
+        allow("api.example.com")
+        substituteInHeaders(true)
+        violationAction(ViolationAction.BLOCK_AND_LOG)
+    }
+    .create()
+```
+
+</Accordion>
+
+<Note>
+In the Kotlin SDK, secrets are configured at sandbox creation time. Runtime secret mutation methods (`rotateSecret`, `removeSecret`, `setSecretAllowedHosts`) are not exposed on Kotlin `Sandbox` handles.
+</Note>

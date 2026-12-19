@@ -27,7 +27,7 @@ final out = await sb.execWith(
       .args(['-c', 'echo \$GREETING'])
       .cwd('/tmp')
       .env('GREETING', 'hello')
-      .timeoutMs(5000),
+      .timeoutMilliseconds(5000),
 );
 print(out.stdout());
 ```

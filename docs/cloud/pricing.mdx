@@ -1,56 +1,58 @@
 ---
 title: Pricing
-description: Compare Shared and Performance rates and understand compute and storage charges
-icon: microchip
+"og:title": Microsandbox Cloud pricing - Microsandbox
+description: Plans, included credits, and compute and storage rates on Cloud.
+icon: "credit-card"
 ---
 
-Running microsandbox locally has no managed cloud usage charges. On our managed cloud, you pay for sandbox CPU, memory, and storage.
+Local microsandbox has no usage charges. On Cloud, you pay only for sandbox CPU, memory, and storage above your plan's monthly credit.
+
+<span id="monthly-plans-and-credit" />
+
+## Plans
+
+| Plan | Price | Included credit | Sandboxes & compute |
+| --- | --- | --- | --- |
+| **Free** | \$0/month | Free tier | Temporary sandboxes (up to 1 hour), Shared compute |
+| **Builder** | \$20/month | \$20/month | Persistent sandboxes, Shared and Performance compute |
+| **Teams** | \$200/month | \$200/month | Persistent sandboxes, team access, Shared and Performance compute |
+
+Monthly credit applies across compute, root disks, volumes, and snapshots, and does not roll over. Usage above included credit is billed separately. See the [pricing calculator](https://microsandbox.dev/pricing) for full plan details.
 
 <span id="standard-or-shared" />
 
-## Shared or Performance
+## Usage rates
 
-| Type | Best for | CPU performance |
-|---|---|---|
-| Shared | Development environments, agents waiting on APIs, and occasional commands | CPU capacity shared with other sandboxes; performance can vary |
-| Performance | Builds, tests, and other sustained CPU work | Dedicated CPU capacity |
-
-Memory stays fully reserved on both types. Shared costs less for CPU and memory; root disk rates are the same.
-
-<Note>
-Performance requires a paid plan. Shared is the default for new sandboxes on plans that include Shared compute; plans without Shared compute default to Performance.
-</Note>
-
-## Resource rates
+Shared compute is built for agents waiting on APIs, dev environments, and occasional commands; Performance provides dedicated CPU capacity for builds and sustained workloads. Memory is fully reserved on both.
 
 | Resource | Shared | Performance |
-|---|---|---|
-| CPU, per vCPU-hour | \$0.007 | \$0.048 |
-| Memory, per GiB-hour | \$0.000375 | \$0.003 |
-| Root disk, per GiB-hour | \$0.0000625 | \$0.0000625 |
+| --- | --- | --- |
+| CPU (per vCPU-hour) | \$0.007 | \$0.048 |
+| Memory (per GiB-hour) | \$0.000375 | \$0.003 |
+| Root disk (per GiB-hour) | \$0.0000625 | \$0.0000625 |
+| Persistent volumes | \$0.15/GiB-month | \$0.15/GiB-month |
+| Snapshots | \$0.08/GiB-month | \$0.08/GiB-month |
 
-Persistent volumes cost **\$0.15/GiB-month** and snapshots cost **\$0.08/GiB-month**, separately from the sandbox's root disk. Prices are in USD, before taxes and usage credits.
-
-See the [pricing page and calculator](https://microsandbox.dev/pricing) for plan details and estimates. Your dashboard shows the rates assigned to your account.
+Prices are in USD before credits and taxes. Performance requires a paid plan; on paid plans you can mix Shared and Performance without changing your subscription.
 
 <span id="example-one-running-sandbox" />
 
-## Example cost
+<Accordion title="Example: 1 hour on 4 vCPU, 8 GiB RAM, 64 GiB root disk">
 
-For **4 vCPU, 8 GiB RAM, and 64 GiB root disk**:
-
-| Resource | Shared per hour | Performance per hour |
-|---|---|---|
-| CPU | \$0.028 | \$0.192 |
-| Memory | \$0.003 | \$0.024 |
-| Root disk | \$0.004 | \$0.004 |
+| Resource | Shared / hr | Performance / hr |
+| --- | --- | --- |
+| CPU (4 vCPU) | \$0.028 | \$0.192 |
+| Memory (8 GiB) | \$0.003 | \$0.024 |
+| Root disk (64 GiB) | \$0.004 | \$0.004 |
 | **Total** | **\$0.035** | **\$0.22** |
 
-This covers one hour of running time, before credits and taxes. Volumes, snapshots, and any time the root disk is kept after stopping are additional.
+Volumes, snapshots, and retained root disks after stopping are billed separately.
+
+</Accordion>
 
 ## Choose a compute type
 
-Set the type on your remote context. It applies to new sandboxes and snapshot restores through that context. Existing sandboxes keep their type. If you omit the option, our managed cloud uses your plan's default.
+Set `computeType` on your `RemoteContext`. New sandboxes and snapshot restores created through that context inherit it; omitting it uses your plan default.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -87,24 +89,10 @@ remote = Microsandbox::RemoteContext.new(compute_type: "performance")
 ```
 </CodeGroup>
 
-Set Shared explicitly if you do not want to depend on the server default.
-
-<span id="monthly-plans-and-credit" />
-
-## Plans and credit
-
-Builder costs **\$20/month**, including **\$20 of usage credit**. Teams costs **\$200/month**, including **\$200 of usage credit**. Credit applies across compute, root disks, volumes, and snapshots. Usage above the included credit is billed separately; unused monthly credit does not roll over.
-
-On paid plans, Shared and Performance are compute choices within your plan. You can use both without changing your subscription.
-
 <span id="what-happens-when-you-stop-a-sandbox" />
 
-## Stopped sandboxes
+## Stopped sandboxes and billing
 
-CPU and memory charges stop when the sandbox stops. A retained root disk keeps billing until it is deleted. Volumes and snapshots also keep billing while you store them, even when no sandbox is running.
-
-Stop sandboxes when you do not need compute. Remove sandboxes, volumes, and snapshots when you no longer need their data. See [destroy or remove](/cloud/sandboxes/lifecycle#destroy-or-remove) for what sandbox cleanup deletes and what it preserves.
-
-## Track your spending
-
-Use the [dashboard](https://dashboard.microsandbox.dev/billing) to view usage and billing. Estimates help you plan; invoices show the final charges.
+- **Stopped sandboxes:** CPU and memory billing stops immediately when a sandbox stops; a retained persistent root disk continues billing until removed.
+- **Persistent storage:** Volumes and snapshots bill while stored, even when no sandbox is running. See [destroy or remove](/cloud/sandboxes/lifecycle#destroy-or-remove) for cleanup details.
+- **Track spending:** View live usage estimates and final invoices in the [billing dashboard](https://dashboard.microsandbox.dev/billing).

@@ -12,31 +12,84 @@ public func suspend(snapshotId: String? = nil) async throws -> SuspendResult
 public func resume(snapshotId: String) async throws -> Sandbox
 ```
 
-Persist guest memory to your app's configured `snapshotDirectory` and release RAM when moving to the background, then resume later without cold-booting.
+Persist guest memory to your app's configured `snapshotDirectory` and release RAM when moving to the background, then resume later without cold-booting. `suspend(snapshotId:)` returns `SuspendResult` (`snapshotId`, `bytes`).
 
 <Accordion title="Example">
 
 ```swift
-try await sb.suspend(snapshotId: "primary")
+let saved = try await sb.suspend(snapshotId: "primary")
+print("Saved \(saved.snapshotId) (\(saved.bytes) bytes)")
 
 let resumed = try await Sandbox.builder("workspace")
     .image("alpine")
     .memory(256.mib)
-    .resume(snapshotId: "primary")
+    .resume(snapshotId: saved.snapshotId)
 ```
 
 </Accordion>
 
-## Live snapshots and forking
+## Live snapshots
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-hn">snapshotWith()</span>
 
 ```swift
 public func snapshot(_ group: String) async throws -> SnapshotCreateResult
-public static func restoreFrom(_ snapshot: Snapshot) -> RestoreBuilder
+public func snapshotWith(_ group: String, options: SnapshotCaptureOptions) async throws -> SnapshotCreateResult
+public func snapshotWith(_ group: String, _ configure: @Sendable () -> SnapshotCaptureOptions) async throws -> SnapshotCreateResult
+```
+
+Capture a live checkpoint while the parent sandbox keeps running. Pass `SnapshotCaptureOptions` to customize capture:
+
+| Property | Type | Purpose |
+| --- | --- | --- |
+| `name` | `String?` | Explicit snapshot name within the group. |
+| `full` | `Bool?` | Capture full memory and disk state when `true`. |
+| `recordIntegrity` | `Bool?` | Record integrity metadata with the checkpoint. |
+| `guestFlush` | `SnapshotGuestFlush?` | Guest filesystem flush mode: `.auto`, `.required`, or `.skip`. |
+| `labels` | `[String: String]?` | Key-value metadata labels stored on the snapshot. |
+
+<Accordion title="Example">
+
+```swift
+let result = try await sb.snapshotWith(
+    "baseline",
+    options: SnapshotCaptureOptions(
+        name: "after-deps",
+        full: true,
+        recordIntegrity: true,
+        guestFlush: .auto,
+        labels: ["stage": "ready"]
+    )
+)
+print("Captured \(result.group)/\(result.name) (\(result.sizeBytes) bytes)")
+```
+
+</Accordion>
+
+## Restore and fork
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```swift
+public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
+public static func restoreFrom(_ snapshot: Snapshot, engine: any SandboxEngine) -> RestoreBuilder
 public func fork(_ newName: String) async throws -> Sandbox
 ```
 
-Capture a live checkpoint while the parent keeps running, restore with overrides (`.name(_:)`, `.hostname(_:)`, `.workdir(_:)`, `.env(_:_:)`, `.disableNetwork()`, `.networkPolicy(_:)`), or fork in one step.
+Boot a new sandbox from a `Snapshot` with `Sandbox.restoreFrom(_:)` (which throws when using the optional-engine overload), customize settings on `RestoreBuilder` (`.name(_:)`, `.hostname(_:)`, `.workdir(_:)`, `.shell(_:)`, `.entrypoint(_:)`, `.cmd(_:)`, `.env(_:_:)`, `.envs(_:)`, `.label(_:_:)`, `.labels(_:)`, `.cpus(_:)`, `.memory(_:)`, `.maxCpus(_:)`, `.maxMemory(_:)`, `.disableNetwork()`, `.networkPolicy(_:)`, `.proxy(_:)`, `.security(_:)`, `.maxDurationSeconds(_:)`, `.idleTimeoutSeconds(_:)`, `.diskOnly()`), and call `.restore()`. Use `sb.fork(_:)` to clone a running sandbox in one step.
 
-Manage checkpoints with `Snapshot.list()`, `Snapshot.get(_:)`, and `Snapshot.remove(_:)`.
+<Accordion title="Example">
+
+```swift
+let restored = try await Sandbox.restoreFrom(result.snapshot)
+    .name("workspace-branch")
+    .env("MODE", "test")
+    .disableNetwork()
+    .restore()
+
+let forked = try await sb.fork("workspace-copy")
+```
+
+</Accordion>
+
+Manage checkpoints with `Snapshot.list()`, `Snapshot.get(_:)`, `Snapshot.remove(_:)`, and `snapshot.destroy()`.

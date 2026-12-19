@@ -1,0 +1,174 @@
+---
+title: Volumes
+sidebarTitle: Volumes
+"og:title": Browser sandbox volumes and OPFS shares - Microsandbox
+description: "Mount named volumes, OPFS folders, single files, and custom host shares."
+icon: "hard-drive"
+---
+
+Volumes mount host shares, managed named volumes, or in-memory scratch filesystems into a browser sandbox. Use them to seed files from your app, share data across sandboxes in the same tab, persist files in browser storage, or expose read-only assets.
+
+## Bind mounts
+
+Browser tabs do not expose arbitrary host filesystem paths directly, so `.volume(guestPath, (m) => m.bind(hostPath))` resolves each host path through a `hostShareResolver` callback configured on the builder or globally via `Microsandbox.configure({ hostShareResolver })`.
+
+<CodeGroup>
+```typescript TypeScript
+import { MemoryShare, Sandbox } from "@microsandbox/wasm";
+
+const shares = new Map([
+  ["/datasets/sample", new MemoryShare({ "data.csv": "a,b\n1,2\n" })],
+]);
+
+const sb = await Sandbox.builder("runner")
+  .image("alpine")
+  .hostShareResolver((hostPath, readonly) => {
+    const share = shares.get(hostPath);
+    if (!share) throw new Error(`Unknown share: ${hostPath}`);
+    return share;
+  })
+  .volume("/data", (m) => m.bind("/datasets/sample").readonly())
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+// Requires a hostShareResolver configured in the browser host via
+// Microsandbox.configure({ hostShareResolver: ... }).
+final sb = await Sandbox.builder('runner')
+    .image('alpine')
+    .volume('/data', (m) => m.bind('/datasets/sample').readonly())
+    .create();
+```
+</CodeGroup>
+
+Calling `.bind(hostPath)` without a configured `hostShareResolver` throws `UnsupportedError` (in Dart, `MicrosandboxException` with `MicrosandboxErrorCode.unsupported`).
+
+## Named volumes
+
+Create a named volume with `Volume.builder()` and mount it into one or more sandboxes with `.volume(guestPath, (m) => m.named(name))`. In TypeScript, you can also attach sandbox-scoped storage with `.owned()` when data belongs only to a single sandbox.
+
+<CodeGroup>
+```typescript TypeScript
+import { MiB, Sandbox, Volume } from "@microsandbox/wasm";
+
+const vol = await Volume.builder("workspace")
+  .quota(MiB(128))
+  .create();
+await vol.fs().write("hello.txt", "shared from host\n");
+
+const sb = await Sandbox.builder("app")
+  .image("alpine")
+  .volume("/workspace", (m) => m.named("workspace"))
+  .volume("/private", (m) => m.owned())
+  .create();
+
+console.log(await sb.fs().readToString("/workspace/hello.txt"));
+
+// Manage named volumes in the current session
+const all = await Volume.list();
+const lookup = await Volume.get("workspace");
+await sb.destroy();
+await Volume.remove(lookup.name);
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final vol = await Volume.builder('workspace')
+    .quota(128.mib)
+    .create();
+
+final sb = await Sandbox.builder('app')
+    .image('alpine')
+    .volume('/workspace', (m) => m.named('workspace'))
+    .create();
+
+final engine = Microsandbox.requireDefaultEngine();
+final volumes = await Volume.list(engine);
+print('Volumes: ${volumes.map((v) => v.name).toList()}');
+
+await sb.destroy();
+await vol.destroy();
+```
+</CodeGroup>
+
+In TypeScript, mounting a named volume without creating it first ensures it exists automatically (default `"ensure-exists"` mode). Use `.namedWith(name, "existing")` to require an already-created volume.
+
+## Browser shares
+
+In TypeScript, attach in-memory trees, Origin Private File System (OPFS) directories, single files, or custom `ShareBackend` implementations directly through `.volume()`. Browser share helpers on `MountBuilder` are exposed in TypeScript.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+// Persist a directory across page reloads using the Origin Private File System
+const opfsRoot = await navigator.storage.getDirectory();
+const dirHandle = await opfsRoot.getDirectoryHandle("project-data", { create: true });
+
+const sb = await Sandbox.builder("app")
+  .image("alpine")
+  .volume("/workspace", (v) =>
+    v.memory({
+      "README.md": "# Workspace\n",
+    }),
+  )
+  .volume("/data", (v) => v.opfs(dirHandle))
+  .volume("/etc/app.toml", (v) => v.file('mode = "web"\n').readonly())
+  .volume("/shared", (v) => v.share(customShare))
+  .create();
+```
+
+## Tmpfs
+
+An in-memory filesystem that disappears when the sandbox stops. Useful for scratch space, build artifacts, or temporary files that do not need to outlive the sandbox.
+
+<CodeGroup>
+```typescript TypeScript
+import { MiB, Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("scratch-demo")
+  .image("alpine")
+  .volume("/scratch", (m) => m.tmpfs().size(MiB(64)))
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('scratch-demo')
+    .image('alpine')
+    .volume('/scratch', (m) => m.tmpfs().size(64.mib))
+    .create();
+```
+</CodeGroup>
+
+## Mount options
+
+Chain `.readonly()` on a mount builder to block guest writes to a mounted directory or volume:
+
+<CodeGroup>
+```typescript TypeScript
+const sb = await Sandbox.builder("readonly-demo")
+  .image("alpine")
+  .volume("/shared", (m) => m.named("workspace").readonly())
+  .create();
+```
+
+```dart Dart
+final sb = await Sandbox.builder('readonly-demo')
+    .image('alpine')
+    .volume('/shared', (m) => m.named('workspace').readonly())
+    .create();
+```
+</CodeGroup>
+
+Default named volumes created with `Volume.builder()` are backed by an in-memory `MemoryShare`. Their contents survive across sandboxes inside the same tab until removed, and are cleared when the tab reloads or closes. To keep files across page reloads:
+
+- **OPFS share backend:** attach an OPFS directory or custom persistent `ShareBackend` via `.volume(guestPath, (v) => v.opfs(dirHandle))`, `Volume.builder(name).shareBackend(share)`, or `hostShareResolver`.
+- **Browser snapshots:** save and restore the full running VM with OPFS or IndexedDB [Snapshots](/web/snapshots).
+
+## Reference
+
+For exact volume APIs, see the [TypeScript Volumes SDK](/web/sdk/typescript/volumes) and [Dart Volumes SDK](/web/sdk/dart/volumes).

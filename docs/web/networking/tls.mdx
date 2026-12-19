@@ -1,0 +1,128 @@
+---
+title: TLS
+sidebarTitle: TLS
+"og:title": Browser sandbox TLS inspection - Microsandbox
+description: "Inspect HTTPS traffic and manage TLS rules over a Wisp relay."
+icon: "lock"
+---
+
+Inline TLS inspection lets the WebAssembly networking engine inspect HTTPS traffic over your Wisp relay. This enables SNI-based policy checks and secure secret substitution directly inside a browser tab.
+
+## How it works
+
+When interception is enabled over a Wisp relay, Microsandbox:
+
+1. Generates a fresh ephemeral P-256 certificate authority for the sandbox.
+2. Installs the public CA certificate into the guest at `/.msb/tls/ca.pem`.
+3. Mints short-lived leaf certificates on demand matching each connection's TLS SNI.
+4. Opens a separate upstream TLS connection verified against bundled Mozilla root certificates, negotiating HTTP/1.1 ALPN on both sides.
+
+## Enabling interception
+
+Use `.interceptTls()` to enable default port `443` interception with upstream certificate verification and QUIC blocking turned on. Configuring TLS options inside `.network((n) => n.tls(...))` also enables interception.
+
+Explicit TLS builder methods are exposed in TypeScript. In Flutter Web, configuring `.network((n) => n.secretEnv(...))` enables TLS inspection automatically over the browser host's Wisp relay.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("tls-default")
+  .image("alpine")
+  .network((n) => n.wisp("wss://wisp.example.com/").tls((t) => t))
+  .create();
+```
+
+## Intercepted ports
+
+TLS interception applies to port `443` by default. Setting custom ports replaces the `[443]` default, so include `443` when standard HTTPS is also needed. QUIC blocking is enabled by default (`blockQuic(true)`), denying UDP packets on intercepted ports so clients fall back to inspectable TCP TLS.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("tls-ports")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .tls((t) =>
+        t
+          .interceptedPorts([443, 8443])
+          .blockQuic(true),
+      ),
+  )
+  .create();
+```
+
+## Bypass patterns
+
+Some clients pin a specific certificate or public key instead of trusting the guest's certificate store. Add those hosts to the bypass list using exact hostnames or `*.domain` wildcards. Bypassed traffic stays encrypted end to end between the guest and upstream server, so secret substitution does not apply.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("tls-bypass")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .tls((t) =>
+        t
+          .bypass("pinned-api.example.com")
+          .bypass("*.apple.com"),
+      ),
+  )
+  .create();
+```
+
+## Upstream CA trust
+
+Upstream connections are verified against bundled Mozilla root certificates by default (`verifyUpstream(true)`). Disable verification with `verifyUpstream(false)` only for controlled test servers.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("tls-upstream")
+  .image("alpine")
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/").tls((t) => t.verifyUpstream(true)),
+  )
+  .create();
+```
+
+Browser tabs cannot read local host filesystem paths or the operating system certificate store. Portable builder setters for custom CA file paths and per-host overrides (such as `upstreamCaCert()` and `interceptCaCert()`) exist for cross-platform config compatibility, but browser tabs always use the generated per-sandbox ephemeral CA and bundled Mozilla roots.
+
+## Limits
+
+- Clients that pin certificates or public keys must be bypassed.
+- Bypassed traffic cannot use content-based policy checks or secret substitution.
+- Guest client certificates (mTLS) are not proxied; bypass hosts that require guest mTLS.
+- Connections without TLS SNI pass through uninspected, and QUIC or HTTP/3 traffic is not intercepted.
+- TLS inspection runs inside the WebAssembly networking engine over a Wisp relay. When `.worker()` is unset or set to `false`, the SDK runs inline automatically (on the main thread or inside your own dedicated Web Worker). Combining `.worker(true)` with TLS inspection throws `UnsupportedError`.
+
+## Trusting host CAs
+
+Both TypeScript and Dart accept `trustHostCAs(true)` for portable configurations shared with native bridges. Because browser tabs cannot read the operating system CA store, upstream verification in browsers still uses the bundled Mozilla root certificates.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("portable-tls")
+  .image("alpine")
+  .network((n) => n.wisp("wss://wisp.example.com/").trustHostCAs(true))
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('portable-tls')
+    .image('alpine')
+    .network((n) => n.trustHostCAs(true))
+    .create();
+```
+</CodeGroup>
+
+## Reference
+
+For exact TLS and network APIs, see the [TypeScript Networking SDK](/web/sdk/typescript/networking) and [Dart Networking SDK](/web/sdk/dart/networking). See also [Networking overview](/web/networking) and [Secrets](/web/secrets).

@@ -1,7 +1,9 @@
 ---
-title: "Run Linux in Flutter Web"
-sidebarTitle: "Flutter Web"
-description: "Connect the Dart SDK to the Wasm runtime in your browser tab."
+title: Flutter Web
+sidebarTitle: Flutter Web
+"og:title": Flutter Web sandbox setup - Microsandbox
+description: Connect the Dart SDK to the browser Wasm runtime in Flutter Web.
+icon: "window-maximize"
 ---
 
 ## Add the package
@@ -11,17 +13,61 @@ dependencies:
   microsandbox_flutter: ^0.8.5
 ```
 
-Install the [browser SDK](/web/quickstart#prepare-the-browser-sdk). In the page that hosts your Flutter app, load the bridge before Flutter starts. Bundle this module with your app.
+Install the [browser SDK](/web/quickstart#prepare-the-browser-sdk). In the web page that hosts your Flutter app (`web/index.html` or a bundled bootstrap module loaded before `flutter_bootstrap.js`), attach the Flutter Web bridge before Flutter starts:
 
 ```javascript
+import { Microsandbox } from "@microsandbox/wasm";
 import { attachFlutterWebBridge } from "@microsandbox/wasm/webview-host";
 
-attachFlutterWebBridge();
+// Optional: configure a Wisp relay if sandboxes need outbound network access.
+Microsandbox.configure({
+  network: (n) => n.wisp("wss://wisp.example.com/"),
+});
+
+attachFlutterWebBridge({
+  defaultImageBaseUrl: "/images/",
+  defaultAgentdUrl: "/assets/agentd-aarch64",
+});
 ```
+
+`attachFlutterWebBridge()` connects the browser runtime to Flutter Web, loads the Asyncify fallback when native JSPI is unavailable, and persists snapshots using the browser's default store (OPFS, then IndexedDB, then in-memory).
+
+Common host options:
+
+- `defaultImageBaseUrl`: base URL for `.erofs` disk images
+- `defaultAgentdUrl`: URL for the guest `agentd` binary
+- `defaultKernelUrl` / `defaultAsyncifyKernelUrl`: custom Wasm kernel URLs
+- `snapshotStore`: override the default browser snapshot store
+
+Flutter Web registers the default browser bridge engine automatically. If you supply a custom `WebViewRpcChannel` for tests or a custom host, register it once before creating sandboxes:
+
+```dart
+final engine = WebViewBridgeEngine(customChannel);
+Microsandbox.setDefaultEngine(engine);
+```
+
+## Cross-origin isolation (COOP / COEP)
+
+Single-vCPU sandboxes (`cpus(1)`) run without special HTTP headers. Multi-vCPU sandboxes (`cpus > 1`) require `SharedArrayBuffer` and native WebAssembly JSPI, which require cross-origin isolation headers on your Flutter Web host:
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+During local development, pass both headers to `flutter run`:
+
+```bash
+flutter run -d chrome \
+  --web-header=Cross-Origin-Opener-Policy=same-origin \
+  --web-header=Cross-Origin-Embedder-Policy=require-corp
+```
+
+In production, configure the same two response headers on your static host or CDN (and serve any cross-origin image or asset URLs with `Cross-Origin-Resource-Policy: cross-origin` or CORS).
 
 ## Run your first sandbox
 
-The plugin connects to the bridge in the page. Call this code from an async function.
+The plugin connects to `window.__msbWebBridge` automatically. Call this code from an async function:
 
 ```dart
 import 'package:microsandbox_flutter/microsandbox_flutter.dart';
@@ -43,9 +89,34 @@ try {
 }
 ```
 
+## Networking and runtime secrets
+
+Browser sandboxes start **offline by default**. Because `attachFlutterWebBridge()` disables native mobile networking, a Dart `NetworkPolicy` alone cannot grant outbound network access to an offline browser tab.
+
+To enable outbound traffic in Flutter Web, configure a Wisp relay in the browser host (as shown above) before creating sandboxes. Once connected, Dart network policies and secrets are enforced by the Wasm networking engine on the main thread, and running sandboxes can rotate, re-scope, or revoke secrets live:
+
+```dart
+final policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress((e) => e.tcp().port(443).allowDomain('api.openai.com'))
+    .build();
+
+final sb = await Sandbox.builder('agent')
+    .image('alpine')
+    .memory(256.mib)
+    .network((n) => n
+        .policy(policy)
+        .secretEnv('OPENAI_API_KEY', apiKey, 'api.openai.com'))
+    .create();
+
+await sb.rotateSecret('OPENAI_API_KEY', nextApiKey);
+await sb.setSecretAllowedHosts('OPENAI_API_KEY', ['api.openai.com']);
+await sb.removeSecret('OPENAI_API_KEY');
+```
+
 ## Stream a terminal and suspend the session
 
-Start a new sandbox for this session. The previous example closed its sandbox after the command finished.
+Start a new sandbox for this session. The previous example destroyed its sandbox when done.
 
 ```dart
 final sb = await Sandbox.builder('terminal').image('alpine').memory(256.mib).create();
@@ -67,4 +138,23 @@ final resumed = await Sandbox.builder('terminal')
     .resume(snapshotId: 'primary');
 ```
 
-See the [Dart reference](/web/sdk/dart/sandbox) for the sandbox API.
+## Handle errors
+
+Validation, bridge, and runtime errors throw `MicrosandboxException` with a typed error code (for example, `runtime` if the bridge has not been attached yet, or `invalidConfig` if no engine is registered):
+
+```dart
+try {
+  final out = await sb.exec('uname', ['-a']);
+  print(out.stdout());
+} on MicrosandboxException catch (e) {
+  print('${e.code.wireCode}: ${e.message}');
+}
+```
+
+## Reference
+
+- [Dart Sandbox SDK](/web/sdk/dart/sandbox)
+- [Dart Execution SDK](/web/sdk/dart/execution)
+- [Dart Networking SDK](/web/sdk/dart/networking)
+- [Dart Snapshots SDK](/web/sdk/dart/snapshots)
+- [Dart Errors SDK](/web/sdk/dart/errors)

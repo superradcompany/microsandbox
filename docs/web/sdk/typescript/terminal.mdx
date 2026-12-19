@@ -7,17 +7,28 @@ keywords: ["Browser SDK", "xterm", "attachXterm", "attachTerminal", "PTY"]
 
 Import interactive terminal helpers from `@microsandbox/wasm/xterm`.
 
-## attachXterm()
+## Spawn an interactive shell
+
+#### <span className="msb-hn">attachXterm()</span>
 
 ```typescript
 attachXterm(
   sandbox: Sandbox,
   terminal: XtermLike,
-  options?: AttachTerminalOptions,
-): Promise<AttachedTerminalSession>
+  opts?: AttachXtermOptions,
+): Promise<TerminalAttachment>
 ```
 
-Connect an `xterm.js` `Terminal` instance to a PTY shell inside `sandbox`. Forwards user input, terminal output, and resize events automatically.
+Spawn an interactive PTY shell inside `sandbox` using `sandbox.execStreamWith()` and bind it to an `xterm.js` `Terminal` instance (or any compatible `XtermLike` widget). Input, binary input, output bytes, and resize events are forwarded automatically.
+
+- `cmd`: interactive command to spawn (default `"/bin/sh"`).
+- `args`: arguments passed to `cmd` (default `[]`).
+- `cwd`: initial working directory inside the guest.
+- `user`: guest user override.
+- `env`: environment variables for the shell (default `{ TERM: "xterm-256color" }`).
+- `syncInitialSize`: send an additional resize immediately after attach (default `false` in `attachXterm()`, because initial `terminal.rows` and `terminal.cols` are passed when starting the PTY).
+- `onExit`: callback invoked with `ExitStatus` (`{ code, success }`) when the attached process exits.
+- `onError`: callback invoked if forwarding input, resize events, or stream reads fails.
 
 <Accordion title="Example">
 
@@ -36,29 +47,87 @@ const session = await attachXterm(sb, term, {
   env: { TERM: "xterm-256color" },
 });
 
-const exit = await session.wait();
+const exit = await session.exited;
 console.log("Shell exited with code", exit.code);
+session.dispose();
 ```
 
 </Accordion>
 
-## attachTerminal()
+## Attach an existing ExecHandle
+
+#### <span className="msb-hn">attachTerminal()</span>
 
 ```typescript
 attachTerminal(
-  sandbox: Sandbox,
-  adapter: TerminalAdapter,
-  options?: AttachTerminalOptions,
-): Promise<AttachedTerminalSession>
+  handle: ExecHandle,
+  terminal: XtermLike,
+  opts?: AttachTerminalOptions,
+): Promise<TerminalAttachment>
 ```
 
-Lower-level helper for connecting custom terminal UIs that expose `write(data)`, `onData(cb)`, `onResize(cb)`, `rows`, and `cols`.
+Bind an already-started PTY `ExecHandle` (created with `sandbox.execStreamWith(..., (b) => b.tty(true))`) to an `XtermLike` terminal view.
 
-### Returned session (`AttachedTerminalSession`)
+- `syncInitialSize`: send an initial `handle.resize(terminal.rows, terminal.cols)` on attach (default `true`).
+- `onExit`: callback invoked with `ExitStatus` when the attached process exits.
+- `onError`: callback invoked if forwarding input, resize events, or reading the stream fails.
 
-| Member | Description |
-|---|---|
-| `wait()` | Resolves with `{ code, success }` when the guest command exits. |
-| `resize(rows, cols)` | Manually update the guest PTY dimensions. |
-| `signal(sig)` / `kill()` | Send a POSIX signal to the attached process. |
-| `detach()` | Detach listeners and close the terminal session. |
+<Accordion title="Example">
+
+```typescript
+import { Terminal } from "@xterm/xterm";
+import { Sandbox } from "@microsandbox/wasm";
+import { attachTerminal } from "@microsandbox/wasm/xterm";
+
+const term = new Terminal({ convertEol: false });
+term.open(document.getElementById("terminal")!);
+
+const sb = await Sandbox.builder("shell").image("alpine").create();
+const handle = await sb.execStreamWith("/bin/sh", (b) =>
+  b.tty(true).ttySize(term.rows, term.cols).env("TERM", "xterm-256color"),
+);
+
+const session = await attachTerminal(handle, term, {
+  onExit: (status) => console.log("Exited:", status.code),
+});
+
+// Send a signal or resize directly through the underlying ExecHandle
+await session.handle.resize(40, 120);
+await session.exited;
+session.dispose();
+```
+
+</Accordion>
+
+## TerminalAttachment
+
+```typescript
+interface TerminalAttachment {
+  readonly handle: ExecHandle;
+  readonly exited: Promise<ExitStatus>;
+  dispose(opts?: { kill?: boolean }): void;
+}
+```
+
+- `handle`: underlying `ExecHandle` for sending signals (`signal(sig)`), killing the process (`kill()`), or calling `resize(rows, cols)` directly.
+- `exited`: resolves with `{ code, success }` when the attached guest process exits.
+- `dispose(opts?)`: detaches all terminal event listeners. Pass `{ kill: true }` to also send `SIGKILL` to the guest process.
+
+## XtermLike
+
+```typescript
+interface XtermDisposable {
+  dispose(): void;
+}
+
+interface XtermLike {
+  cols: number;
+  rows: number;
+  write(data: string | Uint8Array): void;
+  onData(listener: (data: string) => void): XtermDisposable;
+  onBinary?(listener: (data: string) => void): XtermDisposable;
+  onResize?(listener: (size: { cols: number; rows: number }) => void): XtermDisposable;
+}
+```
+
+Structural interface satisfied by `@xterm/xterm` (v5 and v6), legacy `xterm` (v4), and custom browser terminal widgets.

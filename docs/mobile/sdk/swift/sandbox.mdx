@@ -36,10 +36,18 @@ Sandbox.setDefaultEngine(engine)
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
 
 ```swift
-public static func builder(_ name: String) -> SandboxBuilder
+public static func builder(_ name: String = "sandbox") -> SandboxBuilder
 ```
 
-Configure a new sandbox with chainable setters (`.image(_:)`, `.cpus(_:)`, `.maxCpus(_:)`, `.memory(_:)`, `.maxMemory(_:)`, `.env(_:_:)`, `.label(_:_:)`, `.workdir(_:)`, `.shell(_:)`, `.script(_:_:)`, `.patch(_:)`, `.volume(_:_:)`, `.security(_:)`, `.disableNetwork()`, `.network(_:)`), then call `.create()` or `.resume(snapshotId:)`.
+Configure a new sandbox with chainable setters (`.image(_:)`, `.cpus(_:)`, `.maxCpus(_:)`, `.memory(_:)`, `.maxMemory(_:)`, `.env(_:_:)`, `.label(_:_:)`, `.workdir(_:)`, `.shell(_:)`, `.script(_:_:)`, `.patch(_:)`, `.volume(_:_:)`, `.security(_:)`, `.disableNetwork()`, `.network(_:)`), then finish with one of the builder's terminal methods:
+
+```swift
+public func create() async throws -> Sandbox
+public func connectOrCreate() async throws -> Sandbox
+public func resume(snapshotId: String) async throws -> Sandbox
+```
+
+`connectOrCreate()` returns a handle to an already-running sandbox with the same name, or boots a new one if absent.
 
 <Accordion title="Example">
 
@@ -47,10 +55,12 @@ Configure a new sandbox with chainable setters (`.image(_:)`, `.cpus(_:)`, `.max
 let sb = try await Sandbox.builder("workspace")
     .image("alpine")
     .cpus(1)
+    .maxCpus(2)
     .memory(256.mib)
+    .maxMemory(512.mib)
     .env("APP_ENV", "mobile")
     .label("feature", "editor")
-    .create()
+    .connectOrCreate()
 ```
 
 </Accordion>
@@ -58,14 +68,14 @@ let sb = try await Sandbox.builder("workspace")
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span> / <span className="msb-hn">start()</span> / <span className="msb-hn">remove()</span>
 
 ```swift
-public static func list() async throws -> SandboxPage
-public static func get(_ name: String) async throws -> Sandbox
-public static func getRunning(_ name: String) async throws -> Sandbox
-public static func start(_ name: String) async throws -> Sandbox
-public static func remove(_ name: String) async throws
+public static func list(engine: (any SandboxEngine)? = nil) async throws -> SandboxPage
+public static func get(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox
+public static func getRunning(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox
+public static func start(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox
+public static func remove(_ name: String, engine: (any SandboxEngine)? = nil) async throws
 ```
 
-Inspect and manage sandboxes registered in the active engine.
+Inspect and manage sandboxes registered in the active engine. `getRunning(_:)` throws `MicrosandboxError` with code `.sandboxNotRunning` if the sandbox exists but is stopped, or `.sandboxNotFound` if absent.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">logs()</span>
 
@@ -77,17 +87,26 @@ public func metrics() async throws -> SandboxMetrics
 public func logs(_ options: LogReadOptions = LogReadOptions()) async throws -> [LogEntry]
 ```
 
-Inspect live metadata, lifecycle state, runtime counters, and recent guest console logs. See [Logs and metrics](/mobile/logs-and-metrics) for the available samples.
+Inspect live metadata, lifecycle state (`running`, `stopped`, `suspended`), wire configuration (`SandboxConfig`), runtime counters (`SandboxMetrics`), and recent guest logs. Filter `logs(_:)` with `LogReadOptions(tail:since:sources:)` using `LogSource` values (`.console`, `.stdout`, `.stderr`, `.system`). See [Logs](/mobile/logs) and [Metrics](/mobile/metrics) for usage guides.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">setMemory()</span> / <span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span> / <span className="msb-hn">setCpus()</span> / <span className="msb-hn">setMemory()</span>
 
 ```swift
+public func modify(_ options: ModifyOptions) async throws -> SandboxModificationPlan
+public func setCpus(_ cpus: Int) async throws -> SandboxModificationPlan
 public func setMemory(_ memory: Mebibytes) async throws -> SandboxModificationPlan
+```
+
+Resize guest CPU count or memory on a running sandbox within the configured `maxCpus` and `maxMemory` bounds. Pass `ModifyOptions(cpus:memory:)` to update both fields together.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+
+```swift
 public func ping() async throws -> SandboxPingResult
 public func touch() async throws -> SandboxTouchResult
 ```
 
-Dynamically resize guest memory within `maxMemory`, measure guest responsiveness, or refresh idle timers.
+Measure guest agent liveness (`latencyMs`) or refresh the sandbox's idle activity timer (`activitySeq`).
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
 
@@ -98,3 +117,54 @@ public func destroy() async throws
 ```
 
 Gracefully stop, cleanly restart, or permanently destroy the sandbox.
+
+## Errors
+
+#### <span className="msb-hn">MicrosandboxError</span> &amp; <span className="msb-hn">MicrosandboxErrorCode</span>
+
+All SDK operations throw `MicrosandboxError`, which conforms to `LocalizedError` and exposes:
+
+```swift
+public struct MicrosandboxError: Error, LocalizedError, Sendable, Equatable {
+    public let code: MicrosandboxErrorCode
+    public let message: String
+    public let jobId: String?
+}
+```
+
+Detached job operations can also surface `JobError` (`code: String`, `message: String`, `jobId: String?`).
+
+| `MicrosandboxErrorCode` | Meaning |
+| --- | --- |
+| `.agentClient`, `.protocol` | Host-to-guest agent or `msb.v1` RPC framing failure. |
+| `.bootStart`, `.runtime` | Sandbox boot or runtime execution failure. |
+| `.execFailed`, `.execTimeout`, `.noDefaultCommand` | Command execution failed, exceeded its timeout, or lacked a default entrypoint/cmd. |
+| `.invalidConfig`, `.networkBuilder`, `.patchFailed` | Configuration, network policy, or rootfs patch validation failed. |
+| `.io`, `.sandboxFsOps` | Host I/O or guest filesystem operation failed. |
+| `.sandboxAlreadyExists`, `.sandboxNotFound`, `.sandboxNotRunning`, `.sandboxStillRunning` | Sandbox registry or lifecycle state mismatch. |
+| `.snapshotAlreadyExists`, `.snapshotNotFound` | Snapshot name conflict or missing snapshot. |
+| `.volumeAlreadyExists`, `.volumeNotFound` | Volume name conflict or missing volume. |
+| `.stopTimeout` | Sandbox did not stop within the requested timeout. |
+| `.unsupported`, `.unsupportedOperation` | Feature or operation not supported by the active engine. |
+| `.custom` | Unclassified engine-specific error. |
+
+<Accordion title="Example">
+
+```swift
+do {
+    let sb = try await Sandbox.getRunning("workspace")
+    let out = try await sb.exec("uname", args: ["-s"])
+    print(out.stdout())
+} catch let error as MicrosandboxError {
+    switch error.code {
+    case .sandboxNotFound, .sandboxNotRunning:
+        print("Sandbox unavailable: \(error.message)")
+    case .execTimeout:
+        print("Command timed out: \(error.message)")
+    default:
+        print("[\(error.code.rawValue)] \(error.message)")
+    }
+}
+```
+
+</Accordion>

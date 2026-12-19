@@ -1,7 +1,9 @@
 ---
-title: Configure the WebView sandbox
+title: Configuration
 sidebarTitle: Configuration
-description: Load the guest from the app bundle and choose how much memory to give the VM.
+"og:title": Mobile WebView sandbox configuration - Microsandbox
+description: Bundle guest assets and size CPU and memory for mobile devices.
+icon: "gear"
 ---
 
 ## Bundle the guest
@@ -25,7 +27,7 @@ export async function buildSandbox() {
 
   return Sandbox.builder("mobile")
     .agentd(agent)
-    .rootBlockDevice(memoryRoDisk(root))
+    .imageWith((img) => img.blockDevice(memoryRoDisk(root)))
     .kernel("./unkernel.wasm")
     .worker(false)
     .memory(MiB(128))

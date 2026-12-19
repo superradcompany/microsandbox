@@ -1,17 +1,194 @@
 ---
-title: "Networking"
-sidebarTitle: "Overview"
-description: "Choose how clients reach a sandbox and which destinations it can reach."
+title: Networking
+sidebarTitle: Overview
+"og:title": Cloud sandbox networking - Microsandbox
+description: "Configure outbound policies, secret substitution, and HTTPS ingress."
+icon: "network-wired"
 ---
 
-## Accept requests
+Every sandbox on our cloud starts with outbound networking enabled under a baseline policy. Set a custom policy or disable networking at creation time, and use Services for public HTTPS ingress.
 
-Run the application on the guest port you plan to expose. [Create a Service](/cloud/sandboxes/services#create-a-service) with the running sandbox and port as its target. The public URL stays the same when you move the Service to a new target.
+## Restrict outbound traffic
 
-## Make outgoing requests
+Set a deny-by-default policy when you create a sandbox to allow only specific domains, domain suffixes, IP addresses, CIDRs, protocols, or ports. Disable networking completely when a workload should run offline; `exec` and guest filesystem calls continue to work over the agent channel.
 
-Use a network policy when you create a sandbox to restrict outbound traffic. For a job that needs a credential, [limit the secret to its intended host](/cloud/sandboxes/secrets).
+<CodeGroup>
+```typescript TypeScript
+import { NetworkPolicy, Sandbox } from "microsandbox";
+
+const policy = NetworkPolicy.builder()
+  .defaultDeny()
+  .egress((r) => r.tcp().port(443).allowDomain("api.example.com"))
+  .egress((r) => r.tcp().port(443).allowDomainSuffix("alpinelinux.org"));
+
+const sb = await Sandbox.remote()
+  .builder("restricted")
+  .image("alpine")
+  .network((n) => n.policy(policy))
+  .create();
+```
+
+```rust Rust
+use microsandbox::{NetworkPolicy, Sandbox};
+
+let policy = NetworkPolicy::builder()
+    .default_deny()
+    .egress(|r| r.tcp().port(443).allow_domain("api.example.com"))
+    .egress(|r| r.tcp().port(443).allow_domain_suffix("alpinelinux.org"))
+    .build()?;
+
+let sb = Sandbox::remote()?
+    .builder("restricted")
+    .image("alpine")
+    .network(|n| n.policy(policy))
+    .create()
+    .await?;
+```
+
+```python Python
+from microsandbox import Destination, Network, PolicyAction, Protocol, Rule, Sandbox
+
+policy = Network(
+    default_egress=PolicyAction.DENY,
+    default_ingress=PolicyAction.DENY,
+    rules=[
+        *Rule.allow_dns(),
+        Rule.allow_egress(Destination.domain("api.example.com"), protocols=[Protocol.TCP], ports=[443]),
+        Rule.allow_egress(Destination.domain_suffix("alpinelinux.org"), protocols=[Protocol.TCP], ports=[443]),
+    ],
+)
+
+sb = await Sandbox.remote().create("restricted", image="alpine", network=policy)
+```
+
+```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
+netCfg := &m.NetworkConfig{
+    Policy: &m.CustomNetworkPolicy{
+        DefaultEgress:  m.PolicyDeny,
+        DefaultIngress: m.PolicyDeny,
+        Rules: []m.PolicyRule{
+            m.Rule.AllowDNS(),
+            m.Rule.AllowEgress(m.Destination.Domain("api.example.com"), m.WithProtocol(m.ProtocolTCP), m.WithPort(443)),
+            m.Rule.AllowEgress(m.Destination.DomainSuffix("alpinelinux.org"), m.WithProtocol(m.ProtocolTCP), m.WithPort(443)),
+        },
+    },
+}
+
+sandboxes, err := m.SandboxRemote()
+if err != nil {
+    return err
+}
+sb, err := sandboxes.Create(ctx, "restricted", m.WithImage("alpine"), m.WithNetwork(netCfg))
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sb = Microsandbox::Sandbox.remote.create(
+  "restricted",
+  image: "alpine",
+  network: { allowed_hosts: ["api.example.com"], allowed_ports: [443] }
+)
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.tcp().port(443).allowDomain("api.example.com") }
+    .egress { $0.tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+
+let sb = try await remote.sandbox("restricted")
+    .image("alpine")
+    .network { $0.policy(policy) }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+
+RemoteContext.fromEnv().use { remote ->
+    val sb = remote.sandbox("restricted")
+        .image("alpine")
+        .network {
+            policy {
+                defaultDeny()
+                egress { tcp().port(443).allowDomain("api.example.com") }
+                egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+            }
+        }
+        .create()
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final policy = NetworkPolicy.builder()
+      .defaultDeny()
+      .egress((r) => r.tcp().port(443).allowDomain('api.example.com'))
+      .egress((r) => r.tcp().port(443).allowDomainSuffix('alpinelinux.org'));
+
+  final config = Sandbox.builder('restricted')
+      .image('alpine')
+      .network((n) => n.policy(policy))
+      .build();
+
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
+```bash CLI
+msb create --remote alpine --name restricted \
+  --net-rule 'allow:egress:tcp:443:domain:api.example.com'
+```
+</CodeGroup>
+
+For credentials that should only reach a specific API host, [attach a host-bound secret](/cloud/sandboxes/secrets). Our cloud enables TLS interception automatically for secrets without exposing the real secret value inside the guest.
+
+## Accept HTTPS requests
+
+Direct host port publishing is not used on our cloud. To expose an HTTP server running inside a sandbox:
+
+1. Start your application listening on a guest port (for example `8080`).
+2. [Create a Service](/cloud/sandboxes/services#create-a-service) pointing at the running sandbox and port.
+
+The Service provides a managed public HTTPS URL and keeps the same URL when you rotate its target to a replacement sandbox.
+
+## Supported vs. rejected networking options
+
+Our cloud manages the host network perimeter, DNS resolution, and TLS interception stack.
+
+| Capability | Cloud behavior |
+| --- | --- |
+| Outbound network toggle and policies | Supported at sandbox creation (`disableNetwork`, `NetworkPolicy`, profiles, rules). |
+| Secret host-bound substitution | Supported at creation and via secret modification (`modify`). |
+| Public HTTPS ingress | Supported through [Services](/cloud/sandboxes/services). |
+| Published host ports | Rejected at validation (`network.ports`). Use Services instead. |
+| Custom DNS resolvers and host CA trust | Rejected at validation (`network.dns.nameservers`, `trust_host_cas`). |
+| Custom TLS interception, proxies, and HTTP deny responses | Rejected at validation (`network.tls` customization, `outbound_proxy`, custom `http.deny_response`). |
+| Interface, NAT64, rate-limiter, TCP tuning, and vsock | Rejected at validation (`network.interface`, `nat64_prefixes`, `rate_limiter`, `max_inbound_tcp_connections`, `tcp_accept_queue_size`, `vsock`). |
 
 ## Diagnose a failed request
 
-Run `msb exec --remote workshop -- wget -qO- http://127.0.0.1:8080` with your own sandbox name and port. If that succeeds, check [the Service target and status](/cloud/services).
+Check that your application is listening inside the guest before troubleshooting the Service edge:
+
+```bash
+msb exec --remote workshop -- wget -qO- http://127.0.0.1:8080
+```
+
+If the local guest check succeeds, verify [Service status](/cloud/services) and check [Service gateway errors](/cloud/api-reference/overview#error-responses).
+
+## Reference
+
+- **Networking SDKs**: [TypeScript](/cloud/sdk/typescript/networking) · [Rust](/cloud/sdk/rust/networking) · [Python](/cloud/sdk/python/networking) · [Go](/cloud/sdk/go/networking) · [Ruby](/cloud/sdk/ruby/networking) · [Swift](/cloud/sdk/swift/networking) · [Kotlin](/cloud/sdk/kotlin/networking)
+- **Services**: [Create and manage Services](/cloud/sandboxes/services)
+- **Secrets**: [Use a secret in Cloud](/cloud/sandboxes/secrets)

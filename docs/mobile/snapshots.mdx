@@ -1,51 +1,175 @@
 ---
-title: Suspend and resume
-sidebarTitle: Suspend and resume
-description: Save the guest before the operating system reclaims the WebView.
+title: Snapshots
+sidebarTitle: Snapshots
+"og:title": Mobile sandbox snapshots and suspend/resume - Microsandbox
+description: "Suspend across app backgrounding, capture live checkpoints, and fork."
+icon: "code-branch"
 ---
 
-Use `suspend()` to save the guest's running state and release its memory. The SDK-managed WebView saves checkpoints to app-private disk storage. Resume with the same sandbox name, image, and checkpoint ID.
+Use `suspend()` to save a running sandbox and release its RAM before the operating system reclaims the WebView. Use live snapshots and forks to checkpoint a prepared environment or clone a running guest into a second sandbox.
 
-## Save a session
+## Suspend and resume
 
-This example starts an Alpine guest, saves it, then resumes it. Put the suspend call in your app's lifecycle handler and resume when the user returns.
+The SDK-managed WebView writes suspended checkpoints to app-private disk storage. Resume with the same sandbox name, image, memory size, and checkpoint ID.
 
 <CodeGroup>
 ```swift Swift
 import Microsandbox
 
-let sandbox = try await Sandbox.builder("session").image("alpine").create()
-let checkpoint = try await sandbox.suspend(snapshotId: "primary")
-let resumed = try await Sandbox.builder("session").image("alpine")
-    .resume(snapshotId: checkpoint.snapshotId)
+let sandbox = try await Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.mib)
+    .create()
+
+let saved = try await sandbox.suspend(snapshotId: "primary")
+
+let resumed = try await Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.mib)
+    .resume(snapshotId: saved.snapshotId)
 ```
 
 ```kotlin Kotlin
+import dev.microsandbox.MiB
 import dev.microsandbox.Sandbox
 
-val sandbox = Sandbox.builder("session").image("alpine").create()
-sandbox.suspend("primary")
-val resumed = Sandbox.builder("session").image("alpine")
-    .resume("primary")
+val sandbox = Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.MiB)
+    .create()
+
+val saved = sandbox.suspend("primary")
+
+val resumed = Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.MiB)
+    .resume(saved.snapshotId)
 ```
 
 ```dart Dart
 import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
-final sandbox = await Sandbox.builder('session').image('alpine').create();
-final checkpoint = await sandbox.suspend(snapshotId: 'primary');
-final resumed = await Sandbox.builder('session').image('alpine')
-    .resume(snapshotId: checkpoint.snapshotId);
+final sandbox = await Sandbox.builder('session')
+    .image('alpine')
+    .memory(256.mib)
+    .create();
+
+final saved = await sandbox.suspend(snapshotId: 'primary');
+
+final resumed = await Sandbox.builder('session')
+    .image('alpine')
+    .memory(256.mib)
+    .resume(snapshotId: saved.snapshotId);
 ```
 </CodeGroup>
 
-## Handle backgrounding
+The native engines can attempt an automatic suspend when the app enters the background, but the operating system can interrupt that save. For workflows where the user must resume later, trigger a checkpoint while the app is active and wait for it to finish. Keep important user files in an [app-owned folder](/mobile/files#keep-files-in-the-app).
 
-The native engines can attempt an automatic suspend when the app goes into the background. The operating system can interrupt that save. For a flow where the user needs to resume later, trigger a checkpoint while the app is active and wait for it to finish. Keep user files in an [app-owned folder](/mobile/files#keep-files-in-the-app).
+## Full snapshots
 
-## Checkpoint or fork a running guest
+Capture a live checkpoint while leaving the source sandbox running. Use `snapshot()` for a quick capture under a group name, or `snapshotWith()` to set an explicit checkpoint name, labels, and capture options.
 
-Use `snapshot(group)` for a checkpoint while leaving the guest running. Use `fork(newName)` to start a second guest from a checkpoint of the current one. App-owned folders and named volumes still point to the same backing storage. Use separate storage when both guests need independent copies of those files.
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let quick = try await sandbox.snapshot("baseline")
+
+let labeled = try await sandbox.snapshotWith(
+    "baseline",
+    options: SnapshotCaptureOptions(
+        name: "after-setup",
+        full: true,
+        labels: ["stage": "ready"]
+    )
+)
+print("Captured \(labeled.group)/\(labeled.name) (\(labeled.sizeBytes) bytes)")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val quick = sandbox.snapshot("baseline")
+
+val labeled = sandbox.snapshotWith("baseline") {
+    name("after-setup")
+    full(true)
+    label("stage", "ready")
+}
+println("Captured ${labeled.group}/${labeled.name} (${labeled.sizeBytes} bytes)")
+```
+
+```dart Dart
+final quick = await sandbox.snapshot('baseline');
+print('Captured ${quick.group}/${quick.name} (${quick.sizeBytes} bytes)');
+```
+</CodeGroup>
+
+`snapshotWith()` (for custom checkpoint names, labels, integrity metadata, and guest flush modes) is available in Swift and Kotlin. Dart exposes `snapshot(group)`.
+
+## Forking
+
+Start a new sandbox from a captured checkpoint with `Sandbox.restoreFrom()`, optionally overriding its name, environment variables, or network policy. To clone a running sandbox directly without saving a reusable snapshot, call `fork()`.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let restored = try await Sandbox.restoreFrom(labeled.snapshot)
+    .name("session-restored")
+    .env("MODE", "test")
+    .restore()
+
+let forked = try await sandbox.fork("session-copy")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val restored = Sandbox.restoreFrom(labeled.snapshot)
+    .name("session-restored")
+    .env("MODE", "test")
+    .restore()
+
+val forked = sandbox.fork("session-copy")
+```
+
+```dart Dart
+final forked = await sandbox.fork('session-copy');
+```
+</CodeGroup>
+
+`Sandbox.restoreFrom()` is available in Swift and Kotlin. In Dart, use `fork()` to clone a running sandbox or `Sandbox.builder(...).resume(snapshotId: ...)` to restore a suspended checkpoint.
+
+App-owned folders and named volumes still point to the same backing storage across restored and forked sandboxes. Use separate storage paths when both guests need independent copies of those files.
+
+## Manage snapshots
+
+List saved checkpoints in the active engine and remove snapshots you no longer need.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+for snap in try await Snapshot.list() {
+    print("\(snap.group)/\(snap.name) (\(snap.metadata.sizeBytes) bytes)")
+}
+
+try await Snapshot.remove("baseline/after-setup")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Snapshot
+
+for (snap in Snapshot.list()) {
+    println("${snap.group}/${snap.name} (${snap.metadata.sizeBytes} bytes)")
+}
+
+Snapshot.remove("baseline/after-setup")
+```
+</CodeGroup>
+
+`Snapshot.list()`, `Snapshot.get()`, and `Snapshot.remove()` (along with `snap.destroy()` in Swift and `snap.remove()` in Kotlin) are available in Swift and Kotlin. Dart does not expose snapshot listing or removal helpers yet.
 
 <Accordion title="Save a checkpoint in a custom WebView">
 
@@ -84,4 +208,4 @@ If OPFS is unavailable, `MemorySnapshotStore` keeps a snapshot only while the pa
 
 ## Reference
 
-For snapshot APIs, see [Swift](/mobile/sdk/swift/snapshots), [Kotlin](/mobile/sdk/kotlin/snapshots), or [Dart](/mobile/sdk/dart/snapshots).
+For exact snapshot APIs, see [Swift](/mobile/sdk/swift/snapshots), [Kotlin](/mobile/sdk/kotlin/snapshots), or [Dart](/mobile/sdk/dart/snapshots).

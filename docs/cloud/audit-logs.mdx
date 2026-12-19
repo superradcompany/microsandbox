@@ -1,6 +1,7 @@
 ---
 title: Audit logs
-description: Review actions and access in your managed cloud organization
+"og:title": Cloud audit logs - Microsandbox
+description: Review user and API actions across your Cloud organization.
 icon: "clipboard-list"
 ---
 
@@ -43,4 +44,22 @@ Admins and owners can also query an organization by slug with a [personal access
 <span id="event-types" />
 <span id="service-audit-events" />
 
-See [Audit event details](/cloud/api-reference/overview#audit-events) for record fields and event payloads.
+<Accordion title="Service audit events">
+
+Each committed Service change records one audit event. The `payload` includes `org_id` and the fields below (sandbox references use IDs):
+
+| Event type | When it occurs | Additional payload fields |
+| --- | --- | --- |
+| `service_created` | A Service is created. | `slug`, `sandbox_id`, `port` |
+| `service_rotated` | A Service is pointed at a new target. | `slug`, `from_sandbox_id`, `to_sandbox_id`, `port` |
+| `service_disabled` | A Service is disabled, including when its sandbox stops or fails. | `slug`, `sandbox_id` |
+| `service_enabled` | A Service is enabled on its existing target. | `slug`, `sandbox_id` |
+| `service_deleted` | A Service is removed and its slug is released. | `slug`, `sandbox_id` |
+
+For `service_rotated`, `from_sandbox_id` is `null` when the Service had no target. For `service_enabled` and `service_disabled`, `sandbox_id` can be `null` if the target sandbox was deleted during the change. For `service_deleted`, `sandbox_id` is `null` when the Service was detached.
+
+A change that is already in effect records no event. Removing a target sandbox detaches its Service without recording a `service_*` event.
+
+</Accordion>
+
+See [API Reference overview](/cloud/api-reference/overview#audit-events) for the common audit record fields.

@@ -1,0 +1,198 @@
+---
+title: Volumes
+sidebarTitle: Volumes
+"og:title": Mobile sandbox volumes and app folders - Microsandbox
+description: "Share app-owned folders, named volumes, and tmpfs mounts on mobile."
+icon: "hard-drive"
+---
+
+Volumes give a sandbox persistent or shared storage by mounting app-owned folders, named volumes, or in-memory filesystems into the guest. Mounts provide direct filesystem access rather than transferring individual files through the [filesystem API](/mobile/files).
+
+| Mount type | Best for | Lifetime |
+| --- | --- | --- |
+| **App-owned folder** | User files shared between the native app and guest | Persists in app storage across sandbox and app restarts. |
+| **Named volume** | Sharing files between sandboxes in the same WebView | Default named volumes live in memory until removed or the WebView closes. |
+| **Temporary memory** | Per-sandbox scratch files | Disappears when the sandbox stops. |
+
+## Bind mounts
+
+Mount an app-owned directory under your app's share root directly into the sandbox. Changes inside the sandbox appear in app storage, and vice versa.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("files")
+    .image("alpine")
+    .volume("/workspace") { $0.bind("workspace") }
+    .volume("/assets") { $0.bind("assets").readonly() }
+    .create()
+
+try await sandbox.fs().write("/workspace/note.txt", text: "hello from the sandbox")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("files")
+    .image("alpine")
+    .volume("/workspace") { bind("workspace") }
+    .volume("/assets") { bind("assets").readonly() }
+    .create()
+
+sandbox.fs().write("/workspace/note.txt", "hello from the sandbox")
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('files')
+    .image('alpine')
+    .volume('/workspace', (volume) => volume.bind('workspace'))
+    .volume('/assets', (volume) => volume.bind('assets').readonly())
+    .create();
+
+await sandbox.fs().writeString('/workspace/note.txt', 'hello from the sandbox');
+```
+</CodeGroup>
+
+Bind mount paths resolve strictly inside your app's configured share root. Path traversal and symlink escapes outside that root are blocked automatically.
+
+<Accordion title="Configure the share root directory">
+
+By default, iOS uses `<Application Support>/msb-shares` and Android uses `<filesDir>/msb-shares`. To use a different directory, configure the share root before creating your first sandbox.
+
+<CodeGroup>
+```swift Swift
+import Foundation
+import Microsandbox
+
+let engine = WKWebViewEngine(configuration: WKWebViewEngineConfiguration(
+    assetsDirectory: runtimeAssetsURL,
+    shareRootDirectory: sharesURL,
+    snapshotDirectory: snapshotsURL
+))
+Sandbox.setDefaultEngine(engine)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Microsandbox
+import dev.microsandbox.android.AndroidWebViewEngine
+import dev.microsandbox.android.AndroidWebViewEngineConfig
+import java.io.File
+
+val engine = AndroidWebViewEngine(
+    context = applicationContext,
+    config = AndroidWebViewEngineConfig(
+        shareRootDir = File(filesDir, "msb-shares"),
+    ),
+)
+Microsandbox.setDefaultEngine(engine)
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+await MicrosandboxFlutter.configure(
+  shareRootDirectory: sharesDir.path,
+);
+```
+</CodeGroup>
+
+</Accordion>
+
+## Named volumes
+
+Use `Volume` to create an in-memory named volume and mount it into one or more sandboxes running in the same WebView. Named volumes stay available until you remove them or the WebView closes.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let cache = try await Volume.builder("shared-cache").create()
+
+let sandbox = try await Sandbox.builder("worker")
+    .image("alpine")
+    .volume("/cache") { $0.named(cache.name) }
+    .create()
+
+let volumes = try await Volume.list()
+let existing = try await Volume.get("shared-cache")
+try await Volume.remove(existing.name)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+import dev.microsandbox.Volume
+
+val cache = Volume.builder("shared-cache").create()
+
+val sandbox = Sandbox.builder("worker")
+    .image("alpine")
+    .volume("/cache") { named(cache.name) }
+    .create()
+
+val volumes = Volume.list()
+val existing = Volume.get("shared-cache")
+Volume.remove(existing.name)
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final cache = await Volume.builder('shared-cache').create();
+
+final sandbox = await Sandbox.builder('worker')
+    .image('alpine')
+    .volume('/cache', (volume) => volume.named(cache.name))
+    .create();
+
+final volumes = await Volume.list(sandbox.engine);
+await Volume.remove('shared-cache', sandbox.engine);
+```
+</CodeGroup>
+
+In Dart, `Volume.list()` and `Volume.remove()` take a `WebViewBridgeEngine` (such as `sandbox.engine`), or you can call `cache.destroy()` on a handle directly. `Volume.get()` is available in Swift and Kotlin.
+
+## Tmpfs
+
+An in-memory filesystem that disappears when the sandbox stops. Useful for scratch space or temporary build files that do not need to outlive the sandbox.
+
+<CodeGroup>
+```swift Swift
+let sandbox = try await Sandbox.builder("scratch")
+    .image("alpine")
+    .volume("/tmp/scratch") { $0.tmpfs().size(64.mib) }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("scratch")
+    .image("alpine")
+    .volume("/tmp/scratch") {
+        tmpfs()
+        size(64.MiB)
+    }
+    .create()
+```
+
+```dart Dart
+final sandbox = await Sandbox.builder('scratch')
+    .image('alpine')
+    .volume('/tmp/scratch', (volume) => volume.tmpfs().size(64.mib))
+    .create();
+```
+</CodeGroup>
+
+## Mount options
+
+Bind mounts and named volumes are writable by default. Call `readonly()` on a volume builder when the guest should only read bundled assets or shared inputs; read-only mounts reject writes, directory creation, and deletions.
+
+For reading and writing individual guest files without mounting a volume, see [Filesystem](/mobile/files). To save running guest processes alongside the guest filesystem, see [Snapshots](/mobile/snapshots).
+
+## Reference
+
+For exact volume and mount APIs, see [Swift](/mobile/sdk/swift/volumes), [Kotlin](/mobile/sdk/kotlin/volumes), or [Dart](/mobile/sdk/dart/volumes). For custom WebView file-share bridging, see [Native bridge](/mobile/bridge#files).

@@ -3,26 +3,55 @@ title: "Networking"
 description: "Control which addresses the guest can reach in Flutter Web."
 ---
 
-Browser sandboxes start **offline by default** for guest sockets. A Dart `NetworkPolicy` restricts outbound traffic once the browser host has connected the guest through a Wisp relay. A policy alone cannot grant network access to an offline tab. See [Wisp networking](/web/networking) and the [Browser Networking reference](/web/sdk/typescript/networking) for setting up the browser-side relay.
+Browser sandboxes start **offline by default** for guest sockets. In Flutter Web, `attachFlutterWebBridge()` disables native mobile networking, so a Dart `NetworkPolicy` alone cannot grant outbound network access to an offline browser tab.
+
+Configure a Wisp relay in the browser host before booting sandboxes:
+
+```javascript
+import { Microsandbox } from "@microsandbox/wasm";
+import { attachFlutterWebBridge } from "@microsandbox/wasm/webview-host";
+
+Microsandbox.configure({
+  network: (n) => n.wisp("wss://wisp.example.com/"),
+});
+
+attachFlutterWebBridge();
+```
+
+Once the browser host supplies a Wisp relay, Dart `NetworkPolicy` rules and secrets are enforced by the Wasm networking engine on the main thread. See [Wisp](/web/networking/wisp), [Networking overview](/web/networking), and [Flutter Web](/web/flutter) for host setup details.
 
 ## Disable networking
 
 ```dart
-final config = Sandbox.builder('offline')
+final sb = await Sandbox.builder('offline')
     .image('alpine')
     .disableNetwork()
-    .build();
+    .create();
 ```
 
-## Custom network policies
+## NetworkBuilder &amp; NetworkPolicy
 
 #### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
 
 ```dart
 static NetworkPolicyBuilder builder()
+static NetworkPolicy publicOnly()
+static NetworkPolicy none()
+static NetworkPolicy allowAll()
 ```
 
-Build allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol, and port range, then pass the policy into `.network((n) => n.policy(policy))`:
+Build allow/deny egress or ingress rules with `RuleBuilder` (`egress()`, `ingress()`, `any()`, `tcp()`, `udp()`, `port(p)`, `portRange(lo, hi)`, `allowDomain(domain)`, `denyDomain(domain)`, `allowDomainSuffix(suffix)`, `allowIp(ip)`, `allowCidr(cidr)`, `allowPublic()`, `denyPrivate()`), then pass the policy into `.network((n) => ...)`.
+
+`NetworkBuilder` supports:
+
+| Method | Description |
+|---|---|
+| `.enabled(bool)` | Enable or disable guest networking. |
+| `.policy(value)` | Attach a `NetworkPolicy`, `NetworkPolicyBuilder`, or `BuiltNetworkPolicy`. |
+| `.secretEnv(envVar, value, allowedHost)` | Inject a placeholder (`__MSB_SECRET_<ENV_VAR>__`) into `envVar` and substitute `value` only for `allowedHost`. |
+| `.port(host, guest)` | Declare a TCP port publish mapping. |
+| `.strict(bool)` | Enable strict network policy enforcement. |
+| `.trustHostCAs(bool)` | Trust host CA certificates in the guest. |
 
 ```dart
 final policy = NetworkPolicy.builder()
@@ -30,8 +59,34 @@ final policy = NetworkPolicy.builder()
     .egress((e) => e.tcp().port(443).allowDomain('api.example.com'))
     .build();
 
-final config = Sandbox.builder('restricted')
+final sb = await Sandbox.builder('restricted')
     .image('alpine')
     .network((n) => n.policy(policy))
-    .build();
+    .create();
+```
+
+## Runtime secret management
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+
+```dart
+Future<void> rotateSecret(String secretName, String value)
+Future<void> removeSecret(String secretName)
+Future<void> setSecretAllowedHosts(String secretName, List<String> hosts)
+```
+
+Configure secrets with `.network((n) => n.secretEnv(...))` and update or revoke them on a running sandbox without restarting the guest. Requires an active browser Wisp relay; otherwise throws `MicrosandboxException` (`MicrosandboxErrorCode.unsupported`).
+
+```dart
+final sb = await Sandbox.builder('api-agent')
+    .image('alpine')
+    .network((n) => n.secretEnv('OPENAI_API_KEY', apiKey, 'api.openai.com'))
+    .create();
+
+await sb.rotateSecret('OPENAI_API_KEY', nextApiKey);
+await sb.setSecretAllowedHosts('OPENAI_API_KEY', [
+  'api.openai.com',
+  'eu.api.openai.com',
+]);
+await sb.removeSecret('OPENAI_API_KEY');
 ```

@@ -78,7 +78,7 @@ def check_navigation() -> List[str]:
         "Native VM": "desktop/native",
         "Wasm VM": "desktop/wasm",
         "Mobile": "mobile",
-        "Web": "web",
+        "Browser": "web",
         "Cloud": "cloud",
     }
     environments = set(platforms.values())
@@ -136,7 +136,7 @@ def check_navigation() -> List[str]:
         "Overview",
         "Desktop",
         "Mobile",
-        "Web",
+        "Browser",
         "Cloud",
         "Examples",
         "Changelog",

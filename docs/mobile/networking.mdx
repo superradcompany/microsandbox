@@ -1,27 +1,61 @@
 ---
 title: Networking
-description: Control which destinations a sandbox can reach from an iOS or Android app.
+sidebarTitle: Overview
+"og:title": Mobile sandbox networking and policies - Microsandbox
+description: "Configure egress rules, rate limits, loopback ports, TLS, DNS, and proxies."
+icon: "network-wired"
 ---
 
-Use a network policy to limit sandbox traffic to the hosts your app needs. By default, the SDK allows outbound connections to public destinations. The Swift and Kotlin SDKs enforce the policy in the native app, outside the Linux guest. Flutter uses the same native integration on iOS and Android. Android apps need `android.permission.INTERNET` for outbound access.
+Microsandbox enforces sandbox network rules inside your native mobile app, outside the Linux guest. Flutter uses the same native networking engine on iOS and Android.
 
 These examples use the preview mobile SDK and its matching WebView runtime bundle. See [SDK setup](/mobile/sdk-setup) for app integration.
 
-## Allow one host
+## Defaults
 
-This sandbox allows outbound TCP on port 443 to `api.github.com`. Other outbound destinations are denied.
+Sandboxes can reach public internet destinations by default while private networks, loopback, link-local addresses, and cloud metadata endpoints are blocked. Android apps must declare `android.permission.INTERNET` for outbound access.
+
+Call `disableNetwork()` to isolate a sandbox from external networks. Guest processes can still communicate over loopback inside the same guest.
 
 <CodeGroup>
 ```swift Swift
 import Microsandbox
 
-let githubOnly = NetworkPolicy.builder()
-    .defaultDeny()
-    .egress { $0.tcp().port(443).allowDomain("api.github.com") }
-
-let sandbox = try await Sandbox.builder("api-client")
+let sandbox = try await Sandbox.builder("offline")
     .image("alpine")
-    .network { $0.policy(githubOnly) }
+    .disableNetwork()
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("offline")
+    .image("alpine")
+    .disableNetwork()
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('offline')
+    .image('alpine')
+    .disableNetwork()
+    .create();
+```
+</CodeGroup>
+
+## High-level profiles
+
+Use preset policies when you do not need custom rules: `NetworkPolicy.publicOnly()` allows public internet destinations, `NetworkPolicy.none()` denies all traffic while keeping the virtual network interface present, and `NetworkPolicy.allowAll()` allows all destinations.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("public-worker")
+    .image("alpine")
+    .network { $0.policy(NetworkPolicy.publicOnly()) }
     .create()
 ```
 
@@ -29,64 +63,209 @@ let sandbox = try await Sandbox.builder("api-client")
 import dev.microsandbox.NetworkPolicy
 import dev.microsandbox.Sandbox
 
-val githubOnly = NetworkPolicy.builder()
-    .defaultDeny()
-    .egress { tcp().port(443).allowDomain("api.github.com") }
-
-val sandbox = Sandbox.builder("api-client")
+val sandbox = Sandbox.builder("public-worker")
     .image("alpine")
-    .network { policy(githubOnly) }
+    .network { policy(NetworkPolicy.publicOnly()) }
     .create()
 ```
 
 ```dart Dart
 import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
-final githubOnly = NetworkPolicy.builder()
-    .defaultDeny()
-    .egress((rule) => rule.tcp().port(443).allowDomain('api.github.com'));
-
-final sandbox = await Sandbox.builder('api-client')
+final sandbox = await Sandbox.builder('public-worker')
     .image('alpine')
-    .network((network) => network.policy(githubOnly))
+    .network((n) => n.policy(NetworkPolicy.publicOnly()))
     .create();
 ```
 </CodeGroup>
 
-From a shell in the sandbox, try both destinations. The first request should succeed and the second should fail.
+## Low-level custom policies
+
+For finer control, start from a deny-by-default policy and add rules with `NetworkPolicy.builder()`. Rules are evaluated in order and the first match wins. Enable `strict(true)` to enforce strict hostname checks on domain rules.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { $0.tcp().port(443).denyDomain("blocked.github.com") }
+    .egress { $0.tcp().port(443).allowDomain("api.github.com") }
+    .egress { $0.tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+
+let sandbox = try await Sandbox.builder("api-client")
+    .image("alpine")
+    .network {
+        $0.policy(policy).strict(true)
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.NetworkPolicy
+import dev.microsandbox.Sandbox
+
+val policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress { tcp().port(443).denyDomain("blocked.github.com") }
+    .egress { tcp().port(443).allowDomain("api.github.com") }
+    .egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+
+val sandbox = Sandbox.builder("api-client")
+    .image("alpine")
+    .network {
+        policy(policy)
+        strict(true)
+    }
+    .create()
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress((r) => r.tcp().port(443).denyDomain('blocked.github.com'))
+    .egress((r) => r.tcp().port(443).allowDomain('api.github.com'))
+    .egress((r) => r.tcp().port(443).allowDomainSuffix('alpinelinux.org'));
+
+final sandbox = await Sandbox.builder('api-client')
+    .image('alpine')
+    .network((n) => n.policy(policy).strict(true))
+    .create();
+```
+</CodeGroup>
+
+From a shell inside the sandbox, verify that the allowed host succeeds while other destinations fail:
 
 ```bash
 wget -T 10 -O /dev/null https://api.github.com/
 wget -T 10 -O /dev/null https://example.org/
 ```
 
-## Run offline
+## Port mapping
 
-Call `disableNetwork()` on the sandbox builder before creating it. Guest applications can still use loopback to talk to services inside the same guest.
-
-## Connect the app to a guest server
-
-Publish a TCP port so your app can reach a server running inside the guest. If your server listens on the guest network interface at port 8080, add this to the sandbox builder before creating it.
+Publish a guest TCP port so your mobile app can connect to a server running inside the sandbox over device loopback (`127.0.0.1`). This example maps device port 18080 to guest port 8080:
 
 <CodeGroup>
 ```swift Swift
-builder.port(18080, 8080)
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("local-server")
+    .image("alpine")
+    .port(18080, 8080)
+    .create()
 ```
 
 ```kotlin Kotlin
-builder.port(18080, 8080)
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("local-server")
+    .image("alpine")
+    .port(18080, 8080)
+    .create()
 ```
 
 ```dart Dart
-builder.network((network) => network.port(18080, 8080));
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sandbox = await Sandbox.builder('local-server')
+    .image('alpine')
+    .network((network) => network.port(18080, 8080))
+    .create();
 ```
 </CodeGroup>
 
-Connect to `127.0.0.1:18080` from the device. The default listener binds to the device's loopback interface. The guest service must listen on the guest network interface or on all guest interfaces.
+Connect to `127.0.0.1:18080` from your app. The default listener binds to the device's loopback interface, and the server inside the sandbox must listen on the guest network interface or on `0.0.0.0`.
 
-## Configure DNS or an outbound proxy
+## Rate limits
 
-The Swift and Kotlin network builders can set custom DNS resolvers with `dns()` and an HTTP CONNECT, SOCKS4, or SOCKS5 upstream with `proxy()`. The same builders expose `rateLimiter()` for traffic limits and `tls()` for HTTPS inspection settings. Flutter's Dart builder exposes network policy, TCP ports, secrets, and host CA trust.
+Limit inbound or outbound bandwidth, packet rate, and concurrent TCP or UDP connections on the native networking engine. This example caps outbound traffic at 1 MiB/s with a 512 KiB burst, 1,000 packets per second, 64 TCP connections, and 32 UDP sessions:
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("throttled")
+    .image("alpine")
+    .network {
+        $0.maxTcpConnections(64)
+            .maxUdpConnections(32)
+            .rateLimiter {
+                $0.egress {
+                    $0.bandwidth(1_048_576, 1_000)
+                        .bandwidthBurst(524_288)
+                        .ops(1_000, 1_000)
+                }
+            }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("throttled")
+    .image("alpine")
+    .network {
+        maxTcpConnections(64)
+        maxUdpConnections(32)
+        rateLimiter {
+            egress {
+                bandwidth(1_048_576L, 1_000L)
+                bandwidthBurst(524_288L)
+                ops(1_000L, 1_000L)
+            }
+        }
+    }
+    .create()
+```
+</CodeGroup>
+
+Rate limiters (with independent `egress` and `ingress` buckets) and connection caps are available in Swift and Kotlin. Dart does not expose rate or connection limit builders yet.
+
+## HTTP denial responses
+
+When [TLS inspection](/mobile/networking/tls) is enabled for HTTPS (or for plaintext HTTP), Swift and Kotlin let you return custom HTTP `403 Forbidden` responses when a network rule or secret policy blocks a request. JSON responses include `code`, `message`, and `domain` fields.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("policy-responses")
+    .image("alpine")
+    .interceptTls()
+    .network {
+        $0.http {
+            $0.denyResponse(true)
+                .denyResponseFormat(.json)
+                .networkDenyMessage("Blocked by network policy")
+                .secretDenyMessage("Blocked by secret policy")
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.DenyResponseFormat
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("policy-responses")
+    .image("alpine")
+    .interceptTls()
+    .network {
+        http {
+            denyResponse(true)
+            denyResponseFormat(DenyResponseFormat.JSON)
+            networkDenyMessage("Blocked by network policy")
+            secretDenyMessage("Blocked by secret policy")
+        }
+    }
+    .create()
+```
+</CodeGroup>
+
+Dart does not expose the HTTP denial response builder yet.
 
 <Accordion title="Networking in a custom WebView">
 
@@ -97,3 +276,10 @@ The [standalone WebView sample](/mobile/bridge#network) uses a basic bridge for 
 ## Reference
 
 For networking builders, see [Swift](/mobile/sdk/swift/networking), [Kotlin](/mobile/sdk/kotlin/networking), or [Dart](/mobile/sdk/dart/networking). See [Platform support](/getting-started/capabilities#networking-and-secrets) to compare environments.
+
+## Next
+
+- [TLS](/mobile/networking/tls): inspect HTTPS traffic, bypass pinned hosts, and trust device CAs
+- [DNS](/mobile/networking/dns): block domains, pin custom nameservers, and configure rebind protection
+- [Proxies](/mobile/networking/outbound-proxy): route outbound traffic through HTTP CONNECT, SOCKS4, or SOCKS5
+- [Secrets](/mobile/secrets): inject credentials outside the guest using placeholder substitution

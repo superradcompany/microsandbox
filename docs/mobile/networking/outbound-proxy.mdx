@@ -1,0 +1,196 @@
+---
+title: Proxies
+sidebarTitle: Proxies
+"og:title": Mobile sandbox outbound proxies - Microsandbox
+description: "Route mobile sandbox traffic through HTTP CONNECT, SOCKS4, or SOCKS5."
+icon: "route"
+---
+
+Configure one HTTP CONNECT, SOCKS4, or SOCKS5 proxy for outbound sandbox traffic from the native networking engine. Guest programs connect to their normal destinations, and your mobile app routes eligible traffic through the configured proxy automatically.
+
+Dart does not expose an outbound proxy builder yet. The examples below apply to Swift and Kotlin.
+
+## Supported proxies
+
+| Proxy | Authentication | Traffic |
+| --- | --- | --- |
+| HTTP CONNECT | Optional username and password | TCP |
+| SOCKS4 | None | TCP |
+| SOCKS4 | Optional user ID | TCP |
+| SOCKS5 | None | TCP and non-DNS UDP |
+| SOCKS5 | Optional username and password | TCP and non-DNS UDP |
+
+You can configure only one proxy per sandbox using an `IP:port` address. A SOCKS4 user ID identifies the caller; it is not a password. Proxy settings can be attached directly on the sandbox builder or inside the network configuration block.
+
+## Configure a proxy
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("proxied")
+    .image("alpine")
+    .proxy { $0.socks5("127.0.0.1:1080") }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("proxied")
+    .image("alpine")
+    .proxy { socks5("127.0.0.1:1080") }
+    .create()
+```
+</CodeGroup>
+
+## HTTP CONNECT
+
+HTTP CONNECT opens a TCP tunnel through an HTTP proxy. It supports optional HTTP Basic authentication and TCP only; UDP is unsupported. The native engine resolves and checks the destination against DNS and egress policy before sending the destination IP and port in the CONNECT request. The proxy address must be an IP address and port.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("proxied")
+    .image("alpine")
+    .proxy { $0.httpConnect("127.0.0.1:3128") }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("proxied")
+    .image("alpine")
+    .proxy { httpConnect("127.0.0.1:3128") }
+    .create()
+```
+</CodeGroup>
+
+## SOCKS4 user ID
+
+Add an optional user ID when your SOCKS4 proxy identifies callers.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("socks4-client")
+    .image("alpine")
+    .proxy {
+        $0.socks4("127.0.0.1:1080")
+            .userId("mobile-app")
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("socks4-client")
+    .image("alpine")
+    .proxy {
+        socks4("127.0.0.1:1080")
+            .userId("mobile-app")
+    }
+    .create()
+```
+</CodeGroup>
+
+The user ID must contain 1 to 255 bytes and cannot contain a null byte. Omit it to use SOCKS4 without a user ID.
+
+## SOCKS5 credentials
+
+SOCKS5 supports optional username and password authentication. Reference the password from a process environment variable rather than placing it directly in sandbox configuration.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("socks5-client")
+    .image("alpine")
+    .proxy {
+        $0.socks5("127.0.0.1:1080")
+            .credentials("app", password: .env("SOCKS5_PASS"))
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ProxyPasswordEnv
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("socks5-client")
+    .image("alpine")
+    .proxy {
+        socks5("127.0.0.1:1080")
+            .credentials("app", ProxyPasswordEnv.env("SOCKS5_PASS"))
+    }
+    .create()
+```
+</CodeGroup>
+
+- **Password source:** The native engine reads the referenced environment variable from your app process when the sandbox starts. Mobile SDKs do not expose an OS credential-store lookup for proxy passwords, so ensure the variable is set before creating the sandbox.
+- **Kotlin overload:** Kotlin also accepts the environment variable name directly with `credentials("app", "SOCKS5_PASS")`.
+- **Requirements:** The username and password must each contain 1 to 255 bytes. Startup fails if the variable is missing, empty, or invalid.
+
+<Warning>
+SOCKS5 authentication does not encrypt credentials in transit. Use a trusted loopback tunnel or private encrypted transport between the device and your proxy.
+</Warning>
+
+## HTTP CONNECT credentials
+
+HTTP CONNECT supports optional HTTP Basic authentication, reading the password from a process environment variable when the sandbox starts.
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let sandbox = try await Sandbox.builder("corp-proxy")
+    .image("alpine")
+    .network {
+        $0.proxy {
+            $0.httpConnect("127.0.0.1:8080")
+                .credentials("app", password: .env("PROXY_PASS"))
+        }
+    }
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.ProxyPasswordEnv
+import dev.microsandbox.Sandbox
+
+val sandbox = Sandbox.builder("corp-proxy")
+    .image("alpine")
+    .network {
+        proxy {
+            httpConnect("127.0.0.1:8080")
+                .credentials("app", ProxyPasswordEnv.env("PROXY_PASS"))
+        }
+    }
+    .create()
+```
+</CodeGroup>
+
+- **Password source:** Set the environment variable in your app process before calling `create()`. Restart the sandbox after changing the value.
+- **Kotlin overload:** Kotlin also offers `credentials("app", "PROXY_PASS")`.
+- **407 responses:** A proxy that requires authentication is refused rather than retried without credentials.
+
+<Warning>
+HTTP Basic authentication does not encrypt credentials in transit. Use a trusted loopback tunnel or private encrypted transport between the device and your proxy.
+</Warning>
+
+## Behavior and limits
+
+- Network policy is evaluated against the sandbox's actual destination before the proxy connection is opened.
+- HTTP CONNECT and SOCKS4 support TCP only. Non-DNS UDP is blocked while either is configured, and SOCKS4 cannot reach IPv6 destinations.
+- SOCKS5 uses `CONNECT` for TCP and `UDP ASSOCIATE` for non-DNS UDP.
+- DNS uses the sandbox's [DNS forwarder](/mobile/networking/dns) instead of the configured proxy. This includes plain DNS, DNS over TCP, and DNS over TLS.
+- Connections to `host.microsandbox.internal` bypass the proxy automatically. Custom per-host proxy bypass lists are not exposed on mobile proxy builders.
+- [TLS inspection](/mobile/networking/tls) and [secret substitution](/mobile/secrets) continue to work alongside an outbound proxy.
+
+## Reference
+
+For exact proxy builder APIs, see [Swift](/mobile/sdk/swift/networking) or [Kotlin](/mobile/sdk/kotlin/networking). Return to [Networking overview](/mobile/networking).

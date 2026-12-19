@@ -1,6 +1,8 @@
 ---
-title: Overview
-description: Control network access and isolation
+title: Networking
+sidebarTitle: Overview
+"og:title": Sandbox networking and egress policies - Microsandbox
+description: "Control outbound access, policies, and port publishing."
 keywords: ["sandbox networking", "network policy", "port forwarding", "egress"]
 icon: "network-wired"
 ---
@@ -519,7 +521,7 @@ For plaintext HTTP, microsandbox can inspect the `Host` header and require it to
 
 Strict hostname policy is enabled by default. When the policy allows a request by hostname, strict mode denies it unless microsandbox can inspect the request authority. IP, CIDR, group, and default allow rules are outside this hostname check. Set `--net-strict=false` or `network.strict: false` in sandbox configuration to opt out.
 
-TLS interception uses port `443` by default. A custom port list replaces that default, so include `443` if you also need to intercept standard HTTPS. See [how to configure intercepted ports](/desktop/native/networking/tls#intercepted-ports).
+TLS interception uses port `443` by default. A custom port list replaces that default, so include `443` if you also need to intercept standard HTTPS. See [intercepted ports](/desktop/native/networking/tls#intercepted-ports).
 
 Outside DNS forwarding, strict mode denies UDP traffic, including QUIC and HTTP/3, when the first matching rule allows it by hostname. For WebSockets, strict mode verifies the hostname during the handshake and permits frames after the upstream server confirms the upgrade.
 
@@ -890,23 +892,23 @@ JSON responses use `Content-Type: application/json`. Match `code` to identify th
 
 **Network policy response**
 
-<div className="msb-output">
-  <span>{`{`}</span>
-  <span>{`  "code": "network_policy_denied",`}</span>
-  <span>{`  "message": "Request blocked by network policy.",`}</span>
-  <span>{`  "domain": "example.com"`}</span>
-  <span>{`}`}</span>
-</div>
+```json
+{
+  "code": "network_policy_denied",
+  "message": "Request blocked by network policy.",
+  "domain": "example.com"
+}
+```
 
 **Secret policy response**
 
-<div className="msb-output">
-  <span>{`{`}</span>
-  <span>{`  "code": "secret_policy_denied",`}</span>
-  <span>{`  "message": "Request blocked by secret policy.",`}</span>
-  <span>{`  "domain": "example.com"`}</span>
-  <span>{`}`}</span>
-</div>
+```json
+{
+  "code": "secret_policy_denied",
+  "message": "Request blocked by secret policy.",
+  "domain": "example.com"
+}
+```
 
 Both custom messages are JSON-escaped. An omitted message uses the default; an explicit empty message stays empty when the SDK can represent it. Text mode works with older runtimes that support denial responses. Explicit JSON mode requires the new runtime capability; the SDK returns an upgrade-required error before launch or replacement if it is missing. Newly persisted configurations retain whether HTTP settings were omitted, so restarting with an older runtime preserves the same selection rule. Older saved configurations containing concrete HTTP settings without omission information are treated as explicit.
 

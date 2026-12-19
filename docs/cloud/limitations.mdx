@@ -1,32 +1,38 @@
 ---
-title: "Plan and resource limits"
-sidebarTitle: "Resource limits"
-description: "Supported options, rejected local settings, and storage, networking, and observability limits on Cloud."
+title: Limitations
+sidebarTitle: Limitations
+"og:title": Microsandbox Cloud limitations - Microsandbox
+description: "Differences between Cloud and local sandboxes, plan limits, and rejected local options."
+icon: "circle-info"
 ---
 
-## Storage and snapshots
+Cloud manages the hypervisor, storage, and network perimeter for you. Some local workflows work differently on Cloud, and local-only host options are rejected during validation.
 
-Use a [temporary sandbox](/cloud/quickstart) for a single job. To keep a sandbox after it stops, choose a [plan with persistent storage](/cloud/pricing). Stop a sandbox before [saving a disk snapshot](/cloud/sandboxes/lifecycle). Create [named volumes](/cloud/sandboxes/volumes) before mounting them; quotas use whole GiB.
+## Plan limits
 
-Cloud snapshots are **disk-only**. Full memory checkpoints, live forks, local archive restore flags, and local resource-inheritance overrides are not supported on Cloud.
+| Capability | Free | Paid (Builder / Teams) |
+| --- | --- | --- |
+| **Sandboxes** | Temporary only (up to 1 hour) | Temporary and persistent |
+| **Compute** | Shared | Shared and Performance |
+| **Services per org** | 100 | 1,000 |
+| **Services per sandbox** | 20 | 20 |
 
-## Changing a running sandbox
+See [Pricing](/cloud/pricing) for rates and included credits, and [Service limits](/cloud/services) for forwarding details.
 
-Choose memory, CPUs, and mounts when you create the sandbox. To change them, start a replacement. You can rotate a secret’s value, update allowed hosts, or remove a secret while the sandbox runs. Schedule other [secret changes](/cloud/sandboxes/secrets) for the next start.
+## Key differences from local sandboxes
 
-## Access, logs, and metrics
+- **Snapshots:** Disk-only from stopped persistent sandboxes. Full memory checkpoints, live forks, and `.msb` archive imports are unavailable. See [Snapshots](/cloud/sandboxes/snapshots).
+- **Resizing:** Set CPU, memory, and mounts at creation; start a new sandbox to change size. Only [secrets](/cloud/sandboxes/secrets) can be updated on a running sandbox.
+- **Volumes:** Pre-create [named volumes](/cloud/sandboxes/volumes) (whole GiB quotas) before mounting. Host bind mounts and inline volume creation are rejected.
+- **Background jobs:** Detached jobs (`execDetached`) are unsupported. Run long-lived processes in a persistent sandbox and expose them with a [Service](/cloud/sandboxes/services).
+- **Logs and metrics:** Live log streaming is supported, while bounded historical SDK logs and SDK `metrics()` return unsupported errors. Use [Monitoring](/cloud/monitoring) or the REST API for metrics and retained logs.
+- **Access:** Use a [Service](/cloud/sandboxes/services) for public HTTPS URLs or [SSH](/cloud/sandboxes/ssh) for an interactive shell.
 
-- Use a [Service](/cloud/sandboxes/services) for a public HTTPS address, or [SSH](/cloud/sandboxes/ssh) for an interactive shell.
-- **Logs:** Live log following is supported (with restrictions on tail and time-range options). Bounded historical log reads return an unsupported-operation error. Retain a copy of the [live stream](/cloud/monitoring) in your own logging system when you need history after a stop.
-- **Metrics:** SDK `metrics()` and `metrics_stream()` return local-only errors on Cloud. Use the Cloud dashboard or REST API for hosted metrics.
+## Local-only options rejected on Cloud
 
-## Settings rejected by Cloud
+Because Cloud owns the host perimeter, validation rejects these local settings up front:
 
-Because Cloud manages the underlying hypervisor and network perimeter, local host controls are rejected during validation:
-
-| Category | Unsupported on Cloud |
-| --- | --- |
-| **Runtime & compute** | Local runtime selection (`--wasm` / `--vm`), nested virtualization, local CPU/memory ceilings, and host CPU affinity |
-| **Images & storage** | Custom registry CA bundles, local image caches, inline named-volume creation, sandbox-owned local storage, non-managed root disks, and host bind mounts |
-| **Networking** | Direct host port mappings, custom DNS resolvers, host CA trust, network rate limiting, custom NAT64 prefixes, outbound proxies, HTTP deny responses, inbound TCP tuning, and vsock |
-| **Secrets & telemetry** | Store-backed secret sources and local metrics sampling overrides |
+- **Runtime and compute:** `--wasm` / `--vm` runtime selection, nested virtualization, CPU/memory resize ceilings, and host CPU affinity.
+- **Images and storage:** custom registry CA bundles, local image caches, inline named-volume creation, sandbox-owned local storage, non-managed root disks, and host bind mounts.
+- **Networking:** direct host port mappings, custom DNS resolvers, host CA trust, rate limiting, custom NAT64 prefixes, outbound proxies, HTTP deny responses, inbound TCP tuning, and vsock.
+- **Secrets and telemetry:** store-backed secret sources and local metrics sampling overrides.

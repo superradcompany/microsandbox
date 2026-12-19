@@ -1,7 +1,9 @@
 ---
-title: "iOS with WKWebView"
-sidebarTitle: "iOS with WKWebView"
-description: "Load the bundled Linux environment in a WKWebView and connect it to Swift."
+title: iOS
+sidebarTitle: iOS
+"og:title": iOS WKWebView integration - Microsandbox
+description: Load the bundled Linux runtime in WKWebView and connect it to Swift.
+icon: "apple"
 ---
 
 Add `ios/MsbWebViewBridge.swift` from the [mobile example](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd/examples/mobile-wasm/ios) to your target. Set `bundledWebURL` to the directory containing the [web assets](/mobile/quickstart#prepare-the-assets). Set `workspaceURL` to a directory your app can write.
@@ -22,4 +24,4 @@ Keep the handler name `msbBridge`. The web page sends requests through `window.w
 
 Load the bundled page, then check for a successful boot. Write a file in the mounted folder and verify it appears under `workspaceURL`. Test backgrounding on a real device. Save a session while the view is still active if the user needs to continue later.
 
-[See how the native bridge works](/mobile/bridge).
+See the [native bridge](/mobile/bridge).

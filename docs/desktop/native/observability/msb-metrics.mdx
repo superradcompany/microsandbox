@@ -1,7 +1,8 @@
 ---
 title: Observability
 sidebarTitle: Observability
-description: Export microsandbox metrics to an OpenTelemetry-compatible backend
+"og:title": Export sandbox metrics via OpenTelemetry - Microsandbox
+description: Export host and sandbox metrics to OpenTelemetry backends.
 icon: "gauge"
 ---
 
@@ -305,22 +306,22 @@ Use `msb-metrics <command> --help` to see the same options in your terminal.
   <Accordion title="msb-metrics otel">
 Export metrics over OTLP.
 
-<div className="msb-output">
-  <span>{`msb-metrics otel --endpoint=<URL>`}</span>
-  <span>{`                 [--protocol=grpc|http]`}</span>
-  <span>{`                 [--compression=none|gzip]`}</span>
-  <span>{`                 [--ca-cert=<path>]`}</span>
-  <span>{`                 [--header=KEY=VALUE]...`}</span>
-  <span>{`                 [--resource=KEY=VALUE]...`}</span>
-  <span>{`                 [--emit-run-id] [--emit-pid]`}</span>
-  <span>{`                 [--collect-interval=<dur>]`}</span>
-  <span>{`                 [--flush-interval=<dur>]`}</span>
-  <span>{`                 [--max-buffered=<n>]`}</span>
-  <span>{`                 [--export-timeout=<dur>]`}</span>
-  <span>{`                 [--msb-home=<path>]`}</span>
-  <span>{`                 [--no-labels]`}</span>
-  <span>{`                 [--exclude-label-key=<key>]...`}</span>
-</div>
+```text
+msb-metrics otel --endpoint=<URL>
+                 [--protocol=grpc|http]
+                 [--compression=none|gzip]
+                 [--ca-cert=<path>]
+                 [--header=KEY=VALUE]...
+                 [--resource=KEY=VALUE]...
+                 [--emit-run-id] [--emit-pid]
+                 [--collect-interval=<dur>]
+                 [--flush-interval=<dur>]
+                 [--max-buffered=<n>]
+                 [--export-timeout=<dur>]
+                 [--msb-home=<path>]
+                 [--no-labels]
+                 [--exclude-label-key=<key>]...
+```
 
 **Connection**
 
@@ -356,15 +357,15 @@ Export metrics over OTLP.
   <Accordion title="msb-metrics stdout">
 Print one human-readable line per snapshot without an OTLP receiver.
 
-<div className="msb-output">
-  <span>{`msb-metrics stdout [--collect-interval=<dur>]`}</span>
-  <span>{`                   [--flush-interval=<dur>]`}</span>
-  <span>{`                   [--max-buffered=<n>]`}</span>
-  <span>{`                   [--export-timeout=<dur>]`}</span>
-  <span>{`                   [--msb-home=<path>]`}</span>
-  <span>{`                   [--no-labels]`}</span>
-  <span>{`                   [--exclude-label-key=<key>]...`}</span>
-</div>
+```text
+msb-metrics stdout [--collect-interval=<dur>]
+                   [--flush-interval=<dur>]
+                   [--max-buffered=<n>]
+                   [--export-timeout=<dur>]
+                   [--msb-home=<path>]
+                   [--no-labels]
+                   [--exclude-label-key=<key>]...
+```
 
 The output is intended for inspection, not production parsers.
   </Accordion>

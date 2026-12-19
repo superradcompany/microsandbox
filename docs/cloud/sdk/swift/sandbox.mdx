@@ -1,9 +1,9 @@
 ---
 title: "Sandbox"
-description: "Create and manage a sandbox with Swift on Microsandbox Cloud."
+description: "Create and manage a sandbox with Swift on our cloud."
 ---
 
-[Set up access to Cloud](/cloud/connect) and set `MSB_API_KEY` in the process that runs this code. `RemoteContext.fromEnv()` reads the key and the optional `MSB_API_URL`. Use `RemoteContext.fromProfile("work")` for a saved profile.
+[Set up access to Cloud](/cloud/overview) and set `MSB_API_KEY` in the process that runs this code. `RemoteContext.fromEnv()` reads the key and the optional `MSB_API_URL`. Use `RemoteContext.fromProfile("work")` for a saved profile.
 
 ```swift
 import Microsandbox
@@ -20,6 +20,16 @@ let sb = try await remote.sandbox("workspace")
 public init(apiKey: String, url: String? = nil, requestTimeoutMs: Int? = nil) throws
 public static func fromEnv() throws -> RemoteContext
 public static func fromProfile(_ name: String) throws -> RemoteContext
+public func sandbox(_ name: String = "sandbox") -> SandboxBuilder
+```
+
+Pass `engine: remote.engine` to static `Sandbox` helpers to target your remote context:
+
+```swift
+public static func get(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox
+public static func list(engine: (any SandboxEngine)? = nil) async throws -> SandboxPage
+public static func start(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox
+public static func remove(_ name: String, engine: (any SandboxEngine)? = nil) async throws
 ```
 
 ## Manage the sandbox
@@ -35,7 +45,7 @@ public func config() async throws -> SandboxConfig
 Inspect live metadata, lifecycle state, and persisted configuration.
 
 <Note>
-Bounded historical `logs()` and SDK `metrics()` / `metricsStream()` are not supported on Cloud and return unsupported or local-only errors. Stream live output while the sandbox runs, or view metrics through the Cloud dashboard and REST API. See [Cloud monitoring](/cloud/monitoring).
+Bounded historical `logs()` and SDK `metrics()` are not supported on Cloud and return unsupported or local-only errors. Stream live output while the sandbox runs, or view metrics through the Cloud dashboard and REST API. See [Cloud monitoring](/cloud/monitoring).
 </Note>
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>

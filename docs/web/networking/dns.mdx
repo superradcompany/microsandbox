@@ -1,0 +1,101 @@
+---
+title: DNS
+sidebarTitle: DNS
+"og:title": Browser sandbox DNS configuration - Microsandbox
+description: "Pin DNS resolvers, block domains, and stop DNS rebinding over Wisp."
+icon: "magnifying-glass"
+---
+
+Control how browser sandboxes resolve hostnames over a Wisp relay. Pin custom UDP nameservers, filter private answers with DNS rebinding protection, and block unwanted domains before lookups leave the browser.
+
+Custom DNS resolver settings are exposed in TypeScript. In Flutter Web, you can still block domains through a network policy.
+
+## DNS as egress
+
+Every DNS lookup in a browser sandbox passes through the WebAssembly networking engine before leaving over your Wisp relay.
+
+| Rule type | How it applies to DNS |
+| --- | --- |
+| Domain or domain suffix | Matches the requested hostname before resolution. |
+| IP or CIDR | Checked against resolved answers; matching answers are dropped. |
+| Address group | Blocks private, loopback, link-local, and metadata answers when denied. |
+
+DNS rebinding protection is enabled by default. Before returning resolved addresses to the guest, the networking engine strips private, loopback, link-local, and reserved IP answers unless your policy explicitly allows them, and drops any answer matching an unconditional IP, CIDR, or address-group deny rule.
+
+## Blocking domains
+
+Domain and suffix denials are defined on `NetworkPolicy` and evaluated before any DNS lookup is forwarded. Denied names return empty answers immediately.
+
+<CodeGroup>
+```typescript TypeScript
+import { NetworkPolicy, Sandbox } from "@microsandbox/wasm";
+
+const policy = NetworkPolicy.builder()
+  .defaultAllow()
+  .egress((r) =>
+    r
+      .denyDomain("malware.example.com")
+      .denyDomainSuffix(".tracking.com"),
+  )
+  .build();
+
+const sb = await Sandbox.builder("safe-dns")
+  .image("alpine")
+  .network((n) => n.wisp("wss://wisp.example.com/").policy(policy))
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+// Requires a Wisp relay configured in the browser host bootstrap.
+final policy = NetworkPolicy.builder()
+    .defaultAllow()
+    .egress((r) => r.denyDomain('malware.example.com'))
+    .build();
+
+final sb = await Sandbox.builder('safe-dns')
+    .image('alpine')
+    .network((n) => n.policy(policy))
+    .create();
+```
+</CodeGroup>
+
+Domain suffix deny rules are exposed in TypeScript.
+
+## Pinning nameservers
+
+By default, a Wisp relay resolves guest lookups and hands back synthetic placeholder addresses mapped to policy-approved domains. When you configure explicit nameservers, the WebAssembly networking engine sends RFC 1035 `A` and `AAAA` queries directly over UDP through your Wisp relay to each resolver in order, advancing to the next server on timeout or error.
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("custom-dns")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .dns((d) =>
+        d
+          .nameservers(["1.1.1.1:53", "9.9.9.9:53"])
+          .rebindProtection(true)
+          .queryTimeoutMs(3_000),
+      ),
+  )
+  .create();
+```
+
+Nameservers accept IP addresses or `host:port` strings and default to port `53`. Query timeouts default to 5,000 ms with a 200 ms floor.
+
+## Domain-based policy rules
+
+The networking engine tracks which hostname produced each resolved address so later TCP and UDP policy checks match domain rules accurately:
+
+- With default Wisp resolution, synthetic IP mappings bind each approved domain to the address handed to the guest.
+- With pinned nameservers, allowed hostname-to-IP bindings are cached using the answer TTL (clamped between 1 and 300 seconds) after rebinding and deny-rule filtering.
+- Direct connections to a hard-coded IP without an allowed SNI hostname do not match domain rules. Add an IP or CIDR rule for that traffic.
+- Custom DNS resolution and domain filtering run inside the WebAssembly networking engine over a Wisp relay. Leave worker mode automatic or pass `.worker(false)` to run inline. Combining `.worker(true)` with DNS or network policies throws `UnsupportedError`.
+
+## Reference
+
+For exact DNS and network APIs, see the [TypeScript Networking SDK](/web/sdk/typescript/networking) and [Dart Networking SDK](/web/sdk/dart/networking). See also [Networking overview](/web/networking) and [TLS](/web/networking/tls).

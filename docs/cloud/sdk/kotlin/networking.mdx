@@ -1,6 +1,6 @@
 ---
 title: "Networking"
-description: "Configure outbound connections with Kotlin on Microsandbox Cloud."
+description: "Configure outbound connections with Kotlin on our cloud."
 ---
 
 Use the [remote context](/cloud/sdk/kotlin/sandbox) to apply the policy at creation.
@@ -22,17 +22,17 @@ val sb = remote.sandbox("offline")
 fun builder(): NetworkPolicyBuilder
 ```
 
-Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp()`, `udp()`), and port range, then attach via `.network { policy(...) }`:
+Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp()`, `udp()`), and port range. Attach via the `.network { policy { ... } }` DSL or pass a `NetworkPolicyBuilder` directly to `policy(...)`:
 
 ```kotlin
-val policy = NetworkPolicy.builder()
-    .defaultDeny()
-    .egress { tcp().port(443).allowDomain("api.example.com") }
-    .egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
-    .build()
-
 val sb = remote.sandbox("restricted")
     .image("alpine")
-    .network { policy(NetworkPolicy(policy)) }
+    .network {
+        policy {
+            defaultDeny()
+            egress { tcp().port(443).allowDomain("api.example.com") }
+            egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+        }
+    }
     .create()
 ```

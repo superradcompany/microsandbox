@@ -1,45 +1,249 @@
 ---
-title: "Cloud volumes"
-sidebarTitle: "Volumes"
-description: "Keep files independently of the sandbox that creates them."
+title: Volumes
+sidebarTitle: Volumes
+"og:title": Cloud persistent volumes - Microsandbox
+description: "Create, mount, and manage persistent named volumes on Cloud."
+icon: "hard-drive"
 ---
 
-## Named volumes
+Volumes store files independently of any sandbox lifecycle. Use named volumes to share data across jobs, or use your organization's default volume to stage files even when no sandbox is running.
 
-[Select Cloud](/cloud/connect#switch-to-cloud) first. Create a volume before mounting it. For a custom quota, use a whole number of GiB.
+## Create a named volume
 
-```bash
-msb volume create reports
-msb run -v reports:/data alpine -- sh -c 'echo ready > /data/status'
-msb run -v reports:/data alpine -- cat /data/status
-```
-
-The second sandbox prints `ready`. The two sandboxes have separate root filesystems. Both see the same directory at `/data`. The volume stays in your account until you remove it.
-
-## Cloud default volume
-
-Your organization’s default volume is available even when no sandbox is running.
+Named volumes on our cloud are directory-backed (`disk` volumes and explicit `capacity` are rejected). Create a volume before mounting it in a sandbox. Optional storage caps (`quota`) must be whole GiB multiples (multiples of `1024` MiB).
 
 <CodeGroup>
 ```typescript TypeScript
+import { Volume } from "microsandbox";
+
+const volume = await Volume.remote()
+  .builder("reports")
+  .quota(2048)
+  .label("team", "data")
+  .create();
+```
+
+```rust Rust
+use microsandbox::Volume;
+
+let volume = Volume::remote()?
+    .builder("reports")
+    .quota(2048)
+    .label("team", "data")
+    .create()
+    .await?;
+```
+
+```python Python
+from microsandbox import Volume
+
+volume = await Volume.remote().create(
+    "reports",
+    quota=2048,
+    labels={"team": "data"},
+)
+```
+
+```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
+volumes, err := m.VolumeRemote()
+if err != nil {
+    return err
+}
+volume, err := volumes.Create(ctx, "reports",
+    m.WithVolumeQuota(2048),
+    m.WithVolumeLabels(map[string]string{"team": "data"}),
+)
+```
+
+```ruby Ruby
+require "microsandbox"
+
+volume = Microsandbox::Volume.remote
+  .builder("reports")
+  .quota(2048)
+  .label("team", "data")
+  .create
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let volume = try await Volume.builder("reports")
+    .engine(remote.engine)
+    .quota(2.gib)
+    .label("team", "data")
+    .create()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.GiB
+import dev.microsandbox.RemoteContext
+import dev.microsandbox.Volume
+
+RemoteContext.fromEnv().use { remote ->
+    val volume = Volume.builder("reports", remote.engine)
+        .quota(2.GiB)
+        .label("team", "data")
+        .create()
+}
+```
+
+```bash CLI
+msb volume create --remote reports
+```
+</CodeGroup>
+
+## Mount a volume in a sandbox
+
+Mount an existing named volume into one or more sandboxes. Data written under the mount path persists after each sandbox stops.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote()
+  .builder("writer")
+  .image("alpine")
+  .volume("/data", (m) => m.named("reports"))
+  .create();
+
+await sb.exec("sh", ["-c", "echo ready > /data/status"]);
+await sb.stop();
+```
+
+```rust Rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::remote()?
+    .builder("writer")
+    .image("alpine")
+    .volume("/data", |m| m.named("reports"))
+    .create()
+    .await?;
+
+sb.exec("sh", ["-c", "echo ready > /data/status"]).await?;
+sb.stop().await?;
+```
+
+```python Python
+from microsandbox import Sandbox, Volume
+
+sb = await Sandbox.remote().create(
+    "writer",
+    image="alpine",
+    volumes={"/data": Volume.named("reports")},
+)
+
+await sb.exec("sh", ["-c", "echo ready > /data/status"])
+await sb.stop()
+```
+
+```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
+sandboxes, err := m.SandboxRemote()
+if err != nil {
+    return err
+}
+sb, err := sandboxes.Create(ctx, "writer",
+    m.WithImage("alpine"),
+    m.WithMounts(map[string]m.MountConfig{
+        "/data": m.Mount.Named("reports", m.MountOptions{}),
+    }),
+)
+if err != nil {
+    return err
+}
+_, err = sb.Exec(ctx, "sh", []string{"-c", "echo ready > /data/status"})
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await remote.sandbox("writer")
+    .image("alpine")
+    .volume("/data") { $0.named("reports") }
+    .create()
+
+_ = try await sb.shell("echo ready > /data/status")
+try await sb.stop()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+
+RemoteContext.fromEnv().use { remote ->
+    val sb = remote.sandbox("writer")
+        .image("alpine")
+        .volume("/data") { named("reports") }
+        .create()
+
+    sb.shell("echo ready > /data/status")
+    sb.stop()
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final config = Sandbox.builder('writer')
+      .image('alpine')
+      .volume('/data', (m) => m.named('reports'))
+      .build();
+  context.client.createSandbox(config);
+  context.client.shell('writer', 'echo ready > /data/status');
+  context.client.stopSandbox('writer');
+} finally {
+  context.close();
+}
+```
+
+```bash CLI
+msb run --remote -v reports:/data alpine -- sh -c 'echo ready > /data/status'
+msb run --remote -v reports:/data alpine -- cat /data/status
+```
+</CodeGroup>
+
+Sandbox-owned local volumes and inline named-volume creation with custom quotas, labels, or disk kinds are rejected on Cloud. Host bind mounts are also rejected; use named volumes or the organization default volume instead.
+
+## Cloud default volume
+
+Your organization's default volume (`GET /v1/volumes/default`) is always present, has no user-assigned name, and cannot be removed. You can read, write, list, copy, rename, and stream files on it directly without booting a sandbox.
+
+<CodeGroup>
+```typescript TypeScript
+import { RemoteContext } from "microsandbox";
+
 const remote = RemoteContext.fromEnv();
 const volume = await remote.volumes.getDefault();
 await volume.fs().write("state.json", JSON.stringify({ ready: true }));
 ```
 
 ```rust Rust
+use microsandbox::RemoteContext;
+
 let remote = RemoteContext::from_env()?;
 let volume = remote.volumes().get_default().await?;
 volume.fs().write("state.json", br#"{"ready":true}"#).await?;
 ```
 
 ```python Python
+from microsandbox import RemoteContext
+
 remote = RemoteContext.from_env()
 volume = await remote.volumes.get_default()
 await volume.fs.write("state.json", b'{"ready": true}')
 ```
 
 ```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
 remote, err := m.RemoteContextFromEnv()
 if err != nil {
     return err
@@ -52,4 +256,21 @@ err = volume.FS().WriteString(ctx, "state.json", `{"ready":true}`)
 ```
 </CodeGroup>
 
-The default volume belongs to your organization. Paths used for a bind mount refer to files in that volume.
+Paths used for cloud host-volume snapshots or bind-style volume paths resolve inside this organization default volume.
+
+## Inspect and remove a volume
+
+Check volume usage (`used_bytes`, `capacity_bytes`, labels, status) or delete a named volume once no sandbox mounts it:
+
+```bash
+msb volumes --remote
+msb volume inspect --remote reports
+msb volume rm --remote reports
+```
+
+In SDKs, `volume.destroy()` deletes the volume by its captured server UUID so a newer volume that reuses the same name is never removed by mistake.
+
+## Reference
+
+- **Volumes SDKs**: [TypeScript](/cloud/sdk/typescript/volumes) · [Rust](/cloud/sdk/rust/volumes) · [Python](/cloud/sdk/python/volumes) · [Go](/cloud/sdk/go/volumes) · [Ruby](/cloud/sdk/ruby/volumes)
+- **CLI commands**: [Volume commands](/cloud/cli/volume-commands)

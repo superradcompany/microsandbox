@@ -1,17 +1,18 @@
 ---
 title: "Sandbox"
-description: "Create and manage a sandbox with Kotlin on Microsandbox Cloud."
+description: "Create and manage a sandbox with Kotlin on our cloud."
 ---
 
-[Set up access to Cloud](/cloud/connect) and set `MSB_API_KEY` in the process that runs this code. `RemoteContext.fromEnv()` reads the key and the optional `MSB_API_URL`. Use `RemoteContext.fromProfile("work")` for a saved profile. Call suspending methods from a coroutine. Close the context when you finish using it.
+[Set up access to Cloud](/cloud/overview) and set `MSB_API_KEY` in the process that runs this code. `RemoteContext.fromEnv()` reads the key and the optional `MSB_API_URL`. Use `RemoteContext.fromProfile("work")` for a saved profile. Call suspending methods from a coroutine and close the context with `.use { ... }` when you finish.
 
 ```kotlin
 import dev.microsandbox.*
 
-val remote = RemoteContext.fromEnv()
-val sb = remote.sandbox("workspace")
-    .image("alpine")
-    .create()
+RemoteContext.fromEnv().use { remote ->
+    val sb = remote.sandbox("workspace")
+        .image("alpine")
+        .create()
+}
 ```
 
 ## RemoteContext
@@ -20,6 +21,16 @@ val sb = remote.sandbox("workspace")
 class RemoteContext(apiKey: String, url: String? = null, requestTimeoutMs: Long? = null) : AutoCloseable
 RemoteContext.fromEnv(): RemoteContext
 RemoteContext.fromProfile(name: String): RemoteContext
+fun sandbox(name: String = "sandbox"): SandboxBuilder
+```
+
+Pass `remote.engine` to `Sandbox` companion helpers to target your remote context:
+
+```kotlin
+suspend fun Sandbox.get(name: String, engine: SandboxEngine? = null): Sandbox
+suspend fun Sandbox.list(engine: SandboxEngine? = null): SandboxPage
+suspend fun Sandbox.start(name: String, engine: SandboxEngine? = null): Sandbox
+suspend fun Sandbox.remove(name: String, engine: SandboxEngine? = null)
 ```
 
 ## Manage the sandbox
@@ -35,7 +46,7 @@ fun config(): SandboxConfig
 Inspect live metadata, lifecycle state, and persisted configuration.
 
 <Note>
-Bounded historical `logs()` and SDK `metrics()` / `metricsStream()` are not supported on Cloud and return unsupported or local-only errors. Stream live output while the sandbox runs, or view metrics through the Cloud dashboard and REST API. See [Cloud monitoring](/cloud/monitoring).
+Bounded historical `logs()` and SDK `metrics()` are not supported on Cloud and return unsupported or local-only errors. Stream live output while the sandbox runs, or view metrics through the Cloud dashboard and REST API. See [Cloud monitoring](/cloud/monitoring).
 </Note>
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>

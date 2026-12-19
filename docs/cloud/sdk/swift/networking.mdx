@@ -1,6 +1,6 @@
 ---
 title: "Networking"
-description: "Configure outbound connections with Swift on Microsandbox Cloud."
+description: "Configure outbound connections with Swift on our cloud."
 ---
 
 Use the [remote context](/cloud/sdk/swift/sandbox) to apply the policy at creation.
@@ -22,14 +22,13 @@ let sb = try await remote.sandbox("offline")
 public static func builder() -> NetworkPolicyBuilder
 ```
 
-Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp`, `udp`), and port range, then attach via `.network { $0.policy(policy) }`:
+Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp`, `udp`), and port range, then pass the `NetworkPolicyBuilder` directly to `.network { $0.policy(policy) }`:
 
 ```swift
 let policy = NetworkPolicy.builder()
     .defaultDeny()
     .egress { $0.tcp().port(443).allowDomain("api.example.com") }
     .egress { $0.tcp().port(443).allowDomainSuffix("alpinelinux.org") }
-    .build()
 
 let sb = try await remote.sandbox("restricted")
     .image("alpine")

@@ -1,0 +1,78 @@
+---
+title: Labels
+sidebarTitle: Labels
+"og:title": Browser sandbox labels - Microsandbox
+description: "Attach metadata labels to browser sandboxes and filter active sessions."
+icon: "tags"
+---
+
+Labels are key-value strings attached to a sandbox when you create it. Use them to tag browser sessions by user, workspace, or environment so your app can group and filter active sandboxes.
+
+Avoid keys starting with the reserved prefixes `sandbox.`, `microsandbox.`, or `service.`. Those namespaces are reserved for runtime metadata.
+
+## Add at create time
+
+Attach labels on the builder before calling `create()`. TypeScript supports single `.label()` calls and bulk `.labels()` objects; Dart supports repeatable `.label()` calls.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("worker")
+  .image("alpine")
+  .label("team", "frontend")
+  .labels({ env: "staging", tenant: "acme" })
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('worker')
+    .image('alpine')
+    .label('team', 'frontend')
+    .label('env', 'staging')
+    .label('tenant', 'acme')
+    .create();
+```
+</CodeGroup>
+
+## Select in bulk
+
+Inspect a single sandbox's labels through `info().labels`, or list all active sandboxes with `Sandbox.list()` and filter the returned `SandboxInfo` items by label in your application code.
+
+<CodeGroup>
+```typescript TypeScript
+const info = await sb.info();
+console.log(info.labels.team, info.labels.env);
+
+const page = await Sandbox.list();
+const stagingWorkers = page.items.filter(
+  (item) => item.labels.env === "staging" && item.labels.team === "frontend",
+);
+
+console.log(stagingWorkers.map((item) => item.name));
+```
+
+```dart Dart
+final info = await sb.info();
+print('${info.labels['team']} (${info.labels['env']})');
+
+final items = await Sandbox.list();
+final stagingWorkers = items.where(
+  (item) => item.labels['env'] == 'staging' && item.labels['team'] == 'frontend',
+);
+
+print(stagingWorkers.map((item) => item.name).toList());
+```
+</CodeGroup>
+
+## Change while running
+
+Labels cannot be edited live on a running browser sandbox. In the browser runtime, `modify()` updates CPUs and memory only.
+
+In TypeScript, you can add or override labels when restoring a snapshot with `Sandbox.restoreFrom(snapshot).label("env", "preview").restore()`.
+
+## Reference
+
+For exact label and sandbox-listing APIs, see the [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox) and [Dart Sandbox SDK](/web/sdk/dart/sandbox). See also [Lifecycle](/web/lifecycle).

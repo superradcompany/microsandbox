@@ -16,7 +16,7 @@ Future<ExecOutput> execDefault()
 Future<ExecOutput> shell(String script)
 ```
 
-Run a command inside the sandbox and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
+Run a command inside the sandbox and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`). `ExecOptionsBuilder` supports `.arg(value)`, `.args(values)`, `.cwd(path)`, `.user(value)`, `.env(key, value)`, `.timeoutMilliseconds(ms)`, `.tty([enabled])`, and `.ttySize(rows, cols)`.
 
 <Accordion title="Example">
 
@@ -27,7 +27,7 @@ final out = await sb.execWith(
       .args(['-c', 'echo \$GREETING'])
       .cwd('/tmp')
       .env('GREETING', 'hello')
-      .timeoutMs(5000),
+      .timeoutMilliseconds(5000),
 );
 print(out.stdout());
 ```
@@ -88,3 +88,16 @@ Start a detached background job and control it via `Job`:
 | `wait()` | `Future<int> wait()` |
 | `signal()` | `Future<void> signal(int sig)` |
 | `kill()` | `Future<void> kill()` |
+
+<Accordion title="Example">
+
+```dart
+final job = await sb.execDetached('sh', ['-c', 'sleep 1 && echo done']);
+final info = await job.inspect();
+print('${info.id}: ${info.state}');
+
+final exitCode = await job.wait();
+print('exit: $exitCode');
+```
+
+</Accordion>

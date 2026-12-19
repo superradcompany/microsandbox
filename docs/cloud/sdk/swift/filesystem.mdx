@@ -1,6 +1,6 @@
 ---
 title: "Filesystem"
-description: "Read and write guest files with Swift on Microsandbox Cloud."
+description: "Read and write guest files with Swift on our cloud."
 ---
 
 ## SandboxFsOps (`sb.fs()`)
@@ -32,8 +32,8 @@ Inspect guest directory contents and file metadata.
 public func mkdir(_ path: String) async throws
 public func remove(_ path: String) async throws
 public func removeDir(_ path: String) async throws
-public func copy(from src: String, to dst: String) async throws
-public func rename(from src: String, to dst: String) async throws
+public func copy(from: String, to: String) async throws
+public func rename(from: String, to: String) async throws
 ```
 
 Manage guest files and directories.
@@ -41,7 +41,9 @@ Manage guest files and directories.
 #### <span className="msb-recv">fs.</span><span className="msb-hn">copyFromHost()</span> / <span className="msb-hn">copyToHost()</span>
 
 ```swift
+public func copyFromHost(hostPath: URL, guestPath: String) async throws
 public func copyFromHost(hostPath: String, guestPath: String) async throws
+public func copyToHost(guestPath: String, hostPath: URL) async throws
 public func copyToHost(guestPath: String, hostPath: String) async throws
 ```
 
@@ -51,8 +53,8 @@ Transfer files between your computer and the sandbox guest filesystem.
 
 ```swift
 let fs = sb.fs()
-try await fs.copyFromHost(hostPath: inputURL.path, guestPath: "/tmp/input.bin")
-try await fs.copyToHost(guestPath: "/tmp/output.bin", hostPath: outputURL.path)
+try await fs.copyFromHost(hostPath: inputURL, guestPath: "/tmp/input.bin")
+try await fs.copyToHost(guestPath: "/tmp/output.bin", hostPath: outputURL)
 ```
 
 </Accordion>

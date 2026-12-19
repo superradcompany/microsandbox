@@ -5,10 +5,20 @@ description: "Handle configuration and runtime errors in Flutter Web."
 
 ## MicrosandboxException
 
-The SDK reports validation and runtime failures through `MicrosandboxException`, carrying a typed `MicrosandboxErrorCode` (`code`) and human-readable `message`:
+```dart
+class MicrosandboxException implements Exception {
+  final MicrosandboxErrorCode code;
+  final String message;
+
+  const MicrosandboxException(this.code, this.message);
+  factory MicrosandboxException.fromWire(String? code, String message);
+}
+```
+
+All Dart and Flutter SDK validation, bridge, and runtime failures throw `MicrosandboxException`, carrying a typed `MicrosandboxErrorCode` (`code`, with wire string `code.wireCode`) and human-readable `message`:
 
 ```dart
-import 'package:microsandbox/microsandbox.dart';
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
 try {
   final out = await sb.exec('sh', ['-c', 'echo ok']);
@@ -21,12 +31,47 @@ try {
       print('Command timed out: ${e.message}');
     case MicrosandboxErrorCode.sandboxNotFound:
       print('Sandbox not found: ${e.message}');
+    case MicrosandboxErrorCode.unsupported:
+      print('Unsupported in this environment: ${e.message}');
     default:
-      print('${e.code}: ${e.message}');
+      print('${e.code.wireCode}: ${e.message}');
   }
 }
 ```
 
-### Error sources
+## MicrosandboxErrorCode
 
-Invalid settings can fail before the sandbox starts. Check `e.code` for `invalidConfig` or `networkBuilder`. If a command ran, check its exit code and read `out.stderr()`.
+`MicrosandboxErrorCode.fromWire(raw)` maps camelCase and snake_case wire codes from the `msb.v1` bridge (including aliases such as `TIMEOUT`, `NOT_FOUND`, `ALREADY_EXISTS`, `NOT_RUNNING`, and `PROTOCOL_ERROR`) to the typed enum values below:
+
+| Enum value | Wire code | Meaning |
+|---|---|---|
+| `agentClient` | `'agentClient'` | Guest agent transport or RPC failure. |
+| `bootStart` | `'bootStart'` | Guest kernel or init startup failure. |
+| `execFailed` | `'execFailed'` | Command failed to launch or stream errored. |
+| `execTimeout` | `'execTimeout'` | Command exceeded its configured timeout. |
+| `invalidConfig` | `'invalidConfig'` | Invalid sandbox or volume configuration, or missing default engine. |
+| `io` | `'io'` | Host or bridge I/O failure. |
+| `networkBuilder` | `'networkBuilder'` | Invalid network policy or builder configuration. |
+| `noDefaultCommand` | `'noDefaultCommand'` | `execDefault()` called with no configured entrypoint or cmd. |
+| `patchFailed` | `'patchFailed'` | Boot-time filesystem patch failed. |
+| `protocol` | `'protocol'` | Malformed or unexpected `msb.v1` bridge protocol reply. |
+| `runtime` | `'runtime'` | Browser runtime failure or missing `window.__msbWebBridge`. |
+| `sandboxAlreadyExists` | `'sandboxAlreadyExists'` | Sandbox with the same name is already running without `.replace()`. |
+| `sandboxFsOps` | `'sandboxFsOps'` | Guest filesystem operation failed. |
+| `sandboxNotFound` | `'sandboxNotFound'` | Requested sandbox does not exist. |
+| `sandboxNotRunning` | `'sandboxNotRunning'` | Operation requires a running sandbox. |
+| `sandboxStillRunning` | `'sandboxStillRunning'` | Operation requires a stopped sandbox. |
+| `snapshotAlreadyExists` | `'snapshotAlreadyExists'` | Snapshot with the same identifier already exists. |
+| `snapshotNotFound` | `'snapshotNotFound'` | Snapshot could not be found in browser storage. |
+| `stopTimeout` | `'stopTimeout'` | Sandbox did not shut down within the stop timeout. |
+| `unsupported` | `'unsupported'` | Feature unsupported in this environment (for example `cpus > 1` without JSPI or secret rotation without a Wisp relay). |
+| `unsupportedOperation` | `'unsupportedOperation'` | Operation unsupported by the active runtime (for example `runtime('vm')`). |
+| `volumeAlreadyExists` | `'volumeAlreadyExists'` | Named volume already exists. |
+| `volumeNotFound` | `'volumeNotFound'` | Named volume does not exist. |
+| `custom` | `'custom'` | Unrecognized custom wire error code. |
+
+### Common Flutter Web causes
+
+- **`runtime` before boot**: `window.__msbWebBridge` was not attached before calling `.create()`. Load `@microsandbox/wasm/webview-host` and call `attachFlutterWebBridge()` before Flutter starts.
+- **`invalidConfig` before boot**: No default `WebViewBridgeEngine` is registered, or the sandbox config is invalid. Import `package:microsandbox_flutter/microsandbox_flutter.dart` or call `Microsandbox.setDefaultEngine(...)`.
+- **Non-zero command exit**: A command that runs and exits non-zero returns an `ExecOutput` with `out.success == false` rather than throwing; inspect `out.code` and `out.stderr()`.

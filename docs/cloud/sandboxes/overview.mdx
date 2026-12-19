@@ -1,13 +1,164 @@
 ---
-title: "Cloud sandboxes"
-sidebarTitle: "Overview"
-description: "Decide what needs to survive the end of a job."
+title: Sandboxes
+sidebarTitle: Overview
+"og:title": Cloud sandboxes overview - Microsandbox
+description: "Choose between temporary jobs, persistent sandboxes, and shared volumes."
+icon: "circle-info"
 ---
 
-For a build, test run, or file conversion, start a [temporary sandbox](/cloud/quickstart). Return the result to your application before the process exits.
+Sandboxes on our cloud are isolated Linux microVMs managed by the cloud API. Choose the storage model that matches what needs to survive when a job finishes.
 
-For a development environment, [create a named sandbox](/cloud/sandboxes/overview#keep-a-named-sandbox) on a plan with persistent storage. You can stop it between sessions. The next start boots Linux with your files in place.
+| Model | Lifetime | Best for |
+| --- | --- | --- |
+| **Temporary** | Deleted automatically when stopped | Single builds, test runs, code execution, file conversion |
+| **Persistent named sandbox** | Disk retained across stop and start (requires a [paid plan](/cloud/pricing)) | Long-lived workspaces, iterative agent tasks, base environments for disk snapshots |
+| **[Named volume](/cloud/sandboxes/volumes)** | Independent of any sandbox | Shared datasets, caches, build artifacts reused across jobs |
 
-For a dataset used by several jobs, [create a volume](/cloud/sandboxes/volumes). Its lifetime is independent of any one sandbox.
+For a single job that does not need to keep disk state, follow the [quickstart](/cloud/quickstart).
 
-[Choose an SDK](/cloud/sdk/overview) or use the [CLI](/cloud/cli/overview) to start a sandbox.
+## Keep a named sandbox
+
+Create a persistent named sandbox so you can run multiple commands, stop compute between sessions, and resume later with your root filesystem intact.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote()
+  .builder("workshop")
+  .image("python:3.12")
+  .memory(512)
+  .create();
+
+const out = await sb.exec("python", ["-c", "print('ready')"]);
+console.log(out.stdout().trimEnd());
+```
+
+```rust Rust
+use microsandbox::Sandbox;
+
+let sb = Sandbox::remote()?
+    .builder("workshop")
+    .image("python:3.12")
+    .memory(512)
+    .create()
+    .await?;
+
+let out = sb.exec("python", ["-c", "print('ready')"]).await?;
+print!("{}", out.stdout()?);
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sb = await Sandbox.remote().create(
+    "workshop",
+    image="python:3.12",
+    memory=512,
+)
+
+out = await sb.exec("python", ["-c", "print('ready')"])
+print(out.stdout_text, end="")
+```
+
+```go Go
+import (
+    "fmt"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+sandboxes, err := m.SandboxRemote()
+if err != nil {
+    return err
+}
+sb, err := sandboxes.Create(ctx, "workshop",
+    m.WithImage("python:3.12"),
+    m.WithMemory(512),
+)
+if err != nil {
+    return err
+}
+
+out, err := sb.Exec(ctx, "python", []string{"-c", "print('ready')"})
+if err != nil {
+    return err
+}
+fmt.Print(out.Stdout())
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sb = Microsandbox::Sandbox.remote.create(
+  "workshop",
+  image: "python:3.12",
+  memory: 512
+)
+
+out = sb.exec("python", ["-c", "print('ready')"])
+puts out.stdout
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await remote.sandbox("workshop")
+    .image("python:3.12")
+    .memory(512.mib)
+    .create()
+
+let out = try await sb.exec("python", args: ["-c", "print('ready')"])
+print(out.stdout(), terminator: "")
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.RemoteContext
+
+RemoteContext.fromEnv().use { remote ->
+    val sb = remote.sandbox("workshop")
+        .image("python:3.12")
+        .memory(512.MiB)
+        .create()
+
+    val out = sb.exec("python", "-c", "print('ready')")
+    print(out.stdout())
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final config = Sandbox.builder('workshop')
+      .image('python:3.12')
+      .memory(512.mib)
+      .build();
+  context.client.createSandbox(config);
+  final out = context.client.exec('workshop', 'python', ['-c', "print('ready')"]);
+  print(out.stdout().trimRight());
+} finally {
+  context.close();
+}
+```
+
+```bash CLI
+msb create --remote python:3.12 --name workshop --memory 512
+msb exec --remote workshop -- python -c "print('ready')"
+```
+</CodeGroup>
+
+Cloud creation waits for the sandbox to reach the `running` state before returning so agent operations (`exec`, guest filesystem, and SSH) are immediately usable. Because the cloud API owns the sandbox lifecycle, the sandbox stays running after your local process exits until you stop it or its `max_duration_secs` or `idle_timeout_secs` expires.
+
+## Next steps
+
+- [Lifecycle](/cloud/sandboxes/lifecycle): stop, start, restart, snapshot, and modify a persistent sandbox.
+- [Volumes](/cloud/sandboxes/volumes): persist shared data independently of any sandbox.
+- [Networking](/cloud/networking/overview): restrict outbound traffic or expose HTTPS via a Service.
+- [CLI commands](/cloud/cli/sandbox-commands): manage sandboxes from your terminal.
+
+## Reference
+
+- **Sandbox SDKs**: [TypeScript](/cloud/sdk/typescript/sandbox) · [Rust](/cloud/sdk/rust/sandbox) · [Python](/cloud/sdk/python/sandbox) · [Go](/cloud/sdk/go/sandbox) · [Ruby](/cloud/sdk/ruby/sandbox) · [Swift](/cloud/sdk/swift/sandbox) · [Kotlin](/cloud/sdk/kotlin/sandbox) · [Dart](/cloud/sdk/dart/sandbox)

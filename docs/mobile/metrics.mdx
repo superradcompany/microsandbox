@@ -1,0 +1,52 @@
+---
+title: Metrics
+sidebarTitle: Metrics
+"og:title": Mobile sandbox metrics - Microsandbox
+description: "Inspect sandbox uptime, configured memory limits, and runtime metadata."
+icon: "chart-line"
+---
+
+Query runtime counters for a running sandbox with `metrics()` and inspect its status and active resource allocation with `info()`. Both methods work across Swift, Kotlin, and Dart.
+
+<span id="read-uptime-and-memory-limits" />
+
+## Point-in-time
+
+Call `info()` and `metrics()` on a running sandbox to read its lifecycle state, elapsed uptime, and configured memory budget.
+
+<CodeGroup>
+```swift Swift
+let info = try await sandbox.info()
+let metrics = try await sandbox.metrics()
+print(info.status.rawValue, metrics.uptimeMs, metrics.memoryBytes, metrics.memoryLimitBytes)
+```
+
+```kotlin Kotlin
+val info = sandbox.info()
+val metrics = sandbox.metrics()
+println("${info.status}: ${metrics.uptimeMs} ms, ${metrics.memoryBytes}/${metrics.memoryLimitBytes} bytes")
+```
+
+```dart Dart
+final info = await sandbox.info();
+final metrics = await sandbox.metrics();
+print('${info.status}: ${metrics.uptimeMs} ms, ${metrics.memoryBytes}/${metrics.memoryLimitBytes} bytes');
+```
+</CodeGroup>
+
+When you resize a running sandbox in Swift or Kotlin with [live modification](/mobile/modify), subsequent `info()` and `metrics()` calls reflect the updated CPU count and memory limit.
+
+## Metrics reports
+
+Because the Linux guest runs inside a WebView Wasm runtime, several counters behave differently from a native hypervisor:
+
+- **Memory:** Both `memoryBytes` and `memoryLimitBytes` report the sandbox's configured memory limit in bytes rather than live guest RSS.
+- **CPU:** `cpuPercent` and `vcpuTimeNs` currently report `0` on mobile WebViews.
+- **Uptime:** `uptimeMs` tracks milliseconds elapsed since the guest booted.
+- **Disk and network I/O:** Swift and Kotlin expose cumulative disk and network byte counters on `SandboxMetrics`. Dart reports uptime, memory, and CPU fields only.
+
+Mobile SDKs do not expose continuous metrics streams or fleet-wide metrics queries yet. Call `metrics()` on a timer from your app when you need periodic samples, and check [Logs](/mobile/logs) for buffered console output. To measure the WebView process's actual CPU utilization and resident memory footprint on a physical device, profile your app with Xcode Instruments on iOS or Android Studio Profiler on Android.
+
+## Reference
+
+For exact metrics and metadata types, see [Swift](/mobile/sdk/swift/sandbox), [Kotlin](/mobile/sdk/kotlin/sandbox), or [Dart](/mobile/sdk/dart/sandbox).

@@ -1,31 +1,283 @@
 ---
-title: "Sandbox lifecycle"
-sidebarTitle: "Lifecycle"
-description: "Stop a workspace between sessions and start it again with the same disk."
+title: Lifecycle
+sidebarTitle: Lifecycle
+"og:title": Cloud sandbox lifecycle - Microsandbox
+description: "Stop and restart persistent sandboxes, capture snapshots, and rotate secrets."
+icon: "rotate"
 ---
 
-[Set your API key](/cloud/quickstart#set-your-api-key). These commands use a persistent sandbox, which requires a [paid plan](/cloud/pricing).
+[Set your API key](/cloud/quickstart#set-your-api-key). Persistent sandboxes require a [paid plan](/cloud/pricing). Temporary (`ephemeral`) sandboxes are deleted automatically as soon as they stop.
 
-## Create a sandbox
+## Stop, start, and restart a workspace
 
-```bash
-msb create --remote alpine --name workshop
-msb exec --remote workshop -- sh -c 'echo ready > /root/status'
+Stopping a persistent sandbox ends running processes and compute charges while keeping its root disk. Starting it again boots Linux with your files in place.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sandboxes = Sandbox.remote();
+const sb = await sandboxes.builder("workshop").image("alpine").create();
+await sb.exec("sh", ["-c", "echo ready > /root/status"]);
+await sb.stop();
+
+const restarted = await sandboxes.start("workshop");
+const out = await restarted.exec("cat", ["/root/status"]);
+console.log(out.stdout().trimEnd());
+await restarted.stop();
 ```
 
-## Stop and start again
+```rust Rust
+use microsandbox::Sandbox;
 
-```bash
+let sandboxes = Sandbox::remote()?;
+let sb = sandboxes.builder("workshop").image("alpine").create().await?;
+sb.exec("sh", ["-c", "echo ready > /root/status"]).await?;
+sb.stop().await?;
+
+let restarted = sandboxes.start("workshop").await?;
+let out = restarted.exec("cat", ["/root/status"]).await?;
+print!("{}", out.stdout()?);
+restarted.stop().await?;
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sandboxes = Sandbox.remote()
+sb = await sandboxes.create("workshop", image="alpine")
+await sb.exec("sh", ["-c", "echo ready > /root/status"])
+await sb.stop()
+
+restarted = await sandboxes.start("workshop")
+out = await restarted.exec("cat", ["/root/status"])
+print(out.stdout_text, end="")
+await restarted.stop()
+```
+
+```go Go
+import (
+    "fmt"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+sandboxes, err := m.SandboxRemote()
+if err != nil {
+    return err
+}
+sb, err := sandboxes.Create(ctx, "workshop", m.WithImage("alpine"))
+if err != nil {
+    return err
+}
+if _, err := sb.Exec(ctx, "sh", []string{"-c", "echo ready > /root/status"}); err != nil {
+    return err
+}
+if err := sb.Stop(ctx); err != nil {
+    return err
+}
+
+restarted, err := sandboxes.Start(ctx, "workshop")
+if err != nil {
+    return err
+}
+out, err := restarted.Exec(ctx, "cat", []string{"/root/status"})
+if err != nil {
+    return err
+}
+fmt.Print(out.Stdout())
+if err := restarted.Stop(ctx); err != nil {
+    return err
+}
+```
+
+```ruby Ruby
+require "microsandbox"
+
+sandboxes = Microsandbox::Sandbox.remote
+sb = sandboxes.create("workshop", image: "alpine")
+sb.exec("sh", ["-c", "echo ready > /root/status"])
+sb.stop
+
+restarted = sandboxes.start("workshop")
+puts restarted.exec("cat", ["/root/status"]).stdout
+restarted.stop
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await remote.sandbox("workshop")
+    .image("alpine")
+    .create()
+_ = try await sb.shell("echo ready > /root/status")
+try await sb.stop()
+
+let restarted = try await Sandbox.start("workshop", engine: remote.engine)
+let out = try await restarted.exec("cat", args: ["/root/status"])
+print(out.stdout(), terminator: "")
+try await restarted.stop()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+import dev.microsandbox.Sandbox
+
+RemoteContext.fromEnv().use { remote ->
+    val sb = remote.sandbox("workshop")
+        .image("alpine")
+        .create()
+    sb.shell("echo ready > /root/status")
+    sb.stop()
+
+    val restarted = Sandbox.start("workshop", remote.engine)
+    val out = restarted.exec("cat", "/root/status")
+    print(out.stdout())
+    restarted.stop()
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final config = Sandbox.builder('workshop').image('alpine').build();
+  context.client.createSandbox(config);
+  context.client.shell('workshop', 'echo ready > /root/status');
+  context.client.stopSandbox('workshop');
+
+  context.client.startSandbox('workshop');
+  final out = context.client.exec('workshop', 'cat', ['/root/status']);
+  print(out.stdout().trimRight());
+  context.client.stopSandbox('workshop');
+} finally {
+  context.close();
+}
+```
+
+```bash CLI
+msb create --remote alpine --name workshop
+msb exec --remote workshop -- sh -c 'echo ready > /root/status'
 msb stop --remote workshop
 msb start --remote workshop
 msb exec --remote workshop -- cat /root/status
 msb stop --remote workshop
 ```
+</CodeGroup>
 
-The command prints `ready`. Stopping ends the running processes and compute charges. The disk still occupies storage. [Save a snapshot](/cloud/sandboxes/lifecycle) if you want a separate copy before changing the workspace.
+### Cloud stop and restart semantics
+
+- **Graceful stop**: SDK `stop()` waits up to 360 seconds by default so the worker can finish saving disk state and control-plane reconciliation. Unlike local VMs, an expired stop timeout never force-kills the sandbox.
+- **No `kill` or `drain`**: Cloud does not expose separate `kill()` or `drain()` operations; use `stop()`.
+- **Restart**: Calling `restart()` on a running sandbox uses `POST /v1/sandboxes/:id/restart` with a graceful shutdown budget up to 60 seconds. If the sandbox is already stopped or crashed, `restart()` starts it directly.
+
+## Disk snapshots
+
+Cloud snapshots are **disk-only**. Stop a persistent sandbox before capturing its disk so files are flushed cleanly. For full walkthroughs covering capture, listing, lookup, restore, and deletion, see [Snapshots](/cloud/sandboxes/snapshots).
+
+- Creating a snapshot via `POST /v1/snapshots` (or SDK `Checkpoint.builder(...)` / `Checkpoint::builder(...)`) returns an asynchronous snapshot operation (`queued` -> `in_progress` -> `succeeded` or `failed`).
+- Full memory snapshots (`full: true`), local snapshot groups, non-`auto` `guest_flush`, local verification/export/import, and archive restore flags (`disk_only`, `forked`, `snapshot_base`, `inherit_resources`) are not supported on Cloud.
+
+### Check the result
+
+When using the SDK, snapshot creation automatically polls `GET /v1/snapshot-operations/:id` with exponential backoff (starting at 250 ms up to 5 seconds, with a 30-minute client timeout) and returns the completed snapshot once `status` reaches `succeeded`.
+
+If your client times out or disconnects, server-side snapshot work may still be running. Poll `GET /v1/snapshot-operations/:id` or list snapshots with `GET /v1/snapshots` before retrying creation.
+
+### Restore a disk snapshot
+
+Restore a managed snapshot by its ID or name (or a host-volume snapshot path) into a new sandbox. Do not also pass an OCI `image` when restoring from a snapshot.
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint, Sandbox } from "microsandbox";
+
+const snap = await Checkpoint.remote()
+  .builder("workshop-base")
+  .fromSandbox("workshop")
+  .create();
+
+const child = await Sandbox.remote()
+  .restore(snap.reference)
+  .name("workshop-clone")
+  .restore();
+```
+
+```rust Rust
+use microsandbox::{Checkpoint, Sandbox};
+
+let snap = Checkpoint::remote()?
+    .builder("workshop-base")
+    .from_sandbox("workshop")
+    .create()
+    .await?;
+
+let child = Sandbox::remote()?
+    .restore_ref(snap.reference())
+    .name("workshop-clone")
+    .restore()
+    .await?;
+```
+
+```python Python
+from microsandbox import Checkpoint, Sandbox
+
+snap = await Checkpoint.remote().create(
+    "workshop-base",
+    from_sandbox="workshop",
+)
+
+child = await Sandbox.remote().restore(
+    snap.reference,
+    name="workshop-clone",
+)
+```
+
+```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+snap, err := remote.Checkpoints().Create(ctx, m.SnapshotCreateOptions{
+    Name:        "workshop-base",
+    FromSandbox: "workshop",
+})
+if err != nil {
+    return err
+}
+
+child, err := remote.Sandboxes().Restore(ctx, snap.Reference(), "workshop-clone")
+```
+
+```bash CLI
+msb snap restore workshop-base --remote --name workshop-clone
+```
+</CodeGroup>
+
+## Modify a sandbox
+
+On our cloud, `modify` supports **secret changes only** (adding, rotating, updating allowed hosts, or removing secrets). Attempting to modify CPUs, memory, root disk size, environment variables, labels, ports, working directory, or mounts returns an unsupported error; create a new sandbox or restore from a disk snapshot instead.
+
+- **Dry-run planning (`POST /v1/sandboxes/:id/plan`)**: validates the patch and reports whether changes apply live or require the next start. Plan requests carry no secret values and do not read host `env` secret sources.
+- **Applying (`PATCH /v1/sandboxes/:id`)**: resolves host `env` secret sources once in the client (store-backed secret sources are not supported on Cloud) and targets the sandbox's captured ID so a recreated sandbox with the same name is never modified.
+- **Retry and ambiguity handling**: within a 180-second total budget (75 seconds per request), the SDK retries automatically only when the connection never left the client (250 ms to 2 s backoff) or when the API reports `409 modification_in_progress` (1 s to 8 s jittered backoff). Any network drop, timeout, or `5xx` response after sending returns a `ModificationNotConfirmed` error instead of resending blindly; inspect the sandbox and re-apply if needed.
 
 <span id="destroy-or-remove" />
 
 ## Remove a sandbox
 
-When you no longer need the disk, `msb rm --remote workshop` deletes the stopped sandbox and its private filesystem.
+When you no longer need a persistent sandbox, remove it to delete its disk and stop storage charges.
+
+```bash
+msb rm --remote workshop
+```
+
+In SDKs, `sandbox.destroy()` stops and deletes the exact sandbox by its captured ID, refusing to delete a different sandbox if the name was reused.
+
+## Reference
+
+- **Sandbox SDKs**: [TypeScript](/cloud/sdk/typescript/sandbox) · [Rust](/cloud/sdk/rust/sandbox) · [Python](/cloud/sdk/python/sandbox) · [Go](/cloud/sdk/go/sandbox) · [Ruby](/cloud/sdk/ruby/sandbox) · [Swift](/cloud/sdk/swift/sandbox) · [Kotlin](/cloud/sdk/kotlin/sandbox) · [Dart](/cloud/sdk/dart/sandbox)
+- **Disk snapshots**: [TypeScript](/cloud/sdk/typescript/snapshots) · [Rust](/cloud/sdk/rust/snapshots) · [Python](/cloud/sdk/python/snapshots) · [Go](/cloud/sdk/go/snapshots) · [Ruby](/cloud/sdk/ruby/snapshots)

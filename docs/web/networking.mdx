@@ -1,38 +1,231 @@
 ---
-title: Wisp networking
-sidebarTitle: Networking
-description: Connect browser sandboxes through a Wisp relay and apply policies, TLS inspection, DNS, proxies, and secrets in WebAssembly.
+title: Networking
+sidebarTitle: Overview
+"og:title": Browser sandbox Wisp networking and policies - Microsandbox
+description: "Connect through a Wisp relay with policies, rate limits, and network guides."
+icon: "network-wired"
 ---
+
+Microsandbox checks browser sandbox traffic inside a WebAssembly networking engine before forwarding sockets over a Wisp relay. Start offline by default, connect a relay when needed, and allow only the destinations and rates your workload requires.
+
+## Defaults
 
 Browser sandboxes start **offline by default** for guest sockets because browser tabs cannot open raw TCP or UDP connections directly. Fetching runtime and `.erofs` image assets over HTTP works independently of guest networking.
 
-## Connect through a Wisp relay
+Configure a Wisp WebSocket relay with `.network((n) => n.wisp(...))`, or set a default relay once with `Microsandbox.configure({ network })`, to allow outbound guest TCP and UDP traffic. See [Wisp](/web/networking/wisp) for failover lists, upgrade headers, and self-hosting requirements. In Flutter Web, configure the Wisp relay in the browser host bootstrap before calling `attachFlutterWebBridge()`. Call `.disableNetwork()` to keep a specific sandbox offline even when a default relay is configured.
 
-Point `.net(...)` at a Wisp WebSocket relay server to allow outbound guest TCP and UDP traffic:
+<CodeGroup>
+```typescript TypeScript
+import { Microsandbox, Sandbox } from "@microsandbox/wasm";
 
-```typescript
-import { Sandbox } from "@microsandbox/wasm";
+// Option 1: set a default Wisp relay for all sandboxes in the page
+Microsandbox.configure({
+  network: (n) => n.wisp("wss://wisp.example.com/"),
+});
 
-const sb = await Sandbox.builder("online")
+const online = await Sandbox.builder("online").image("alpine").create();
+
+// Option 2: override the Wisp relay per sandbox
+const dedicated = await Sandbox.builder("dedicated")
   .image("alpine")
-  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
+  .network((n) => n.wisp("wss://dedicated-wisp.example.com/"))
+  .create();
+
+// Keep a specific sandbox offline even when a default relay is configured
+const offline = await Sandbox.builder("offline")
+  .image("alpine")
+  .disableNetwork()
   .create();
 ```
 
-## Policies, TLS, DNS, proxies, and secrets
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
-When you configure a `NetworkPolicy`, inline TLS inspection, HTTPS secret substitution, pinned DNS nameservers, rate or connection limits, or an HTTP CONNECT / SOCKS proxy alongside a Wisp relay, Microsandbox automatically converts the inline Wisp configuration and runs the shared networking engine in WebAssembly on the main thread.
+// Requires a Wisp relay configured in the browser host bootstrap via
+// Microsandbox.configure({ network: (n) => n.wisp(...) }) before attachFlutterWebBridge().
+final online = await Sandbox.builder('online')
+    .image('alpine')
+    .create();
 
-```typescript
-const sb = await Sandbox.builder("api-agent")
+// Keep a specific sandbox offline even when the host configures a relay
+final offline = await Sandbox.builder('offline')
+    .image('alpine')
+    .disableNetwork()
+    .create();
+```
+</CodeGroup>
+
+## High-level profiles
+
+Use built-in `NetworkPolicy` presets to select a baseline posture: `NetworkPolicy.publicOnly()` allows public internet access while blocking private, loopback, link-local, and metadata ranges; `NetworkPolicy.none()` denies all traffic while keeping the network interface present; `NetworkPolicy.allowAll()` permits all destinations reachable through your relay.
+
+<CodeGroup>
+```typescript TypeScript
+import { NetworkPolicy, Sandbox } from "@microsandbox/wasm";
+
+const publicSandbox = await Sandbox.builder("public-only")
   .image("alpine")
-  .net({ kind: "net", backend: { kind: "wisp", servers: ["wss://wisp.example.com/"] } })
-  .secret((s) => s.env("OPENAI_API_KEY").value(apiKey).allow("api.openai.com"))
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/").policy(NetworkPolicy.publicOnly()),
+  )
+  .create();
+
+const isolated = await Sandbox.builder("deny-all")
+  .image("alpine")
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/").policy(NetworkPolicy.none()),
+  )
+  .create();
+
+const unrestricted = await Sandbox.builder("allow-all")
+  .image("alpine")
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/").policy(NetworkPolicy.allowAll()),
+  )
   .create();
 ```
 
-<Note>
-In compatible browsers, the SDK automatically selects a Web Worker unless an option requires the main thread. Passing `worker: true` explicitly imposes extra restrictions: callbacks, custom block devices, and the full main-thread network policy engine cannot run inside a worker (raw `NetSpec` does not enforce the full policy stack unless wrapped through the inline Wisp path on the main thread).
-</Note>
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
-See the [Browser Networking reference](/web/sdk/typescript/networking) for the complete TypeScript API, or [Flutter Web](/web/flutter) when configuring networking from a Dart web host.
+// Requires a browser-host Wisp relay configured before attachFlutterWebBridge().
+final publicSandbox = await Sandbox.builder('public-only')
+    .image('alpine')
+    .network((n) => n.policy(NetworkPolicy.publicOnly()))
+    .create();
+
+final isolated = await Sandbox.builder('deny-all')
+    .image('alpine')
+    .network((n) => n.policy(NetworkPolicy.none()))
+    .create();
+
+final unrestricted = await Sandbox.builder('allow-all')
+    .image('alpine')
+    .network((n) => n.policy(NetworkPolicy.allowAll()))
+    .create();
+```
+</CodeGroup>
+
+## Low-level custom policies
+
+For finer control, set a default action and add explicit domain, domain suffix, IP, CIDR, protocol, and port rules. The first matching rule wins. Enable strict hostname enforcement with `.strict(true)`.
+
+<CodeGroup>
+```typescript TypeScript
+import { NetworkPolicy, Sandbox } from "@microsandbox/wasm";
+
+const policy = NetworkPolicy.builder()
+  .defaultDeny()
+  .egress((r) =>
+    r
+      .tcp()
+      .port(443)
+      .allowDomain("api.github.com")
+      .allowDomainSuffix(".pypi.org")
+      .denyDomain("blocked.pypi.org"),
+  )
+  .build();
+
+const restricted = await Sandbox.builder("restricted")
+  .image("alpine")
+  .network((n) =>
+    n.wisp("wss://wisp.example.com/").policy(policy).strict(true),
+  )
+  .create();
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress(
+      (r) => r
+          .tcp()
+          .port(443)
+          .allowDomain('api.github.com')
+          .allowDomainSuffix('.pypi.org')
+          .denyDomain('blocked.pypi.org'),
+    )
+    .build();
+
+final restricted = await Sandbox.builder('restricted')
+    .image('alpine')
+    .network((n) => n.policy(policy).strict(true))
+    .create();
+```
+</CodeGroup>
+
+## Rate limits
+
+Cap concurrent TCP and UDP sockets and throttle egress or ingress bandwidth and packet rates with token buckets. Connection limits and rate limiters are exposed in TypeScript.
+
+```typescript
+import { NetworkPolicy, Sandbox } from "@microsandbox/wasm";
+
+const bounded = await Sandbox.builder("bounded")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .policy(NetworkPolicy.publicOnly())
+      .maxTcpConnections(64)
+      .maxUdpConnections(32)
+      .rateLimiter((r) =>
+        r
+          .egress((b) =>
+            b
+              .bandwidth(1024 * 1024, 1_000)
+              .bandwidthBurst(2 * 1024 * 1024)
+              .ops(100, 1_000),
+          )
+          .ingress((b) => b.bandwidth(2 * 1024 * 1024, 1_000)),
+      ),
+  )
+  .create();
+```
+
+## HTTP denial responses
+
+Configure structured JSON or plain-text HTTP `403` denial responses when policy blocks an HTTP request. HTTP denial response builders are exposed in TypeScript.
+
+```typescript
+import { NetworkPolicy, Sandbox } from "@microsandbox/wasm";
+
+const guarded = await Sandbox.builder("guarded")
+  .image("alpine")
+  .network((n) =>
+    n
+      .wisp("wss://wisp.example.com/")
+      .policy(NetworkPolicy.publicOnly())
+      .http((h) =>
+        h
+          .denyResponse(true)
+          .denyResponseFormat("json")
+          .networkDenyMessage("Blocked by sandbox network policy"),
+      ),
+  )
+  .create();
+```
+
+Set `.denyResponseFormat("text")` for plain-text responses or `.denyResponse(false)` to close denied connections without returning an HTTP response.
+
+## Worker mode constraints
+
+In compatible browsers, the SDK selects a Web Worker automatically when options allow it and switches to inline mode automatically whenever the WebAssembly networking engine is required.
+
+- **Automatic mode:** runs in an internal Web Worker for a plain Wisp relay, and runs inline when policies, TLS inspection, DNS, proxies, rate limits, connection limits, HTTP deny responses, strict mode, or secrets are enabled.
+- **Inline mode:** pass `.worker(false)` to run on the main thread or inside your own dedicated Web Worker with full networking engine support over Wisp.
+- **Explicit worker mode:** pass `.worker(true)` only with a plain Wisp relay spec. Combining `.worker(true)` with any networking engine feature throws `UnsupportedError`.
+
+## Reference
+
+For exact APIs, see the [TypeScript Networking SDK](/web/sdk/typescript/networking), [Dart Networking SDK](/web/sdk/dart/networking), and [Flutter Web setup](/web/flutter).
+
+## Next
+
+- [Wisp](/web/networking/wisp): configure a Wisp relay globally or per sandbox, set up failover, or self-host a relay
+- [TLS](/web/networking/tls): inspect HTTPS traffic over Wisp with an ephemeral per-sandbox CA
+- [DNS](/web/networking/dns): pin custom UDP nameservers, block domains, and enable rebinding protection
+- [Proxies](/web/networking/outbound-proxy): tunnel outbound TCP and SOCKS5 UDP traffic through HTTP CONNECT or SOCKS proxies
+- [Secrets](/web/secrets): inject host-scoped API credentials with placeholder substitution and live rotation

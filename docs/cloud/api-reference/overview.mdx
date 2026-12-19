@@ -36,15 +36,15 @@ https://api.microsandbox.dev
 
 An error response includes a stable `code`, a human-readable `message` and optional `details`. For example, an invalid API key returns HTTP 401 with this body.
 
-<div className="msb-output">
-  <span>{`{`}</span>
-  <span>{`  "error": {`}</span>
-  <span>{`    "code": "invalid_api_key",`}</span>
-  <span>{`    "message": "unauthorized",`}</span>
-  <span>{`    "details": null`}</span>
-  <span>{`  }`}</span>
-  <span>{`}`}</span>
-</div>
+```json
+{
+  "error": {
+    "code": "invalid_api_key",
+    "message": "unauthorized",
+    "details": null
+  }
+}
+```
 
 ### Service gateway errors
 
@@ -72,33 +72,17 @@ Use `limit` to set the page size. If `has_more` is `true`, pass the value of `ne
 
 Here’s the response for an empty list.
 
-<div className="msb-output">
-  <span>{`{`}</span>
-  <span>{`  "data": [],`}</span>
-  <span>{`  "next_cursor": null,`}</span>
-  <span>{`  "has_more": false`}</span>
-  <span>{`}`}</span>
-</div>
+```json
+{
+  "data": [],
+  "next_cursor": null,
+  "has_more": false
+}
+```
 
 ## Audit events
 
-An audit record includes its `id`, `org_id`, UTC `timestamp`, `event_type`, `actor`, event-specific `payload`, and the `audit` category. See [List audit events](/cloud/api-reference/endpoints/audit-events/list-audit-events) for supported filters and [Get an audit event](/cloud/api-reference/endpoints/audit-events/get-an-audit-event) to retrieve a record by ID.
-
-### Service audit events
-
-The `payload` includes `org_id` and the fields below. Sandbox references use IDs.
-
-| Event type | When it occurs | Additional payload fields |
-| --- | --- | --- |
-| `service_created` | A Service is created. | `slug`, `sandbox_id`, `port` |
-| `service_rotated` | A Service is pointed at a new target. | `slug`, `from_sandbox_id`, `to_sandbox_id`, `port` |
-| `service_disabled` | A Service is disabled, including when its sandbox stops or fails. | `slug`, `sandbox_id` |
-| `service_enabled` | A Service is enabled on its existing target. | `slug`, `sandbox_id` |
-| `service_deleted` | A Service is removed and its slug is released. | `slug`, `sandbox_id` |
-
-For `service_rotated`, `from_sandbox_id` is `null` when the Service had no target. For `service_enabled` and `service_disabled`, `sandbox_id` can be `null` if the target sandbox was deleted during the change. For `service_deleted`, `sandbox_id` is `null` when the Service was detached.
-
-Each committed Service change records one event. A change that is already in effect records no event. Removing a target sandbox detaches its Service without recording a `service_*` event.
+An audit record includes its `id`, `org_id`, UTC `timestamp`, `event_type`, `actor`, event-specific `payload`, and the `audit` category. See [Audit logs](/cloud/audit-logs) for recorded event types and payload details, [List audit events](/cloud/api-reference/endpoints/audit-events/list-audit-events) for supported filters, and [Get an audit event](/cloud/api-reference/endpoints/audit-events/get-an-audit-event) to retrieve a record by ID.
 
 ## Usage and billing
 

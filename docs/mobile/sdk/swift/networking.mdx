@@ -20,23 +20,101 @@ let sb = try await Sandbox.builder("offline")
 
 ## Custom network policies
 
-#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">publicOnly()</span> / <span className="msb-hn">allowAll()</span> / <span className="msb-hn">none()</span>
 
 ```swift
 public static func builder() -> NetworkPolicyBuilder
+public static func publicOnly() -> NetworkPolicy
+public static func allowAll() -> NetworkPolicy
+public static func none() -> NetworkPolicy
 ```
 
-Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp`, `udp`), and port range, then attach via `.network { $0.policy(policy) }`:
+Define allow and deny rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp`, `udp`, `icmpv4`, `icmpv6`), and port or port range. Pass a `NetworkPolicyBuilder` directly to `.policy(_:)`, wrap a built `BuiltNetworkPolicy` in `NetworkPolicy(spec:)`, or pass a preset such as `NetworkPolicy.publicOnly()`.
 
 ```swift
 let policy = NetworkPolicy.builder()
     .defaultDeny()
     .egress { $0.tcp().port(443).allowDomain("api.example.com") }
     .egress { $0.tcp().port(443).allowDomainSuffix("alpinelinux.org") }
-    .build()
 
 let sb = try await Sandbox.builder("restricted")
     .image("alpine")
     .network { $0.policy(policy) }
     .create()
 ```
+
+You can also pass raw policy JSON with `.policyJson(_:)`.
+
+## DNS, TLS, HTTP, proxy, and rate limiting
+
+Use `.network { ... }` (`NetworkBuilder`) to configure advanced networking controls on the native engine:
+
+| Builder method | Options |
+| --- | --- |
+| `.dns { ... }` (`DnsBuilder`) | `.rebindProtection(_:)`, `.nameservers(_:)`, `.queryTimeoutMs(_:)` |
+| `.tls { ... }` (`TlsBuilder`) | `.bypass(_:)`, `.verifyUpstream(_:)`, `.verifyUpstreamFor(_:_:)`, `.interceptedPorts(_:)`, `.blockQuic(_:)`, `.upstreamCaCert(_:)`, `.upstreamCaCertFor(_:_:)`, `.interceptCaCert(_:)`, `.interceptCaKey(_:)` |
+| `.http { ... }` (`HttpBuilder`) | `.denyResponse(_:)`, `.denyResponseFormat(_:)` (`.text` or `.json`), `.networkDenyMessage(_:)` / `.denyMessage(_:)`, `.secretDenyMessage(_:)` |
+| `.proxy { ... }` (`OutboundProxyBuilder`) | `.httpConnect(_:)`, `.socks4(_:)` (`.userId(_:)`), `.socks5(_:)` (`.credentials(_:password: .env("..."))`) |
+| `.rateLimiter { ... }` (`NetworkRateLimiterBuilder`) | `.egress { ... }` and `.ingress { ... }` with `.bandwidth(_:_:)`, `.bandwidthBurst(_:)`, `.ops(_:_:)`, `.opsBurst(_:)` |
+| `.strict(_:)` / `.trustHostCAs(_:)` | Enforce strict policy checks or trust host root CAs for upstream TLS verification. |
+
+<Accordion title="Example">
+
+```swift
+let sb = try await Sandbox.builder("controlled")
+    .image("alpine")
+    .network {
+        $0.policy(NetworkPolicy.publicOnly())
+            .strict(true)
+            .trustHostCAs(true)
+            .dns { $0.rebindProtection(true).queryTimeoutMs(3_000) }
+            .tls { $0.interceptedPorts([443, 8443]).blockQuic(true) }
+            .http {
+                $0.denyResponse(true)
+                    .denyResponseFormat(.json)
+                    .networkDenyMessage("Blocked by network policy")
+                    .secretDenyMessage("Blocked by secret policy")
+            }
+            .proxy { $0.httpConnect("127.0.0.1:8080").credentials("app", password: .env("PROXY_PASS")) }
+            .rateLimiter {
+                $0.egress { $0.bandwidth(1_048_576, 1_000).bandwidthBurst(2_097_152) }
+            }
+    }
+    .create()
+```
+
+</Accordion>
+
+## Creation-time secrets
+
+Bind credentials when creating a sandbox with `.secretEnv(_:value:allowedHost:)` or `.secret { ... }` (`SecretBuilder`) on `SandboxBuilder` or `NetworkBuilder`.
+
+```swift
+public func secretEnv(_ envVar: String, value: String, allowedHost: String) -> Self
+public func secretEnv(_ envVar: String, value: String, placeholder: String, allowedHost: String) -> Self
+public func secret(_ configure: (SecretBuilder) -> SecretBuilder) -> Self
+public func secretViolationAction(_ action: ViolationAction) -> Self
+```
+
+`SecretBuilder` supports `.env(_:)`, `.value(_:)`, `.placeholder(_:)`, `.allow(_:)` (exact host or wildcard pattern), `.allowPlaceholderFor(_:)`, `.requireTlsIdentity(_:)`, `.substituteInHeaders(_:)`, `.substituteInHeaderFields(_:)`, `.substituteInQuery(_:)`, `.substituteInBody(_:)`, and `.violationAction(_:)` (`.block`, `.blockAndLog`, `.blockAndTerminate`).
+
+<Accordion title="Example">
+
+```swift
+let sb = try await Sandbox.builder("api-client")
+    .image("alpine")
+    .secret {
+        $0.env("API_TOKEN")
+            .value(token)
+            .allow("api.example.com")
+            .substituteInHeaders(true)
+            .violationAction(.blockAndLog)
+    }
+    .create()
+```
+
+</Accordion>
+
+<Note>
+In the Swift SDK, secrets are configured at sandbox creation time. Runtime secret mutation methods (`rotateSecret`, `removeSecret`, `setSecretAllowedHosts`) are not exposed on Swift `Sandbox` handles.
+</Note>

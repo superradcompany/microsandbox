@@ -1,7 +1,8 @@
 ---
-title: TLS inspection
+title: TLS
 sidebarTitle: TLS
-description: Inspect HTTPS traffic and manage certificate trust
+"og:title": Desktop Wasm TLS inspection - Microsandbox
+description: Inspect HTTPS traffic and manage certificate trust on Wasm VM.
 icon: "lock"
 ---
 
@@ -16,7 +17,7 @@ When interception is enabled, microsandbox:
 3. Creates a certificate for each intercepted host.
 4. Opens a separate verified TLS connection to the upstream server.
 
-Creating a local sandbox with interception enabled generates a dedicated CA unless you supply one. The private key stays in host storage. The guest receives the public certificate at `/.msb/tls/ca.pem`. Existing sandboxes that use the shared CA at `~/.microsandbox/tls/ca.{crt,key}` continue to use it. If you supplied a CA, keep its certificate and key available at the configured paths. To move a full snapshot with a dedicated CA to another machine, see [transferring a dedicated TLS CA](/desktop/wasm/sandboxes/snapshots#transfer-tls-ca).
+Creating a local sandbox with interception enabled generates a dedicated CA unless you supply one. The private key stays in host storage. The guest receives the public certificate at `/.msb/tls/ca.pem`. Existing sandboxes that use the shared CA at `~/.microsandbox/tls/ca.{crt,key}` continue to use it. If you supplied a CA, keep its certificate and key available at the configured paths. To move a full snapshot with a dedicated CA to another machine, see [transferring a TLS CA](/desktop/wasm/sandboxes/snapshots#transfer-tls-ca).
 
 For new local sandboxes, relative paths to upstream CA certificates and interception CA certificate/key files are resolved when the sandbox is created and saved as absolute paths. Starting the same sandbox from another working directory does not select different TLS files. Existing saved sandboxes with relative TLS paths retain their previous resolution behavior. They remain usable without recreation, and restart does not rewrite their saved paths.
 

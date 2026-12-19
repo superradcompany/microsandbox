@@ -1,21 +1,137 @@
 ---
-title: "WebView bridge"
-sidebarTitle: "Native bridge"
-description: "Pass file and network requests from Linux to the native app."
+title: Bridge
+sidebarTitle: Bridge
+"og:title": Mobile WebView msb.v1 JSON-RPC bridge - Microsandbox
+description: Connect a WebView runtime page to native code over the msb.v1 bridge.
+icon: "plug"
 ---
 
-The [sample page](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/web/src/main.ts) looks for the iOS message handler or Android interface before boot. It wraps that transport in `NativeBridgeClient`.
+The mobile SDKs run `@microsandbox/wasm` inside a headless WebView and talk to it over a bidirectional JSON-RPC protocol (`BRIDGE_PROTOCOL_VERSION = "msb.v1"`). Use this guide when embedding your own WebView page or implementing a custom native transport.
+
+## Protocol and host setup
+
+`WebViewRuntimeHost` handles incoming SDK RPC calls inside the WebView and routes host-service requests (`fs.*`, `net.*`, `store.*`) back to native code through a `WebViewHostChannel`.
+
+```ts
+import {
+  BRIDGE_PROTOCOL_VERSION,
+  WebViewRuntimeHost,
+  type WebViewHostChannel,
+  type WebViewHostOptions,
+} from "@microsandbox/wasm";
+```
+
+Messages share one channel and use the `dir` field to separate SDK control traffic from native host service callbacks:
+
+- **Native to WebView RPC request**: invokes an `msb.v1` method on `WebViewRuntimeHost` with `id`, `method`, and `params`.
+- **WebView to Native RPC reply**: sets `dir` to `"sdk-reply"` with the matching `id` and either `result` or `error`.
+- **WebView to Native push event**: sets `dir` to `"sdk-event"` with `event` and `params` for unsolicited notifications (`msb.host.ready`, `msb.exec.event`, `msb.console.output`, `msb.boot.progress`).
+- **WebView to Native host service call**: sets `dir` to `"host"` with `id`, `method`, and `params` to invoke native `fs.*`, `net.*`, or `store.*` services over `NativeBridgeClient`.
+- **Native to WebView host service response**: sets `dir` to `"host-reply"` or `"host-event"` to deliver replies or socket events back to `NativeBridgeClient`.
+
+For example, an inbound request and its reply look like this:
+
+```json
+// Native to WebView request
+{ "id": 1, "method": "msb.sandbox.status", "params": { "sandboxId": "session" } }
+
+// WebView to Native reply
+{ "dir": "sdk-reply", "id": 1, "result": { "status": "running" } }
+
+// WebView to Native host service call
+{ "dir": "host", "id": 2, "method": "store.load", "params": { "snapshotId": "primary" } }
+```
+
+### Attach to a mobile WebView or Flutter Web
+
+For standard iOS `WKWebView` and Android `WebView` hosts, call `attachWindowWebViewHost(opts)` during page boot:
+
+```ts
+import { attachWindowWebViewHost } from "@microsandbox/wasm";
+
+const host = attachWindowWebViewHost({
+  defaultKernelUrl: "msb-app://local/unkernel.wasm",
+  defaultAsyncifyKernelUrl: "msb-app://local/unkernel-asyncify.wasm",
+  defaultAgentdUrl: "msb-app://local/agentd-aarch64",
+  defaultImageBaseUrl: "msb-app://local/images/",
+});
+```
+
+`attachWindowWebViewHost` performs four steps automatically:
+
+1. Installs the Asyncify JSPI polyfill when native JSPI is unavailable (for example, older WebKit builds on iOS and macOS).
+2. Exposes `window.__msbReceive` for inbound native messages and stores the instance on `window.__msbWebViewHost`.
+3. Routes outbound messages to `window.webkit.messageHandlers.msbBridge.postMessage(message)` on iOS or `window.MsbBridge.postMessage(JSON.stringify(message))` on Android.
+4. Emits `msb.host.ready` with `{ protocol: "msb.v1", ...capabilities }`.
+
+For Flutter Web, call `attachFlutterWebBridge()` instead. It exposes the RPC bridge on `window.__msbWebBridge`, disables native mobile networking and host shares by default, and uses the browser's default snapshot store.
+
+Call `host.close()` during teardown to kill active streams, destroy tracked sandboxes, and close the native bridge.
+
+## Supported bridge channels
+
+`WebViewRuntimeHost` dispatches `msb.v1` RPC methods and events across four functional areas.
+
+### Lifecycle and observability
+
+- **Host capabilities**: `msb.host.capabilities`.
+- **Sandbox lifecycle and inspection**: `msb.sandbox.create`, `resume`, `start`, `info`, `status`, `config`, `metrics`, `logs`, `ping`, `touch`, `modify`, `snapshot`, `fork`, `suspend`, `restart`, `stop`, `destroy`, `list`, and `remove`.
+- **Runtime secret updates**: `msb.sandbox.rotateSecret`, `removeSecret`, and `setSecretAllowedHosts`.
+
+### Command execution and jobs
+
+- **Buffered and streaming execution**: `msb.exec.run`, `default`, `streamStart`, `stdin`, `stdinClose`, `resize`, `signal`, and `kill`.
+- **Detached background jobs**: `msb.job.start`, `list`, `inspect`, `wait`, `signal`, `kill`, and `logs`.
+- **Push events**: `msb.exec.event` (`started`, `stdout`, `stderr`, `exited`, `error`), `msb.console.output`, and `msb.boot.progress`.
+
+### Guest filesystem, volumes, and snapshots
+
+- **Guest filesystem**: `msb.fs.read`, `write`, `list`, `mkdir`, `remove`, `removeDir`, `copy`, `rename`, `stat`, and `exists`.
+- **Volumes**: `msb.volume.create`, `list`, `get`, and `remove`.
+- **Snapshots**: `msb.snapshot.list`, `get`, `remove`, and `restore`.
+
+### Native host services
+
+Outbound calls sent with `dir: "host"` invoke three native host subsystems:
+
+- **Host shares**: `fs.*` methods backing 9P mounts into app storage.
+- **Networking**: `net.*` methods backing native L2 sessions or TCP/DNS relays.
+- **Snapshot storage**: `store.*` methods backing disk snapshot persistence.
 
 ## Files
 
-Use `createNativeBridgeShare` to serve a directory from the app over 9P. Choose a dedicated directory for this session. Guest paths are relative to the share root. If the page opens without a native bridge, the sample uses a `MemoryShare` and changes disappear with the page.
+When `enableNativeHostShares` is `true` (the default for `WebViewRuntimeHost`), bind mounts resolve through `createNativeBridgeShare`, serving an app-owned directory to Linux over 9P via `fs.*` host calls. Choose a dedicated directory for the sandbox session and enforce strict path containment on the native host so guest requests cannot traverse outside the share root.
+
+In a standalone web page such as the [sample page](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/web/src/main.ts), wrap the platform message handler in `NativeBridgeClient` and call `createNativeBridgeShare`. If no native bridge is present, the sample falls back to `MemoryShare` and changes disappear when the page closes.
 
 ## Network
 
-Use `createNativeBridgeNet` for TCP connections and DNS lookups through the native app. Only enable the bridge for your bundled page. Limit the destinations the native host accepts to the ones the app needs.
+When native networking is enabled (the default), the host opens an in-process native L2 network session via `net.openSession` with policy enforcement and live secret substitution (supporting secret rotation, host updates, and removal).
 
-For SDK-managed WebViews, see [Networking](/mobile/networking) for native policy enforcement and [Secrets](/mobile/secrets) for credential substitution.
+If the native host does not implement `net.openSession`, the bridge falls back to `createNativeBridgeNet` for raw TCP connections and DNS lookups through the native app. Only enable the bridge for your bundled trusted page, and restrict accepted destinations on the native side to the hosts your app needs.
+
+For SDK-managed WebViews, see [Networking](/mobile/networking) for policy enforcement and [Secrets](/mobile/secrets) for credential substitution.
 
 ## Saving the session
 
-The example uses `OpfsSnapshotStore` when the view has access to private storage. Its fallback, `MemorySnapshotStore`, lasts only as long as the page. Keep user files in the mounted folder if they must survive a process restart. [Test suspend and resume](/mobile/snapshots) on the devices your app supports.
+By default, suspended VM snapshots persist to native disk through the host `store.*` calls (`store.save`, `store.load`, `store.remove`). On Flutter Web or standalone pages without native storage, the runtime falls back to OPFS when available and then to in-memory storage, which clears when the page closes. Keep user files in a mounted host folder if they must survive a process restart, and [test suspend and resume](/mobile/snapshots) on target devices.
+
+## Error propagation
+
+Any error thrown while handling an `msb.v1` request returns a structured reply:
+
+```json
+{
+  "dir": "sdk-reply",
+  "id": 7,
+  "error": {
+    "code": "execTimeout",
+    "message": "command timed out after 5000ms"
+  }
+}
+```
+
+- `MicrosandboxError` instances preserve their typed camelCase `code` (all 24 `MicrosandboxErrorCode` values).
+- Unexpected non-`MicrosandboxError` exceptions serialize with `"code": "runtime"`.
+- Streaming command failures emit an `msb.exec.event` notification with `"kind": "error"` and `"message"` so native clients fail the stream cleanly.
+- Native SDKs map the wire `code` and `message` back to typed errors (`MicrosandboxError` in Swift, typed `MicrosandboxException` subclasses in Kotlin, and `MicrosandboxException` in Dart).
