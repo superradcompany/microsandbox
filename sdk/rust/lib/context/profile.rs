@@ -11,7 +11,7 @@
 //! Profile fields are part of [`GlobalConfig`](crate::config::GlobalConfig), loaded from the
 //! same document as local execution settings.
 
-use std::{path::Path, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +34,7 @@ use crate::{MicrosandboxResult, config::backend::BackendSelection};
 
 /// A single named profile. Either local (no extra config) or remote (key
 /// reference plus an optional URL override).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
     /// Which backend this profile selects.
     #[serde(alias = "backend")]
@@ -115,6 +115,26 @@ impl Profile {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_ref = self.api_key_ref.as_deref().map(|value| {
+            if value.starts_with("env:") || value.starts_with("keyring:") {
+                value
+            } else if value.starts_with("inline:") {
+                "inline:[redacted]"
+            } else {
+                "[redacted]"
+            }
+        });
+
+        f.debug_struct("Profile")
+            .field("kind", &self.kind)
+            .field("url", &self.url)
+            .field("api_key_ref", &redacted_ref)
+            .finish()
+    }
+}
 
 impl From<ProfileKind> for ContextKind {
     fn from(kind: ProfileKind) -> Self {
@@ -366,7 +386,7 @@ fn resolve_api_key_ref(profile: &str, key_ref: &str) -> MicrosandboxResult<Strin
         return read_keyring_api_key(profile, service, entry);
     }
     Err(MicrosandboxError::InvalidConfig(format!(
-        "profile {profile:?}: api_key_ref must start with 'env:', 'inline:', or 'keyring:' — got {key_ref:?}"
+        "profile {profile:?}: api_key_ref must start with 'env:', 'inline:', or 'keyring:'"
     )))
 }
 
@@ -688,9 +708,52 @@ mod tests {
 
     #[test]
     #[cfg(feature = "cloud")]
-    fn api_key_ref_rejects_unknown_scheme() {
-        assert!(resolve_api_key_ref("p", "vault:foo").is_err());
-        assert!(resolve_api_key_ref("p", "plaintext").is_err());
+    fn api_key_ref_rejects_unknown_scheme_without_echoing_value() {
+        let err = resolve_api_key_ref("p", "vault:super-secret-token")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("super-secret-token"), "{err}");
+        let raw_err = resolve_api_key_ref("p", "msb_live_pasted_without_prefix")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !raw_err.contains("msb_live_pasted_without_prefix"),
+            "{raw_err}"
+        );
+    }
+
+    #[test]
+    fn profile_debug_redacts_inline_and_unknown_api_key_refs() {
+        let inline = Profile {
+            kind: ProfileKind::Remote,
+            url: Some("https://api.example.com".to_string()),
+            api_key_ref: Some("inline:msb_live_secret_value".to_string()),
+        };
+        let debug_inline = format!("{inline:?}");
+        assert!(
+            !debug_inline.contains("msb_live_secret_value"),
+            "{debug_inline}"
+        );
+        assert!(debug_inline.contains("inline:[redacted]"), "{debug_inline}");
+
+        let raw = Profile {
+            kind: ProfileKind::Remote,
+            url: None,
+            api_key_ref: Some("msb_live_raw_unprefixed_secret".to_string()),
+        };
+        let debug_raw = format!("{raw:?}");
+        assert!(
+            !debug_raw.contains("msb_live_raw_unprefixed_secret"),
+            "{debug_raw}"
+        );
+        assert!(debug_raw.contains("[redacted]"), "{debug_raw}");
+
+        let env_profile = Profile {
+            kind: ProfileKind::Remote,
+            url: None,
+            api_key_ref: Some("env:MSB_API_KEY".to_string()),
+        };
+        assert!(format!("{env_profile:?}").contains("env:MSB_API_KEY"));
     }
 
     #[test]

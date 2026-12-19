@@ -105,6 +105,9 @@ pub struct ModifyArgs {
     /// Add or rotate a secret from a host environment variable
     /// (`NAME[:OPTIONS]@HOST[,HOST...]`).
     ///
+    /// On a local sandbox, open connections keep the old value after
+    /// live rotation. Reconnect to the affected host to use the new value.
+    ///
     /// `no-headers`, `headers=`, `query`, or `body` replace the whole
     /// substitution rule; without them the current rule is kept.
     #[arg(long = "secret", value_name = "NAME[:OPTIONS]@HOST[,HOST...]")]

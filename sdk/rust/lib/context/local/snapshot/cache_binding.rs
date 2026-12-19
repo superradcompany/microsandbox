@@ -66,7 +66,7 @@ pub(super) fn read(artifact: &Path, digest: &str) -> MicrosandboxResult<Option<P
     Ok(Some(binding.cache_dir))
 }
 
-pub(super) fn read_managed(
+pub(crate) fn read_managed(
     local: &LocalContext,
     artifact: &Path,
     digest: &str,

@@ -33,6 +33,7 @@ mod platform;
 mod progress;
 mod pull;
 mod registry;
+mod retry;
 pub mod snapshot;
 pub(crate) mod stitch;
 pub mod storage_lease;
@@ -46,7 +47,8 @@ pub mod tree;
 pub use archive::{
     ImageArchiveFormat, ImageLoadOptions, ImageSaveConfig, ImageSaveLayer, ImageSaveRequest,
     LoadedImage, load_archive, load_archive_into, load_archive_with,
-    load_archive_with_materialization, save_archive, save_docker_archive,
+    load_archive_with_cancellation, load_archive_with_materialization, save_archive,
+    save_docker_archive,
 };
 pub use cache::{
     CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, FlatRootfsRef, GlobalCache,

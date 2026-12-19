@@ -667,8 +667,8 @@ export type JsNetworkBuilder = NetworkBuilder
  * Mirrors `microsandbox_network::policy::NetworkPolicyBuilder`. All
  * inputs are recorded eagerly; `.build()` replays them onto the Rust
  * builder, which lazily parses string IPs/CIDRs/domains and validates
- * `direction`-set + ICMP-egress-only invariants. The first error is
- * surfaced from `.build()`.
+ * `direction`-set, ICMP-egress-only, and ICMP-without-ports invariants.
+ * The first error is surfaced from `.build()`.
  */
 export declare class NetworkPolicyBuilder {
   constructor()
@@ -1370,7 +1370,7 @@ export declare class Sandbox {
 /**
  * Fluent builder for a sandbox. Mirrors `microsandbox::sandbox::SandboxBuilder`
  * 1:1; setters mutate in place and return `this`. Closure-style
- * sub-builders (volume / patch / network / secret / registry / imageWith)
+ * sub-builders (volume / patch / network / secret / secrets / registry / imageWith)
  * receive a fresh napi-wrapped builder, let JS chain on it, and route
  * the result back through the core SDK's closure callback. Sandbox names are
  * limited to 128 UTF-8 bytes.
@@ -1529,6 +1529,8 @@ export declare class SandboxBuilder {
   vsockDgram(hostPath: string, port: number): this
   /** Add a secret via a callback. */
   secret(configure: (arg: JsSecretBuilder) => JsSecretBuilder): this
+  /** Configure sandbox-wide secret defaults via a callback. */
+  secrets(configure: (arg: JsSecretsBuilder) => JsSecretsBuilder): this
   /**
    * Shorthand: add a secret. Auto-generates the placeholder as
    * `$MSB_<env_var>` and allows substitution only on `allowed_host`.
@@ -1696,6 +1698,15 @@ export declare class SecretBuilder {
   build(): SecretEntry
 }
 export type JsSecretBuilder = SecretBuilder
+
+/** Fluent builder for sandbox-wide secret defaults. */
+export declare class SecretsBuilder {
+  /** Allow a host to receive unchanged secret placeholders by default. Repeated calls add hosts. */
+  allowPlaceholdersFor(host: string): this
+  /** Set the default action for placeholders that cannot be substituted or passed through. */
+  violationAction(action: string): this
+}
+export type JsSecretsBuilder = SecretsBuilder
 
 /** A public URL for one sandbox port. */
 export declare class Service {
@@ -2286,8 +2297,12 @@ export declare function imageList(): Promise<Array<ImageInfo>>
  */
 export declare function imageLoad(inputPath: string, tag?: string | undefined | null): Promise<Array<ImageInfo>>
 
-/** Remove cached image data that is not used by any sandbox or indexed snapshot. */
-export declare function imagePrune(): Promise<ImagePruneReportJs>
+/**
+ * Remove cached image data that is not used by any sandbox or indexed snapshot.
+ * `danglingOnly` removes only manifests with no image reference or pin, and
+ * never removes an image reference.
+ */
+export declare function imagePrune(danglingOnly?: boolean | undefined | null, cacheDir?: string | undefined | null): Promise<ImagePruneReportJs>
 
 /** Summary of artifacts removed by `imagePrune`. */
 export interface ImagePruneReportJs {
@@ -2296,6 +2311,8 @@ export interface ImagePruneReportJs {
   layersRemoved: number
   fsmetaRemoved: number
   vmdkRemoved: number
+  flatRefsRemoved: number
+  flatBlobsRemoved: number
   skippedInUse: number
   bytesReclaimed?: number
 }
@@ -3025,6 +3042,10 @@ export interface StreamOpenResult {
   /** Opaque stream handle. Pass to `streamNext()` and `streamClose()`. */
   handle: bigint
 }
+
+/** Whether this native library supports dangling-only image prune. */
+export declare function supportsCacheDirImagePrune(): boolean
+export declare function supportsDanglingOnlyImagePrune(): boolean
 
 /** Whether this native library understands published-port modification. */
 export declare function supportsPortModification(): boolean

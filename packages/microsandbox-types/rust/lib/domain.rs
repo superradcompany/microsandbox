@@ -620,19 +620,6 @@ pub struct HttpConfig {
     pub secret_deny_message: Option<String>,
 }
 
-/// TCP socket settings for guest-facing relays.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigPatch)]
-#[config_patch(serde_lossless)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(default)]
-pub struct TcpConfig {
-    /// Enable Nagle batching on guest-facing TCP relays.
-    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub nagle: Option<bool>,
-}
-
 /// Complete network specification for a sandbox.
 ///
 /// Common, backend-visible fields are typed directly. Rich local-engine subdocuments such as policy, DNS, TLS, secrets, and interface overrides are carried as JSON so the shared contract can preserve them without depending on the local networking engine crate.
@@ -693,10 +680,10 @@ pub struct NetworkSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_accept_queue_size: Option<u32>,
 
-    /// TCP relay socket settings.
-    #[config_patch(nested)]
-    #[serde(default, skip_serializing_if = "TcpConfig::is_default")]
-    pub tcp: TcpConfig,
+    /// Enable Nagle batching on guest-facing TCP relays.
+    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_nagle: Option<bool>,
 
     /// Local network rate limits. Missing means unlimited in both directions.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1356,13 +1343,6 @@ pub enum LogSource {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
-impl TcpConfig {
-    /// Whether every TCP setting uses its built-in default.
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
 impl SandboxResourcesPatch {
     /// Whether this patch explicitly sets the initial vCPU count, even to its default value.
     pub fn has_cpus(&self) -> bool {
@@ -2020,7 +2000,7 @@ impl Default for NetworkSpec {
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
-            tcp: TcpConfig::default(),
+            tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,
             nat64_prefixes: default_nat64_prefixes(),

@@ -5,7 +5,7 @@
 //! type the runtime creates from config, wires into the VM builder, and starts
 //! the networking stack.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -21,7 +21,7 @@ use microsandbox_types::{
 };
 use msb_krun::backends::net::NetBackend;
 
-use crate::config::{ConnectionLimit, MultiTenantConfig, PortProtocol, ResolvedNetworkConfig};
+use crate::config::{ConnectionLimit, IpFamilies, MultiTenantConfig, ResolvedNetworkConfig};
 use crate::dns::Nameserver;
 use crate::engine::tls::state::{TlsState, TlsStateError};
 use crate::netstack::{
@@ -192,9 +192,10 @@ struct NetworkActivationState {
 
 impl HostRoutes {
     fn detect() -> Self {
+        let IpFamilies { ipv4, ipv6 } = IpFamilies::host_routes();
         let mut routes = Self {
-            ipv4: host_has_ipv4_route(),
-            ipv6: host_has_ipv6_route(),
+            ipv4,
+            ipv6,
             ..Self::default()
         };
         let interfaces = match get_if_addrs() {
@@ -344,28 +345,24 @@ impl SmoltcpNetwork {
         let gateway_mac = derive_gateway_mac(slot);
         let mtu = config.interface.mtu.unwrap_or(1500);
 
-        // Preserve existing family selection, including IPv6-only TCP targets. If
-        // startup would leave the guest without any IP, supply the private addresses
-        // needed for published ports: TCP can bridge families and uses IPv4, while
-        // UDP needs the host bind's family. Neither requires an external host route.
-        let no_guest_address = !host_routes.ipv4
-            && !host_routes.ipv6
-            && config.interface.ipv4_address.is_none()
-            && config.interface.ipv6_address.is_none();
-        let published_ipv4 = no_guest_address
-            && config
+        let guest_families = IpFamilies {
+            ipv4: host_routes.ipv4,
+            ipv6: host_routes.ipv6,
+        }
+        .for_guest(
+            IpFamilies {
+                ipv4: config.interface.ipv4_address.is_some(),
+                ipv6: config.interface.ipv6_address.is_some(),
+            },
+            config
                 .ports
                 .iter()
-                .any(|port| port.protocol == PortProtocol::Tcp || port.host_bind.is_ipv4());
-        let published_ipv6 = no_guest_address
-            && config
-                .ports
-                .iter()
-                .any(|port| port.protocol == PortProtocol::Udp && port.host_bind.is_ipv6());
+                .map(|port| (port.host_bind, port.protocol)),
+        );
 
         let guest_ipv4 = match config.interface.ipv4_address {
             Some(address) => Some(address),
-            None if host_routes.ipv4 || published_ipv4 => Some(derive_guest_ipv4(
+            None if guest_families.ipv4 => Some(derive_guest_ipv4(
                 config
                     .interface
                     .ipv4_pool
@@ -377,7 +374,7 @@ impl SmoltcpNetwork {
         let gateway_ipv4 = guest_ipv4.map(gateway_from_guest_ipv4);
         let guest_ipv6 = match config.interface.ipv6_address {
             Some(address) => Some(address),
-            None if host_routes.ipv6 || published_ipv6 => Some(derive_guest_ipv6(
+            None if guest_families.ipv6 => Some(derive_guest_ipv6(
                 config
                     .interface
                     .ipv6_pool
@@ -388,7 +385,7 @@ impl SmoltcpNetwork {
         };
         let gateway_ipv6 = guest_ipv6.map(gateway_from_guest_ipv6);
 
-        let tcp_nagle = config.tcp.nagle.unwrap_or(false);
+        let tcp_nagle = config.tcp_nagle.unwrap_or(false);
         if tcp_nagle {
             tracing::info!("Nagle enabled for guest-facing TCP relays");
         }
@@ -970,26 +967,6 @@ fn format_mac(mac: [u8; 6]) -> String {
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     )
-}
-
-/// Returns true if the host kernel can select an IPv4 route.
-///
-/// `UdpSocket::connect` performs a local routing-table lookup against the
-/// TEST-NET-1 (`192.0.2.1`) address; it does not send packets or wait on
-/// the network.
-fn host_has_ipv4_route() -> bool {
-    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((Ipv4Addr::new(192, 0, 2, 1), 443)))
-        .is_ok()
-}
-
-/// Returns true if the host kernel can select an IPv6 route. Probes a
-/// `2001:db8::/32` documentation address via `UdpSocket::connect` (no packet
-/// is sent).
-fn host_has_ipv6_route() -> bool {
-    UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 443)))
-        .is_ok()
 }
 
 //--------------------------------------------------------------------------------------------------

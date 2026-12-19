@@ -1,7 +1,7 @@
 ---
 title: Pricing
 description: Compare Shared and Performance rates and understand compute and storage charges
-icon: microchip
+icon: tag
 ---
 
 Running microsandbox locally has no managed cloud usage charges. On our managed cloud, you pay for sandbox CPU, memory, and storage.
@@ -17,9 +17,7 @@ Running microsandbox locally has no managed cloud usage charges. On our managed 
 
 Memory stays fully reserved on both types. Shared costs less for CPU and memory; root disk rates are the same.
 
-<Note>
-Performance requires a paid plan. Shared is the default for new sandboxes on plans that include Shared compute; plans without Shared compute default to Performance.
-</Note>
+The Free plan uses Shared compute. The default for paid organizations depends on the organization's plan and pricing terms. Check [your organization's quotas](/api-reference/endpoints/quotas/get-quota-usage) to see which compute types you can create.
 
 ## Resource rates
 
@@ -50,7 +48,7 @@ This covers one hour of running time, before credits and taxes. Volumes, snapsho
 
 ## Choose a compute type
 
-Set the type on your remote context. It applies to new sandboxes and snapshot restores through that context. Existing sandboxes keep their type. If you omit the option, our managed cloud uses your plan's default.
+Set the type on your remote context for new sandboxes and snapshot restores. Omit it to use your organization's default. A sandbox keeps its compute type for its lifetime.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -87,15 +85,23 @@ remote = Microsandbox::RemoteContext.new(compute_type: "performance")
 ```
 </CodeGroup>
 
-Set Shared explicitly if you do not want to depend on the server default.
+Set Shared explicitly if you do not want to depend on the server default. Managed cloud also accepts `standard` as an input alias for `performance`.
 
 <span id="monthly-plans-and-credit" />
 
 ## Plans and credit
 
+### Free
+
+The Free plan includes a one-time **\$10 usage credit** that expires after 14 days. Free sandboxes are ephemeral. Each can run for up to one hour and is removed when it stops. See your current sandbox, concurrency, and resource limits in [your organization's quotas](/api-reference/endpoints/quotas/get-quota-usage).
+
+If Billing asks you to add a payment method to enable outbound internet, Free sandboxes can run offline until you add one. For workloads that need public internet, add a payment method in [Billing](https://dashboard.microsandbox.dev/billing) and start a new sandbox.
+
+### Paid plans
+
 Builder costs **\$20/month**, including **\$20 of usage credit**. Teams costs **\$200/month**, including **\$200 of usage credit**. Credit applies across compute, root disks, volumes, and snapshots. Usage above the included credit is billed separately; unused monthly credit does not roll over.
 
-On paid plans, Shared and Performance are compute choices within your plan. You can use both without changing your subscription.
+If your plan includes both Shared and Performance, you can choose either for each new sandbox without changing your subscription.
 
 <span id="what-happens-when-you-stop-a-sandbox" />
 

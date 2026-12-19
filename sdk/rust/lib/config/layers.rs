@@ -6,6 +6,7 @@ use std::{
 };
 
 use microsandbox_types::DeploymentProfile;
+use microsandbox_utils::SECRETS_SUBDIR;
 use tokio::sync::Semaphore;
 
 use super::{
@@ -17,6 +18,7 @@ use crate::host_file::HostFilePolicy;
 use crate::sandbox::restore_resources::RestoreResources;
 #[cfg(feature = "ssh")]
 use crate::sandbox::ssh::SshTimeoutPatch;
+use crate::secret_store::{SecretStoreMode, SecretStoreStatus, backend::SecretStoreLayers};
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfigPatch};
 
 //--------------------------------------------------------------------------------------------------
@@ -90,6 +92,15 @@ impl GlobalConfig {
         }
 
         Ok(())
+    }
+
+    /// Select the operator's deployment profile when one is configured.
+    #[cfg(feature = "local")]
+    pub(crate) fn effective_deployment_profile(
+        &self,
+        requested: DeploymentProfile,
+    ) -> DeploymentProfile {
+        self.deployment_profile.unwrap_or(requested)
     }
 
     /// Whether SDK host file opens enforce symlink-free traversal.
@@ -229,6 +240,12 @@ impl BackendConfig {
         resolved.validate_sandbox_defaults()?;
         resolved.validate_snapshots()?;
         resolved.validate_runtime()?;
+        if resolved.database.max_connections == 0 {
+            return Err(MicrosandboxError::InvalidConfig(
+                "database.max_connections must be at least 1".into(),
+            ));
+        }
+
         self.resolved = OnceLock::from(Arc::new(resolved));
         self.validate_backend_policy()?;
 
@@ -279,6 +296,24 @@ impl BackendConfig {
     pub(crate) fn resolved_config(&self) -> &Arc<GlobalConfig> {
         self.resolved
             .get_or_init(|| Arc::new(self.global_layers().build().into_config()))
+    }
+
+    /// Resolve the effective host secret-store backend and provenance for this configuration.
+    ///
+    /// Precedence from highest to lowest: `managed.json`, `MSB_SECRET_STORE`, configured
+    /// defaults (`config.json` / backend builder), and the built-in `keyring` default.
+    pub(crate) fn secret_store_status(&self) -> MicrosandboxResult<SecretStoreStatus> {
+        let env_mode = SecretStoreMode::from_env_opt()?;
+        let secrets_dir = self.resolved_config().home().join(SECRETS_SUBDIR);
+
+        Ok(SecretStoreStatus::resolve(SecretStoreLayers {
+            managed_store: self.managed.secrets.store,
+            managed_file: self.managed_file.clone(),
+            env_mode,
+            defaults_store: self.defaults.secrets.store,
+            defaults_file: self.defaults_file.clone(),
+            secrets_dir,
+        }))
     }
 
     /// A helper owns a separate home and never inherits user sandbox defaults or credentials.
@@ -502,9 +537,13 @@ impl Overlay for GlobalConfigPatch {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
+    use microsandbox_types::{RootDisk, SandboxResourcesPatch, SandboxSpecPatch};
+
     use super::*;
     use crate::config::SandboxDefaultsPatch;
-    use microsandbox_types::{RootDisk, SandboxResourcesPatch, SandboxSpecPatch};
+    use crate::secret_store::{SecretStoreMode, SecretStoreSource, backend::SECRET_STORE_ENV_VAR};
 
     #[test]
     fn backend_policy_replaces_inherits_and_clears_without_rerouting() {
@@ -820,6 +859,89 @@ mod tests {
     }
 
     #[test]
+    fn backend_secret_store_status_tracks_user_builder_env_and_managed_precedence() {
+        let _env_guard = crate::test_support::lock_env();
+        let previous = env::var_os(SECRET_STORE_ENV_VAR);
+        let _restore = scopeguard::guard(previous, |previous| {
+            // SAFETY: the shared environment lock remains held during restoration.
+            unsafe {
+                match previous {
+                    Some(value) => env::set_var(SECRET_STORE_ENV_VAR, value),
+                    None => env::remove_var(SECRET_STORE_ENV_VAR),
+                }
+            }
+        });
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe { env::remove_var(SECRET_STORE_ENV_VAR) };
+
+        let home = tempfile::tempdir().unwrap();
+        let cfg_path = home.path().join("config.json");
+        let managed_path = home.path().join("managed.json");
+
+        // User config sets file mode.
+        let status = BackendConfig::new(
+            serde_json::from_str(r#"{"secrets":{"store":"file"}}"#).unwrap(),
+            Default::default(),
+        )
+        .with_source_files(&cfg_path, Some(&managed_path))
+        .unwrap()
+        .prepare_for_local_backend(GlobalConfigPatch::new().home(home.path().to_path_buf()))
+        .unwrap()
+        .secret_store_status()
+        .unwrap();
+        assert_eq!(status.mode, SecretStoreMode::File);
+        assert_eq!(status.source, SecretStoreSource::UserConfig);
+        assert_eq!(status.source_path.as_deref(), Some(cfg_path.as_path()));
+        assert!(!status.is_managed());
+
+        // Programmatic builder overrides user config.
+        let mut builder = GlobalConfigPatch::new().home(home.path().to_path_buf());
+        builder.secrets.store_mut(SecretStoreMode::Keyring);
+        let status = BackendConfig::new(
+            serde_json::from_str(r#"{"secrets":{"store":"file"}}"#).unwrap(),
+            Default::default(),
+        )
+        .with_source_files(&cfg_path, Some(&managed_path))
+        .unwrap()
+        .prepare_for_local_backend(builder.clone())
+        .unwrap()
+        .secret_store_status()
+        .unwrap();
+        assert_eq!(status.mode, SecretStoreMode::Keyring);
+        assert_eq!(status.source, SecretStoreSource::UserConfig);
+        assert!(!status.is_managed());
+
+        // MSB_SECRET_STORE overrides programmatic builder.
+        // SAFETY: environment-dependent SDK tests hold the shared lock.
+        unsafe { env::set_var(SECRET_STORE_ENV_VAR, "file") };
+        let status = BackendConfig::new(Default::default(), Default::default())
+            .with_source_files(&cfg_path, Some(&managed_path))
+            .unwrap()
+            .prepare_for_local_backend(builder.clone())
+            .unwrap()
+            .secret_store_status()
+            .unwrap();
+        assert_eq!(status.mode, SecretStoreMode::File);
+        assert_eq!(status.source, SecretStoreSource::Env);
+
+        // Managed policy overrides MSB_SECRET_STORE and programmatic builder.
+        let status = BackendConfig::new(
+            serde_json::from_str(r#"{"secrets":{"store":"file"}}"#).unwrap(),
+            serde_json::from_str(r#"{"secrets":{"store":"keyring"}}"#).unwrap(),
+        )
+        .with_source_files(&cfg_path, Some(&managed_path))
+        .unwrap()
+        .prepare_for_local_backend(builder)
+        .unwrap()
+        .secret_store_status()
+        .unwrap();
+        assert_eq!(status.mode, SecretStoreMode::Keyring);
+        assert_eq!(status.source, SecretStoreSource::ManagedConfig);
+        assert_eq!(status.source_path.as_deref(), Some(managed_path.as_path()));
+        assert!(status.is_managed());
+    }
+
+    #[test]
     fn local_preparation_accepts_private_metrics_and_writeback_leases_only_on_linux() {
         for (field, expected_error) in [
             (
@@ -993,6 +1115,52 @@ mod tests {
                 .contains("mutually exclusive")
         );
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn local_preparation_validates_database_max_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.json");
+        let managed = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let zero = r#"{"database":{"max_connections":0}}"#;
+        let one = r#"{"database":{"max_connections":1}}"#;
+        let managed_zero = r#"{"overrides":{"database":{"max_connections":0}}}"#;
+        let managed_one = r#"{"overrides":{"database":{"max_connections":1}}}"#;
+
+        for (user_json, managed_json, valid) in [
+            (one, "{}", true),
+            (zero, managed_one, true),
+            (zero, "{}", false),
+            (one, managed_zero, false),
+        ] {
+            std::fs::write(&user, user_json).unwrap();
+            std::fs::write(managed.path(), managed_json).unwrap();
+
+            let result = BackendConfig::load_from(&user, Some(managed.path()))
+                .unwrap()
+                .prepare_for_local_backend(Default::default());
+            if valid {
+                assert_eq!(
+                    result.unwrap().resolved_config().database.max_connections,
+                    1
+                );
+            } else {
+                let error = result
+                    .err()
+                    .expect("zero max_connections should fail validation");
+                assert!(
+                    matches!(&error, MicrosandboxError::InvalidConfig(message)
+                        if message == "database.max_connections must be at least 1"),
+                    "user: {user_json}, managed: {managed_json}, error: {error}"
+                );
+            }
+        }
     }
 
     #[test]

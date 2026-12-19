@@ -4,12 +4,13 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
+    mem,
     sync::Arc,
     time::Duration,
 };
 
 use microsandbox_control_client::{
-    GrowRootDisk, SecretsResult, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
+    ControlClientError, GrowRootDisk, SecretsResult, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
 };
 use microsandbox_protocol::resize::ResizeTarget;
 use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
@@ -23,6 +24,7 @@ use microsandbox_types::{
     canonical_guest_mount_path,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::Expr};
+use tokio::task::JoinHandle;
 
 #[cfg(feature = "local")]
 use crate::context::local::control::LabelUpdateOwner;
@@ -174,6 +176,15 @@ struct LiveControl {
 
     /// Secret rotation, removal, and allowed-host updates are served.
     secrets: bool,
+}
+
+/// Owned catalog identity and CAS guard extracted from a [`SandboxRecord`] so cancellation-safe
+/// commit tasks can own the write without borrowing the record.
+struct PersistTarget {
+    name: String,
+    db_id: i32,
+    expected_config: String,
+    expected_caller_overrides: Option<String>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -408,6 +419,20 @@ impl SandboxConfig {
             Operation::SandboxModify,
             UnsupportedReason::RequiresCrateFeature("net"),
         ))
+    }
+}
+
+impl PersistTarget {
+    fn from_record(handle: &SandboxRecord) -> MicrosandboxResult<Self> {
+        let local = handle
+            .local_state()
+            .ok_or_else(|| MicrosandboxError::local_only(Operation::SandboxModify))?;
+        Ok(Self {
+            name: handle.name().to_owned(),
+            db_id: local.db_id,
+            expected_config: handle.config_json().to_owned(),
+            expected_caller_overrides: local.caller_config_overrides_json.clone(),
+        })
     }
 }
 
@@ -983,15 +1008,27 @@ pub(super) async fn apply(
             // already-live change as pending.
             if let Some(active) = active.as_mut() {
                 active.update_secrets(&builder.patch)?;
-                persist_active_config(
-                    &builder.backend,
-                    control_session(&session)?,
-                    &mut active_json,
-                    active,
-                )
-                .await?;
+                let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
+                let backend = builder.backend.clone();
+                let session_clone = control_session(&session)?.clone();
+                let expected_active = active_json.clone();
+                let active_clone = active.clone();
+                let persisted = staged
+                    .commit_with(
+                        async move {
+                            persist_active_config_owned(
+                                &backend,
+                                &session_clone,
+                                expected_active.as_deref(),
+                                &active_clone,
+                            )
+                            .await
+                        },
+                        |result| result.is_ok(),
+                    )
+                    .await?;
+                active_json = Some(persisted);
                 staged_committed_to_db = true;
-                staged_secrets.disarm();
             }
         }
     }
@@ -1103,24 +1140,39 @@ pub(super) async fn apply(
                             }),
                         }
                     });
-                control_session(&session)?
-                    .update_labels(
-                        owner,
-                        &expected_json,
-                        handle
-                            .local_state()
-                            .ok_or(MicrosandboxError::ControlStateChanged)?,
-                        &config,
-                        crate::context::local::control::ActiveSpecPatch {
-                            labels_set: builder.patch.labels.iter().cloned().collect(),
-                            labels_remove: builder.patch.labels_remove.clone(),
-                            exec_defaults,
+                let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
+                let session_clone = control_session(&session)?.clone();
+                let stored_state = handle
+                    .local_state()
+                    .ok_or(MicrosandboxError::ControlStateChanged)?
+                    .clone();
+                let config_clone = config.clone();
+                let active_patch = crate::context::local::control::ActiveSpecPatch {
+                    labels_set: builder.patch.labels.iter().cloned().collect(),
+                    labels_remove: builder.patch.labels_remove.clone(),
+                    exec_defaults,
+                };
+                staged
+                    .commit_with(
+                        async move {
+                            session_clone
+                                .update_labels(
+                                    owner,
+                                    &expected_json,
+                                    &stored_state,
+                                    &config_clone,
+                                    active_patch,
+                                )
+                                .await
+                                .map_err(MicrosandboxError::ControlClient)
+                        },
+                        |result| match result {
+                            Ok(()) => true,
+                            Err(error) => should_preserve_staged_after_control_error(error),
                         },
                     )
-                    .await
-                    .map_err(MicrosandboxError::ControlClient)?;
+                    .await?;
                 staged_committed_to_db = true;
-                staged_secrets.disarm();
             }
             LiveSpecCommit::Catalog => {
                 let (Some(active), Some(expected_json)) = (active.as_mut(), active_json.clone())
@@ -1132,30 +1184,59 @@ pub(super) async fn apply(
                     expected_json,
                     active_config_json: serde_json::to_string(active)?,
                 });
-                persist_config(&builder.backend, &handle, &config, active_update, None).await?;
+                let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
+                let backend = builder.backend.clone();
+                let target = PersistTarget::from_record(&handle)?;
+                let config_clone = config.clone();
+                staged
+                    .commit_with(
+                        async move {
+                            persist_config_target(
+                                &backend,
+                                &target,
+                                &config_clone,
+                                active_update,
+                                None,
+                            )
+                            .await
+                        },
+                        |result| result.is_ok(),
+                    )
+                    .await?;
                 staged_committed_to_db = true;
-                staged_secrets.disarm();
             }
             LiveSpecCommit::DesiredOnly => {
-                let expected_state = if restart_required {
-                    ExpectedSandboxState::StoppedForRestart
-                } else {
-                    ExpectedSandboxState::AsPlanned {
-                        status,
-                        active_config_json: active_json.as_deref(),
-                    }
-                };
-                saved_config_json = persist_desired_config(
-                    &builder.backend,
-                    &handle,
-                    &config,
-                    &saved_mounts,
-                    expected_state,
-                    transition_timeout,
-                )
-                .await?;
+                let staged = mem::replace(&mut staged_secrets, StagedManagedSecrets::empty());
+                let backend = builder.backend.clone();
+                let target = PersistTarget::from_record(&handle)?;
+                let config_clone = config.clone();
+                let saved_mounts_clone = saved_mounts.clone();
+                let active_json_clone = active_json.clone();
+                saved_config_json = staged
+                    .commit_with(
+                        async move {
+                            let expected_state = if restart_required {
+                                ExpectedSandboxState::StoppedForRestart
+                            } else {
+                                ExpectedSandboxState::AsPlanned {
+                                    status,
+                                    active_config_json: active_json_clone.as_deref(),
+                                }
+                            };
+                            persist_desired_config_target(
+                                &backend,
+                                &target,
+                                &config_clone,
+                                &saved_mounts_clone,
+                                expected_state,
+                                transition_timeout,
+                            )
+                            .await
+                        },
+                        |result| result.is_ok(),
+                    )
+                    .await?;
                 staged_committed_to_db = true;
-                staged_secrets.disarm();
             }
         }
     }
@@ -1482,6 +1563,27 @@ async fn grow_root_disk_now(
     target_mib: u32,
     transition_timeout: Option<Duration>,
 ) -> MicrosandboxResult<()> {
+    queue_stopped_root_growth(
+        backend,
+        name,
+        expected_id,
+        config,
+        target_mib,
+        transition_timeout,
+    )
+    .await?
+    .await
+    .map_err(|error| MicrosandboxError::Runtime(format!("disk growth task failed: {error}")))?
+}
+
+async fn queue_stopped_root_growth(
+    backend: &Arc<dyn Context>,
+    name: &str,
+    expected_id: i32,
+    config: &SandboxConfig,
+    target_mib: u32,
+    transition_timeout: Option<Duration>,
+) -> MicrosandboxResult<JoinHandle<MicrosandboxResult<()>>> {
     let local_backend = backend.as_local().ok_or_else(|| {
         crate::MicrosandboxError::unsupported(
             Operation::SandboxModify,
@@ -1524,7 +1626,7 @@ async fn grow_root_disk_now(
     crate::runtime::protected_state::prepare(local_backend, config, &sandbox_dir).await?;
     let config = config.clone();
     let runtime_dir = sandbox_dir.join("runtime");
-    tokio::task::spawn_blocking(move || {
+    let worker = tokio::task::spawn_blocking(move || {
         // Keep ownership in the worker, including across the asynchronous fallback helpers.
         // Canceling the caller or shutting down its executor must not release a live writer's lock.
         let _guard = guard;
@@ -1565,9 +1667,8 @@ async fn grow_root_disk_now(
             )
             .await
         })
-    })
-    .await
-    .map_err(|error| MicrosandboxError::Runtime(format!("disk growth task failed: {error}")))?
+    });
+    Ok(worker)
 }
 
 /// Grow sandbox-owned disk volumes to their requested capacities while the sandbox is stopped.
@@ -2106,7 +2207,7 @@ async fn resolve_secret_source_value_with_store(
         Some(source) => {
             let store = match store {
                 Some(store) => store.clone(),
-                None => SecretStore::from_env()?,
+                None => SecretStore::from_ambient()?,
             };
             LocalSecretResolver::new(store)
                 .resolve_source(source)
@@ -2137,9 +2238,30 @@ async fn resolve_secret_source_value_with_store(
 /// still in `expected_state`: a start that raced the plan would otherwise keep the volume
 /// mounted in a guest that no saved reference protects. The guard is released on return,
 /// before any start. `transition_timeout` bounds only the wait for it.
+#[cfg(test)]
 async fn persist_desired_config(
     backend: &Arc<dyn Context>,
     handle: &SandboxRecord,
+    config: &SandboxConfig,
+    saved_mounts: &[VolumeMount],
+    expected_state: ExpectedSandboxState<'_>,
+    transition_timeout: Option<Duration>,
+) -> MicrosandboxResult<String> {
+    let target = PersistTarget::from_record(handle)?;
+    persist_desired_config_target(
+        backend,
+        &target,
+        config,
+        saved_mounts,
+        expected_state,
+        transition_timeout,
+    )
+    .await
+}
+
+async fn persist_desired_config_target(
+    backend: &Arc<dyn Context>,
+    target: &PersistTarget,
     config: &SandboxConfig,
     saved_mounts: &[VolumeMount],
     expected_state: ExpectedSandboxState<'_>,
@@ -2151,7 +2273,7 @@ async fn persist_desired_config(
         Some(local) if needs_transition => Some(
             LocalContext::acquire_sandbox_transition_guard_with_timeout(
                 &local.config().run_dir(),
-                handle.name(),
+                &target.name,
                 transition_timeout,
             )
             .await?,
@@ -2159,12 +2281,13 @@ async fn persist_desired_config(
         _ => None,
     };
 
-    persist_config(backend, handle, config, None, Some(expected_state)).await
+    persist_config_target(backend, target, config, None, Some(expected_state)).await
 }
 
 /// Save the desired config, its caller overrides, and searchable labels in one transaction.
 ///
 /// With `active_update`, also replace `active_config`; see [`persist_config_json`].
+#[cfg(test)]
 async fn persist_config(
     backend: &Arc<dyn Context>,
     handle: &SandboxRecord,
@@ -2172,20 +2295,28 @@ async fn persist_config(
     active_update: Option<ActiveConfigUpdate>,
     expected_state: Option<ExpectedSandboxState<'_>>,
 ) -> MicrosandboxResult<String> {
+    let target = PersistTarget::from_record(handle)?;
+    persist_config_target(backend, &target, config, active_update, expected_state).await
+}
+
+async fn persist_config_target(
+    backend: &Arc<dyn Context>,
+    target: &PersistTarget,
+    config: &SandboxConfig,
+    active_update: Option<ActiveConfigUpdate>,
+    expected_state: Option<ExpectedSandboxState<'_>>,
+) -> MicrosandboxResult<String> {
     let config_json = serde_json::to_string(config)?;
     let caller_config_overrides_json = config.caller_config_overrides_json(&config_json)?;
-    let expected_caller_overrides = handle
-        .local_state()
-        .map(|local| local.caller_config_overrides_json.as_deref());
-    let saved = persist_config_json(
+    let saved = persist_config_json_target(
         backend,
-        handle,
+        target,
         config_json.clone(),
         caller_config_overrides_json,
         config.spec.labels.clone(),
         ConfigWriteGuard {
-            expected_config: handle.config_json(),
-            expected_caller_overrides,
+            expected_config: &target.expected_config,
+            expected_caller_overrides: Some(target.expected_caller_overrides.as_deref()),
             expected_state,
         },
         active_update,
@@ -2213,9 +2344,28 @@ async fn persist_config_json(
     guard: ConfigWriteGuard<'_>,
     active_update: Option<ActiveConfigUpdate>,
 ) -> MicrosandboxResult<bool> {
-    let local = handle
-        .local_state()
-        .ok_or_else(|| crate::MicrosandboxError::local_only(Operation::SandboxModify))?;
+    let target = PersistTarget::from_record(handle)?;
+    persist_config_json_target(
+        backend,
+        &target,
+        config_json,
+        caller_config_overrides_json,
+        labels,
+        guard,
+        active_update,
+    )
+    .await
+}
+
+async fn persist_config_json_target(
+    backend: &Arc<dyn Context>,
+    target: &PersistTarget,
+    config_json: String,
+    caller_config_overrides_json: Option<String>,
+    labels: BTreeMap<String, String>,
+    guard: ConfigWriteGuard<'_>,
+    active_update: Option<ActiveConfigUpdate>,
+) -> MicrosandboxResult<bool> {
     let local_backend = backend
         .as_local()
         .ok_or_else(|| crate::MicrosandboxError::local_only(Operation::SandboxModify))?;
@@ -2233,7 +2383,7 @@ async fn persist_config_json(
             async move {
                 // Check ownership in the write transaction. Parking can reserve the name
                 // before changing any fields on the sandbox row.
-                if LocalContext::has_pending_replacement(&txn, handle.name()).await? {
+                if LocalContext::has_pending_replacement(&txn, &target.name).await? {
                     return Ok((txn, false));
                 }
 
@@ -2247,8 +2397,8 @@ async fn persist_config_json(
                         sandbox_entity::Column::UpdatedAt,
                         Expr::value(chrono::Utc::now().naive_utc()),
                     )
-                    .filter(sandbox_entity::Column::Id.eq(local.db_id))
-                    .filter(sandbox_entity::Column::Name.eq(handle.name()))
+                    .filter(sandbox_entity::Column::Id.eq(target.db_id))
+                    .filter(sandbox_entity::Column::Name.eq(&target.name))
                     .filter(sandbox_entity::Column::Config.eq(guard.expected_config));
                 if let Some(expected) = guard.expected_caller_overrides {
                     let overrides = match expected {
@@ -2296,13 +2446,13 @@ async fn persist_config_json(
                 }
 
                 sandbox_label_entity::Entity::delete_many()
-                    .filter(sandbox_label_entity::Column::SandboxId.eq(local.db_id))
+                    .filter(sandbox_label_entity::Column::SandboxId.eq(target.db_id))
                     .exec(&txn)
                     .await?;
                 if !labels.is_empty() {
                     sandbox_label_entity::Entity::insert_many(labels.into_iter().map(
                         |(key, value)| sandbox_label_entity::ActiveModel {
-                            sandbox_id: Set(local.db_id),
+                            sandbox_id: Set(target.db_id),
                             key: Set(key),
                             value: Set(value),
                         },
@@ -2321,7 +2471,7 @@ async fn persist_config_json(
                             sandbox_entity::Column::UpdatedAt,
                             Expr::value(chrono::Utc::now().naive_utc()),
                         )
-                        .filter(sandbox_entity::Column::Id.eq(local.db_id))
+                        .filter(sandbox_entity::Column::Id.eq(target.db_id))
                         .filter(
                             sandbox_entity::Column::Status
                                 .is_in([SandboxStatus::Running, SandboxStatus::Draining]),
@@ -2351,19 +2501,48 @@ async fn persist_active_config(
     expected: &mut Option<String>,
     active: &SandboxConfig,
 ) -> MicrosandboxResult<()> {
+    let json = persist_active_config_owned(backend, session, expected.as_deref(), active).await?;
+    *expected = Some(json);
+    Ok(())
+}
+
+async fn persist_active_config_owned(
+    backend: &Arc<dyn Context>,
+    session: &ControlSession,
+    expected: Option<&str>,
+    active: &SandboxConfig,
+) -> MicrosandboxResult<String> {
     let local_backend = backend
         .as_local()
         .ok_or_else(|| crate::MicrosandboxError::local_only(Operation::SandboxModify))?;
     let _live_modify_lock = acquire_live_modify_lock(local_backend, &active.spec.name).await?;
-    let json = session
-        .persist_active_config(
-            local_backend.db().await?.write(),
-            expected.as_deref(),
-            active,
-        )
-        .await?;
-    *expected = Some(json);
-    Ok(())
+    session
+        .persist_active_config(local_backend.db().await?.write(), expected, active)
+        .await
+}
+
+/// Returns true when a control-client error leaves commit outcome ambiguous (e.g., transport drop,
+/// timeout, `configuration_outcome_unknown`, or any unknown future peer error code), so staged
+/// credentials must be preserved rather than deleted. Only explicit pre-commit rejections allow
+/// rollback.
+fn should_preserve_staged_after_control_error(error: &MicrosandboxError) -> bool {
+    matches!(
+        error,
+        MicrosandboxError::ControlClient(err)
+            if !matches!(
+                err.as_ref(),
+                ControlClientError::Wire(_)
+                    | ControlClientError::UnsupportedMode
+                    | ControlClientError::RuntimeChanged
+            ) && !matches!(
+                err.as_ref(),
+                ControlClientError::Peer { error, .. }
+                    if matches!(
+                        error.code.as_str(),
+                        "invalid_request" | "runtime_changed" | "configuration_not_applied"
+                    )
+            )
+    )
 }
 
 /// Check a planned workdir change before anything is saved: against the
@@ -4485,6 +4664,11 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use microsandbox_control_client::{Message, RawFrame};
+    use microsandbox_protocol::{
+        control::{ControlError, ErrorEffect},
+        wire::Envelope,
+    };
     use microsandbox_runtime::boot_error::{BootError, BootErrorStage};
     #[cfg(unix)]
     use microsandbox_runtime::control::control_socket_path_for;
@@ -4625,20 +4809,21 @@ mod tests {
                     .unwrap()
                     .unwrap();
             let backend: Arc<dyn Context> = local.clone();
-            let mut pending = tokio::spawn(async move {
-                grow_root_disk_now(&backend, "growth", id, &config, 1, None).await
+            let (queued, submitted) = tokio::sync::oneshot::channel();
+            let pending = tokio::spawn(async move {
+                let worker = queue_stopped_root_growth(&backend, "growth", id, &config, 1, None)
+                    .await
+                    .unwrap();
+                queued.send(worker.abort_handle()).unwrap();
+                worker.await.unwrap()
             });
+            let lineage_path =
+                microsandbox_runtime::ipc::snapshot_lineage_lock_path(&run_dir, "growth");
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while let Some(lineage) =
-                    microsandbox_runtime::ipc::try_acquire_snapshot_lineage_guard(
-                        &run_dir, "growth",
-                    )
-                    .unwrap()
-                {
-                    drop(lineage);
+                while !lineage_path.is_file() {
                     assert!(
                         !pending.is_finished(),
-                        "growth ended before acquiring lineage"
+                        "growth ended before opening the lineage lock"
                     );
                     tokio::task::yield_now().await;
                 }
@@ -4653,26 +4838,12 @@ mod tests {
             });
             ready.await.unwrap();
             drop(lifecycle);
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    match CreationStorage::acquire(&local, "growth") {
-                        Ok(storage) => drop(storage),
-                        Err(error) => {
-                            assert!(error.to_string().contains("retry"), "{error}");
-                            break;
-                        }
-                    }
-                    if pending.is_finished() {
-                        panic!(
-                            "growth ended before reserving storage: {:?}",
-                            (&mut pending).await
-                        );
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+
+            // Lock contention alone cannot show that the blocking worker owns the guards.
+            let worker = tokio::time::timeout(std::time::Duration::from_secs(5), submitted)
+                .await
+                .expect("growth did not queue its blocking worker")
+                .expect("growth ended before queuing its blocking worker");
             pending.abort();
             assert!(pending.await.unwrap_err().is_cancelled());
             assert!(CreationStorage::acquire(&local, "growth").is_err());
@@ -4687,21 +4858,17 @@ mod tests {
             release.send(()).unwrap();
             blocker.await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if let Some(owner) = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
-                        &local.config().run_dir(),
-                        "growth",
-                    )
-                    .unwrap()
-                    {
-                        drop(owner);
-                        break;
-                    }
+                while !worker.is_finished() {
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .unwrap();
+            .expect("the detached growth worker did not finish");
+            assert!(
+                microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, "growth")
+                    .unwrap()
+                    .is_some()
+            );
             CreationStorage::acquire(&local, "growth").unwrap();
         });
     }
@@ -5206,6 +5373,12 @@ mod tests {
                 .build()
                 .unwrap();
             seed_control_run(&local, "api").await;
+            let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+                &local.config().run_dir(),
+                "api",
+            )
+            .unwrap()
+            .unwrap();
             let mut active = config(1, if current_mib == 128 { 128 } else { 512 });
             active.spec.resources.max_cpus = 4;
             active.spec.resources.max_memory_mib = 1024;
@@ -6141,6 +6314,12 @@ mod tests {
         current.spec.resources.max_cpus = 4;
         current.spec.labels.insert("team".into(), "old".into());
         let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         run::ActiveModel {
             sandbox_id: Set(sandbox_id),
             pid: Set(Some(std::process::id() as i32)),
@@ -6658,6 +6837,12 @@ mod tests {
         chosen.spec.runtime.workdir = Some(Some("/app".into()));
         current.caller_config_overrides = Some(Box::new(chosen));
         let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         seed_running_run(&local, sandbox_id).await;
         save_caller_overrides(&local, sandbox_id, &current).await;
         let agent = serve_fake_agent(
@@ -6844,6 +7029,12 @@ mod tests {
         let (local, backend) = label_backend(temp.path()).await;
         let before = exec_default_config();
         let sandbox_id = seed_running_labeled(&local, &before, &before).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &before.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         seed_running_run(&local, sandbox_id).await;
         let mut during = before.clone();
         during.spec.env.push(EnvVar::new("ADDED", "1"));
@@ -6958,8 +7149,19 @@ mod tests {
     async fn running_sandbox_object(
         backend: &Arc<dyn Context>,
         config: SandboxConfig,
-    ) -> (crate::sandbox::Sandbox, tokio::io::DuplexStream, i32) {
+    ) -> (
+        crate::sandbox::Sandbox,
+        tokio::io::DuplexStream,
+        i32,
+        microsandbox_runtime::ipc::SandboxLifecycleGuard,
+    ) {
         let local = backend.as_local().unwrap();
+        let lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &config.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         let sandbox_id = seed_running_labeled(local, &config, &config).await;
         let run_id = seed_running_run(local, sandbox_id).await;
         let (client, server_io) = idle_agent_client().await;
@@ -6975,7 +7177,7 @@ mod tests {
             },
             config,
         );
-        (sandbox, server_io, sandbox_id)
+        (sandbox, server_io, sandbox_id, lifecycle_guard)
     }
 
     #[tokio::test]
@@ -6984,7 +7186,7 @@ mod tests {
         let (_, backend) = label_backend(temp.path()).await;
         let backend: Arc<dyn Context> = backend;
         let current = exec_default_config();
-        let (sandbox, _relay, _) = running_sandbox_object(&backend, current.clone()).await;
+        let (sandbox, _relay, _, _guard) = running_sandbox_object(&backend, current.clone()).await;
         let kept = sandbox.clone();
 
         sandbox
@@ -7015,7 +7217,8 @@ mod tests {
         let (local, backend) = label_backend(temp.path()).await;
         let backend: Arc<dyn Context> = backend;
         let saved = workdir_cleared_by_caller();
-        let (sandbox, _relay, sandbox_id) = running_sandbox_object(&backend, saved.clone()).await;
+        let (sandbox, _relay, sandbox_id, _guard) =
+            running_sandbox_object(&backend, saved.clone()).await;
         save_caller_overrides(&local, sandbox_id, &saved).await;
 
         sandbox.modify().env("NEW", "1").apply().await.unwrap();
@@ -7031,6 +7234,12 @@ mod tests {
         let (local, backend) = label_backend(temp.path()).await;
         let backend: Arc<dyn Context> = backend;
         let old_config = exec_default_config();
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &old_config.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         let json = serde_json::to_string(&old_config).unwrap();
         let pools = local.db().await.unwrap();
         let model = sandbox_entity::ActiveModel {
@@ -7230,7 +7439,7 @@ mod tests {
         let (local, backend) = label_backend(temp.path()).await;
         let backend: Arc<dyn Context> = backend;
         let old_config = exec_default_config();
-        let (sandbox, _relay, sandbox_id) =
+        let (sandbox, _relay, sandbox_id, _guard) =
             running_sandbox_object(&backend, old_config.clone()).await;
 
         let preparing = sandbox.binding.preparation.lock().await;
@@ -7304,7 +7513,7 @@ mod tests {
         let backend: Arc<dyn Context> = backend;
         let mut current = exec_default_config();
         current.spec.labels.insert("team".into(), "old".into());
-        let (sandbox, _relay, sandbox_id) = running_sandbox_object(&backend, current).await;
+        let (sandbox, _relay, sandbox_id, _guard) = running_sandbox_object(&backend, current).await;
 
         let plan = sandbox
             .modify()
@@ -14335,5 +14544,49 @@ mod tests {
             vec![SecretChangeKind::Rotated, SecretChangeKind::HostsUpdated]
         );
         assert!(validate_apply_supported(&plan).is_ok());
+    }
+
+    #[test]
+    fn control_peer_error_preserves_staged_secrets_when_outcome_is_unknown() {
+        let peer_error = |code: &str| {
+            MicrosandboxError::ControlClient(Arc::new(ControlClientError::Peer {
+                error: ControlError {
+                    code: code.into(),
+                    message: "detail".into(),
+                    effect: ErrorEffect::None,
+                },
+                response: Box::new(Message::new(
+                    RawFrame {
+                        id: 1,
+                        flags: 0,
+                        body: Vec::new(),
+                    },
+                    Envelope {
+                        v: 2,
+                        t: "control.error".into(),
+                        p: Vec::new(),
+                    },
+                )),
+            }))
+        };
+
+        assert!(should_preserve_staged_after_control_error(&peer_error(
+            "configuration_outcome_unknown"
+        )));
+        assert!(should_preserve_staged_after_control_error(&peer_error(
+            "future_ambiguous_code"
+        )));
+        assert!(!should_preserve_staged_after_control_error(&peer_error(
+            "configuration_not_applied"
+        )));
+        assert!(!should_preserve_staged_after_control_error(&peer_error(
+            "invalid_request"
+        )));
+        assert!(!should_preserve_staged_after_control_error(&peer_error(
+            "runtime_changed"
+        )));
+        assert!(!should_preserve_staged_after_control_error(
+            &MicrosandboxError::ControlClient(Arc::new(ControlClientError::UnsupportedMode))
+        ));
     }
 }

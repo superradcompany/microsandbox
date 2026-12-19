@@ -806,7 +806,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         header_fields: Some(cfg!(feature = "net")),
         protocols: vec![2, 1],
         required_restore_backing: true,
-        tcp_accept_queue_size: true,
+        tcp_accept_queue_size: cfg!(feature = "net"),
         tcp_nagle: cfg!(feature = "net"),
         max_inbound_tcp_connections: cfg!(feature = "net"),
         http_deny_message: cfg!(feature = "net"),
