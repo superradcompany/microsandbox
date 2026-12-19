@@ -1,0 +1,19 @@
+name = "msb-install-edge"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "INSTALL_CACHE"
+# Replaced at deploy time by scripts/deploy-config.mjs.
+id = "00000000000000000000000000000000"
+
+[[analytics_engine_datasets]]
+binding = "INSTALL_METRICS"
+dataset = "msb_install_edge"
+
+[vars]
+GITHUB_REPO = "superradcompany/microsandbox"
+
+[observability]
+enabled = true

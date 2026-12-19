@@ -1,0 +1,28 @@
+name: Check / Install Edge
+on:
+  pull_request:
+    paths:
+      - packaging/install-edge/**
+      - .github/workflows/check-install-edge.yml
+      - .github/workflows/deploy-install-edge.yml
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: packaging/install-edge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: packaging/install-edge/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm run build
