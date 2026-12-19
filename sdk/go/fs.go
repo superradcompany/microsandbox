@@ -2,6 +2,7 @@ package microsandbox
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"time"
 
@@ -261,14 +262,23 @@ func (fs *SandboxFSOps) ReadStream(ctx context.Context, path string) (*FsReadStr
 // ---------------------------------------------------------------------------
 
 // FsWriteStream is an open streaming write to a guest file. Obtain via
-// SandboxFSOps.WriteStream. Must be closed with Close to finalise the write.
+// SandboxFSOps.WriteStream or FsHandle.WriteStreamAt. Must be closed with
+// Close to finalise the write.
 type FsWriteStream struct {
 	inner *ffi.FsWriteStreamHandle
+	// remaining is the exact byte bound requested by a positional stream, or
+	// nil when the stream is unbounded. Checking it before dispatch keeps an
+	// oversized chunk from reaching the guest on the legacy stream path.
+	remaining *uint64
+	// writeUncertain records that a failed write may already have delivered
+	// part of its chunk, so the remaining bound no longer matches the file.
+	// Further writes are refused until the stream is closed and reopened.
+	writeUncertain bool
 }
 
 // Write sends a chunk of data to the guest file. Implements io.Writer.
 func (s *FsWriteStream) Write(p []byte) (int, error) {
-	if err := wrapFFI(s.inner.Write(context.Background(), p)); err != nil {
+	if err := s.writeChunk(context.Background(), p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -276,7 +286,67 @@ func (s *FsWriteStream) Write(p []byte) (int, error) {
 
 // WriteCtx sends a chunk of data with explicit context control.
 func (s *FsWriteStream) WriteCtx(ctx context.Context, data []byte) error {
-	return wrapFFI(s.inner.Write(ctx, data))
+	return s.writeChunk(ctx, data)
+}
+
+// writeChunk bounds and dispatches one chunk. It rejects a cancelled context
+// before dispatch so an already-cancelled caller cannot move the bound, and it
+// stops a bounded stream after a failed dispatch because the guest may already
+// hold part of that chunk.
+func (s *FsWriteStream) writeChunk(ctx context.Context, data []byte) error {
+	if s.writeUncertain {
+		return &Error{
+			Kind:    ErrFilesystem,
+			Message: "write stream state is uncertain after a failed write; close the stream and reopen before writing again",
+		}
+	}
+	if err := s.checkBound(len(data)); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		// Nothing was dispatched, so the bound is still exact.
+		return wrapFFI(err)
+	}
+	if err := wrapFFI(s.inner.Write(ctx, data)); err != nil {
+		s.markWriteUncertain()
+		return err
+	}
+	s.consumeBound(len(data))
+	return nil
+}
+
+// markWriteUncertain stops later writes on a bounded stream whose bound can no
+// longer be trusted. An unbounded stream has no range to exceed, so it may
+// continue after a write error.
+func (s *FsWriteStream) markWriteUncertain() {
+	if s.remaining != nil {
+		s.writeUncertain = true
+	}
+}
+
+// checkBound reports whether a chunk would exceed the stream's declared length.
+func (s *FsWriteStream) checkBound(size int) error {
+	if s.remaining == nil {
+		return nil
+	}
+	if uint64(size) > *s.remaining {
+		return &Error{
+			Kind: ErrInvalidArgument,
+			Message: fmt.Sprintf(
+				"write of %d bytes exceeds the remaining stream bound of %d",
+				size,
+				*s.remaining,
+			),
+		}
+	}
+	return nil
+}
+
+// consumeBound records a successfully dispatched chunk.
+func (s *FsWriteStream) consumeBound(size int) {
+	if s.remaining != nil {
+		*s.remaining -= uint64(size)
+	}
 }
 
 // Close finalises the write (sends EOF marker) and waits for the guest to

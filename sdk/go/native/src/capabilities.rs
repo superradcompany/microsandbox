@@ -57,6 +57,37 @@ pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
     true
 }
 
+/// Capability marker for owned filesystem handles in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_handles() -> bool {
+    true
+}
+
+/// Capability marker for positional filesystem reads and writes in the Go
+/// bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_handle_io() -> bool {
+    true
+}
+
+/// Capability marker for filesystem handle streams in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_handle_streams() -> bool {
+    true
+}
+
+/// Capability marker for directory handle reads in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_handle_dir_reads() -> bool {
+    true
+}
+
+/// Capability marker for path and handle metadata mutation in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_fs_set_stat() -> bool {
+    true
+}
+
 /// Advertise enforcement of the snapshot import byte limit.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_snapshot_import_budget() {}

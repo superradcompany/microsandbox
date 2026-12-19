@@ -248,6 +248,52 @@ Get detailed metadata for a file or directory.
   </div>
 </div>
 
+#### <span className="msb-recv">fs.</span><span className="msb-hn">SetStat()</span>
+
+```go
+func (fs *SandboxFSOps) SetStat(ctx context.Context, path string, followSymlink bool, attrs FsSetAttrs) error
+```
+
+<Accordion title="Example">
+
+```go
+mode := uint32(0o640)
+if err := fs.SetStat(ctx, "/app/config.json", true, FsSetAttrs{Mode: &mode}); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Update metadata for a path. Nil fields in `attrs` are left unchanged, and the zero `FsSetAttrs` returns `nil` without contacting the guest. Times are carried as whole Unix seconds, so sub-second precision is truncated.
+
+`followSymlink` selects the final symlink itself when `false` and its target when `true`. A symlink has no length of its own, so `Size` is rejected when `followSymlink` is `false`. Path support depends on the backend, and the guest is authoritative for values it cannot apply; a rejection (for example resizing a directory) surfaces as the backend error instead of being pre-validated locally.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the operation.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>followSymlink</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Apply to the symlink target when <code>true</code>; the link itself when <code>false</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>attrs</code><a className="msb-type" href="#fssetattrs">FsSetAttrs</a></div>
+    <div className="msb-param-desc">Fields to change; nil fields are left unchanged.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+`error`
+
 #### <span className="msb-recv">fs.</span><span className="msb-hn">Mkdir()</span>
 
 ```go
@@ -615,6 +661,114 @@ Open a streaming writer for a file. Use this for files too large to fit in memor
   </div>
 </div>
 
+#### <span className="msb-recv">fs.</span><span className="msb-hn">OpenFile()</span>
+
+<Tooltip tip="Owned filesystem handles are local-only; remote sandboxes return ErrUnsupportedOperation."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+```go
+func (fs *SandboxFSOps) OpenFile(ctx context.Context, path string, options FsOpenOptions) (*FsHandle, error)
+```
+
+<Accordion title="Example">
+
+```go
+handle, err := fs.OpenFile(ctx, "/tmp/app.log", FsOpenOptions{Read: true})
+if err != nil {
+    return err
+}
+defer handle.Close()
+
+stat, err := handle.Stat(ctx)
+if err != nil {
+    return err
+}
+fmt.Printf("%s: %d bytes\n", stat.Kind, stat.Size)
+```
+
+</Accordion>
+
+Open a guest file and return an owned [`*FsHandle`](#fshandle). The sandbox must be a local, SDK-owned sandbox; other backends return `ErrUnsupportedOperation`.
+
+The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry and keeps the run it opened alive until the process exits.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the open.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute path inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>options</code><a className="msb-type" href="#fsopenoptions">FsOpenOptions</a></div>
+    <div className="msb-param-desc">Open flags; see <a href="#fsopenoptions">FsOpenOptions</a>.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#fshandle">*FsHandle</a></div>
+    <div className="msb-param-desc">Owned file handle; close it when done.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">OpenDir()</span>
+
+<Tooltip tip="Owned filesystem handles are local-only; remote sandboxes return ErrUnsupportedOperation."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+```go
+func (fs *SandboxFSOps) OpenDir(ctx context.Context, path string) (*FsHandle, error)
+```
+
+<Accordion title="Example">
+
+```go
+handle, err := fs.OpenDir(ctx, "/tmp")
+if err != nil {
+    return err
+}
+defer handle.Close()
+
+stat, err := handle.Stat(ctx)
+if err != nil {
+    return err
+}
+fmt.Printf("directory: %v\n", stat.IsDir)
+```
+
+</Accordion>
+
+Open a guest directory and return an owned [`*FsHandle`](#fshandle). The sandbox must be a local, SDK-owned sandbox; other backends return `ErrUnsupportedOperation`.
+
+The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry and keeps the run it opened alive until the process exits.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the open.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Absolute directory path inside the guest.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#fshandle">*FsHandle</a></div>
+    <div className="msb-param-desc">Owned directory handle; close it when done.</div>
+  </div>
+</div>
+
 ## FsReadStream
 
 
@@ -674,7 +828,7 @@ On a write error or partial write, `WriteTo` and `CopyTo` return the partial byt
 ## FsWriteStream
 
 
-An open streaming write to a guest file. Must be closed with `Close(ctx)` to finalize the write.
+An open streaming write to a guest file. Must be closed with `Close(ctx)` to finalize the write. A stream opened with a declared length rejects chunks that would exceed the remaining bound before dispatch. A failed write leaves that bound unreliable, so the stream then refuses further writes; close it and reopen before continuing.
 
 
 #### <span className="msb-recv">writeStream.</span><span className="msb-hn">Write()</span>
@@ -712,6 +866,329 @@ Send the EOF marker and wait for the guest to confirm; must be called to complet
 <p className="msb-label">Returns</p>
 
 `error`
+
+## FsHandle
+
+<Tooltip tip="Owned filesystem handles are local-only; remote sandboxes return ErrUnsupportedOperation."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+An owned handle to an open guest file or directory. Obtain via [`OpenFile`](#fs-openfile) or [`OpenDir`](#fs-opendir).
+
+A handle retains the run that opened it, so it stays usable after `Sandbox.Close`. There is no finalizer: call `Close` explicitly when done. A second `Close` is a no-op, and any operation after `Close` returns `ErrInvalidHandle`.
+
+Operations on one handle do not queue: an overlapping call returns an error that reports the handle as busy, so serialize calls per handle. `Close` is not cancellable and waits for the guest close, matching [`FsReadStream.Close`](#fsreadstream).
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">Close()</span>
+
+```go
+Close()
+```
+
+Release the handle; a second `Close` is a no-op
+
+<p className="msb-label">Returns</p>
+
+`error`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">Stat()</span>
+
+```go
+Stat(ctx context.Context)
+```
+
+Return metadata for the open entry; `FsStat.Path` is the path used to open the handle
+
+<p className="msb-label">Returns</p>
+
+`(*FsStat, error)`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">SetStat()</span>
+
+```go
+SetStat(ctx context.Context, attrs FsSetAttrs)
+```
+
+<Accordion title="Example">
+
+```go
+mode := uint32(0o600)
+if err := handle.SetStat(ctx, FsSetAttrs{Mode: &mode}); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Update metadata for the open entry. Nil fields in `attrs` are left unchanged, and the zero `FsSetAttrs` returns `nil` without contacting the guest. Times are carried as whole Unix seconds, so sub-second precision is truncated.
+
+Handle mutation is local-only because handles are local-only. A guest rejection is surfaced unchanged. After `Close`, returns `ErrInvalidHandle` even for the zero `FsSetAttrs`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the operation.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>attrs</code><a className="msb-type" href="#fssetattrs">FsSetAttrs</a></div>
+    <div className="msb-param-desc">Fields to change; nil fields are left unchanged.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+`error`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">ReadAt()</span>
+
+```go
+ReadAt(ctx context.Context, offset uint64, length *uint64)
+```
+
+<Accordion title="Example">
+
+```go
+length := uint64(512)
+chunk, err := handle.ReadAt(ctx, 1024, &length)
+if err != nil {
+    return err
+}
+fmt.Printf("%d bytes\n", len(chunk))
+
+// A nil length reads from the offset to EOF.
+rest, err := handle.ReadAt(ctx, 0, nil)
+if err != nil {
+    return err
+}
+fmt.Printf("%d bytes to EOF\n", len(rest))
+```
+
+</Accordion>
+
+Read up to `length` bytes starting at `offset`. Every read is positional and does not move a shared file position. A nil `length` reads to EOF; any supplied length, including zero, bounds the read.
+
+The result may be shorter than the request at EOF and is empty at or past the end. A nil length on a very large file loads the whole remainder into memory; use [`ReadStreamAt`](#handle-readstreamat) for large ranges so the stream keeps reading this open handle instead of reopening the path. After `Close`, returns `ErrInvalidHandle`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the read.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>offset</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Byte offset to start reading from.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>length</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Maximum bytes to read; nil reads to EOF.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">[]byte</span></div>
+    <div className="msb-param-desc">Bytes read; shorter than the request at EOF.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">WriteAt()</span>
+
+```go
+WriteAt(ctx context.Context, offset uint64, data []byte)
+```
+
+<Accordion title="Example">
+
+```go
+if err := handle.WriteAt(ctx, 1024, []byte("replacement")); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Write `data` at `offset`. Every write is positional and does not move a shared file position; a later read uses its own explicit offset. An append-opened handle cannot honor `offset` because the guest always writes at end of file, so this returns `ErrUnsupportedOperation`; reopen without `Append` for positional writes. After `Close`, returns `ErrInvalidHandle`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the write.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>offset</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Byte offset to write at.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>data</code><span className="msb-type">[]byte</span></div>
+    <div className="msb-param-desc">Bytes to write.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+`error`
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">ReadDir()</span>
+
+```go
+ReadDir(ctx context.Context, limit *uint32)
+```
+
+<Accordion title="Example">
+
+```go
+for {
+    entries, err := handle.ReadDir(ctx, nil)
+    if err != nil {
+        return err
+    }
+    if len(entries) == 0 {
+        break
+    }
+    for _, entry := range entries {
+        fmt.Println(entry.Path)
+    }
+}
+```
+
+</Accordion>
+
+Read the next batch of entries from an open directory handle. Each call advances the handle's directory cursor, so call it repeatedly until it returns an empty slice; concatenating the batches yields every entry exactly once. The handle must come from [`OpenDir`](#fs-opendir): a file handle surfaces the guest error.
+
+A cancelled read may reach the guest after the caller stops waiting, which advances the cursor past a batch the caller never received. Later reads on that handle then return `ErrFilesystem`; reopen the directory to restart the listing. A nil `limit` uses the guest default batch size. A non-nil `limit`, including zero, is passed through unchanged; the guest decides how a zero limit is handled. After `Close`, returns `ErrInvalidHandle`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels the batch read.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>limit</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Maximum entries to return; nil uses the guest default.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><span className="msb-type">[]FsEntry</span></div>
+    <div className="msb-param-desc">Next batch of entries; empty means no more entries.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">ReadStreamAt()</span>
+
+```go
+ReadStreamAt(ctx context.Context, offset uint64, length *uint64)
+```
+
+<Accordion title="Example">
+
+```go
+length := uint64(64 << 20)
+stream, err := handle.ReadStreamAt(ctx, 0, &length)
+if err != nil {
+    return err
+}
+defer stream.Close()
+
+if _, err := stream.CopyTo(ctx, os.Stdout); err != nil {
+    return err
+}
+```
+
+</Accordion>
+
+Open a chunked read starting at `offset`. A nil `length` reads from `offset` to EOF; any supplied length, including zero, bounds the stream. The returned [`*FsReadStream`](#fsreadstream) is the same type as [`ReadStream`](#fs-readstream) and must be closed with its `Close` method.
+
+Use this instead of [`ReadAt`](#handle-readat) for large ranges: data arrives in chunks, and the stream keeps the open handle from being released until the stream closes. Finish the stream before `Close` on the handle: `Close` releases the guest handle and may interrupt the stream. After `Close` on the handle, returns `ErrInvalidHandle`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels opening the stream.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>offset</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Byte offset to start reading from.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>length</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Maximum bytes to read; nil reads to EOF.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#fsreadstream">*FsReadStream</a></div>
+    <div className="msb-param-desc">Chunked reader; close it when done.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">handle.</span><span className="msb-hn">WriteStreamAt()</span>
+
+```go
+WriteStreamAt(ctx context.Context, offset uint64, length *uint64)
+```
+
+<Accordion title="Example">
+
+```go
+stream, err := handle.WriteStreamAt(ctx, 1024, nil)
+if err != nil {
+    return err
+}
+if _, err := stream.Write([]byte("replacement")); err != nil {
+    return err
+}
+// Close finalizes the write.
+return stream.Close(ctx)
+```
+
+</Accordion>
+
+Open a chunked write starting at `offset`. A nil `length` is unbounded; any supplied length, including zero, bounds the stream, and chunks that exceed the remaining bound are rejected before they reach the guest. An append-opened handle cannot honor `offset` because the guest always writes at end of file, so this returns `ErrUnsupportedOperation`; reopen without `Append` for positional writes. The returned [`*FsWriteStream`](#fswritestream) is the same type as [`WriteStream`](#fs-writestream) and must be closed with `Close(ctx)` to finalize the write.
+
+Every write is positional; the stream does not move a shared file position. Finish the stream before `Close` on the handle: `Close` releases the guest handle and may interrupt the stream, so an unfinished write stream may not finalize. After `Close` on the handle, returns `ErrInvalidHandle`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ctx</code><span className="msb-type">context.Context</span></div>
+    <div className="msb-param-desc">Cancels opening the stream.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>offset</code><span className="msb-type">uint64</span></div>
+    <div className="msb-param-desc">Byte offset to start writing at.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>length</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Maximum bytes to write; nil is unbounded.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#fswritestream">*FsWriteStream</a></div>
+    <div className="msb-param-desc">Chunked writer; close it to finalize the write.</div>
+  </div>
+</div>
 
 ## Types
 
@@ -791,6 +1268,80 @@ const FsEntryKindOther FsEntryKind = "other"
 ```
 
 Other entry type
+
+### FsOpenOptions
+
+Options accepted by [`OpenFile`](#fs-openfile). The zero value does not open a file: set `Read`, `Write`, or `Append`. The guest is authoritative for flag combinations, so every flag is passed through and an invalid combination returns the guest error.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Read</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Open for reading</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Write</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Open for writing</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Append</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Position writes at the end of the file; positional writes reject append-opened handles</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Create</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Create the file when it is missing</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Truncate</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Truncate the file after opening</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CreateNew</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Create a new file; fail when it already exists</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Permission bits applied when the file is created; ignored for an existing file. Nil uses the guest default</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>User</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Guest user (<code>user[:group]</code>) to open as. Nil uses root</div>
+  </div>
+</div>
+
+### FsSetAttrs
+
+Metadata fields accepted by [`fs.SetStat`](#fs-setstat) and [`handle.SetStat`](#handle-setstat). Nil fields are left unchanged, and the zero value is a no-op. Times are carried as whole Unix seconds, so sub-second precision is truncated.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Unix permission bits; nil leaves them unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UID</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Owner user ID; nil leaves it unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>GID</code><span className="msb-type">*uint32</span></div>
+    <div className="msb-param-desc">Owner group ID; nil leaves it unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Size</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">File size in bytes; nil leaves it unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>AccessTime</code><span className="msb-type">*time.Time</span></div>
+    <div className="msb-param-desc">Last access time, truncated to whole Unix seconds; nil leaves it unchanged</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ModTime</code><span className="msb-type">*time.Time</span></div>
+    <div className="msb-param-desc">Last modification time, truncated to whole Unix seconds; nil leaves it unchanged</div>
+  </div>
+</div>
 
 ### FsStat
 
