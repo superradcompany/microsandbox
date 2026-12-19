@@ -11,16 +11,19 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+use cap_primitives::fs as cap_fs;
 use microsandbox_image::checkpoint::{
     CompactLayer, DiskCompactionPlan, DiskGenerationManifest, DiskLayerRef,
-    materialize_compact_prefix, sparse_file_integrity,
+    materialize_compact_prefix, qcow2_backing_basename, sparse_file_integrity,
 };
 use microsandbox_types::DiskCompactionResult;
 use serde::{Deserialize, Serialize};
+use tempfile::TempPath;
 
 #[cfg(feature = "runner")]
 use super::disk::RootDiskRollover;
 use super::disk::{RootDiskRolloverError, RuntimeOwnedRootChain, RuntimeOwnedRootLayer};
+use super::migration::io as private_io;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -67,6 +70,15 @@ pub(super) struct OwnedDiskCompaction {
     runtime_dir: PathBuf,
     stage: Option<tempfile::TempDir>,
     next: Option<OwnedDiskState>,
+}
+
+/// A published closure and the journal that would follow it. Staged live files are removed on
+/// drop until the journal may name them.
+struct OwnedDiskCapture {
+    next: OwnedDiskState,
+    manifest: DiskGenerationManifest,
+    staged: Vec<TempPath>,
+    retired: OwnedDiskRetired,
 }
 
 /// Only the source sandbox's links may be retired after successful backend adoption.
@@ -221,18 +233,20 @@ impl RuntimeOwnedDisk {
         let device_state = captured
             .encode()
             .map_err(RootDiskRolloverError::pre_rebind)?;
-        let (next, manifest) = self
+        let mut capture = self
             .prepare_capture(runtime, checkpoint_root, pause_generation)
             .map_err(RootDiskRolloverError::pre_rebind)?;
-        let backend =
-            prepare_backend(&self.runtime_dir, &next).map_err(RootDiskRolloverError::pre_rebind)?;
+        let backend = prepare_backend(&self.runtime_dir, &capture.next)
+            .map_err(RootDiskRolloverError::pre_rebind)?;
+        // On an early error, drop the prepared backend before removing the files it opened.
         // Once this forward record may have changed, never resume the old writable backend.
-        write_state(&self.state_path, &next)?;
-        self.state = next;
+        capture.publish(&self.state_path)?;
+        self.state = capture.next;
         vm.replace_block_backend(&self.state.device_id, backend)
             .map_err(RootDiskRolloverError::post_journal)?;
+        capture.retired.cleanup();
         Ok(RootDiskRollover {
-            manifest,
+            manifest: capture.manifest,
             device_state,
         })
     }
@@ -243,7 +257,7 @@ impl RuntimeOwnedDisk {
         runtime: &tokio::runtime::Handle,
         checkpoint_root: &Path,
         pause_generation: u64,
-    ) -> Result<(OwnedDiskState, DiskGenerationManifest), String> {
+    ) -> Result<OwnedDiskCapture, String> {
         if self.state.layers.len() >= 256 {
             return Err("owned disk chain is full; compact its sealed layers first".into());
         }
@@ -260,8 +274,10 @@ impl RuntimeOwnedDisk {
         let directory = checkpoint_root.join("layers");
         microsandbox_utils::private_file::create_private_dir_all(&directory)
             .map_err(|error| error.to_string())?;
-        let mut captured = Vec::with_capacity(next.layers.len());
-        for (index, layer) in next.layers.iter_mut().enumerate() {
+        let mut captured: Vec<DiskLayerRef> = Vec::with_capacity(next.layers.len());
+        let mut staged = Vec::new();
+        let mut retired = Vec::new();
+        for layer in &mut next.layers {
             let source = sandbox.join(&layer.path);
             if layer.integrity_root.is_none() {
                 // Windows FlushFileBuffers requires write access even when the guest disk is RO.
@@ -270,45 +286,43 @@ impl RuntimeOwnedDisk {
                     .open(&source)
                     .and_then(|file| file.sync_all())
                     .map_err(|error| format!("flush owned disk: {error}"))?;
-                layer.integrity_root = Some(
-                    sparse_file_integrity(&source)
-                        .map_err(|error| error.to_string())?
-                        .root,
-                );
             }
-            let target = directory.join(format!("{}.{}", layer.layer_id, layer.format));
-            let integrity = if index == 0 {
-                let expected = layer.integrity_root.as_ref().expect("sealed layer hash");
-                publish_link(&source, &target, expected)?;
-                expected.clone()
-            } else {
-                // Relocating a backing filename changes physical bytes. Never rewrite a shared
-                // inode, and hash the archive-local representation rather than reusing its source.
-                let stage = tempfile::tempdir_in(&directory).map_err(|error| error.to_string())?;
-                #[cfg(unix)]
-                microsandbox_utils::private_file::harden_existing_directory(stage.path())
-                    .map_err(|error| error.to_string())?;
-                let staged = stage.path().join("layer.qcow2");
-                microsandbox_utils::copy::fast_copy(&source, &staged)
-                    .map_err(|error| error.to_string())?;
-                let previous: &DiskLayerRef = &captured[index - 1];
-                let backing = directory.join(format!("{}.{}", previous.layer_id, previous.format));
-                microsandbox_image::checkpoint::relocate_qcow2_backing(&staged, &backing)
-                    .map_err(|error| error.to_string())?;
-                #[cfg(unix)]
-                microsandbox_utils::private_file::harden_existing_file(&staged)
-                    .map_err(|error| error.to_string())?;
-                OpenOptions::new()
-                    .write(true)
-                    .open(&staged)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|error| error.to_string())?;
-                let hash = sparse_file_integrity(&staged)
-                    .map_err(|error| error.to_string())?
-                    .root;
-                publish_link(&staged, &target, &hash)?;
-                hash
+
+            let name = archive_name(&layer.layer_id, &layer.format);
+            let target = directory.join(&name);
+            let backing = captured
+                .last()
+                .map(|previous| archive_name(&previous.layer_id, &previous.format));
+            let integrity = match backing {
+                Some(backing) if !names_backing(&source, &backing) => {
+                    publish_relocated(&source, &target, &directory.join(backing))?
+                }
+                // The base has no backing name, and this layer already carries its archive
+                // header. The live bytes are the archived bytes, so share the inode and its root.
+                _ => {
+                    let integrity = match &layer.integrity_root {
+                        Some(recorded) => recorded.clone(),
+                        None => {
+                            sparse_file_integrity(&source)
+                                .map_err(|error| error.to_string())?
+                                .root
+                        }
+                    };
+                    publish_link(&source, &target, &integrity)?;
+                    integrity
+                }
             };
+
+            // Continue the live chain on the archived file under its archive name. Headers written
+            // over it are then archive headers too, and later captures only link this layer.
+            if source.file_name() != Some(name.as_ref()) {
+                let live = source.with_file_name(&name);
+                staged.push(adopt_link(&target, &live)?);
+                layer.path.set_file_name(&name);
+                retired.push(source);
+            }
+            layer.integrity_root = Some(integrity.clone());
+
             captured.push(DiskLayerRef {
                 layer_id: layer.layer_id.clone(),
                 format: layer.format.clone(),
@@ -335,28 +349,42 @@ impl RuntimeOwnedDisk {
         // Keep all active chain members beside one another, including after compaction. The
         // QCOW2 header stores only a basename; an overlay in a different directory would break
         // independent tooling even though the runtime uses an explicit dependency resolver.
+        // The head already has the name it will be archived under once it is sealed.
+        let layer_id = new_id("layer");
         let path = previous
             .path
             .parent()
             .ok_or("owned head has no parent")?
-            .join(format!("{}.qcow2", new_id("head")));
+            .join(archive_name(&layer_id, "qcow2"));
+        let head = sandbox.join(&path);
+        match head.symlink_metadata() {
+            Ok(_) => return Err("owned head destination already exists".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        // Creation can fail after publishing the head, while syncing its directory.
+        staged.push(TempPath::try_from_path(&head).map_err(|error| error.to_string())?);
         runtime
             .block_on(microsandbox_image::checkpoint::create_qcow2_overlay(
-                &sandbox.join(&path),
+                &head,
                 capacity,
                 &sandbox.join(&previous.path),
                 &previous.format,
             ))
             .map_err(|error| error.to_string())?;
-        sync_directory(sandbox.join(&path).parent().expect("owned head parent"))?;
         next.layers.push(OwnedDiskLayer {
-            layer_id: new_id("layer"),
+            layer_id,
             path,
             format: "qcow2".into(),
             integrity_root: None,
         });
         next.generation = generation;
-        Ok((next, manifest))
+        Ok(OwnedDiskCapture {
+            next,
+            manifest,
+            staged,
+            retired: OwnedDiskRetired { paths: retired },
+        })
     }
 
     pub(super) fn prepare_compaction(
@@ -444,6 +472,12 @@ impl RuntimeOwnedDisk {
             stage: Some(stage),
             next: Some(next),
         })
+    }
+}
+
+impl OwnedDiskCapture {
+    fn publish(&mut self, path: &Path) -> Result<(), RootDiskRolloverError> {
+        write_state_with_sync(path, &self.next, &mut self.staged, sync_directory)
     }
 }
 
@@ -586,15 +620,17 @@ pub fn capture_stopped_owned_disk(
     readonly: bool,
     checkpoint_root: &Path,
 ) -> Result<DiskGenerationManifest, String> {
-    let mut disk = RuntimeOwnedDisk::open(runtime_dir, mount_id, source, readonly)?;
+    let disk = RuntimeOwnedDisk::open(runtime_dir, mount_id, source, readonly)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let (next, manifest) = disk.prepare_capture(runtime.handle(), checkpoint_root, 0)?;
-    write_state(&disk.state_path, &next).map_err(|error| error.to_string())?;
-    disk.state = next;
-    Ok(manifest)
+    let mut capture = disk.prepare_capture(runtime.handle(), checkpoint_root, 0)?;
+    capture
+        .publish(&disk.state_path)
+        .map_err(|error| error.to_string())?;
+    capture.retired.cleanup();
+    Ok(capture.manifest)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -631,14 +667,10 @@ fn journal_exists(runtime_dir: &Path, mount_id: &str) -> Result<bool, String> {
 /// A missing journal means fresh raw storage only. Never silently reopen disk.raw when chain
 /// files prove this disk was previously restored or rolled over and lost authoritative metadata.
 fn validate_fresh_storage(runtime_dir: &Path, mount_id: &str) -> Result<(), String> {
-    let relative = Path::new("owned-volumes").join(mount_id).join("disk.raw");
-    verify_owned_file(runtime_dir, mount_id, &relative)?;
-    let directory = runtime_dir
-        .parent()
-        .ok_or("runtime has no sandbox parent")?
-        .join("owned-volumes")
-        .join(mount_id);
-    for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+    let sandbox = private_io::directory(super::layout::host_root(runtime_dir)?)?;
+    let relative = Path::new("owned-volumes").join(mount_id);
+    let directory = private_io::subdirectory(&sandbox, &relative)?;
+    for entry in cap_fs::read_dir(&directory, Path::new(".")).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
         if !matches!(
@@ -649,6 +681,26 @@ fn validate_fresh_storage(runtime_dir: &Path, mount_id: &str) -> Result<(), Stri
                 "owned disk has chain storage but its authoritative journal is missing".into(),
             );
         }
+    }
+    // Checked last: a capture or compaction retires disk.raw, so its absence alone would hide
+    // that the journal is what got lost.
+    let metadata = cap_fs::stat(
+        &directory,
+        Path::new("disk.raw"),
+        cap_fs::FollowSymlinks::No,
+    )
+    .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    {
+        use cap_fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("owned disk storage cannot use reparse points".into());
+        }
+    }
+    if !metadata.is_file() {
+        return Err("owned disk layer is not a regular file".into());
     }
     Ok(())
 }
@@ -765,12 +817,13 @@ fn backend_spec(runtime_dir: &Path, state: &OwnedDiskState) -> msb_krun::BlockBa
 }
 
 fn write_state(path: &Path, state: &OwnedDiskState) -> Result<(), RootDiskRolloverError> {
-    write_state_with_sync(path, state, sync_directory)
+    write_state_with_sync(path, state, &mut [], sync_directory)
 }
 
 fn write_state_with_sync(
     path: &Path,
     state: &OwnedDiskState,
+    staged_layers: &mut [TempPath],
     sync: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), RootDiskRolloverError> {
     let parent = path
@@ -799,11 +852,71 @@ fn write_state_with_sync(
         .map_err(RootDiskRolloverError::pre_rebind)?;
     let (file, staged) = file.keep().map_err(RootDiskRolloverError::pre_rebind)?;
     drop(file);
+
+    // From the first replacement attempt the journal may name these files, even if an error
+    // prevents us from confirming publication. Keep them available for forward recovery.
+    for layer in staged_layers {
+        layer.disable_cleanup(true);
+    }
     if let Err(error) = super::replace_file(&staged, path) {
         let _ = std::fs::remove_file(&staged);
         return Err(RootDiskRolloverError::post_journal(error));
     }
     sync(parent).map_err(RootDiskRolloverError::post_journal)
+}
+
+/// The basename of a layer inside every checkpoint, and the backing name its successor carries.
+fn archive_name(layer_id: &str, format: &str) -> String {
+    format!("{layer_id}.{format}")
+}
+
+/// Whether a qcow2 layer already carries the header its archived copy needs. An unreadable or
+/// nonportable name is simply not a match, so such a layer takes the relocating copy.
+fn names_backing(layer: &Path, backing: &str) -> bool {
+    qcow2_backing_basename(layer).is_ok_and(|name| name == backing)
+}
+
+/// Publish a private copy of `source` whose header names `backing`, and return its root.
+fn publish_relocated(source: &Path, target: &Path, backing: &Path) -> Result<String, String> {
+    // Relocating a backing filename changes physical bytes. Never rewrite a shared inode, and
+    // hash the archive-local representation rather than reusing its source.
+    let directory = target.parent().ok_or("owned archive layer has no parent")?;
+    let stage = tempfile::tempdir_in(directory).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    microsandbox_utils::private_file::harden_existing_directory(stage.path())
+        .map_err(|error| error.to_string())?;
+    let staged = stage.path().join("layer.qcow2");
+    microsandbox_utils::copy::fast_copy(source, &staged).map_err(|error| error.to_string())?;
+    microsandbox_image::checkpoint::relocate_qcow2_backing(&staged, backing)
+        .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    microsandbox_utils::private_file::harden_existing_file(&staged)
+        .map_err(|error| error.to_string())?;
+    OpenOptions::new()
+        .write(true)
+        .open(&staged)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| error.to_string())?;
+    let integrity = sparse_file_integrity(&staged)
+        .map_err(|error| error.to_string())?
+        .root;
+    publish_link(&staged, target, &integrity)?;
+    Ok(integrity)
+}
+
+/// Link an archived layer into the live chain. The link is removed on drop unless it is kept.
+fn adopt_link(archived: &Path, live: &Path) -> Result<TempPath, String> {
+    // No journal names `live`: this layer still uses another path, and layer IDs are random. A
+    // file already there was left by a capture that stopped before its journal was written.
+    match std::fs::remove_file(live) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("remove abandoned owned layer: {error}")),
+    }
+    std::fs::hard_link(archived, live).map_err(|error| format!("adopt owned layer: {error}"))?;
+    let link = TempPath::try_from_path(live).map_err(|error| error.to_string())?;
+    sync_directory(live.parent().ok_or("owned layer has no parent")?)?;
+    Ok(link)
 }
 
 fn publish_link(source: &Path, target: &Path, expected: &str) -> Result<(), String> {
@@ -890,6 +1003,103 @@ mod tests {
         }
     }
 
+    /// A three-layer chain named and linked the way restore materializes one.
+    fn restored_fixture() -> (tempfile::TempDir, PathBuf, String, PathBuf) {
+        let (temp, runtime, id, source) = fixture();
+        let base = source.with_file_name("sealed-000.raw");
+        let delta = source.with_file_name("sealed-001.qcow2");
+        let head = source.with_file_name("writable.qcow2");
+        std::fs::rename(&source, &base).unwrap();
+        let executor = tokio::runtime::Runtime::new().unwrap();
+        for (overlay, backing, format) in [(&delta, &base, "raw"), (&head, &delta, "qcow2")] {
+            executor
+                .block_on(microsandbox_image::checkpoint::create_qcow2_overlay(
+                    overlay, 131072, backing, format,
+                ))
+                .unwrap();
+        }
+        let layers = [(base, "raw"), (delta, "qcow2"), (head, "qcow2")].map(|(path, format)| {
+            RuntimeOwnedRootLayer {
+                path,
+                format: format.into(),
+            }
+        });
+        seed_runtime_owned_disk_chain(&runtime, &id, &source, &layers, false).unwrap();
+        (temp, runtime, id, source)
+    }
+
+    fn live(runtime: &Path, id: &str) -> Vec<RuntimeOwnedRootLayer> {
+        load_runtime_owned_disk_chain(runtime, id)
+            .unwrap()
+            .unwrap()
+            .layers
+    }
+
+    fn live_names(runtime: &Path, id: &str) -> BTreeSet<std::ffi::OsString> {
+        live(runtime, id)
+            .iter()
+            .map(|layer| layer.path.file_name().unwrap().to_owned())
+            .collect()
+    }
+
+    /// Every file beside `layer`, so a leaked link or a retired layer shows up.
+    fn storage_names(layer: &Path) -> BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(layer.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn archived(root: &Path, manifest: &DiskGenerationManifest) -> Vec<RuntimeOwnedRootLayer> {
+        manifest
+            .layers
+            .iter()
+            .map(|layer| RuntimeOwnedRootLayer {
+                path: root
+                    .join("layers")
+                    .join(archive_name(&layer.layer_id, &layer.format)),
+                format: layer.format.clone(),
+            })
+            .collect()
+    }
+
+    fn assert_recorded_integrity(root: &Path, manifest: &DiskGenerationManifest) {
+        for (file, layer) in archived(root, manifest).iter().zip(&manifest.layers) {
+            let actual = sparse_file_integrity(&file.path).unwrap().root;
+            assert_eq!(Some(actual), layer.integrity_root);
+        }
+    }
+
+    /// The disk as the guest sees it through the whole chain.
+    fn guest_bytes(layers: &[RuntimeOwnedRootLayer]) -> Vec<u8> {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("flat.raw");
+        let layers: Vec<_> = layers
+            .iter()
+            .map(|layer| CompactLayer {
+                path: layer.path.clone(),
+                qcow2: layer.format == "qcow2",
+            })
+            .collect();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(microsandbox_image::checkpoint::materialize_raw_prefix(
+                &layers, &output,
+            ))
+            .unwrap();
+        std::fs::read(output).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn inodes(layers: &[RuntimeOwnedRootLayer]) -> Vec<u64> {
+        use std::os::unix::fs::MetadataExt;
+
+        layers
+            .iter()
+            .map(|layer| std::fs::metadata(&layer.path).unwrap().ino())
+            .collect()
+    }
+
     #[test]
     fn owned_capture_rotates_head_and_preserves_exact_prefix() {
         let (temp, runtime, id, source) = fixture();
@@ -913,6 +1123,126 @@ mod tests {
                 .all(|layer| layer.format == "qcow2")
         );
         assert_relative_backing(&chain.layers);
+    }
+
+    #[test]
+    fn owned_capture_links_layers_sealed_by_an_earlier_capture() {
+        let (temp, runtime, id, source) = fixture();
+
+        let second = {
+            capture(&runtime, &id, &source, &temp.path().join("cp1"));
+            capture(&runtime, &id, &source, &temp.path().join("cp2"))
+        };
+        let third = capture(&runtime, &id, &source, &temp.path().join("cp3"));
+
+        // Every checkpoint is self-contained, and nothing but the new links was written for the
+        // layers that cp2 already held.
+        let layers = archived(&temp.path().join("cp3"), &third);
+        assert_relative_backing(&layers);
+        assert_recorded_integrity(&temp.path().join("cp3"), &third);
+        assert_eq!(&guest_bytes(&layers)[..6], b"before");
+        #[cfg(unix)]
+        {
+            let chain = live(&runtime, &id);
+            let earlier = archived(&temp.path().join("cp2"), &second);
+            assert_eq!(inodes(&layers[..2]), inodes(&earlier));
+            assert_eq!(inodes(&layers), inodes(&chain[..3]));
+        }
+
+        // The nominal raw file is only another link by now, so compaction can free the base.
+        assert_eq!(storage_names(&source), live_names(&runtime, &id));
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn owned_capture_relocates_a_foreign_header_only_once() {
+        let (temp, runtime, id, source) = restored_fixture();
+        let before = live(&runtime, &id);
+
+        let first = capture(&runtime, &id, &source, &temp.path().join("cp1"));
+        let chain = live(&runtime, &id);
+
+        assert_relative_backing(&archived(&temp.path().join("cp1"), &first));
+        assert_recorded_integrity(&temp.path().join("cp1"), &first);
+        assert_relative_backing(&chain);
+        assert!(before.iter().all(|layer| !layer.path.exists()));
+        assert_eq!(storage_names(&source), live_names(&runtime, &id));
+        assert_eq!(&guest_bytes(&chain)[..6], b"before");
+
+        let second = capture(&runtime, &id, &source, &temp.path().join("cp2"));
+
+        assert_eq!(&second.layers[..3], &first.layers);
+        #[cfg(unix)]
+        assert_eq!(
+            inodes(&archived(&temp.path().join("cp2"), &second)[..3]),
+            inodes(&archived(&temp.path().join("cp1"), &first)),
+        );
+    }
+
+    #[test]
+    fn failed_owned_capture_removes_the_links_it_staged() {
+        let (temp, runtime, id, source) = restored_fixture();
+        let journal = journal_path(&runtime, &id).unwrap();
+        let before = std::fs::read(&journal).unwrap();
+        let names = storage_names(&source);
+        let state = RuntimeOwnedDisk::read(&runtime, &id).unwrap().state;
+
+        // The base and the first delta are adopted before the conflicting head is reached.
+        let target = temp.path().join("cp1");
+        let conflict = archive_name(&state.layers[2].layer_id, "qcow2");
+        std::fs::create_dir_all(target.join("layers")).unwrap();
+        std::fs::write(target.join("layers").join(conflict), b"someone else").unwrap();
+        let error = capture_stopped_owned_disk(&runtime, &id, &source, false, &target).unwrap_err();
+
+        assert!(error.contains("conflicts"), "{error}");
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        assert_eq!(storage_names(&source), names);
+        assert_relative_backing(&live(&runtime, &id));
+        capture(&runtime, &id, &source, &temp.path().join("cp2"));
+    }
+
+    #[test]
+    fn owned_capture_replaces_a_link_abandoned_before_its_journal() {
+        let (temp, runtime, id, source) = fixture();
+        let disk = RuntimeOwnedDisk::open(&runtime, &id, &source, false).unwrap();
+        let name = archive_name(&disk.state.layers[0].layer_id, "raw");
+        std::fs::write(source.with_file_name(name), b"interrupted").unwrap();
+
+        let first = capture(&runtime, &id, &source, &temp.path().join("cp1"));
+
+        assert_recorded_integrity(&temp.path().join("cp1"), &first);
+        assert_eq!(&guest_bytes(&live(&runtime, &id))[..6], b"before");
+        assert_eq!(storage_names(&source), live_names(&runtime, &id));
+    }
+
+    #[test]
+    fn owned_capture_after_compaction_settles_on_links_again() {
+        let (temp, runtime, id, source) = fixture();
+        for n in 0..3 {
+            capture(&runtime, &id, &source, &temp.path().join(format!("cp{n}")));
+        }
+        let executor = tokio::runtime::Runtime::new().unwrap();
+        let mut disk = RuntimeOwnedDisk::read(&runtime, &id).unwrap();
+        let prepared = disk
+            .prepare_compaction(executor.handle(), None, false)
+            .unwrap();
+        prepared.commit(&mut disk).unwrap().cleanup();
+
+        // Compaction gives the retained head a new base, so its header is rewritten once.
+        let first = capture(&runtime, &id, &source, &temp.path().join("after1"));
+        let second = capture(&runtime, &id, &source, &temp.path().join("after2"));
+
+        assert_eq!(&second.layers[..2], &first.layers);
+        assert_recorded_integrity(&temp.path().join("after2"), &second);
+        let chain = live(&runtime, &id);
+        assert_relative_backing(&chain);
+        assert_eq!(&guest_bytes(&chain)[..6], b"before");
+        assert_eq!(storage_names(&chain[0].path), live_names(&runtime, &id));
+        #[cfg(unix)]
+        assert_eq!(
+            inodes(&archived(&temp.path().join("after2"), &second)[..2]),
+            inodes(&archived(&temp.path().join("after1"), &first)),
+        );
     }
 
     #[test]
@@ -1155,25 +1485,64 @@ mod tests {
     }
 
     #[test]
-    fn owned_journal_uncertain_sync_keeps_durable_forward_record() {
-        let (_temp, runtime, id, source) = fixture();
-        let disk = RuntimeOwnedDisk::open(&runtime, &id, &source, false).unwrap();
-        let mut next = disk.state.clone();
-        next.generation = 7;
-        let error = write_state_with_sync(&disk.state_path, &next, |_| {
-            Err("injected journal sync failure".into())
-        })
+    fn failed_owned_journal_preparation_removes_staged_live_files() {
+        let (temp, runtime, id, source) = restored_fixture();
+        let disk = RuntimeOwnedDisk::read(&runtime, &id).unwrap();
+        let before = storage_names(&source);
+        let journal = std::fs::read(&disk.state_path).unwrap();
+        let executor = tokio::runtime::Runtime::new().unwrap();
+        let mut prepared = disk
+            .prepare_capture(executor.handle(), &temp.path().join("failed"), 0)
+            .unwrap();
+        assert_eq!(prepared.staged.len(), 4);
+        let journal_dir = disk.state_path.parent().unwrap();
+        let saved_dir = journal_dir.with_extension("saved");
+        std::fs::rename(journal_dir, &saved_dir).unwrap();
+        std::fs::write(journal_dir, b"file in place of the journal directory").unwrap();
+
+        let error = prepared.publish(&disk.state_path).unwrap_err();
+        assert!(error.to_string().contains("parent is not a real directory"));
+        #[cfg(feature = "runner")]
+        assert!(!error.keep_paused);
+        drop(prepared);
+        std::fs::remove_file(journal_dir).unwrap();
+        std::fs::rename(saved_dir, journal_dir).unwrap();
+
+        assert_eq!(storage_names(&source), before);
+        assert_eq!(std::fs::read(&disk.state_path).unwrap(), journal);
+        capture(&runtime, &id, &source, &temp.path().join("retry"));
+    }
+
+    #[test]
+    fn owned_journal_uncertain_sync_keeps_every_forward_layer() {
+        let (temp, runtime, id, source) = restored_fixture();
+        let disk = RuntimeOwnedDisk::read(&runtime, &id).unwrap();
+        let executor = tokio::runtime::Runtime::new().unwrap();
+        let archive = temp.path().join("cp");
+        let mut prepared = disk
+            .prepare_capture(executor.handle(), &archive, 0)
+            .unwrap();
+        assert_eq!(prepared.staged.len(), 4);
+
+        let error = write_state_with_sync(
+            &disk.state_path,
+            &prepared.next,
+            &mut prepared.staged,
+            |_| Err("injected journal sync failure".into()),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("injected"));
         #[cfg(feature = "runner")]
         assert!(error.keep_paused);
-        assert_eq!(
-            RuntimeOwnedDisk::read(&runtime, &id)
-                .unwrap()
-                .state
-                .generation,
-            7
-        );
+        drop(prepared);
+        std::fs::remove_dir_all(archive).unwrap();
+
+        let reopened = RuntimeOwnedDisk::read(&runtime, &id).unwrap();
+        assert_eq!(reopened.state.generation, disk.state.generation + 1);
+        assert_relative_backing(&reopened.layers());
+        assert_eq!(&guest_bytes(&reopened.layers())[..6], b"before");
+        assert!(disk.layers().iter().all(|layer| layer.path.is_file()));
+        assert!(!source.exists());
     }
 
     #[test]
@@ -1193,6 +1562,38 @@ mod tests {
         );
         assert!(RuntimeOwnedDisk::open(&runtime, &id, &source, false).is_err());
         assert!(!journal_path(&runtime, &id).unwrap().exists());
+    }
+
+    #[test]
+    fn fresh_owned_disk_requires_a_raw_base() {
+        let (_temp, runtime, id, source) = fixture();
+        std::fs::remove_file(&source).unwrap();
+
+        assert!(load_runtime_owned_disk_chain(&runtime, &id).is_err());
+        assert!(!journal_path(&runtime, &id).unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_owned_disk_rejects_linked_directories_before_listing() {
+        use std::os::unix::fs::symlink;
+
+        for depth in [1, 2] {
+            let (temp, runtime, id, source) = fixture();
+            let mount = source.parent().unwrap();
+            let directory = source.ancestors().nth(depth).unwrap();
+            let outside = temp.path().join("outside");
+            std::fs::rename(directory, &outside).unwrap();
+            let outside_mount = outside.join(mount.strip_prefix(directory).unwrap());
+            std::fs::write(outside_mount.join("unexpected"), b"unrelated file").unwrap();
+            symlink(&outside, directory).unwrap();
+
+            let error = load_runtime_owned_disk_chain(&runtime, &id).unwrap_err();
+            assert!(
+                error.contains("storage directory is missing or linked"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]
