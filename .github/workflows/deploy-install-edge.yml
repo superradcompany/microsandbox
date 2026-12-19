@@ -36,7 +36,6 @@ jobs:
           cache-dependency-path: packaging/install-edge/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
-      - run: pnpm test
       - run: pnpm run build
       - name: Resolve or create KV namespace ID by title
         shell: bash

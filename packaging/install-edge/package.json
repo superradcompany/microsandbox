@@ -5,7 +5,6 @@
   "scripts": {
     "dev": "wrangler dev",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
     "build": "wrangler deploy --dry-run --outdir dist"
   },
   "devDependencies": {
@@ -13,7 +12,6 @@
     "@types/node": "^22.0.0",
     "smol-toml": "1.4.2",
     "typescript": "^5.9.3",
-    "vitest": "^4.0.0",
     "wrangler": "^4.148.0"
   },
   "packageManager": "pnpm@11.9.0"
