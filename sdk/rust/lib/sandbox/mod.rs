@@ -188,7 +188,7 @@ pub use branch::{BranchBuilder, BranchManyBuilder, BranchOutcome};
 pub use branch::{ForkBuilder, ForkManyBuilder, ForkOutcome};
 pub use builder::{RegistryConfigBuilder, SandboxBuilder};
 pub use compact::{DiskCompactionBuilder, DiskCompactionDiskResult, DiskCompactionResult};
-pub use config::{SandboxConfig, SandboxConfigPatch};
+pub use config::{RestoreMemoryMode, SandboxConfig, SandboxConfigPatch};
 pub use config_inspection::{
     RemoteMountInspection, RemoteNetworkInspection, RemoteResourceInspection,
     RemoteSandboxInspection, RemoteSecretInjection, RemoteSecretInspection, RemoteSecretViolation,
@@ -1534,6 +1534,8 @@ pub(super) async fn remove_local_persisted_sandbox(
         .exec(pools.write())
         .await?;
     local_backend.managed_secrets().cleanup(managed_refs).await;
+    crate::context::local::snapshot::deletion::evict_pending_snapshot_memory_cache(local_backend)
+        .await;
 
     Ok(())
 }

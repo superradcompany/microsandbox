@@ -11,7 +11,7 @@ use microsandbox_types::{DnsConfigPatch, NetworkSpecPatch, SandboxSpecPatch};
 
 #[cfg(feature = "net")]
 use super::SandboxConfigPatch;
-use super::config::SnapshotRestoreMode;
+use super::config::{RestoreMemoryMode, SnapshotRestoreMode};
 use super::{
     ExternalMountRestorePolicy, InitOptionsBuilder, MountBuilder, PullPolicy, Sandbox,
     SandboxBuilder, SecurityProfile,
@@ -426,10 +426,15 @@ impl RestoreBuilder {
         self
     }
 
-    /// Restore captured RAM with private copy-on-write mappings.
-    pub fn cow_memory(mut self) -> Self {
-        self.inner = self.inner.forked();
+    /// Select how captured RAM is loaded during a full-snapshot restore.
+    pub fn memory_mode(mut self, mode: RestoreMemoryMode) -> Self {
+        self.inner = self.inner.restore_memory_mode(mode);
         self
+    }
+
+    /// Restore captured RAM with private copy-on-write mappings.
+    pub fn cow_memory(self) -> Self {
+        self.memory_mode(RestoreMemoryMode::CopyOnWrite)
     }
 
     /// Deprecated spelling for copy-on-write memory during full-snapshot restore.
@@ -857,16 +862,43 @@ mod tests {
     }
 
     #[test]
-    fn cow_memory_preserves_the_existing_transient_launch_flag() {
+    fn restore_memory_mode_is_transient_and_single_owner() {
         let ordinary = Sandbox::restore("saved").name("child");
-        assert!(!config(&ordinary).forked);
-        let cow = ordinary.cow_memory();
-        assert!(config(&cow).forked);
-        assert!(!config(&cow).clone_for_persistence().forked);
+        assert_eq!(
+            config(&ordinary).restore_memory_mode,
+            RestoreMemoryMode::Eager
+        );
+
+        let cached = ordinary.memory_mode(RestoreMemoryMode::CachedCopy);
+        assert_eq!(
+            config(&cached).restore_memory_mode,
+            RestoreMemoryMode::CachedCopy
+        );
+        assert_eq!(
+            config(&cached).clone_for_persistence().restore_memory_mode,
+            RestoreMemoryMode::Eager
+        );
+
+        let cow = cached.cow_memory();
+        assert_eq!(
+            config(&cow).restore_memory_mode,
+            RestoreMemoryMode::CopyOnWrite
+        );
+        assert_eq!(
+            config(&cow).clone_for_persistence().restore_memory_mode,
+            RestoreMemoryMode::Eager
+        );
+
         #[allow(deprecated)]
         let legacy = Sandbox::restore("saved").name("child").forked();
-        assert_eq!(config(&legacy).forked, config(&cow).forked);
-        assert!(!config(&legacy).clone_for_persistence().forked);
+        assert_eq!(
+            config(&legacy).restore_memory_mode,
+            RestoreMemoryMode::CopyOnWrite
+        );
+        assert_eq!(
+            config(&legacy).clone_for_persistence().restore_memory_mode,
+            RestoreMemoryMode::Eager
+        );
     }
 
     #[test]

@@ -33,6 +33,9 @@ pub struct RestoreArgs {
     /// Unique name of the destination sandbox.
     #[arg(short, long)]
     pub name: String,
+    /// Select how captured RAM is loaded (`eager`, `cached-copy`, or `cow`).
+    #[arg(long = "memory-mode", value_enum, conflicts_with_all = ["disk_only", "cow_mem", "forked"])]
+    pub memory_mode: Option<crate::snapshot_source::RestoreMemoryModeArg>,
     /// Restore captured RAM using private copy-on-write mappings.
     #[arg(long, conflicts_with = "disk_only")]
     pub cow_mem: bool,
@@ -246,6 +249,9 @@ pub async fn run(
         .name(&args.name);
     if let Some(level) = log_level {
         builder = builder.log_level(level);
+    }
+    if let Some(mode) = args.memory_mode {
+        builder = builder.memory_mode(mode.into());
     }
     if args.forked {
         ui::warn("--forked is deprecated; use --cow-mem instead");

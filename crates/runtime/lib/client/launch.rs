@@ -142,6 +142,11 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// A full restore can copy eager private RAM from the verified host memory cache.
+    /// Older runtimes omit this capability and reject the restore field.
+    #[serde(default)]
+    pub cached_copy_memory: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.
@@ -327,6 +332,14 @@ pub struct LaunchConfig {
     pub checkpoint_restore: Option<CheckpointRestoreConfig>,
 }
 
+/// Additive memory restore mode on the wire beyond the legacy `forked` boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireRestoreMemoryMode {
+    /// Copy verified RAM from the host memory cache into private anonymous guest RAM.
+    CachedCopy,
+}
+
 /// Pinned child-owned checkpoint closure delivered to the sandbox process.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -353,6 +366,10 @@ pub struct CheckpointRestoreConfig {
     /// Require private CoW memory rather than eager restoration.
     /// Kept inside the strict restore contract: an unsupported mode must not become a boot.
     pub forked: bool,
+    /// Additive memory restore mode beyond `forked`. Omitted for eager and copy-on-write
+    /// restores so older runtimes stay wire-compatible; exclusive with `forked` and `local_branch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mode: Option<WireRestoreMemoryMode>,
     /// Path to the complete eager checkpoint closure.
     pub closure: PathBuf,
     /// Expected algorithm-qualified composite checkpoint root.
@@ -557,6 +574,12 @@ impl LaunchConfig {
                             .into(),
                     );
                 }
+                if restore.memory_mode.is_some() && (restore.forked || restore.local_branch) {
+                    return Err(
+                        "restore memory_mode cannot be combined with copy-on-write memory or a local branch"
+                            .into(),
+                    );
+                }
                 if config.startup.is_some() {
                     return Err("restore cannot execute a fresh startup command".into());
                 }
@@ -656,6 +679,7 @@ mod tests {
                 unavailable_disks: Default::default(),
                 local_branch: false,
                 forked: true,
+                memory_mode: None,
                 closure: "/owned/child/restore".into(),
                 checkpoint_root: "blake3:captured-root".into(),
                 checkpoint_id: "captured".into(),
@@ -716,6 +740,29 @@ mod tests {
             .unwrap()
             .remove("forked");
         assert!(decode(request).is_err());
+    }
+
+    #[test]
+    fn cached_copy_memory_mode_is_strict_and_absent_by_default() {
+        let encoded = restore_request();
+        let fields = encoded["checkpoint_restore"].as_object().unwrap();
+        assert!(!fields.contains_key("memory_mode"));
+
+        let mut request = restore_request();
+        request["checkpoint_restore"]["memory_mode"] = "cached_copy".into();
+        assert!(decode(request.clone()).is_err(), "exclusive with forked");
+        request["checkpoint_restore"]["forked"] = false.into();
+        assert_eq!(
+            decode(request.clone())
+                .unwrap()
+                .checkpoint_restore
+                .unwrap()
+                .memory_mode,
+            Some(WireRestoreMemoryMode::CachedCopy),
+        );
+        request["checkpoint_restore"]["local_branch"] = true.into();
+        request["checkpoint_restore"]["checkpoint_root"] = "".into();
+        assert!(decode(request).is_err(), "exclusive with local branches");
     }
 
     #[test]

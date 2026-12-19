@@ -1,9 +1,10 @@
 //! Atomic snapshot retirement and recovery of interrupted directory cleanup.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(windows)]
 use cap_primitives::fs::_WindowsByHandle;
@@ -12,15 +13,27 @@ use cap_std::fs::Dir;
 #[cfg(unix)]
 use cap_std::fs::MetadataExt;
 use microsandbox_image::storage_lease::StorageLease;
+use microsandbox_runtime::checkpoint::MemoryCacheState;
 use microsandbox_runtime::ipc::SandboxLifecycleGuard;
 use microsandbox_utils::process_lock;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Statement};
 use sha2::{Digest, Sha256};
 
 use crate::context::LocalContext;
 use crate::db::entity::{run, sandbox, snapshot};
 use crate::sandbox::validate_sandbox_name;
 use crate::{MicrosandboxError, MicrosandboxResult};
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const MEMORY_CACHE_EVICT_BATCH_LIMIT: usize = 8;
+const MEMORY_CACHE_EVICT_MAX_RETRIES: usize = 3;
+const MEMORY_CACHE_SCAN_PAGE_SIZE: i64 = 64;
+const PENDING_MEMORY_EVICTIONS_TABLE: &str = "microsandbox_pending_memory_evictions";
+const PENDING_MEMORY_EVICTIONS_CLEAR_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(250);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -32,6 +45,15 @@ pub(crate) enum StoreCleanup {
     Finished,
     /// A source transition or capture publication still owns the stopped store.
     Deferred,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CheckpointCatalogWatermark {
+    count: i64,
+    max_rowid: i64,
+    sum_rowid: i64,
+    max_indexed_at: String,
+    publishing_count: i64,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -169,6 +191,8 @@ async fn recover_parent_owned(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let mut deleted_rows = false;
+    let mut recovered_memory_ids = BTreeSet::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir()
@@ -243,10 +267,11 @@ async fn recover_parent_owned(
                 // the original spelling through a symlinked parent.
                 let canonical_key = StorageLease::key(&source)?.display().to_string();
                 let original_key = source.display().to_string();
-                snapshot::Entity::delete_many()
+                let result = snapshot::Entity::delete_many()
                     .filter(snapshot::Column::ArtifactPath.is_in([canonical_key, original_key]))
                     .exec(local.db().await?.write())
                     .await?;
+                deleted_rows |= result.rows_affected > 0;
                 super::store::recompute_children(local.db().await?.write()).await?;
             }
             Err(error) => return Err(error.into()),
@@ -254,16 +279,485 @@ async fn recover_parent_owned(
         }
         let path = entry.path();
         let worker_writer = writer.clone();
-        tokio::task::spawn_blocking(move || {
+        let recovered_memory = tokio::task::spawn_blocking(move || {
             let _guards = (lease, lock, worker_writer);
-            discard(&path)
+            let memory_id = checkpoint_memory_id(&path.join("payload"));
+            discard(&path)?;
+            Ok::<_, MicrosandboxError>(memory_id)
         })
         .await
         .map_err(|error| {
             MicrosandboxError::Custom(format!("snapshot cleanup recovery: {error}"))
         })??;
+        if let Some(memory_id) = recovered_memory {
+            recovered_memory_ids.insert(memory_id);
+        }
+    }
+    let recorded = !recovered_memory_ids.is_empty();
+    if recorded {
+        record_pending_memory_evictions_before_delete(local, &recovered_memory_ids).await;
+    }
+    if recorded || deleted_rows {
+        evict_pending_snapshot_memory_cache(local).await;
     }
     Ok(())
+}
+
+fn read_checkpoint_memory_id(
+    artifact_path: &Path,
+) -> Result<Option<microsandbox_image::checkpoint::ObjectId>, String> {
+    let checkpoint_dir = artifact_path.join(super::create::CHECKPOINT_DIRECTORY);
+    match microsandbox_image::checkpoint::CheckpointClosure::inspect_manifest(&checkpoint_dir, None)
+    {
+        Ok(manifest) => Ok(Some(manifest.memory)),
+        Err(microsandbox_image::ImageError::Io(error))
+            if error.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(format!(
+            "inspect checkpoint manifest {}: {error}",
+            checkpoint_dir.display()
+        )),
+    }
+}
+
+/// Extract the logical memory manifest `ObjectId` from a local checkpoint directory, if present.
+pub(super) fn checkpoint_memory_id(
+    artifact_path: &Path,
+) -> Option<microsandbox_image::checkpoint::ObjectId> {
+    match read_checkpoint_memory_id(artifact_path) {
+        Ok(memory_id) => memory_id,
+        Err(error) => {
+            tracing::warn!(%error, "could not read checkpoint memory id for cache eviction");
+            None
+        }
+    }
+}
+
+async fn record_pending_memory_evictions(
+    db: &microsandbox_db::DbWriteConnection,
+    candidates: &BTreeSet<microsandbox_image::checkpoint::ObjectId>,
+) -> Result<(), sea_orm::DbErr> {
+    let ids: Vec<String> = candidates.iter().map(|id| id.as_str().to_owned()).collect();
+    db.transaction_immediate(|txn| {
+        let ids = ids.clone();
+        async move {
+            if !microsandbox_db::catalog::has_table(&txn, PENDING_MEMORY_EVICTIONS_TABLE).await? {
+                txn.execute_unprepared(
+                    "CREATE TABLE microsandbox_pending_memory_evictions (\
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT, \
+                        memory_id TEXT NOT NULL UNIQUE\
+                    )",
+                )
+                .await?;
+            }
+            for memory_id in ids {
+                txn.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "INSERT OR REPLACE INTO microsandbox_pending_memory_evictions (memory_id) VALUES (?)",
+                    [memory_id.into()],
+                ))
+                .await?;
+            }
+            Ok((txn, ()))
+        }
+    })
+    .await
+}
+
+async fn load_pending_memory_evictions(
+    db: &microsandbox_db::DbReadConnection,
+) -> Result<BTreeMap<microsandbox_image::checkpoint::ObjectId, i64>, sea_orm::DbErr> {
+    if !microsandbox_db::catalog::has_table(db, PENDING_MEMORY_EVICTIONS_TABLE).await? {
+        return Ok(BTreeMap::new());
+    }
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT memory_id, seq FROM microsandbox_pending_memory_evictions ORDER BY seq ASC",
+        ))
+        .await?;
+    let mut pending = BTreeMap::new();
+    for row in rows {
+        let raw_id: String = row.try_get("", "memory_id")?;
+        let seq: i64 = row.try_get("", "seq")?;
+        if let Ok(id) = microsandbox_image::checkpoint::ObjectId::new(raw_id) {
+            pending.insert(id, seq);
+        }
+    }
+    Ok(pending)
+}
+
+async fn clear_pending_memory_evictions(
+    db: &microsandbox_db::DbWriteConnection,
+    entries: Vec<(microsandbox_image::checkpoint::ObjectId, i64)>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let write = db.transaction_immediate(|txn| {
+        let entries = entries.clone();
+        async move {
+            if !microsandbox_db::catalog::has_table(&txn, PENDING_MEMORY_EVICTIONS_TABLE).await? {
+                return Ok::<_, sea_orm::DbErr>((txn, ()));
+            }
+            for (id, expected_seq) in entries {
+                txn.execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "DELETE FROM microsandbox_pending_memory_evictions \
+                     WHERE memory_id = ? AND seq = ?",
+                    [id.as_str().into(), expected_seq.into()],
+                ))
+                .await?;
+            }
+            Ok::<_, sea_orm::DbErr>((txn, ()))
+        }
+    });
+    match tokio::time::timeout(PENDING_MEMORY_EVICTIONS_CLEAR_TIMEOUT, write).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not clear pending memory cache eviction rows");
+        }
+        Err(_) => {
+            tracing::debug!("deferred clearing pending memory cache eviction rows on busy writer");
+        }
+    }
+}
+
+pub(super) async fn record_pending_memory_evictions_before_delete(
+    local: &LocalContext,
+    candidates: &BTreeSet<microsandbox_image::checkpoint::ObjectId>,
+) {
+    if candidates.is_empty() || !is_default_cache_path(local).await {
+        return;
+    }
+    let pools = match local.db().await {
+        Ok(pools) => pools,
+        Err(error) => {
+            tracing::warn!(%error, "could not open catalog to record pending memory cache eviction");
+            return;
+        }
+    };
+    if let Err(error) = record_pending_memory_evictions(pools.write(), candidates).await {
+        tracing::warn!(%error, "could not record pending memory cache eviction");
+    }
+}
+
+async fn read_checkpoint_catalog_watermark(
+    db: &microsandbox_db::DbReadConnection,
+) -> Result<CheckpointCatalogWatermark, sea_orm::DbErr> {
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) AS cnt, \
+             COALESCE(MAX(rowid), 0) AS max_rowid, \
+             COALESCE(SUM(rowid), 0) AS sum_rowid, \
+             COALESCE(MAX(indexed_at), '') AS max_indexed_at, \
+             COALESCE(SUM(CASE WHEN availability = 'publishing' THEN 1 ELSE 0 END), 0) AS pub_cnt \
+             FROM snapshot_index WHERE state_kind = 'checkpoint'",
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(CheckpointCatalogWatermark {
+            count: 0,
+            max_rowid: 0,
+            sum_rowid: 0,
+            max_indexed_at: String::new(),
+            publishing_count: 0,
+        });
+    };
+    Ok(CheckpointCatalogWatermark {
+        count: row.try_get("", "cnt")?,
+        max_rowid: row.try_get("", "max_rowid")?,
+        sum_rowid: row.try_get("", "sum_rowid")?,
+        max_indexed_at: row.try_get("", "max_indexed_at")?,
+        publishing_count: row.try_get("", "pub_cnt")?,
+    })
+}
+
+async fn read_checkpoint_catalog_page(
+    db: &microsandbox_db::DbReadConnection,
+    after_path: Option<&str>,
+) -> Result<Vec<(String, String)>, sea_orm::DbErr> {
+    let statement = if let Some(after_path) = after_path {
+        Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT artifact_path, availability FROM snapshot_index \
+             WHERE state_kind = 'checkpoint' AND artifact_path > ? \
+             ORDER BY artifact_path LIMIT ?",
+            [after_path.into(), MEMORY_CACHE_SCAN_PAGE_SIZE.into()],
+        )
+    } else {
+        Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT artifact_path, availability FROM snapshot_index \
+             WHERE state_kind = 'checkpoint' \
+             ORDER BY artifact_path LIMIT ?",
+            [MEMORY_CACHE_SCAN_PAGE_SIZE.into()],
+        )
+    };
+    let rows = db.query_all_raw(statement).await?;
+    let mut page = Vec::with_capacity(rows.len());
+    for row in rows {
+        page.push((
+            row.try_get("", "artifact_path")?,
+            row.try_get("", "availability")?,
+        ));
+    }
+    Ok(page)
+}
+
+async fn filter_candidates_against_catalog(
+    db: &microsandbox_db::DbReadConnection,
+    candidates: &mut BTreeMap<microsandbox_image::checkpoint::ObjectId, i64>,
+    cleared: &mut Vec<(microsandbox_image::checkpoint::ObjectId, i64)>,
+) -> Option<CheckpointCatalogWatermark> {
+    let watermark = match read_checkpoint_catalog_watermark(db).await {
+        Ok(watermark) => watermark,
+        Err(error) => {
+            tracing::warn!(%error, "could not query catalog watermark for memory cache eviction");
+            return None;
+        }
+    };
+    if watermark.publishing_count > 0 {
+        return None;
+    }
+
+    let mut after_path: Option<String> = None;
+    loop {
+        let page = match read_checkpoint_catalog_page(db, after_path.as_deref()).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "could not query catalog page for memory cache eviction");
+                return None;
+            }
+        };
+        if page.is_empty() {
+            break;
+        }
+        after_path = page.last().map(|(path, _)| path.clone());
+        let page_len = page.len() as i64;
+        let mut remaining = std::mem::take(candidates);
+        let outcome = match tokio::task::spawn_blocking(move || {
+            let mut referenced = Vec::new();
+            for (artifact_path, availability) in page {
+                if availability == "publishing" {
+                    return None;
+                }
+                match read_checkpoint_memory_id(Path::new(&artifact_path)) {
+                    Ok(Some(memory_id)) => {
+                        if let Some(expected_seq) = remaining.remove(&memory_id) {
+                            referenced.push((memory_id, expected_seq));
+                        }
+                        if remaining.is_empty() {
+                            return Some((remaining, referenced));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "could not inspect remaining checkpoint manifest; skipping memory cache eviction"
+                        );
+                        return None;
+                    }
+                }
+            }
+            Some((remaining, referenced))
+        })
+        .await
+        {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "memory cache eviction catalog scan task failed");
+                return None;
+            }
+        };
+        *candidates = outcome.0;
+        cleared.extend(outcome.1);
+        if candidates.is_empty() || page_len < MEMORY_CACHE_SCAN_PAGE_SIZE {
+            break;
+        }
+    }
+    Some(watermark)
+}
+
+async fn is_default_cache_path(local: &LocalContext) -> bool {
+    let Some(override_dir) = local.config().paths.cache.clone() else {
+        return true;
+    };
+    let default_dir = local.config().home().join(microsandbox_utils::CACHE_SUBDIR);
+    if override_dir == default_dir {
+        return true;
+    }
+    tokio::task::spawn_blocking(move || {
+        matches!(
+            (
+                std::fs::canonicalize(&override_dir),
+                std::fs::canonicalize(&default_dir),
+            ),
+            (Ok(left), Ok(right)) if left == right
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
+pub(crate) async fn evict_pending_snapshot_memory_cache(local: &LocalContext) {
+    if !is_default_cache_path(local).await {
+        return;
+    }
+    let pools = match local.db().await {
+        Ok(pools) => pools,
+        Err(error) => {
+            tracing::warn!(%error, "could not open catalog for memory cache eviction");
+            return;
+        }
+    };
+    let candidates = match load_pending_memory_evictions(pools.read()).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(%error, "could not load pending memory cache evictions");
+            return;
+        }
+    };
+    if candidates.is_empty() {
+        return;
+    }
+
+    let cache_root = local.memory_cache_dir();
+    if matches!(
+        tokio::fs::try_exists(cache_root.join("snapshots")).await,
+        Ok(false)
+    ) {
+        clear_pending_memory_evictions(pools.write(), candidates.into_iter().collect()).await;
+        return;
+    }
+
+    drain_pending_memory_evictions(pools.read(), pools.write(), &cache_root, candidates).await;
+}
+
+fn should_clear_pending_entry(
+    cache: &microsandbox_runtime::checkpoint::MemoryCache,
+    memory_id: &microsandbox_image::checkpoint::ObjectId,
+    state: MemoryCacheState,
+) -> bool {
+    match state {
+        MemoryCacheState::Removed => true,
+        MemoryCacheState::Changed => !cache.entry_exists(memory_id),
+        MemoryCacheState::InUse
+        | MemoryCacheState::PendingHandoff
+        | MemoryCacheState::MissingHandoffLock
+        | MemoryCacheState::TooYoung
+        | MemoryCacheState::Reclaimable
+        | MemoryCacheState::Error => false,
+    }
+}
+
+async fn drain_pending_memory_evictions(
+    read_db: &microsandbox_db::DbReadConnection,
+    write_db: &microsandbox_db::DbWriteConnection,
+    cache_root: &Path,
+    mut candidates: BTreeMap<microsandbox_image::checkpoint::ObjectId, i64>,
+) {
+    let mut cleared = Vec::new();
+    let mut watermark =
+        match filter_candidates_against_catalog(read_db, &mut candidates, &mut cleared).await {
+            Some(watermark) => watermark,
+            None => return,
+        };
+    if candidates.is_empty() {
+        clear_pending_memory_evictions(write_db, cleared).await;
+        return;
+    }
+
+    let open_root = cache_root.to_path_buf();
+    let cache = match tokio::task::spawn_blocking(move || {
+        microsandbox_runtime::checkpoint::MemoryCache::open(&open_root).map(Arc::new)
+    })
+    .await
+    {
+        Ok(Ok(cache)) => cache,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "could not open memory cache for eviction");
+            clear_pending_memory_evictions(write_db, cleared).await;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "memory cache open task failed");
+            clear_pending_memory_evictions(write_db, cleared).await;
+            return;
+        }
+    };
+
+    let mut retries = 0usize;
+    while !candidates.is_empty() {
+        let current_watermark = match read_checkpoint_catalog_watermark(read_db).await {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::warn!(%error, "could not recheck catalog watermark for memory cache eviction");
+                break;
+            }
+        };
+        if current_watermark.publishing_count > 0 {
+            break;
+        }
+        if current_watermark != watermark {
+            retries += 1;
+            if retries > MEMORY_CACHE_EVICT_MAX_RETRIES {
+                break;
+            }
+            watermark =
+                match filter_candidates_against_catalog(read_db, &mut candidates, &mut cleared)
+                    .await
+                {
+                    Some(refreshed) => refreshed,
+                    None => break,
+                };
+            continue;
+        }
+
+        let batch: Vec<_> = candidates
+            .iter()
+            .take(MEMORY_CACHE_EVICT_BATCH_LIMIT)
+            .map(|(id, seq)| (id.clone(), *seq))
+            .collect();
+        for (id, _) in &batch {
+            candidates.remove(id);
+        }
+        let batch_cache = Arc::clone(&cache);
+        let evict_result = tokio::task::spawn_blocking(move || {
+            let mut evicted = Vec::new();
+            for (memory_id, expected_seq) in batch {
+                match batch_cache.evict_status(&memory_id) {
+                    Ok(state) => {
+                        if should_clear_pending_entry(&batch_cache, &memory_id, state) {
+                            evicted.push((memory_id, expected_seq));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            memory_id = %memory_id,
+                            "could not evict unreferenced memory cache entry"
+                        );
+                    }
+                }
+            }
+            evicted
+        })
+        .await;
+        match evict_result {
+            Ok(evicted) => cleared.extend(evicted),
+            Err(error) => {
+                tracing::warn!(%error, "memory cache eviction worker task failed");
+                break;
+            }
+        }
+    }
+    clear_pending_memory_evictions(write_db, cleared).await;
 }
 
 /// A removal has no later stop to rely on when its source is already stopped. Keep

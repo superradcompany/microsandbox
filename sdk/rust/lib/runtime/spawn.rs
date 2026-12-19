@@ -387,6 +387,11 @@ impl LocalContext {
         }) {
             launch_contract::require_restore_backing(&resolved_runtime.msb_path).await?;
         }
+        if config.checkpoint_restore.is_some()
+            && config.restore_memory_mode == crate::sandbox::RestoreMemoryMode::CachedCopy
+        {
+            launch_contract::require_cached_copy_memory(&resolved_runtime.msb_path).await?;
+        }
         // Create already probed before replacing; a later start may use a different runtime.
         #[cfg(feature = "net")]
         launch_contract
@@ -2688,7 +2693,7 @@ fn machine_cli_args(
         nested_virt: config.spec.resources.nested_virt,
         guest_clock: config.spec.runtime.guest_clock.unwrap_or_default(),
         fs_state_limit_bytes: local.config().fs_state_limit_override(),
-        memory_cache_dir: Some(local.cache_dir().join("memory")),
+        memory_cache_dir: Some(local.memory_cache_dir()),
         startup: startup_command(config),
         lifecycle: Lifecycle {
             max_duration_secs: config.spec.lifecycle.max_duration_secs,
@@ -2701,7 +2706,21 @@ fn machine_cli_args(
             microsandbox_runtime::launch::ExecutionIntent::Boot
         },
         checkpoint_restore: config.checkpoint_restore.clone().map(|mut restore| {
-            restore.forked = config.forked;
+            match config.restore_memory_mode {
+                crate::sandbox::RestoreMemoryMode::Eager => {
+                    restore.forked = false;
+                    restore.memory_mode = None;
+                }
+                crate::sandbox::RestoreMemoryMode::CopyOnWrite => {
+                    restore.forked = true;
+                    restore.memory_mode = None;
+                }
+                crate::sandbox::RestoreMemoryMode::CachedCopy => {
+                    restore.forked = false;
+                    restore.memory_mode =
+                        Some(microsandbox_runtime::launch::WireRestoreMemoryMode::CachedCopy);
+                }
+            }
             restore
         }),
         #[cfg(feature = "net")]
@@ -4828,6 +4847,7 @@ mod tests {
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: false,
+            memory_mode: None,
             closure: PathBuf::from("/tmp/checkpoint"),
             checkpoint_root:
                 "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),

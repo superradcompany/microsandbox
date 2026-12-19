@@ -690,6 +690,17 @@ pub(super) async fn remove_snapshot_report(
     let artifact_path = canonical_path(snapshot.path());
     let artifact_key = artifact_path.display().to_string();
     let released_source = snapshot.manifest().capture.source_lineage.clone();
+    let released_memory = if matches!(snapshot.manifest().state, SnapshotState::Checkpoint(_)) {
+        let path = artifact_path.clone();
+        tokio::task::spawn_blocking(move || super::deletion::checkpoint_memory_id(&path))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "checkpoint memory id lookup task failed");
+                None
+            })
+    } else {
+        None
+    };
 
     // Check children unless --force.
     let row = snapshot_entity::Entity::find_by_id(artifact_key.clone())
@@ -704,6 +715,12 @@ pub(super) async fn remove_snapshot_report(
             snapshot.id(),
             row.child_count
         )));
+    }
+
+    let released_memory_ids: std::collections::BTreeSet<_> = released_memory.into_iter().collect();
+    if !released_memory_ids.is_empty() {
+        super::deletion::record_pending_memory_evictions_before_delete(local, &released_memory_ids)
+            .await;
     }
 
     // Group publication pairs member retirement with its recorded-parent head fallback.
@@ -756,6 +773,11 @@ pub(super) async fn remove_snapshot_report(
     {
         tracing::warn!(%error, source, "checkpoint objects of removed snapshot were kept");
     }
+    if !released_memory_ids.is_empty() {
+        super::deletion::record_pending_memory_evictions_before_delete(local, &released_memory_ids)
+            .await;
+        super::deletion::evict_pending_snapshot_memory_cache(local).await;
+    }
     Ok(Some(report))
 }
 
@@ -769,7 +791,11 @@ async fn remove_missing_snapshot(
     let path = path.to_path_buf();
     let expected = expected.map(str::to_owned);
 
-    local.db().await?.write().transaction(|txn| {
+    let removed = local
+        .db()
+        .await?
+        .write()
+        .transaction(|txn| {
         let path = path.clone();
         let expected = expected.clone();
 
@@ -831,7 +857,12 @@ async fn remove_missing_snapshot(
             }
             Ok((txn, true))
         }
-    }).await
+    })
+    .await?;
+    if removed {
+        super::deletion::evict_pending_snapshot_memory_cache(local).await;
+    }
+    Ok(removed)
 }
 
 pub(super) async fn reindex_dir(local: &LocalContext, dir: &Path) -> MicrosandboxResult<usize> {
@@ -2543,5 +2574,446 @@ mod tests {
             descriptor.digest().unwrap()
         );
         assert_eq!(snapshot.id(), snapshot.digest());
+    }
+
+    fn install_cached_checkpoint_memory(
+        local: &LocalContext,
+        artifact: &Path,
+        fill_byte: u8,
+    ) -> (
+        microsandbox_image::checkpoint::MemoryManifest,
+        microsandbox_image::checkpoint::ObjectId,
+        Vec<u8>,
+    ) {
+        use microsandbox_image::checkpoint::{
+            CaptureIntent, CheckpointGeometry, CheckpointManifest, ContentRef, MemoryCaptureMode,
+            MemoryExtent, MemoryExtentContent, MemoryManifest,
+        };
+
+        let cache =
+            microsandbox_runtime::checkpoint::MemoryCache::open(local.memory_cache_dir()).unwrap();
+        let page = 64 * 1024u64;
+        let ram = vec![fill_byte; page as usize];
+        let closure = artifact.join(super::super::create::CHECKPOINT_DIRECTORY);
+        let store = LocalObjectStore::open(&closure).unwrap();
+        let ram_id = store.put_bytes(&ram).unwrap();
+        let memory = MemoryManifest {
+            schema: "microsandbox.memory/1".into(),
+            architecture: std::env::consts::ARCH.into(),
+            guest_page_size: 4096,
+            topology_generation: 1,
+            generation: 1,
+            capture_mode: MemoryCaptureMode::Full,
+            pause_generation: 1,
+            extents: vec![MemoryExtent {
+                start: 0,
+                length: page,
+                content: MemoryExtentContent::Object(ContentRef {
+                    object: ram_id,
+                    object_offset: 0,
+                }),
+            }],
+        };
+        let memory_id = store
+            .put_bytes(&memory.to_canonical_bytes().unwrap())
+            .unwrap();
+        let execution_state = store.put_bytes(b"execution").unwrap();
+        let checkpoint = CheckpointManifest {
+            schema: "microsandbox.checkpoint/1".into(),
+            checkpoint_id: "checkpoint_test".into(),
+            capture_intent: CaptureIntent::FullSnapshot,
+            geometry: CheckpointGeometry {
+                vcpus: 1,
+                max_vcpus: 1,
+                memory_mib: 128,
+                max_memory_mib: 128,
+            },
+            architecture: std::env::consts::ARCH.into(),
+            pause_generation: 1,
+            execution_state,
+            memory: memory_id.clone(),
+            disks: Vec::new(),
+            devices: Vec::new(),
+            resources: Vec::new(),
+            owned_volumes: Vec::new(),
+            requires: Vec::new(),
+        };
+        std::fs::write(
+            closure.join("checkpoint.json"),
+            checkpoint.to_canonical_bytes().unwrap(),
+        )
+        .unwrap();
+        let _cached = cache
+            .materialize(&memory, &memory_id, |_| Ok(ram.clone()))
+            .unwrap();
+        (memory, memory_id, ram)
+    }
+
+    fn cached_ram_files(local: &LocalContext) -> Vec<PathBuf> {
+        let dir = local.memory_cache_dir().join("snapshots");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ram"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn removing_last_checkpoint_evicts_cached_memory_file() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let descriptor = manifest(901, None);
+        let artifact = install(&local, "single", "base", &descriptor).await;
+        install_cached_checkpoint_memory(&local, &artifact, 0x3c);
+        index_upsert(
+            &local,
+            &artifact,
+            &descriptor.digest().unwrap(),
+            &descriptor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_ram_files(&local).len(), 1);
+
+        remove_snapshot(&local, artifact.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert!(cached_ram_files(&local).is_empty());
+
+        let group_descriptor = manifest(902, None);
+        let group_artifact = install(&local, "whole-group", "base", &group_descriptor).await;
+        install_cached_checkpoint_memory(&local, &group_artifact, 0x4d);
+        index_upsert(
+            &local,
+            &group_artifact,
+            &group_descriptor.digest().unwrap(),
+            &group_descriptor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_ram_files(&local).len(), 1);
+
+        super::super::group::remove_history(&local, &local.snapshots_dir().join("whole-group"))
+            .await
+            .unwrap();
+        assert!(cached_ram_files(&local).is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_one_of_two_checkpoints_sharing_memory_preserves_cache_file() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let first_desc = manifest(911, None);
+        let second_desc = manifest(912, None);
+        let first = install(&local, "group-a", "base", &first_desc).await;
+        let second = install(&local, "group-b", "base", &second_desc).await;
+        let (_, first_mem, _) = install_cached_checkpoint_memory(&local, &first, 0x5a);
+        let (_, second_mem, _) = install_cached_checkpoint_memory(&local, &second, 0x5a);
+        assert_eq!(first_mem, second_mem);
+        index_upsert(&local, &first, &first_desc.digest().unwrap(), &first_desc)
+            .await
+            .unwrap();
+        index_upsert(
+            &local,
+            &second,
+            &second_desc.digest().unwrap(),
+            &second_desc,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_ram_files(&local).len(), 1);
+
+        remove_snapshot(&local, first.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            cached_ram_files(&local).len(),
+            1,
+            "second cataloged checkpoint still references this memory manifest"
+        );
+
+        remove_snapshot(&local, second.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert!(cached_ram_files(&local).is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_checkpoint_with_pinned_cached_memory_succeeds_without_unlinking() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let descriptor = manifest(921, None);
+        let artifact = install(&local, "pinned", "base", &descriptor).await;
+        let (memory, memory_id, ram) = install_cached_checkpoint_memory(&local, &artifact, 0x7e);
+        index_upsert(
+            &local,
+            &artifact,
+            &descriptor.digest().unwrap(),
+            &descriptor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_ram_files(&local).len(), 1);
+
+        let cache =
+            microsandbox_runtime::checkpoint::MemoryCache::open(local.memory_cache_dir()).unwrap();
+        let pin = cache
+            .materialize(&memory, &memory_id, |_| Ok(ram.clone()))
+            .unwrap();
+        assert!(pin.cache_hit);
+
+        remove_snapshot(&local, artifact.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert!(!artifact.exists());
+        assert_eq!(
+            cached_ram_files(&local).len(),
+            1,
+            "active shared lock must prevent eviction of pinned .ram file"
+        );
+
+        drop(pin);
+        assert!(cache.evict(&memory_id).unwrap());
+        assert!(cached_ram_files(&local).is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_checkpoint_in_shared_cache_dir_preserves_other_homes_cached_memory() {
+        let shared_cache = tempfile::tempdir().unwrap();
+        let home_a = tempfile::tempdir().unwrap();
+        let home_b = tempfile::tempdir().unwrap();
+        let local_a = crate::test_support::local_backend_builder(home_a.path())
+            .cache_dir(shared_cache.path())
+            .build()
+            .unwrap();
+        let local_b = crate::test_support::local_backend_builder(home_b.path())
+            .cache_dir(shared_cache.path())
+            .build()
+            .unwrap();
+
+        let descriptor_a = manifest(931, None);
+        let artifact_a = install(&local_a, "shared-a", "base", &descriptor_a).await;
+        install_cached_checkpoint_memory(&local_a, &artifact_a, 0x33);
+        index_upsert(
+            &local_a,
+            &artifact_a,
+            &descriptor_a.digest().unwrap(),
+            &descriptor_a,
+        )
+        .await
+        .unwrap();
+
+        let descriptor_b = manifest(932, None);
+        let artifact_b = install(&local_b, "shared-b", "base", &descriptor_b).await;
+        install_cached_checkpoint_memory(&local_b, &artifact_b, 0x44);
+        index_upsert(
+            &local_b,
+            &artifact_b,
+            &descriptor_b.digest().unwrap(),
+            &descriptor_b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_ram_files(&local_a).len(), 2);
+
+        remove_snapshot(&local_a, artifact_a.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        super::super::deletion::evict_pending_snapshot_memory_cache(&local_a).await;
+        assert_eq!(
+            cached_ram_files(&local_b).len(),
+            2,
+            "automatic eviction must not delete entries from an external shared cache_dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_checkpoint_when_other_home_uses_default_cache_preserves_its_memory() {
+        let home_a = tempfile::tempdir().unwrap();
+        let home_b = tempfile::tempdir().unwrap();
+        let local_a = crate::test_support::local_backend_builder(home_a.path())
+            .build()
+            .unwrap();
+        let local_b = crate::test_support::local_backend_builder(home_b.path())
+            .cache_dir(home_a.path().join(microsandbox_utils::CACHE_SUBDIR))
+            .build()
+            .unwrap();
+
+        let descriptor_a = manifest(941, None);
+        let artifact_a = install(&local_a, "default-a", "base", &descriptor_a).await;
+        install_cached_checkpoint_memory(&local_a, &artifact_a, 0x51);
+        index_upsert(
+            &local_a,
+            &artifact_a,
+            &descriptor_a.digest().unwrap(),
+            &descriptor_a,
+        )
+        .await
+        .unwrap();
+
+        let descriptor_b = manifest(942, None);
+        let artifact_b = install(&local_b, "external-b", "base", &descriptor_b).await;
+        let (_, memory_id_b, _) = install_cached_checkpoint_memory(&local_b, &artifact_b, 0x52);
+        index_upsert(
+            &local_b,
+            &artifact_b,
+            &descriptor_b.digest().unwrap(),
+            &descriptor_b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_ram_files(&local_a).len(), 2);
+
+        remove_snapshot(&local_a, artifact_a.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        super::super::deletion::evict_pending_snapshot_memory_cache(&local_a).await;
+
+        let cache = microsandbox_runtime::checkpoint::MemoryCache::open(local_a.memory_cache_dir())
+            .unwrap();
+        assert!(
+            cache.entry_exists(&memory_id_b),
+            "home A must not evict cached RAM owned by home B's checkpoint"
+        );
+        assert_eq!(cached_ram_files(&local_a).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_sweep_keeps_direct_archive_cache_and_reclaims_deferred_catalog_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+
+        let unindexed_dir = tempfile::tempdir().unwrap();
+        let (_, archive_memory_id, _) =
+            install_cached_checkpoint_memory(&local, unindexed_dir.path(), 0x61);
+
+        let descriptor = manifest(943, None);
+        let artifact = install(&local, "cataloged", "base", &descriptor).await;
+        let (memory, catalog_memory_id, ram) =
+            install_cached_checkpoint_memory(&local, &artifact, 0x62);
+        index_upsert(
+            &local,
+            &artifact,
+            &descriptor.digest().unwrap(),
+            &descriptor,
+        )
+        .await
+        .unwrap();
+
+        let cache =
+            microsandbox_runtime::checkpoint::MemoryCache::open(local.memory_cache_dir()).unwrap();
+        let pin = cache
+            .materialize(&memory, &catalog_memory_id, |_| Ok(ram.clone()))
+            .unwrap();
+
+        remove_snapshot(&local, artifact.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        assert!(cache.entry_exists(&catalog_memory_id));
+        assert!(cache.entry_exists(&archive_memory_id));
+
+        drop(pin);
+        super::super::deletion::evict_pending_snapshot_memory_cache(&local).await;
+        assert!(!cache.entry_exists(&catalog_memory_id));
+        assert!(
+            cache.entry_exists(&archive_memory_id),
+            "stop sweep must preserve cached RAM from direct archive restores"
+        );
+    }
+
+    #[test]
+    fn checkpoint_memory_id_rejects_oversized_and_symlink_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint_dir = dir.path().join(super::super::create::CHECKPOINT_DIRECTORY);
+        std::fs::create_dir_all(&checkpoint_dir).unwrap();
+
+        let manifest_path = checkpoint_dir.join("checkpoint.json");
+        let file = std::fs::File::create(&manifest_path).unwrap();
+        file.set_len(8 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        assert!(super::super::deletion::checkpoint_memory_id(dir.path()).is_none());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.json");
+            std::fs::write(&target, b"{}").unwrap();
+            std::fs::remove_file(&manifest_path).unwrap();
+            std::os::unix::fs::symlink(&target, &manifest_path).unwrap();
+            assert!(super::super::deletion::checkpoint_memory_id(dir.path()).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_cache_eviction_does_not_wait_for_sqlite_write_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+
+        let descriptor = manifest(944, None);
+        let artifact = install(&local, "locked-write", "base", &descriptor).await;
+        let (memory, memory_id, ram) = install_cached_checkpoint_memory(&local, &artifact, 0x71);
+        index_upsert(
+            &local,
+            &artifact,
+            &descriptor.digest().unwrap(),
+            &descriptor,
+        )
+        .await
+        .unwrap();
+
+        let cache =
+            microsandbox_runtime::checkpoint::MemoryCache::open(local.memory_cache_dir()).unwrap();
+        let pin = cache
+            .materialize(&memory, &memory_id, |_| Ok(ram.clone()))
+            .unwrap();
+        remove_snapshot(&local, artifact.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        drop(pin);
+        assert!(cache.entry_exists(&memory_id));
+
+        let pools = local.db().await.unwrap();
+        let locked = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let locked_writer = std::sync::Arc::clone(&locked);
+        let release_writer = std::sync::Arc::clone(&release);
+        let write_db = pools.write().clone();
+        let writer = tokio::spawn(async move {
+            let _ = write_db
+                .transaction_immediate(|txn| {
+                    let locked = std::sync::Arc::clone(&locked_writer);
+                    let release = std::sync::Arc::clone(&release_writer);
+                    async move {
+                        locked.notify_one();
+                        release.notified().await;
+                        Ok::<_, MicrosandboxError>((txn, ()))
+                    }
+                })
+                .await;
+        });
+        locked.notified().await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::super::deletion::evict_pending_snapshot_memory_cache(&local),
+        )
+        .await
+        .expect("eviction must not block on SQLite's write lock");
+
+        release.notify_one();
+        writer.await.unwrap();
+        assert!(!cache.entry_exists(&memory_id));
     }
 }

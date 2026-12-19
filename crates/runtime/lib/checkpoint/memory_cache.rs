@@ -16,6 +16,13 @@ use microsandbox_image::checkpoint::{
 use super::object_pipeline::{ObjectPipelineTiming, consume_verified_objects};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Largest portable memory object a cache reader may load and verify.
+pub const MAX_MEMORY_OBJECT_BYTES: u64 = 32 * 1024 * 1024;
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -146,7 +153,7 @@ impl MemoryCache {
     }
 
     /// Prepare a durable restore backing with bounded parallel verification and reusable buffers.
-    /// Readers must enforce the 32 MiB portable memory-object bound and return verified bytes.
+    /// Readers must enforce [`MAX_MEMORY_OBJECT_BYTES`] and return verified bytes.
     pub fn materialize_parallel(
         &self,
         manifest: &MemoryManifest,
@@ -386,8 +393,25 @@ impl MemoryCache {
     /// Never truncate or hole-punch a live entry. POSIX open-handle lifetime also protects a
     /// reader that opened the inode immediately before an eviction acquired its exclusive lock.
     pub fn evict(&self, identity: &ObjectId) -> io::Result<bool> {
+        self.evict_status(identity)
+            .map(|state| state == super::MemoryCacheState::Removed)
+    }
+
+    /// Remove an unpinned immutable entry and report its observed reclamation state.
+    pub fn evict_status(&self, identity: &ObjectId) -> io::Result<super::MemoryCacheState> {
         let path = self.entry_path(identity);
-        evict_unpinned(&path)
+        super::cache_storage::reclaim_memory_file(
+            &path,
+            true,
+            std::time::Duration::ZERO,
+            std::time::SystemTime::now(),
+        )
+        .map(|entry| entry.state)
+    }
+
+    /// Return whether a published cache file for `identity` currently exists on disk.
+    pub fn entry_exists(&self, identity: &ObjectId) -> bool {
+        self.entry_path(identity).exists()
     }
 
     fn entry_path(&self, identity: &ObjectId) -> PathBuf {
@@ -492,6 +516,7 @@ fn memory_regions(
 }
 
 /// Both cache namespaces use the same inode/lock checks and never mutate mapped RAM.
+#[cfg(test)]
 pub(super) fn evict_unpinned(path: &Path) -> io::Result<bool> {
     super::cache_storage::reclaim_memory_file(
         path,
@@ -532,6 +557,14 @@ pub(super) fn open_pinned(path: &Path, length: u64) -> io::Result<Option<File>> 
         ));
     }
     microsandbox_utils::process_lock::lock_shared(&file)?;
+    let current = match open_readonly(path) {
+        Ok(current) => current,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !super::cache_storage::same_file(&file, &current)? {
+        return Ok(None);
+    }
     Ok(Some(file))
 }
 
@@ -1028,5 +1061,42 @@ mod tests {
             .read_exact_at(&mut actual, cache.page_size * 2)
             .unwrap();
         assert_eq!(actual, bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_pinned_rejects_inode_unlinked_before_shared_lock_completes() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = MemoryCache::open(directory.path()).unwrap();
+        let (manifest, id, bytes) = fixture(cache.page_size);
+        let materialized = cache
+            .materialize(&manifest, &id, |_| Ok(bytes.clone()))
+            .unwrap();
+        let length = materialized.file.metadata().unwrap().len();
+        drop(materialized);
+
+        let path = cache.entry_path(&id);
+        let holder = open_readonly(&path).unwrap();
+        microsandbox_utils::process_lock::lock_exclusive(&holder).unwrap();
+
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter_path = path.clone();
+        let waiter_opened = std::sync::Arc::clone(&opened);
+        let handle = std::thread::spawn(move || {
+            waiter_opened.store(true, std::sync::atomic::Ordering::Release);
+            open_pinned(&waiter_path, length).unwrap()
+        });
+
+        while !opened.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::remove_file(&path).unwrap();
+        drop(holder);
+
+        assert!(
+            handle.join().unwrap().is_none(),
+            "open_pinned must reject an inode unlinked before its shared lock completed"
+        );
     }
 }

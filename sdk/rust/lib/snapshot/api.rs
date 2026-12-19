@@ -361,6 +361,28 @@ impl Checkpoint {
         self.backend.snapshot_ops().verify(self).await
     }
 
+    /// Prepare this full snapshot's memory in the local memory cache before restoring it.
+    ///
+    /// Restores that use [`RestoreBuilder::memory_mode`](crate::sandbox::RestoreBuilder::memory_mode)
+    /// with [`RestoreMemoryMode::CachedCopy`](crate::RestoreMemoryMode::CachedCopy)
+    /// or [`RestoreMemoryMode::CopyOnWrite`](crate::RestoreMemoryMode::CopyOnWrite) then skip
+    /// reading and verifying the snapshot's memory on first launch. Returns `true` when this call
+    /// filled the cache and `false` when it was already filled. Disk-only snapshots and non-local
+    /// backends return [`crate::MicrosandboxError::Unsupported`].
+    pub async fn prewarm_memory_cache(&self) -> MicrosandboxResult<bool> {
+        #[cfg(feature = "local")]
+        {
+            let local = self.backend.as_local().ok_or_else(|| {
+                crate::MicrosandboxError::local_only(crate::Operation::SnapshotOps)
+            })?;
+            crate::context::local::snapshot::prewarm_memory_cache(local, self).await
+        }
+        #[cfg(not(feature = "local"))]
+        Err(crate::MicrosandboxError::local_only(
+            crate::Operation::SnapshotOps,
+        ))
+    }
+
     /// Configure a new archive containing this snapshot's disk data and
     /// replacement explicit-snapshot metadata.
     ///
