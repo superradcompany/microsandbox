@@ -2179,6 +2179,9 @@ class RestoreNetwork:
     """DNS rebind protection on the destination resolver. Full restores default
     to enabled. With protection disabled, the network policy controls access
     to private addresses."""
+    dns_nameservers: tuple[str, ...] | None = None
+    """Upstream nameservers of the destination resolver, as ``IP``, ``IP:PORT``,
+    ``HOST`` or ``HOST:PORT``. Empty selects the host's own nameservers."""
 
     def _to_dict(self) -> dict:
         d: dict = {}
@@ -2192,6 +2195,10 @@ class RestoreNetwork:
             d["max_udp_connections"] = self.max_udp_connections
         if self.dns_rebind_protection is not None:
             d["dns_rebind_protection"] = self.dns_rebind_protection
+        if self.dns_nameservers is not None:
+            if isinstance(self.dns_nameservers, str):
+                raise TypeError("RestoreNetwork.dns_nameservers must be a sequence of str")
+            d["dns_nameservers"] = list(self.dns_nameservers)
         return d
 
 

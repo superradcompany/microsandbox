@@ -172,7 +172,7 @@ async def test_restore_network_scope_reaches_artifact_validation(tmp_path, metho
     # A missing artifact proves the scope is accepted and reaches restore, never fresh creation.
     network = RestoreNetwork(
         policy=NetworkPolicy.none(), max_tcp_connections=0, max_udp_connections=7,
-        dns_rebind_protection=False,
+        dns_rebind_protection=False, dns_nameservers=("192.0.2.53:5353", "dns.example"),
     )
     with pytest.raises(FileNotFoundError):
         result = getattr(Sandbox, method)(
@@ -182,6 +182,18 @@ async def test_restore_network_scope_reaches_artifact_validation(tmp_path, metho
             await result
         else:
             await result.result()
+
+
+@pytest.mark.parametrize("method", ["restore", "restore_with_progress"])
+def test_restore_rejects_invalid_nameservers(method):
+    with pytest.raises(ValueError, match="nameserver"):
+        getattr(Sandbox, method)(
+            "missing", name="restore-network", network=RestoreNetwork(dns_nameservers=("",)),
+        )
+    with pytest.raises(TypeError, match="dns_nameservers"):
+        getattr(Sandbox, method)(
+            "missing", name="restore-network", network=RestoreNetwork(dns_nameservers="192.0.2.53"),
+        )
 
 
 @pytest.mark.parametrize("method", ["restore", "restore_with_progress"])

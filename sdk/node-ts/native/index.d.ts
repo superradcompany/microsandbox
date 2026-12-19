@@ -983,6 +983,11 @@ export declare class RestoreNetworkBuilder {
   maxUdpConnections(count: number): this
   /** Enable or disable DNS rebind protection on the destination host's resolver. */
   dnsRebindProtection(enabled: boolean): this
+  /**
+   * Set the upstream nameservers of the destination host's resolver. Replaces any previous
+   * set; an empty list selects the host's own nameservers.
+   */
+  dnsNameservers(servers: Array<string>): this
 }
 export type JsRestoreNetworkBuilder = RestoreNetworkBuilder
 

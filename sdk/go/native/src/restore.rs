@@ -5,6 +5,7 @@ use std::os::raw::{c_char, c_uchar};
 
 use microsandbox::Sandbox;
 use microsandbox::sandbox::{ExternalMountRestorePolicy, RestoreBuilder};
+use microsandbox_network::dns::Nameserver;
 
 use super::{
     CustomNetworkPolicy, FfiError, MountSpec, PortBindingOpts, VsockRouteOpts, cstr,
@@ -42,6 +43,8 @@ pub(super) struct RestoreOptions {
     max_tcp_connections: Option<usize>,
     max_udp_connections: Option<usize>,
     dns_rebind_protection: Option<bool>,
+    #[serde(default)]
+    dns_nameservers: Vec<String>,
     #[serde(default)]
     disable_network: bool,
     security_profile: Option<String>,
@@ -200,6 +203,15 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     }
     if let Some(enabled) = opts.dns_rebind_protection {
         builder = builder.network(|network| network.dns_rebind_protection(enabled));
+    }
+    if !opts.dns_nameservers.is_empty() {
+        let nameservers = opts
+            .dns_nameservers
+            .iter()
+            .map(|value| value.parse::<Nameserver>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| FfiError::invalid_argument(format!("invalid nameserver: {error}")))?;
+        builder = builder.network(|network| network.dns_nameservers(nameservers));
     }
     if opts.disable_network {
         builder = builder.disable_network();
@@ -504,6 +516,27 @@ mod tests {
         .unwrap();
         assert_eq!(options.dns_rebind_protection, Some(false));
         assert!(builder("destination".into(), &options).is_ok());
+    }
+
+    #[test]
+    fn restore_dns_nameservers_are_optional_and_validated() {
+        let omitted: RestoreOptions =
+            serde_json::from_value(serde_json::json!({"snapshot": "saved"})).unwrap();
+        assert!(omitted.dns_nameservers.is_empty());
+
+        let parse = |nameservers: serde_json::Value| -> RestoreOptions {
+            serde_json::from_value(serde_json::json!({
+                "snapshot": "saved",
+                "dns_nameservers": nameservers,
+            }))
+            .unwrap()
+        };
+        let options = parse(serde_json::json!(["192.0.2.53", "dns.example:53"]));
+        assert!(builder("destination".into(), &options).is_ok());
+
+        let options = parse(serde_json::json!([""]));
+        let error = builder("destination".into(), &options).err().unwrap();
+        assert!(error.message.contains("invalid nameserver"));
     }
 
     #[test]
