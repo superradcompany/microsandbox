@@ -3793,7 +3793,7 @@ mod tests {
     #[test]
     fn restore_dns_nameservers_survive_restore_preparation() {
         let backend = BackendConfig::new(Default::default(), Default::default());
-        let nameserver: microsandbox_network::dns::Nameserver = "192.0.2.53:5353".parse().unwrap();
+        let nameserver: Nameserver = "192.0.2.53:5353".parse().unwrap();
         for (restore, expected) in [
             (crate::Sandbox::restore("saved").name("child"), vec![]),
             (
@@ -3902,6 +3902,8 @@ mod tests {
 
     #[cfg(feature = "net")]
     use microsandbox_network::config::ConnectionLimit;
+    #[cfg(feature = "net")]
+    use microsandbox_network::dns::Nameserver;
     #[cfg(feature = "net")]
     use microsandbox_network::secrets::config::{HostPattern, SecretEntry, SecretSubstitution};
     use microsandbox_types::{
