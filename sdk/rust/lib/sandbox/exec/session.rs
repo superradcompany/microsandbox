@@ -640,14 +640,25 @@ impl ExecControl {
     /// Send a Unix signal (e.g., `libc::SIGTERM`, `libc::SIGINT`) to the
     /// running process inside the guest.
     pub async fn signal(&self, signal: i32) -> MicrosandboxResult<()> {
-        let client = self.client.get().ok_or_else(|| {
-            crate::MicrosandboxError::Runtime("exec session already ended".into())
-        })?;
+        if !self.try_signal(signal).await? {
+            return Err(crate::MicrosandboxError::Runtime(
+                "exec session already ended".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Best-effort signal delivery that returns `Ok(false)` when the exec
+    /// session has already ended and released its connection.
+    pub(crate) async fn try_signal(&self, signal: i32) -> MicrosandboxResult<bool> {
+        let Some(client) = self.client.get() else {
+            return Ok(false);
+        };
         let payload = ExecSignal { signal };
         client
             .send(self.id, MessageType::ExecSignal, &payload)
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Send SIGKILL to the running process.
@@ -657,14 +668,25 @@ impl ExecControl {
 
     /// Resize the PTY for this session.
     pub async fn resize(&self, rows: u16, cols: u16) -> MicrosandboxResult<()> {
-        let client = self.client.get().ok_or_else(|| {
-            crate::MicrosandboxError::Runtime("exec session already ended".into())
-        })?;
+        if !self.try_resize(rows, cols).await? {
+            return Err(crate::MicrosandboxError::Runtime(
+                "exec session already ended".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Best-effort PTY resize that returns `Ok(false)` when the exec session
+    /// has already ended and released its connection.
+    pub(crate) async fn try_resize(&self, rows: u16, cols: u16) -> MicrosandboxResult<bool> {
+        let Some(client) = self.client.get() else {
+            return Ok(false);
+        };
         let payload = ExecResize { rows, cols };
         client
             .send(self.id, MessageType::ExecResize, &payload)
             .await?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1086,6 +1108,7 @@ pub(crate) mod agent {
             .await
         };
         let mut monitor = Some(Box::pin(monitor));
+        let mut acknowledgement_completed = false;
         let mut reader_closed = false;
         let mut ended = None;
         loop {
@@ -1097,6 +1120,7 @@ pub(crate) mod agent {
                 },
 
                 result = &mut acknowledgement => {
+                    acknowledgement_completed = true;
                     if let Err(error) = result
                         && !tx.is_closed()
                     {
@@ -1216,32 +1240,28 @@ pub(crate) mod agent {
             }
         }
 
-        // Drop any pending deadline future before taking the shared connection slot so a
-        // mid-flight timeout signal cannot keep an extra strong reference alive.
+        // Drop any pending deadline future and stop helper tasks before taking the
+        // shared connection slot so no background task holds an extra strong reference.
         drop(monitor);
-
-        if let Some(event) = ended {
-            // Stop helper tasks and release the shared connection slot before notifying the
-            // caller, so a pooled connection returns immediately even when GC-managed
-            // bindings retain ExecHandle, ExecControl, or ExecSink after the command ends.
+        if !acknowledgement_completed {
             acknowledging.abort();
             let _ = acknowledgement.await;
-            if let Some(feeder) = feeder {
-                feeder.abort();
-                let _ = feeder.await;
-            }
+        }
+        if let Some(feeder) = feeder {
+            feeder.abort();
+            let _ = feeder.await;
+        }
+
+        if let Some(event) = ended {
+            // Release the shared connection slot before notifying the caller, so a pooled
+            // connection returns immediately even when GC-managed bindings retain
+            // ExecHandle, ExecControl, or ExecSink after the command ends.
             if let Some(connection) = client.take_and_finish() {
                 drop(connection);
             }
 
             let _ = tx.send(event);
         } else {
-            acknowledging.abort();
-            let _ = acknowledgement.await;
-            if let Some(feeder) = feeder {
-                feeder.abort();
-                let _ = feeder.await;
-            }
             drop(client.take());
         }
 
@@ -2124,10 +2144,53 @@ pub(crate) mod agent {
             );
             assert!(control.signal(9).await.is_err());
             assert!(control.resize(24, 80).await.is_err());
+            assert!(!control.try_signal(9).await.unwrap());
+            assert!(!control.try_resize(24, 80).await.unwrap());
             assert!(stdin.write(b"late").await.is_err());
             assert!(stdin.close().await.is_ok());
             drop((handle, control, stdin));
             expect_silence(&mut peer).await;
+        }
+
+        #[tokio::test]
+        async fn acknowledgement_failure_cleans_up_connection_and_closes_stdin() {
+            let (connection, peer, pool) = pooled_agent_connection().await;
+            let session = SessionConnection::from_arc(Arc::new(connection));
+            let window = super::super::io::InputWindow::new(TEST_INPUT_LIMIT, 16 * 1024);
+            let (_tx, rx) = mpsc::channel(1);
+            let (events_tx, events_rx) = mpsc::unbounded_channel();
+            let (mut events, acknowledgements) = EventReceiver::new(events_rx, true);
+
+            let pump = tokio::spawn(event_mapper_task(
+                rx,
+                events_tx.clone(),
+                None,
+                session.downgrade(),
+                1,
+                acknowledgements,
+                Some(window.clone()),
+                None,
+            ));
+
+            // Close the guest transport so sending ExecOutputAck fails in the acknowledgement task.
+            drop(peer);
+            events_tx
+                .send(ExecEvent::Stdout(Bytes::from_static(b"output")))
+                .unwrap();
+            assert!(matches!(events.recv().await, Some(ExecEvent::Stdout(_))));
+
+            tokio::time::timeout(Duration::from_secs(2), pump)
+                .await
+                .expect("event pump must exit cleanly after acknowledgement failure")
+                .expect("event pump must not panic during cleanup");
+
+            assert!(session.get().is_none(), "failed session must release slot");
+            assert_eq!(pool.count(), 0, "failed session must not return to pool");
+            assert!(
+                window.wait_started().await.is_err(),
+                "stdin window must close on acknowledgement failure"
+            );
+            drop(session);
         }
 
         #[tokio::test]
