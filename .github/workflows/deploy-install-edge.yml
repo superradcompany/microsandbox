@@ -1,0 +1,75 @@
+name: Deploy / Install Edge
+# Manual deployment for https://install.microsandbox.dev.
+on:
+  workflow_dispatch:
+    inputs:
+      attach_custom_domain:
+        description: "Attach install.microsandbox.dev custom domain route (remove legacy CF redirect rule first)"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: install-edge-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-22.04
+    environment: install-edge-production
+    defaults:
+      run:
+        working-directory: packaging/install-edge
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      INSTALL_KV_NAMESPACE_TITLE: msb-install-edge-cache
+      INSTALL_CUSTOM_DOMAIN: ${{ inputs.attach_custom_domain && 'install.microsandbox.dev' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: packaging/install-edge/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm test
+      - run: pnpm run build
+      - name: Resolve or create KV namespace ID by title
+        shell: bash
+        run: |
+          set -euo pipefail
+          kv_id="$(curl -fsS \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces?per_page=100" | node -e '
+            const payload = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (!payload.success || !Array.isArray(payload.result)) {
+              console.error("Cloudflare KV lookup failed:", JSON.stringify(payload.errors || payload));
+              process.exit(1);
+            }
+            const match = payload.result.find((ns) => ns.title === process.env.INSTALL_KV_NAMESPACE_TITLE);
+            if (match?.id) process.stdout.write(match.id);
+          ')"
+          if [[ -z "${kv_id}" ]]; then
+            echo "Creating KV namespace ${INSTALL_KV_NAMESPACE_TITLE}..."
+            kv_id="$(curl -fsS -X POST \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data "{\"title\":\"${INSTALL_KV_NAMESPACE_TITLE}\"}" \
+              "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces" | node -e '
+              const payload = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+              if (!payload.success || !payload.result?.id) {
+                console.error("Cloudflare KV creation failed:", JSON.stringify(payload.errors || payload));
+                process.exit(1);
+              }
+              process.stdout.write(payload.result.id);
+            ')"
+          fi
+          echo "INSTALL_KV_NAMESPACE_ID=${kv_id}" >> "$GITHUB_ENV"
+      - name: Prepare isolated deployment config
+        run: node scripts/deploy-config.mjs
+      - name: Deploy Worker
+        run: pnpm exec wrangler deploy --config wrangler.deploy.json
