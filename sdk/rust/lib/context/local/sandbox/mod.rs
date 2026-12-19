@@ -6,7 +6,7 @@
 //! methods; [`LocalContext::create_sandbox`] is its entry point.
 
 mod create;
-pub(crate) use create::RETAINED_SANDBOX_PREFIX;
+pub(crate) use create::{RETAINED_SANDBOX_PREFIX, sweep_restore_garbage};
 #[cfg(target_os = "linux")]
 mod process_exit;
 #[cfg(target_os = "macos")]

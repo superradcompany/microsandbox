@@ -142,6 +142,11 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// Background restore-closure garbage sweeps can run in a detached helper process.
+    /// Older runtimes omit this capability.
+    #[serde(default)]
+    pub restore_gc_sweeper: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.
@@ -595,20 +600,30 @@ mod tests {
     fn restore_guard_capabilities_default_off_and_are_always_advertised() {
         let legacy: LaunchCapabilities =
             serde_json::from_value(serde_json::json!({"protocols": [2, 1]})).unwrap();
-        assert!(!legacy.deferred_command_bindings && !legacy.restored_exec_limits);
+        assert!(
+            !legacy.deferred_command_bindings
+                && !legacy.restored_exec_limits
+                && !legacy.restore_gc_sweeper
+        );
 
         let current: LaunchCapabilities = serde_json::from_value(serde_json::json!({
             "protocols": [2, 1],
             "deferred_command_bindings": true,
             "restored_exec_limits": true,
+            "restore_gc_sweeper": true,
         }))
         .unwrap();
-        assert!(current.deferred_command_bindings && current.restored_exec_limits);
+        assert!(
+            current.deferred_command_bindings
+                && current.restored_exec_limits
+                && current.restore_gc_sweeper
+        );
 
         // Older SDKs read these keys from the raw JSON, so they are always written.
         let written = serde_json::to_value(&legacy).unwrap();
         assert_eq!(written["deferred_command_bindings"], false);
         assert_eq!(written["restored_exec_limits"], false);
+        assert_eq!(written["restore_gc_sweeper"], false);
     }
 
     #[test]

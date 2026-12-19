@@ -235,15 +235,19 @@ impl LocalContext {
         #[cfg(not(feature = "embed-binaries"))]
         crate::setup::resolve_runtime(self.config())?;
         launch_contract::validate_runtime_config(config, self.config()).await?;
+        let never_booted = matches!(preparation, StoragePreparation::New { .. });
         protected_state::prepare_launch(self, config, storage, preparation).await?;
         let runtime_storage = storage.clone();
         let scripts = config.spec.runtime.scripts.clone();
 
         tokio::task::spawn_blocking(move || {
             let runtime_dir = runtime_storage.join("runtime");
-            let guest_dir =
+            let guest_dir = if never_booted {
+                microsandbox_runtime::checkpoint::layout::new_guest_files(&runtime_dir)
+            } else {
                 microsandbox_runtime::checkpoint::layout::reset_guest_files(&runtime_dir)
-                    .map_err(MicrosandboxError::Runtime)?;
+            }
+            .map_err(MicrosandboxError::Runtime)?;
             let scripts_dir = guest_dir.join("scripts");
 
             std::fs::create_dir_all(runtime_storage.join("logs"))?;
@@ -1730,6 +1734,59 @@ fn detach_from_launcher_session() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Drain retired restore closures inside `<sandboxes_dir>/.msb-restore-gc`.
+#[doc(hidden)]
+pub fn sweep_restore_garbage(sandboxes_dir: &Path) {
+    crate::context::local::sweep_restore_garbage(sandboxes_dir);
+}
+
+pub(crate) fn spawn_detached_helper(command: &mut std::process::Command) -> std::io::Result<()> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        super::child_reaper::prepare()?;
+        // SAFETY: detach_from_launcher_session calls only async-signal-safe POSIX functions.
+        unsafe {
+            command.pre_exec(detach_from_launcher_session);
+        }
+        let child = command.spawn()?;
+        super::child_reaper::released(child, None);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let _spawn_guard = WINDOWS_SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _stdio_inherit_guard = StdioInheritGuard::new()?;
+        command.creation_flags(DETACHED_SPAWN_FLAGS | CREATE_BREAKAWAY_FROM_JOB);
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                command.creation_flags(DETACHED_SPAWN_FLAGS);
+                let _child = command.spawn()?;
+                Ok(())
+            }
+            Ok(_child) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _child = command.spawn()?;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]

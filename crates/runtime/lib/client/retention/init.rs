@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{RetainedConfiguration, RetentionOwner, invalid, read_private_json};
 
 #[cfg(any(feature = "runner", test))]
-use super::{RetentionJournal, RetentionTransition, write_private_json};
+use super::{EntrySync, RetentionJournal, RetentionTransition, write_private_json_inner};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -53,7 +53,12 @@ impl RetentionJournal {
         };
         // Publish first: a crash between these writes leaves the main journal pending, so
         // neither live nor stopped selection can turn this sidecar into confirmed evidence.
-        write_private_json(&self.directory, RECORD, &init)?;
+        write_private_json_inner(
+            &self.directory,
+            RECORD,
+            &init,
+            EntrySync::WithNextPublication,
+        )?;
         self.confirm(source)
     }
 }

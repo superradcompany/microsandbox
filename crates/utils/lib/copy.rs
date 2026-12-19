@@ -180,6 +180,25 @@ fn sparse_copy_impl(src: &Path, dst: &Path, sync_destination: bool) -> io::Resul
 /// flushed before success. Linux and Windows try handle-based CoW cloning first; other Unix
 /// systems use allocated-extent copying (callers may perform a handle-based clone beforehand).
 pub fn copy_file_handles(src: &File, dst: &File) -> io::Result<(u64, FastCopyStrategy)> {
+    copy_file_handles_inner(src, dst, true)
+}
+
+/// Like [`copy_file_handles`], but skips the per-file durability flush.
+///
+/// Intended only for transient construction-only staging (such as a disposable
+/// restore closure that is deleted once the VM activates).
+pub fn copy_file_handles_without_sync(
+    src: &File,
+    dst: &File,
+) -> io::Result<(u64, FastCopyStrategy)> {
+    copy_file_handles_inner(src, dst, false)
+}
+
+fn copy_file_handles_inner(
+    src: &File,
+    dst: &File,
+    sync: bool,
+) -> io::Result<(u64, FastCopyStrategy)> {
     let source = src.metadata()?;
     let target = dst.metadata()?;
     if !source.is_file() || !target.is_file() || target.len() != 0 {
@@ -207,7 +226,9 @@ pub fn copy_file_handles(src: &File, dst: &File) -> io::Result<(u64, FastCopyStr
             )
         } == 0
         {
-            dst.sync_all()?;
+            if sync {
+                dst.sync_all()?;
+            }
             return Ok((source.len(), FastCopyStrategy::Reflink));
         }
         let error = io::Error::last_os_error();
@@ -222,7 +243,9 @@ pub fn copy_file_handles(src: &File, dst: &File) -> io::Result<(u64, FastCopyStr
         let mut target_file = dst.try_clone()?;
         match reflink_windows_files(&mut source_file, &mut target_file) {
             Ok(()) => {
-                dst.sync_all()?;
+                if sync {
+                    dst.sync_all()?;
+                }
                 return Ok((source.len(), FastCopyStrategy::Reflink));
             }
             Err(error) if is_reflink_unsupported(&error) => {}
@@ -233,15 +256,18 @@ pub fn copy_file_handles(src: &File, dst: &File) -> io::Result<(u64, FastCopyStr
         mark_sparse(dst)?;
         source_file.seek(SeekFrom::Start(0))?;
         copy_windows_sparse_data(&mut source_file, &mut target_file, 1024 * 1024)?;
-        dst.sync_all()?;
+        if sync {
+            dst.sync_all()?;
+        }
         Ok((source.len(), FastCopyStrategy::SparseCopy))
     }
     #[cfg(unix)]
     {
-        sparse_copy_files(src, dst, true).map(|bytes| (bytes, FastCopyStrategy::SparseCopy))
+        sparse_copy_files(src, dst, sync).map(|bytes| (bytes, FastCopyStrategy::SparseCopy))
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = sync;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "handle-based sparse capture is unavailable",
