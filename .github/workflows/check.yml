@@ -820,7 +820,8 @@ jobs:
             checkpoint::migration::namespace::tests `
             checkpoint::tls_identity::tests `
             checkpoint::tls_receipt::tests `
-            checkpoint::launch_staging::tests
+            checkpoint::launch_staging::tests `
+            checkpoint::memory_cache::tests::windows_
 
       - name: Test SDK patches, paths, metrics, volumes, lifecycle, and storage recovery
         shell: pwsh
