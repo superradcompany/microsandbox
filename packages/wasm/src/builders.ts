@@ -3,7 +3,16 @@
 // Swift, Kotlin, and Dart share one exact config contract.
 // Strictly zero `node:*` imports.
 
-import type { ExecRlimit } from "./types.js";
+import type { BlockDevice, DiskSpec, NetBackend, NetSpec } from "unkernel";
+
+import { MemoryShare, OpfsShare, SingleFileShare, type MemoryTreeEntry } from "./p9-server.js";
+import type {
+  ExecRlimit,
+  ImageCacheMode,
+  ImageCacheStore,
+  SandboxMount,
+  ShareBackend,
+} from "./types.js";
 
 // ---------------------------------------------------------------------------
 // Image & RootDisk builders
@@ -84,16 +93,64 @@ export interface BuiltImageConfig {
   readonly rootDisk?: BuiltRootDiskConfig;
 }
 
+export interface RuntimeImageOptions {
+  readonly baseUrl?: string | URL;
+  readonly cache?: ImageCacheMode;
+  readonly cacheStore?: ImageCacheStore;
+  readonly sha256?: string;
+  readonly rootDisk?: BlockDevice | DiskSpec;
+  readonly upperDisk?: BlockDevice | DiskSpec;
+}
+
 export class ImageBuilder {
   private _kind: "oci" | "disk" | "bind" = "oci";
   private _reference?: string;
   private _path?: string;
   private _fstype?: string;
   private _rootDisk?: BuiltRootDiskConfig;
+  private _baseUrl?: string | URL;
+  private _cache?: ImageCacheMode;
+  private _cacheStore?: ImageCacheStore;
+  private _sha256?: string;
+  private _rootBlockDevice?: BlockDevice | DiskSpec;
+  private _upperBlockDevice?: BlockDevice | DiskSpec;
 
   oci(reference: string): this {
     this._kind = "oci";
     this._reference = reference;
+    return this;
+  }
+
+  url(url: string | URL): this {
+    this._kind = "oci";
+    this._reference = typeof url === "string" ? url : url.href;
+    return this;
+  }
+
+  baseUrl(url: string | URL): this {
+    this._baseUrl = url;
+    return this;
+  }
+
+  cache(mode: ImageCacheMode, store?: ImageCacheStore): this {
+    this._cache = mode;
+    if (store) this._cacheStore = store;
+    return this;
+  }
+
+  sha256(hex: string): this {
+    this._sha256 = hex;
+    return this;
+  }
+
+  blockDevice(disk: BlockDevice | DiskSpec): this {
+    this._kind = "disk";
+    this._rootBlockDevice = disk;
+    return this;
+  }
+
+  upperBlockDevice(disk: BlockDevice | DiskSpec): this {
+    this._upperBlockDevice = disk;
     return this;
   }
 
@@ -125,6 +182,18 @@ export class ImageBuilder {
   fstype(fstype: string): this {
     this._fstype = fstype;
     return this;
+  }
+
+  /** @internal */
+  getRuntimeOptions(): RuntimeImageOptions {
+    return {
+      ...(this._baseUrl !== undefined ? { baseUrl: this._baseUrl } : {}),
+      ...(this._cache !== undefined ? { cache: this._cache } : {}),
+      ...(this._cacheStore !== undefined ? { cacheStore: this._cacheStore } : {}),
+      ...(this._sha256 !== undefined ? { sha256: this._sha256 } : {}),
+      ...(this._rootBlockDevice !== undefined ? { rootDisk: this._rootBlockDevice } : {}),
+      ...(this._upperBlockDevice !== undefined ? { upperDisk: this._upperBlockDevice } : {}),
+    };
   }
 
   build(): BuiltImageConfig {
@@ -230,8 +299,51 @@ export class MountBuilder {
   private _overrideUid?: number;
   private _overrideGid?: number;
   private _captured = false;
+  private _shareBackend?: ShareBackend;
+  private _singleFile?: { filename: string };
 
   constructor(private readonly guestPath: string) {}
+
+  memory(initial?: Record<string, MemoryTreeEntry>): this {
+    this._shareBackend = new MemoryShare(initial);
+    this._singleFile = undefined;
+    return this;
+  }
+
+  opfs(directory: FileSystemDirectoryHandle): this {
+    this._shareBackend = new OpfsShare(directory);
+    this._singleFile = undefined;
+    return this;
+  }
+
+  file(content: string | Uint8Array, filename?: string): this {
+    const resolvedName = filename ?? (this.guestPath.split("/").filter(Boolean).pop() || "file");
+    const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+    this._shareBackend = new SingleFileShare(resolvedName, bytes);
+    this._singleFile = { filename: resolvedName };
+    return this;
+  }
+
+  share(backend: ShareBackend, options?: { singleFile?: { filename: string } }): this {
+    this._shareBackend = backend;
+    this._singleFile = options?.singleFile;
+    return this;
+  }
+
+  /** @internal */
+  getRuntimeMount(tag: string): SandboxMount | undefined {
+    if (!this._shareBackend) return undefined;
+    return {
+      tag,
+      guestPath: this.guestPath,
+      share: this._shareBackend,
+      ...(this._singleFile ? { singleFile: this._singleFile } : {}),
+      ...(this._readonly ? { readonly: true } : {}),
+      ...(this._noexec ? { noexec: true } : {}),
+      ...(this._nosuid ? { nosuid: true } : {}),
+      ...(this._nodev ? { nodev: true } : {}),
+    };
+  }
 
   captured(): this {
     this._captured = true;
@@ -1189,8 +1301,14 @@ export interface NetworkConfig {
   readonly proxy?: OutboundProxy;
 }
 
+export interface WispOptions {
+  /** Extra headers forwarded on the Wisp WebSocket upgrade (Node/custom transports). */
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
 export class NetworkBuilder {
   private _enabled = true;
+  private _transport?: NetBackend | NetSpec;
   private readonly _ports: PortPublish[] = [];
   private _policy?: BuiltNetworkPolicy;
   private _dns?: DnsConfig;
@@ -1212,6 +1330,40 @@ export class NetworkBuilder {
   private _proxy?: OutboundProxy;
 
   enabled(enabled: boolean): this { this._enabled = enabled; return this; }
+
+  /** Route guest TCP/UDP traffic through one or more Wisp WebSocket relay URLs. */
+  wisp(servers: string | readonly string[], options?: WispOptions): this {
+    const list = typeof servers === "string" ? [servers] : [...servers];
+    this._transport = {
+      kind: "net",
+      backend: {
+        kind: "wisp",
+        servers: list,
+        ...(options?.headers ? { headers: { ...options.headers } } : {}),
+      },
+    };
+    this._enabled = true;
+    return this;
+  }
+
+  /** Use direct host TCP/UDP sockets (Node and native hosts). */
+  direct(): this {
+    this._transport = { kind: "net", backend: { kind: "direct" } };
+    this._enabled = true;
+    return this;
+  }
+
+  /** Supply a custom low-level network backend or transport spec. */
+  backend(net: NetBackend | NetSpec): this {
+    this._transport = net;
+    this._enabled = true;
+    return this;
+  }
+
+  /** @internal */
+  getTransport(): NetBackend | NetSpec | undefined {
+    return this._transport;
+  }
   port(host: number, guest: number): this {
     this._ports.push({ protocol: "tcp", host, guest });
     return this;

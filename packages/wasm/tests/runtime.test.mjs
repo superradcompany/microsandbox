@@ -397,7 +397,7 @@ describe("@microsandbox/wasm", () => {
       const tablet = Promise.withResolvers();
       const sb = await Sandbox.builder(worker ? "display-worker" : "display-inline")
         .agentd(await readFile(agentdPath))
-        .rootBlockDevice({ kind: "file", path, readOnly: true })
+        .imageWith((img) => img.blockDevice({ kind: "file", path, readOnly: true }))
         .worker(worker)
         .display({ width: 800, height: 600 })
         .onDisplay(mode => modes.push(mode))
@@ -470,19 +470,11 @@ timeout 10 dd if=/dev/input/event0 bs=24 count=2 2>/dev/null`);
     const makeBuilder = () =>
       Sandbox.builder("msb-mobile-wasm")
         .agentd(agentdBytes)
-        .rootBlockDevice(rootDisk)
+        .imageWith((img) => img.blockDevice(rootDisk))
         .memory(MiB(256))
         .runtimeShare(runtimeShare)
-        .mounts([
-          { tag: "work", guestPath: "/workspace", share: workShare },
-          {
-            tag: "cfg0",
-            guestPath: "/etc/app.toml",
-            share: cfgShare,
-            singleFile: { filename: "app.toml" },
-            readonly: true,
-          },
-        ]);
+        .volume("/workspace", (v) => v.share(workShare))
+        .volume("/etc/app.toml", (v) => v.share(cfgShare, { singleFile: { filename: "app.toml" } }).readonly());
 
     const sandbox = await makeBuilder().create();
 

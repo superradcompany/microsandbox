@@ -62,6 +62,7 @@ export {
   type RegistryAuth,
   type RootDiskKind,
   type RuleDirection,
+  type RuntimeImageOptions,
   type SandboxConfig,
   type SandboxRuntimeName,
   type SecretEntry,
@@ -70,6 +71,7 @@ export {
   type TlsConfig,
   type ViolationAction,
   type VolumeMount,
+  type WispOptions,
 } from "./builders.js";
 export {
   ExecHandle,

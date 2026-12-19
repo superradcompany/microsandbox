@@ -49,11 +49,11 @@ describe("exhaustive public API coverage (security, NetworkPolicy, 9P readonly, 
 
     const sb = await Sandbox.builder("exh-restricted")
       .agentd(agentdBytes)
-      .rootBlockDevice(rootDisk)
+      .imageWith((img) => img.blockDevice(rootDisk))
       .memory(MiB(192))
       .security("restricted")
       .disableNetwork()
-      .mounts([{ tag: "ro0", guestPath: "/ro", share: roShare, readonly: true }])
+      .volume("/ro", (m) => m.share(roShare).readonly())
       .volume("/v", (m) => m.named("exh-vol"))
       .replace()
       .create();
@@ -164,14 +164,15 @@ describe("exhaustive public API coverage (security, NetworkPolicy, 9P readonly, 
       () =>
         Sandbox.builder("exh-netspec-conflict")
           .agentd(agentdBytes)
-          .rootBlockDevice(rootDisk)
-          .net({ kind: "net", backend: { kind: "direct" } })
+          .imageWith((img) => img.blockDevice(rootDisk))
           .network((n) =>
-            n.policy(
-              NetworkPolicy.builder()
-                .defaultDeny()
-                .egress((r) => r.tcp().port(443).allowDomain("example.com")),
-            ),
+            n
+              .direct()
+              .policy(
+                NetworkPolicy.builder()
+                  .defaultDeny()
+                  .egress((r) => r.tcp().port(443).allowDomain("example.com")),
+              ),
           )
           .create(),
       UnsupportedError,
@@ -197,16 +198,17 @@ describe("exhaustive public API coverage (security, NetworkPolicy, 9P readonly, 
 
     const sb = await Sandbox.builder("exh-policy-cidr")
       .agentd(agentdBytes)
-      .rootBlockDevice(rootDisk)
+      .imageWith((img) => img.blockDevice(rootDisk))
       .memory(MiB(160))
-      .net(fakeInnerNet)
       .network((n) =>
-        n.policy(
-          NetworkPolicy.builder()
-            .defaultAllow()
-            .egress((r) => r.tcp().deny((d) => d.cidr("10.20.0.0/16")))
-            .egress((r) => r.udp().port(9999).deny((d) => d.any())),
-        ),
+        n
+          .backend(fakeInnerNet)
+          .policy(
+            NetworkPolicy.builder()
+              .defaultAllow()
+              .egress((r) => r.tcp().deny((d) => d.cidr("10.20.0.0/16")))
+              .egress((r) => r.udp().port(9999).deny((d) => d.any())),
+          ),
       )
       .replace()
       .create();

@@ -25,7 +25,7 @@ import {
 
 import { startKernelMachine, type Vm } from "@superradcompany/wakrun";
 import { isAsyncifyJspiActive } from "./asyncify-jspi.js";
-import { Microsandbox } from "./config.js";
+import { Microsandbox, type MicrosandboxConfig } from "./config.js";
 import { SandboxDisplay, type DisplaySize, type DisplayMode, type InputState } from "./display.js";
 import {
   ImageBuilder,
@@ -445,7 +445,7 @@ export class SandboxBuilder {
   private _imageConfig?: BuiltImageConfig;
   private _rootDiskConfig?: BuiltRootDiskConfig;
   private _initConfig?: BuiltInitConfig;
-  private _networkBuilder = new NetworkBuilder();
+  private readonly _networkSteps: Array<(b: NetworkBuilder) => NetworkBuilder> = [];
   private _registryConfig?: BuiltRegistryConfig;
   private _runtime: SandboxRuntimeName = "wasm";
   private _security: SecurityProfile = "default";
@@ -473,8 +473,16 @@ export class SandboxBuilder {
   }
 
   imageWith(configure: (b: ImageBuilder) => ImageBuilder): this {
-    this._imageConfig = configure(new ImageBuilder()).build();
+    const builder = configure(new ImageBuilder());
+    this._imageConfig = builder.build();
+    const runtimeOpts = builder.getRuntimeOptions();
     if (this._imageConfig.reference) this.opts.image = this._imageConfig.reference;
+    if (runtimeOpts.baseUrl !== undefined) this.opts.imageBaseUrl = runtimeOpts.baseUrl;
+    if (runtimeOpts.cache !== undefined) this.opts.imageCache = runtimeOpts.cache;
+    if (runtimeOpts.cacheStore !== undefined) this.opts.imageCacheStore = runtimeOpts.cacheStore;
+    if (runtimeOpts.sha256 !== undefined) this.opts.imageSha256 = runtimeOpts.sha256;
+    if (runtimeOpts.rootDisk !== undefined) this.opts.rootDisk = runtimeOpts.rootDisk;
+    if (runtimeOpts.upperDisk !== undefined) this.opts.upperDisk = runtimeOpts.upperDisk;
     if (this._imageConfig.rootDisk) {
       this._rootDiskConfig = this._imageConfig.rootDisk;
       if (this._imageConfig.rootDisk.sizeMib !== undefined) {
@@ -566,50 +574,62 @@ export class SandboxBuilder {
   }
 
   volume(guest: string, configure: (b: MountBuilder) => MountBuilder): this {
-    this.volumeList.push(configure(new MountBuilder(guest)).build());
+    const builder = configure(new MountBuilder(guest));
+    const runtimeMount = builder.getRuntimeMount(`sh${this.mountList.length}`);
+    if (runtimeMount) {
+      this.mountList.push(runtimeMount);
+    } else {
+      this.volumeList.push(builder.build());
+    }
     return this;
   }
 
   disableNetwork(): this {
-    this._networkBuilder.enabled(false);
+    this._networkSteps.push((b) => b.enabled(false));
     return this;
   }
 
   interceptTls(): this {
-    this._networkBuilder.tls((t) => t);
+    this._networkSteps.push((b) => b.tls((t) => t));
     return this;
   }
 
   network(configure: (b: NetworkBuilder) => NetworkBuilder): this {
-    this._networkBuilder = configure(this._networkBuilder);
+    this._networkSteps.push(configure);
     return this;
   }
 
   proxy(
     configure: (b: OutboundProxyBuilder) => HttpConnectProxyBuilder | Socks4ProxyBuilder | Socks5ProxyBuilder,
   ): this {
-    this._networkBuilder.proxy(configure);
+    this._networkSteps.push((b) => b.proxy(configure));
     return this;
   }
 
-  port(host: number, guest: number): this { this._networkBuilder.port(host, guest); return this; }
-  portBind(bind: string, host: number, guest: number): this {
-    this._networkBuilder.portBind(bind, host, guest);
+  port(host: number, guest: number): this {
+    this._networkSteps.push((b) => b.port(host, guest));
     return this;
   }
-  portUdp(host: number, guest: number): this { this._networkBuilder.portUdp(host, guest); return this; }
+  portBind(bind: string, host: number, guest: number): this {
+    this._networkSteps.push((b) => b.portBind(bind, host, guest));
+    return this;
+  }
+  portUdp(host: number, guest: number): this {
+    this._networkSteps.push((b) => b.portUdp(host, guest));
+    return this;
+  }
   portUdpBind(bind: string, host: number, guest: number): this {
-    this._networkBuilder.portUdpBind(bind, host, guest);
+    this._networkSteps.push((b) => b.portUdpBind(bind, host, guest));
     return this;
   }
 
   secret(configure: (b: SecretBuilder) => SecretBuilder): this {
-    this._networkBuilder.secret(configure);
+    this._networkSteps.push((b) => b.secret(configure));
     return this;
   }
 
   secretEnv(envVar: string, value: string, allowedHost: string): this {
-    this._networkBuilder.secretEnvSimple(envVar, value, allowedHost);
+    this._networkSteps.push((b) => b.secretEnvSimple(envVar, value, allowedHost));
     return this;
   }
 
@@ -636,9 +656,6 @@ export class SandboxBuilder {
 
   // -- Additive wasm / browser / mobile setters ---------------------------
 
-  rootBlockDevice(disk: BlockDevice | DiskSpec): this { this.opts.rootDisk = disk; return this; }
-  upperBlockDevice(disk: BlockDevice | DiskSpec): this { this.opts.upperDisk = disk; return this; }
-  upperTmpfsSize(mib: number): this { this.opts.upperTmpfsSizeMiB = mib; return this; }
   agentd(source: AgentdSource): this { this.opts.agentd = source; return this; }
   kernel(kernel: CreateKernelOptions["kernel"]): this { this.opts.kernel = kernel; return this; }
 
@@ -669,23 +686,13 @@ export class SandboxBuilder {
 
   memory64(enabled: boolean): this { this.opts.memory64 = enabled; return this; }
   disableAslr(enabled: boolean): this { this.opts.disableAslr = enabled; return this; }
-  imageBaseUrl(url: string | URL): this { this.opts.imageBaseUrl = url; return this; }
-  imageCache(mode: ImageCacheMode, store?: ImageCacheStore): this {
-    this.opts.imageCache = mode;
-    if (store) this.opts.imageCacheStore = store;
-    return this;
-  }
-  imageSha256(hex: string): this { this.opts.imageSha256 = hex; return this; }
   worker(enabled: boolean, opts?: { shared?: boolean; compileInWorker?: boolean }): this {
     this.opts.worker = enabled;
     if (opts?.shared !== undefined) this.opts.shared = opts.shared;
     if (opts?.compileInWorker !== undefined) this.opts.compileInWorker = opts.compileInWorker;
     return this;
   }
-  mount(mount: SandboxMount): this { this.mountList.push(mount); return this; }
-  mounts(mounts: readonly SandboxMount[]): this { this.mountList.push(...mounts); return this; }
   runtimeShare(share: ShareBackend): this { this.opts.runtimeShare = share; return this; }
-  net(net: NetBackend | NetSpec): this { this.opts.net = net; return this; }
   hostShareResolver(resolver: (hostPath: string, readonly: boolean) => ShareBackend): this {
     this.opts.hostShareResolver = resolver;
     return this;
@@ -705,6 +712,17 @@ export class SandboxBuilder {
   }
   restore(snapshot: KernelSnapshot): this { this.opts.restore = snapshot; return this; }
 
+  private resolveNetworkBuilder(globalCfg: Readonly<MicrosandboxConfig>): NetworkBuilder {
+    let builder = new NetworkBuilder();
+    if (globalCfg.network) {
+      builder = globalCfg.network(builder);
+    }
+    for (const step of this._networkSteps) {
+      builder = step(builder);
+    }
+    return builder;
+  }
+
   /**
    * Build the immutable, wire-serializable `SandboxConfig` without starting the VM.
    *
@@ -720,9 +738,9 @@ export class SandboxBuilder {
   }
 
   /** @internal */
-  buildSync(): SandboxConfig {
+  buildSync(globalCfg: Readonly<MicrosandboxConfig> = Microsandbox.config()): SandboxConfig {
     const name = this.opts.name ?? "sandbox";
-    const netCfg: NetworkConfig = this._networkBuilder.build();
+    const netCfg: NetworkConfig = this.resolveNetworkBuilder(globalCfg).build();
     const envObj: Record<string, string> = {};
     for (const [k, v] of this.envMap) envObj[k] = v;
     for (const sec of netCfg.secrets) {
@@ -783,7 +801,9 @@ export class SandboxBuilder {
 
   private finalizeOptions(): { options: SandboxOptions; config: SandboxConfig } {
     const globalCfg = Microsandbox.config();
-    const config = this.buildSync();
+    const netBuilder = this.resolveNetworkBuilder(globalCfg);
+    const config = this.buildSync(globalCfg);
+    const transport = netBuilder.getTransport();
     const options: SandboxOptions = {
       ...this.opts,
       name: config.name,
@@ -799,7 +819,7 @@ export class SandboxBuilder {
       env: { ...config.env },
       mounts: this.mountList.length > 0 ? [...this.mountList] : this.opts.mounts,
       snapshotStore: this.opts.snapshotStore ?? globalCfg.snapshotStore,
-      net: this.opts.net ?? (config.network.enabled ? globalCfg.net : undefined),
+      net: this.opts.net ?? (config.network.enabled ? transport : undefined),
       imageBaseUrl: this.opts.imageBaseUrl ?? globalCfg.imageBaseUrl,
       imageCache: this.opts.imageCache ?? globalCfg.imageCache,
       agentd: this.opts.agentd ?? globalCfg.agentd,
@@ -1161,11 +1181,17 @@ export class Sandbox implements AsyncDisposable {
     explicitConfig?: SandboxConfig,
   ): Promise<Sandbox> {
     const globalCfg = Microsandbox.config();
-    const networkEnabled = explicitConfig?.network.enabled ?? rawOptions.config?.network.enabled ?? true;
+    const globalNetBuilder = globalCfg.network ? globalCfg.network(new NetworkBuilder()) : undefined;
+    const globalNetCfg = globalNetBuilder?.build();
+    const networkEnabled =
+      explicitConfig?.network.enabled ??
+      rawOptions.config?.network.enabled ??
+      globalNetCfg?.enabled ??
+      true;
     const options: SandboxOptions = {
       ...rawOptions,
       snapshotStore: rawOptions.snapshotStore ?? globalCfg.snapshotStore,
-      net: rawOptions.net ?? (networkEnabled ? globalCfg.net : undefined),
+      net: rawOptions.net ?? (networkEnabled ? globalNetBuilder?.getTransport() : undefined),
       imageBaseUrl: rawOptions.imageBaseUrl ?? globalCfg.imageBaseUrl,
       imageCache: rawOptions.imageCache ?? globalCfg.imageCache,
       agentd: rawOptions.agentd ?? globalCfg.agentd,
@@ -1177,7 +1203,7 @@ export class Sandbox implements AsyncDisposable {
     };
     if (!options.rootDisk && !options.image) {
       throw new InvalidConfigError(
-        'Sandbox requires either `.image("alpine")` or `.rootBlockDevice(...)`',
+        'Sandbox requires either `.image("alpine")` or `.imageWith((img) => img.blockDevice(...))`',
       );
     }
 
@@ -1204,7 +1230,7 @@ export class Sandbox implements AsyncDisposable {
         scripts: {},
         patches: [],
         volumes: [],
-        network: new NetworkBuilder().build(),
+        network: globalNetCfg ?? new NetworkBuilder().build(),
         security: "default",
         quietLogs: false,
         ephemeral: false,
@@ -1292,7 +1318,7 @@ export class Sandbox implements AsyncDisposable {
         if (!vol.host) throw new InvalidConfigError(`bind mount at ${vol.guest} requires a host path`);
         if (!options.hostShareResolver) {
           throw new UnsupportedError(
-            `bind mount "${vol.host}" -> "${vol.guest}" requires a hostShareResolver (provided automatically on native mobile/Node bridges, or use .mount() with MemoryShare/OpfsShare)`,
+            `bind mount "${vol.host}" -> "${vol.guest}" requires a hostShareResolver (provided automatically on native mobile/Node bridges, or use .volume("${vol.guest}", (v) => v.memory()) / v.opfs(...))`,
           );
         }
         share = options.hostShareResolver(vol.host, vol.readonly);
@@ -1316,7 +1342,7 @@ export class Sandbox implements AsyncDisposable {
     // On mobile / native hosts, `options.netFactory` opens a Rust `SmoltcpNetwork`
     // L2 `NetDevice` that enforces policy, DNS, TLS MITM, proxies, and secrets directly.
     // On Node (non-browser), enable direct host TCP/UDP networking by default
-    // whenever `config.network.enabled` is true and no explicit `.net(...)` was provided.
+    // whenever `config.network.enabled` is true and no explicit network transport was provided.
     const factoryNet =
       config.network.enabled && options.netFactory ? await options.netFactory() : undefined;
     const networkBootstrap = factoryNet?.networkBootstrap ?? options.networkBootstrap;
@@ -1394,11 +1420,11 @@ export class Sandbox implements AsyncDisposable {
       const reasons: string[] = [];
       if (!disksAreSpecs) {
         reasons.push(
-          'disks must be worker-compatible DiskSpecs (e.g. `.image("alpine")` with `imageCache("range")`, `{ kind: "http", url }`, or `{ kind: "file", path }`)',
+          'disks must be worker-compatible DiskSpecs (e.g. `.image("alpine")` with `cache("range")`, `{ kind: "http", url }`, or `{ kind: "file", path }`)',
         );
       }
       if (!netIsSpec) {
-        reasons.push('`net` must be a NetSpec (e.g. `{ kind: "net", backend: { kind: "wisp", servers } }`) or omitted');
+        reasons.push('network transport must be a worker-compatible spec (e.g. `.network((n) => n.wisp("wss://..."))`) or omitted');
       }
       throw new InvalidConfigError(
         `worker: true cannot be used with inline JS callbacks: ${reasons.join("; ")} (set \`.worker(false)\` to run inline)`,

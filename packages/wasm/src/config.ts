@@ -3,8 +3,7 @@
 // Applies across `Sandbox`, `Volume`, and `Snapshot`. Any option set directly
 // on a `SandboxBuilder` or method call overrides the global default.
 
-import type { NetBackend, NetSpec } from "unkernel";
-
+import type { NetworkBuilder } from "./builders.js";
 import { detectBrowserCapabilities } from "./images.js";
 import type {
   AgentdSource,
@@ -24,8 +23,8 @@ import type {
 export interface MicrosandboxConfig {
   /** Default persistence backend for `snapshot()`, `fork()`, `suspend()`, and `resume()`. */
   snapshotStore?: SnapshotStore;
-  /** Default guest network transport (for example `{ wisp: "wss://wisp.example.com/" }`). */
-  net?: NetBackend | NetSpec;
+  /** Default network configuration applied before per-sandbox `.network()` calls (for example `(n) => n.wisp("wss://wisp.example.com/")`). */
+  network?: (b: NetworkBuilder) => NetworkBuilder;
   /** Default base URL used to resolve preset image names like `"alpine"`. */
   imageBaseUrl?: string;
   /** Default browser image caching strategy (`"opfs"`, `"none"`, or a custom store). */

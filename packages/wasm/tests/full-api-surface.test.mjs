@@ -63,7 +63,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       assert.equal((await Volume.get("full-api-vol")).name, "full-api-vol");
 
       sb = await Sandbox.builder("full-api-sbx")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .cpus(1)
         .maxCpus(2)
         .memory(MiB(128))
@@ -95,13 +95,8 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
         .volume("/mnt/tmpd", (m) => m.tmpfs())
         .volume("/mnt/hostbind", (m) => m.bind(tmpHost))
         .hostShareResolver((hostPath, readonly) => new NodeFsShare(hostPath, { readonly }))
-        .mount({ tag: "mem", guestPath: "/mnt/mem", share: memShare })
-        .mount({
-          tag: "sf",
-          guestPath: "/etc/hello.conf",
-          share: singleShare,
-          singleFile: { filename: "hello.conf" },
-        })
+        .volume("/mnt/mem", (m) => m.share(memShare))
+        .volume("/etc/hello.conf", (m) => m.share(singleShare, { singleFile: { filename: "hello.conf" } }))
         .disableNetwork()
         .replace()
         .create();
@@ -110,10 +105,10 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       assert.equal((await Sandbox.get("full-api-sbx")).id, sb.id);
       assert.equal((await Sandbox.getRunning("full-api-sbx")).id, sb.id);
       assert.ok((await Sandbox.list()).items.some((i) => i.name === "full-api-sbx"));
-      const same = await Sandbox.builder("full-api-sbx").rootBlockDevice(disk).connectOrCreate();
+      const same = await Sandbox.builder("full-api-sbx").imageWith((img) => img.blockDevice(disk)).connectOrCreate();
       assert.equal(same.id, sb.id);
       await assert.rejects(
-        () => Sandbox.builder("full-api-sbx").rootBlockDevice(disk).disableNetwork().create(),
+        () => Sandbox.builder("full-api-sbx").imageWith((img) => img.blockDevice(disk)).disableNetwork().create(),
         SandboxAlreadyExistsError,
       );
       await assert.rejects(() => Sandbox.get("does-not-exist"), SandboxNotFoundError);
@@ -319,7 +314,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
     let resumed = null;
     try {
       parent = await Sandbox.builder("snap-parent")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .memory(MiB(128))
         .script("ping-script", "#!/bin/sh\necho PING_SCRIPT_OK\n")
         .snapshotStore(store)
@@ -371,7 +366,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       parent = null;
 
       resumed = await Sandbox.builder("snap-parent")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .memory(MiB(128))
         .script("ping-script", "#!/bin/sh\necho PING_SCRIPT_OK\n")
         .disableNetwork()
@@ -386,7 +381,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       resumed = null;
 
       resumed = await Sandbox.builder("snap-parent")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .memory(MiB(128))
         .disableNetwork()
         .snapshotStore(store)
@@ -397,7 +392,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
 
       // 6) Zero-config default store (no .snapshotStore() passed at all).
       let defaultSb = await Sandbox.builder("snap-default")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .memory(MiB(128))
         .disableNetwork()
         .create();
@@ -406,7 +401,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       defaultSb = null;
 
       resumed = await Sandbox.builder("snap-default")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .memory(MiB(128))
         .disableNetwork()
         .resume();
@@ -430,7 +425,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
     try {
       // 1) Default networking (NO .net() call!) -> eth0 UP, resolv.conf present, live apk update works!
       defaultNetSb = await Sandbox.builder("net-default")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .memory(MiB(128))
         .replace()
         .create();
@@ -443,7 +438,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
 
       // 2) disableNetwork() -> no eth0 / no /etc/resolv.conf
       disabledNetSb = await Sandbox.builder("net-disabled")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .memory(MiB(128))
         .disableNetwork()
         .replace()
@@ -461,7 +456,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
         .egress((r) => r.allowDomain("dl-cdn.alpinelinux.org"))
         .build();
       policySb = await Sandbox.builder("net-policy")
-        .rootBlockDevice(disk)
+        .imageWith((img) => img.blockDevice(disk))
         .memory(MiB(128))
         .network((n) =>
           n

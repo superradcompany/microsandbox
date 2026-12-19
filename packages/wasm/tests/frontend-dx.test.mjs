@@ -139,7 +139,7 @@ describe("@microsandbox/wasm frontend DX", () => {
       () =>
         Sandbox.builder("inline-err")
           .agentd(elf)
-          .rootBlockDevice(memoryRoDisk(new Uint8Array(4096)))
+          .imageWith((img) => img.blockDevice(memoryRoDisk(new Uint8Array(4096))))
           .worker(true)
           .create(),
       /worker: true cannot be used with inline JS callbacks/,
@@ -177,7 +177,7 @@ describe("@microsandbox/wasm frontend DX", () => {
         () =>
           Sandbox.builder("browser-inline-fallback")
             .agentd(elf)
-            .rootBlockDevice(memoryRoDisk(new Uint8Array(4096)))
+            .imageWith((img) => img.blockDevice(memoryRoDisk(new Uint8Array(4096))))
             .createKernelImpl(async (opts) => {
               capturedOpts = opts;
               throw new Error("stop-after-capture");
@@ -304,11 +304,11 @@ describe("@microsandbox/wasm frontend DX", () => {
 
     const workShare = new MemoryShare({ "greeting.txt": "hello-worker-pty\n" });
     const sandbox = await Sandbox.builder("msb-worker-xterm")
-      .rootBlockDevice({ kind: "file", path: distroPath, readOnly: true })
+      .imageWith((img) => img.blockDevice({ kind: "file", path: distroPath, readOnly: true }))
       .worker(true)
       .memory(MiB(256))
       .env("GREET", "from-builder")
-      .mount({ tag: "work", guestPath: "/workspace", share: workShare })
+      .volume("/workspace", (v) => v.share(workShare))
       .create();
 
     try {
@@ -440,5 +440,82 @@ describe("@microsandbox/wasm frontend DX", () => {
     assert.deepEqual(Microsandbox.config(), {});
     const afterReset = await Sandbox.builder("cfg-after-reset").image("alpine").build();
     assert.equal(afterReset.memory64, undefined);
+  });
+
+  it("Microsandbox.configure({ network }) layers global Wisp defaults under per-sandbox .network() and .disableNetwork()", async () => {
+    const elf = makeFakeElf();
+    const prevWindow = globalThis.window;
+    const prevWorker = globalThis.Worker;
+    let capturedOpts = null;
+    try {
+      globalThis.window = {};
+      globalThis.Worker = class FakeWorker {};
+
+      Microsandbox.configure({
+        network: (n) => n.wisp("wss://global.wisp.test/"),
+      });
+
+      // 1) Sandbox inherits global Wisp relay automatically and stays worker-compatible.
+      await assert.rejects(
+        () =>
+          Sandbox.builder("global-wisp")
+            .agentd(elf)
+            .image("alpine")
+            .createKernelImpl(async (opts) => {
+              capturedOpts = opts;
+              throw new Error("stop-after-capture");
+            })
+            .create(),
+        /stop-after-capture/,
+      );
+      assert.deepEqual(capturedOpts?.net, {
+        kind: "net",
+        backend: { kind: "wisp", servers: ["wss://global.wisp.test/"] },
+      });
+      assert.equal(capturedOpts?.worker, true);
+
+      // 2) Per-sandbox .network((n) => n.wisp(...)) overrides the global relay.
+      capturedOpts = null;
+      await assert.rejects(
+        () =>
+          Sandbox.builder("override-wisp")
+            .agentd(elf)
+            .image("alpine")
+            .network((n) => n.wisp(["wss://a.wisp.test/", "wss://b.wisp.test/"]))
+            .createKernelImpl(async (opts) => {
+              capturedOpts = opts;
+              throw new Error("stop-after-capture");
+            })
+            .create(),
+        /stop-after-capture/,
+      );
+      assert.deepEqual(capturedOpts?.net, {
+        kind: "net",
+        backend: { kind: "wisp", servers: ["wss://a.wisp.test/", "wss://b.wisp.test/"] },
+      });
+
+      // 3) Per-sandbox .disableNetwork() disables the global Wisp relay.
+      capturedOpts = null;
+      await assert.rejects(
+        () =>
+          Sandbox.builder("disable-global-wisp")
+            .agentd(elf)
+            .image("alpine")
+            .disableNetwork()
+            .createKernelImpl(async (opts) => {
+              capturedOpts = opts;
+              throw new Error("stop-after-capture");
+            })
+            .create(),
+        /stop-after-capture/,
+      );
+      assert.equal(capturedOpts?.net, undefined);
+    } finally {
+      Microsandbox.reset();
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      if (prevWorker === undefined) delete globalThis.Worker;
+      else globalThis.Worker = prevWorker;
+    }
   });
 });

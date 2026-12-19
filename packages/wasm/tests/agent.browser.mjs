@@ -21,9 +21,9 @@ test("a browser worker boots agentd and round-trips files through the SDK and 9P
       const work = new MemoryShare({ "seed": "from-host" });
       const sandbox = await Sandbox.builder("browser-smoke")
         .agentd(await bytes("/agentd"))
-        .rootBlockDevice(memoryRoDisk(await bytes("/alpine.erofs")))
+        .imageWith((img) => img.blockDevice(memoryRoDisk(await bytes("/alpine.erofs"))))
         .cpus(2).memory(MiB(256)).disableNetwork()
-        .mounts([{ tag: "work", guestPath: "/workspace", share: work }])
+        .volume("/workspace", (v) => v.share(work))
         .create();
       try {
         await sandbox.fs().write("/tmp/note", "from-agent");

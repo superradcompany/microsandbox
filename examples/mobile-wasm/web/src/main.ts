@@ -104,15 +104,15 @@ async function buildSandbox(): Promise<SandboxBuilder> {
 
   const builder = Sandbox.builder("msb-mobile")
     .agentd(cachedAssets.agentdBytes)
-    .rootBlockDevice(memoryRoDisk(cachedAssets.rootfsBytes))
+    .imageWith((img) => img.blockDevice(memoryRoDisk(cachedAssets.rootfsBytes)))
     .kernel("./unkernel.wasm")
     .memory(MiB(128))
     .cpus(caps.recommendedCpus)
     .worker(false)
-    .mount({ tag: "work", guestPath: "/workspace", share: workspaceShare });
+    .volume("/workspace", (v) => v.share(workspaceShare));
 
   if (bridge) {
-    builder.net(createNativeBridgeNet(bridge));
+    builder.network((n) => n.backend(createNativeBridgeNet(bridge)));
   }
   return builder;
 }

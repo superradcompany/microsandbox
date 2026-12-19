@@ -173,9 +173,9 @@ describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS
       sb = await Sandbox.builder("e2e-tls-secrets")
         .image("alpine")
         .memory(MiB(128))
-        .net(createLoopbackRemappedNet(new Set([ALLOWED_PUBLIC_IP, EVIL_PUBLIC_IP])))
         .network((n) =>
           n
+            .backend(createLoopbackRemappedNet(new Set([ALLOWED_PUBLIC_IP, EVIL_PUBLIC_IP])))
             .policy(NetworkPolicy.builder().defaultAllow())
             .dns((d) => d.nameservers([`127.0.0.1:${dns.port}`]).rebindProtection(true))
             .tls((t) => t.interceptedPorts([allowedPort, evilPort]).verifyUpstream(false))
@@ -569,9 +569,9 @@ describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS
       sbLimits = await Sandbox.builder("e2e-limits-vm")
         .image("alpine")
         .memory(MiB(128))
-        .net(createLoopbackRemappedNet(new Set([TARGET_PUBLIC_IP])))
         .network((n) =>
           n
+            .backend(createLoopbackRemappedNet(new Set([TARGET_PUBLIC_IP])))
             .policy(NetworkPolicy.builder().defaultAllow())
             .maxTcpConnections(1)
             .rateLimiter((r) => r.egress((b) => b.ops(2, 60_000))),
