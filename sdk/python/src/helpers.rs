@@ -513,6 +513,9 @@ pub(crate) fn restore_builder_from_reference(
         let max_tcp_connections = extract_opt::<usize>(&network_options, "max_tcp_connections")?;
         let max_udp_connections = extract_opt::<usize>(&network_options, "max_udp_connections")?;
         let dns_rebind_protection = extract_opt::<bool>(&network_options, "dns_rebind_protection")?;
+        let dns_nameservers = extract_opt::<Vec<String>>(&network_options, "dns_nameservers")?
+            .map(parse_nameservers)
+            .transpose()?;
 
         builder = builder.network(|mut network| {
             if let Some(policy) = policy {
@@ -526,6 +529,9 @@ pub(crate) fn restore_builder_from_reference(
             }
             if let Some(enabled) = dns_rebind_protection {
                 network = network.dns_rebind_protection(enabled);
+            }
+            if let Some(nameservers) = dns_nameservers {
+                network = network.dns_nameservers(nameservers);
             }
             network
         });
@@ -1930,6 +1936,15 @@ fn parse_policy_port(value: &str) -> PyResult<microsandbox_network::policy::Port
     Ok(microsandbox_network::policy::PortRange { start, end })
 }
 
+/// Parse upstream nameservers, shared by creation and restore.
+fn parse_nameservers(nameservers: Vec<String>) -> PyResult<Vec<Nameserver>> {
+    nameservers
+        .iter()
+        .map(|nameserver| nameserver.parse::<Nameserver>())
+        .collect::<Result<_, _>>()
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
 fn apply_network(
     mut builder: microsandbox::sandbox::SandboxBuilder,
     net: &Bound<'_, PyDict>,
@@ -1947,12 +1962,7 @@ fn apply_network(
         let nameservers_raw = extract_opt::<Vec<String>>(&dns, "nameservers")?;
         let query_timeout_ms = extract_opt::<u64>(&dns, "query_timeout_ms")?;
 
-        let nameservers: Vec<Nameserver> = nameservers_raw
-            .unwrap_or_default()
-            .iter()
-            .map(|s| s.parse::<Nameserver>())
-            .collect::<Result<_, _>>()
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let nameservers = parse_nameservers(nameservers_raw.unwrap_or_default())?;
 
         builder = builder.network(move |n| {
             n.dns(move |mut d| {

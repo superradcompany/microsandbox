@@ -3,6 +3,8 @@
 use std::time::Duration;
 
 #[cfg(feature = "net")]
+use microsandbox_network::dns::Nameserver;
+#[cfg(feature = "net")]
 use microsandbox_network::policy::NetworkPolicy;
 #[cfg(feature = "net")]
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
@@ -37,8 +39,9 @@ use crate::{MicrosandboxError, MicrosandboxResult, Operation, UnsupportedReason}
 /// ```
 pub struct RestoreBuilder {
     pub(crate) inner: SandboxBuilder,
+    /// The first local-only DNS override requested, by its config field.
     #[cfg(feature = "net")]
-    dns_rebind_protection_requested: bool,
+    local_dns_override: Option<&'static str>,
 }
 
 /// Destination network settings that a restore can change, passed to [`RestoreBuilder::network`].
@@ -158,7 +161,7 @@ impl RestoreBuilder {
         Self {
             inner,
             #[cfg(feature = "net")]
-            dns_rebind_protection_requested: false,
+            local_dns_override: None,
         }
     }
 
@@ -379,7 +382,14 @@ impl RestoreBuilder {
             return self;
         }
 
-        self.dns_rebind_protection_requested |= network.dns.is_some();
+        if let Some(dns) = &network.dns {
+            let requested = if dns.rebind_protection.is_some() {
+                "restore network.dns.rebind_protection (local-only)"
+            } else {
+                "restore network.dns.nameservers (local-only)"
+            };
+            self.local_dns_override.get_or_insert(requested);
+        }
         let patch = SandboxConfigPatch::new().spec(SandboxSpecPatch::new().network(network));
         self.inner = self.inner.overlay(patch);
 
@@ -470,15 +480,13 @@ impl RestoreBuilder {
     fn validate_destination(&self) -> MicrosandboxResult<()> {
         // Retained checkpoints can replace the builder's original context before launch.
         #[cfg(feature = "net")]
-        if self.dns_rebind_protection_requested
+        if let Some(field) = self.local_dns_override
             && self.inner.context().kind() == crate::ContextKind::Remote
             && self.inner.build_error.is_none()
         {
             return Err(MicrosandboxError::unsupported(
                 Operation::SandboxCreate,
-                UnsupportedReason::ConfigField(
-                    "restore network.dns.rebind_protection (local-only)",
-                ),
+                UnsupportedReason::ConfigField(field),
             ));
         }
 
@@ -515,11 +523,27 @@ impl RestoreNetworkBuilder {
     /// Enable or disable DNS rebind protection on the local destination host's resolver. With
     /// protection off, a hostname may resolve to a private address and the policy decides.
     pub fn dns_rebind_protection(self, enabled: bool) -> Self {
-        let dns = DnsConfigPatch::new().rebind_protection(enabled);
-        Self {
-            patch: self.patch.dns(dns),
-            ..self
-        }
+        self.dns(|dns| dns.rebind_protection(enabled))
+    }
+
+    /// Set the upstream nameservers of the local destination host's resolver, replacing any
+    /// previously set. An empty list selects the host's own nameservers.
+    pub fn dns_nameservers<I>(self, nameservers: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<Nameserver>,
+    {
+        let nameservers = nameservers
+            .into_iter()
+            .map(|nameserver| nameserver.into().to_string())
+            .collect();
+        self.dns(|dns| dns.nameservers(nameservers))
+    }
+
+    /// Change one DNS setting without dropping another set earlier in the same scope.
+    fn dns(mut self, change: impl FnOnce(DnsConfigPatch) -> DnsConfigPatch) -> Self {
+        self.patch.dns = Some(change(self.patch.dns.take().unwrap_or_default()));
+        self
     }
 
     fn into_patch(self) -> MicrosandboxResult<NetworkSpecPatch> {
@@ -999,8 +1023,53 @@ mod tests {
                 .dns
                 .rebind_protection
         );
+        // Either order, in one scope or two, keeps both DNS settings.
+        let resolvers =
+            || ["192.0.2.53:5353", "dns.example:53"].map(|s| s.parse::<Nameserver>().unwrap());
+        for resolved in [
+            Sandbox::restore("saved")
+                .network(|n| n.dns_rebind_protection(false).dns_nameservers(resolvers())),
+            Sandbox::restore("saved")
+                .network(|n| n.dns_nameservers(resolvers()).dns_rebind_protection(false)),
+            Sandbox::restore("saved")
+                .network(|n| n.dns_nameservers(resolvers()))
+                .network(|n| n.dns_rebind_protection(false)),
+        ] {
+            let dns = config(&resolved).local_network_config().unwrap().dns;
+            assert_eq!(dns.nameservers, resolvers());
+            assert!(!dns.rebind_protection);
+        }
+        let host_default = Sandbox::restore("saved")
+            .network(|n| n.dns_nameservers(resolvers()))
+            .network(|n| n.dns_nameservers(Vec::<Nameserver>::new()));
+        let dns = config(&host_default).local_network_config().unwrap().dns;
+        assert!(dns.nameservers.is_empty());
+        assert!(dns.rebind_protection);
         let disabled = Sandbox::restore("saved").name("child").disable_network();
         assert!(!config(&disabled).spec.network.enabled);
+    }
+
+    #[cfg(all(feature = "cloud", feature = "net"))]
+    #[tokio::test]
+    async fn restore_dns_nameservers_reject_remote_overrides() {
+        let remote = crate::test_support::cloud_backend("http://127.0.0.1:1", "test-key").unwrap();
+        let result = Sandbox::ctx(&remote)
+            .restore("saved")
+            .name("destination")
+            .network(|network| {
+                network.dns_nameservers(["192.0.2.53".parse::<Nameserver>().unwrap()])
+            })
+            .restore()
+            .await;
+        assert!(matches!(
+            result,
+            Err(MicrosandboxError::Unsupported {
+                reason: UnsupportedReason::ConfigField(
+                    "restore network.dns.nameservers (local-only)"
+                ),
+                ..
+            })
+        ));
     }
 
     #[cfg(all(feature = "cloud", feature = "net"))]

@@ -169,3 +169,23 @@ func TestRestoreDNSRebindProtectionRefusesOlderNativeLibrary(t *testing.T) {
 		}
 	}
 }
+
+// A provider that understands restore can still predate custom nameservers.
+func TestRestoreDNSNameserversRefusesOlderNativeLibrary(t *testing.T) {
+	path := os.Getenv("MSB_OLD_SNAPSHOT_NATIVE")
+	if path == "" {
+		t.Skip("requires a native library predating restore DNS nameservers")
+	}
+	if err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+
+	options := RestoreOptions{Snapshot: filepath.Join(t.TempDir(), "missing.msb"), DNSNameservers: []string{"192.0.2.53"}}
+	_, err := defaultLibrary().RestoreSandbox(context.Background(), "old-native-restore", options)
+
+	var unsupported *Error
+	if !errors.As(err, &unsupported) || unsupported.Kind != KindUnsupportedOperation ||
+		!strings.Contains(unsupported.Message, "dns_nameservers") {
+		t.Fatalf("expected unsupported DNS nameservers, got %v", err)
+	}
+}

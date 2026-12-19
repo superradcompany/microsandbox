@@ -335,6 +335,8 @@ export interface NapiRestoreNetworkBuilderSetters {
   maxUdpConnections(count: number): this;
   /** Full restores use the destination default (enabled) when omitted. */
   dnsRebindProtection(enabled: boolean): this;
+  /** Upstream nameservers as `IP`, `IP:PORT`, `HOST` or `HOST:PORT`; empty selects the host's own. */
+  dnsNameservers(servers: string[]): this;
 }
 
 export interface NapiRestoreNetworkBuilder extends NapiRestoreNetworkBuilderSetters {
