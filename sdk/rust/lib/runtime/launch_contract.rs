@@ -1217,13 +1217,13 @@ async fn probe(path: &Path) -> MicrosandboxResult<Version> {
 }
 
 async fn bounded_probe(path: &Path, argument: &str) -> MicrosandboxResult<Vec<u8>> {
-    let mut child = Command::new(path)
-        .arg(argument)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut child = super::child_process::spawn_kill_on_drop(
+        Command::new(path)
+            .arg(argument)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )?;
     let output = child.stdout.take().ok_or_else(|| {
         MicrosandboxError::Runtime("runtime version probe has no output pipe".into())
     })?;

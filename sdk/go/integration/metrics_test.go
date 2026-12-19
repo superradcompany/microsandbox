@@ -187,3 +187,48 @@ func TestAllSandboxMetricsCoversMultipleSandboxes(t *testing.T) {
 		t.Errorf("missing entry for %q in AllSandboxMetrics", b)
 	}
 }
+
+// TestMetricsTimestamps verifies that point-in-time, streamed, and all-sandbox
+// samples carry a timestamp near the host clock.
+func TestMetricsTimestamps(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+
+	check := func(label string, m *microsandbox.Metrics) {
+		t.Helper()
+		if m == nil {
+			t.Fatalf("%s: nil sample", label)
+		}
+		if m.Timestamp.IsZero() {
+			t.Fatalf("%s: zero timestamp", label)
+		}
+		delta := time.Since(m.Timestamp)
+		if delta < -time.Minute || delta > time.Minute {
+			t.Fatalf("%s: timestamp %v is %v from host clock", label, m.Timestamp, delta)
+		}
+	}
+
+	m, err := sb.Metrics(ctx)
+	if err != nil {
+		t.Fatalf("Metrics: %v", err)
+	}
+	check("point-in-time", m)
+
+	stream, err := sb.MetricsStream(ctx, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("MetricsStream: %v", err)
+	}
+	defer stream.Close()
+	streamed := recvMetricsEventually(t, ctx, stream, 0)
+	check("streamed", streamed)
+
+	all, err := microsandbox.AllSandboxMetrics(ctx)
+	if err != nil {
+		t.Fatalf("AllSandboxMetrics: %v", err)
+	}
+	sample, ok := all[sb.Name()]
+	if !ok {
+		t.Fatalf("AllSandboxMetrics: missing %q", sb.Name())
+	}
+	check("all-sandbox", sample)
+}

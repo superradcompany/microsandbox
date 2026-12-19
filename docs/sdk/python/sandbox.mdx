@@ -1216,7 +1216,7 @@ Disarm automatic shutdown without consuming the sandbox. Repeated calls succeed,
 
 #### <span className="msb-recv">handle.</span><span className="msb-hn">snapshot()</span>
 
-<Tooltip tip="Cloud disk snapshots require a stopped persistent source. Local snapshots also support running or paused sources."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud disk snapshots support running or stopped persistent sources. Full snapshots are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```python
 snapshot(name)
@@ -1649,7 +1649,8 @@ The keyword arguments accepted by [`create()`](#sandbox-create) and [`create_wit
 | network | [`Network`](/sdk/python/networking#network) | public profile | Network policy and configuration |
 | proxy | [`OutboundProxy`](/sdk/python/proxies#outboundproxy)` \| None` | `None` | Single proxy used for outbound connections. See [Proxies](/sdk/python/proxies) |
 | secrets | `Sequence[`[`SecretEntry`](/sdk/python/secrets#secretentry)`]` | `[]` | Secret injection |
-| secret_violation_action | [`ViolationAction`](/sdk/python/secrets#violationaction) | `BLOCK_AND_LOG` | Sandbox-wide default action when a secret placeholder would leak to a non-eligible destination. Shorthand for `Network.secret_violation_action`; if both are provided, this top-level value takes precedence. |
+| secret_defaults | [`SecretDefaults`](/sdk/python/secrets#secretdefaults) | `None` | Sandbox-wide passthrough hosts and blocking action. |
+| secret_violation_action | [`ViolationAction`](/sdk/python/secrets#violationaction) | `BLOCK_AND_LOG` | Sandbox-wide blocking action. This shorthand takes precedence over `Network.secret_violation_action`. An explicit `secret_defaults.violation_action` takes precedence over both. |
 | detached | `bool` | `False` | If `True`, spawn without automatic shutdown ownership; no subsequent detach call is required |
 
 ### InitConfig

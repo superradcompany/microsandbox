@@ -449,6 +449,8 @@
                 "group": "v0.8",
                 "expanded": true,
                 "pages": [
+                  "changelog/v0.8.7",
+                  "changelog/v0.8.6",
                   "changelog/v0.8.5",
                   "changelog/v0.8.4",
                   "changelog/v0.8.3",

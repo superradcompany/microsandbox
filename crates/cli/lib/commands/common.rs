@@ -2968,9 +2968,9 @@ pub fn parse_duration_secs(s: &str) -> anyhow::Result<u64> {
     if let Some(n) = s.strip_suffix('s') {
         Ok(n.trim().parse::<u64>()?)
     } else if let Some(n) = s.strip_suffix('m') {
-        Ok(n.trim().parse::<u64>()? * 60)
+        scale_secs(s, n, 60)
     } else if let Some(n) = s.strip_suffix('h') {
-        Ok(n.trim().parse::<u64>()? * 3600)
+        scale_secs(s, n, 3600)
     } else {
         Ok(s.parse::<u64>()?)
     }
@@ -2986,16 +2986,21 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
     } else if let Some(n) = s.strip_suffix('s') {
         Ok(std::time::Duration::from_secs(n.trim().parse::<u64>()?))
     } else if let Some(n) = s.strip_suffix('m') {
-        Ok(std::time::Duration::from_secs(
-            n.trim().parse::<u64>()? * 60,
-        ))
+        scale_secs(s, n, 60).map(std::time::Duration::from_secs)
     } else if let Some(n) = s.strip_suffix('h') {
-        Ok(std::time::Duration::from_secs(
-            n.trim().parse::<u64>()? * 3600,
-        ))
+        scale_secs(s, n, 3600).map(std::time::Duration::from_secs)
     } else {
         Ok(std::time::Duration::from_secs(s.parse::<u64>()?))
     }
+}
+
+/// Parse `n` and multiply by `unit` seconds, rejecting overflow instead of
+/// wrapping (release) or panicking (debug).
+fn scale_secs(s: &str, n: &str, unit: u64) -> anyhow::Result<u64> {
+    n.trim()
+        .parse::<u64>()?
+        .checked_mul(unit)
+        .ok_or_else(|| anyhow::anyhow!("duration {s:?} is too large"))
 }
 
 /// Parsed values of one direction's `--net-{egress,ingress}-*` rate limit flags.
@@ -3850,6 +3855,51 @@ pub async fn resolve_bulk_targets(
     }
 
     Ok(resolved)
+}
+
+/// Compute a CLI `--replace` hint when local sandbox creation fails with
+/// `SandboxAlreadyExists`, or `None` when replacement does not apply (remote
+/// context, `--replace` already passed, or a non-directory leftover entry).
+pub(crate) fn sandbox_already_exists_replace_hint(
+    is_local: bool,
+    error: &microsandbox::MicrosandboxError,
+    name: &str,
+    is_named: bool,
+    opts: &SandboxOpts,
+) -> Option<String> {
+    let microsandbox::MicrosandboxError::SandboxAlreadyExists(message) = error else {
+        return None;
+    };
+    if !is_local
+        || opts.replace
+        || opts.replace_with_timeout.is_some()
+        || !message.contains(".replace()")
+    {
+        return None;
+    }
+    if is_named {
+        Some(format!("rerun with --replace to recreate '{name}'"))
+    } else {
+        Some(format!(
+            "rerun with --name '{name}' --replace to recreate '{name}'"
+        ))
+    }
+}
+
+/// Render a sandbox-creation error, adding a local `--replace` CLI hint when applicable.
+pub(crate) fn render_create_sandbox_error(
+    is_local: bool,
+    error: microsandbox::MicrosandboxError,
+    name: &str,
+    is_named: bool,
+    opts: &SandboxOpts,
+) -> anyhow::Error {
+    if let Some(hint) = sandbox_already_exists_replace_hint(is_local, &error, name, is_named, opts)
+    {
+        ui::error_with_lines(&error.to_string(), &[ui::ErrorLine::Hint(&hint)]);
+        return ui::AlreadyRenderedError.into();
+    }
+    error.into()
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -6349,5 +6399,62 @@ mod tests {
         .build_network_policy()
         .unwrap_err();
         assert_eq!(err.to_string(), "--net `all` may only be specified once");
+    }
+
+    #[test]
+    fn sandbox_already_exists_replace_hint_guards_local_and_flags() {
+        let mut opts = SandboxOpts::default();
+        let replaceable = microsandbox::MicrosandboxError::SandboxAlreadyExists(
+            "sandbox 'dev' already exists; recreate with .replace()".into(),
+        );
+        let non_dir = microsandbox::MicrosandboxError::SandboxAlreadyExists(
+            "sandbox 'dev' has no catalog record, but /tmp/dev already exists as a non-directory entry".into(),
+        );
+
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts).as_deref(),
+            Some("rerun with --replace to recreate 'dev'")
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", false, &opts).as_deref(),
+            Some("rerun with --name 'dev' --replace to recreate 'dev'")
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(false, &replaceable, "dev", true, &opts),
+            None
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &non_dir, "dev", true, &opts),
+            None
+        );
+
+        opts.replace = true;
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
+            None
+        );
+
+        opts.replace = false;
+        opts.replace_with_timeout = Some("5s".into());
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_duration_rejects_overflow() {
+        assert_eq!(parse_duration_secs("1h").unwrap(), 3600);
+        assert_eq!(parse_duration_secs("90m").unwrap(), 5400);
+        assert_eq!(parse_duration("2h").unwrap().as_secs(), 7200);
+        for s in [
+            "307445734561825862m",
+            "5124095576030432h",
+            "18446744073709551615h",
+        ] {
+            let e = parse_duration_secs(s).unwrap_err().to_string();
+            assert!(e.contains("too large"), "{e}");
+            assert!(parse_duration(s).is_err());
+        }
     }
 }

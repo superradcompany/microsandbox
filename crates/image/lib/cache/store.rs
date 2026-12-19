@@ -623,6 +623,16 @@ impl GlobalCache {
 
     // ── Flat ext4 artifact paths (manifest ref → content blob) ───────
 
+    /// Root directory for manifest-keyed flat rootfs references.
+    pub fn flat_refs_dir(&self) -> &Path {
+        &self.flat_refs_dir
+    }
+
+    /// Root directory for content-addressed raw ext4 flat rootfs blobs.
+    pub fn flat_blobs_dir(&self) -> &Path {
+        &self.flat_blobs_dir
+    }
+
     /// Path to the manifest-keyed flat rootfs reference.
     pub fn flat_ref_path(&self, manifest_digest: &Digest) -> PathBuf {
         self.flat_refs_dir
@@ -647,6 +657,39 @@ impl GlobalCache {
             .join(format!("{}.flat.work", derivation_digest.to_path_safe()))
     }
 
+    /// Parse a manifest-keyed flat rootfs reference file without checking blob presence.
+    ///
+    /// Returns `Ok(None)` when the file does not exist and an error when the file is
+    /// unreadable or malformed so callers (such as garbage collection) can fail closed.
+    pub fn read_flat_ref_file(path: &Path) -> ImageResult<Option<FlatRootfsRef>> {
+        let data = match std::fs::read_to_string(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(ImageError::Cache {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let reference: FlatRootfsRef = serde_json::from_str(&data).map_err(|error| {
+            ImageError::ManifestParse(format!(
+                "corrupt flat rootfs ref {}: {error}",
+                path.display()
+            ))
+        })?;
+        if reference.schema != 1 {
+            return Err(ImageError::ManifestParse(format!(
+                "unsupported flat rootfs ref schema {} in {}",
+                reference.schema,
+                path.display()
+            )));
+        }
+        reference.manifest_digest.parse::<Digest>()?;
+        reference.artifact_digest.parse::<Digest>()?;
+        Ok(Some(reference))
+    }
+
     /// Publish a synchronized candidate as an immutable content-addressed blob.
     pub fn publish_flat_blob(
         &self,
@@ -655,6 +698,7 @@ impl GlobalCache {
         expected_size: u64,
     ) -> ImageResult<PathBuf> {
         let destination = self.flat_blob_path(artifact_digest);
+        let _blob_lease = self.lease_paths(vec![destination.clone()])?;
         if let Ok(metadata) = std::fs::metadata(&destination) {
             if metadata.len() != expected_size {
                 return Err(ImageError::Cache {
@@ -690,6 +734,7 @@ impl GlobalCache {
     /// Read and validate the manifest-keyed flat rootfs reference.
     pub fn read_flat_ref(&self, manifest_digest: &Digest) -> ImageResult<Option<FlatRootfsRef>> {
         let path = self.flat_ref_path(manifest_digest);
+        let _ref_lease = self.lease_paths(vec![path.clone()])?;
         let data = match std::fs::read_to_string(&path) {
             Ok(data) => data,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -713,10 +758,75 @@ impl GlobalCache {
             Err(_) => return Ok(None),
         };
         let blob_path = self.flat_blob_path(&artifact_digest);
+        let _blob_lease = self.lease_paths(vec![blob_path.clone()])?;
         match std::fs::metadata(&blob_path) {
             Ok(metadata) if metadata.len() == reference.virtual_size_bytes => Ok(Some(reference)),
             Ok(_) | Err(_) => Ok(None),
         }
+    }
+
+    /// Async counterpart to [`Self::read_flat_ref`] that acquires shared storage leases
+    /// asynchronously via [`Self::lease_paths_async`] (never occupying Tokio's blocking pool
+    /// while waiting on prune claims) and uses `spawn_blocking` strictly for fast file I/O.
+    pub async fn read_flat_ref_async(
+        &self,
+        manifest_digest: &Digest,
+    ) -> ImageResult<Option<FlatRootfsRef>> {
+        let path = self.flat_ref_path(manifest_digest);
+        let _ref_lease = self.lease_paths_async(vec![path.clone()]).await?;
+        let read_path = path.clone();
+        let expected_manifest = manifest_digest.to_string();
+        let parsed = tokio::task::spawn_blocking(move || -> ImageResult<Option<FlatRootfsRef>> {
+            let data = match std::fs::read_to_string(&read_path) {
+                Ok(data) => data,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(source) => {
+                    return Err(ImageError::Cache {
+                        path: read_path,
+                        source,
+                    });
+                }
+            };
+            match serde_json::from_str::<FlatRootfsRef>(&data) {
+                Ok(reference)
+                    if reference.schema == 1 && reference.manifest_digest == expected_manifest =>
+                {
+                    Ok(Some(reference))
+                }
+                Ok(_) => Ok(None),
+                Err(error) => {
+                    tracing::warn!(path = %read_path.display(), %error, "corrupt flat rootfs ref, ignoring");
+                    Ok(None)
+                }
+            }
+        })
+        .await
+        .map_err(|error| ImageError::Cache {
+            path: path.clone(),
+            source: std::io::Error::other(format!("read_flat_ref task failed: {error}")),
+        })??;
+
+        let Some(reference) = parsed else {
+            return Ok(None);
+        };
+        let artifact_digest = match reference.artifact_digest.parse::<Digest>() {
+            Ok(digest) => digest,
+            Err(_) => return Ok(None),
+        };
+        let blob_path = self.flat_blob_path(&artifact_digest);
+        let _blob_lease = self.lease_paths_async(vec![blob_path.clone()]).await?;
+        let expected_size = reference.virtual_size_bytes;
+        let stat_path = blob_path.clone();
+        let valid = tokio::task::spawn_blocking(move || match std::fs::metadata(&stat_path) {
+            Ok(metadata) => metadata.len() == expected_size,
+            Err(_) => false,
+        })
+        .await
+        .map_err(|error| ImageError::Cache {
+            path: blob_path,
+            source: std::io::Error::other(format!("stat flat blob task failed: {error}")),
+        })?;
+        Ok(valid.then_some(reference))
     }
 
     /// Atomically replace a flat rootfs reference after its immutable blob is durable.
@@ -726,6 +836,7 @@ impl GlobalCache {
         reference: &FlatRootfsRef,
     ) -> ImageResult<()> {
         let path = self.flat_ref_path(manifest_digest);
+        let _ref_lease = self.lease_paths(vec![path.clone()])?;
         let temp_path = path.with_extension("json.part");
         let payload = serde_json::to_vec_pretty(reference).map_err(|error| {
             ImageError::ConfigParse(format!("failed to serialize flat rootfs ref: {error}"))
@@ -804,8 +915,22 @@ impl GlobalCache {
         &self,
         reference: &Reference,
     ) -> ImageResult<Option<CachedImageEntry>> {
-        let path = self.image_metadata_path(reference);
-        let path = path.as_path();
+        self.read_image_metadata_matching_inner(&self.image_metadata_path(reference), None)
+    }
+
+    pub(crate) fn read_image_metadata_matching(
+        &self,
+        path: &Path,
+        manifest_digest: &str,
+    ) -> ImageResult<Option<CachedImageEntry>> {
+        self.read_image_metadata_matching_inner(path, Some(manifest_digest))
+    }
+
+    fn read_image_metadata_matching_inner(
+        &self,
+        path: &Path,
+        manifest_digest: Option<&str>,
+    ) -> ImageResult<Option<CachedImageEntry>> {
         let key = StorageLease::key(path)?;
         let entry = match self.retained_lease(&key)? {
             Some(lease) => lease,
@@ -824,6 +949,9 @@ impl GlobalCache {
         };
         let metadata = parse_cached_image_metadata(path, &data)?;
         if let Some(metadata) = &metadata {
+            if manifest_digest.is_some_and(|digest| digest != metadata.metadata.manifest_digest) {
+                return Ok(None);
+            }
             let Ok(paths) = self.metadata_paths(&metadata.metadata) else {
                 return Ok(None);
             };
@@ -921,12 +1049,27 @@ impl GlobalCache {
         reference: &Reference,
         metadata: &CachedImageMetadata,
     ) -> ImageResult<()> {
+        self.write_image_metadata_with_provenance(
+            reference,
+            metadata,
+            CacheAuthProvenance::Anonymous,
+        )
+    }
+
+    /// Publish image metadata with established provenance synchronously under the
+    /// reference publication gate.
+    pub(crate) fn write_image_metadata_with_provenance(
+        &self,
+        reference: &Reference,
+        metadata: &CachedImageMetadata,
+        pull_auth: CacheAuthProvenance,
+    ) -> ImageResult<()> {
         let path = self.image_metadata_path(reference);
         let mut paths = self.metadata_paths(metadata)?;
         paths.push(path.clone());
         let _leases = self.lease_paths(paths)?;
         let _gate = StorageLease::exclusive(&path.with_extension("publication"))?;
-        self.write_image_metadata_file(&path, metadata.clone(), CacheAuthProvenance::Anonymous)
+        self.write_image_metadata_file(&path, metadata.clone(), pull_auth)
     }
 
     /// Publish metadata from an owned worker so cancellation cannot release its gate
@@ -1525,6 +1668,56 @@ mod tests {
         cache.write_flat_ref(&manifest, &reference).unwrap();
 
         assert_eq!(cache.read_flat_ref(&manifest).unwrap(), Some(reference));
+    }
+
+    #[test]
+    fn async_flat_ref_read_wait_does_not_occupy_the_blocking_pool() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = GlobalCache::new(directory.path()).unwrap();
+        let manifest = digest('a');
+        let artifact = digest('b');
+        std::fs::write(cache.flat_blob_path(&artifact), [0u8; 8]).unwrap();
+        let reference = FlatRootfsRef {
+            schema: 1,
+            manifest_digest: manifest.to_string(),
+            derivation_digest: digest('c').to_string(),
+            artifact_digest: artifact.to_string(),
+            materializer_abi: 1,
+            uuid: "00".repeat(16),
+            virtual_size_bytes: 8,
+            inode_count: 2,
+            content_bytes: 0,
+        };
+        cache.write_flat_ref(&manifest, &reference).unwrap();
+
+        let held =
+            crate::storage_lease::StorageLease::exclusive(&cache.flat_ref_path(&manifest)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async move {
+            let read_cache = cache.clone();
+            let read_manifest = manifest.clone();
+            let reader =
+                tokio::spawn(async move { read_cache.read_flat_ref_async(&read_manifest).await });
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+            // The single blocking worker must remain free so a cleanup worker can release `held`.
+            let marker = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                tokio::task::spawn_blocking(|| 42),
+            )
+            .await
+            .expect("blocking pool was starved by waiting read_flat_ref_async")
+            .unwrap();
+            assert_eq!(marker, 42);
+
+            drop(held);
+            assert_eq!(reader.await.unwrap().unwrap(), Some(reference));
+        });
     }
 
     #[test]

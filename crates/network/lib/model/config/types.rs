@@ -12,7 +12,7 @@ use microsandbox_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::dns::Nameserver;
+use crate::dns::{Nameserver, ParseNameserverError};
 use crate::policy::NetworkPolicy;
 use crate::proxy::{OutboundProxy, ResolvedOutboundProxy};
 use crate::secrets::config::SecretsConfig;
@@ -249,6 +249,22 @@ pub enum PortProtocol {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl DnsConfig {
+    /// Validate user-configured nameservers.
+    ///
+    /// Rejects port `0` even when a nameserver was constructed directly from a
+    /// `SocketAddr`, enum variant, or deserialized from a spec patch rather
+    /// than parsed via [`str::parse`].
+    pub fn validate(&self) -> Result<(), ParseNameserverError> {
+        for ns in &self.nameservers {
+            if ns.port() == 0 {
+                return Err(ParseNameserverError(ns.to_string()));
+            }
+        }
+        Ok(())
+    }
+}
 
 impl ConnectionLimit {
     /// Return the effective cap used by the network stack.

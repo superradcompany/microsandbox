@@ -94,6 +94,15 @@ impl GlobalConfig {
         Ok(())
     }
 
+    /// Select the operator's deployment profile when one is configured.
+    #[cfg(feature = "local")]
+    pub(crate) fn effective_deployment_profile(
+        &self,
+        requested: DeploymentProfile,
+    ) -> DeploymentProfile {
+        self.deployment_profile.unwrap_or(requested)
+    }
+
     /// Whether SDK host file opens enforce symlink-free traversal.
     ///
     /// Enabled explicitly via `runtime.strict_host_files` or automatically on Unix
@@ -231,6 +240,12 @@ impl BackendConfig {
         resolved.validate_sandbox_defaults()?;
         resolved.validate_snapshots()?;
         resolved.validate_runtime()?;
+        if resolved.database.max_connections == 0 {
+            return Err(MicrosandboxError::InvalidConfig(
+                "database.max_connections must be at least 1".into(),
+            ));
+        }
+
         self.resolved = OnceLock::from(Arc::new(resolved));
         self.validate_backend_policy()?;
 
@@ -1100,6 +1115,52 @@ mod tests {
                 .contains("mutually exclusive")
         );
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn local_preparation_validates_database_max_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.json");
+        let managed = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let zero = r#"{"database":{"max_connections":0}}"#;
+        let one = r#"{"database":{"max_connections":1}}"#;
+        let managed_zero = r#"{"overrides":{"database":{"max_connections":0}}}"#;
+        let managed_one = r#"{"overrides":{"database":{"max_connections":1}}}"#;
+
+        for (user_json, managed_json, valid) in [
+            (one, "{}", true),
+            (zero, managed_one, true),
+            (zero, "{}", false),
+            (one, managed_zero, false),
+        ] {
+            std::fs::write(&user, user_json).unwrap();
+            std::fs::write(managed.path(), managed_json).unwrap();
+
+            let result = BackendConfig::load_from(&user, Some(managed.path()))
+                .unwrap()
+                .prepare_for_local_backend(Default::default());
+            if valid {
+                assert_eq!(
+                    result.unwrap().resolved_config().database.max_connections,
+                    1
+                );
+            } else {
+                let error = result
+                    .err()
+                    .expect("zero max_connections should fail validation");
+                assert!(
+                    matches!(&error, MicrosandboxError::InvalidConfig(message)
+                        if message == "database.max_connections must be at least 1"),
+                    "user: {user_json}, managed: {managed_json}, error: {error}"
+                );
+            }
+        }
     }
 
     #[test]

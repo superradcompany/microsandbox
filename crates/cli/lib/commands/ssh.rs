@@ -30,6 +30,10 @@ pub struct SshArgs {
     /// Sandbox to connect to.
     pub sandbox: Option<String>,
 
+    /// Run SSH sessions as the specified guest user.
+    #[arg(short = 'u', long)]
+    pub user: Option<String>,
+
     /// Remote command to run inside the sandbox (after --).
     #[arg(last = true)]
     pub remote_command: Vec<String>,
@@ -66,6 +70,10 @@ pub struct SshConnectArgs {
     /// Sandbox to connect to.
     pub sandbox: Option<String>,
 
+    /// Run SSH sessions as the specified guest user.
+    #[arg(short = 'u', long)]
+    pub user: Option<String>,
+
     /// Remote command to run inside the sandbox (after --).
     #[arg(last = true)]
     pub remote_command: Vec<String>,
@@ -92,6 +100,10 @@ pub struct SshServeArgs {
     /// Serve one SSH transport over stdin/stdout.
     #[arg(long)]
     pub stdio: bool,
+
+    /// Run SSH sessions as the specified guest user.
+    #[arg(short = 'u', long)]
+    pub user: Option<String>,
 
     /// SSH inactivity timeout options.
     #[command(flatten)]
@@ -163,17 +175,18 @@ async fn run_connect(args: SshArgs) -> anyhow::Result<()> {
         (_, sandbox) => sandbox,
     };
     let name = resolve_sandbox_name(args.name, sandbox)?;
-    connect_to_sandbox(name, remote_command, inactivity_timeout).await
+    connect_to_sandbox(name, args.user, remote_command, inactivity_timeout).await
 }
 
 async fn run_connect_args(args: SshConnectArgs) -> anyhow::Result<()> {
     let inactivity_timeout = parse_inactivity_timeout(&args.inactivity)?;
     let name = resolve_sandbox_name(args.name, args.sandbox)?;
-    connect_to_sandbox(name, args.remote_command, inactivity_timeout).await
+    connect_to_sandbox(name, args.user, args.remote_command, inactivity_timeout).await
 }
 
 async fn connect_to_sandbox(
     name: String,
+    user: Option<String>,
     remote_command: Vec<String>,
     inactivity_timeout: Option<Option<Duration>>,
 ) -> anyhow::Result<()> {
@@ -182,7 +195,11 @@ async fn connect_to_sandbox(
         let ssh = sandbox
             .ssh()
             .open_client_with(|builder| {
-                apply_client_inactivity_timeout(builder, inactivity_timeout)
+                let builder = apply_client_inactivity_timeout(builder, inactivity_timeout);
+                match user.as_deref() {
+                    Some(user) => builder.user(user),
+                    None => builder,
+                }
             })
             .await?;
         if remote_command.is_empty() {
@@ -218,7 +235,11 @@ async fn run_serve(args: SshServeArgs) -> anyhow::Result<()> {
         let server = sandbox
             .ssh()
             .prepare_server_with(|builder| {
-                apply_server_inactivity_timeout(builder, inactivity_timeout)
+                let builder = apply_server_inactivity_timeout(builder, inactivity_timeout);
+                match args.user.as_deref() {
+                    Some(user) => builder.user(user),
+                    None => builder,
+                }
             })
             .await?;
         if args.stdio {
@@ -441,5 +462,34 @@ mod tests {
     #[test]
     fn inactivity_timeout_rejects_invalid_duration() {
         assert!(parse_inactivity_timeout(&args(Some("later"), false)).is_err());
+    }
+
+    #[test]
+    fn user_flag_parses_for_ssh_connect_and_serve() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: SshArgs,
+        }
+
+        let direct = TestCli::parse_from(["ssh", "worker", "-u", "nonroot"]).args;
+        assert_eq!(direct.sandbox.as_deref(), Some("worker"));
+        assert_eq!(direct.user.as_deref(), Some("nonroot"));
+
+        let connect =
+            TestCli::parse_from(["ssh", "connect", "worker", "--user", "nonroot", "--", "id"]).args;
+        let Some(SshCommand::Connect(connect)) = connect.subcommand else {
+            panic!("expected connect subcommand");
+        };
+        assert_eq!(connect.user.as_deref(), Some("nonroot"));
+        assert_eq!(connect.remote_command, vec!["id".to_string()]);
+
+        let serve = TestCli::parse_from(["ssh", "serve", "worker", "--user", "nonroot"]).args;
+        let Some(SshCommand::Serve(serve)) = serve.subcommand else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(serve.user.as_deref(), Some("nonroot"));
     }
 }

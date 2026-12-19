@@ -138,13 +138,16 @@ func (s *Sandboxes) ConnectOrCreate(ctx context.Context, name string, options ..
 	return s.create(ctx, name, true, options...)
 }
 func (s *Sandboxes) create(ctx context.Context, name string, connectOrCreate bool, options ...SandboxOption) (*Sandbox, error) {
-	destination, err := nativeDestination(s.selected)
-	if err != nil {
-		return nil, err
-	}
 	config := SandboxConfig{}
 	for _, option := range options {
 		option(&config)
+	}
+	if err := validateConnectOrCreateRlimits(connectOrCreate, config.Rlimits); err != nil {
+		return nil, err
+	}
+	destination, err := nativeDestination(s.selected)
+	if err != nil {
+		return nil, err
 	}
 	if err := prepareSandboxCreateConfig(&config); err != nil {
 		return nil, err

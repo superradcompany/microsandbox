@@ -48,6 +48,27 @@ pub(crate) fn stage_create_managed_secrets(
 }
 ```
 
+### Apply repeatable options through the owning builder
+
+Decode and validate caller input at the API or FFI edge, then hand the complete option set to the owning builder instead of looping over values at each call site. Apply this to new and changed option paths; existing adapters can be migrated incrementally.
+
+- **Provide collection builder methods for repeatable options**: expose methods such as `args`, `envs`, and `rlimits` that append a whole collection. Keep the singular method (`arg`, `env`, `rlimit`) for one-off use.
+- **Apply options in one place**: shared helpers and adapters pass the decoded collection to the builder instead of reimplementing append or merge logic per entry point.
+- **Keep builders authoritative**: validation and final normalization stay in the builder's `build()`, even when the edge already checked the input.
+- **Do not mutate option structs behind the builder's back**: FFI adapters call builder methods rather than editing public option fields directly.
+
+```rust
+// Good — `limits` is already a Vec<Rlimit> decoded at the API/FFI edge.
+let options = ExecOptionsBuilder::default().rlimits(limits).build()?;
+
+// Avoid — every call site repeats the append loop
+let mut builder = ExecOptionsBuilder::default();
+for limit in limits {
+    builder = builder.rlimit_range(limit.resource, limit.soft, limit.hard);
+}
+let options = builder.build()?;
+```
+
 ### Always return early — avoid nested conditionals
 
 Deeply nested `if`/`else` blocks obscure the main logic path. Use early returns, guard clauses, and `let-else` to handle error and edge cases upfront so the happy path reads linearly at the top indentation level. This applies across all languages in the repository (Rust, Go, TypeScript, Python, Ruby).
