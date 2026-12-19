@@ -84,6 +84,10 @@ Keep the Windows profile when you need to restart these sandboxes or restore sna
 
 The PowerShell installer checks both public executable names before changing the installation. If it reports that an executable is still running, stop the listed process or its active sandbox, then rerun the installer.
 
+## A sandbox runtime cannot be verified
+
+Windows can reuse a sandbox's recorded process ID after the runtime exits. If Windows denies access and microsandbox cannot verify the runtime, `msb list` still includes the sandbox with its last recorded status. SDK lookup returns the same status and leaves the runtime PID unset. Stop and restart require proof of runtime ownership or exit before proceeding.
+
 ## Guest ping times out
 
 Check the host runtime with `msb --version`. The stock v0.8.3 Windows release dropped external echo requests even with an explicit `icmpv4` or `icmpv6` allow rule.
