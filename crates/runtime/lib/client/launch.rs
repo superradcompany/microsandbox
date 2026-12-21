@@ -75,13 +75,26 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub required_restore_backing: bool,
 
-    /// Published-port listeners honor `network.tcp_accept_queue_size`. Older runtimes omit this
-    /// feature and would silently ignore the field, so the SDK refuses to send it to them.
+    /// Published-port listeners honor `network.tcp.accept_queue_size` (or legacy
+    /// `network.tcp_accept_queue_size`). Older runtimes omit this feature and would
+    /// silently ignore the field, so the SDK refuses to send it to them.
     #[serde(default)]
     pub tcp_accept_queue_size: bool,
 
-    /// Guest-facing TCP relays honor `network.tcp_nagle`. Older runtimes omit this
-    /// feature and would silently ignore the field, so the SDK refuses to send it to them.
+    /// Network launch JSON honors nested `network.tcp` fields
+    /// (`max_connections`, `max_inbound_connections`, `accept_queue_size`, `nagle`).
+    /// Older runtimes omit this capability and expect the flat legacy keys instead.
+    #[serde(default)]
+    pub tcp_config: bool,
+
+    /// Network launch JSON honors nested `network.udp` fields (`max_connections`).
+    /// Older runtimes omit this capability and expect the flat `max_udp_connections` key instead.
+    #[serde(default)]
+    pub udp_config: bool,
+
+    /// Guest-facing TCP relays honor `network.tcp.nagle` (or legacy `network.tcp_nagle`).
+    /// Older runtimes omit this feature and would silently ignore the field, so the SDK
+    /// refuses to send it to them.
     #[serde(default)]
     pub tcp_nagle: bool,
 

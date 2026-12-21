@@ -73,7 +73,14 @@ pub async fn prepare<C: ConnectionTrait>(db: &C, version: &Version) -> Result<()
         for row in rows {
             let id: i64 = row.try_get("", "id")?;
             let raw: String = row.try_get("", "payload")?;
-            reject_store_secret_sources_in_caller_overrides(&raw).map_err(|reason| {
+            if requires_store_secret_downgrade(version) {
+                reject_store_secret_sources_in_caller_overrides(&raw).map_err(|reason| {
+                    DbErr::Custom(format!(
+                        "secret_config_downgrade_unrepresentable: sandbox {id} caller_config_overrides: {reason}"
+                    ))
+                })?;
+            }
+            reject_nested_transport_config_in_caller_overrides(&raw).map_err(|reason| {
                 DbErr::Custom(format!(
                     "secret_config_downgrade_unrepresentable: sandbox {id} caller_config_overrides: {reason}"
                 ))
@@ -101,8 +108,11 @@ pub fn to_previous_version(raw: &str, version: &Version) -> Result<Option<String
     ) {
         reject_isolated_image_cache_dir(raw)?;
     }
-    if requires_downgrade(version) {
+    if requires_store_secret_downgrade(version) {
         reject_store_secret_sources(raw)?;
+    }
+    if requires_downgrade(version) {
+        reject_nested_transport_config(raw)?;
     }
     match (version.major, version.minor, version.patch) {
         (0, 6, patch) => to_v0_6(raw, patch),
@@ -115,6 +125,10 @@ pub fn to_previous_version(raw: &str, version: &Version) -> Result<Option<String
 /// Whether this destination requires saved-config conversion or representability checks.
 /// Installation support and downgrade floors are checked by the caller.
 pub fn requires_downgrade(version: &Version) -> bool {
+    matches!((version.major, version.minor), (0, 6) | (0, 7) | (0, 8))
+}
+
+fn requires_store_secret_downgrade(version: &Version) -> bool {
     matches!(
         (version.major, version.minor, version.patch),
         (0, 6, _) | (0, 7, _) | (0, 8, 0..=4)
@@ -160,6 +174,46 @@ fn reject_store_secret_sources(raw: &str) -> Result<(), &'static str> {
         == Some("store");
     if secret_uses_store || proxy_uses_store {
         return Err("host secret store references require v0.8.5 or later");
+    }
+    Ok(())
+}
+
+fn reject_nested_transport_config(raw: &str) -> Result<(), &'static str> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid configuration JSON")?;
+    reject_nested_transport_at(&value, "/network/tcp", "/network/udp")
+}
+
+fn reject_nested_transport_config_in_caller_overrides(raw: &str) -> Result<(), &'static str> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid configuration JSON")?;
+    reject_nested_transport_at(
+        &value,
+        "/caller_config_overrides/network/tcp",
+        "/caller_config_overrides/network/udp",
+    )
+}
+
+fn reject_nested_transport_at(
+    value: &Value,
+    tcp_pointer: &str,
+    udp_pointer: &str,
+) -> Result<(), &'static str> {
+    for (pointer, message) in [
+        (
+            tcp_pointer,
+            "nested network.tcp configuration requires v0.9.0 or later",
+        ),
+        (
+            udp_pointer,
+            "nested network.udp configuration requires v0.9.0 or later",
+        ),
+    ] {
+        let has_nested = value
+            .pointer(pointer)
+            .and_then(Value::as_object)
+            .is_some_and(|section| section.values().any(|entry| !entry.is_null()));
+        if has_nested {
+            return Err(message);
+        }
     }
     Ok(())
 }
@@ -253,7 +307,7 @@ mod tests {
 
     #[test]
     fn current_rc_needs_no_historical_saved_config_projection() {
-        let version = Version::parse("0.8.5-rc.1").unwrap();
+        let version = Version::parse("0.9.0-rc.1").unwrap();
         assert!(!requires_downgrade(&version));
         assert!(!requires_rewrite(&version));
         assert!(to_previous_version("{}", &Version::parse("0.8.0-rc.1").unwrap()).is_err());
@@ -363,21 +417,21 @@ mod tests {
     }
 
     #[test]
-    fn downgrade_target_gates_cover_releases_before_0_8_5() {
+    fn downgrade_target_gates_cover_releases_before_0_9_0() {
         for version in [
             "0.6.0", "0.6.18", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.6",
-            "0.7.7", "0.8.0", "0.8.1", "0.8.2", "0.8.4",
+            "0.7.7", "0.8.0", "0.8.1", "0.8.2", "0.8.4", "0.8.5",
         ] {
             assert!(requires_downgrade(&Version::parse(version).unwrap()));
         }
         for version in [
             "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7", "0.8.0",
-            "0.8.1", "0.8.2", "0.8.4",
+            "0.8.1", "0.8.2", "0.8.4", "0.8.5",
         ] {
             assert!(!requires_rewrite(&Version::parse(version).unwrap()));
         }
         assert!(requires_rewrite(&Version::parse("0.6.18").unwrap()));
-        for version in ["0.5.0", "0.8.5", "1.6.0"] {
+        for version in ["0.5.0", "0.9.0", "1.6.0"] {
             assert!(!requires_downgrade(&Version::parse(version).unwrap()));
         }
     }
@@ -646,5 +700,53 @@ mod tests {
         })
         .to_string();
         assert!(reject_store_secret_sources_in_caller_overrides(&with_env).is_ok());
+    }
+
+    #[test]
+    fn nested_transport_config_is_rejected_on_downgrade_to_older_releases() {
+        let with_nested_tcp = serde_json::json!({
+            "name": "sandbox-1",
+            "network": {
+                "tcp": { "max_connections": 64 }
+            }
+        })
+        .to_string();
+        let with_nested_udp = serde_json::json!({
+            "name": "sandbox-1",
+            "network": {
+                "udp": { "max_connections": 32 }
+            }
+        })
+        .to_string();
+        let with_empty = serde_json::json!({
+            "name": "sandbox-1",
+            "network": { "tcp": {}, "udp": {} }
+        })
+        .to_string();
+
+        for target in ["0.6.18", "0.7.16", "0.8.4", "0.8.5"] {
+            let version = Version::parse(target).unwrap();
+            let err = to_previous_version(&with_nested_tcp, &version).unwrap_err();
+            assert!(err.contains("network.tcp"), "{target}: {err}");
+            let err = to_previous_version(&with_nested_udp, &version).unwrap_err();
+            assert!(err.contains("network.udp"), "{target}: {err}");
+            assert!(to_previous_version(&with_empty, &version).is_ok());
+        }
+        assert!(to_previous_version(&with_nested_tcp, &Version::parse("0.9.0").unwrap()).is_ok());
+        assert!(to_previous_version(&with_nested_udp, &Version::parse("0.9.0").unwrap()).is_ok());
+
+        let digest = [0u8; 32];
+        let with_nested_override = serde_json::json!({
+            "config_digest": digest,
+            "caller_config_overrides": {
+                "network": { "tcp": { "max_connections": 64 } }
+            }
+        })
+        .to_string();
+        assert!(
+            reject_nested_transport_config_in_caller_overrides(&with_nested_override)
+                .unwrap_err()
+                .contains("network.tcp")
+        );
     }
 }

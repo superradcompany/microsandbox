@@ -620,14 +620,51 @@ pub struct HttpConfig {
     pub secret_deny_message: Option<String>,
 }
 
-/// Complete network specification for a sandbox.
-///
-/// Common, backend-visible fields are typed directly. Rich local-engine subdocuments such as policy, DNS, TLS, secrets, and interface overrides are carried as JSON so the shared contract can preserve them without depending on the local networking engine crate.
-#[derive(Debug, Clone, Serialize, Deserialize, ConfigPatch)]
+/// TCP relay and connection settings for a sandbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigPatch)]
 #[config_patch(serde_lossless)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]
+pub struct TcpConfig {
+    /// TCP connection cap. Omitted uses the runtime default; zero is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+
+    /// Active inbound TCP connection cap across published ports. Omitted uses the runtime default; zero is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_inbound_connections: Option<usize>,
+
+    /// Accept-queue depth for published TCP port listeners, `1..=2147483647`. Omitted is 1024.
+    /// The host kernel clamps it to `net.core.somaxconn` (Linux) or `kern.ipc.somaxconn` (macOS).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept_queue_size: Option<u32>,
+
+    /// Enable Nagle batching on guest-facing TCP relays.
+    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nagle: Option<bool>,
+}
+
+/// UDP relay settings for a sandbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigPatch)]
+#[config_patch(serde_lossless)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+pub struct UdpConfig {
+    /// Max concurrent UDP relay sessions. Omitted is unlimited for single-tenant and 1024 for multi-tenant; zero means unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+}
+
+/// Complete network specification for a sandbox.
+///
+/// Common, backend-visible fields are typed directly. Rich local-engine subdocuments such as policy, DNS, TLS, secrets, and interface overrides are carried as JSON so the shared contract can preserve them without depending on the local networking engine crate.
+#[derive(Debug, Clone, Serialize, ConfigPatch)]
+#[config_patch(serde_lossless, custom_deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct NetworkSpec {
     /// Whether networking is enabled for this sandbox.
     pub enabled: bool,
@@ -662,28 +699,15 @@ pub struct NetworkSpec {
     #[config_patch(nested)]
     pub secrets: Option<SecretsConfig>,
 
-    /// TCP connection cap. `max_connections` is a deprecated configuration alias.
-    // Keep saved configurations readable by releases that predate the TCP-specific name.
-    #[serde(rename = "max_connections", alias = "max_tcp_connections")]
-    pub max_tcp_connections: Option<usize>,
+    /// TCP relay and connection settings.
+    #[config_patch(nested)]
+    #[serde(skip_serializing_if = "TcpConfig::is_default")]
+    pub tcp: TcpConfig,
 
-    /// Active inbound TCP connection cap across published ports. Omitted uses the runtime default; zero is unlimited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_inbound_tcp_connections: Option<usize>,
-
-    /// Max concurrent UDP relay sessions. Omitted is unlimited for single-tenant and 1024 for multi-tenant; zero means unlimited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_udp_connections: Option<usize>,
-
-    /// Accept-queue depth for published TCP port listeners, `1..=2147483647`. Omitted is 1024.
-    /// The host kernel clamps it to `net.core.somaxconn` (Linux) or `kern.ipc.somaxconn` (macOS).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_accept_queue_size: Option<u32>,
-
-    /// Enable Nagle batching on guest-facing TCP relays.
-    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_nagle: Option<bool>,
+    /// UDP relay settings.
+    #[config_patch(nested)]
+    #[serde(skip_serializing_if = "UdpConfig::is_default")]
+    pub udp: UdpConfig,
 
     /// Local network rate limits. Missing means unlimited in both directions.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -691,7 +715,6 @@ pub struct NetworkSpec {
     pub rate_limiter: Option<NetworkRateLimiterConfig>,
 
     /// NAT64 `/96` prefixes for policy classification.
-    #[serde(default = "default_nat64_prefixes")]
     #[cfg_attr(feature = "ts", ts(type = "Array<string>"))]
     #[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
     pub nat64_prefixes: Vec<Ipv6Network>,
@@ -701,7 +724,6 @@ pub struct NetworkSpec {
 
     /// HTTP denial response settings.
     #[config_patch(nested)]
-    #[serde(default)]
     pub http: HttpConfig,
 
     /// Proxy used for outbound sandbox connections and supported datagram flows.
@@ -1342,6 +1364,20 @@ pub enum LogSource {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl TcpConfig {
+    /// Whether every TCP setting uses its built-in default.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl UdpConfig {
+    /// Whether every UDP setting uses its built-in default.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
 
 impl SandboxResourcesPatch {
     /// Whether this patch explicitly sets the initial vCPU count, even to its default value.
@@ -1997,17 +2033,244 @@ impl Default for NetworkSpec {
             tls: None,
             strict: true,
             secrets: None,
-            max_tcp_connections: None,
-            max_udp_connections: None,
-            tcp_accept_queue_size: None,
-            tcp_nagle: None,
-            max_inbound_tcp_connections: None,
+            tcp: TcpConfig::default(),
+            udp: UdpConfig::default(),
             rate_limiter: None,
             nat64_prefixes: default_nat64_prefixes(),
             trust_host_cas: false,
             outbound_proxy: None,
             http: HttpConfig::default(),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawNetworkSpec {
+            #[serde(default = "default_true")]
+            enabled: bool,
+            #[serde(default)]
+            interface: Option<InterfaceOverrides>,
+            #[serde(default)]
+            ports: Vec<PublishedPortSpec>,
+            #[serde(default)]
+            policy: Option<NetworkPolicy>,
+            #[serde(default)]
+            dns: Option<DnsConfig>,
+            #[serde(default)]
+            tls: Option<TlsConfig>,
+            #[serde(default = "default_true")]
+            strict: bool,
+            #[serde(default)]
+            secrets: Option<SecretsConfig>,
+            // Legacy flat transport fields accepted for saved configs and older producers.
+            #[serde(default, rename = "max_connections", alias = "max_tcp_connections")]
+            legacy_max_connections: Option<usize>,
+            #[serde(default, rename = "max_inbound_tcp_connections")]
+            legacy_max_inbound_connections: Option<usize>,
+            #[serde(default, rename = "max_udp_connections")]
+            legacy_max_udp_connections: Option<usize>,
+            #[serde(default, rename = "tcp_accept_queue_size")]
+            legacy_accept_queue_size: Option<u32>,
+            #[serde(default, rename = "tcp_nagle")]
+            legacy_tcp_nagle: Option<bool>,
+            #[serde(default)]
+            tcp: TcpConfig,
+            #[serde(default)]
+            udp: UdpConfig,
+            #[serde(default)]
+            rate_limiter: Option<NetworkRateLimiterConfig>,
+            #[serde(default = "default_nat64_prefixes")]
+            nat64_prefixes: Vec<Ipv6Network>,
+            #[serde(default)]
+            trust_host_cas: bool,
+            #[serde(default)]
+            http: HttpConfig,
+            #[serde(default)]
+            outbound_proxy: Option<OutboundProxy>,
+        }
+
+        let raw = RawNetworkSpec::deserialize(deserializer)?;
+        let mut tcp = raw.tcp;
+        let mut udp = raw.udp;
+
+        if let Some(legacy) = raw.legacy_max_connections {
+            if tcp.max_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_connections` and `tcp.max_connections`",
+                ));
+            }
+            tcp.max_connections = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_max_inbound_connections {
+            if tcp.max_inbound_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_inbound_tcp_connections` and `tcp.max_inbound_connections`",
+                ));
+            }
+            tcp.max_inbound_connections = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_accept_queue_size {
+            if tcp.accept_queue_size.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `tcp_accept_queue_size` and `tcp.accept_queue_size`",
+                ));
+            }
+            tcp.accept_queue_size = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_tcp_nagle {
+            if tcp.nagle.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `tcp_nagle` and `tcp.nagle`",
+                ));
+            }
+            tcp.nagle = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_max_udp_connections {
+            if udp.max_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_udp_connections` and `udp.max_connections`",
+                ));
+            }
+            udp.max_connections = Some(legacy);
+        }
+
+        Ok(Self {
+            enabled: raw.enabled,
+            interface: raw.interface,
+            ports: raw.ports,
+            policy: raw.policy,
+            dns: raw.dns,
+            tls: raw.tls,
+            strict: raw.strict,
+            secrets: raw.secrets,
+            tcp,
+            udp,
+            rate_limiter: raw.rate_limiter,
+            nat64_prefixes: raw.nat64_prefixes,
+            trust_host_cas: raw.trust_host_cas,
+            http: raw.http,
+            outbound_proxy: raw.outbound_proxy,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkSpecPatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawNetworkSpecPatch {
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            enabled: Option<bool>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            interface: Option<InterfaceOverridesPatch>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            ports: Option<Vec<PublishedPortSpec>>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            policy: Option<NetworkPolicy>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            dns: Option<DnsConfigPatch>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            tls: Option<TlsConfigPatch>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            strict: Option<bool>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            secrets: Option<SecretsConfigPatch>,
+            // Legacy flat transport keys accepted for older JSON patches and saved caller overrides.
+            #[serde(default, rename = "max_connections", alias = "max_tcp_connections")]
+            legacy_max_connections: Option<usize>,
+            #[serde(default, rename = "max_inbound_tcp_connections")]
+            legacy_max_inbound_connections: Option<usize>,
+            #[serde(default, rename = "max_udp_connections")]
+            legacy_max_udp_connections: Option<usize>,
+            #[serde(default, rename = "tcp_accept_queue_size")]
+            legacy_accept_queue_size: Option<u32>,
+            #[serde(default, rename = "tcp_nagle")]
+            legacy_tcp_nagle: Option<bool>,
+            #[serde(default)]
+            tcp: TcpConfigPatch,
+            #[serde(default)]
+            udp: UdpConfigPatch,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            rate_limiter: Option<NetworkRateLimiterConfigPatch>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            nat64_prefixes: Option<Vec<Ipv6Network>>,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            trust_host_cas: Option<bool>,
+            #[serde(default)]
+            http: HttpConfigPatch,
+            #[serde(default, deserialize_with = "crate::helpers::deserialize_present")]
+            outbound_proxy: Option<Option<OutboundProxy>>,
+        }
+
+        let raw = RawNetworkSpecPatch::deserialize(deserializer)?;
+        let mut tcp = raw.tcp;
+        let mut udp = raw.udp;
+
+        if let Some(legacy) = raw.legacy_max_connections {
+            if tcp.max_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_connections` and `tcp.max_connections`",
+                ));
+            }
+            tcp.max_connections = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_max_inbound_connections {
+            if tcp.max_inbound_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_inbound_tcp_connections` and `tcp.max_inbound_connections`",
+                ));
+            }
+            tcp.max_inbound_connections = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_accept_queue_size {
+            if tcp.accept_queue_size.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `tcp_accept_queue_size` and `tcp.accept_queue_size`",
+                ));
+            }
+            tcp.accept_queue_size = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_tcp_nagle {
+            if tcp.nagle.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `tcp_nagle` and `tcp.nagle`",
+                ));
+            }
+            tcp.nagle = Some(legacy);
+        }
+        if let Some(legacy) = raw.legacy_max_udp_connections {
+            if udp.max_connections.is_some() {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both `max_udp_connections` and `udp.max_connections`",
+                ));
+            }
+            udp.max_connections = Some(legacy);
+        }
+
+        Ok(Self {
+            enabled: raw.enabled,
+            interface: raw.interface,
+            ports: raw.ports,
+            policy: raw.policy,
+            dns: raw.dns,
+            tls: raw.tls,
+            strict: raw.strict,
+            secrets: raw.secrets,
+            tcp,
+            udp,
+            rate_limiter: raw.rate_limiter,
+            nat64_prefixes: raw.nat64_prefixes,
+            trust_host_cas: raw.trust_host_cas,
+            http: raw.http,
+            outbound_proxy: raw.outbound_proxy,
+        })
     }
 }
 

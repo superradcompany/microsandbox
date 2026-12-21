@@ -54,6 +54,35 @@ wrapMethodWithErrorMap(napi.NetworkBuilder, "secret");
 wrapMethodWithErrorMap(napi.SandboxBuilder, "secret");
 wrapMethodWithErrorMap(napi.VolumeBuilder, "create");
 
+// Rust's `NetworkSpec` / `NetworkConfig` serialize transport settings under
+// nested `tcp` and `udp` objects (omitted when default). Project the flat
+// TypeScript `NetworkConfig` properties and deprecated `maxConnections` getter
+// onto built configs while leaving `tcp` / `udp` intact.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function projectNetworkTransportFields(network: Record<string, any>): void {
+  const tcp = network.tcp as Record<string, unknown> | undefined;
+  const udp = network.udp as Record<string, unknown> | undefined;
+  network.maxTcpConnections =
+    tcp && tcp.maxConnections !== undefined
+      ? tcp.maxConnections
+      : (network.maxConnections ?? null);
+  network.maxUdpConnections =
+    udp && udp.maxConnections !== undefined
+      ? udp.maxConnections
+      : (network.maxUdpConnections ?? null);
+  if (tcp && tcp.acceptQueueSize !== undefined) {
+    network.tcpAcceptQueueSize = tcp.acceptQueueSize;
+  }
+  if (tcp && tcp.maxInboundConnections !== undefined) {
+    network.maxInboundTcpConnections = tcp.maxInboundConnections;
+  }
+  // Preserve the deprecated read accessor on built configurations.
+  Object.defineProperty(network, "maxConnections", {
+    get: () => network.maxTcpConnections,
+    enumerable: false,
+  });
+}
+
 // `SandboxBuilder.build()` natively returns the JSON-serialized config
 // (snake_case). Replace it with a TS-side wrapper that parses and
 // key-maps to camelCase so consumers get a plain JS object.
@@ -70,12 +99,9 @@ wrapMethodWithErrorMap(napi.VolumeBuilder, "create");
         throw mapNapiError(e);
       }
       const config = remapKeysToCamel(JSON.parse(json));
-      // Preserve the deprecated read accessor on built configurations.
-      config.network.maxTcpConnections = config.network.maxConnections;
-      Object.defineProperty(config.network, "maxConnections", {
-        get: () => config.network.maxTcpConnections,
-        enumerable: false,
-      });
+      if (config.network) {
+        projectNetworkTransportFields(config.network);
+      }
       return config;
     };
     Object.defineProperty(proto, "__buildWrapped", {
@@ -125,12 +151,7 @@ hideMethod(napi.SandboxBuilder, "attachWithBuilder");
         throw mapNapiError(e);
       }
       const config = remapKeysToCamel(JSON.parse(json));
-      // Preserve the deprecated read accessor on built configurations.
-      config.maxTcpConnections = config.maxConnections;
-      Object.defineProperty(config, "maxConnections", {
-        get: () => config.maxTcpConnections,
-        enumerable: false,
-      });
+      projectNetworkTransportFields(config);
       return config;
     };
     Object.defineProperty(proto, "__buildWrapped", {

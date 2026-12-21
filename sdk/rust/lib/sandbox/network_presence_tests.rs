@@ -290,7 +290,7 @@ fn fluent_policy_selection_clears_uncertainty_but_other_network_edits_do_not() {
         .violation_action
         .clone();
     let unrelated = SandboxBuilder::from(historical.clone())
-        .network(|network| network.max_tcp_connections(123))
+        .network(|network| network.tcp(|t| t.max_connections(123)))
         .finish(None, None)
         .unwrap();
     assert!(unknown(&project(&raw(&unrelated)).secrets));
@@ -569,7 +569,7 @@ fn fluent_policy_edits_do_not_certify_untouched_fields_or_unknown_list_prefixes(
     record.as_object_mut().unwrap().remove("field_presence");
     let absent: SandboxConfig = serde_json::from_value(record).unwrap();
     let unrelated = SandboxBuilder::from(absent)
-        .network(|n| n.max_tcp_connections(123))
+        .network(|n| n.tcp(|t| t.max_connections(123)))
         .finish(None, None)
         .unwrap();
     assert!(unknown(&project(&raw(&unrelated)).tls));

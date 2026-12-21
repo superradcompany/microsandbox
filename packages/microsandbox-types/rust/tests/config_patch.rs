@@ -514,3 +514,66 @@ fn replacement_queries_preserve_native_patch_intent_without_changing_wire_behavi
             .replaces_labels()
     );
 }
+
+#[test]
+fn network_spec_patch_deserializes_legacy_transport_keys_and_preserves_explicit_clears() {
+    let legacy: SandboxSpecPatch = serde_json::from_value(serde_json::json!({
+        "network": {
+            "max_connections": 64,
+            "max_inbound_tcp_connections": 16,
+            "tcp_accept_queue_size": 2048,
+            "tcp_nagle": true,
+            "max_udp_connections": 32,
+            "outbound_proxy": null
+        }
+    }))
+    .unwrap();
+    assert_eq!(legacy.network.tcp.max_connections, Some(64));
+    assert_eq!(legacy.network.tcp.max_inbound_connections, Some(16));
+    assert_eq!(legacy.network.tcp.accept_queue_size, Some(2048));
+    assert_eq!(legacy.network.tcp.nagle, Some(true));
+    assert_eq!(legacy.network.udp.max_connections, Some(32));
+    assert_eq!(legacy.network.outbound_proxy, Some(None));
+
+    let mut target = SandboxSpec::default();
+    target.network.outbound_proxy = Some(
+        serde_json::from_value(serde_json::json!({
+            "protocol": "http_connect",
+            "address": "127.0.0.1:8080"
+        }))
+        .unwrap(),
+    );
+    legacy.apply_to(&mut target);
+    assert_eq!(target.network.tcp.max_connections, Some(64));
+    assert_eq!(target.network.tcp.max_inbound_connections, Some(16));
+    assert_eq!(target.network.tcp.accept_queue_size, Some(2048));
+    assert_eq!(target.network.tcp.nagle, Some(true));
+    assert_eq!(target.network.udp.max_connections, Some(32));
+    assert!(target.network.outbound_proxy.is_none());
+
+    // `max_tcp_connections` alias and `null` legacy transport keys are accepted.
+    let alias: SandboxSpecPatch = serde_json::from_value(serde_json::json!({
+        "network": {
+            "max_tcp_connections": 128,
+            "max_udp_connections": null
+        }
+    }))
+    .unwrap();
+    assert_eq!(alias.network.tcp.max_connections, Some(128));
+    assert_eq!(alias.network.udp.max_connections, None);
+
+    // Conflicting flat and nested transport keys are rejected.
+    for duplicate in [
+        serde_json::json!({"network": {"max_connections": 64, "tcp": {"max_connections": 32}}}),
+        serde_json::json!({"network": {"max_tcp_connections": 64, "tcp": {"max_connections": 32}}}),
+        serde_json::json!({"network": {"max_inbound_tcp_connections": 16, "tcp": {"max_inbound_connections": 8}}}),
+        serde_json::json!({"network": {"tcp_accept_queue_size": 2048, "tcp": {"accept_queue_size": 1024}}}),
+        serde_json::json!({"network": {"tcp_nagle": true, "tcp": {"nagle": false}}}),
+        serde_json::json!({"network": {"max_udp_connections": 32, "udp": {"max_connections": 16}}}),
+    ] {
+        assert!(
+            serde_json::from_value::<SandboxSpecPatch>(duplicate.clone()).is_err(),
+            "{duplicate}"
+        );
+    }
+}

@@ -4,7 +4,7 @@ use microsandbox_types::snapshot::saved_config::SavedNetworkConfig;
 use microsandbox_types::{
     DnsConfig, DnsConfigPatch, HttpConfigPatch, NetworkRateLimiterConfig,
     NetworkRateLimiterConfigPatch, NetworkSpec, NetworkSpecPatch, OutboundProxy, RateLimiterConfig,
-    TlsConfig, TlsConfigPatch,
+    TcpConfigPatch, TlsConfig, TlsConfigPatch,
 };
 use serde_json::{Value, json};
 
@@ -94,7 +94,7 @@ fn explicit_clear_precedes_explicit_override_and_keeps_siblings() {
     });
     let source = saved(json!({"max_tcp_connections":value(json!(55))}));
     let explicit = NetworkSpecPatch::new()
-        .max_tcp_connections(0)
+        .tcp(TcpConfigPatch::new().max_connections(0))
         .http(HttpConfigPatch::new().network_deny_message(String::new()));
     let result = native(&plan(
         &source,
@@ -106,7 +106,7 @@ fn explicit_clear_precedes_explicit_override_and_keeps_siblings() {
             NetworkPolicyClear::DnsQueryTimeout,
         ],
     ));
-    assert_eq!(result.max_tcp_connections, Some(0));
+    assert_eq!(result.tcp.max_connections, Some(0));
     assert_eq!(result.http.network_deny_message.as_deref(), Some(""));
     assert_eq!(result.http.secret_deny_message.as_deref(), Some("keep"));
     assert_eq!(result.dns.unwrap().query_timeout_ms, 5000);
@@ -275,10 +275,15 @@ fn all_recorded_builtin_policy_fields_replace_prior_values() {
     }));
     let mut lower = NetworkSpec {
         enabled: false,
-        max_tcp_connections: Some(9),
-        max_inbound_tcp_connections: Some(8),
-        max_udp_connections: Some(7),
-        tcp_accept_queue_size: Some(6),
+        tcp: microsandbox_types::TcpConfig {
+            max_connections: Some(9),
+            max_inbound_connections: Some(8),
+            accept_queue_size: Some(6),
+            nagle: None,
+        },
+        udp: microsandbox_types::UdpConfig {
+            max_connections: Some(7),
+        },
         nat64_prefixes: vec![],
         ..Default::default()
     };
@@ -289,13 +294,13 @@ fn all_recorded_builtin_policy_fields_replace_prior_values() {
     assert_eq!(result.enabled, defaults.enabled);
     assert_eq!(result.strict, defaults.strict);
     assert!(result.policy.is_none());
-    assert_eq!(result.max_tcp_connections, defaults.max_tcp_connections);
+    assert_eq!(result.tcp.max_connections, defaults.tcp.max_connections);
     assert_eq!(
-        result.max_inbound_tcp_connections,
-        defaults.max_inbound_tcp_connections
+        result.tcp.max_inbound_connections,
+        defaults.tcp.max_inbound_connections
     );
-    assert_eq!(result.max_udp_connections, defaults.max_udp_connections);
-    assert_eq!(result.tcp_accept_queue_size, defaults.tcp_accept_queue_size);
+    assert_eq!(result.udp.max_connections, defaults.udp.max_connections);
+    assert_eq!(result.tcp.accept_queue_size, defaults.tcp.accept_queue_size);
     assert_eq!(result.nat64_prefixes, defaults.nat64_prefixes);
     assert_eq!(
         serde_json::to_value(&result.http).unwrap(),

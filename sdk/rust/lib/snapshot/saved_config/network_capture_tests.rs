@@ -692,3 +692,53 @@ fn network_capture_nested_missing_fields_cannot_gain_implicit_authority() {
             .max_tcp_connections
     ));
 }
+
+#[test]
+fn project_network_reads_transport_settings_from_nested_tcp_and_udp_objects() {
+    let mut raw = source();
+    let net = raw["network"].as_object_mut().unwrap();
+    net.remove("max_connections");
+    net.remove("max_inbound_tcp_connections");
+    net.remove("max_udp_connections");
+    net.remove("tcp_accept_queue_size");
+    net.insert(
+        "tcp".into(),
+        json!({
+            "max_connections": 64,
+            "max_inbound_connections": 16,
+            "accept_queue_size": 2048,
+            "nagle": true
+        }),
+    );
+    net.insert("udp".into(), json!({"max_connections": 32}));
+
+    let saved = capture(&raw, NetworkCaptureBindings::default()).unwrap();
+    assert_eq!(
+        saved
+            .max_tcp_connections
+            .as_ref()
+            .and_then(SavedValue::value),
+        Some(&64)
+    );
+    assert_eq!(
+        saved
+            .max_inbound_tcp_connections
+            .as_ref()
+            .and_then(SavedValue::value),
+        Some(&16)
+    );
+    assert_eq!(
+        saved
+            .max_udp_connections
+            .as_ref()
+            .and_then(SavedValue::value),
+        Some(&32)
+    );
+    assert_eq!(
+        saved
+            .tcp_accept_queue_size
+            .as_ref()
+            .and_then(SavedValue::value),
+        Some(&2048)
+    );
+}
