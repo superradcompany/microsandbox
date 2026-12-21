@@ -3403,9 +3403,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaef8a8be16a019f8d706ceab4919839bcb71b079393cec5ca4fa69c169acf6e"
+checksum = "f640c3957551f6ffab5ba94f4f83532a0b8278757fdda97b4141a487d571c783"
 dependencies = [
  "age",
  "anyhow",
@@ -3472,9 +3472,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agent-client"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5248a3bfc86d960f32e49be03886e5146f57f90856e13af1e6abe0103207ed"
+checksum = "9720796634f550f5d93ef588332d9271142139dc978898353ff6dfb12ad073f5"
 dependencies = [
  "bytes",
  "ciborium",
@@ -3493,9 +3493,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-control-client"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7498f0dd5e65c28c28c3f28c4c1e1e7b9ad69eef0b5b36d585d571956acc6c74"
+checksum = "f2fd76628c09734715f5fe5c4f5cdd837443b6e2d3521446575301a171bf1425"
 dependencies = [
  "microsandbox-protocol",
  "microsandbox-protocol-client",
@@ -3510,9 +3510,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-db"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd93e3ac84aabfd10ddc6092212b1890547de8bf439447a702678fc846bb57be"
+checksum = "d47ba7e16335bf2774b173fed4f80d33b69951adaa9a8862354d474ea1a8e82a"
 dependencies = [
  "async-trait",
  "libc",
@@ -3529,9 +3529,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-filesystem"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3197eb6fdc4aaef0a5a9388252cde16db1b88a9fc23b1180d154aeb3863d5a7"
+checksum = "43764b00154087454b30002abcc36e3a84ccf298627042d8af9a10fa7178b613"
 dependencies = [
  "bincode",
  "cap-primitives",
@@ -3555,9 +3555,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-image"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "108bd8e3bdcd3c39587525d074a8a2d313ad20152942dcc4aedcedbdb59cfada"
+checksum = "a8d209ef171746cc3bd8796c82db59a920572e48ab043d66ab0c7aa33ff673bf"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -3588,9 +3588,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c96430beb62b1ba39807a55d95758aa7975b6026bf25b74666b7fad8a3004d51"
+checksum = "eca9b61a0eeb7f73f8507f1084d1502c116aba05918de3cc942fd2f2c5b22b84"
 dependencies = [
  "chrono",
  "libc",
@@ -3600,9 +3600,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-migration"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bac0c161c7021d060c404f2eef09d445c5bf760961b394cead906157119eef41"
+checksum = "6e9d6261dd0917aecaba2f0d99e2232865fa3e3c2164a184b7130c9554f4656d"
 dependencies = [
  "microsandbox-db",
  "sea-orm-migration",
@@ -3611,9 +3611,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-network"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ae5ff18dd55e6dc9a4ec3e51e412f9048fa7ea0882780d5ebefe540fb10d193"
+checksum = "9c1961056c08a8e8150bc24e3831ba1fcabec3e4225c797c1e1723d7ba8e26bf"
 dependencies = [
  "hex",
  "hickory-proto",
@@ -3633,9 +3633,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf758dfe263c7c90d11adcdcb945b4d5d4eb9cb8cc2b009e85afb8c65adc2899"
+checksum = "be6dbda4ffa2ccb22f3908d19cf268e7005725d18e381582847cd293fa5fcca2"
 dependencies = [
  "bytes",
  "chrono",
@@ -3652,9 +3652,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol-client"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81174d7f67d538f3a0dfe2405c7c3dc9d20cf5193ade29ab052bac7ab947c5fb"
+checksum = "011fd5a76da308bef6ff9b789d1cfe1637ac4a63a77b951271ba97132dd0b4ae"
 dependencies = [
  "microsandbox-protocol",
  "serde",
@@ -3665,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-ruby"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "futures",
  "magnus",
@@ -3677,9 +3677,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-runtime"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68e680d14a25f3abb06e46c0176b211e2a325f4a95e5da6aef0fe71391f2d53d"
+checksum = "2fe9653901d763736e759274975e7e8486a2a80ef40921151344e9d355cd3760"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -3714,9 +3714,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25e36455d8ecba435e1ad35511f71a3f9012153f28d68f9d694d5874ca898e49"
+checksum = "37543401b2b0387f2a0f1a35e5bbff01a0aab6ca5b2092ee86e15e9fa57dd4d9"
 dependencies = [
  "chrono",
  "hex",
@@ -3733,9 +3733,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types-macros"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5be18ee15e96b3dda2bf99b242b0f06bd7cbde2bbec9252190f6122b3a84f404"
+checksum = "7355f1399088abf2421270080a60484474b7f0d75fdb8d8cc3520258c31195dc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3744,9 +3744,9 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-utils"
-version = "0.8.6"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec6ab16c1aabcac07f040cf9212ea3bcb42ff16a90337fbd8ca2892f5659e2de"
+checksum = "4868c9dfe669955969d79fbaed6fa9b3cf279cea7cc544ce344df16a3e6a01d3"
 dependencies = [
  "dirs",
  "libc",
