@@ -1653,5 +1653,5 @@ jobs:
     if: needs.release-context.outputs.publish == 'true' && needs.release-context.outputs.channel == 'stable'
     uses: ./.github/workflows/deploy-install-edge.yml
     with:
-      ref: ${{ needs.release-context.outputs.source_sha }}
+      source_sha: ${{ needs.release-context.outputs.source_sha }}
       attach_custom_domain: true

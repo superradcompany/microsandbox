@@ -7,7 +7,7 @@ name: Deploy / Install Edge
 on:
   workflow_call:
     inputs:
-      ref:
+      source_sha:
         description: "Git ref or commit SHA to bundle and deploy"
         type: string
         required: false
@@ -41,7 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ inputs.source_sha || github.sha }}
       - uses: pnpm/action-setup@v4
         with:
           version: 11.9.0
