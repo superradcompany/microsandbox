@@ -126,12 +126,19 @@ describe("public generic framed engine", () => {
     next.close(); await client.close();
   });
 
-  it("aborts only local waiting after admission and never replays", async () => {
+  it.each(["abort", "timeout"] as const)("preserves %s while waiting for a reply and never replays", async mode => {
     const { client, server, transport } = await pair();
     const abort = new AbortController();
-    const call = client.requestRaw(0, new Uint8Array([1]), { signal: abort.signal });
-    const failed = expect(call).rejects.toMatchObject({ code: "cancelled", delivery: "unknown" });
-    await read(server); abort.abort(); await failed;
+    const call = client.requestRaw(0, new Uint8Array([1]), {
+      signal: abort.signal,
+      ...(mode === "timeout" ? { requestTimeoutMs: 20 } : {}),
+    });
+    const failed = expect(call).rejects.toMatchObject({
+      code: mode === "abort" ? "cancelled" : "timeout", delivery: "unknown",
+    });
+    await read(server);
+    if (mode === "abort") abort.abort();
+    await failed;
     expect(transport.writes).toBe(1);
     await expect(client.requestRaw(0, new Uint8Array([2]))).rejects.toMatchObject({ code: "ids_exhausted" });
     await client.close();
