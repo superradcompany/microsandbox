@@ -377,6 +377,7 @@ type NetworkConfig struct {
     MaxInboundTCPConnections  *uint
     IPv4Pool                string
     IPv6Pool                string
+    Interface               *InterfaceOverrides
     NAT64Prefixes           []string
     MaxConnections          *uint
     MaxTCPConnections       *uint
@@ -447,11 +448,15 @@ The full network stack configuration passed via [`WithNetwork`](#m-withnetwork).
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>IPv4Pool</code><span className="msb-type">string</span></div>
-    <div className="msb-param-desc">Pool used to derive per-sandbox <code>/30</code> guest subnets. Defaults to <code>172.16.0.0/12</code></div>
+    <div className="msb-param-desc">Compatibility spelling for <code>Interface.IPv4Pool</code>, mutually exclusive with the nested pool field even when equal. Pool used to derive per-sandbox <code>/30</code> guest subnets. Defaults to <code>172.16.0.0/12</code></div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>IPv6Pool</code><span className="msb-type">string</span></div>
-    <div className="msb-param-desc">Pool used to derive per-sandbox <code>/64</code> guest prefixes. Defaults to <code>fd42:6d73:62::/48</code></div>
+    <div className="msb-param-desc">Compatibility spelling for <code>Interface.IPv6Pool</code>, mutually exclusive with the nested pool field even when equal. Pool used to derive per-sandbox <code>/64</code> guest prefixes. Defaults to <code>fd42:6d73:62::/48</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Interface</code><a className="msb-type" href="#interfaceoverrides">*InterfaceOverrides</a></div>
+    <div className="msb-param-desc">Full guest interface override. <code>nil</code> keeps slot-derived identity and the compatibility pools. Do not set both a nested pool and the matching <code>IPv4Pool</code> or <code>IPv6Pool</code> field</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>NAT64Prefixes</code><span className="msb-type">[]string</span></div>
@@ -516,6 +521,68 @@ HTTP *HTTPConfig
 <Tooltip tip="Not configurable on microsandbox cloud, which always returns the default JSON responses."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 Omitting `HTTP` selects JSON denial responses on supporting local runtimes and the supported legacy behavior on older runtimes. When supplying `HTTPConfig`, set `DenyResponse: true` to keep responses enabled; `false` disables them. An empty format defaults to JSON, and explicit settings require runtime support. `NetworkDenyMessage` and `SecretDenyMessage` customize the respective messages. See [HTTP denial responses](/networking/overview#http-denial-responses).
+
+### InterfaceOverrides
+
+```go
+type InterfaceOverrides struct {
+    MAC         *string
+    MTU         *uint16
+    IPv4Address *string
+    IPv6Address *string
+    IPv4Pool    *string
+    IPv6Pool    *string
+}
+```
+
+<Tooltip tip="Interface and IP-pool overrides are not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+Pin guest interface identity and derivation pools. Nil fields are derived deterministically from the sandbox slot. An identity-only object can be combined with `NetworkConfig.IPv4Pool` and `NetworkConfig.IPv6Pool`; a nested pool and the matching flat field are mutually exclusive even when equal. An empty object is treated as unset. A fixed address is not required to belong to the configured pool. These values are persisted with the sandbox configuration, so changing them requires re-creation; there is no live modification.
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MAC</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Six hex octets separated consistently by <code>:</code> or <code>-</code>, for example <code>02:4d:53:42:00:01</code>. <code>nil</code> derives from the slot. Dotted EUI-48, bare 12-hex, and EUI-64 forms are rejected</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MTU</code><span className="msb-type">*uint16</span></div>
+    <div className="msb-param-desc">1 to 65535. <code>nil</code> uses 1500; zero is rejected</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>IPv4Address</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Fixed guest IPv4 address. <code>nil</code> derives from the slot within the IPv4 pool. Not required to belong to the pool</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>IPv6Address</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Fixed guest IPv6 address. <code>nil</code> derives from the slot within the IPv6 pool. IPv4-mapped forms are rejected. Not required to belong to the pool</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>IPv4Pool</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Pool guest <code>/30</code> subnets are derived from. Defaults to <code>172.16.0.0/12</code>. Mutually exclusive with <code>NetworkConfig.IPv4Pool</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>IPv6Pool</code><span className="msb-type">*string</span></div>
+    <div className="msb-param-desc">Pool guest <code>/64</code> prefixes are derived from. Defaults to <code>fd42:6d73:62::/48</code>. Mutually exclusive with <code>NetworkConfig.IPv6Pool</code></div>
+  </div>
+</div>
+
+<Accordion title="Example">
+
+```go
+mac := "02:4d:53:42:00:01"
+mtu := uint16(9000)
+sb, err := m.CreateSandbox(ctx, "pinned",
+    m.WithImage("alpine"),
+    m.WithNetwork(&m.NetworkConfig{
+        Interface: &m.InterfaceOverrides{MAC: &mac, MTU: &mtu},
+        IPv4Pool: "10.10.0.0/16",
+    }),
+)
+```
+
+</Accordion>
 
 ### PolicyRule
 

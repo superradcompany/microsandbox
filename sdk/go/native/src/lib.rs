@@ -44,6 +44,7 @@ mod exec_adapter;
 mod exec_options;
 mod execution_result;
 mod ffi_error;
+mod fs_handle;
 mod fs_metadata;
 mod jobs;
 mod owned_response;
@@ -66,7 +67,7 @@ use std::{
     collections::HashMap,
     ffi::{CStr, CString},
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::raw::{c_char, c_uchar},
     path::PathBuf,
     sync::{
@@ -559,6 +560,15 @@ struct FfiError {
     os_error: Option<i32>,
 }
 
+impl std::fmt::Debug for FfiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiError")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct BranchManyRequest {
     names: Vec<String>,
@@ -930,6 +940,17 @@ struct TokenBucketOpts {
 }
 
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct InterfaceOverridesOpts {
+    mac: Option<String>,
+    mtu: Option<u16>,
+    ipv4_address: Option<String>,
+    ipv6_address: Option<String>,
+    ipv4_pool: Option<String>,
+    ipv6_pool: Option<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
 struct NetworkOpts {
     /// Removed preset field retained only to return migration guidance instead
     /// of silently accepting JSON from an older Go SDK.
@@ -962,6 +983,8 @@ struct NetworkOpts {
     ipv4_pool: Option<String>,
     /// IPv6 pool used to derive per-sandbox /64 guest prefixes.
     ipv6_pool: Option<String>,
+    /// Guest interface overrides, including nested pool overrides.
+    interface: Option<InterfaceOverridesOpts>,
     /// NAT64 /96 prefixes for policy classification.
     #[serde(default)]
     nat64_prefixes: Vec<String>,
@@ -1489,6 +1512,133 @@ fn apply_outbound_proxy(
     })
 }
 
+fn parse_interface_mac(raw: &str) -> Result<[u8; 6], FfiError> {
+    if raw.contains('.') {
+        return Err(FfiError::invalid_argument(format!(
+            "network.interface.mac {raw:?} must use ':' or '-' between hex octets"
+        )));
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() != 17 {
+        return Err(FfiError::invalid_argument(format!(
+            "network.interface.mac {raw:?} must have six colon- or hyphen-separated hex octets"
+        )));
+    }
+    let separator = bytes[2];
+    if !matches!(separator, b':' | b'-') {
+        return Err(FfiError::invalid_argument(format!(
+            "network.interface.mac {raw:?} must use ':' or '-' between hex octets"
+        )));
+    }
+
+    let mut octets = [0u8; 6];
+    for (index, octet) in octets.iter_mut().enumerate() {
+        let start = index * 3;
+        if index > 0 && bytes[start - 1] != separator {
+            return Err(FfiError::invalid_argument(format!(
+                "network.interface.mac {raw:?} must use one consistent separator"
+            )));
+        }
+        let high = hex_nibble(bytes[start]).ok_or_else(|| {
+            FfiError::invalid_argument(format!(
+                "network.interface.mac {raw:?} contains a non-hex octet"
+            ))
+        })?;
+        let low = hex_nibble(bytes[start + 1]).ok_or_else(|| {
+            FfiError::invalid_argument(format!(
+                "network.interface.mac {raw:?} contains a non-hex octet"
+            ))
+        })?;
+        *octet = (high << 4) | low;
+    }
+
+    Ok(octets)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn interface_identity_overrides(
+    interface: &InterfaceOverridesOpts,
+) -> Result<microsandbox_network::config::InterfaceOverrides, FfiError> {
+    let mac = interface
+        .mac
+        .as_deref()
+        .map(parse_interface_mac)
+        .transpose()?;
+
+    if interface.mtu == Some(0) {
+        return Err(FfiError::invalid_argument(
+            "network.interface.mtu must be between 1 and 65535",
+        ));
+    }
+    let mtu = interface.mtu;
+
+    let ipv4_address = interface
+        .ipv4_address
+        .as_deref()
+        .map(|raw| {
+            raw.parse::<Ipv4Addr>().map_err(|e| {
+                FfiError::invalid_argument(format!("network.interface.ipv4_address {raw:?}: {e}"))
+            })
+        })
+        .transpose()?;
+
+    let ipv6_address = interface
+        .ipv6_address
+        .as_deref()
+        .map(|raw| {
+            let addr = raw.parse::<Ipv6Addr>().map_err(|e| {
+                FfiError::invalid_argument(format!("network.interface.ipv6_address {raw:?}: {e}"))
+            })?;
+            if addr.to_ipv4_mapped().is_some() {
+                return Err(FfiError::invalid_argument(format!(
+                    "network.interface.ipv6_address {raw:?} must not be IPv4-mapped"
+                )));
+            }
+            Ok(addr)
+        })
+        .transpose()?;
+
+    Ok(microsandbox_network::config::InterfaceOverrides {
+        mac,
+        mtu,
+        ipv4_address,
+        ipv6_address,
+        ipv4_pool: None,
+        ipv6_pool: None,
+    })
+}
+
+fn effective_pools(net: &NetworkOpts) -> Result<(Option<String>, Option<String>), FfiError> {
+    let nested = net.interface.as_ref();
+    if net.ipv4_pool.is_some() && nested.is_some_and(|i| i.ipv4_pool.is_some()) {
+        return Err(FfiError::invalid_argument(
+            "network.ipv4_pool and network.interface.ipv4_pool are mutually exclusive",
+        ));
+    }
+    if net.ipv6_pool.is_some() && nested.is_some_and(|i| i.ipv6_pool.is_some()) {
+        return Err(FfiError::invalid_argument(
+            "network.ipv6_pool and network.interface.ipv6_pool are mutually exclusive",
+        ));
+    }
+
+    let ipv4_pool = nested
+        .and_then(|i| i.ipv4_pool.clone())
+        .or_else(|| net.ipv4_pool.clone());
+    let ipv6_pool = nested
+        .and_then(|i| i.ipv6_pool.clone())
+        .or_else(|| net.ipv6_pool.clone());
+
+    Ok((ipv4_pool, ipv6_pool))
+}
+
 fn apply_network(
     mut builder: microsandbox::sandbox::SandboxBuilder,
     net: &NetworkOpts,
@@ -1539,13 +1689,25 @@ fn apply_network(
         builder = builder.network(|n| n.policy(policy));
     }
 
-    if let Some(ref raw) = net.ipv4_pool {
+    let identity = net
+        .interface
+        .as_ref()
+        .map(interface_identity_overrides)
+        .transpose()?;
+    if let Some(overrides) = identity.filter(|o| {
+        o.mac.is_some() || o.mtu.is_some() || o.ipv4_address.is_some() || o.ipv6_address.is_some()
+    }) {
+        builder = builder.network(|n| n.interface(overrides));
+    }
+
+    let (ipv4_pool, ipv6_pool) = effective_pools(net)?;
+    if let Some(raw) = ipv4_pool {
         let pool: ipnetwork::Ipv4Network = raw
             .parse()
             .map_err(|e| FfiError::invalid_argument(format!("ipv4_pool {raw:?}: {e}")))?;
         builder = builder.network(|n| n.ipv4_pool(pool));
     }
-    if let Some(ref raw) = net.ipv6_pool {
+    if let Some(raw) = ipv6_pool {
         let pool: ipnetwork::Ipv6Network = raw
             .parse()
             .map_err(|e| FfiError::invalid_argument(format!("ipv6_pool {raw:?}: {e}")))?;
@@ -8232,6 +8394,294 @@ mod tests {
         let config = builder.build().await.unwrap();
         assert_eq!(config.spec.network.tcp_accept_queue_size, Some(4096));
         assert_eq!(config.spec.network.max_inbound_tcp_connections, Some(0));
+    }
+
+    fn interface_opts(value: serde_json::Value) -> super::InterfaceOverridesOpts {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn interface_identity_overrides_parse_identity_fields_only() {
+        for mac in ["02:4d:53:42:00:01", "02-4D-53-42-00-01"] {
+            let overrides =
+                super::interface_identity_overrides(&interface_opts(serde_json::json!({
+                    "mac": mac,
+                    "mtu": 9000,
+                    "ipv4_address": "172.16.0.5",
+                    "ipv6_address": "fd42:6d73:62::5",
+                    "ipv4_pool": "10.10.0.0/16",
+                    "ipv6_pool": "fd42:6d73:62::/48"
+                })))
+                .expect("identity overrides");
+            assert_eq!(overrides.mac, Some([0x02, 0x4d, 0x53, 0x42, 0x00, 0x01]));
+            assert_eq!(overrides.mtu, Some(9000));
+            assert_eq!(overrides.ipv4_address, Some("172.16.0.5".parse().unwrap()));
+            assert_eq!(
+                overrides.ipv6_address,
+                Some("fd42:6d73:62::5".parse().unwrap())
+            );
+            assert_eq!(overrides.ipv4_pool, None);
+            assert_eq!(overrides.ipv6_pool, None);
+        }
+    }
+
+    #[test]
+    fn interface_identity_overrides_reject_invalid_fields() {
+        for (field, value, needle) in [
+            (
+                "mac",
+                serde_json::json!("0123.4567.89ab"),
+                "network.interface.mac",
+            ),
+            (
+                "mac",
+                serde_json::json!("024d53420001"),
+                "network.interface.mac",
+            ),
+            (
+                "mac",
+                serde_json::json!("02:4d:53:42:00"),
+                "network.interface.mac",
+            ),
+            (
+                "mac",
+                serde_json::json!("02:4d-53:42:00:01"),
+                "network.interface.mac",
+            ),
+            (
+                "mac",
+                serde_json::json!("02:4d:53:42:00:zz"),
+                "network.interface.mac",
+            ),
+            (
+                "mac",
+                serde_json::json!("02:4d:53:42:00:01:02:03"),
+                "network.interface.mac",
+            ),
+            ("mtu", serde_json::json!(0), "network.interface.mtu"),
+            (
+                "ipv4_address",
+                serde_json::json!("fd42::1"),
+                "network.interface.ipv4_address",
+            ),
+            (
+                "ipv4_address",
+                serde_json::json!("::ffff:172.16.0.5"),
+                "network.interface.ipv4_address",
+            ),
+            (
+                "ipv6_address",
+                serde_json::json!("172.16.0.5"),
+                "network.interface.ipv6_address",
+            ),
+            (
+                "ipv6_address",
+                serde_json::json!("::ffff:172.16.0.5"),
+                "network.interface.ipv6_address",
+            ),
+            (
+                "ipv6_address",
+                serde_json::json!("fe80::1%eth0"),
+                "network.interface.ipv6_address",
+            ),
+        ] {
+            let err = super::interface_identity_overrides(&interface_opts(
+                serde_json::json!({ field: value }),
+            ))
+            .unwrap_err();
+            assert!(err.message.contains(needle), "{field}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn effective_pools_selects_nested_flat_or_rejects_both() {
+        let nested: super::NetworkOpts = serde_json::from_value(serde_json::json!({
+            "interface": {"ipv4_pool": "10.10.0.0/16", "ipv6_pool": "fd42:6d73:62::/48"}
+        }))
+        .unwrap();
+        assert_eq!(
+            super::effective_pools(&nested).unwrap(),
+            (
+                Some("10.10.0.0/16".into()),
+                Some("fd42:6d73:62::/48".into())
+            )
+        );
+
+        let flat: super::NetworkOpts = serde_json::from_value(serde_json::json!({
+            "ipv4_pool": "10.11.0.0/16"
+        }))
+        .unwrap();
+        assert_eq!(
+            super::effective_pools(&flat).unwrap(),
+            (Some("10.11.0.0/16".into()), None)
+        );
+        assert_eq!(
+            super::effective_pools(&super::NetworkOpts::default()).unwrap(),
+            (None, None)
+        );
+
+        for (value, needle) in [
+            (
+                serde_json::json!({"ipv4_pool": "10.0.0.0/16", "interface": {"ipv4_pool": "10.0.0.0/16"}}),
+                "network.ipv4_pool and network.interface.ipv4_pool are mutually exclusive",
+            ),
+            (
+                serde_json::json!({"ipv6_pool": "fd42::/48", "interface": {"ipv6_pool": "fd42::/48"}}),
+                "network.ipv6_pool and network.interface.ipv6_pool are mutually exclusive",
+            ),
+        ] {
+            let net: super::NetworkOpts = serde_json::from_value(value).unwrap();
+            let err = super::effective_pools(&net).unwrap_err();
+            assert!(err.message.contains(needle), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn network_interface_overrides_reach_the_sandbox_config() {
+        let net: super::NetworkOpts = serde_json::from_value(serde_json::json!({
+            "interface": {
+                "mac": "02:4d:53:42:00:01",
+                "mtu": 9000,
+                "ipv4_address": "10.88.0.2",
+                "ipv6_address": "fd42:6d73:62::2",
+                "ipv4_pool": "10.88.0.0/16",
+                "ipv6_pool": "fd42:6d73:62::/48"
+            }
+        }))
+        .unwrap();
+        let builder = microsandbox::Sandbox::builder("interface").image("alpine");
+        let builder = super::apply_network(builder, &net).expect("apply_network");
+        let config = builder.build().await.unwrap();
+        let iface = config.spec.network.interface.expect("interface");
+
+        assert_eq!(iface.mac, Some([0x02, 0x4d, 0x53, 0x42, 0x00, 0x01]));
+        assert_eq!(iface.mtu, Some(9000));
+        assert_eq!(iface.ipv4_address, Some("10.88.0.2".parse().unwrap()));
+        assert_eq!(iface.ipv6_address, Some("fd42:6d73:62::2".parse().unwrap()));
+        assert_eq!(
+            iface.ipv4_pool.map(|p| p.to_string()),
+            Some("10.88.0.0/16".into())
+        );
+        assert_eq!(
+            iface.ipv6_pool.map(|p| p.to_string()),
+            Some("fd42:6d73:62::/48".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn network_identity_overrides_keep_flat_pools() {
+        let net: super::NetworkOpts = serde_json::from_value(serde_json::json!({
+            "ipv4_pool": "10.90.0.0/16",
+            "ipv6_pool": "fd42:6d73:99::/48",
+            "interface": {
+                "mac": "02:4d:53:42:00:01",
+                "mtu": 1400,
+                "ipv4_address": "10.90.0.2",
+                "ipv6_address": "fd42:6d73:99::2"
+            }
+        }))
+        .unwrap();
+        let builder = microsandbox::Sandbox::builder("identity-pools").image("alpine");
+        let builder = super::apply_network(builder, &net).expect("apply_network");
+        let config = builder.build().await.unwrap();
+        let iface = config.spec.network.interface.expect("interface");
+
+        assert_eq!(iface.mac, Some([0x02, 0x4d, 0x53, 0x42, 0x00, 0x01]));
+        assert_eq!(iface.mtu, Some(1400));
+        assert_eq!(
+            iface.ipv4_pool.map(|p| p.to_string()),
+            Some("10.90.0.0/16".into())
+        );
+        assert_eq!(
+            iface.ipv6_pool.map(|p| p.to_string()),
+            Some("fd42:6d73:99::/48".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn network_nested_pools_only_reach_the_sandbox_config() {
+        let net: super::NetworkOpts = serde_json::from_value(serde_json::json!({
+            "interface": {"ipv4_pool": "10.92.0.0/16", "ipv6_pool": "fd42:6d73:92::/48"}
+        }))
+        .unwrap();
+        let builder = microsandbox::Sandbox::builder("nested-pools").image("alpine");
+        let builder = super::apply_network(builder, &net).expect("apply_network");
+        let config = builder.build().await.unwrap();
+        let iface = config.spec.network.interface.expect("interface");
+
+        assert!(iface.mac.is_none());
+        assert!(iface.mtu.is_none());
+        assert_eq!(
+            iface.ipv4_pool.map(|p| p.to_string()),
+            Some("10.92.0.0/16".into())
+        );
+        assert_eq!(
+            iface.ipv6_pool.map(|p| p.to_string()),
+            Some("fd42:6d73:92::/48".into())
+        );
+    }
+
+    #[test]
+    fn network_interface_opts_reject_unknown_fields() {
+        assert!(
+            serde_json::from_value::<super::NetworkOpts>(
+                serde_json::json!({"interface": {"bogus": true}})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<super::NetworkOpts>(
+                serde_json::json!({"interface": {"mtu": "9000"}})
+            )
+            .is_err()
+        );
+
+        let flat: super::NetworkOpts =
+            serde_json::from_value(serde_json::json!({"ipv4_pool": "10.93.0.0/16"})).unwrap();
+        assert!(flat.interface.is_none());
+        assert_eq!(flat.ipv4_pool.as_deref(), Some("10.93.0.0/16"));
+    }
+
+    #[test]
+    fn network_opts_accept_historical_on_secret_violation_payload() {
+        let net: super::NetworkOpts = serde_json::from_value(serde_json::json!({
+            "ipv4_pool": "10.94.0.0/16",
+            "strict": true,
+            "trust_host_cas": true,
+            "on_secret_violation": "block-and-terminate"
+        }))
+        .unwrap();
+
+        assert_eq!(net.ipv4_pool.as_deref(), Some("10.94.0.0/16"));
+        assert_eq!(net.strict, Some(true));
+        assert_eq!(net.trust_host_cas, Some(true));
+        assert!(net.secret_violation_action.is_none());
+    }
+
+    #[tokio::test]
+    async fn network_interface_invalid_pool_prefix_errors_on_either_spelling() {
+        for value in [
+            serde_json::json!({"ipv4_pool": "10.0.0.0/31"}),
+            serde_json::json!({"interface": {"ipv4_pool": "10.0.0.0/31"}}),
+        ] {
+            let net: super::NetworkOpts = serde_json::from_value(value).unwrap();
+            let builder = microsandbox::Sandbox::builder("ipv4-pool-error").image("alpine");
+            let builder = super::apply_network(builder, &net).expect("apply_network");
+            let err = builder.build().await.unwrap_err().to_string();
+            assert!(err.contains("invalid IPv4 pool"), "{err}");
+            assert!(err.contains("prefix must be /30 or shorter"), "{err}");
+        }
+        for value in [
+            serde_json::json!({"ipv6_pool": "fd42::/65"}),
+            serde_json::json!({"interface": {"ipv6_pool": "fd42::/65"}}),
+        ] {
+            let net: super::NetworkOpts = serde_json::from_value(value).unwrap();
+            let builder = microsandbox::Sandbox::builder("ipv6-pool-error").image("alpine");
+            let builder = super::apply_network(builder, &net).expect("apply_network");
+            let err = builder.build().await.unwrap_err().to_string();
+            assert!(err.contains("invalid IPv6 pool"), "{err}");
+            assert!(err.contains("prefix must be /64 or shorter"), "{err}");
+        }
     }
 
     #[tokio::test]

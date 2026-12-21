@@ -1323,6 +1323,11 @@ type NetworkConfig struct {
 	// Defaults to "fd42:6d73:62::/48".
 	IPv6Pool string
 
+	// Interface pins guest interface identity and derivation pools. Nil derives
+	// everything from the sandbox slot. Do not set both a nested pool and the
+	// matching IPv4Pool or IPv6Pool field.
+	Interface *InterfaceOverrides
+
 	// NAT64Prefixes are NAT64 /96 prefixes used for policy classification.
 	// Defaults to "64:ff9b::/96".
 	NAT64Prefixes []string
@@ -1347,6 +1352,31 @@ type NetworkConfig struct {
 
 	// HTTP configures HTTP denial responses.
 	HTTP *HTTPConfig
+}
+
+// InterfaceOverrides pins guest interface identity and derivation pools.
+// Nil fields are derived from the sandbox slot.
+type InterfaceOverrides struct {
+	// MAC is six hex octets separated consistently by ":" or "-", for
+	// example "02:4d:53:42:00:01".
+	MAC *string
+
+	// MTU is 1 to 65535. Nil uses 1500.
+	MTU *uint16
+
+	// IPv4Address pins the guest IPv4 address.
+	IPv4Address *string
+
+	// IPv6Address pins the guest IPv6 address.
+	IPv6Address *string
+
+	// IPv4Pool overrides the /30 derivation pool. Nil derives from the
+	// default or from NetworkConfig.IPv4Pool.
+	IPv4Pool *string
+
+	// IPv6Pool overrides the /64 derivation pool. Nil derives from the
+	// default or from NetworkConfig.IPv6Pool.
+	IPv6Pool *string
 }
 
 // HTTPDenyResponseFormat selects the denial response contract.
