@@ -1,0 +1,151 @@
+---
+title: Claude Code
+sidebarTitle: Claude Code
+"og:title": Run Claude Code on Cloud - Microsandbox
+description: Run Anthropic's Claude Code inside a Microsandbox Cloud sandbox
+icon: "/images/recipes/agents/claude-code.svg"
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on CLI commands). Persistent named sandboxes and [Cloud volumes](/cloud/sandboxes/volumes) require a [paid plan](/cloud/pricing).
+
+This guide installs a pinned Claude Code release inside a Node.js Cloud sandbox and uploads your project with `msb copy`. Claude Code works on the copied project inside `/workspace`, while its installation, authentication, settings, and sessions stay on the sandbox's root disk.
+
+## Run Claude Code
+
+<Steps>
+<Step title="Create the sandbox and upload your project">
+
+Create a persistent Cloud sandbox, then copy your local project directory into `/workspace` (local workstation directories cannot be mounted directly into Cloud microVMs). Replace `./my-project` with the project directory you want Claude Code to work on:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name claude-code-demo \
+  --cpus 2 --memory 4G --root-disk 4G \
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project claude-code-demo:/workspace
+```
+
+```powershell Windows
+msb create --remote --name claude-code-demo `
+  --cpus 2 --memory 4G --root-disk 4G `
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project claude-code-demo:/workspace
+```
+</CodeGroup>
+
+<Warning>
+  `msb copy` uploads every file in the directory recursively without applying `.gitignore` rules, including `.env` files, local credentials, and `.git`. Upload from a clean checkout or transfer committed files only with `git archive HEAD | msb exec --remote --stream <sandbox> -- tar -x -C /workspace`. If `/workspace` already exists (for example as a mounted volume), `msb copy ./my-project <sandbox>:/workspace` places files under `/workspace/my-project`.
+</Warning>
+
+<Tip>
+  Instead of uploading a local folder, you can clone a repository directly inside the sandbox, or pre-create a persistent [named volume](/cloud/sandboxes/volumes) (`msb volume create --remote my-workspace`) and pass `-v my-workspace:/workspace` on `msb create --remote` so your workspace survives sandbox replacement. If you authenticate with an API key, pass `--secret 'ANTHROPIC_API_KEY@api.anthropic.com'` on `msb create --remote` so the real credential stays outside the guest; see [Secrets](/cloud/sandboxes/secrets).
+</Tip>
+
+</Step>
+
+<Step title="Install and start Claude Code">
+
+Start an interactive TTY session to install the pinned package and launch Claude Code:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -t -w /workspace claude-code-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @anthropic-ai/claude-code@2.1.235 &&
+  exec claude
+'
+```
+
+```powershell Windows
+msb exec --remote -t -w /workspace claude-code-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @anthropic-ai/claude-code@2.1.235 &&
+  exec claude
+'
+```
+</CodeGroup>
+
+Choose a terminal theme, then follow the sign-in prompts. Copy the displayed login URL and open it in a browser on your host if Claude Code cannot open a browser from the sandbox.
+
+Anthropic recommends its standalone installer for normal host installations. This guide uses the pinned npm package for a reproducible sandbox setup; the package installs the same platform-native Claude Code binary.
+
+</Step>
+
+<Step title="Start another session">
+
+After leaving Claude Code, return to the same sandbox and workspace with:
+
+```sh
+msb exec --remote -t -w /workspace claude-code-demo -- claude
+```
+
+The sandbox root disk retains Claude Code's authentication, configuration, and conversation state across sessions, including after `msb stop --remote` and `msb start --remote`.
+
+</Step>
+
+<Step title="Verify the installation">
+
+Exit the TUI and run:
+
+```sh
+msb exec --remote claude-code-demo -- claude --version
+```
+
+The pinned example prints `2.1.235 (Claude Code)`.
+
+</Step>
+
+<Step title="Review and export changes">
+
+Review the diff inside the sandbox:
+
+```sh
+msb exec --remote claude-code-demo -- sh -lc 'cd /workspace && git status --short && git diff --stat && git diff'
+```
+
+Create a patch inside the sandbox:
+
+```sh
+msb exec --remote claude-code-demo -- sh -lc 'cd /workspace && git add -N . && git diff --binary > /tmp/claude-code.patch'
+```
+
+Copy the patch back to your host:
+
+```sh
+msb copy --remote claude-code-demo:/tmp/claude-code.patch ./claude-code.patch
+```
+
+Check that it applies cleanly before applying it:
+
+```sh
+git apply --check ./claude-code.patch
+```
+
+You can also push a branch from inside `/workspace` or copy specific output files back with [`msb copy`](/cloud/sandboxes/filesystem#copy-between-local-host-and-cloud-sandbox).
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox when finished to end compute and storage charges:
+
+```sh
+msb stop --remote claude-code-demo
+msb rm --remote claude-code-demo
+```
+
+Removing the sandbox also removes its Claude Code credentials, settings, and sessions. Never copy an agent's entire home directory back to your host.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Claude Code setup](https://code.claude.com/docs/en/setup)
+- [Claude Code authentication](https://code.claude.com/docs/en/authentication)
+- [Cloud filesystem and copy](/cloud/sandboxes/filesystem)
+- [Cloud secrets](/cloud/sandboxes/secrets)

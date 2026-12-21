@@ -1,10 +1,101 @@
 ---
 title: "Sandbox"
 sidebarTitle: "Sandbox"
-description: "Start a Wasm VM in a WebView using the files bundled with your app."
+"og:title": "Mobile TypeScript SDK Sandbox reference - Microsandbox"
+description: "Configure, boot, inspect, resize, and host Wasm sandboxes inside mobile WebViews."
+icon: "cube"
 ---
 
-Use the [bundled sandbox helper](/mobile/configuration#bundle-the-guest) to load the guest from the app.
+Use `@microsandbox/wasm` directly inside a custom mobile WebView page, or attach `@microsandbox/wasm/webview-host` when bridging a headless WebView to Swift, Kotlin, or Flutter. See the [WebView quickstart](/mobile/quickstart) and [Configuration](/mobile/configuration#bundle-the-guest) to bundle guest assets.
+
+## Global configuration
+
+#### <span className="msb-recv">Microsandbox.</span><span className="msb-hn">configure()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">reset()</span> / <span className="msb-hn">capabilities()</span>
+
+```typescript
+Microsandbox.configure(config: MicrosandboxConfig): void
+Microsandbox.config(): Readonly<MicrosandboxConfig>
+Microsandbox.reset(): void
+Microsandbox.capabilities(): RuntimeCapabilities
+```
+
+Configure app-wide defaults shared across `Sandbox`, `Volume`, and `Snapshot`: `snapshotStore`, `network`, `imageBaseUrl`, `imageCache`, `agentd`, `worker`, `memory64`, `fetchImpl`, `hostShareResolver`, and `onAssetProgress`. Options set directly on `SandboxBuilder` override global defaults, while per-sandbox `.network(...)` callbacks layer on top of a global `network` callback.
+
+<Accordion title="Example">
+
+```typescript
+import {
+  Microsandbox,
+  NativeBridgeClient,
+  Sandbox,
+  createNativeBridgeNet,
+  createNativeBridgeShare,
+  createNativeBridgeSnapshotStore,
+} from "@microsandbox/wasm";
+
+Microsandbox.configure({
+  imageBaseUrl: new URL("./images/", location.href).href,
+  agentd: new URL("./agentd-aarch64", location.href).href,
+  snapshotStore: createNativeBridgeSnapshotStore(bridge),
+  hostShareResolver: (hostPath, readonly) =>
+    createNativeBridgeShare(bridge, hostPath, { readonly }),
+  network: (n) => n.backend(createNativeBridgeNet(bridge)),
+  worker: false,
+});
+
+const sb = await Sandbox.builder("mobile-app").image("alpine").create();
+```
+
+</Accordion>
+
+## WebView runtime host
+
+Import the `msb.v1` JSON-RPC host from `@microsandbox/wasm/webview-host` when hosting `@microsandbox/wasm` inside an iOS `WKWebView`, Android `WebView`, or Flutter Web app.
+
+#### <span className="msb-hn">attachWindowWebViewHost()</span> / <span className="msb-hn">attachFlutterWebBridge()</span> / <span className="msb-hn">WebViewRuntimeHost</span>
+
+```typescript
+import {
+  BRIDGE_PROTOCOL_VERSION,
+  WebViewRuntimeHost,
+  attachWindowWebViewHost,
+  attachFlutterWebBridge,
+  type WebViewHostChannel,
+  type WebViewHostOptions,
+} from "@microsandbox/wasm/webview-host";
+
+function attachWindowWebViewHost(opts?: WebViewHostOptions): WebViewRuntimeHost
+function attachFlutterWebBridge(opts?: WebViewHostOptions): WebViewRuntimeHost
+```
+
+`attachWindowWebViewHost(opts)` installs the Asyncify JSPI polyfill when needed, binds `window.__msbReceive` and `window.__msbWebViewHost`, forwards outbound frames to `window.webkit.messageHandlers.msbBridge` (iOS) or `window.MsbBridge` (Android), and emits `msb.host.ready`. Call `host.close()` during teardown to terminate active streams, destroy tracked sandboxes, and close the native bridge.
+
+| `WebViewHostOptions` field | Purpose |
+| --- | --- |
+| `defaultImageBaseUrl` | Base URL for bundled `.erofs` images (for example `"msb-app://local/images/"`). |
+| `defaultAgentdUrl` | Default URL for `agentd-aarch64`. |
+| `defaultKernelUrl` | Default URL for `unkernel.wasm` (native JSPI engines). |
+| `defaultAsyncifyKernelUrl` | Fallback Asyncify kernel URL when native JSPI is unavailable (iOS/macOS 26 and earlier). |
+| `snapshotStore` | Override snapshot persistence (defaults to `createNativeBridgeSnapshotStore`). |
+| `defaultUseNativeNet` | Enable native `net.*` bridging by default (`true` on mobile WebViews, `false` on Flutter Web). |
+| `enableNativeHostShares` | Enable native `fs.*` 9P host shares by default (`true` on mobile WebViews, `false` on Flutter Web). |
+
+<Accordion title="Example">
+
+```typescript
+import { attachWindowWebViewHost } from "@microsandbox/wasm/webview-host";
+
+const host = attachWindowWebViewHost({
+  defaultImageBaseUrl: new URL("./images/", location.href).href,
+  defaultAgentdUrl: new URL("./agentd-aarch64", location.href).href,
+  defaultKernelUrl: new URL("./unkernel.wasm", location.href).href,
+  defaultAsyncifyKernelUrl: new URL("./unkernel-asyncify.wasm", location.href).href,
+});
+```
+
+</Accordion>
+
+See [Bridge](/mobile/bridge) for the full `msb.v1` RPC envelope and native channel reference.
 
 ## Sandbox
 
@@ -14,27 +105,89 @@ Use the [bundled sandbox helper](/mobile/configuration#bundle-the-guest) to load
 static builder(name?: string): SandboxBuilder
 ```
 
-Create a builder. The name also supplies the default hostname. Set the bundled image and [resource options](/mobile/configuration) before calling `create()`.
+Create a builder. The name also supplies the default hostname. Configure the image, resources, volumes, and networking before calling `create()`.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span> / <span className="msb-hn">start()</span> / <span className="msb-hn">remove()</span>
+
+```typescript
+static list(): Promise<SandboxPage>
+static get(name: string): Promise<Sandbox>
+static getRunning(name: string): Promise<Sandbox>
+static start(name: string): Promise<Sandbox>
+static remove(name: string): Promise<void>
+```
+
+Inspect and manage sandboxes tracked in the active WebView session. `get()` throws `SandboxNotFoundError` if missing. `getRunning()` also throws `SandboxNotRunningError` when the sandbox exists but is stopped or suspended.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span>
+
+```typescript
+info(): Promise<SandboxInfo>
+status(): Promise<SandboxStatus>
+config(): Promise<SandboxConfig>
+```
+
+Inspect live metadata (`id`, `name`, `status`, `runtime`, `inWorker`, `cpus`, `memoryMib`, `hostname`, `labels`, `createdAt`), lifecycle state (`"running" | "stopped" | "suspended"`), and effective `SandboxConfig`.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+
+```typescript
+ping(): Promise<SandboxPingResult>
+touch(): Promise<SandboxTouchResult>
+```
+
+`ping()` verifies guest agent responsiveness and returns `{ name, latencyMs }`. `touch()` resets the idle timeout timer (configured via `.idleTimeoutSeconds(...)`) and returns `{ name, activitySeq }`.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">metrics()</span> / <span className="msb-hn">metricsStream()</span> / <span className="msb-hn">logs()</span> / <span className="msb-hn">logStream()</span>
+
+```typescript
+metrics(): Promise<SandboxMetrics>
+metricsStream(intervalMs?: number): Promise<MetricsStream>
+logs(opts?: LogReadOptions): Promise<LogEntry[]>
+logStream(opts?: LogStreamOptions): Promise<LogStream>
+```
+
+Read point-in-time or streaming metrics and buffered guest logs (`LogSource`: `"console" | "stdout" | "stderr" | "system"`).
+
+<Note>
+In mobile WebViews, `cpuPercent` and `vcpuTimeNs` return `0`, and `memoryBytes` reports `memoryLimitBytes` rather than live guest RSS. `uptimeMs` and available disk/network byte counters report actual values.
+</Note>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">setCpus()</span> / <span className="msb-hn">setMemory()</span> / <span className="msb-hn">modify()</span>
+
+```typescript
+setCpus(target: number, opts?: { timeout?: number }): Promise<number>
+setMemory(targetMiB: number, opts?: { timeout?: number }): Promise<number>
+modify(opts?: ModifyOptions): Promise<SandboxModificationPlan>
+```
+
+Resize virtual CPUs or guest memory live within the configured `.maxCpus(...)` and `.maxMemory(...)` bounds. Throws `UnsupportedError` when the active runtime instance does not support live hotplug.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
 
 ```typescript
 stop(timeoutMs?: number): Promise<void>
+restart(): Promise<Sandbox>
+destroy(): Promise<void>
 ```
 
-Shut down the guest. The default timeout is 5,000 ms. Call this in a `finally` block. To keep a running session, [save a snapshot](/mobile/snapshots) before stopping.
+`stop()` shuts down the guest (default timeout 5,000 ms). `restart()` boots a fresh sandbox with the same configuration. `destroy()` stops the guest and removes its registry entry. To preserve guest state before backgrounding, call `suspend()` first; see [Snapshots](/mobile/sdk/typescript/snapshots).
 
 <Accordion title="Example">
 
 ```typescript
-import { buildSandbox } from "./sandbox";
+import { MiB, Sandbox } from "@microsandbox/wasm";
 
-const builder = await buildSandbox();
-const sb = await builder.create();
+const sb = await Sandbox.builder("demo")
+  .image("alpine")
+  .memory(MiB(128))
+  .worker(false)
+  .create();
+
 try {
   console.log((await sb.shell("uname -s")).stdout());
 } finally {
-  await sb.stop();
+  await sb.destroy();
 }
 ```
 
@@ -46,93 +199,133 @@ try {
 readonly display?: SandboxDisplay
 ```
 
-The framebuffer and input devices. This property is `undefined` unless you enabled the display on the builder.
+Framebuffer and input device controller. `undefined` unless `.display(...)` was enabled on the builder.
 
 ## SandboxBuilder
 
-#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span>
+### Options
+
+| Method | Description |
+| --- | --- |
+| `.image(ref)` | Select an image preset (for example `"alpine"` or `"debian"`) or `.erofs` URL. |
+| `.imageWith(configure)` | Configure the image via `ImageBuilder` (`oci`, `url`, `baseUrl`, `cache`, `sha256`, `blockDevice`, `upperBlockDevice`, `rootDisk`, `upperSize`). |
+| `.rootDisk(sizeOrConfigure)` | Set the writable root overlay size in MiB or configure via `RootDiskBuilder` (`size`, `tmpfs`, `flat`, `disk`, `format`, `fstype`, `cloneStrategy`). |
+| `.cpus(n)` / `.maxCpus(n)` | Set initial vCPU count (default `1`) and hotplug ceiling. Multi-vCPU requires native JSPI and cross-origin isolation. |
+| `.memory(mib)` / `.maxMemory(mib)` | Set initial guest memory in MiB (default `256`, accepts numbers or `MiB(...)` / `GiB(...)`) and resize ceiling. |
+| `.memory64(enabled)` | Enable WebAssembly Memory64 for sandboxes above 4 GiB. |
+| `.agentd(source)` / `.kernel(kernel)` | Provide bundled `agentd-aarch64` bytes/URL and `unkernel.wasm` URL or bytes. |
+| `.worker(enabled, opts?)` | Control internal Web Worker execution (`{ shared?, compileInWorker? }`). Pass `.worker(false)` when using inline JS block devices or native bridge callbacks. |
+| `.hostShareResolver(fn)` | Resolve `(hostPath, readonly) => ShareBackend` for `.volume(guestPath, (m) => m.bind(hostPath))` mounts. |
+| `.snapshotStore(store)` | Override the `SnapshotStore` used by `suspend()`, `resume()`, `snapshot()`, and `fork()`. |
+| `.onAssetProgress(cb)` / `.onProgress(cb)` / `.onConsole(cb)` | Observe asset downloads, kernel boot stages, and raw console output bytes. |
+| `.env(key, value)` / `.workdir(path)` / `.shell(path)` / `.user(user)` | Set default command environment, working directory, shell, and guest user. |
+| `.label(key, value)` / `.labels(map)` | Attach metadata labels. |
+| `.script(name, content)` / `.patch(configure)` | Mount executable scripts in `/.msb/scripts/` and apply boot-time filesystem patches. |
+| `.volume(guestPath, configure)` | Mount shares, OPFS directories, in-memory trees, bind mounts, named volumes, or tmpfs via `MountBuilder`. |
+| `.security("default" \| "restricted")` | Select the guest security profile. |
+| `.disableNetwork()` / `.network(configure)` | Disable guest networking or configure native bridges, Wisp relays, policies, DNS, TLS, proxies, and secrets via `NetworkBuilder`. |
+| `.secretEnv(envVar, value, host)` / `.secret(configure)` | Configure host-managed HTTPS secrets with placeholder substitution. |
+| `.replace()` / `.maxDurationSeconds(secs)` / `.idleTimeoutSeconds(secs)` | Replace an existing sandbox with the same name or configure automatic shutdown timers. |
+
+#### <span className="msb-hn">ImageBuilder</span>
 
 ```typescript
-create(): Promise<Sandbox>
+oci(reference: string): this
+url(url: string | URL): this
+baseUrl(url: string | URL): this
+cache(mode: "range" | "opfs" | "memory", store?: ImageCacheStore): this
+sha256(hex: string): this
+blockDevice(disk: BlockDevice | DiskSpec): this
+upperBlockDevice(disk: BlockDevice | DiskSpec): this
+rootDisk(sizeOrConfigure: number | ((d: RootDiskBuilder) => RootDiskBuilder)): this
+upperSize(sizeMiB: number): this
 ```
 
-Load the guest assets, boot Linux, and wait for the agent to connect. The returned sandbox can [run a command](/mobile/sdk/typescript/execution) or [open the filesystem](/mobile/sdk/typescript/filesystem).
-
-#### <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
-
-```typescript
-resume(store: SnapshotStore, id: string): Promise<Sandbox>
-```
-
-Restore a session with the builder settings and image used to save it. The snapshot ID identifies the session in your store.
-
-#### <span className="msb-recv">builder.</span><span className="msb-hn">display()</span>
-
-```typescript
-display(size?: boolean | DisplaySize): this
-```
-
-Enable a framebuffer, keyboard, mouse and absolute pointer. The display is off by default. Call `display()` for 640 × 480 or pass `{ width, height, dpi? }` in pixels with an optional pixel density. The kernel can reduce the resolution above one megapixel. Read the actual dimensions from each frame.
-
-Call `display()` on the builder returned by `buildSandbox()` before creating the VM. Bundle a guest image with a program that draws to `/dev/fb0`.
+Use `.imageWith((img) => ...)` to supply bundled block devices (such as `memoryRoDisk(bytes)`), point preset resolution at your WebView asset scheme (`baseUrl("msb-app://local/images/")`), pick a caching mode (`"range"`, `"opfs"`, `"memory"`), verify SHA-256 digests, or size the writable tmpfs overlay (`upperSize`, default 64 MiB).
 
 <Accordion title="Example">
 
 ```typescript
-import { buildSandbox } from "./sandbox";
+import { MiB, Sandbox, memoryRoDisk } from "@microsandbox/wasm";
 
-const builder = await buildSandbox();
-const sb = await builder.display({ width: 800, height: 600 }).create();
-try {
-  const result = await sb.shell("ls /dev/fb0 /dev/input");
-  console.log(result.stdout());
-} finally {
-  await sb.stop();
-}
+// Option 1: stream bundled EROFS over the isolated WebView asset scheme
+const streamed = await Sandbox.builder("streamed")
+  .imageWith((img) =>
+    img
+      .oci("alpine")
+      .baseUrl(new URL("./images/", location.href))
+      .cache("range")
+      .upperSize(64),
+  )
+  .memory(MiB(128))
+  .worker(false)
+  .create();
+
+// Option 2: pass preloaded EROFS bytes directly
+const preloaded = await Sandbox.builder("preloaded")
+  .agentd(agentdBytes)
+  .imageWith((img) => img.blockDevice(memoryRoDisk(rootfsBytes)).upperSize(64))
+  .kernel("./unkernel.wasm")
+  .memory(MiB(128))
+  .worker(false)
+  .create();
 ```
 
 </Accordion>
 
-#### <span className="msb-recv">builder.</span><span className="msb-hn">onDisplay()</span>
+#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span> / <span className="msb-hn">connectOrCreate()</span> / <span className="msb-hn">resume()</span>
 
 ```typescript
-onDisplay(cb: (mode: DisplayMode | null) => void): this
+create(): Promise<Sandbox>
+connectOrCreate(): Promise<Sandbox>
+resume(id?: string): Promise<Sandbox>
+resume(store: SnapshotStore, id?: string): Promise<Sandbox>
 ```
 
-Receive the mode when a guest opens the framebuffer or changes its resolution. The callback receives `null` when the last program closes the device.
+`create()` boots Linux and waits for `agentd`. `connectOrCreate()` returns an existing running sandbox with the same name in the active session or boots a new one. `resume()` restores a suspended session using the same builder configuration and image.
 
-#### <span className="msb-recv">builder.</span><span className="msb-hn">onInput()</span>
+#### <span className="msb-recv">builder.</span><span className="msb-hn">display()</span> / <span className="msb-hn">onDisplay()</span> / <span className="msb-hn">onInput()</span>
 
 ```typescript
+display(size?: boolean | DisplaySize): this
+onDisplay(cb: (mode: DisplayMode | null) => void): this
 onInput(cb: (state: InputState) => void): this
 ```
 
-Receive the `keyboard`, `mouse` and `tablet` flags when a program opens or closes an input device.
+Enable a framebuffer, keyboard, mouse, and absolute pointer (default 640 x 480 when called with no arguments or `true`, or `{ width, height, dpi? }`). Use `sb.display` (`mode`, `frame()`, `readFrame()`, `input`, `key()`, `moveTo()`, `move()`, `button()`, `wheel()`, `releaseAll()`) to read RGBA frames and send input events. Call `releaseAll()` when the WebView loses focus.
 
-## SandboxDisplay
+## Runtime limits and JSPI detection
 
-#### Read pixels
+Inspect WebView capabilities with `Microsandbox.capabilities()`, `hasNativeJspi()`, and `isAsyncifyJspiActive()` before selecting vCPU counts:
 
-```typescript
-readonly mode: DisplayMode | null
-frame(out?: Uint8ClampedArray): DisplayFrame | null
-readFrame(out?: Uint8ClampedArray): Promise<DisplayFrame | null>
-```
+| Mode | Mobile engines | vCPU behavior |
+| --- | --- | --- |
+| Native WebAssembly JSPI | Android Chromium WebView, iOS 27+ `WKWebView` | Supports `cpus > 1` and `maxCpus` hotplug when `window.crossOriginIsolated` is `true`, `SharedArrayBuffer` is available, and worker-compatible assets are used. |
+| Asyncify fallback | iOS/macOS 26 and earlier `WKWebView` | Installed via `installAsyncifyJspiPolyfill()` (automatic in `attachWindowWebViewHost`). Supports `cpus = 1`; requesting `cpus > 1` throws `UnsupportedError`. |
 
-`frame()` returns the latest available frame. Use `readFrame()` to request a fresh frame from a worker. Both return `null` when the display is closed. Each frame has `width`, `height` and `data` in RGBA order. Pass a buffer of `width * height * 4` bytes to reuse it.
+## Errors
 
-#### Send input
+All typed SDK errors extend `MicrosandboxError` (`readonly code: MicrosandboxErrorCode`), except detached job failures which throw `JobError` (`readonly code: string`, `readonly jobId?: string`).
 
-```typescript
-readonly input: InputState
-key(code: string, down: boolean): boolean
-moveTo(x: number, y: number): boolean
-move(dx: number, dy: number): boolean
-button(button: number, down: boolean, device?: "tablet" | "mouse"): boolean
-wheel(steps: number, device?: "tablet" | "mouse"): boolean
-releaseAll(): void
-```
+| Class | `code` | When thrown |
+| --- | --- | --- |
+| `AgentClientError` | `"agentClient"` | Guest agent transport or RPC failure. |
+| `BootStartError` | `"bootStart"` | Guest kernel or init startup failure. |
+| `ExecFailedError` | `"execFailed"` | Command failed to start or crashed at the agent layer. |
+| `ExecTimeoutError` | `"execTimeout"` | Command exceeded `.timeoutMilliseconds(...)`. |
+| `InvalidConfigError` | `"invalidConfig"` | Missing image/disk or incompatible builder options (for example `.worker(true)` with inline JS adapters). |
+| `NetworkBuilderError` | `"networkBuilder"` | Invalid network policy or builder configuration. |
+| `NoDefaultCommandError` | `"noDefaultCommand"` | `execDefault*()` called without `entrypoint` or `cmd`. |
+| `PatchFailedError` | `"patchFailed"` | A boot-time `.patch(...)` operation failed. |
+| `SandboxAlreadyExistsError` | `"sandboxAlreadyExists"` | Creating a sandbox whose name is already running without `.replace()`. |
+| `SandboxNotFoundError` | `"sandboxNotFound"` | Lookup, start, or removal of an unknown sandbox name. |
+| `SandboxNotRunningError` | `"sandboxNotRunning"` | `Sandbox.getRunning()` called on a stopped or suspended sandbox. |
+| `SnapshotAlreadyExistsError` | `"snapshotAlreadyExists"` | Snapshot `group/name` conflict. |
+| `SnapshotNotFoundError` | `"snapshotNotFound"` | Lookup or removal of an unknown snapshot. |
+| `VolumeAlreadyExistsError` | `"volumeAlreadyExists"` | Creating a named volume that already exists. |
+| `VolumeNotFoundError` | `"volumeNotFound"` | Lookup or removal of an unknown named volume. |
+| `UnsupportedError` | `"unsupported"` | Unsupported runtime feature (for example `cpus > 1` under Asyncify, `runtime("vm")`, or bind mounts without `hostShareResolver`). |
+| `UnsupportedOperationError` | `"unsupportedOperation"` | Operation unsupported by the active host or bridge. |
+| `JobError` | string | Detached `Job` failure (extends `Error`, carries `jobId`). |
 
-Use `KeyboardEvent.code` for keys and `PointerEvent.button` for buttons. Pass `true` on press and `false` on release. `moveTo()` uses tablet coordinates from 0 to 1, starting at the top left. `move()` sends relative motion to the mouse. Buttons and wheel steps go to the tablet when open and otherwise to the mouse. Positive wheel steps scroll up.
-
-A return value of `false` means the input could not be sent. Call `releaseAll()` when the view loses focus so keys and buttons do not stick.
+`MicrosandboxErrorCode` also defines `"io"`, `"protocol"`, `"runtime"`, `"sandboxFsOps"`, `"sandboxStillRunning"`, `"stopTimeout"`, and `"custom"`.

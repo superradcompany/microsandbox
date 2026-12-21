@@ -1,17 +1,564 @@
 ---
 title: "Volumes"
-description: "Manage named volumes with Swift in a local Wasm VM."
+"og:title": "Swift SDK Volumes reference (Wasm VM)"
+description: "Create, inspect, remove, and mount persistent sandbox volumes with Swift in a local Wasm VM."
+keywords: ["Swift SDK", "Swift volumes", "microsandbox volumes", "Wasm VM"]
 ---
 
-## Named volumes
+See [Volumes](/desktop/wasm/sandboxes/volumes) for volume concepts and [Sandbox](/desktop/wasm/sdk/swift/sandbox) for creating a `LocalContext` and sandbox handle.
 
-#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">remove()</span>
+All `Volume` static methods use the active default `SandboxEngine` unless you pass an explicit `engine: local.engine`.
+
+<Note>
+Sandboxes created with `.runtime(.wasm)` support the same named, bind, owned, disk, and tmpfs mounts as Native VM sandboxes. The Wasm worker supports up to 16 block devices including the root disk.
+</Note>
+
+```swift
+import Microsandbox
+
+let local = try LocalContext()
+let cache = try await Volume.builder("pip-cache")
+    .engine(local.engine)
+    .quota(2.gib)
+    .label("env", "dev")
+    .create()
+
+let sb = try await local.sandbox("workspace")
+    .runtime(.wasm)
+    .image("python")
+    .volume("/root/.cache/pip") { $0.named(cache.name) }
+    .volume("/app/src") { $0.bind("./src").readonly().noexec() }
+    .create()
+```
+
+## Volume
+
+`Volume` is a `Sendable` handle returned by `VolumeBuilder.create()`, `Volume.get(_:engine:)`, and `Volume.list(engine:)`. Dropping a `Volume` handle does not delete its backing storage.
+
+<p className="msb-member-group" id="instance-properties">Instance properties</p>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">id</span>
+
+`String`
+
+Opaque identifier captured when the handle was created or fetched.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">name</span>
+
+`String`
+
+The named volume's unique name.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">kind</span>
+
+[`VolumeKind`](#volumekind)
+
+Backing storage kind (`.dir` or `.disk`).
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">cachedInfo</span>
+
+[`VolumeInfo`](#volumeinfo)
+
+Metadata snapshot captured when this `Volume` handle was initialized. Call [`info()`](#volume-info) to refresh from the backend.
+
+<p className="msb-member-group">Static methods</p>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span>
 
 ```swift
 public static func builder(_ name: String) -> VolumeBuilder
-public static func list() async throws -> [Volume]
-public static func get(_ name: String) async throws -> Volume
-public static func remove(_ name: String) async throws
 ```
 
-Create and manage named volumes across sandboxes in the active engine.
+<Accordion title="Example">
+
+```swift
+let disk = try await Volume.builder("app-data")
+    .engine(local.engine)
+    .kind(.disk)
+    .size(2.gib)
+    .format("raw")
+    .fstype("ext4")
+    .label("role", "data")
+    .create()
+```
+
+</Accordion>
+
+Begin building a named volume. Directory-backed volumes (`.dir`) are the default; call `.kind(.disk)` and `.size(_:)` to allocate a disk-backed volume. See [`VolumeBuilder`](#volumebuilder) for all options.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Unique volume name.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumebuilder">VolumeBuilder</a></div>
+    <div className="msb-param-desc">Fluent builder for configuring and creating the volume.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get()</span>
+
+```swift
+public static func get(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Volume
+```
+
+<Accordion title="Example">
+
+```swift
+let vol = try await Volume.get("pip-cache", engine: local.engine)
+let details = try await vol.info()
+print(details.name, details.kind)
+```
+
+</Accordion>
+
+Look up an existing named volume by name. Throws `MicrosandboxError` with code `.volumeNotFound` if the volume does not exist.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Volume name to look up.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>engine</code><span className="msb-type">(any SandboxEngine)?</span></div>
+    <div className="msb-param-desc">Optional target engine (for example, <code>local.engine</code>). Defaults to the active default engine.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volume">Volume</a></div>
+    <div className="msb-param-desc">Live handle bound to the resolved engine.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">list()</span>
+
+```swift
+public static func list(engine: (any SandboxEngine)? = nil) async throws -> [Volume]
+```
+
+<Accordion title="Example">
+
+```swift
+for vol in try await Volume.list(engine: local.engine) {
+    print("\(vol.name) (\(vol.kind.rawValue))")
+}
+```
+
+</Accordion>
+
+List all named volumes managed by the engine. Owned (sandbox-scoped) mounts are not listed here.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>engine</code><span className="msb-type">(any SandboxEngine)?</span></div>
+    <div className="msb-param-desc">Optional target engine. Defaults to the active default engine.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volume">[Volume]</a></div>
+    <div className="msb-param-desc">All named volumes visible in the engine.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">remove()</span>
+
+```swift
+public static func remove(_ name: String, engine: (any SandboxEngine)? = nil) async throws
+```
+
+<Accordion title="Example">
+
+```swift
+try await Volume.remove("pip-cache", engine: local.engine)
+```
+
+</Accordion>
+
+Delete a named volume and its contents by name. Fails if the volume is currently mounted by a sandbox.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Name of the volume to delete.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>engine</code><span className="msb-type">(any SandboxEngine)?</span></div>
+    <div className="msb-param-desc">Optional target engine. Defaults to the active default engine.</div>
+  </div>
+</div>
+
+<p className="msb-member-group" id="instance-methods">Instance methods</p>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info()</span>
+
+```swift
+public func info() async throws -> VolumeInfo
+```
+
+Fetch fresh metadata for this volume from the engine. Throws `MicrosandboxError` with code `.volumeNotFound` if the volume has been removed.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">destroy()</span>
+
+```swift
+public func destroy() async throws
+```
+
+Delete this volume through its bound engine. Equivalent to `Volume.remove(volume.name, engine: ...)`.
+
+## VolumeBuilder
+
+Fluent, thread-safe builder obtained from [`Volume.builder(_:)`](#volume-builder). Every setter returns `Self` so calls chain cleanly.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">engine()</span>
+
+```swift
+@discardableResult public func engine(_ engine: any SandboxEngine) -> Self
+```
+
+Bind this builder to a specific engine (such as `local.engine`) instead of the process-wide default engine.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">kind()</span>
+
+```swift
+@discardableResult public func kind(_ kind: VolumeKind) -> Self
+```
+
+Select the backing storage type: `.dir` (default, directory-backed) or `.disk` (disk-image volume).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">quota()</span>
+
+```swift
+@discardableResult public func quota(_ size: Mebibytes) -> Self
+```
+
+Set a metadata quota in MiB for directory-backed volumes. Accepts [`Mebibytes`](#mebibytes-and-size) helpers such as `512.mib` or `2.gib`.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">size()</span>
+
+```swift
+@discardableResult public func size(_ size: Mebibytes) -> Self
+```
+
+Set the disk capacity in MiB for `.disk` volumes (for example, `2.gib` or `512.mib`).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">format()</span>
+
+```swift
+@discardableResult public func format(_ format: String) -> Self
+```
+
+Set the on-disk image format for `.disk` volumes (for example, `"raw"`).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">fstype()</span>
+
+```swift
+@discardableResult public func fstype(_ fstype: String) -> Self
+```
+
+Set the inner guest filesystem for `.disk` volumes (for example, `"ext4"`).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">label()</span> / <span className="msb-hn">labels()</span>
+
+```swift
+@discardableResult public func label(_ key: String, _ value: String) -> Self
+@discardableResult public func labels(_ labels: [String: String]) -> Self
+```
+
+Attach one or more string key-value metadata labels to the volume.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">build()</span>
+
+```swift
+public func build() -> VolumeCreateRequest
+```
+
+Materialize the immutable [`VolumeCreateRequest`](#volumecreaterequest) without creating the volume on disk.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span>
+
+```swift
+public func create() async throws -> Volume
+```
+
+Validate the request through `RustCore`, create the volume on the target engine, and return a [`Volume`](#volume) handle.
+
+## Mounting volumes on a sandbox
+
+Attach mounts to a Wasm sandbox with `SandboxBuilder.volume(_:_:)`. The closure receives a [`MountBuilder`](#mountbuilder) bound to the target `guestPath`.
+
+```swift
+let sb = try await local.sandbox("dev")
+    .runtime(.wasm)
+    .image("python")
+    .volume("/app/src") { $0.bind("./src").readonly().noexec() }
+    .volume("/data") { $0.named("shared-data") }
+    .volume("/var/lib/work") {
+        $0.owned(OwnedVolumeOptions(kind: .disk, sizeMib: 2048))
+    }
+    .volume("/scratch") { $0.tmpfs().size(256.mib) }
+    .create()
+```
+
+### MountBuilder
+
+<p className="msb-member-group">Mount source selectors</p>
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">bind()</span>
+
+```swift
+@discardableResult public func bind(_ host: String) -> Self
+```
+
+Bind-mount a host directory into the sandbox. Relative paths are resolved against the current working directory at creation time and persisted as absolute paths.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">named()</span>
+
+```swift
+@discardableResult public func named(_ name: String) -> Self
+```
+
+Mount a named volume by name using `NamedVolumeMode.ensureExists`.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">namedWith()</span>
+
+```swift
+@discardableResult public func namedWith(
+    _ name: String,
+    mode: NamedVolumeMode = .ensureExists,
+    kind: VolumeKind = .dir,
+    sizeMib: Int? = nil,
+    quotaMib: Int? = nil
+) -> Self
+```
+
+Mount a named volume with an explicit open/create mode (`.existing`, `.create`, or `.ensureExists`), storage kind (`.dir` or `.disk`), and optional size or quota in MiB.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">owned()</span>
+
+```swift
+@discardableResult public func owned(_ options: OwnedVolumeOptions = OwnedVolumeOptions()) -> Self
+```
+
+Attach private, sandbox-scoped storage that starts empty, persists across stop/start, and is deleted when the sandbox is destroyed. Configure `OwnedVolumeOptions(kind:sizeMib:quotaMib:)`.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">tmpfs()</span>
+
+```swift
+@discardableResult public func tmpfs() -> Self
+```
+
+Mount an in-memory tmpfs filesystem. Pair with `.size(_:)` to bound capacity.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">disk()</span>
+
+```swift
+@discardableResult public func disk(_ host: String) -> Self
+```
+
+Attach a host disk image file at `host`. Combine with `.format(_:)` and `.fstype(_:)` when needed. Each disk mount counts toward the Wasm worker's 16 block-device limit (including the root disk).
+
+<p className="msb-member-group">Mount options and flags</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>readonly()</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Mount the filesystem read-only inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>noexec()</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Disallow executing binaries from the mounted filesystem.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nosuid()</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Ignore set-user-ID and set-group-ID bits on the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nodev()</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Do not interpret character or block special devices on the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size(_ size: Mebibytes)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Set capacity in MiB for tmpfs or disk mounts (for example, <code>256.mib</code> or <code>4.gib</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>quota(_ quota: Mebibytes)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Set metadata quota in MiB for directory mounts.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>format(_ format: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Specify disk image format (for example, <code>"raw"</code> or <code>"qcow2"</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>fstype(_ fstype: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Specify guest filesystem type (for example, <code>"ext4"</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>captured()</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Mark this mount for inclusion when capturing sandbox snapshots.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>statVirtualization(_ policy: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Configure stat virtualization policy for directory mounts.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>hostPermissions(_ policy: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Configure host permission handling policy for directory mounts.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>owner(uid: Int, gid: Int)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Override guest UID and GID reported for files on a directory mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>build()</code><span className="msb-type">VolumeMount</span></div>
+    <div className="msb-param-desc">Materialize the wire-serializable <code>VolumeMount</code> struct.</div>
+  </div>
+</div>
+
+## Types and size helpers
+
+### VolumeKind
+
+```swift
+public enum VolumeKind: String, Sendable, Codable, Hashable {
+    case dir
+    case disk
+}
+```
+
+### VolumeMountKind
+
+```swift
+public enum VolumeMountKind: String, Sendable, Codable, Hashable {
+    case bind
+    case named
+    case owned
+    case tmpfs
+    case disk
+}
+```
+
+### NamedVolumeMode
+
+```swift
+public enum NamedVolumeMode: String, Sendable, Codable, Hashable {
+    case existing
+    case create
+    case ensureExists = "ensure-exists"
+}
+```
+
+### OwnedVolumeOptions
+
+```swift
+public struct OwnedVolumeOptions: Sendable, Codable, Equatable {
+    public var kind: VolumeKind?
+    public var sizeMib: Int?
+    public var quotaMib: Int?
+}
+```
+
+### VolumeInfo
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>id</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Volume identifier.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>kind</code><a className="msb-type" href="#volumekind">VolumeKind</a></div>
+    <div className="msb-param-desc">Storage kind (<code>.dir</code> or <code>.disk</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>isDefault</code><span className="msb-type">Bool</span></div>
+    <div className="msb-param-desc">Whether this is the default volume.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>quotaMib</code><span className="msb-type">Int?</span></div>
+    <div className="msb-param-desc">Configured metadata quota in MiB, if set.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>usedBytes</code><span className="msb-type">Int64?</span></div>
+    <div className="msb-param-desc">Observed usage in bytes when reported by the backend.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>capacityBytes</code><span className="msb-type">Int64?</span></div>
+    <div className="msb-param-desc">Disk capacity in bytes for disk volumes, if available.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>diskFormat</code><span className="msb-type">String?</span></div>
+    <div className="msb-param-desc">Disk image format, if applicable.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>diskFstype</code><span className="msb-type">String?</span></div>
+    <div className="msb-param-desc">Inner disk filesystem type, if applicable.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels</code><span className="msb-type">[String: String]</span></div>
+    <div className="msb-param-desc">Attached key-value labels.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>createdAt</code><span className="msb-type">Date?</span></div>
+    <div className="msb-param-desc">Creation timestamp, if reported.</div>
+  </div>
+</div>
+
+### VolumeCreateRequest
+
+```swift
+public struct VolumeCreateRequest: Sendable, Codable, Equatable {
+    public let name: String
+    public let kind: VolumeKind
+    public let quotaMib: Int?
+    public let sizeMib: Int?
+    public let format: String?
+    public let fstype: String?
+    public let labels: [String: String]
+}
+```
+
+### Mebibytes and Size
+
+`VolumeBuilder.quota(_:)`, `VolumeBuilder.size(_:)`, `MountBuilder.size(_:)`, and `MountBuilder.quota(_:)` accept `Mebibytes`. `Mebibytes` conforms to `ExpressibleByIntegerLiteral` (in MiB) and provides lowercase `Int` extension helpers and static `Size` constructors:
+
+```swift
+let a: Mebibytes = 512.mib          // 512 MiB
+let b: Mebibytes = 2.gib            // 2048 MiB
+let c: Mebibytes = Size.gib(20)     // 20480 MiB
+let d: Mebibytes = 1.tib            // 1048576 MiB
+let e: Mebibytes = 2048.kib         // 2 MiB (integer division by 1024)
+```
+
+## Errors
+
+Volume operations throw [`MicrosandboxError`](/desktop/wasm/sdk/errors) with a `MicrosandboxErrorCode`:
+
+- `.volumeAlreadyExists`: a volume with the same name already exists.
+- `.volumeNotFound`: the named volume does not exist.
+- `.invalidConfig`: invalid volume name, missing disk size, or unsupported mount combination.
+- `.unsupportedOperation` / `.runtime`: backend or runtime failure (for example, attempting to remove a volume still mounted by a sandbox).

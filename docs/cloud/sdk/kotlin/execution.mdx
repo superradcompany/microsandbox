@@ -1,9 +1,11 @@
 ---
 title: "Execution"
-description: "Run commands and read output with Kotlin on our cloud."
+sidebarTitle: "Execution"
+"og:title": "Kotlin Cloud execution SDK - Microsandbox"
+description: "Run commands, pass stdin, and collect output on Cloud sandboxes with the Kotlin SDK."
 ---
 
-Use the `sb` returned by [creating a sandbox](/cloud/sdk/kotlin/sandbox).
+Use a running `Sandbox` handle created or retrieved through `RemoteContext`.
 
 ## Buffered execution
 
@@ -16,15 +18,16 @@ suspend fun execWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): Exe
 suspend fun shell(script: String): ExecOutput
 ```
 
-Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes()`, `stderrBytes()`).
+Run a command and return `ExecOutput` (`code`, `success`, `status`, `stdout()`, `stderr()`, `stdoutBytes()`, `stderrBytes()`). Configure `ExecOptionsBuilder` with `arg`, `args`, `cwd`, `user`, `env`, `envs`, `timeoutMilliseconds`, `stdinNull`, and `stdinBytes`.
 
 <Accordion title="Example">
 
 ```kotlin
 val out = sb.execWith("sh") {
-    args("-c", "echo \$MSG")
+    args("-c", "echo \$MSG && cat")
     cwd("/tmp")
     env("MSG", "hello")
+    stdinBytes("from stdin\n")
     timeoutMilliseconds(5_000)
 }
 println(out.stdout())
@@ -42,25 +45,23 @@ suspend fun execDefaultStream(): ExecHandle
 
 Execute the configured `entrypoint` + `cmd`.
 
-## Streaming and PTY
+## Event stream wrapper
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span> / <span className="msb-hn">shellStream()</span>
 
 ```kotlin
 suspend fun execStream(cmd: String, args: List<String> = emptyList()): ExecHandle
 suspend fun execStream(cmd: String, firstArg: String, vararg moreArgs: String): ExecHandle
 suspend fun execStreamWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): ExecHandle
+suspend fun shellStream(script: String): ExecHandle
 ```
 
-Collect `ExecEvent` values (`Started`, `Stdout`, `Stderr`, `Exited`) from `handle.events` as a Kotlin `Flow`. Use `handle.takeStdin()` to write stdin, `handle.resize(rows, cols)` for PTY sessions, `handle.signal(sig)` / `handle.kill()`, and `handle.wait()` or `handle.collect()`.
+Collect `ExecEvent` values (`Stdout`, `Stderr`, `Exited`) from `handle.events` as a Kotlin `Flow`, or finish with `handle.wait()` or `handle.collect()`.
 
 <Accordion title="Example">
 
 ```kotlin
-val stream = sb.execStreamWith("cat") { stdinPipe() }
-stream.takeStdin()?.use { stdin ->
-    stdin.write("hello\n")
-}
+val stream = sb.execStream("uname", "-a")
 val output = stream.collect()
 println(output.stdout())
 ```
@@ -68,7 +69,7 @@ println(output.stdout())
 </Accordion>
 
 <Note>
-Detached background jobs (`execDetached`, `getJob`, `listJobs`) are rejected with an unsupported-feature error on Cloud. Keep long-running processes inside a persistent sandbox or expose them with [Cloud Services](/cloud/sandboxes/services).
+On `RemoteContext`, `execStream` buffers command output before emitting `ExecEvent` items; live `takeStdin()` writes, PTY `resize(rows, cols)`, `signal(sig)`, and `kill()` are not active on the Cloud native bridge. Pass command input up front with `stdinBytes(...)` in `execWith`, or use `sshExec` / Hosted SSH. Detached background jobs (`execDetached`, `getJob`, `listJobs`) are also rejected with an unsupported-feature error on Cloud.
 </Note>
 
 ## Native SSH
@@ -81,11 +82,8 @@ suspend fun sshExec(command: String, inactivityTimeoutSecs: Long? = null): ExecO
 
 Run a command over an in-process native SSH session without opening a TCP listener or requiring a host `ssh` binary. Pass `inactivityTimeoutSecs = 0L` to disable the 10-minute inactivity timeout.
 
-<Accordion title="Example">
+## Reference
 
-```kotlin
-val out = sb.sshExec("uname -a", inactivityTimeoutSecs = 1800)
-println(out.stdout())
-```
-
-</Accordion>
+- [Run commands guide](/cloud/sandboxes/commands)
+- [Kotlin sandbox SDK](/cloud/sdk/kotlin/sandbox)
+- [Kotlin SSH SDK](/cloud/sdk/kotlin/ssh)

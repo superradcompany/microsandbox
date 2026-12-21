@@ -1,0 +1,149 @@
+---
+title: Goose
+sidebarTitle: Goose
+"og:title": Run Goose on Cloud - Microsandbox
+description: Run the native Goose coding agent inside a Microsandbox Cloud sandbox
+icon: "/images/recipes/agents/goose.svg"
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on CLI commands). Persistent named sandboxes and [Cloud volumes](/cloud/sandboxes/volumes) require a [paid plan](/cloud/pricing).
+
+Goose publishes native Linux binaries for both `aarch64` and `x86_64`. Its installer detects the guest architecture, which makes it a relatively small agent setup compared with a large Python environment.
+
+## Run Goose
+
+<Steps>
+<Step title="Create the sandbox and upload your project">
+
+Create a persistent Cloud sandbox, then copy your local project directory into `/workspace` (local workstation directories cannot be mounted directly into Cloud microVMs). Replace `./my-project` with the project directory you want Goose to work on:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name goose-demo \
+  --cpus 2 --memory 2G --root-disk 3G \
+  debian:bookworm-slim
+
+msb copy --remote ./my-project goose-demo:/workspace
+```
+
+```powershell Windows
+msb create --remote --name goose-demo `
+  --cpus 2 --memory 2G --root-disk 3G `
+  debian:bookworm-slim
+
+msb copy --remote ./my-project goose-demo:/workspace
+```
+</CodeGroup>
+
+<Warning>
+  `msb copy` uploads every file in the directory recursively without applying `.gitignore` rules, including `.env` files, local credentials, and `.git`. Upload from a clean checkout or transfer committed files only with `git archive HEAD | msb exec --remote --stream <sandbox> -- tar -x -C /workspace`. If `/workspace` already exists (for example as a mounted volume), `msb copy ./my-project <sandbox>:/workspace` places files under `/workspace/my-project`.
+</Warning>
+
+<Tip>
+  Instead of uploading a local folder, you can clone a repository directly inside the sandbox, run `msb exec --remote goose-demo -- mkdir -p /workspace` to test Goose without a project, or pre-create a persistent [named volume](/cloud/sandboxes/volumes) (`msb volume create --remote my-workspace`) and pass `-v my-workspace:/workspace` on `msb create --remote`. Pass provider API keys safely with `--secret 'ENV_VAR@host'`; see [Secrets](/cloud/sandboxes/secrets).
+</Tip>
+
+</Step>
+
+<Step title="Install and start Goose">
+
+Start an interactive TTY session to install the pinned Goose CLI binary and start a session:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -t -w /workspace goose-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates curl bzip2 git &&
+  curl -fsSL https://github.com/aaif-goose/goose/releases/download/v1.44.0/download_cli.sh |
+    GOOSE_BIN_DIR=/usr/local/bin GOOSE_VERSION=v1.44.0 CONFIGURE=false bash &&
+  exec goose session
+'
+```
+
+```powershell Windows
+msb exec --remote -t -w /workspace goose-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates curl bzip2 git &&
+  curl -fsSL https://github.com/aaif-goose/goose/releases/download/v1.44.0/download_cli.sh |
+    GOOSE_BIN_DIR=/usr/local/bin GOOSE_VERSION=v1.44.0 CONFIGURE=false bash &&
+  exec goose session
+'
+```
+</CodeGroup>
+
+On first launch Goose asks whether to share anonymous usage data, then walks through provider configuration. `GOOSE_BIN_DIR` installs the executable on the sandbox's normal `PATH`, including later `msb exec --remote` sessions. Goose keeps its configuration, data, and session state on the sandbox's 3 GiB root disk.
+
+</Step>
+
+<Step title="Start another session">
+
+After leaving Goose, return to the same sandbox and workspace with:
+
+```sh
+msb exec --remote -t -w /workspace goose-demo -- goose session
+```
+
+</Step>
+
+<Step title="Verify the installation">
+
+Exit the session and run:
+
+```sh
+msb exec --remote goose-demo -- goose --version
+```
+
+The pinned installer reports `1.44.0`.
+
+</Step>
+
+<Step title="Review and export changes">
+
+Review the diff inside the sandbox:
+
+```sh
+msb exec --remote goose-demo -- sh -lc 'cd /workspace && git status --short && git diff --stat && git diff'
+```
+
+Create a patch inside the sandbox:
+
+```sh
+msb exec --remote goose-demo -- sh -lc 'cd /workspace && git add -N . && git diff --binary > /tmp/goose.patch'
+```
+
+Copy the patch back to your host:
+
+```sh
+msb copy --remote goose-demo:/tmp/goose.patch ./goose.patch
+```
+
+Check that it applies cleanly before applying it:
+
+```sh
+git apply --check ./goose.patch
+```
+
+You can also push a branch from inside `/workspace` or copy specific output files back with [`msb copy`](/cloud/sandboxes/filesystem#copy-between-local-host-and-cloud-sandbox).
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox when finished:
+
+```sh
+msb stop --remote goose-demo
+msb rm --remote goose-demo
+```
+
+Removing the sandbox also removes its Goose configuration and session data.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Goose repository and installer](https://github.com/aaif-goose/goose)
+- [Goose environment variables](https://github.com/aaif-goose/goose/blob/main/documentation/docs/guides/environment-variables.md)
+- [Cloud filesystem and copy](/cloud/sandboxes/filesystem)
+- [Cloud secrets](/cloud/sandboxes/secrets)

@@ -1,46 +1,175 @@
 ---
-title: "Command execution"
+title: "Execution"
 sidebarTitle: "Execution"
-description: "Pass arguments directly to a program or use the shell to interpret a script."
+"og:title": "Mobile TypeScript SDK Execution reference - Microsandbox"
+description: "Run buffered commands, interactive PTY streams, and detached jobs in a mobile WebView."
+icon: "terminal"
 ---
 
-## Sandbox
+Start with a running `Sandbox` handle from [creating a sandbox](/mobile/sdk/typescript/sandbox). See [Commands](/mobile/commands) and [Background jobs](/mobile/jobs) for cross-platform guides.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span>
+## Buffered execution
 
-```typescript
-exec(cmd: string, args?: readonly string[]): Promise<ExecOutput>
-```
-
-Pass the program name and arguments separately. For example, `await sb.exec("cat", ["/etc/alpine-release"])` reads the guest’s Alpine version.
-
-#### <span className="msb-recv">sb.</span><span className="msb-hn">shell()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">exec()</span> / <span className="msb-hn">execWith()</span> / <span className="msb-hn">shell()</span>
 
 ```typescript
+exec(cmd: string, args?: CommandArgs): Promise<ExecOutput>
+execWith(
+  cmd: string,
+  configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+): Promise<ExecOutput>
 shell(script: string): Promise<ExecOutput>
 ```
 
-Run a script using the guest shell. Each call starts a new process. Use `exec` with separate arguments for user-supplied values.
-
-## ExecOutput
-
-Read `result.code` for the exit code. Call `result.stdout()` and `result.stderr()` to decode the two streams as text. A nonzero exit code means the guest ran the command and reported a failure.
-
-## Stream output
-
-`execStream(cmd, args)` and `shellStream(script)` return a promise for an `ExecHandle`. Call `recv()` until you receive the exit event or the stream closes.
+- `exec(cmd, args)` passes the executable and arguments directly without invoking a shell. Use this whenever arguments include untrusted or user-supplied input.
+- `execWith(cmd, configure)` sets per-call options via `ExecOptionsBuilder`.
+- `shell(script)` runs `script` through the sandbox's configured shell (defaults to `/bin/sh -c`).
 
 <Accordion title="Example">
 
 ```typescript
-const handle = await sb.execStream("uname", ["-a"]);
+const out = await sb.execWith("sh", (e) =>
+  e.args(["-c", "echo $GREETING"])
+    .cwd("/tmp")
+    .env("GREETING", "hello from mobile")
+    .timeoutMilliseconds(5_000),
+);
+console.log(out.code, out.success, out.stdout());
+```
+
+</Accordion>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDefault()</span> / <span className="msb-hn">execDefaultWith()</span> / <span className="msb-hn">execDefaultStream()</span> / <span className="msb-hn">execDefaultStreamWith()</span>
+
+```typescript
+execDefault(): Promise<ExecOutput>
+execDefaultWith(configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder): Promise<ExecOutput>
+execDefaultStream(): Promise<ExecHandle>
+execDefaultStreamWith(configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder): Promise<ExecHandle>
+```
+
+Run or stream the sandbox's configured `entrypoint` and `cmd`. Throws `NoDefaultCommandError` when neither is configured.
+
+## ExecOutput
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `code` | `number` | Guest process exit code (`0` for success). |
+| `success` | `boolean` | `true` when `code === 0`. |
+| `status` | `ExitStatus` | `{ code: number; success: boolean }`. |
+| `stdout()` / `stderr()` | `() => string` | Decode captured stdout or stderr bytes as UTF-8. |
+| `stdoutBytes()` / `stderrBytes()` | `() => Uint8Array` | Return a copy of raw stdout or stderr bytes. |
+
+A nonzero exit code means the guest ran the program and it exited with a failure status; it does not throw.
+
+## Streaming and PTY
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span> / <span className="msb-hn">shellStream()</span>
+
+```typescript
+execStream(cmd: string, args?: CommandArgs): Promise<ExecHandle>
+execStreamWith(
+  cmd: string,
+  configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+): Promise<ExecHandle>
+shellStream(script: string): Promise<ExecHandle>
+```
+
+`ExecHandle` implements `AsyncIterable<ExecEvent>` and `AsyncDisposable`. Events are:
+
+```typescript
+type ExecEvent =
+  | { kind: "started"; pid: number }
+  | { kind: "stdout"; data: Uint8Array }
+  | { kind: "stderr"; data: Uint8Array }
+  | { kind: "exited"; code: number };
+```
+
+Use `ExecHandle` methods to interact with the running process:
+
+| Method | Signature | Purpose |
+| --- | --- | --- |
+| `recv()` | `recv(): Promise<ExecEvent \| null>` | Pull the next event (`null` after stream end). |
+| `takeStdin()` | `takeStdin(): Promise<ExecSink \| null>` | Take ownership of the writable stdin sink (returns `null` on subsequent calls). |
+| `resize()` | `resize(rows: number, cols: number): Promise<void>` | Resize an active PTY session. |
+| `signal()` / `kill()` | `signal(sig: number): Promise<void>` / `kill(): Promise<void>` | Send a POSIX signal number (`2` SIGINT, `15` SIGTERM, `9` SIGKILL). |
+| `wait()` / `collect()` | `wait(): Promise<ExitStatus>` / `collect(): Promise<ExecOutput>` | Wait for exit or drain all stdout and stderr into an `ExecOutput`. |
+
+<Accordion title="Example">
+
+```typescript
+const handle = await sb.execStreamWith("sh", (e) =>
+  e.tty(true).ttySize(24, 80),
+);
+const stdin = await handle.takeStdin();
+await stdin?.write("uname -a\nexit\n");
+
 const decoder = new TextDecoder();
-for (let event; (event = await handle.recv());) {
+for await (const event of handle) {
   if (event.kind === "stdout" || event.kind === "stderr") {
     console.log(decoder.decode(event.data, { stream: true }));
   }
-  if (event.kind === "exited") break;
 }
+const status = await handle.wait();
+console.log("Exited:", status.code);
+```
+
+</Accordion>
+
+## Execution options (`ExecOptionsBuilder`)
+
+Configure `execWith`, `execStreamWith`, `execDefaultWith`, `execDefaultStreamWith`, and `execDetachedWith`:
+
+| Method | Purpose |
+| --- | --- |
+| `.arg(arg)` / `.args(args)` | Append one or more command arguments. |
+| `.cwd(path)` / `.user(user)` | Override working directory or guest user. |
+| `.env(key, value)` / `.envs(vars)` | Set per-command environment variables. |
+| `.timeoutMilliseconds(ms)` | Terminate the process and throw `ExecTimeoutError` after `ms`. |
+| `.stdinNull()` / `.stdinPipe()` | Attach `/dev/null` or an interactive stdin pipe (`takeStdin()`). |
+| `.stdinBytes(data)` | Preload UTF-8 string or `Uint8Array` bytes into stdin. |
+| `.tty(enabled)` / `.ttySize(rows, cols)` | Enable a pseudo-terminal and configure its initial dimensions. |
+| `.rlimit(resource, limit)` / `.rlimitRange(resource, soft, hard)` | Apply POSIX resource limits to the spawned process. |
+
+## Background jobs
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execDetached()</span> / <span className="msb-hn">execDetachedWith()</span> / <span className="msb-hn">getJob()</span> / <span className="msb-hn">listJobs()</span> / <span className="msb-hn">listJobsWith()</span>
+
+```typescript
+execDetached(cmd: string, args?: CommandArgs): Promise<Job>
+execDetachedWith(
+  cmd: string,
+  configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
+): Promise<Job>
+getJob(id: string): Promise<Job>
+listJobs(): Promise<JobPage>
+listJobsWith(configure: (b: JobListBuilder) => JobListBuilder): Promise<JobPage>
+```
+
+Run long-lived commands in the background without blocking on exit. `listJobs()` returns currently starting or running jobs (`{ items: JobInfo[], nextCursor }`); pass `.listJobsWith((b) => b.all().limit(20))` to include exited and failed jobs.
+
+| `Job` method | Signature | Purpose |
+| --- | --- | --- |
+| `inspect()` | `inspect(): Promise<JobInfo>` | Read current state (`"starting" \| "running" \| "exited" \| "failed" \| "lost"`), PID, timestamps, and exit code. |
+| `wait()` | `wait(): Promise<JobExit>` | Wait for completion (`{ code, success, timedOut }`). |
+| `logs()` | `logs(options?: JobLogOptions): Promise<JobLogEntry[]>` | Filter buffered output by `tail`, `since`, `until`, `sources`, and `fromCursor`. |
+| `signal()` / `kill()` | `signal(sig: number): Promise<void>` / `kill(): Promise<void>` | Send a signal or `SIGKILL` to the job. |
+| `eof()` | `eof(): Promise<void>` | Close the job's stdin pipe. |
+
+<Accordion title="Example">
+
+```typescript
+const job = await sb.execDetachedWith("sh", (e) =>
+  e.args(["-c", "echo working; sleep 1; echo done"]).cwd("/tmp"),
+);
+
+const running = await sb.listJobs();
+console.log("Active jobs:", running.items.map((j) => j.id));
+
+const exit = await job.wait();
+const entries = await job.logs({ sources: ["stdout"], tail: 10 });
+const decoder = new TextDecoder();
+console.log(exit.code, entries.map((e) => decoder.decode(e.data)).join(""));
 ```
 
 </Accordion>

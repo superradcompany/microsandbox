@@ -1,9 +1,11 @@
 ---
 title: "Execution"
-description: "Run commands and read output with Swift on our cloud."
+sidebarTitle: "Execution"
+"og:title": "Swift Cloud execution SDK - Microsandbox"
+description: "Run commands, pass stdin, and collect output on Cloud sandboxes with the Swift SDK."
 ---
 
-Use the `sb` returned by [creating a sandbox](/cloud/sdk/swift/sandbox).
+Use a running `Sandbox` handle created or retrieved through `RemoteContext`.
 
 ## Buffered execution
 
@@ -15,15 +17,16 @@ public func execWith(_ cmd: String, _ configure: @Sendable (ExecOptionsBuilder) 
 public func shell(_ script: String) async throws -> ExecOutput
 ```
 
-Run a command and return `ExecOutput` (`code`, `success`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`).
+Run a command and return `ExecOutput` (`code`, `success`, `status`, `stdout()`, `stderr()`, `stdoutBytes`, `stderrBytes`). Configure `ExecOptionsBuilder` with `arg`, `args`, `cwd`, `user`, `env`, `envs`, `timeoutMilliseconds`, `stdinNull`, and `stdinBytes`.
 
 <Accordion title="Example">
 
 ```swift
 let out = try await sb.execWith("sh") {
-    $0.args(["-c", "echo $MSG"])
+    $0.args(["-c", "echo $MSG && cat"])
         .cwd("/tmp")
         .env("MSG", "hello")
+        .stdinBytes("from stdin\n")
         .timeoutMilliseconds(5_000)
 }
 print(out.stdout())
@@ -41,26 +44,22 @@ public func execDefaultStream() async throws -> ExecHandle
 
 Run the sandbox's configured `entrypoint` + `cmd`.
 
-## Streaming and PTY
+## Event stream wrapper
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">execStream()</span> / <span className="msb-hn">execStreamWith()</span> / <span className="msb-hn">shellStream()</span>
 
 ```swift
 public func execStream(_ cmd: String, args: [String] = []) async throws -> ExecHandle
 public func execStreamWith(_ cmd: String, _ configure: @Sendable (ExecOptionsBuilder) -> ExecOptionsBuilder) async throws -> ExecHandle
+public func shellStream(_ script: String) async throws -> ExecHandle
 ```
 
-`ExecHandle` conforms directly to `AsyncSequence` over `ExecEvent` values (`started`, `stdout`, `stderr`, `exited`). Iterate directly with `for try await event in stream`. Use `handle.takeStdin()` to write stdin data, `handle.resize(rows:cols:)` for PTY sessions, `handle.signal(_:)` / `handle.kill()`, and `handle.wait()`.
+`ExecHandle` conforms to `AsyncSequence` over `ExecEvent` values (`stdout`, `stderr`, `exited`). Iterate directly with `for try await event in stream` or collect the exit status with `handle.wait()`.
 
 <Accordion title="Example">
 
 ```swift
-let stream = try await sb.execStreamWith("sh") {
-    $0.tty(true).ttySize(rows: 24, cols: 80)
-}
-if let stdin = await stream.takeStdin() {
-    try await stdin.write("uname -a\nexit\n")
-}
+let stream = try await sb.execStream("uname", args: ["-a"])
 for try await event in stream {
     if case let .stdout(data) = event, let text = String(data: data, encoding: .utf8) {
         print(text, terminator: "")
@@ -71,7 +70,7 @@ for try await event in stream {
 </Accordion>
 
 <Note>
-Detached background jobs (`execDetached`, `getJob`, `listJobs`) are rejected with an unsupported-feature error on Cloud. Keep long-running processes inside a persistent sandbox or expose them with [Cloud Services](/cloud/sandboxes/services).
+On `RemoteContext`, `execStream` buffers command output before yielding `ExecEvent` items; live `takeStdin()` writes, PTY `resize(rows:cols:)`, `signal(_:)`, and `kill()` are not active on the Cloud native bridge. Pass command input up front with `.stdinBytes(...)` in `execWith`, or use `sshExec` / Hosted SSH. Detached background jobs (`execDetached`, `getJob`, `listJobs`) are also rejected with an unsupported-feature error on Cloud.
 </Note>
 
 ## Native SSH
@@ -84,11 +83,8 @@ public func sshExec(_ command: String, inactivityTimeoutSecs: Int? = nil) async 
 
 Run a command over an in-process native SSH session without opening a TCP listener or requiring a host `ssh` binary. Pass `inactivityTimeoutSecs: 0` to disable the 10-minute inactivity timeout.
 
-<Accordion title="Example">
+## Reference
 
-```swift
-let out = try await sb.sshExec("uname -a", inactivityTimeoutSecs: 1800)
-print(out.stdout())
-```
-
-</Accordion>
+- [Run commands guide](/cloud/sandboxes/commands)
+- [Swift sandbox SDK](/cloud/sdk/swift/sandbox)
+- [Swift SSH SDK](/cloud/sdk/swift/ssh)

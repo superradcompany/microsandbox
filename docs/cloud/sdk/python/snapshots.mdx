@@ -1,25 +1,194 @@
 ---
 title: "Disk snapshots"
 sidebarTitle: "Disk snapshots"
-description: "Look up a saved disk in your organization with the Python SDK."
+"og:title": "Python Cloud disk snapshots SDK - Microsandbox"
+description: "Capture, list, inspect, restore, and delete Cloud disk snapshots with the Python SDK."
 ---
 
-[Select Cloud](/cloud/overview#switch-to-cloud) in the environment that runs your Python application. [Capture the disk](/cloud/sandboxes/lifecycle) from a stopped persistent sandbox. Wait for the operation to succeed. Use the resulting ID for an exact lookup.
+[Select Cloud](/cloud/overview#switch-to-cloud) in the environment that runs your Python application, or target Cloud explicitly with `Checkpoint.remote()` and `Sandbox.remote()`. Stop a persistent sandbox before capturing its disk, then restore new independent sandboxes from the resulting snapshot.
 
-## Checkpoint
+```python
+from microsandbox import Checkpoint, Sandbox
 
-#### <span className="msb-recv">Checkpoint.</span><span className="msb-hn">get()</span>
+sb = await Sandbox.remote().get("workshop")
+await sb.stop()
+
+snap = await Checkpoint.remote().create(
+    "workshop-base",
+    from_sandbox="workshop",
+)
+
+clone = await Sandbox.remote().restore(
+    snap.reference,
+    name="workshop-clone",
+)
+
+await snap.destroy()
+```
+
+## Cloud snapshot limits
+
+<Accordion title="Disk-only scope and unsupported local options">
+
+- **Disk-only snapshots**: Cloud captures disk state only. Passing `full=True` to `create()` or `cow_memory=True` / `forked=True` to `restore()` is rejected on Cloud.
+- **Stopped persistent source**: The source sandbox must be a persistent sandbox (available on a [paid plan](/cloud/pricing)) and stopped before capture.
+- **Independent restored disks**: Restoring always creates a new sandbox with its own independent disk. Do not pass an OCI `image` when restoring.
+- **Local-only options rejected**: Snapshot groups (`Snapshot`), `group`, `dest_dir`, `guest_flush` values other than `"auto"`, `record_integrity`, `create_archive()`, `save()` / `save_to()`, `load()` / `load_many()`, `verify()`, `reindex()`, `list_dir()`, `disk_only`, `snapshot_base`, and `dangerously_inherit_resources` are rejected on Cloud.
+- **Long-running captures**: The SDK polls the Cloud snapshot operation until it succeeds (up to 30 minutes). If the client disconnects, list snapshots before retrying.
+
+</Accordion>
+
+## Checkpoint and Checkpoints
+
+Use `Checkpoint.remote()` or `Checkpoint.ctx(context)` to bind snapshot operations to Cloud without changing ambient configuration. When `MSB_BACKEND=cloud` (or a remote profile) is active, the static methods on `Checkpoint` target Cloud directly.
+
+#### <span className="msb-recv">Checkpoint.</span><span className="msb-hn">remote()</span> / <span className="msb-hn">ctx()</span>
 
 ```python
 @staticmethod
-async def get(name_or_digest: str) -> Checkpoint
+def remote() -> Checkpoints
+
+@staticmethod
+def ctx(context: Context) -> Checkpoints
 ```
 
-#### <span className="msb-recv">Checkpoint.</span><span className="msb-hn">list()</span>
+Return a `Checkpoints` collection bound to Cloud from `MSB_API_KEY` (and optional `MSB_API_URL`) or an explicit `RemoteContext`.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">create()</span>
 
 ```python
+async def create(
+    self,
+    name: str = "",
+    *,
+    from_sandbox: str,
+    labels: dict[str, str] | None = None,
+) -> Checkpoint
+```
+
+Capture a disk snapshot from a stopped persistent sandbox. Also available on the class as `Checkpoint.create(name="", *, from_sandbox, labels=None)` or on a stopped sandbox handle as `await sb.checkpoint("workshop-base")`.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">list()</span>
+
+```python
+async def list(self) -> list[Checkpoint]
+
 @staticmethod
 async def list() -> list[Checkpoint]
 ```
 
 List the disk snapshots in your organization.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">get()</span>
+
+```python
+async def get(self, reference: str) -> Checkpoint
+
+@staticmethod
+async def get(name_or_digest: str) -> Checkpoint
+```
+
+Look up a saved disk snapshot by name or ID. Use the snapshot ID (`snap.id`) when you need an exact lookup.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">remove()</span>
+
+```python
+async def remove(self, reference: str, *, force: bool = False) -> None
+
+@staticmethod
+async def remove_by_reference(path_or_name: str, *, force: bool = False) -> None
+```
+
+Delete a disk snapshot by name or ID.
+
+## Checkpoint handle
+
+#### Properties
+
+```python
+id: str
+name: str | None
+reference: str
+reference_kind: Literal["id", "path"]
+digest: str
+image_ref: str
+scope: SnapshotScope
+size_bytes: int | None
+created_at: str
+context: Context
+```
+
+Inspect captured snapshot identity, reference, base image, scope (`"disk"` on Cloud), stored size, and RFC 3339 creation timestamp.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">labels()</span> / <span className="msb-hn">source_sandbox()</span> / <span className="msb-hn">manifest()</span>
+
+```python
+async def labels(self) -> dict[str, str]
+async def source_sandbox(self) -> str | None
+async def manifest(self) -> dict[str, Any]
+```
+
+Fetch user labels, the recorded source sandbox name, or the full normalized snapshot descriptor.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">destroy()</span>
+
+```python
+async def destroy(self, *, force: bool = False) -> None
+```
+
+Delete this exact snapshot by its captured ID so a reused name cannot target a different snapshot.
+
+## Restore a sandbox
+
+Boot a new sandbox with an independent disk from a snapshot reference or `Checkpoint` handle.
+
+#### <span className="msb-recv">sandboxes.</span><span className="msb-hn">restore()</span>
+
+```python
+async def restore(
+    self,
+    snapshot: Checkpoint | str | os.PathLike[str],
+    *,
+    name: str,
+    cpus: int | None = None,
+    memory: int | Size | None = None,
+    labels: Mapping[str, str] | None = None,
+    workdir: str | None = None,
+    shell: str | None = None,
+    entrypoint: Sequence[str] | None = None,
+    cmd: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    user: str | None = None,
+    network_policy: NetworkPolicy | None = None,
+    network: RestoreNetwork | None = None,
+    disable_network: bool = False,
+    max_duration: float | timedelta | None = None,
+    idle_timeout: float | timedelta | None = None,
+) -> Sandbox
+```
+
+Also available on the class as `Sandbox.restore(snapshot, *, name, ...)`.
+
+```python
+clone = await Sandbox.remote().restore(
+    snap.reference,
+    name="workshop-clone",
+    cpus=2,
+    memory=512,
+    env={"MODE": "staging"},
+)
+```
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">spawn_sandbox()</span>
+
+```python
+async def spawn_sandbox(self, *, name: str | None = None, **kwargs: Any) -> Sandbox
+```
+
+Restore a new sandbox directly from a `Checkpoint` handle while retaining its Cloud context. Accepts the same keyword overrides as `Sandbox.restore()`.
+
+## Reference
+
+- [Snapshots guide](/cloud/sandboxes/snapshots)
+- [Sandbox lifecycle](/cloud/sandboxes/lifecycle)
+- [Python sandbox SDK](/cloud/sdk/python/sandbox)

@@ -1,49 +1,145 @@
 ---
 title: "Sandbox commands"
 sidebarTitle: "Sandboxes"
-description: "Run a one-off job or manage a persistent workspace from the CLI."
+"og:title": Cloud CLI sandbox, copy, and Service commands - Microsandbox
+description: "Run temporary jobs, manage persistent sandboxes, transfer files, publish Services, and restore snapshots on Cloud."
+icon: "terminal"
 ---
 
-[Set your API key](/cloud/quickstart#set-your-api-key) before using these commands.
+[Set your API key](/cloud/quickstart#set-your-api-key) before running these commands. Pass `--remote` on each command or run `export MSB_BACKEND=remote` for the whole shell.
 
 ## msb run
+
+Start a temporary sandbox, execute a command, stream output, and delete the sandbox on exit:
 
 ```bash
 msb run --remote alpine -- uname -s
 ```
 
-Pass the image before `--` and the command after it. The unnamed sandbox is temporary.
+Pass `--name <name>` and `-d` (detached) to start a persistent named sandbox in the background (requires a [paid plan](/cloud/pricing)):
+
+```bash
+msb run --remote -d --name worker \
+  --cpus 2 --memory 2G --root-disk 4G \
+  --max-duration 30m \
+  --net-default deny \
+  --net-rule 'allow@pypi.org:tcp:443' \
+  --secret 'GITHUB_TOKEN@api.github.com' \
+  python:3.12-slim -- sleep infinity
+```
+
+Common flags supported on Cloud:
+
+- **Resources:** `-c` / `--cpus`, `-m` / `--memory`, `--root-disk`, `--max-duration`, `--security restricted`
+- **Environment and entry:** `-e` / `--env`, `-w` / `--workdir`, `-u` / `--user`, `--entrypoint`, `--script-path NAME:./script.sh`
+- **Storage and secrets:** `-v <named-volume>:/guest/path` (pre-create the volume first), `--secret 'ENV_VAR@host'`
+- **Network policy:** `--no-net`, `--net-default deny`, `--net-rule 'allow@host:tcp:443'`, `--max-tcp-connections`
 
 ## msb create
 
+Create a persistent named sandbox and wait until it is running:
+
 ```bash
-msb create --remote python:3.12 --name workshop
+msb create --remote --name workshop --cpus 2 --memory 2G python:3.12-slim
 ```
 
-The command returns with the sandbox running. Choose a [plan](/cloud/pricing) that includes persistent storage.
+Creating a named persistent sandbox requires a [paid plan](/cloud/pricing). The sandbox keeps running after `msb create` returns until you stop it or its timeout expires.
 
 ## msb exec
 
+Run a command inside a running sandbox without stopping it afterward:
+
 ```bash
+# Non-interactive command
 msb exec --remote workshop -- python -V
+
+# Interactive terminal session (use -t, not -it)
+msb exec --remote -t -w /workspace workshop -- bash
+
+# Stream stdin/stdout (for tar archives or protocols)
+git archive HEAD | msb exec --remote --stream workshop -- tar -x -C /workspace
 ```
 
-The process runs in the existing sandbox. Its exit leaves the VM running.
+Use `--timeout <duration>`, `--user <user>`, `--workdir <path>`, `--env KEY=VAL`, and `--rlimit nproc=256` to scope individual commands. Detached jobs (`-d`) are not supported on Cloud.
+
+## msb copy
+
+Copy files or directories between your local machine and a Cloud sandbox, or between two Cloud sandboxes (`msb cp` is an alias):
+
+```bash
+# Local host to Cloud sandbox
+msb copy --remote ./app workshop:/workspace/app
+
+# Cloud sandbox to local host
+msb copy --remote workshop:/workspace/report.pdf ./report.pdf
+
+# Between two Cloud sandboxes
+msb copy --remote builder:/out/bundle.tar.gz runner:/tmp/bundle.tar.gz
+```
+
+Always use `SANDBOX:/absolute/path` for sandbox paths and prefix relative local paths with `./`. Pass `-q` / `--quiet` to suppress progress output.
 
 ## msb logs
+
+Stream live output from a running sandbox:
 
 ```bash
 msb logs --remote workshop --follow
 ```
 
-Stream new output. Save output you want to retain.
+Historical log tailing (`--tail`) is local-only. Use [Monitoring](/cloud/monitoring) or the REST API for retained Cloud logs.
 
-## Manage a sandbox
+## msb modify
+
+On Cloud, `msb modify` updates secrets only (compute size and mounts are fixed at creation):
+
+```bash
+# Add a secret to apply on next start
+msb modify --remote workshop --secret 'GITHUB_TOKEN@api.github.com' --next-start
+
+# Rotate or remove an existing secret while running
+msb modify --remote workshop --secret 'GITHUB_TOKEN@api.github.com'
+msb modify --remote workshop --remove-secret GITHUB_TOKEN
+```
+
+## msb service
+
+Expose an HTTP/WebSocket port on a running Cloud sandbox over a public HTTPS URL. Set `export MSB_BACKEND=remote` (`$env:MSB_BACKEND = "remote"` in PowerShell) or select a Cloud profile with `msb context use` before running `msb service` (Service commands do not accept `--remote`). See [Services](/cloud/sandboxes/services) for full lifecycle details.
+
+```bash
+# Create a Service pointing at port 8080 on workshop
+msb service create my-app --target workshop:8080
+
+# Inspect, list, or switch targets
+msb service inspect my-app
+msb service ls --sandbox workshop
+msb service update my-app --target workshop-v2:8080
+
+# Disable, re-enable, or delete
+msb service disable my-app
+msb service enable my-app
+msb service rm my-app
+```
+
+Pass `--format json` on `create`, `update`, `enable`, `disable`, `inspect`, and `list` for machine-readable output.
+
+## msb snap restore
+
+Boot a new Cloud sandbox from a saved disk snapshot (create and delete Cloud snapshots via the [SDKs or REST API](/cloud/sandboxes/snapshots)):
+
+```bash
+msb snap restore workshop-base --remote --name workshop-clone --no-net
+```
+
+## Manage lifecycle
 
 | Command | Effect |
 | --- | --- |
-| `msb ls --remote` | List your sandboxes. |
-| `msb inspect --remote workshop` | Show details for one sandbox. |
-| `msb stop --remote workshop` | Stop compute and keep the disk. |
-| `msb start --remote workshop` | Start from the saved disk. |
-| `msb rm --remote workshop` | Delete the stopped sandbox and its disk. |
+| `msb ls --remote` | List your organization's sandboxes (use `--format json` for scripts). |
+| `msb inspect --remote workshop` | Show status, resources, labels, and endpoints for one sandbox. |
+| `msb stop --remote workshop` | Stop compute cleanly and retain the persistent root disk. |
+| `msb start --remote workshop` | Boot a stopped persistent sandbox from its saved disk. |
+| `msb restart --remote workshop` | Stop and start a persistent sandbox in one command. |
+| `msb rm --remote workshop` | Permanently delete a stopped sandbox and its root disk. |
+
+Stop a running Cloud sandbox before deleting it (`msb stop --remote` followed by `msb rm --remote`); `msb rm -f` is not supported on Cloud.

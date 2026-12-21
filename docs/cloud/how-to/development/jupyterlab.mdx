@@ -1,0 +1,156 @@
+---
+title: JupyterLab
+"og:title": Run JupyterLab on Cloud - Microsandbox
+description: Run token-authenticated notebooks in an isolated Python environment
+icon: "flask"
+---
+
+This guide installs JupyterLab into a hosted Python microVM, stores notebooks on a sized root disk, and publishes the token-authenticated server over HTTPS with a [Cloud Service](/cloud/sandboxes/services).
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and select Cloud for your shell (`export MSB_BACKEND=remote`, or `$env:MSB_BACKEND = "remote"` in PowerShell, or a Cloud profile via `msb context use`). `msb service` commands require an active Cloud backend or profile rather than `--remote`. Persistent named sandboxes and volumes require a [paid plan](/cloud/pricing).
+
+## Run JupyterLab
+
+<Steps>
+<Step title="Start JupyterLab">
+
+Set a strong random token in your local shell:
+
+<CodeGroup>
+```sh macOS & Linux
+export JUPYTER_TOKEN="$(openssl rand -hex 24)"
+```
+
+```powershell Windows
+$bytes = New-Object byte[] 24
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:JUPYTER_TOKEN = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+```
+</CodeGroup>
+
+Create a startup script for the guest:
+
+<CodeGroup>
+```sh start-jupyter.sh
+#!/bin/sh
+set -eu
+
+mkdir -p /workspace
+cd /workspace
+pip install --no-cache-dir jupyterlab==4.6.2
+exec jupyter lab \
+  --ip=0.0.0.0 \
+  --port=8888 \
+  --no-browser \
+  --allow-root \
+  --ServerApp.allow_remote_access=True \
+  --IdentityProvider.token="$JUPYTER_TOKEN"
+```
+</CodeGroup>
+
+Create the sandbox (`--script-path` installs `start-jupyter.sh` as the executable `start-jupyter` command inside the guest) and launch JupyterLab in its own session:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name jupyter-demo \
+  --cpus 2 --memory 2G --root-disk 6G \
+  -e JUPYTER_TOKEN="$JUPYTER_TOKEN" \
+  --script-path start-jupyter:./start-jupyter.sh \
+  python:3.13-slim
+msb exec --remote --no-tty jupyter-demo -- \
+  sh -c 'setsid start-jupyter >/tmp/jupyter.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name jupyter-demo `
+  --cpus 2 --memory 2G --root-disk 6G `
+  -e "JUPYTER_TOKEN=$env:JUPYTER_TOKEN" `
+  --script-path start-jupyter:./start-jupyter.sh `
+  python:3.13-slim
+msb exec --remote --no-tty jupyter-demo -- `
+  sh -c 'setsid start-jupyter >/tmp/jupyter.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+Follow live startup logs until Jupyter Server reports that it is listening on port `8888`, then press `Ctrl+C`:
+
+```sh
+msb exec --remote jupyter-demo -- tail -f /tmp/jupyter.log
+```
+
+</Step>
+
+<Step title="Publish a Cloud Service">
+
+Create a [Cloud Service](/cloud/sandboxes/services) targeting guest port `8888` to get a public HTTPS URL. Choose another slug if `jupyter-demo` is already taken:
+
+```sh
+msb service create jupyter-demo --target jupyter-demo:8888
+```
+
+Open `<service-url>/lab?token=<token>` in your browser, replacing `<service-url>` with the returned HTTPS URL and `<token>` with the `JUPYTER_TOKEN` value generated above.
+
+</Step>
+
+<Step title="Verify the service">
+
+Check the authenticated API from your local machine using the Service URL:
+
+<CodeGroup>
+```sh macOS & Linux
+curl -sS "<service-url>/api?token=$JUPYTER_TOKEN" | head
+```
+
+```powershell Windows
+curl.exe -sS "<service-url>/api?token=$env:JUPYTER_TOKEN" | Select-Object -First 10
+```
+</CodeGroup>
+
+Notebooks saved under `/workspace` remain on the sandbox root disk across stop and start. To persist notebooks beyond the sandbox lifecycle, pre-create a [Cloud named volume](/cloud/sandboxes/volumes) with `msb volume create --remote jupyter-data` and mount it with `-v jupyter-data:/workspace` when starting the sandbox.
+
+<Warning>
+  Cloud Service URLs are public over HTTPS. Always keep a strong random token enabled on JupyterLab. Because `JUPYTER_TOKEN` is passed as an environment variable, it is visible to processes inside the guest; use [Cloud secrets](/cloud/sandboxes/secrets) for outbound API credentials accessed from notebooks.
+</Warning>
+
+</Step>
+
+<Step title="Clean up">
+
+Copy any notebooks you want to keep to your local machine before removing the sandbox:
+
+```sh
+msb copy --remote jupyter-demo:/workspace ./jupyter-output
+```
+
+Remove the Service, stop the sandbox, and delete it:
+
+```sh
+msb service remove jupyter-demo
+msb stop --remote jupyter-demo
+msb rm --remote jupyter-demo
+```
+
+Remove the startup script and clear the token from your local shell:
+
+<CodeGroup>
+```sh macOS & Linux
+rm -f start-jupyter.sh
+unset JUPYTER_TOKEN
+```
+
+```powershell Windows
+Remove-Item start-jupyter.sh
+Remove-Item Env:JUPYTER_TOKEN
+```
+</CodeGroup>
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Cloud Services](/cloud/sandboxes/services)
+- [Cloud volumes](/cloud/sandboxes/volumes)
+- [Cloud secrets](/cloud/sandboxes/secrets)

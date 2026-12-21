@@ -1,23 +1,183 @@
 ---
 title: "Disk snapshots"
 sidebarTitle: "Disk snapshots"
-description: "Look up a saved disk in your organization with the Go SDK."
+"og:title": "Go Cloud disk snapshots SDK - Microsandbox"
+description: "Capture, list, inspect, restore, and delete Cloud disk snapshots with the Go SDK."
 ---
 
-[Select Cloud](/cloud/overview#switch-to-cloud) in the environment that runs your Go application. [Capture the disk](/cloud/sandboxes/lifecycle) from a stopped persistent sandbox. Wait for the operation to succeed. Use the resulting ID for an exact lookup.
-
-## Snapshot functions
-
-#### <span className="msb-hn">GetSnapshot()</span>
+[Select Cloud](/cloud/overview#switch-to-cloud) in the environment that runs your Go application, or target Cloud explicitly with `RemoteContextFromEnv()` and `remote.Checkpoints()`. Stop a persistent sandbox before capturing its disk, then restore new independent sandboxes from the resulting snapshot.
 
 ```go
-func GetSnapshot(ctx context.Context, nameOrDigest string) (*Checkpoint, error)
+import (
+	"context"
+	"fmt"
+
+	m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+func snapshotWorkflow(ctx context.Context) error {
+	remote, err := m.RemoteContextFromEnv()
+	if err != nil {
+		return err
+	}
+
+	sb, err := remote.Sandboxes().Get(ctx, "workshop")
+	if err != nil {
+		return err
+	}
+	if err := sb.Stop(ctx); err != nil {
+		return err
+	}
+
+	snap, err := remote.Checkpoints().Create(ctx, m.SnapshotCreateOptions{
+		Name:        "workshop-base",
+		FromSandbox: "workshop",
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println(snap.ID(), snap.Reference())
+
+	clone, err := remote.Sandboxes().Restore(ctx, snap.Reference(), "workshop-clone")
+	if err != nil {
+		return err
+	}
+	defer clone.Close()
+
+	return snap.Destroy(ctx, false)
+}
 ```
 
-#### <span className="msb-hn">ListSnapshots()</span>
+## Cloud snapshot limits
+
+<Accordion title="Disk-only scope and unsupported local options">
+
+- **Disk-only snapshots**: Cloud captures disk state only. Setting `Full: true` in `SnapshotCreateOptions`, or `CowMemory: true` / `Forked: true` in `RestoreConfig`, is rejected on Cloud.
+- **Stopped persistent source**: The source sandbox must be a persistent sandbox (available on a [paid plan](/cloud/pricing)) and stopped before capture.
+- **Independent restored disks**: Restoring always creates a new sandbox with its own independent disk. Do not pass an OCI image when restoring.
+- **Local-only options rejected**: Snapshot groups (`Snapshots`), `Group`, `DestDir`, non-auto `GuestFlush`, `RecordIntegrity`, `CreateArchive`, `Save` / `SaveTo`, `Load` / `LoadMany`, `Verify`, `Reindex`, `ListDir`, `SnapshotDiskOnly`, `SnapshotBase`, and `WithDangerouslyInheritResources()` are rejected on Cloud.
+- **Long-running captures**: The SDK polls the Cloud snapshot operation until it succeeds (up to 30 minutes). If the client disconnects, list snapshots before retrying.
+
+</Accordion>
+
+## Checkpoints collection
+
+Use `remote.Checkpoints()` or `CheckpointCtx(selected)` to bind snapshot operations to a `RemoteContext` without changing ambient configuration. When `MSB_BACKEND=cloud` (or a remote profile) is active, the package-level functions `CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, and `RemoveSnapshot` target Cloud directly.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">Create()</span> / <span className="msb-hn">CreateSnapshot()</span>
 
 ```go
+func (s *Checkpoints) Create(ctx context.Context, opts SnapshotCreateOptions) (*Checkpoint, error)
+func CreateSnapshot(ctx context.Context, opts SnapshotCreateOptions) (*Checkpoint, error)
+```
+
+Capture a disk snapshot from a stopped persistent sandbox. Set `Name` and `FromSandbox` (plus optional `Labels`) on `SnapshotCreateOptions`.
+
+You can also capture directly from an existing stopped `*Sandbox` handle:
+
+```go
+func (s *Sandbox) Checkpoint(ctx context.Context, name string) (*Checkpoint, error)
+```
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">List()</span> / <span className="msb-hn">ListSnapshots()</span>
+
+```go
+func (s *Checkpoints) List(ctx context.Context) ([]*Checkpoint, error)
 func ListSnapshots(ctx context.Context) ([]*Checkpoint, error)
 ```
 
 List the disk snapshots in your organization.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">Get()</span> / <span className="msb-hn">GetSnapshot()</span>
+
+```go
+func (s *Checkpoints) Get(ctx context.Context, name string) (*Checkpoint, error)
+func GetSnapshot(ctx context.Context, name string) (*Checkpoint, error)
+```
+
+Look up a saved disk snapshot by name or ID. Use the snapshot ID (`snap.ID()`) when you need an exact lookup.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">Remove()</span> / <span className="msb-hn">RemoveSnapshot()</span>
+
+```go
+func (s *Checkpoints) Remove(ctx context.Context, reference string, force bool) error
+func RemoveSnapshot(ctx context.Context, reference string, force bool) error
+```
+
+Delete a disk snapshot by name or ID. Pass `force: false` on Cloud.
+
+## Checkpoint handle
+
+#### Identity accessors
+
+```go
+func (s *Checkpoint) ID() string
+func (s *Checkpoint) Name() *string
+func (s *Checkpoint) Reference() string
+func (s *Checkpoint) ReferenceKind() string
+func (s *Checkpoint) Digest() string
+func (s *Checkpoint) Context() Context
+```
+
+Return identity fields captured at lookup or creation time without extra backend calls.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">Info()</span> / <span className="msb-hn">Labels()</span> / <span className="msb-hn">Manifest()</span>
+
+```go
+func (s *Checkpoint) Info(ctx context.Context) (*SnapshotInfo, error)
+func (s *Checkpoint) ImageRef(ctx context.Context) (string, error)
+func (s *Checkpoint) Scope(ctx context.Context) (string, error)
+func (s *Checkpoint) SizeBytes(ctx context.Context) (*uint64, error)
+func (s *Checkpoint) CreatedAt(ctx context.Context) (*time.Time, error)
+func (s *Checkpoint) SourceSandbox(ctx context.Context) (*string, error)
+func (s *Checkpoint) Labels(ctx context.Context) (map[string]string, error)
+func (s *Checkpoint) Manifest(ctx context.Context) (map[string]any, error)
+```
+
+Fetch live snapshot metadata (`*SnapshotInfo` includes `ID`, `Name`, `Digest`, `Scope`, `ImageRef`, `SizeBytes`, and `CreatedAt`), user labels, the source sandbox name, or the raw descriptor manifest.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">Destroy()</span>
+
+```go
+func (s *Checkpoint) Destroy(ctx context.Context, force bool) error
+```
+
+Delete this exact snapshot by its captured ID so a reused name cannot target a different snapshot.
+
+## Restore a sandbox
+
+Boot a new sandbox with an independent disk from a snapshot reference or `*Checkpoint` handle.
+
+#### <span className="msb-recv">sandboxes.</span><span className="msb-hn">Restore()</span> / <span className="msb-hn">RestoreSandbox()</span>
+
+```go
+func (s *Sandboxes) Restore(ctx context.Context, snapshot string, name string, opts ...RestoreOption) (*Sandbox, error)
+func RestoreSandbox[T SnapshotSeed](ctx context.Context, snapshot T, name string, opts ...RestoreOption) (*Sandbox, error)
+```
+
+Pass `RestoreOption` values to override destination settings: `WithRestoreCPUs`, `WithRestoreMemory`, `WithRestoreEnv`, `WithRestoreLabel`, `WithRestoreWorkdir`, `WithRestoreShell`, `WithRestoreUser`, `WithRestoreEntrypoint`, `WithRestoreCmd`, `WithRestoreDisableNetwork`, `WithRestoreNetwork`, `WithRestoreMaxDuration`, and `WithRestoreIdleTimeout`.
+
+```go
+clone, err := remote.Sandboxes().Restore(
+	ctx,
+	snap.Reference(),
+	"workshop-clone",
+	m.WithRestoreCPUs(2),
+	m.WithRestoreMemory(512),
+	m.WithRestoreEnv("MODE", "staging"),
+)
+```
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">SpawnSandbox()</span>
+
+```go
+func (checkpoint *Checkpoint) SpawnSandbox(ctx context.Context, name string, opts ...RestoreOption) (*Sandbox, error)
+```
+
+Restore a new sandbox directly from a `*Checkpoint` handle while retaining its Cloud context.
+
+## Reference
+
+- [Snapshots guide](/cloud/sandboxes/snapshots)
+- [Sandbox lifecycle](/cloud/sandboxes/lifecycle)
+- [Go sandbox SDK](/cloud/sdk/go/sandbox)

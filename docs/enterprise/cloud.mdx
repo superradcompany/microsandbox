@@ -1,17 +1,42 @@
 ---
 title: Manage a Cloud organization
 sidebarTitle: Cloud access
-description: Give people and workloads separate credentials so you can trace activity back to its source.
+"og:title": Enterprise Cloud access and governance - Microsandbox
+description: Separate human roles from workload API keys, enforce least-privilege access, and verify Cloud audit trails.
+icon: "cloud"
 ---
 
-## Invite your team
+Separate interactive team access from automated workload credentials so every sandbox creation, Service change, and administrative action traces back to a specific person or system in the [Cloud audit log](/cloud/audit-logs).
 
-An owner or admin can [invite teammates](/cloud/team-access#invite-teammates). Give each person their own account. Use the Member role for people who work with sandboxes. Reserve Admin for people who manage access and organization settings.
+## Assign least-privilege roles
 
-## Identify your workloads
+An Owner or Admin can [invite teammates](/cloud/team-access#invite-teammates) with individual accounts:
 
-Create a separate organization API key for each workload that needs independent access. Record the key ID and the service that uses it. Keep the key value in your deployment’s secret store.
+| Role | Access |
+| --- | --- |
+| **Member** | Create and operate sandboxes, volumes, snapshots, and Services without changing organization membership or billing. |
+| **Admin** | Manage team membership, organization SSH keys, API keys, and access policy. |
+| **Owner** | Full organization control, including billing and ownership transfer. |
 
-## Verify access
+Avoid shared team logins. Offboard departing users by removing their organization membership and revoking any personal SSH keys added to sandboxes.
 
-Ask a teammate to start a test sandbox and run a command. As an owner or admin, [open the audit log](/cloud/audit-logs#view-the-audit-log) and look for that sandbox. Check the actor and timestamp. Repeat the test with a workload and match the recorded key ID to the service.
+## Scope workload credentials
+
+- Create a **dedicated organization API key per workload or CI pipeline** rather than sharing one key across environments.
+- Record each key ID, owning service, and rotation schedule in your internal inventory.
+- Store key values only in your secrets manager (GitHub Actions Secrets, Vault, or AWS Secrets Manager) and inject them at runtime.
+- Reserve **personal tokens** strictly for user-level account administration, never inside CI or application workloads.
+
+## Govern network and Service exposure
+
+- Enforce default-deny outbound policies with explicit host allowlists on untrusted CI or agent workloads, and inject third-party credentials through [Cloud secrets](/cloud/sandboxes/secrets) so raw values stay outside guest memory.
+- Remember that [Cloud Service](/cloud/sandboxes/services) URLs are public HTTPS endpoints. Require application-layer authentication before publishing internal tools, and audit active Services periodically.
+
+## Verify your audit trail
+
+Before onboarding the rest of your team, confirm end-to-end traceability:
+
+1. Have a **Member** start a test sandbox and run a command.
+2. Open the [audit log](/cloud/audit-logs#view-the-audit-log) as an Admin or Owner and verify the member identity and timestamp appear.
+3. Run a test job with a scoped workload API key and confirm the recorded key ID matches your inventory.
+4. Rotate or revoke a test key and verify subsequent requests fail immediately with an authentication error.

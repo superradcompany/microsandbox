@@ -1,25 +1,181 @@
 ---
 title: "Disk snapshots"
 sidebarTitle: "Disk snapshots"
-description: "Look up a saved disk in your organization with the TypeScript SDK."
+"og:title": "TypeScript Cloud disk snapshots SDK - Microsandbox"
+description: "Capture, list, inspect, restore, and delete Cloud disk snapshots with the TypeScript SDK."
 ---
 
-[Select Cloud](/cloud/overview#switch-to-cloud) in the environment that runs your TypeScript application. [Capture the disk](/cloud/sandboxes/lifecycle) from a stopped persistent sandbox. Wait for the operation to succeed. Use the resulting ID for an exact lookup.
-
-## Checkpoint
-
-#### <span className="msb-recv">Checkpoint.</span><span className="msb-hn">get()</span>
+[Select Cloud](/cloud/overview#switch-to-cloud) in the environment that runs your TypeScript application, or target Cloud explicitly with `Checkpoint.remote()` and `Sandbox.remote()`. Stop a persistent sandbox before capturing its disk, then restore new independent sandboxes from the resulting snapshot.
 
 ```typescript
-static get(nameOrDigest: string): Promise<Checkpoint>
+import { Checkpoint, Sandbox } from "microsandbox";
+
+const sb = await Sandbox.remote().get("workshop");
+await sb.stop();
+
+const snap = await Checkpoint.remote()
+  .builder("workshop-base")
+  .fromSandbox("workshop")
+  .create();
+
+const clone = await Sandbox.remote()
+  .restore(snap.reference)
+  .name("workshop-clone")
+  .restore();
+
+await snap.destroy();
 ```
 
-Look up the saved disk by name or digest.
+## Cloud snapshot limits
 
-#### <span className="msb-recv">Checkpoint.</span><span className="msb-hn">list()</span>
+<Accordion title="Disk-only scope and unsupported local options">
+
+- **Disk-only snapshots**: Cloud captures disk state only. Calling `.full()` on `SnapshotBuilder` or live forking (`.cowMemory()` / `.forked()`) on `RestoreBuilder` is rejected on Cloud.
+- **Stopped persistent source**: The source sandbox must be a persistent sandbox (available on a [paid plan](/cloud/pricing)) and stopped before capture.
+- **Independent restored disks**: Restoring always creates a new sandbox with its own independent disk. Do not pass an OCI image when restoring.
+- **Local-only methods rejected**: Snapshot groups (`Snapshot`), `.group()`, `.destDir()`, `.guestFlush()` values other than `"auto"`, `.recordIntegrity()`, `.createArchive()`, `save()` / `saveTo()` / `saveWith()`, `load()` / `loadWithOptions()` / `loadMany()`, `verify()`, `reindex()`, `listDir()`, `diskOnly()`, `snapshotBase()`, and `dangerouslyInheritResources()` are rejected on Cloud.
+- **Long-running captures**: The SDK polls the Cloud snapshot operation until it succeeds (up to 30 minutes). If the client disconnects, list snapshots before retrying.
+
+</Accordion>
+
+## Checkpoint and Checkpoints
+
+Use `Checkpoint.remote()` or `Checkpoint.ctx(context)` to bind snapshot operations to Cloud without changing ambient configuration. When `MSB_BACKEND=cloud` (or a remote profile) is active, the static methods on `Checkpoint` target Cloud directly.
+
+#### <span className="msb-recv">Checkpoint.</span><span className="msb-hn">remote()</span> / <span className="msb-hn">ctx()</span>
 
 ```typescript
+static remote(): Checkpoints
+static ctx(context: Context): Checkpoints
+```
+
+Return a `Checkpoints` collection bound to Cloud from `MSB_API_KEY` (and optional `MSB_API_URL`) or an explicit `RemoteContext`.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">builder()</span>
+
+```typescript
+builder(name?: string): SnapshotBuilder
+static builder(name?: string): SnapshotBuilder
+```
+
+Start configuring a disk snapshot. Call `.fromSandbox(name)` and `.create()` to capture the stopped sandbox's disk.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">list()</span>
+
+```typescript
+list(): Promise<Checkpoint[]>
 static list(): Promise<Checkpoint[]>
 ```
 
 List the disk snapshots in your organization.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">get()</span>
+
+```typescript
+get(reference: string): Promise<Checkpoint>
+static get(nameOrDigest: string): Promise<Checkpoint>
+```
+
+Look up a saved disk snapshot by name or ID. Use the snapshot ID (`snap.id`) when you need an exact lookup.
+
+#### <span className="msb-recv">checkpoints.</span><span className="msb-hn">remove()</span>
+
+```typescript
+remove(reference: string, options?: { force?: boolean }): Promise<void>
+static remove(pathOrName: string, opts?: { force?: boolean }): Promise<void>
+```
+
+Delete a disk snapshot by name or ID.
+
+## SnapshotBuilder
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">fromSandbox()</span> / <span className="msb-hn">label()</span> / <span className="msb-hn">create()</span>
+
+```typescript
+fromSandbox(sourceSandbox: string): this
+label(key: string, value: string): this
+create(): Promise<Checkpoint>
+```
+
+Select the stopped persistent source sandbox, attach optional metadata labels, and create the Cloud disk snapshot.
+
+You can also capture directly from an existing stopped `Sandbox` handle:
+
+```typescript
+const snap = await sb.checkpoint("workshop-base");
+```
+
+## Checkpoint handle
+
+#### Properties
+
+```typescript
+readonly id: string
+readonly name: string | null
+readonly reference: string
+readonly referenceKind: "id" | "path"
+readonly digest: string
+readonly imageRef: string
+readonly scope: SnapshotScope
+readonly sizeBytes: bigint | null
+readonly createdAt: string
+readonly context: Context
+```
+
+Inspect captured snapshot identity, reference, base image, scope (`"disk"` on Cloud), stored size, and RFC 3339 creation timestamp.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">labels()</span> / <span className="msb-hn">sourceSandbox()</span> / <span className="msb-hn">manifest()</span>
+
+```typescript
+labels(): Promise<ReadonlyArray<readonly [string, string]>>
+sourceSandbox(): Promise<string | null>
+manifest(): Promise<Readonly<Record<string, unknown>>>
+```
+
+Fetch user labels, the recorded source sandbox name, or the full normalized snapshot descriptor.
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">destroy()</span>
+
+```typescript
+destroy(opts?: { force?: boolean }): Promise<void>
+```
+
+Delete this exact snapshot by its captured ID so a reused name cannot target a different snapshot.
+
+## Restore a sandbox
+
+Boot a new sandbox with an independent disk from a snapshot reference or `Checkpoint` handle.
+
+#### <span className="msb-recv">sandboxes.</span><span className="msb-hn">restore()</span>
+
+```typescript
+restore(snapshot: string | Checkpoint): RestoreBuilder
+static restore(snapshot: string | Checkpoint): RestoreBuilder
+```
+
+Configure the restored sandbox with `RestoreBuilder` setters (`name`, `cpus`, `memory`, `env`, `envs`, `label`, `labels`, `workdir`, `shell`, `user`, `entrypoint`, `cmd`, `disableNetwork`, `network`, `maxDurationSeconds`, `idleTimeoutSeconds`) and call `.restore(): Promise<Sandbox>`.
+
+```typescript
+const clone = await Sandbox.remote()
+  .restore(snap.reference)
+  .name("workshop-clone")
+  .cpus(2)
+  .memory(512)
+  .env("MODE", "staging")
+  .restore();
+```
+
+#### <span className="msb-recv">snap.</span><span className="msb-hn">spawnSandbox()</span> / <span className="msb-hn">spawnSandboxWith()</span>
+
+```typescript
+spawnSandbox(): Promise<Sandbox>
+spawnSandboxWith(configure: (options: RestoreBuilder) => RestoreBuilder): Promise<Sandbox>
+```
+
+Restore a new sandbox directly from a `Checkpoint` handle while retaining its Cloud context.
+
+## Reference
+
+- [Snapshots guide](/cloud/sandboxes/snapshots)
+- [Sandbox lifecycle](/cloud/sandboxes/lifecycle)
+- [TypeScript sandbox SDK](/cloud/sdk/typescript/sandbox)

@@ -1,0 +1,163 @@
+---
+title: Run a browser agent
+sidebarTitle: Browser Use
+"og:title": Run Browser Use on Cloud - Microsandbox
+description: Run an AI browser agent with isolated Chromium inside a microVM
+icon: "globe"
+---
+
+[Browser Use](https://github.com/browser-use/browser-use) turns a task into browser actions. This guide runs both the agent and Chromium inside one isolated Cloud microsandbox.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on each CLI command). Persistent named sandboxes require a [paid plan](/cloud/pricing).
+
+<Note>
+  The browser image is large. Its first pull and Python package install can take a few minutes. Capture a [Cloud disk snapshot](/cloud/sandboxes/snapshots) of a prepared sandbox to avoid repeating that setup.
+</Note>
+
+## Run Browser Use
+
+<Steps>
+
+<Step title="Create the agent">
+
+Save this as `browser-use-task.py`:
+
+<CodeGroup>
+```python Python
+import asyncio
+import os
+
+from browser_use import Agent, BrowserProfile, BrowserSession, ChatBrowserUse
+
+async def main() -> None:
+    browser = BrowserSession(
+        browser_profile=BrowserProfile(
+            headless=True,
+            executable_path=os.environ["CHROME_PATH"],
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+            enable_default_extensions=False,
+            user_data_dir=None,
+        )
+    )
+    agent = Agent(
+        task="Return the title of https://example.com",
+        llm=ChatBrowserUse(model="bu-2-0"),
+        browser_session=browser,
+    )
+    history = await agent.run(max_steps=3)
+    print(history.final_result())
+    await browser.kill()
+
+asyncio.run(main())
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Create the sandbox and copy files">
+
+Save [msb-trust.sh](https://github.com/superradcompany/microsandbox/blob/main/scripts/msb-trust/msb-trust.sh) beside `browser-use-task.py`. The secret stays outside the guest and is substituted at the Cloud network boundary only on requests to Browser Use's model endpoint.
+
+Enter your Browser Use key in your local shell. The prompt hides your input:
+
+<CodeGroup>
+```bash Bash
+read -rsp "Browser Use API key: " BROWSER_USE_API_KEY && echo
+export BROWSER_USE_API_KEY
+```
+
+```bash Zsh
+read -rs 'BROWSER_USE_API_KEY?Browser Use API key: ' && echo
+export BROWSER_USE_API_KEY
+```
+
+```powershell PowerShell 7
+$env:BROWSER_USE_API_KEY = Read-Host "Browser Use API key" -MaskInput
+```
+</CodeGroup>
+
+Create the Cloud sandbox with the host-scoped secret attached:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote mcr.microsoft.com/playwright/python:v1.61.0-noble \
+  --name browser-use-task \
+  --cpus 2 --memory 4G --root-disk 10G \
+  --secret "BROWSER_USE_API_KEY@llm.api.browser-use.com"
+```
+
+```powershell Windows
+msb create --remote mcr.microsoft.com/playwright/python:v1.61.0-noble `
+  --name browser-use-task `
+  --cpus 2 --memory 4G --root-disk 10G `
+  --secret "BROWSER_USE_API_KEY@llm.api.browser-use.com"
+```
+</CodeGroup>
+
+Copy the agent script and certificate helper into the running sandbox:
+
+```sh
+msb copy --remote ./browser-use-task.py browser-use-task:/root/browser-use-task.py
+msb copy --remote ./msb-trust.sh browser-use-task:/root/msb-trust.sh
+```
+
+</Step>
+
+<Step title="Run the agent">
+
+Configure Chromium's certificate trust store for the TLS interception used by `--secret`, install `browser-use`, and run the task:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote browser-use-task -- sh -lc '
+  apt-get update -qq && apt-get install -y -qq libnss3-tools &&
+  sh /root/msb-trust.sh chrome &&
+  pip install --disable-pip-version-check browser-use==0.13.10 &&
+  CHROME_PATH="$(find /ms-playwright -path "*/chrome-linux/chrome" -type f | head -n 1)" \
+    python /root/browser-use-task.py
+'
+```
+
+```powershell Windows
+msb exec --remote browser-use-task -- sh -lc '
+  apt-get update -qq && apt-get install -y -qq libnss3-tools &&
+  sh /root/msb-trust.sh chrome &&
+  pip install --disable-pip-version-check browser-use==0.13.10 &&
+  CHROME_PATH="$(find /ms-playwright -path "*/chrome-linux/chrome" -type f | head -n 1)" \
+    python /root/browser-use-task.py
+'
+```
+</CodeGroup>
+
+The agent prints its final result and exits. The Browser Use browser session uses the Chromium already included in the image, so it does not download a second browser.
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox, then clear the API key from your local shell:
+
+<CodeGroup>
+```sh macOS & Linux
+msb stop --remote browser-use-task
+msb rm --remote browser-use-task
+unset BROWSER_USE_API_KEY
+```
+
+```powershell Windows
+msb stop --remote browser-use-task
+msb rm --remote browser-use-task
+Remove-Item Env:BROWSER_USE_API_KEY
+```
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## Reference
+
+- [Browser Use Python quickstart](https://docs.browser-use.com/open-source/introduction)
+- [Cloud secrets](/cloud/sandboxes/secrets)
+- [Cloud snapshots](/cloud/sandboxes/snapshots)
+- [Cloud filesystem](/cloud/sandboxes/filesystem)

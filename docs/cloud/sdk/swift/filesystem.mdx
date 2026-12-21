@@ -1,7 +1,11 @@
 ---
 title: "Filesystem"
-description: "Read and write guest files with Swift on our cloud."
+sidebarTitle: "Filesystem"
+"og:title": "Swift Cloud filesystem SDK - Microsandbox"
+description: "Read, write, inspect, and transfer guest files on Cloud sandboxes with the Swift SDK."
 ---
+
+Call `sb.fs()` on a running Cloud sandbox to read, write, list, and transfer files directly over the Cloud API.
 
 ## SandboxFsOps (`sb.fs()`)
 
@@ -47,7 +51,7 @@ public func copyToHost(guestPath: String, hostPath: URL) async throws
 public func copyToHost(guestPath: String, hostPath: String) async throws
 ```
 
-Transfer files between your computer and the sandbox guest filesystem.
+Transfer files or directories between the local host and the sandbox guest filesystem.
 
 <Accordion title="Example">
 
@@ -58,3 +62,9 @@ try await fs.copyToHost(guestPath: "/tmp/output.bin", hostPath: outputURL)
 ```
 
 </Accordion>
+
+## Reference
+
+- [Filesystem guide](/cloud/sandboxes/filesystem)
+- [Swift sandbox SDK](/cloud/sdk/swift/sandbox)
+- [Swift volumes SDK](/cloud/sdk/swift/volumes)

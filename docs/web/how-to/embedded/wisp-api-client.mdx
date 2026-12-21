@@ -1,0 +1,74 @@
+---
+title: Make API calls from a browser sandbox via Wisp
+sidebarTitle: Browser API calls via Wisp
+"og:title": Make authenticated API calls from a browser sandbox via Wisp - Microsandbox
+description: Route outbound HTTPS traffic from a browser Wasm sandbox through a Wisp relay with host-scoped secret substitution.
+icon: "globe"
+---
+
+Browsers cannot open raw TCP sockets directly from a WebAssembly guest. Configure a [Wisp relay](/web/networking/wisp) globally with `Microsandbox.configure`, restrict egress to approved hostnames, and inject API tokens at the network boundary so secrets never enter guest memory.
+
+## Prerequisites
+
+- A running Wisp WebSocket relay URL (for example `wss://wisp.example.com/`). See [Wisp relay](/web/networking/wisp) for self-hosting and authentication requirements.
+- Install `@microsandbox/wasm`:
+
+```bash
+npm install @microsandbox/wasm
+```
+
+## Configure Wisp and call an external API
+
+<Steps>
+<Step title="Set a global Wisp relay">
+
+Configure your relay once at startup so every sandbox inherits it unless it opts out with `.disableNetwork()`:
+
+```typescript TypeScript
+import { Microsandbox, NetworkPolicy, Sandbox } from "@microsandbox/wasm";
+
+Microsandbox.configure({
+  wasmBaseUrl: "/msb/",
+  imageBaseUrl: "/images/",
+  network: (n) => n.wisp("wss://wisp.example.com/"),
+});
+```
+
+</Step>
+
+<Step title="Allowlist one host and inject a scoped secret">
+
+Attach a `NetworkPolicy` that permits only `api.github.com` over HTTPS and substitute `$GITHUB_TOKEN` only on outbound requests to that exact host:
+
+```typescript TypeScript
+const sandbox = await Sandbox.builder("api-worker")
+  .image("alpine")
+  .memory(512)
+  .network((n) =>
+    n
+      .policy(
+        NetworkPolicy.builder()
+          .defaultDeny()
+          .egress((r) => r.tcp().port(443).allowDomain("api.github.com")),
+      )
+      .secretEnv("GITHUB_TOKEN", userGithubToken, "api.github.com"),
+  )
+  .create();
+
+const out = await sandbox.exec("sh", [
+  "-c",
+  'curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user',
+]);
+console.log(out.stdout());
+```
+
+Inside the guest, `echo "$GITHUB_TOKEN"` prints only a placeholder token. If guest code attempts to send `$GITHUB_TOKEN` to any other host, the network boundary blocks the request instead of leaking the credential.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Wisp relay](/web/networking/wisp)
+- [Secrets](/web/secrets)
+- [TypeScript Networking SDK](/web/sdk/typescript/networking)

@@ -1,0 +1,324 @@
+---
+title: Rehearse a database migration
+sidebarTitle: Migrations
+"og:title": Rehearse a database migration on Cloud - Microsandbox
+description: Snapshot PostgreSQL on Cloud, apply a risky migration, and restore the baseline
+icon: "rotate-left"
+---
+
+Use a Cloud disk snapshot to rehearse a schema migration against a realistic PostgreSQL data directory, inspect the result, and return to the exact pre-migration disk state. The disposable rehearsal does not require a down migration.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` to each CLI command). Persistent named sandboxes and [disk snapshots](/cloud/sandboxes/snapshots) require a [paid plan](/cloud/pricing).
+
+<Warning>
+  Keep `PGDATA` in the sandbox root filesystem for this guide. This keeps the database self-contained in the captured root disk. Do not rely on external named volumes being copied into the snapshot.
+</Warning>
+
+## Rehearse a migration
+
+<Steps>
+<Step title="Create an initialized baseline">
+
+Set a temporary password in your shell:
+
+<CodeGroup>
+```sh macOS & Linux
+export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+```
+
+```powershell Windows
+$bytes = New-Object byte[] 24
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:POSTGRES_PASSWORD = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+```
+</CodeGroup>
+
+Create the baseline PostgreSQL sandbox on Cloud and start PostgreSQL in the background. Because `msb create --remote` keeps the VM running independently of the database process, the VM stays available after PostgreSQL stops until the explicit `msb stop --remote` below:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name migration-base \
+  --cpus 1 --memory 1G --root-disk 4G \
+  -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  -e POSTGRES_DB=examples \
+  -e DOCKER_PG_LLVM_DEPS= \
+  postgres:17-alpine
+
+msb exec --remote --no-tty migration-base -- \
+  sh -c 'setsid docker-entrypoint.sh postgres >/tmp/postgres.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name migration-base `
+  --cpus 1 --memory 1G --root-disk 4G `
+  -e "POSTGRES_PASSWORD=$env:POSTGRES_PASSWORD" `
+  -e POSTGRES_DB=examples `
+  -e DOCKER_PG_LLVM_DEPS= `
+  postgres:17-alpine
+
+msb exec --remote --no-tty migration-base -- `
+  sh -c 'setsid docker-entrypoint.sh postgres >/tmp/postgres.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+`setsid` starts `docker-entrypoint.sh postgres` in its own session with output written to `/tmp/postgres.log`, so the database stays running after `msb exec --remote` exits.
+
+Wait for initialization to finish:
+
+```sh
+msb exec --remote migration-base -- sh -lc '
+  until pg_isready -h 127.0.0.1 -d examples -U postgres; do sleep 1; done
+'
+```
+
+Shut PostgreSQL down with its own control command before stopping the VM and taking the snapshot. VM shutdown alone does not guarantee a clean database shutdown:
+
+```sh
+msb exec --remote --no-tty --user postgres migration-base -- \
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data -m fast -w stop
+msb stop --remote migration-base
+```
+
+</Step>
+
+<Step title="Snapshot the baseline">
+
+Capture a Cloud disk snapshot from the stopped `migration-base` sandbox using the SDK (or `POST /v1/snapshots`); see [Snapshots](/cloud/sandboxes/snapshots).
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint } from "microsandbox";
+
+const snap = await Checkpoint.remote()
+  .builder("postgres-before-migration")
+  .fromSandbox("migration-base")
+  .create();
+console.log(snap.id, snap.reference);
+```
+
+```rust Rust
+use microsandbox::Checkpoint;
+
+let snap = Checkpoint::remote()?
+    .builder("postgres-before-migration")
+    .from_sandbox("migration-base")
+    .create()
+    .await?;
+println!("{} {}", snap.id(), snap.reference().value());
+```
+
+```python Python
+from microsandbox import Checkpoint
+
+snap = await Checkpoint.remote().create(
+    "postgres-before-migration",
+    from_sandbox="migration-base",
+)
+print(snap.id, snap.reference)
+```
+
+```go Go
+import (
+    "fmt"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+snap, err := remote.Checkpoints().Create(ctx, m.SnapshotCreateOptions{
+    Name:        "postgres-before-migration",
+    FromSandbox: "migration-base",
+})
+if err != nil {
+    return err
+}
+fmt.Println(snap.ID(), snap.Reference())
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Apply the migration">
+
+Restore the Cloud disk snapshot into an unused sandbox name, then start PostgreSQL explicitly. Disk snapshot restore boots an idle sandbox instead of running the image entrypoint. The database, role password, and initialization settings already live in the captured data directory; the `POSTGRES_*` initialization variables do not need to be replayed.
+
+[`pg_ctl`](https://www.postgresql.org/docs/17/app-pg-ctl.html) starts PostgreSQL in its own process group with output redirected to the log, so it survives the startup exec completing.
+
+<CodeGroup>
+```sh macOS & Linux
+msb snap restore postgres-before-migration --remote --name migration-test --memory 1G
+msb exec --remote --no-tty --user postgres migration-test -- \
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data -l /var/lib/postgresql/data/rehearsal.log -w start
+```
+
+```powershell Windows
+msb snap restore postgres-before-migration --remote --name migration-test --memory 1G
+msb exec --remote --no-tty --user postgres migration-test -- `
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data -l /var/lib/postgresql/data/rehearsal.log -w start
+```
+</CodeGroup>
+
+Wait for the restored database to become ready:
+
+```sh
+msb exec --remote --no-tty --user postgres migration-test -- \
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data status
+msb exec --remote migration-test -- sh -lc '
+  until pg_isready -h 127.0.0.1 -d examples -U postgres; do sleep 1; done
+'
+```
+
+Apply a sample destructive change and verify it directly over `msb exec --remote`:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -e PGPASSWORD="$POSTGRES_PASSWORD" migration-test -- \
+  psql -h 127.0.0.1 -U postgres -d examples -v ON_ERROR_STOP=1 \
+  -c 'create table dangerous_migration(id integer);' \
+  -c 'insert into dangerous_migration values (42);' \
+  -c 'select * from dangerous_migration;'
+```
+
+```powershell Windows
+msb exec --remote -e "PGPASSWORD=$env:POSTGRES_PASSWORD" migration-test -- `
+  psql -h 127.0.0.1 -U postgres -d examples -v ON_ERROR_STOP=1 `
+  -c 'create table dangerous_migration(id integer);' `
+  -c 'insert into dangerous_migration values (42);' `
+  -c 'select * from dangerous_migration;'
+```
+</CodeGroup>
+
+<Tip>
+  Direct host port mappings (`-p`) are not used on Cloud. To connect a local `psql` client or migration tool running on your machine, add your SSH public key in the dashboard and forward port `5432` over a [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh) tunnel:
+
+  ```sh
+  ssh -N -L 55432:127.0.0.1:5432 <sandbox-slug>@msb.run
+  ```
+
+  Then point your local client at `127.0.0.1:55432`.
+</Tip>
+
+Replace those SQL statements with your real migration command and validation suite.
+
+</Step>
+
+<Step title="Roll back by replacing the sandbox">
+
+Stop the mutated database and remove the rehearsal sandbox:
+
+```sh
+msb exec --remote --no-tty --user postgres migration-test -- \
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data -m fast -w stop
+msb stop --remote migration-test
+msb rm --remote migration-test
+```
+
+Restore a fresh copy of the baseline under the same name and start PostgreSQL:
+
+<CodeGroup>
+```sh macOS & Linux
+msb snap restore postgres-before-migration --remote --name migration-test --memory 1G
+msb exec --remote --no-tty --user postgres migration-test -- \
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data -l /var/lib/postgresql/data/rehearsal.log -w start
+```
+
+```powershell Windows
+msb snap restore postgres-before-migration --remote --name migration-test --memory 1G
+msb exec --remote --no-tty --user postgres migration-test -- `
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data -l /var/lib/postgresql/data/rehearsal.log -w start
+```
+</CodeGroup>
+
+Wait for the clean database to become ready:
+
+```sh
+msb exec --remote --no-tty --user postgres migration-test -- \
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data status
+msb exec --remote migration-test -- sh -lc '
+  until pg_isready -h 127.0.0.1 -d examples -U postgres; do sleep 1; done
+'
+```
+
+Confirm the sample table is absent:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -e PGPASSWORD="$POSTGRES_PASSWORD" migration-test -- \
+  psql -h 127.0.0.1 -U postgres -d examples -Atc \
+  "select coalesce(to_regclass('public.dangerous_migration')::text, 'rolled-back');"
+```
+
+```powershell Windows
+msb exec --remote -e "PGPASSWORD=$env:POSTGRES_PASSWORD" migration-test -- `
+  psql -h 127.0.0.1 -U postgres -d examples -Atc `
+  "select coalesce(to_regclass('public.dangerous_migration')::text, 'rolled-back');"
+```
+</CodeGroup>
+
+The result should be `rolled-back`.
+
+</Step>
+
+<Step title="Clean up">
+
+Stop the restored database cleanly, then remove both Cloud sandboxes:
+
+```sh
+msb exec --remote --no-tty --user postgres migration-test -- \
+  /usr/local/bin/pg_ctl -D /var/lib/postgresql/data -m fast -w stop
+msb stop --remote migration-test
+msb rm --remote migration-base migration-test
+```
+
+Delete the Cloud disk snapshot through the SDK (or `DELETE /v1/snapshots/:id`):
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint } from "microsandbox";
+
+await Checkpoint.remote().remove("postgres-before-migration");
+```
+
+```rust Rust
+use microsandbox::Checkpoint;
+
+Checkpoint::remote()?.remove("postgres-before-migration", false).await?;
+```
+
+```python Python
+from microsandbox import Checkpoint
+
+await Checkpoint.remote().remove("postgres-before-migration")
+```
+
+```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+if err := remote.Checkpoints().Remove(ctx, "postgres-before-migration", false); err != nil {
+    return err
+}
+```
+</CodeGroup>
+
+Clear the password from your shell:
+
+<CodeGroup>
+```sh macOS & Linux
+unset POSTGRES_PASSWORD
+```
+
+```powershell Windows
+Remove-Item Env:POSTGRES_PASSWORD
+```
+</CodeGroup>
+
+</Step>
+</Steps>

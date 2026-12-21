@@ -1,18 +1,465 @@
 ---
 title: "Snapshots"
-description: "Capture and fork a running sandbox with Kotlin in a local Wasm VM."
+"og:title": "Kotlin SDK Snapshots reference (Wasm VM)"
+description: "Capture disk or full checkpoints, fork running sandboxes, and restore with overrides in Kotlin on a local Wasm VM."
+keywords: ["Kotlin SDK", "Kotlin snapshots", "microsandbox snapshots", "Wasm VM"]
 ---
 
-## Live snapshots and forking
+See [Snapshots](/desktop/wasm/sandboxes/snapshots) for snapshot concepts and workflows, and [Sandbox](/desktop/wasm/sdk/kotlin/sandbox) for creating a `LocalContext` and sandbox handle.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+Call suspending methods from a coroutine and close `LocalContext` when done.
+
+<Note>
+On a `.runtime(SandboxRuntimeName.WASM)` sandbox, a disk snapshot (`full(false)`) saves filesystem state and boots a fresh VM on restore. A full checkpoint (`full(true)`, the default on `SnapshotCaptureOptions`) also captures guest memory and running processes, and must be restored on the Wasm runtime that created it. Pass `.diskOnly()` on `RestoreBuilder` to boot fresh from a full checkpoint's disk. A live `fork(newName)` keeps the parent's Wasm runtime.
+</Note>
+
+```kotlin
+import dev.microsandbox.*
+
+LocalContext().use { local ->
+    val sb = local.sandbox("baseline")
+        .runtime(SandboxRuntimeName.WASM)
+        .image("python")
+        .create()
+
+    sb.exec("pip", "install", "requests")
+
+    val created = sb.snapshotWith("baseline-history") {
+        name("ready")
+        full(false)
+        recordIntegrity(true)
+        guestFlush(GuestFlushMode.AUTO)
+        label("stage", "deps")
+    }
+
+    val restored = Sandbox.restoreFrom(created.snapshot)
+        .name("worker-1")
+        .cpus(2)
+        .memory(512.MiB)
+        .env("ROLE", "worker")
+        .restore()
+}
+```
+
+## Capture a snapshot
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span>
 
 ```kotlin
 suspend fun snapshot(group: String): SnapshotCreateResult
-fun restoreFrom(snapshot: Snapshot): RestoreBuilder
+```
+
+Capture a snapshot into `group` using default [`SnapshotCaptureOptions`](#snapshotcaptureoptions) (`full = true`). To capture a disk-only checkpoint, use [`snapshotWith(...)`](#sb-snapshotwith) with `full(false)`.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshotWith()</span>
+
+```kotlin
+suspend fun snapshotWith(
+    group: String,
+    configure: SnapshotCaptureOptions.() -> Unit,
+): SnapshotCreateResult
+```
+
+<Accordion title="Example">
+
+```kotlin
+// Full Wasm checkpoint (disk + memory + running processes)
+val fullCheckpoint = sb.snapshotWith("live-state") {
+    name("warm")
+    full(true)
+    recordIntegrity(true)
+    guestFlush(GuestFlushMode.REQUIRED)
+    label("kind", "warm")
+}
+println("${fullCheckpoint.group}:${fullCheckpoint.name} (${fullCheckpoint.sizeBytes} bytes)")
+```
+
+</Accordion>
+
+Capture a checkpoint into `group` with a Kotlin DSL block configuring [`SnapshotCaptureOptions`](#snapshotcaptureoptions). `full` defaults to `true` on `SnapshotCaptureOptions`; pass `full(false)` for a disk-only snapshot.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot group name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>configure</code><a className="msb-type" href="#snapshotcaptureoptions">SnapshotCaptureOptions.() -&gt; Unit</a></div>
+    <div className="msb-param-desc">DSL receiver for checkpoint name, capture scope, integrity recording, guest flush mode, and labels.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#snapshotcreateresult">SnapshotCreateResult</a></div>
+    <div className="msb-param-desc">Group name, checkpoint name, byte size, and live <code>Snapshot</code> handle.</div>
+  </div>
+</div>
+
+## Live forking and suspend/resume
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```kotlin
 suspend fun fork(newName: String): Sandbox
 ```
 
-Capture a live checkpoint while the parent keeps running, restore with overrides (`.name(...)`, `.hostname(...)`, `.workdir(...)`, `.env(...)`, `.disableNetwork()`, `.networkPolicy(...)`), or fork in one step.
+<Accordion title="Example">
 
-Manage checkpoints with `Snapshot.list()`, `Snapshot.get(name)`, and `Snapshot.remove(name)`.
+```kotlin
+val child = sb.fork("worker-fork")
+val out = child.shell("hostname")
+println(out.stdout())
+```
+
+</Accordion>
+
+Clone a running Wasm sandbox into a new independent `Sandbox` named `newName` while the parent keeps running. The forked child inherits the parent's `SandboxRuntimeName.WASM` runtime and engine.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span>
+
+```kotlin
+suspend fun suspend(snapshotId: String = name): SuspendResult
+```
+
+Capture a full snapshot (disk and memory) under `snapshotId` (defaulting to the sandbox name) and stop the sandbox to release host memory. Returns [`SuspendResult`](#suspendresult) with `bytes: Long`.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+
+```kotlin
+suspend fun resume(snapshotId: String): Sandbox
+```
+
+<Accordion title="Example">
+
+```kotlin
+val suspended = sb.suspend(snapshotId = "worker-parked")
+println("Saved ${suspended.bytes} bytes")
+
+val resumed = local.sandbox("worker-resumed")
+    .runtime(SandboxRuntimeName.WASM)
+    .env("RESUMED", "1")
+    .resume("worker-parked")
+```
+
+</Accordion>
+
+Resume a previously suspended Wasm sandbox from `snapshotId`. On the desktop native engine, `resume(snapshotId)` restores the full checkpoint using the Wasm runtime that created it, applying the builder's `name`, `env`, `labels`, and `disableNetwork()` settings.
+
+## Restore from a snapshot
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span>
+
+```kotlin
+fun restoreFrom(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder
+fun restoreFrom(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder
+```
+
+Create a [`RestoreBuilder`](#restorebuilder) from either a [`Snapshot`](#manage-snapshots) handle or a snapshot name/group/ID string. When restoring from a `Snapshot` handle and omitting `engine`, the snapshot's bound engine is reused automatically.
+
+### RestoreBuilder
+
+Fluent builder for customizing a restored sandbox before calling `.restore()`. Every setter returns `RestoreBuilder`.
+
+<Accordion title="Example">
+
+```kotlin
+val snap = Snapshot.get("baseline-history", engine = local.engine)
+
+val restored = Sandbox.restoreFrom(snap)
+    .name("worker-2")
+    .hostname("worker-2")
+    .workdir("/app")
+    .cpus(2)
+    .memory(1.GiB)
+    .maxMemory(2.GiB)
+    .env("ENV", "staging")
+    .label("pool", "batch")
+    .networkPolicy(NetworkPolicy.publicOnly())
+    .security(SecurityProfile.RESTRICTED)
+    .idleTimeoutSeconds(300L)
+    .diskOnly()
+    .restore()
+```
+
+</Accordion>
+
+<p className="msb-member-group">Identity and command overrides</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name(name: String)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Name for the newly restored sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>hostname(name: String)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Guest hostname override.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>workdir(path: String)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Working directory inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>shell(shell: String)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Default shell used by <code>sb.shell(...)</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>entrypoint(argv: List&lt;String&gt;)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Override the sandbox entrypoint argv.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd(argv: List&lt;String&gt;)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Override the sandbox default command argv.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env(key: String, value: String)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Add or replace one environment variable.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>envs(values: Map&lt;String, String&gt;)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Merge multiple environment variables.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>label(key: String, value: String)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Add or replace one metadata label.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels(values: Map&lt;String, String&gt;)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Merge multiple metadata labels.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Compute, networking, security, and lifecycle overrides</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cpus(count: Int)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Initial vCPU count (up to 16 on the Wasm worker).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>memory(mib: Int) / memory(size: Mebibytes)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Initial guest memory (for example, <code>512.MiB</code> or <code>2.GiB</code>; 4 GiB or more requires the <code>memory64</code> Wasm kernel).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>maxCpus(count: Int)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Maximum vCPU ceiling for live scaling.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>maxMemory(mib: Int) / maxMemory(size: Mebibytes)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Maximum guest memory ceiling for live scaling (for example, <code>2.GiB</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>disableNetwork()</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Disable networking in the restored sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>networkPolicy(policy: NetworkPolicy)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Apply a built <a href="/desktop/wasm/sdk/kotlin/networking">NetworkPolicy</a> (also accepts <code>NetworkPolicyBuilder</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>proxy(configure)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Configure an outbound proxy via <code>OutboundProxyBuilder.() -&gt; OutboundProxySpecBuilder</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>security(profile: SecurityProfile)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Select <code>SecurityProfile.DEFAULT</code> or <code>SecurityProfile.RESTRICTED</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>maxDurationSeconds(secs: Long)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Maximum wall-clock runtime before automatic shutdown.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>idleTimeoutSeconds(secs: Long)</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Idle timeout in seconds before automatic stop.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>diskOnly()</code><span className="msb-type">RestoreBuilder</span></div>
+    <div className="msb-param-desc">Force a fresh boot from disk even when restoring a full checkpoint.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Terminal methods</p>
+
+#### <span className="msb-recv">restoreBuilder.</span><span className="msb-hn">buildOverrides()</span>
+
+```kotlin
+fun buildOverrides(): RestoreOverrides
+```
+
+Materialize the immutable `RestoreOverrides` data class without restoring a sandbox.
+
+#### <span className="msb-recv">restoreBuilder.</span><span className="msb-hn">restore()</span>
+
+```kotlin
+suspend fun restore(): Sandbox
+```
+
+Restore the snapshot with the configured overrides and return a running `Sandbox`.
+
+## Manage snapshots
+
+`Snapshot` is a live handle to a captured snapshot or snapshot group.
+
+<p className="msb-member-group">Instance properties</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>id</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot identifier.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot group name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Checkpoint name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>metadata</code><a className="msb-type" href="#snapshotmetadata">SnapshotMetadata</a></div>
+    <div className="msb-param-desc">Captured metadata including source sandbox, scope, size, labels, timestamp, and config JSON.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Companion and instance methods</p>
+
+#### <span className="msb-recv">Snapshot.</span><span className="msb-hn">get()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">remove()</span>
+
+```kotlin
+suspend fun get(nameOrGroup: String, engine: SandboxEngine? = null): Snapshot
+suspend fun list(engine: SandboxEngine? = null): List<Snapshot>
+suspend fun remove(nameOrGroup: String, engine: SandboxEngine? = null)
+```
+
+<Accordion title="Example">
+
+```kotlin
+for (snap in Snapshot.list(engine = local.engine)) {
+    println("${snap.group}:${snap.name} (${snap.metadata.scope}, ${snap.metadata.sizeBytes} bytes)")
+}
+
+val target = Snapshot.get("baseline-history", engine = local.engine)
+target.remove()
+```
+
+</Accordion>
+
+Look up, list, or delete snapshots through the active engine (or an explicit `engine = local.engine`).
+
+#### <span className="msb-recv">snapshot.</span><span className="msb-hn">remove()</span>
+
+```kotlin
+suspend fun remove()
+```
+
+Delete this snapshot using its bound engine.
+
+## Types
+
+### SnapshotCaptureOptions
+
+```kotlin
+data class SnapshotCaptureOptions(
+    var name: String? = null,
+    var full: Boolean = true,
+    var recordIntegrity: Boolean? = null,
+    var guestFlush: GuestFlushMode? = null,
+    val labels: MutableMap<String, String> = linkedMapOf(),
+)
+```
+
+Fluent DSL setters: `name(value)`, `full(value)`, `recordIntegrity(value)`, `guestFlush(mode)`, `label(key, value)`, and `labels(values)`.
+
+### GuestFlushMode
+
+```kotlin
+enum class GuestFlushMode(val wireValue: String) {
+    AUTO("auto"),
+    REQUIRED("required"),
+    SKIP("skip"),
+}
+```
+
+### SnapshotCreateResult
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot group name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Created checkpoint name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sizeBytes</code><span className="msb-type">Long</span></div>
+    <div className="msb-param-desc">Stored checkpoint size in bytes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>snapshot</code><a className="msb-type" href="#manage-snapshots">Snapshot</a></div>
+    <div className="msb-param-desc">Live handle ready to pass to <code>Sandbox.restoreFrom(snapshot)</code>.</div>
+  </div>
+</div>
+
+### SnapshotMetadata
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>id</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot identifier.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Group name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Checkpoint name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sourceSandbox</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Name of the source sandbox when captured.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sizeBytes</code><span className="msb-type">Long</span></div>
+    <div className="msb-param-desc">Stored size in bytes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>scope</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc"><code>"disk"</code> or <code>"full"</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels</code><span className="msb-type">Map&lt;String, String&gt;</span></div>
+    <div className="msb-param-desc">Attached key-value labels.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>createdAtIso</code><span className="msb-type">String?</span></div>
+    <div className="msb-param-desc">ISO-8601 creation timestamp, if reported.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>configJson</code><span className="msb-type">JsonObject?</span></div>
+    <div className="msb-param-desc">Captured sandbox configuration JSON object.</div>
+  </div>
+</div>
+
+### SuspendResult
+
+```kotlin
+data class SuspendResult(
+    val bytes: Long,
+)
+```
+
+## Errors
+
+Snapshot and restore operations throw typed subclasses of [`MicrosandboxException`](/desktop/wasm/sdk/errors):
+
+- `SnapshotAlreadyExistsException` (`MicrosandboxErrorCode.SNAPSHOT_ALREADY_EXISTS`): target group or checkpoint already exists.
+- `SnapshotNotFoundException` (`MicrosandboxErrorCode.SNAPSHOT_NOT_FOUND`): the requested snapshot or group was not found.
+- `SandboxAlreadyExistsException` / `SandboxNotFoundException`: destination name collision during fork/restore, or missing source sandbox.
+- `InvalidConfigException` (`MicrosandboxErrorCode.INVALID_CONFIG`): invalid override value (such as non-positive CPU/memory or malformed network policy).
+- `UnsupportedOperationMicrosandboxException` / `SandboxRuntimeException`: backend or runtime failure (for example, restoring a full checkpoint on an incompatible runtime).

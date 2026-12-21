@@ -2,26 +2,126 @@
 title: iOS
 sidebarTitle: iOS
 "og:title": iOS WKWebView integration - Microsandbox
-description: Load the bundled Linux runtime in WKWebView and connect it to Swift.
+description: Configure SwiftPM, WKWebView isolation, native bridge wiring, and iOS lifecycle handling.
 icon: "apple"
 ---
 
-Add `ios/MsbWebViewBridge.swift` from the [mobile example](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd/examples/mobile-wasm/ios) to your target. Set `bundledWebURL` to the directory containing the [web assets](/mobile/quickstart#prepare-the-assets). Set `workspaceURL` to a directory your app can write.
+Microsandbox runs Linux on iOS (iOS 16+) inside a `WKWebView` backed by WebAssembly, with Swift providing isolated local asset serving, native networking, contained 9P file shares, and disk-backed snapshots.
 
-## Configure the view
+Use the [Swift SDK (`WKWebViewEngine`)](#swift-sdk-wkwebviewengine) for managed headless execution, or [wire a custom `WKWebView`](#custom-wkwebview-page) when your app renders its own web page.
+
+## Swift SDK (`WKWebViewEngine`)
+
+### Add the SwiftPM dependency
+
+Add `sdk/swift` from the [preview source tree](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd) to your `Package.swift` or Xcode project. The iOS target requires `MicrosandboxFFI.xcframework` with an iOS slice (`ios-arm64` / `ios-arm64_x86_64-simulator`) in `sdk/swift`.
+
+```swift Package.swift
+dependencies: [
+    .package(name: "Microsandbox", path: "/path/to/microsandbox/sdk/swift"),
+],
+targets: [
+    .target(
+        name: "MyApp",
+        dependencies: [
+            .product(name: "Microsandbox", package: "Microsandbox"),
+        ]
+    ),
+]
+```
+
+Generate the runtime bundle (`index.html`, `runtime.mjs`, `unkernel.wasm`, `unkernel-asyncify.wasm`, `agentd-aarch64`, and `images/alpine.erofs`) as described in [Prepare the assets](/mobile/quickstart#prepare-the-assets), then add the `WebViewBundle` directory as a folder reference under your app target's **Copy Bundle Resources**.
+
+### Configure `WKWebViewEngine`
+
+When `WebViewBundle` is present in `Bundle.main`, `Sandbox.builder(...).create()` auto-configures a default `WKWebViewEngine` using `<Application Support>/msb-shares` for 9P bind mounts and `<Application Support>/msb-snapshots` for snapshots.
+
+To customize directories, URL scheme settings, or background auto-suspend, construct `WKWebViewEngine` and register it before creating your first sandbox:
 
 ```swift
+import Foundation
+import Microsandbox
+
+let appSupport = FileManager.default.urls(
+    for: .applicationSupportDirectory,
+    in: .userDomainMask
+).first!
+
+let engine = WKWebViewEngine(configuration: WKWebViewEngineConfiguration(
+    assetsDirectory: Bundle.main.url(forResource: "WebViewBundle", withExtension: nil)!,
+    shareRootDirectory: appSupport.appendingPathComponent("msb-shares"),
+    snapshotDirectory: appSupport.appendingPathComponent("msb-snapshots"),
+    scheme: "msb-app",
+    host: "local",
+    entryPath: "/index.html",
+    useNativeNet: true,
+    autoSuspendOnBackground: true
+))
+Sandbox.setDefaultEngine(engine)
+```
+
+Under the hood, `WKWebViewEngine` configures three components automatically:
+
+- **Custom URL scheme and COOP/COEP isolation**: registers `MsbAssetSchemeHandler` on `msb-app://local/*`, serving bundled files with `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: cross-origin`, HTTP `206 Partial Content` byte-range reads for `.erofs` images, and strict path-containment checks.
+- **Bidirectional `msb.v1` bridge**: registers a `WKScriptMessageHandler` named `msbBridge`, verifies that every message arrives from the main frame on `msb-app://local`, and delivers responses to `window.__msbReceive(...)` on the runtime page.
+- **Navigation lock**: restricts `WKWebView` navigation to `msb-app://local` so untrusted origins cannot invoke the native bridge.
+
+### `WebViewRuntimeHost` wiring
+
+The bundled `WebViewBundle/runtime.mjs` attaches `WebViewRuntimeHost` from `@microsandbox/wasm/webview-host` on page boot:
+
+```typescript
+import { attachWindowWebViewHost } from "@microsandbox/wasm/webview-host";
+
+attachWindowWebViewHost({
+  defaultImageBaseUrl: new URL("./images/", location.href).href,
+  defaultAgentdUrl: new URL("./agentd-aarch64", location.href).href,
+  defaultKernelUrl: new URL("./unkernel.wasm", location.href).href,
+  defaultAsyncifyKernelUrl: new URL("./unkernel-asyncify.wasm", location.href).href,
+});
+```
+
+`attachWindowWebViewHost` installs the Asyncify JSPI polyfill when native JSPI is unavailable, registers `window.__msbReceive`, routes outbound RPC replies and native service requests (`fs.*`, `net.*`, `store.*`) through `window.webkit.messageHandlers.msbBridge.postMessage(...)`, and emits `msb.host.ready`.
+
+## Custom `WKWebView` page
+
+If your app displays its own HTML page inside a `WKWebView` instead of using the headless Swift SDK engine, add [MsbWebViewBridge.swift](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/ios/MsbWebViewBridge.swift) to your target.
+
+Set `bundledWebURL` to the directory containing your web entry point and [prepared assets](/mobile/quickstart#prepare-the-assets), and set `workspaceURL` to an app-writable directory:
+
+```swift
+import WebKit
+
 let config = MsbWebViewBridge.makeIsolatedConfiguration(assetsRoot: bundledWebURL)
 let webView = WKWebView(frame: .zero, configuration: config)
 let bridge = MsbWebViewBridge(webView: webView, shareRoot: workspaceURL)
+
 config.userContentController.add(bridge, name: "msbBridge")
 webView.load(URLRequest(url: URL(string: "msb-app://localhost/index.html")!))
 ```
 
-Keep the handler name `msbBridge`. The web page sends requests through `window.webkit.messageHandlers.msbBridge`. Remove the handler when you dispose of the view.
+`makeIsolatedConfiguration(assetsRoot:)` registers `MsbIsolatedSchemeHandler` for the `msb-app` scheme, returning COOP, COEP, and CORP headers along with byte-range responses (`206 Partial Content`) so `window.crossOriginIsolated` is `true` and `.erofs` images can stream on demand.
+
+Keep the script message handler name `msbBridge` so JavaScript can send requests via `window.webkit.messageHandlers.msbBridge.postMessage(...)`. Always detach the handler when tearing down the view to avoid retain cycles:
+
+```swift
+webView.configuration.userContentController.removeScriptMessageHandler(forName: "msbBridge")
+```
+
+## Lifecycle, JSPI, and memory limits
+
+iOS enforces strict per-process memory limits (Jetsam) and suspends or terminates backgrounded `WKWebView` WebContent processes aggressively.
+
+- **Guest memory sizing**: start with `128.mib` to `256.mib` and test under real device memory pressure alongside the WebView runtime and your app's own allocations.
+- **Background suspend**: `WKWebViewEngineConfiguration(autoSuspendOnBackground: true)` observes `UIApplication.didEnterBackgroundNotification` and `UIApplication.didReceiveMemoryWarningNotification` to checkpoint active sandboxes (`autosuspend-<name>`) into `snapshotDirectory`. Because iOS limits background execution time, call `try await sb.suspend(snapshotId: "primary")` explicitly before the user leaves an active session when resumption is critical.
+- **Custom WebView storage**: Safari and iOS `WKWebView` do not expose `FileSystemFileHandle.createWritable()` on the main thread for OPFS. Use `SnapshotStore.open()` (which falls back automatically to `IndexedDbSnapshotStore`) or bridge snapshots to native disk via `createNativeBridgeSnapshotStore(bridge)` together with `attachPageLifecycle`.
+- **Single-vCPU vs multi-vCPU**: on iOS 26 and earlier, `WKWebView` lacks native WebAssembly JSPI and runs in Asyncify fallback mode (`unkernel-asyncify.wasm`), which supports `cpus = 1` (requesting `cpus > 1` throws an unsupported error). Multi-vCPU execution (`cpus > 1`) requires native JSPI (iOS 27+), `window.crossOriginIsolated === true`, and `SharedArrayBuffer`.
+- **Clean shutdown**: call `await engine.shutdown()` when disposing of a custom `WKWebViewEngine` to cancel open sockets, close file handles, remove notification observers, and detach the `WKWebView`.
 
 ## Test the integration
 
-Load the bundled page, then check for a successful boot. Write a file in the mounted folder and verify it appears under `workspaceURL`. Test backgrounding on a real device. Save a session while the view is still active if the user needs to continue later.
+1. Load the bundled page or create a sandbox and verify that `uname -a` succeeds.
+2. Mount a writable share under `shareRootDirectory` (or `workspaceURL`), write a file from the guest, and verify it appears on disk inside your app container.
+3. Background the app on a physical iOS device, resume it, and verify that your snapshot restores cleanly or that files in your mounted share remain intact.
 
-See the [native bridge](/mobile/bridge).
+See [Bridge](/mobile/bridge), [Snapshots](/mobile/snapshots), and the [Swift SDK reference](/mobile/sdk/swift/sandbox).

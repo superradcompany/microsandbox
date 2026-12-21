@@ -1,0 +1,277 @@
+---
+title: Vet a Terraform provider offline
+sidebarTitle: Terraform
+"og:title": Vet a Terraform provider offline on Cloud - Microsandbox
+description: Download a provider once, then validate and plan without network access on Cloud
+icon: "cubes"
+---
+
+Terraform providers are native executables. Prepare the provider in one Cloud microVM, capture a disk snapshot, then run validation and planning in a fresh networkless Cloud worker.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` to each CLI command). Persistent named sandboxes and [disk snapshots](/cloud/sandboxes/snapshots) require a [paid plan](/cloud/pricing).
+
+## Run an offline plan
+
+<Steps>
+
+<Step title="Create a test configuration">
+
+<CodeGroup>
+```hcl main.tf
+terraform {
+  required_providers {
+    random = {
+      source  = "hashicorp/random"
+      version = "3.7.2"
+    }
+  }
+}
+
+resource "random_pet" "example" {
+  prefix = "microsandbox"
+}
+```
+</CodeGroup>
+
+</Step>
+
+<Step title="Download and snapshot the provider">
+
+Create a persistent Cloud sandbox, copy `main.tf` into `/workspace`, and initialize the provider. On Cloud, transfer host files with `msb copy --remote` (or the [Filesystem API](/cloud/sandboxes/filesystem)) instead of local rootfs patches.
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name terraform-base \
+  --memory 1G --root-disk 2G --max-duration 5m \
+  --workdir /workspace \
+  hashicorp/terraform:1.13.5
+msb exec --remote --user root terraform-base -- mkdir -p /workspace
+msb copy --remote ./main.tf terraform-base:/workspace/main.tf
+msb exec --remote --workdir /workspace terraform-base -- sh -lc \
+  'terraform init -backend=false -input=false && chown -R 65534:65534 /workspace'
+```
+
+```powershell Windows
+msb create --remote --name terraform-base `
+  --memory 1G --root-disk 2G --max-duration 5m `
+  --workdir /workspace `
+  hashicorp/terraform:1.13.5
+msb exec --remote --user root terraform-base -- mkdir -p /workspace
+msb copy --remote ./main.tf terraform-base:/workspace/main.tf
+msb exec --remote --workdir /workspace terraform-base -- sh -lc `
+  'terraform init -backend=false -input=false && chown -R 65534:65534 /workspace'
+```
+</CodeGroup>
+
+Copy the generated dependency lock file to your host, then stop the sandbox so its disk flushes cleanly before capture:
+
+```sh
+msb copy --remote terraform-base:/workspace/.terraform.lock.hcl ./.terraform.lock.hcl
+msb stop --remote terraform-base
+```
+
+Capture the downloaded provider as a Cloud disk snapshot using the SDK (or `POST /v1/snapshots`); see [Snapshots](/cloud/sandboxes/snapshots).
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint } from "microsandbox";
+
+const snap = await Checkpoint.remote()
+  .builder("terraform-runtime")
+  .fromSandbox("terraform-base")
+  .create();
+console.log(snap.id, snap.reference);
+```
+
+```rust Rust
+use microsandbox::Checkpoint;
+
+let snap = Checkpoint::remote()?
+    .builder("terraform-runtime")
+    .from_sandbox("terraform-base")
+    .create()
+    .await?;
+println!("{} {}", snap.id(), snap.reference().value());
+```
+
+```python Python
+from microsandbox import Checkpoint
+
+snap = await Checkpoint.remote().create(
+    "terraform-runtime",
+    from_sandbox="terraform-base",
+)
+print(snap.id, snap.reference)
+```
+
+```go Go
+import (
+    "fmt"
+    m "github.com/superradcompany/microsandbox/sdk/go"
+)
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+snap, err := remote.Checkpoints().Create(ctx, m.SnapshotCreateOptions{
+    Name:        "terraform-runtime",
+    FromSandbox: "terraform-base",
+})
+if err != nil {
+    return err
+}
+fmt.Println(snap.ID(), snap.Reference())
+```
+</CodeGroup>
+
+`terraform init` downloads the provider and creates `.terraform.lock.hcl`. The copy on the host is ready to review and commit when adapting this to a real module.
+
+</Step>
+
+<Step title="Plan offline">
+
+Restore the Cloud disk snapshot with networking disabled (`--no-net` on the CLI or `.disableNetwork()` in the SDK) and the restricted guest profile applied before boot. The destination name must be unused, so remove any previous `terraform-vet` sandbox explicitly before repeating this step.
+
+<CodeGroup>
+```sh CLI (macOS & Linux)
+msb snap restore terraform-runtime --remote --name terraform-vet \
+  --user 65534:65534 --cpus 1 --memory 512M \
+  --no-net --security restricted --max-duration 1m
+```
+
+```powershell CLI (Windows)
+msb snap restore terraform-runtime --remote --name terraform-vet `
+  --user 65534:65534 --cpus 1 --memory 512M `
+  --no-net --security restricted --max-duration 1m
+```
+
+```typescript TypeScript
+import { Checkpoint, Sandbox } from "microsandbox";
+
+const snap = await Checkpoint.remote().get("terraform-runtime");
+const worker = await Sandbox.remote()
+  .restore(snap.reference)
+  .name("terraform-vet")
+  .user("65534:65534")
+  .cpus(1)
+  .memory(512)
+  .disableNetwork()
+  .security("restricted")
+  .maxDurationSeconds(60)
+  .restore();
+```
+
+```rust Rust
+use std::time::Duration;
+use microsandbox::{Checkpoint, Sandbox, sandbox::SecurityProfile};
+
+let snap = Checkpoint::remote()?.get("terraform-runtime").await?;
+let worker = Sandbox::remote()?
+    .restore_ref(snap.reference())
+    .name("terraform-vet")
+    .user("65534:65534")
+    .cpus(1)
+    .memory(512)
+    .disable_network()
+    .security(SecurityProfile::Restricted)
+    .max_duration(Duration::from_secs(60))
+    .restore()
+    .await?;
+```
+
+```python Python
+from microsandbox import Checkpoint, Sandbox, SecurityProfile
+
+snap = await Checkpoint.remote().get("terraform-runtime")
+worker = await Sandbox.remote().restore(
+    snap.reference,
+    name="terraform-vet",
+    user="65534:65534",
+    cpus=1,
+    memory=512,
+    disable_network=True,
+    security=SecurityProfile.RESTRICTED,
+    max_duration=60,
+)
+```
+</CodeGroup>
+
+Run the offline format check, validation, and plan inside the restored worker, then stop it:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote --workdir /workspace --user 65534:65534 --env HOME=/tmp \
+  --timeout 1m terraform-vet -- sh -lc \
+    'terraform fmt -check && terraform validate && terraform plan -refresh=false -input=false -lock=false'
+msb stop --remote terraform-vet
+```
+
+```powershell Windows
+msb exec --remote --workdir /workspace --user 65534:65534 --env HOME=/tmp `
+  --timeout 1m terraform-vet -- sh -lc `
+    'terraform fmt -check && terraform validate && terraform plan -refresh=false -input=false -lock=false'
+msb stop --remote terraform-vet
+```
+</CodeGroup>
+
+The provider loads and creates a plan, but it cannot contact any remote API. Providers, data sources, or validation rules that require a service will fail offline; that failure is the point of this vetting mode.
+
+<Warning>
+  `-refresh=false` is not a network boundary. `--no-net` (or `.disableNetwork()`) is. If you give a provider credentials and egress, changes it makes through an external API outlive the microVM.
+</Warning>
+
+</Step>
+
+<Step title="Clean up">
+
+Remove both Cloud sandboxes:
+
+```sh
+msb stop --remote terraform-vet
+msb rm --remote terraform-base terraform-vet
+```
+
+Delete the reusable Cloud disk snapshot through the SDK (or `DELETE /v1/snapshots/:id`):
+
+<CodeGroup>
+```typescript TypeScript
+import { Checkpoint } from "microsandbox";
+
+await Checkpoint.remote().remove("terraform-runtime");
+```
+
+```rust Rust
+use microsandbox::Checkpoint;
+
+Checkpoint::remote()?.remove("terraform-runtime", false).await?;
+```
+
+```python Python
+from microsandbox import Checkpoint
+
+await Checkpoint.remote().remove("terraform-runtime")
+```
+
+```go Go
+import m "github.com/superradcompany/microsandbox/sdk/go"
+
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+if err := remote.Checkpoints().Remove(ctx, "terraform-runtime", false); err != nil {
+    return err
+}
+```
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## Reference
+
+- [Cloud snapshots](/cloud/sandboxes/snapshots)
+- [How Terraform works with plugins](https://developer.hashicorp.com/terraform/plugin/how-terraform-works)
+- [Provider dependency lock file](https://developer.hashicorp.com/terraform/language/files/dependency-lock)

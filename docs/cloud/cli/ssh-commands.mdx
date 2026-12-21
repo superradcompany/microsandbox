@@ -1,16 +1,64 @@
 ---
 title: "SSH commands"
 sidebarTitle: "SSH"
-description: "Open a session or run a single command on a running sandbox."
+"og:title": Cloud CLI SSH commands - Microsandbox
+description: "Open interactive SSH shells, run commands, configure inactivity timeouts, and bridge OpenSSH clients to Cloud sandboxes."
+icon: "computer"
 ---
 
-[Select Cloud](/cloud/overview#switch-to-cloud) and replace `workshop` with the name of your sandbox.
+[Select Cloud](/cloud/overview#switch-to-cloud) (`--remote` or `MSB_BACKEND=remote`) and replace `workshop` with your running sandbox's name.
 
 ## msb ssh
 
+Open an interactive shell or execute a single command over Microsandbox's native SSH channel without configuring local keys or opening a TCP listener:
+
 ```bash
-msb ssh workshop
-msb ssh workshop -- uname -a
+# Interactive shell
+msb ssh --remote workshop
+
+# Single remote command
+msb ssh --remote workshop -- uname -a
 ```
 
-The first form opens a shell. Exit that shell to return to your terminal. The second form prints the kernel version and closes the connection. Neither form stops the sandbox.
+Type `exit` to close an interactive session. Neither form stops the sandbox. If a sandbox is named like a subcommand (`connect`, `serve`, or `authorize`), pass `--name <sandbox>`.
+
+## Inactivity timeouts
+
+Native SSH sessions close after 10 minutes without traffic by default. Override or disable the timeout per session:
+
+```bash
+# Extend timeout to 30 minutes
+msb ssh --remote workshop --inactivity-timeout 30m
+
+# Disable timeout for long-running sessions
+msb ssh --remote workshop --no-inactivity-timeout
+```
+
+## msb ssh serve and authorize
+
+Bridge a Cloud sandbox to standard OpenSSH tools (such as `ssh`, `scp`, `sftp`, or IDE remote extensions) through a local listener or stdio proxy:
+
+```bash
+# Authorize a local public key for msb ssh serve
+msb ssh authorize --file ~/.ssh/id_ed25519.pub
+
+# Listen locally on 127.0.0.1:2222
+msb ssh serve --remote workshop --host 127.0.0.1 --port 2222
+
+# Or proxy a single connection over stdin/stdout (for SSH ProxyCommand)
+msb ssh serve --remote workshop --stdio
+```
+
+## Hosted SSH gateway
+
+You can also connect directly with OpenSSH through the hosted gateway at `msb.run` after adding your public key in the sandbox's **SSH Keys** tab (or organization SSH keys):
+
+```bash
+# Interactive shell
+ssh -i ~/.ssh/id_ed25519 <sandbox-slug>@msb.run
+
+# Forward a private guest port (for example PostgreSQL or Redis) to localhost
+ssh -i ~/.ssh/id_ed25519 -N -L 5432:127.0.0.1:5432 <sandbox-slug>@msb.run
+```
+
+Replace `<sandbox-slug>` with the sandbox slug shown in the dashboard. Append `+user` (for example `<sandbox-slug>+app@msb.run`) to connect as a specific guest user. See [SSH](/cloud/sandboxes/ssh) for SDK usage.

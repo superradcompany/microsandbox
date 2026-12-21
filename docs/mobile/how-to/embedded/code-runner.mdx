@@ -1,0 +1,104 @@
+---
+title: Run Python and shell scripts on iOS and Android
+sidebarTitle: Sandboxed code runner
+"og:title": Run sandboxed Python and shell scripts on iOS and Android - Microsandbox
+description: Execute untrusted or offline scripts inside an on-device mobile Linux sandbox with automatic suspend and resume.
+icon: "code"
+---
+
+Run user-submitted or offline scripts directly on an iOS or Android device with zero server round trips. Network access is disabled, execution is bounded by timeouts, and state can be suspended when the app moves to the background.
+
+## Prerequisites
+
+- Bundle the WebView runtime assets in your app: see [iOS setup](/mobile/ios), [Android setup](/mobile/android), or [Mobile quickstart](/mobile/quickstart).
+
+## Run a script and persist state across backgrounding
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let engine = WKWebViewEngine(configuration: .bundled(in: .main))
+let sandbox = try await Sandbox.builder("code-runner")
+    .engine(engine)
+    .image("python-3.12")
+    .memory(512.mib)
+    .disableNetwork()
+    .create()
+
+try await sandbox.fs().write(
+    "/tmp/main.py",
+    text: "import sys; print('Hello from', sys.platform)"
+)
+
+let out = try await sandbox.execWith("python3") {
+    $0.args(["/tmp/main.py"]).timeout(10)
+}
+print(try out.stdout())
+
+// Suspend when the app enters the background
+let snap = try await sandbox.suspend()
+```
+
+```kotlin Kotlin
+import dev.microsandbox.AndroidWebViewEngine
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+import kotlin.time.Duration.Companion.seconds
+
+val engine = AndroidWebViewEngine(context)
+val sandbox = Sandbox.builder("code-runner", engine)
+    .image("python-3.12")
+    .memory(512.MiB)
+    .disableNetwork()
+    .create()
+
+sandbox.fs().write(
+    "/tmp/main.py",
+    "import sys; print('Hello from', sys.platform)"
+)
+
+val out = sandbox.execWith("python3") {
+    args("/tmp/main.py")
+    timeout(10.seconds)
+}
+println(out.stdout())
+
+// Suspend when the app backgrounds (or rely on autoSuspendOnBackground)
+val snap = sandbox.suspend()
+```
+
+```dart Dart
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:microsandbox/microsandbox.dart';
+
+final sandbox = await Sandbox.builder('code-runner')
+    .engine(engine)
+    .image('python-3.12')
+    .memory(512.mib)
+    .disableNetwork()
+    .create();
+
+await sandbox.fs().write(
+  '/tmp/main.py',
+  Uint8List.fromList(utf8.encode("import sys; print('Hello from', sys.platform)")),
+);
+
+final out = await sandbox.execWith('python3', (b) {
+  b.args(['/tmp/main.py']).timeoutMs(10000);
+});
+print(out.stdout());
+
+// Suspend before app backgrounding
+final snap = await sandbox.suspend();
+```
+</CodeGroup>
+
+When the app returns to the foreground, resume from the saved snapshot (`Sandbox.builder("code-runner").engine(engine).resume(snap)`) instead of cold-booting the image again.
+
+## Reference
+
+- [Mobile quickstart](/mobile/quickstart)
+- [Snapshots and suspend/resume](/mobile/snapshots)
+- [iOS setup](/mobile/ios) · [Android setup](/mobile/android)

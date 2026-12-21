@@ -145,27 +145,27 @@ next_cursor = page.fetch("next_cursor")
 
 #### <span className="msb-recv">svc.</span><span className="msb-hn">slug</span>
 
-`String` — The Service slug.
+`String`: The Service slug.
 
 #### <span className="msb-recv">svc.</span><span className="msb-hn">url</span>
 
-`String` — The public URL as returned by the backend.
+`String`: The public URL as returned by the backend.
 
 #### <span className="msb-recv">svc.</span><span className="msb-hn">status</span>
 
-`String` — `"enabled"`, `"disabled"`, `"detached"`, or `"unknown"`, as of the read that returned this value. `refresh` returns a current copy.
+`String`: `"enabled"`, `"disabled"`, `"detached"`, or `"unknown"`, as of the read that returned this value. `refresh` returns a current copy.
 
 #### <span className="msb-recv">svc.</span><span className="msb-hn">target</span>
 
-[`ServiceTarget`](#servicetarget) ` | nil` — The target, or `nil` when detached.
+[`ServiceTarget`](#servicetarget) ` | nil`: The target, or `nil` when detached.
 
 #### <span className="msb-recv">svc.</span><span className="msb-hn">created_at</span>
 
-`String` — RFC 3339 creation timestamp.
+`String`: RFC 3339 creation timestamp.
 
 #### <span className="msb-recv">svc.</span><span className="msb-hn">updated_at</span>
 
-`String` — RFC 3339 timestamp of the latest state change.
+`String`: RFC 3339 timestamp of the latest state change.
 
 <p className="msb-member-group">Instance methods</p>
 
@@ -278,11 +278,11 @@ A `Data` value; targets compare by value.
 
 #### <span className="msb-recv">target.</span><span className="msb-hn">sandbox</span>
 
-`String` — Current name of the target sandbox.
+`String`: Current name of the target sandbox.
 
 #### <span className="msb-recv">target.</span><span className="msb-hn">port</span>
 
-`Integer` — Sandbox port from 1 through 65,535.
+`Integer`: Sandbox port from 1 through 65,535.
 
 ## ServiceError
 
@@ -290,33 +290,33 @@ A `Data` value; targets compare by value.
 
 #### <span className="msb-recv">error.</span><span className="msb-hn">slug</span>
 
-`String` — Service slug.
+`String`: Service slug.
 
 #### <span className="msb-recv">error.</span><span className="msb-hn">reason</span>
 
-`String` — One of the `Microsandbox::ServiceErrorReason` constants below.
+`String`: One of the `Microsandbox::ServiceErrorReason` constants below.
 
 #### <span className="msb-recv">error.</span><span className="msb-hn">retry_after</span>
 
-`Float | nil` — Retry delay in seconds when the backend returns one.
+`Float | nil`: Retry delay in seconds when the backend returns one.
 
 #### <span className="msb-recv">error.</span><span className="msb-hn">changed</span>
 
-`String` — `"unchanged"` or `"unknown"`. Unknown means the change may have been applied; get and check the Service.
+`String`: `"unchanged"` or `"unknown"`. Unknown means the change may have been applied; get and check the Service.
 
 Every `Microsandbox::Error` raised by `create`, `update`, `enable`, `disable`, or `remove` exposes this property, not only `ServiceError`.
 
 #### <span className="msb-recv">error.</span><span className="msb-hn">raw_code</span>
 
-`String | nil` — Unrecognized refusal code when `reason` is `ServiceErrorReason::OTHER`.
+`String | nil`: Unrecognized refusal code when `reason` is `ServiceErrorReason::OTHER`.
 
 #### <span className="msb-recv">error.</span><span className="msb-hn">raw_status</span>
 
-`Integer | nil` — Raw HTTP status when `reason` is `ServiceErrorReason::OTHER`.
+`Integer | nil`: Raw HTTP status when `reason` is `ServiceErrorReason::OTHER`.
 
 #### <span className="msb-recv">error.</span><span className="msb-hn">raw_message</span>
 
-`String | nil` — Raw refusal message when `reason` is `ServiceErrorReason::OTHER`.
+`String | nil`: Raw refusal message when `reason` is `ServiceErrorReason::OTHER`.
 
 ## Service error reasons
 

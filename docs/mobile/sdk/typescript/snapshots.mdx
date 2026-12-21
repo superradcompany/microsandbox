@@ -1,0 +1,178 @@
+---
+title: "Snapshots"
+sidebarTitle: "Snapshots"
+"og:title": "Mobile TypeScript SDK Snapshots reference - Microsandbox"
+description: "Suspend across mobile backgrounding, capture live checkpoints, and fork sandboxes in a WebView."
+icon: "code-branch"
+---
+
+Use `suspend()` and `resume()` to persist guest memory before iOS Jetsam or Android's Low Memory Killer reclaims a backgrounded WebView, or use `snapshot()`, `snapshotWith()`, `Sandbox.restoreFrom()`, and `fork()` to checkpoint and branch a running guest. See [Snapshots](/mobile/snapshots) for cross-platform lifecycle guidance.
+
+## Suspend and resume
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">loadSnapshot()</span>
+
+```typescript
+suspend(id?: string): Promise<{ bytes: number }>
+suspend(store: SnapshotStore, id?: string): Promise<{ bytes: number }>
+
+resume(id?: string): Promise<Sandbox>
+resume(store: SnapshotStore, id?: string): Promise<Sandbox>
+
+static loadSnapshot(store: SnapshotStore, id: string): Promise<KernelSnapshot | null>
+```
+
+`suspend()` parks the VM, writes its encoded snapshot to the selected `SnapshotStore`, closes the guest agent transport, and releases guest RAM. `resume()` loads the saved checkpoint and boots a live `Sandbox` handle with guest memory and mounts restored.
+
+When `id` is omitted, the sandbox name is used. When `store` is omitted, the SDK uses `.snapshotStore(store)`, `Microsandbox.configure({ snapshotStore })`, or `Snapshot.defaultStore()`.
+
+Use `Sandbox.loadSnapshot(store, id)` to check whether a snapshot exists and decode it into a `KernelSnapshot` (returns `null` if absent), which can be passed to `builder.restore(kernelSnapshot).create()`.
+
+<Accordion title="Example">
+
+```typescript
+import { MiB, Sandbox, SnapshotStore } from "@microsandbox/wasm";
+
+const store = await SnapshotStore.open("msb-mobile");
+
+const sb = await Sandbox.builder("workspace")
+  .image("alpine")
+  .memory(MiB(128))
+  .worker(false)
+  .snapshotStore(store)
+  .create();
+
+await sb.fs().write("/tmp/progress.txt", "step 2");
+const saved = await sb.suspend("primary");
+console.log(`Suspended (${saved.bytes} bytes)`);
+
+const existing = await Sandbox.loadSnapshot(store, "primary");
+const resumed = existing
+  ? await Sandbox.builder("workspace")
+      .image("alpine")
+      .memory(MiB(128))
+      .worker(false)
+      .snapshotStore(store)
+      .restore(existing)
+      .create()
+  : await Sandbox.builder("workspace")
+      .image("alpine")
+      .memory(MiB(128))
+      .worker(false)
+      .snapshotStore(store)
+      .create();
+
+console.log(await resumed.fs().readToString("/tmp/progress.txt"));
+```
+
+</Accordion>
+
+## Snapshot stores on mobile WebViews
+
+#### <span className="msb-hn">SnapshotStore</span> &amp; <span className="msb-hn">createNativeBridgeSnapshotStore()</span>
+
+```typescript
+interface SnapshotStore {
+  save(id: string, encoded: Uint8Array): Promise<void>;
+  load(id: string): Promise<Uint8Array | null>;
+  remove(id: string): Promise<void>;
+}
+
+SnapshotStore.open(name?: string): Promise<SnapshotStore>
+SnapshotStore.opfs(subdir?: string): Promise<OpfsSnapshotStore>
+SnapshotStore.indexedDb(dbName?: string): Promise<IndexedDbSnapshotStore>
+SnapshotStore.memory(): MemorySnapshotStore
+createNativeBridgeSnapshotStore(bridge: NativeBridgeClient): SnapshotStore
+```
+
+Choose the right persistence backend for your mobile WebView host:
+
+| Backend | Persistence &amp; mobile WebView notes |
+| --- | --- |
+| `createNativeBridgeSnapshotStore(bridge)` | Persists snapshots to app-private native disk via `store.save`, `store.load`, and `store.remove`. Immune to WebView cache/OPFS eviction; used by default in `WebViewRuntimeHost`. |
+| `OpfsSnapshotStore` (`SnapshotStore.opfs()`) | Persistent across reloads via OPFS (`navigator.storage.getDirectory()`). Works on Android Chromium WebView; throws on iOS `WKWebView` main thread because Safari/WebKit omits `FileSystemFileHandle.createWritable()` on the main thread. |
+| `IndexedDbSnapshotStore` (`SnapshotStore.indexedDb()`) | Persistent across reloads via IndexedDB. Works on iOS `WKWebView` and Safari main thread when OPFS writable streams are unavailable. |
+| `MemorySnapshotStore` (`SnapshotStore.memory()`) | Ephemeral in-memory fallback. Lost when the WebView reloads or is reclaimed. |
+
+`SnapshotStore.open(name?)` tries `OpfsSnapshotStore`, falls back to `IndexedDbSnapshotStore`, and finally falls back to `MemorySnapshotStore`. Configure a default store globally with `Microsandbox.configure({ snapshotStore })`.
+
+## Background lifecycle hook
+
+#### <span className="msb-hn">attachPageLifecycle()</span>
+
+```typescript
+attachPageLifecycle(opts: {
+  onBackground: () => void | Promise<void>;
+  onForeground?: () => void | Promise<void>;
+}): () => void
+```
+
+Subscribe to `document` `visibilitychange` and `window` `pagehide` events inside a custom mobile WebView so active sandboxes suspend when hidden and optionally resume when foregrounded. Returns an unsubscribe function.
+
+<Accordion title="Example">
+
+```typescript
+import { attachPageLifecycle } from "@microsandbox/wasm";
+
+let activeSandbox: Sandbox | null = sb;
+
+const detach = attachPageLifecycle({
+  onBackground: async () => {
+    if (!activeSandbox) return;
+    const current = activeSandbox;
+    activeSandbox = null;
+    await current.suspend(store, "primary");
+  },
+  onForeground: async () => {
+    if (!activeSandbox) {
+      activeSandbox = await Sandbox.builder("workspace")
+        .image("alpine")
+        .memory(MiB(128))
+        .worker(false)
+        .resume(store, "primary");
+    }
+  },
+});
+```
+
+</Accordion>
+
+## Live snapshots and forking
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-hn">snapshotWith()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```typescript
+snapshot(group: string): Promise<SnapshotCreateResult>
+snapshotWith(
+  group: string,
+  configure: (options: SnapshotCaptureOptions) => SnapshotCaptureOptions,
+): Promise<SnapshotCreateResult>
+static restoreFrom(snapshot: Snapshot): RestoreBuilder<Sandbox>
+fork(newName: string): Promise<Sandbox>
+```
+
+Capture a live checkpoint while leaving the source sandbox running (`SnapshotCreateResult`: `{ group, name, sizeBytes, snapshot }`). Pass `snapshotWith(group, configure)` to set `SnapshotCaptureOptions` (`name`, `full`, `recordIntegrity`, `guestFlush`, `labels`).
+
+Use `Sandbox.restoreFrom(snapshot)` to create a `RestoreBuilder<Sandbox>` with overrides (`.name()`, `.hostname()`, `.workdir()`, `.shell()`, `.entrypoint()`, `.cmd()`, `.env()`, `.envs()`, `.label()`, `.labels()`, `.cpus()`, `.memory()`, `.maxCpus()`, `.maxMemory()`, `.disableNetwork()`, `.networkPolicy()`, `.proxy()`, `.security()`, `.maxDurationSeconds()`, `.idleTimeoutSeconds()`, `.diskOnly()`) and call `.restore()`. Call `sb.fork(newName)` to snapshot and restore an independent copy in one step.
+
+Manage registered snapshots with `Snapshot.list()`, `Snapshot.get(nameOrGroup)`, `Snapshot.remove(nameOrGroup)`, and `snapshot.destroy()`.
+
+<Accordion title="Example">
+
+```typescript
+const created = await sb.snapshotWith("baseline", (opts) => ({
+  ...opts,
+  name: "after-setup",
+  labels: { stage: "ready" },
+}));
+
+const branch = await Sandbox.restoreFrom(created.snapshot)
+  .name("workspace-branch")
+  .env("MODE", "test")
+  .disableNetwork()
+  .restore();
+
+const copy = await sb.fork("workspace-copy");
+```
+
+</Accordion>

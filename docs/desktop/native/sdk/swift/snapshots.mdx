@@ -1,24 +1,472 @@
 ---
 title: "Snapshots"
-description: "Capture and fork a running sandbox with Swift in a native VM."
+"og:title": "Swift SDK Snapshots reference (Native VM)"
+description: "Capture disk or full checkpoints, fork running sandboxes, and restore with overrides in Swift on a native VM."
+keywords: ["Swift SDK", "Swift snapshots", "microsandbox snapshots", "native VM"]
 ---
 
-## Live snapshots and forking
-
-#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+See [Snapshots](/desktop/native/sandboxes/snapshots) for snapshot concepts and workflows, and [Sandbox](/desktop/native/sdk/swift/sandbox) for creating a `LocalContext` and sandbox handle.
 
 ```swift
-public func snapshot(_ group: String) async throws -> SnapshotCreateResult
-public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
-public func fork(_ newName: String) async throws -> Sandbox
-```
+import Microsandbox
 
-Capture a live checkpoint while the parent keeps running, restore with overrides (`.name(_:)`, `.hostname(_:)`, `.workdir(_:)`, `.env(_:_:)`, `.disableNetwork()`, `.networkPolicy(_:)`), or fork in one step.
+let local = try LocalContext()
+let sb = try await local.sandbox("baseline")
+    .runtime(.vm)
+    .image("python")
+    .create()
 
-```swift
-let restored = try await Sandbox.restoreFrom(snap)
-    .name("worker-restored")
+_ = try await sb.exec("pip", args: ["install", "requests"])
+
+let created = try await sb.snapshotWith("baseline-history") {
+    SnapshotCaptureOptions(
+        name: "ready",
+        full: false,
+        recordIntegrity: true,
+        guestFlush: .auto,
+        labels: ["stage": "deps"]
+    )
+}
+
+let restored = try await Sandbox.restoreFrom(created.snapshot)
+    .name("worker-1")
+    .cpus(2)
+    .memory(512.mib)
+    .env("ROLE", "worker")
     .restore()
 ```
 
-Manage checkpoints with `Snapshot.list()`, `Snapshot.get(_:)`, and `Snapshot.remove(_:)`.
+## Capture a snapshot
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span>
+
+```swift
+public func snapshot(_ group: String) async throws -> SnapshotCreateResult
+```
+
+Capture a snapshot into `group` using default `SnapshotCaptureOptions()` (disk-only capture with automatic guest flush). Returns [`SnapshotCreateResult`](#snapshotcreateresult).
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshotWith()</span>
+
+```swift
+public func snapshotWith(
+    _ group: String,
+    _ configure: @Sendable () -> SnapshotCaptureOptions
+) async throws -> SnapshotCreateResult
+
+public func snapshotWith(
+    _ group: String,
+    options: SnapshotCaptureOptions
+) async throws -> SnapshotCreateResult
+```
+
+<Accordion title="Example">
+
+```swift
+// Full checkpoint (disk + memory + running processes)
+let fullCheckpoint = try await sb.snapshotWith("live-state", options: SnapshotCaptureOptions(
+    name: "warm",
+    full: true,
+    recordIntegrity: true,
+    guestFlush: .required,
+    labels: ["kind": "warm"]
+))
+print(fullCheckpoint.group, fullCheckpoint.name, fullCheckpoint.sizeBytes)
+```
+
+</Accordion>
+
+Capture a checkpoint into `group` with explicit [`SnapshotCaptureOptions`](#snapshotcaptureoptions). Pass `full: true` to capture memory and execution state in addition to disk, or leave `full` omitted/`false` for a disk-only checkpoint.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot group name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>options</code><a className="msb-type" href="#snapshotcaptureoptions">SnapshotCaptureOptions</a></div>
+    <div className="msb-param-desc">Capture scope, checkpoint name, integrity recording, guest flush policy, and labels.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#snapshotcreateresult">SnapshotCreateResult</a></div>
+    <div className="msb-param-desc">Group name, checkpoint name, byte size, and live <code>Snapshot</code> handle.</div>
+  </div>
+</div>
+
+## Live forking and suspend/resume
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+
+```swift
+public func fork(_ newName: String) async throws -> Sandbox
+```
+
+<Accordion title="Example">
+
+```swift
+let child = try await sb.fork("worker-fork")
+let out = try await child.shell("hostname")
+print(out.stdout())
+```
+
+</Accordion>
+
+Clone a running sandbox into a new independent `Sandbox` named `newName` while the parent keeps running. The child uses the same engine and runtime as the parent.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span>
+
+```swift
+public func suspend(snapshotId: String? = nil) async throws -> SuspendResult
+```
+
+Capture a full snapshot (disk and memory) under `snapshotId` (defaulting to the sandbox's own name) and stop the sandbox to release host memory. Returns [`SuspendResult`](#suspendresult) with the stored `snapshotId` and byte count.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+
+```swift
+public func resume(snapshotId: String) async throws -> Sandbox
+```
+
+<Accordion title="Example">
+
+```swift
+let suspended = try await sb.suspend(snapshotId: "worker-parked")
+print("Saved \(suspended.bytes) bytes to \(suspended.snapshotId)")
+
+let resumed = try await local.sandbox("worker-resumed")
+    .env("RESUMED", "1")
+    .resume(snapshotId: suspended.snapshotId)
+```
+
+</Accordion>
+
+Resume a previously suspended sandbox from `snapshotId`. On the desktop native engine, `resume(snapshotId:)` restores the snapshot applying the builder's `name`, `env`, `labels`, and `disableNetwork()` settings.
+
+## Restore from a snapshot
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span>
+
+```swift
+public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
+public static func restoreFrom(_ snapshot: Snapshot, engine: any SandboxEngine) -> RestoreBuilder
+```
+
+Create a [`RestoreBuilder`](#restorebuilder) from a [`Snapshot`](#manage-snapshots) handle. When `engine` is omitted, the snapshot's bound engine is reused automatically.
+
+### RestoreBuilder
+
+Fluent, thread-safe builder for customizing a restored sandbox before calling `.restore()`. Every setter returns `Self`.
+
+<Accordion title="Example">
+
+```swift
+let snap = try await Snapshot.get("baseline-history", engine: local.engine)
+
+let restored = try await Sandbox.restoreFrom(snap)
+    .name("worker-2")
+    .hostname("worker-2")
+    .workdir("/app")
+    .cpus(2)
+    .memory(1.gib)
+    .maxMemory(2.gib)
+    .env("ENV", "staging")
+    .label("pool", "batch")
+    .networkPolicy(NetworkPolicy.publicOnly())
+    .security(.restricted)
+    .idleTimeoutSeconds(300)
+    .diskOnly()
+    .restore()
+```
+
+</Accordion>
+
+<p className="msb-member-group">Identity and command overrides</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name(_ name: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Name for the newly restored sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>hostname(_ hostname: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Guest hostname override.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>workdir(_ path: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Working directory inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>shell(_ shell: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Default shell used by <code>sb.shell(_:)</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>entrypoint(_ argv: [String])</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Override the sandbox entrypoint argv.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd(_ argv: [String])</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Override the sandbox default command argv.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env(_ key: String, _ value: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Add or replace one environment variable.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>envs(_ values: [String: String])</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Merge multiple environment variables.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>label(_ key: String, _ value: String)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Add or replace one metadata label.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels(_ values: [String: String])</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Merge multiple metadata labels.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Compute, networking, security, and lifecycle overrides</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cpus(_ count: Int)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Initial vCPU count.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>memory(_ size: Mebibytes)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Initial guest memory (for example, <code>512.mib</code> or <code>2.gib</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>maxCpus(_ count: Int)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Maximum vCPU ceiling for live scaling.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>maxMemory(_ size: Mebibytes)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Maximum guest memory ceiling for live scaling (for example, <code>4.gib</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>disableNetwork()</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Disable networking in the restored sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>networkPolicy(_ policy: NetworkPolicy)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Apply a built <a href="/desktop/native/sdk/swift/networking">NetworkPolicy</a> (also accepts <code>NetworkPolicyBuilder</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>proxy(_ configure:)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Configure an outbound proxy via <code>(OutboundProxyBuilder) -&gt; any OutboundProxySpec</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>security(_ profile: SecurityProfile)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Select <code>.default</code> or <code>.restricted</code> security profile.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>maxDurationSeconds(_ secs: Int)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Maximum wall-clock runtime before automatic shutdown.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>idleTimeoutSeconds(_ secs: Int)</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Idle timeout in seconds before automatic stop.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>diskOnly()</code><span className="msb-type">Self</span></div>
+    <div className="msb-param-desc">Force a fresh boot from disk even when restoring a full checkpoint.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Terminal methods</p>
+
+#### <span className="msb-recv">restoreBuilder.</span><span className="msb-hn">buildOverrides()</span>
+
+```swift
+public func buildOverrides() -> RestoreOverrides
+```
+
+Materialize the immutable `RestoreOverrides` struct without restoring a sandbox.
+
+#### <span className="msb-recv">restoreBuilder.</span><span className="msb-hn">restore()</span>
+
+```swift
+public func restore() async throws -> Sandbox
+```
+
+Restore the snapshot with the configured overrides and return a running `Sandbox`.
+
+## Manage snapshots
+
+`Snapshot` is a `Sendable` handle to a captured snapshot or snapshot group.
+
+<p className="msb-member-group">Instance properties</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>id</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot identifier.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot group name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Checkpoint name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>metadata</code><a className="msb-type" href="#snapshotmetadata">SnapshotMetadata</a></div>
+    <div className="msb-param-desc">Captured metadata including source sandbox, scope, size, labels, timestamp, and config.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Static and instance methods</p>
+
+#### <span className="msb-recv">Snapshot.</span><span className="msb-hn">get()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">remove()</span>
+
+```swift
+public static func get(_ nameOrGroup: String, engine: (any SandboxEngine)? = nil) async throws -> Snapshot
+public static func list(engine: (any SandboxEngine)? = nil) async throws -> [Snapshot]
+public static func remove(_ nameOrGroup: String, engine: (any SandboxEngine)? = nil) async throws
+```
+
+<Accordion title="Example">
+
+```swift
+for snap in try await Snapshot.list(engine: local.engine) {
+    print("\(snap.group):\(snap.name) (\(snap.metadata.scope.rawValue), \(snap.metadata.sizeBytes) bytes)")
+}
+
+let target = try await Snapshot.get("baseline-history", engine: local.engine)
+try await target.destroy()
+```
+
+</Accordion>
+
+Look up, list, or delete snapshots through the active engine (or an explicit `engine: local.engine`).
+
+#### <span className="msb-recv">snapshot.</span><span className="msb-hn">destroy()</span>
+
+```swift
+public func destroy() async throws
+```
+
+Delete this snapshot using its bound engine.
+
+## Types
+
+### SnapshotCaptureOptions
+
+```swift
+public struct SnapshotCaptureOptions: Sendable, Codable, Equatable {
+    public var name: String?
+    public var full: Bool?
+    public var recordIntegrity: Bool?
+    public var guestFlush: SnapshotGuestFlush?
+    public var labels: [String: String]?
+}
+```
+
+### SnapshotGuestFlush
+
+```swift
+public enum SnapshotGuestFlush: String, Sendable, Codable, Hashable {
+    case auto
+    case required
+    case skip
+}
+```
+
+### SnapshotScope
+
+```swift
+public enum SnapshotScope: String, Sendable, Codable, Hashable {
+    case full
+    case disk
+}
+```
+
+### SnapshotCreateResult
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot group name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Created checkpoint name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sizeBytes</code><span className="msb-type">Int64</span></div>
+    <div className="msb-param-desc">Stored checkpoint size in bytes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>snapshot</code><a className="msb-type" href="#manage-snapshots">Snapshot</a></div>
+    <div className="msb-param-desc">Live handle ready to pass to <code>Sandbox.restoreFrom(_:)</code>.</div>
+  </div>
+</div>
+
+### SnapshotMetadata
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>id</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Snapshot identifier.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Group name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Checkpoint name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sourceSandbox</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Name of the source sandbox when captured.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sizeBytes</code><span className="msb-type">Int64</span></div>
+    <div className="msb-param-desc">Stored size in bytes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>scope</code><a className="msb-type" href="#snapshotscope">SnapshotScope</a></div>
+    <div className="msb-param-desc"><code>.disk</code> or <code>.full</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels</code><span className="msb-type">[String: String]</span></div>
+    <div className="msb-param-desc">Attached key-value labels.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>createdAt</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Creation timestamp string.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>config</code><span className="msb-type">SandboxConfig</span></div>
+    <div className="msb-param-desc">Captured sandbox configuration.</div>
+  </div>
+</div>
+
+### SuspendResult
+
+```swift
+public struct SuspendResult: Sendable, Codable, Equatable {
+    public let snapshotId: String
+    public let bytes: Int
+}
+```
+
+## Errors
+
+Snapshot and restore operations throw [`MicrosandboxError`](/desktop/native/sdk/errors) with a `MicrosandboxErrorCode`:
+
+- `.snapshotAlreadyExists`: target group or checkpoint already exists.
+- `.snapshotNotFound`: the requested snapshot or group was not found.
+- `.sandboxAlreadyExists` / `.sandboxNotFound`: destination name collision during fork/restore, or missing source sandbox.
+- `.invalidConfig`: invalid override value (such as non-positive CPU/memory or malformed network policy).
+- `.unsupportedOperation` / `.runtime`: backend or runtime failure.

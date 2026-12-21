@@ -9,7 +9,7 @@ icon: "folder-open"
 Read, write, copy, stream, and manage files inside a running Cloud sandbox over the agent channel, without mounting a volume or configuring SSH.
 
 - **All guest paths are absolute** (for example `/app/config.json`). Parent directories must exist before writing a file.
-- **Host bind mounts are rejected on Cloud.** Local host directories cannot be mounted into remote microVMs; use [Cloud volumes](/cloud/sandboxes/volumes) for shared or persistent storage across sandboxes.
+- **Local machine directories cannot be mounted directly.** Bind mounts on Cloud resolve inside your organization's default volume, not your local workstation; use `msb copy`, the Filesystem API, or [Cloud volumes](/cloud/sandboxes/volumes) to transfer or share files.
 - **Temporary sandboxes are deleted on stop.** Read generated files out before stopping an `ephemeral` sandbox.
 
 | Approach | Best for |

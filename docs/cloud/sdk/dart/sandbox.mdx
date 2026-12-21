@@ -1,6 +1,8 @@
 ---
 title: "Sandbox"
-description: "Create and manage cloud sandboxes, guest files, and errors with the Dart native client."
+sidebarTitle: "Sandbox"
+"og:title": "Dart Cloud sandbox SDK - Microsandbox"
+description: "Create and manage Cloud sandboxes and handle errors with the Dart native client."
 ---
 
 [Configure Cloud access](/cloud/overview) and set `MSB_API_KEY`. The Dart SDK calls the native Rust cloud client synchronously through `dart:ffi`. Always close the `RemoteContext` in a `finally` block.
@@ -57,49 +59,11 @@ void removeSandbox(String name)
 String sandboxStatus(String name)
 ```
 
-Use `Sandbox.builder(name)` to configure `image`, `cpus`, `memory`, `env`, `label`, `workdir`, `shell`, `ephemeral`, named volume mounts (`.volume('/data', (m) => m.named('reports'))`), outbound network policies (`.network((n) => n.policy(...))`), and host-bound secrets (`.network((n) => n.secretEnv(...))`).
+Use `Sandbox.builder(name)` to configure `image`, `cpus`, `maxCpus`, `memory`, `maxMemory`, `hostname`, `env`, `label`, `workdir`, `shell`, `user`, `entrypoint`, `cmd`, `ephemeral`, `replace`, named volume mounts (`.volume('/data', (m) => m.named('reports'))`), outbound network policies (`.network((n) => n.policy(...))`), and host-bound secrets (`.network((n) => n.secretEnv(...))`).
 
 <Note>
-The Dart native cloud client does not expose Cloud snapshots, volume CRUD, live log streams, Services, or sandbox modification. Use the CLI, REST API, or another Cloud SDK for those operations.
+The Dart native cloud client (`RemoteContext.client`) does not expose Cloud snapshots, volume CRUD, live log streams, Services, or sandbox modification. You can still mount an existing Cloud named volume at sandbox creation via `.volume('/data', (m) => m.named('reports'))`, and use the CLI, REST API, or another Cloud SDK to create or delete volumes.
 </Note>
-
-## Guest filesystem
-
-Read, write, and list files inside a running cloud sandbox through `context.client`:
-
-```dart
-Uint8List fsRead(String name, String path)
-void fsWrite(String name, String path, Uint8List data)
-List<Map<String, dynamic>> fsList(String name, String path)
-```
-
-<Accordion title="Example">
-
-```dart
-import 'dart:convert';
-import 'dart:typed_data';
-import 'package:microsandbox/microsandbox.dart';
-
-final context = RemoteContext.fromEnv();
-try {
-  context.client.fsWrite(
-    'workspace',
-    '/tmp/note.txt',
-    Uint8List.fromList(utf8.encode('hello from dart\n')),
-  );
-  final bytes = context.client.fsRead('workspace', '/tmp/note.txt');
-  print(utf8.decode(bytes).trimRight());
-
-  final entries = context.client.fsList('workspace', '/tmp');
-  for (final entry in entries) {
-    print(entry['path']);
-  }
-} finally {
-  context.close();
-}
-```
-
-</Accordion>
 
 ## Error handling
 
@@ -116,3 +80,10 @@ try {
   }
 }
 ```
+
+## Reference
+
+- [Cloud sandboxes overview](/cloud/sandboxes/overview)
+- [Dart execution SDK](/cloud/sdk/dart/execution)
+- [Dart filesystem SDK](/cloud/sdk/dart/filesystem)
+- [Dart networking SDK](/cloud/sdk/dart/networking)

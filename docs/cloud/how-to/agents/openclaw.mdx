@@ -1,0 +1,197 @@
+---
+title: OpenClaw
+sidebarTitle: OpenClaw
+"og:title": Run OpenClaw on Cloud - Microsandbox
+description: Onboard OpenClaw and run its persistent gateway on Microsandbox Cloud
+icon: "/images/recipes/agents/openclaw.svg"
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and select Cloud for your shell (`export MSB_BACKEND=remote`, or `$env:MSB_BACKEND = "remote"` in PowerShell, or a Cloud profile via `msb context use`). `msb service` commands require an active Cloud backend or profile rather than `--remote`. Persistent named sandboxes and [Cloud volumes](/cloud/sandboxes/volumes) require a [paid plan](/cloud/pricing).
+
+OpenClaw combines an interactive agent with a long-running gateway. This guide persists its state in a pre-created Cloud named volume and connects to the gateway either publicly over HTTPS with a [Cloud Service](/cloud/sandboxes/services) or privately over [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh) port forwarding.
+
+## Set up OpenClaw
+
+<Steps>
+<Step title="Create the state volume">
+
+Pre-create the named volume before mounting it (Cloud rejects inline volume creation):
+
+```sh
+msb volume create --remote openclaw-data
+```
+
+</Step>
+
+<Step title="Run onboarding">
+
+Start an interactive onboarding sandbox with the volume mounted at `/root/.openclaw`:
+
+<CodeGroup>
+```sh macOS & Linux
+msb run --remote -t --name openclaw-setup \
+  --cpus 2 --memory 2G --root-disk 4G \
+  -v openclaw-data:/root/.openclaw \
+  node:24-bookworm-slim -- sh -lc '
+    apt-get update &&
+    apt-get install -y --no-install-recommends ca-certificates git &&
+    npm install -g openclaw@2026.7.1-2 &&
+    exec openclaw onboard --mode local
+  '
+```
+
+```powershell Windows
+msb run --remote -t --name openclaw-setup `
+  --cpus 2 --memory 2G --root-disk 4G `
+  -v openclaw-data:/root/.openclaw `
+  node:24-bookworm-slim -- sh -lc '
+    apt-get update &&
+    apt-get install -y --no-install-recommends ca-certificates git &&
+    npm install -g openclaw@2026.7.1-2 &&
+    exec openclaw onboard --mode local
+  '
+```
+</CodeGroup>
+
+Complete the provider and channel prompts. The `openclaw-data` volume retains the workspace, configuration, credentials, sessions, and gateway state after the setup sandbox is removed.
+
+Verify the installed version before stopping the setup sandbox:
+
+```sh
+msb exec --remote openclaw-setup -- openclaw --version
+```
+
+The pinned package reports `OpenClaw 2026.7.1-2`.
+
+</Step>
+
+<Step title="Run the gateway">
+
+Generate a strong gateway token in your shell:
+
+<CodeGroup>
+```sh macOS & Linux
+export OPENCLAW_GATEWAY_TOKEN="$(openssl rand -hex 32)"
+```
+
+```powershell Windows
+$bytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:OPENCLAW_GATEWAY_TOKEN = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+```
+</CodeGroup>
+
+Create a persistent gateway sandbox using the persisted volume, install OpenClaw, and launch the gateway in its own session (Cloud rejects local `-p` port publishing):
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name openclaw-gateway \
+  --cpus 2 --memory 2G --root-disk 4G \
+  -e OPENCLAW_GATEWAY_TOKEN="$OPENCLAW_GATEWAY_TOKEN" \
+  -v openclaw-data:/root/.openclaw \
+  node:24-bookworm-slim
+msb exec --remote openclaw-gateway -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g openclaw@2026.7.1-2
+'
+msb exec --remote --no-tty openclaw-gateway -- \
+  sh -c 'setsid openclaw gateway run --bind lan --port 18789 --auth token >/tmp/openclaw.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name openclaw-gateway `
+  --cpus 2 --memory 2G --root-disk 4G `
+  -e "OPENCLAW_GATEWAY_TOKEN=$env:OPENCLAW_GATEWAY_TOKEN" `
+  -v openclaw-data:/root/.openclaw `
+  node:24-bookworm-slim
+msb exec --remote openclaw-gateway -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g openclaw@2026.7.1-2
+'
+msb exec --remote --no-tty openclaw-gateway -- `
+  sh -c 'setsid openclaw gateway run --bind lan --port 18789 --auth token >/tmp/openclaw.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+Follow its output with:
+
+```sh
+msb exec --remote openclaw-gateway -- tail -f /tmp/openclaw.log
+```
+
+<Warning>
+  `OPENCLAW_GATEWAY_TOKEN` is visible inside the guest because OpenClaw verifies inbound gateway requests against it. For outbound LLM provider credentials, use the Cloud [secrets workflow](/cloud/sandboxes/secrets) (`--secret 'ENV_VAR@host'`) so provider API keys stay outside the guest.
+</Warning>
+
+</Step>
+
+<Step title="Access the gateway">
+
+Choose either a public HTTPS URL or private SSH port forwarding:
+
+- **Public HTTPS URL (Service):** Expose port `18789` with a [Cloud Service](/cloud/sandboxes/services) (requires `MSB_BACKEND=remote` or a Cloud profile):
+
+  ```sh
+  msb service create openclaw-gw --target openclaw-gateway:18789
+  ```
+
+  Service URLs are public. Keep `--auth token` enabled with a strong random `OPENCLAW_GATEWAY_TOKEN` before creating the Service.
+
+- **Private access (Hosted SSH):** Keep the gateway off the public internet and forward port `18789` over [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh). Add your public key in the sandbox's **SSH Keys** tab, then replace `<slug>` with the sandbox slug shown in the dashboard:
+
+  ```sh
+  ssh -i ~/.ssh/id_ed25519 -L 18789:127.0.0.1:18789 <slug>@msb.run
+  ```
+
+  While the SSH session stays open, connect to the gateway locally at `http://127.0.0.1:18789`.
+
+</Step>
+
+<Step title="Clean up">
+
+If you created a Service, remove it first:
+
+```sh
+msb service rm openclaw-gw
+```
+
+Stop and remove the setup and gateway sandboxes:
+
+```sh
+msb stop --remote openclaw-setup openclaw-gateway
+msb rm --remote openclaw-setup openclaw-gateway
+```
+
+Remove persisted OpenClaw state only when you no longer need it:
+
+```sh
+msb volume rm --remote openclaw-data
+```
+
+Clear the token from your host shell:
+
+<CodeGroup>
+```sh macOS & Linux
+unset OPENCLAW_GATEWAY_TOKEN
+```
+
+```powershell Windows
+Remove-Item Env:OPENCLAW_GATEWAY_TOKEN
+```
+</CodeGroup>
+
+Keep `openclaw-data` if you want the configured agent to survive sandbox replacement.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [OpenClaw getting started](https://docs.openclaw.ai/getting-started)
+- [OpenClaw gateway CLI](https://docs.openclaw.ai/cli/gateway)
+- [Cloud Services](/cloud/sandboxes/services)
+- [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)

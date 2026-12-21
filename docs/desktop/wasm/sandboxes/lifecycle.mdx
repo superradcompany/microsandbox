@@ -311,7 +311,7 @@ final output = context.client.shell('worker', 'echo ready');
 
 ### Prepare ahead of time
 
-Use `ensure_running` only when preparation itself is the task—for example, prewarming a sandbox or handling startup failure before accepting work. The following examples prepare now without submitting a command. Keep the receiver alive for the later work.
+Use `ensure_running` only when preparation itself is the task, for example prewarming a sandbox or handling startup failure before accepting work. The following examples prepare now without submitting a command. Keep the receiver alive for the later work.
 
 <CodeGroup>
 ```typescript TypeScript

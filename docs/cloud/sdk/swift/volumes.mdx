@@ -1,0 +1,91 @@
+---
+title: "Volumes"
+sidebarTitle: "Volumes"
+"og:title": "Swift Cloud volumes SDK - Microsandbox"
+description: "Create, list, inspect, mount, and remove persistent Cloud volumes with the Swift SDK."
+---
+
+Set `MSB_API_KEY` and create a `RemoteContext` with `RemoteContext.fromEnv()`. Pass `remote.engine` to `Volume` methods to create and manage persistent named volumes in your Cloud organization, then mount them into sandboxes with `.volume(_:_:)`.
+
+```swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+
+let vol = try await Volume.builder("reports")
+    .engine(remote.engine)
+    .quota(2.gib)
+    .label("env", "staging")
+    .create()
+
+let sb = try await remote.sandbox("worker")
+    .image("alpine")
+    .volume("/data") { $0.named(vol.name) }
+    .create()
+```
+
+## Volume
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span>
+
+```swift
+public static func builder(_ name: String) -> VolumeBuilder
+```
+
+Start configuring a named volume. Call `.engine(remote.engine)` before `.create()` to target Cloud.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">remove()</span>
+
+```swift
+public static func get(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Volume
+public static func list(engine: (any SandboxEngine)? = nil) async throws -> [Volume]
+public static func remove(_ name: String, engine: (any SandboxEngine)? = nil) async throws
+```
+
+Look up a named volume, list all named volumes in your organization, or delete a volume by name. Removing a volume fails if it is currently mounted by a sandbox.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info()</span> / <span className="msb-hn">destroy()</span>
+
+```swift
+public func info() async throws -> VolumeInfo
+public func destroy() async throws
+```
+
+Fetch current volume metadata (`id`, `name`, `kind`) or remove the volume through its bound engine.
+
+## VolumeBuilder
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">engine()</span> / <span className="msb-hn">kind()</span> / <span className="msb-hn">quota()</span> / <span className="msb-hn">label()</span> / <span className="msb-hn">labels()</span> / <span className="msb-hn">create()</span>
+
+```swift
+public func engine(_ engine: any SandboxEngine) -> Self
+public func kind(_ kind: VolumeKind) -> Self
+public func quota(_ size: Mebibytes) -> Self
+public func label(_ key: String, _ value: String) -> Self
+public func labels(_ labels: [String: String]) -> Self
+public func build() -> VolumeCreateRequest
+public func create() async throws -> Volume
+```
+
+Specify Cloud quotas in whole GiB using `1.gib`, `2.gib`, or `Size.gib(n)`. Cloud creates directory-backed volumes (`.dir`, the default).
+
+## Mount a volume in a sandbox
+
+Attach a named volume at sandbox creation with `SandboxBuilder.volume(_:_:)`:
+
+```swift
+let sb = try await remote.sandbox("reader")
+    .image("alpine")
+    .volume("/data") { $0.named("reports").readonly() }
+    .create()
+```
+
+<Note>
+The Swift Cloud client does not expose the organization default volume (`getDefault`) or direct host-side volume filesystem operations (`volume.fs()`). Read or write files in a Cloud volume through a sandbox that mounts it, or use the CLI or REST API for direct volume file access.
+</Note>
+
+## Reference
+
+- [Volumes guide](/cloud/sandboxes/volumes)
+- [Swift sandbox SDK](/cloud/sdk/swift/sandbox)
+- [Swift filesystem SDK](/cloud/sdk/swift/filesystem)

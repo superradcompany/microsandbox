@@ -1,0 +1,131 @@
+---
+title: "Networking"
+sidebarTitle: "Networking"
+"og:title": "Dart Cloud networking SDK - Microsandbox"
+description: "Configure outbound network policies and host-bound secrets on Cloud sandboxes with the Dart SDK."
+---
+
+Configure networking on `Sandbox.builder(name)` before passing the built `SandboxConfig` to `context.client.createSandbox(config)`.
+
+```dart
+import 'package:microsandbox/microsandbox.dart';
+
+final policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress((r) => r.tcp().port(443).allowDomain('api.example.com'))
+    .egress((r) => r.tcp().port(443).allowDomainSuffix('alpinelinux.org'));
+
+final config = Sandbox.builder('restricted')
+    .image('alpine')
+    .network((n) => n.policy(policy))
+    .build();
+
+final context = RemoteContext.fromEnv();
+try {
+  context.client.createSandbox(config);
+} finally {
+  context.close();
+}
+```
+
+## Disable networking
+
+Disable all outbound networking at sandbox creation with `disableNetwork()`:
+
+```dart
+final config = Sandbox.builder('offline')
+    .image('alpine')
+    .disableNetwork()
+    .build();
+```
+
+## NetworkPolicy presets
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">publicOnly()</span> / <span className="msb-hn">none()</span> / <span className="msb-hn">allowAll()</span>
+
+```dart
+static NetworkPolicy publicOnly()
+static NetworkPolicy none()
+static NetworkPolicy allowAll()
+static NetworkPolicyBuilder builder()
+```
+
+Pass any preset or `NetworkPolicyBuilder` to `n.policy(...)`:
+
+```dart
+final config = Sandbox.builder('public-only')
+    .image('alpine')
+    .network((n) => n.policy(NetworkPolicy.publicOnly()))
+    .build();
+```
+
+## NetworkPolicyBuilder and RuleBuilder
+
+#### <span className="msb-recv">policy.</span><span className="msb-hn">defaultDeny()</span> / <span className="msb-hn">defaultAllow()</span> / <span className="msb-hn">egress()</span> / <span className="msb-hn">ingress()</span> / <span className="msb-hn">build()</span>
+
+```dart
+NetworkPolicyBuilder defaultAllow()
+NetworkPolicyBuilder defaultDeny()
+NetworkPolicyBuilder egress(RuleBuilder Function(RuleBuilder) configure)
+NetworkPolicyBuilder ingress(RuleBuilder Function(RuleBuilder) configure)
+BuiltNetworkPolicy build()
+```
+
+Configure each rule through `RuleBuilder`:
+
+```dart
+RuleBuilder egress()
+RuleBuilder ingress()
+RuleBuilder any()
+RuleBuilder tcp()
+RuleBuilder udp()
+RuleBuilder port(int p)
+RuleBuilder portRange(int lo, int hi)
+RuleBuilder allowDomain(String domain)
+RuleBuilder denyDomain(String domain)
+RuleBuilder allowDomainSuffix(String suffix)
+RuleBuilder allowIp(String ip)
+RuleBuilder allowCidr(String cidr)
+RuleBuilder allowPublic()
+RuleBuilder denyPrivate()
+```
+
+## NetworkBuilder and host-bound secrets
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">enabled()</span> / <span className="msb-hn">policy()</span> / <span className="msb-hn">secretEnv()</span> / <span className="msb-hn">strict()</span> / <span className="msb-hn">trustHostCAs()</span>
+
+```dart
+NetworkBuilder enabled(bool value)
+NetworkBuilder policy(Object value)
+NetworkBuilder secretEnv(String envVar, String value, String allowedHost)
+NetworkBuilder strict(bool value)
+NetworkBuilder trustHostCAs(bool value)
+```
+
+Use `secretEnv(envVar, value, allowedHost)` to inject a host-bound secret so the guest receives only the placeholder `__MSB_SECRET_<ENV_VAR>__` while the Cloud proxy substitutes the real value on requests to `allowedHost`:
+
+```dart
+import 'dart:io';
+import 'package:microsandbox/microsandbox.dart';
+
+final apiKey = Platform.environment['OPENAI_API_KEY']!;
+
+final config = Sandbox.builder('agent')
+    .image('alpine')
+    .network(
+      (n) => n
+          .policy(
+            NetworkPolicy.builder()
+                .defaultDeny()
+                .egress((r) => r.tcp().port(443).allowDomain('api.openai.com')),
+          )
+          .secretEnv('OPENAI_API_KEY', apiKey, 'api.openai.com'),
+    )
+    .build();
+```
+
+## Reference
+
+- [Cloud networking guide](/cloud/networking/overview)
+- [Secrets guide](/cloud/sandboxes/secrets)
+- [Dart sandbox SDK](/cloud/sdk/dart/sandbox)

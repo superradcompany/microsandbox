@@ -210,7 +210,7 @@ msb run --remote -v reports:/data alpine -- cat /data/status
 ```
 </CodeGroup>
 
-Sandbox-owned local volumes and inline named-volume creation with custom quotas, labels, or disk kinds are rejected on Cloud. Host bind mounts are also rejected; use named volumes or the organization default volume instead.
+Sandbox-owned local volumes, named disk volumes, and inline named-volume creation with custom quotas or labels are rejected on Cloud (default ensure-exists directory mounts are provisioned automatically). Bind mounts on Cloud resolve inside your organization's default volume rather than your local machine.
 
 ## Cloud default volume
 

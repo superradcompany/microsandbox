@@ -1,17 +1,32 @@
 ---
 title: Run on your own infrastructure
 sidebarTitle: Your infrastructure
-description: Test a representative workload on the hosts you plan to use.
+"og:title": Self-hosted Microsandbox infrastructure planning - Microsandbox
+description: Validate host virtualization, benchmark single and concurrent workloads, and plan storage and monitoring on self-hosted servers.
+icon: "server"
 ---
 
-## Check the host
+Before deploying Microsandbox onto dedicated Linux servers, bare-metal CI fleets, or Kubernetes clusters, validate host capabilities and measure realistic concurrency on representative hardware.
 
-Run the [native VM quickstart](/desktop/native/quickstart) on a test host with hardware virtualization. If the host can’t expose a hypervisor, evaluate the [Wasm VM preview](/desktop/wasm/quickstart) on the same host.
+## Verify host requirements
 
-## Measure one workload
+- **Native VM (recommended for production throughput):** Confirm hardware virtualization is available (KVM on Linux or Apple Silicon Hypervisor on macOS) by completing the [Native VM quickstart](/desktop/native/quickstart) and running the built-in health check.
+- **Wasm VM fallback (no hypervisor):** On hosts or containers that cannot expose KVM or nested virtualization, evaluate the [Wasm VM runtime](/desktop/wasm/quickstart) on the same workload to check CPU and memory headroom.
+- **Containerized and cluster deployments:** Follow [Run Microsandbox in Docker](/desktop/native/how-to/docker/docker) or [Run Microsandbox in Kubernetes](/desktop/native/how-to/sandboxing/kubernetes) for device passthrough, volume storage, and pod security configuration.
 
-Use the image and commands you plan to run in production. Measure startup time with an empty image cache and again with a warm cache. Record peak memory and disk use. Check that the sandbox can reach the services it needs and that the output you want to keep survives shutdown.
+## Benchmark a single workload
 
-## Plan for concurrent runs
+Measure one representative job end-to-end with your production OCI image and commands:
 
-Repeat the test with the number of simultaneous sandboxes you expect per host. Decide who handles image updates, capacity, and cleanup after failed jobs. To [discuss your deployment](/enterprise/contact), include the host OS and architecture, workload duration, expected concurrency, and network requirements.
+- **Cold vs. warm startup:** Time first boot with an empty image cache and repeat with a warm cache, or from a prepared snapshot using [warm workers](/desktop/native/how-to/sandboxing/warm-workers).
+- **Memory and disk footprint:** Record peak host resident memory, root disk usage, and temporary layer space under your Microsandbox home directory.
+- **Network and persistence:** Verify outbound allowlists, private registry pulls, secret substitution, and cleanup behavior on both normal exit and duration limits.
+
+## Capacity, storage, and operations
+
+- **Concurrency testing:** Run your expected peak simultaneous sandboxes per host and monitor CPU contention, memory pressure, and disk I/O latency.
+- **Storage hygiene:** Schedule periodic storage pruning and monitor disk usage so stopped sandboxes, unused image layers, and expired snapshots do not fill host volumes.
+- **Telemetry:** Export sandbox and host metrics through the [Metrics collector](/desktop/native/observability/msb-metrics) to Prometheus, OpenTelemetry Collector, Grafana, or Datadog.
+- **Upgrade discipline:** Drain or verify compatibility with running workloads before upgrading the runtime across hosts; check [Migrations](/migrations/overview) for release notes.
+
+To [discuss your deployment](/enterprise/contact), share your host OS and architecture, target concurrency, workload duration, image sizes, and network policy requirements.

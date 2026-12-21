@@ -2,25 +2,124 @@
 title: Android
 sidebarTitle: Android
 "og:title": Android WebView integration - Microsandbox
-description: Load the bundled runtime from Android assets and connect it to Kotlin.
+description: Configure Gradle, Android WebView asset isolation, bridge wiring, and lifecycle handling.
 icon: "android"
 ---
 
-Add [MsbWebViewBridge.kt](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/android/MsbWebViewBridge.kt) to your app. Place the [web assets](/mobile/quickstart#prepare-the-assets) under `src/main/assets/msb-web/`. Create a workspace directory inside `context.filesDir` and pass it as `workspaceDir`.
+Microsandbox runs Linux on Android (API 26+) inside Chromium `WebView` backed by WebAssembly, with Kotlin providing COOP/COEP-isolated asset serving, native networking, contained 9P file shares, and disk-backed snapshots.
 
-## Configure the view
+Use the [Kotlin SDK (`AndroidWebViewEngine`)](#kotlin-sdk-androidwebviewengine) for managed headless execution, or [wire a custom `WebView`](#custom-android-webview-page) when your app renders its own web page.
+
+## Kotlin SDK (`AndroidWebViewEngine`)
+
+### Add the Gradle dependency
+
+Add the Microsandbox umbrella dependency to your Android app module's `build.gradle.kts` (requires `minSdk = 26` and Java 17). Gradle Module Metadata automatically selects the Android AAR (`dev.microsandbox:microsandbox-android:0.8.5`).
+
+```kotlin build.gradle.kts
+android {
+    defaultConfig {
+        minSdk = 26
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    // Keep .erofs and .wasm uncompressed in the APK so MsbAssetRequestHandler
+    // can serve HTTP 206 byte-range seeks directly via AssetFileDescriptor.
+    androidResources {
+        noCompress += listOf("erofs", "wasm")
+    }
+}
+
+dependencies {
+    implementation("dev.microsandbox:microsandbox:0.8.5")
+}
+```
+
+Generate the runtime bundle (`index.html`, `runtime.mjs`, `unkernel.wasm`, `unkernel-asyncify.wasm`, `agentd-aarch64`, and `images/alpine.erofs`) as described in [Prepare the assets](/mobile/quickstart#prepare-the-assets) and place it under `src/main/assets/msb-runtime/`. The Android AAR manifest declares `android.permission.INTERNET` for native bridge networking.
+
+### Configure `AndroidWebViewEngine`
+
+The AAR registers `MicrosandboxInitProvider` (`ContentProvider`) automatically at app startup, wiring a lazy default `AndroidWebViewEngine(applicationContext)` so you can call `Sandbox.builder(...).create()` immediately with zero boilerplate.
+
+To customize the asset prefix, external `.erofs` image directory, share root, snapshot directory, or lifecycle callbacks, configure `AndroidWebViewEngine` before creating your first sandbox:
 
 ```kotlin
+import dev.microsandbox.Microsandbox
+import dev.microsandbox.android.AndroidWebViewEngine
+import dev.microsandbox.android.AndroidWebViewEngineConfig
+import java.io.File
+
+val engine = AndroidWebViewEngine(
+    context = applicationContext,
+    config = AndroidWebViewEngineConfig(
+        assetPrefix = "msb-runtime",
+        imagesDir = File(filesDir, "msb-images"),
+        shareRootDir = File(filesDir, "msb-shares"),
+        snapshotDir = File(filesDir, "msb-snapshots"),
+        autoSuspendOnBackground = true,
+        onAutoSuspended = { sandboxId, snapshotId, bytes ->
+            println("Auto-suspended $sandboxId -> $snapshotId ($bytes bytes)")
+        },
+    ),
+)
+Microsandbox.setDefaultEngine(engine)
+```
+
+Under the hood, `AndroidWebViewEngine` configures the headless `WebView` with:
+
+- **Isolated asset serving (`MsbAssetRequestHandler`)**: intercepts `https://msb.local/*` (serving optional local `.erofs` files from `imagesDir` and APK assets from `assetPrefix`), attaching `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: cross-origin`, full HTTP `206 Partial Content` byte-range serving, and path-containment checks.
+- **Locked `WebView` settings and navigation**: enables `javaScriptEnabled` and `domStorageEnabled`, disables `allowFileAccess` and `allowContentAccess`, and blocks navigation away from `https://msb.local/` via `shouldOverrideUrlLoading`.
+- **`@JavascriptInterface` bridge (`MsbBridge`)**: binds `MsbBridge.postMessage(json)` for inbound `msb.v1` JSON-RPC replies, push events, and host-service calls (`net.*`, `fs.*`, `store.*`), and dispatches outbound messages on the main thread via `evaluateJavascript("window.__msbReceive(...)")`.
+
+## Custom Android `WebView` page
+
+If your app hosts its own HTML page inside an Android `WebView`, add [MsbWebViewBridge.kt](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/android/MsbWebViewBridge.kt) to your app. Place your built web bundle and [prepared assets](/mobile/quickstart#prepare-the-assets) under `src/main/assets/msb-web/`, and pass an app-private directory inside `context.filesDir` as `workspaceDir`.
+
+### Serve isolated assets and attach the bridge
+
+Standard `androidx.webkit.WebViewAssetLoader` serves APK assets over `https://appassets.androidplatform.net/` without cross-origin isolation headers. To enable `window.crossOriginIsolated` and `SharedArrayBuffer`, use `MsbIsolatedWebViewClient` (or wrap `WebViewAssetLoader.shouldInterceptRequest` so every response includes COOP, COEP, and CORP headers):
+
+```kotlin
+import android.webkit.WebView
+import dev.microsandbox.mobile.MsbIsolatedWebViewClient
+import dev.microsandbox.mobile.MsbWebViewBridge
+import java.io.File
+
+val workspaceDir = File(context.filesDir, "msb-workspace")
+
 webView.settings.javaScriptEnabled = true
-webView.webViewClient = MsbIsolatedWebViewClient(context.assets, assetPrefix = "msb-web")
+webView.settings.domStorageEnabled = true
+webView.settings.allowFileAccess = false
+webView.settings.allowContentAccess = false
+webView.webViewClient = MsbIsolatedWebViewClient(
+    assets = context.assets,
+    assetPrefix = "msb-web",
+)
 webView.addJavascriptInterface(MsbWebViewBridge(webView, workspaceDir), "MsbBridge")
 webView.loadUrl("https://appassets.androidplatform.net/index.html")
 ```
 
-The interface name `MsbBridge` is case-sensitive. Keep the view on the bundled app origin. Open external links in a separate browser so third-party pages cannot call the native interface.
+The JavaScript interface name `MsbBridge` is case-sensitive. Keep the `WebView` locked to your bundled app origin and open external links in a browser or Custom Tab so third-party pages cannot invoke `window.MsbBridge`.
+
+If you prefer `WebMessagePort` (`WebView.createWebMessageChannel()`) over `@JavascriptInterface` in a custom page, wrap the port in a `WebViewHostChannel` and pass it directly to `new WebViewRuntimeHost(channel, opts)` from `@microsandbox/wasm/webview-host`.
+
+## Lifecycle and memory limits
+
+Android's Low Memory Killer (LMK) can terminate background app processes or reclaim the `WebView` renderer process under memory pressure.
+
+- **Guest memory sizing**: start with `128.MiB` to `256.MiB` and benchmark on your lowest-RAM supported devices. Keep `.erofs` and `.wasm` files uncompressed in `androidResources.noCompress` to avoid copying whole compressed assets into heap memory during byte-range reads.
+- **Automatic and explicit suspend**: `AndroidWebViewEngine` attaches a `ProcessLifecycleOwner` `DefaultLifecycleObserver` when `autoSuspendOnBackground = true` and suspends active sandboxes (`auto-<name>`) in `onStop` to `DiskSnapshotStore` (`<filesDir>/msb-snapshots`, immune to WebView cache or OPFS eviction). For workflows that must always resume cleanly, call `sb.suspend("primary")` before the activity leaves the foreground.
+- **Native JSPI and multi-vCPU**: modern Chromium `WebView` builds support native WebAssembly JSPI, `SharedArrayBuffer`, and multi-vCPU execution (`cpus > 1`) when served with COOP/COEP headers and worker-compatible assets.
+- **Clean shutdown**: call `engine.close()` when tearing down a custom `AndroidWebViewEngine` to unregister the lifecycle observer, close sockets and file handles, and destroy the headless `WebView`.
 
 ## Test the integration
 
-Check that the page reads `window.MsbBridge`. Write a file in the mounted folder and look for it under `workspaceDir`. Save the VM before closing the activity if the user needs to continue later.
+1. Verify that your bundled page resolves `window.MsbBridge` (or that `AndroidWebViewEngine` finishes `awaitReady()`) and boots Alpine cleanly.
+2. Write a file inside the mounted share and confirm it appears under `shareRootDir` (or `workspaceDir`).
+3. Background the app or simulate process death in Android Studio, relaunch, and verify that suspended snapshots resume from `snapshotDir` and bind-mounted files persist.
 
-See the [native bridge](/mobile/bridge).
+See [Bridge](/mobile/bridge), [Snapshots](/mobile/snapshots), and the [Kotlin SDK reference](/mobile/sdk/kotlin/sandbox).

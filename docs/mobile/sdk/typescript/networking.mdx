@@ -1,0 +1,203 @@
+---
+title: "Networking"
+sidebarTitle: "Networking"
+"og:title": "Mobile TypeScript SDK Networking reference - Microsandbox"
+description: "Configure native bridge networking, Wisp relays, policies, TLS, proxies, and secrets in mobile WebViews."
+icon: "network-wired"
+---
+
+Use `.network((n) => ...)` (`NetworkBuilder`) or `Microsandbox.configure({ network: (n) => ... })` to connect a mobile WebView sandbox to the native app's network stack, a Wisp relay, or an isolated offline loopback interface. See [Mobile networking](/mobile/networking) and [Secrets](/mobile/secrets) for platform guides.
+
+## Disable networking
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">disableNetwork()</span>
+
+```typescript
+disableNetwork(): SandboxBuilder
+```
+
+Keep the guest offline (Linux loopback on `127.0.0.1` remains available).
+
+```typescript
+import { Sandbox } from "@microsandbox/wasm";
+
+const sb = await Sandbox.builder("offline")
+  .image("alpine")
+  .disableNetwork()
+  .create();
+```
+
+## Transports: native bridge, Wisp, and direct
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">backend()</span> / <span className="msb-hn">wisp()</span> / <span className="msb-hn">direct()</span>
+
+```typescript
+backend(net: NetBackend | NetSpec): this
+wisp(servers: string | readonly string[], options?: WispOptions): this
+direct(): this
+```
+
+Choose how guest TCP and UDP traffic leaves the WebView:
+
+- **Native mobile bridge (`backend`)**: pass `createNativeBridgeNet(bridge)` (built from `NativeBridgeClient`) so the iOS or Android host handles TCP sockets and DNS over `net.*` bridge calls. When hosting through `WebViewRuntimeHost`, native networking automatically opens a Rust L2 session via `openNativeNetworkSession(bridge, config)` and falls back to `createNativeBridgeNet(bridge)` if `net.openSession` is unsupported.
+- **Wisp WebSocket relay (`wisp`)**: route outbound TCP and UDP traffic through one or more Wisp WebSocket URLs (`"wss://..."`), with optional `{ headers }` for custom WebSocket transports.
+- **Direct sockets (`direct`)**: use direct host sockets when running `@microsandbox/wasm` outside a WebView (for example in Node tests).
+
+```typescript
+import {
+  Microsandbox,
+  NativeBridgeClient,
+  Sandbox,
+  createNativeBridgeNet,
+} from "@microsandbox/wasm";
+
+// Option 1: native bridge networking inside a custom iOS/Android WebView
+const sbNative = await Sandbox.builder("native-net")
+  .image("alpine")
+  .worker(false)
+  .network((n) => n.backend(createNativeBridgeNet(bridge)))
+  .create();
+
+// Option 2: Wisp WebSocket relay (works without native net.* handlers)
+const sbWisp = await Sandbox.builder("wisp-net")
+  .image("alpine")
+  .network((n) => n.wisp("wss://wisp.example.com/"))
+  .create();
+
+// Option 3: configure a default network callback globally
+Microsandbox.configure({
+  network: (n) => n.wisp("wss://wisp.example.com/"),
+});
+```
+
+Per-sandbox `.network(...)` callbacks layer on top of any global `Microsandbox.configure({ network })` callback.
+
+<Note>
+Inline JS `NetBackend` adapters (including `createNativeBridgeNet`) and the main-thread Wasm networking engine (used whenever policies, TLS inspection, secrets, proxies, DNS overrides, rate limits, connection caps, HTTP deny responses, or `strict` mode are enabled) require `.worker(false)`. Passing `.worker(true)` with a JS `NetBackend` throws `InvalidConfigError`, and passing `.worker(true)` with networking engine features throws `UnsupportedError`.
+</Note>
+
+## Network policies
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">publicOnly()</span> / <span className="msb-hn">allowAll()</span> / <span className="msb-hn">none()</span>
+
+```typescript
+static builder(): NetworkPolicyBuilder
+static publicOnly(): NetworkPolicy
+static allowAll(): NetworkPolicy
+static none(): NetworkPolicy
+```
+
+Define default-allow or default-deny rules matching domains, domain suffixes, IPs, CIDRs, destination groups (`public`, `private`, `loopback`, `linkLocal`, `meta`, `multicast`, `host`, `local`), protocols (`tcp`, `udp`, `icmpv4`, `icmpv6`), and ports or port ranges. Pass a `NetworkPolicy`, `NetworkPolicyBuilder`, or `BuiltNetworkPolicy` to `.policy(...)`, or raw JSON to `.policyJson(...)`.
+
+```typescript
+import { NetworkPolicy, Sandbox, createNativeBridgeNet } from "@microsandbox/wasm";
+
+const policy = NetworkPolicy.builder()
+  .defaultDeny()
+  .egress((r) => r.tcp().port(443).allowDomain("api.example.com"))
+  .egress((r) => r.tcp().port(443).allowDomainSuffix("alpinelinux.org"));
+
+const sb = await Sandbox.builder("restricted")
+  .image("alpine")
+  .worker(false)
+  .network((n) =>
+    n.backend(createNativeBridgeNet(bridge)).policy(policy),
+  )
+  .create();
+```
+
+## DNS, TLS, HTTP deny, proxy, and rate limiting
+
+Configure advanced controls on `NetworkBuilder`:
+
+| Method | Builder / options |
+| --- | --- |
+| `.dns((d) => ...)` | `DnsBuilder`: `.rebindProtection(bool)`, `.nameservers(servers)`, `.queryTimeoutMs(ms)` |
+| `.tls((t) => ...)` | `TlsBuilder`: `.bypass(pattern)`, `.verifyUpstream(bool)`, `.verifyUpstreamFor(pattern, bool)`, `.interceptedPorts(ports)`, `.blockQuic(bool)`, `.upstreamCaCert(path)`, `.upstreamCaCertFor(pattern, path)`, `.interceptCaCert(path)`, `.interceptCaKey(path)` |
+| `.http((h) => ...)` | `HttpBuilder`: `.denyResponse(bool)`, `.denyResponseFormat("text" \| "json")`, `.networkDenyMessage(msg)` / `.denyMessage(msg)`, `.secretDenyMessage(msg)` |
+| `.proxy((p) => ...)` | `OutboundProxyBuilder`: `.httpConnect(addr)` / `.socks5(addr)` (with `.credentials(user, { kind: "env", var })`), `.socks4(addr)` (with `.userId(id)`) |
+| `.rateLimiter((r) => ...)` | `NetworkRateLimiterBuilder`: `.egress(...)` / `.ingress(...)` with `.bandwidth(bytes, refillMs)`, `.bandwidthBurst(bytes)`, `.ops(count, refillMs)`, `.opsBurst(count)` |
+| `.maxTcpConnections(n)` / `.maxUdpConnections(n)` | Cap concurrent guest TCP or UDP connections (`.maxConnections(n)` aliases `.maxTcpConnections(n)`). |
+| `.strict(bool)` / `.trustHostCAs(bool)` | Enforce strict policy checks or trust host root CAs for upstream TLS verification. |
+
+<Accordion title="Example">
+
+```typescript
+const sb = await Sandbox.builder("controlled")
+  .image("alpine")
+  .worker(false)
+  .network((n) =>
+    n
+      .backend(createNativeBridgeNet(bridge))
+      .policy(NetworkPolicy.publicOnly())
+      .strict(true)
+      .dns((d) => d.nameservers(["1.1.1.1:53"]).rebindProtection(true))
+      .tls((t) => t.interceptedPorts([443, 8443]).blockQuic(true))
+      .http((h) =>
+        h
+          .denyResponse(true)
+          .denyResponseFormat("json")
+          .networkDenyMessage("Blocked by network policy")
+          .secretDenyMessage("Blocked by secret policy"),
+      )
+      .proxy((p) => p.socks5("127.0.0.1:1080"))
+      .rateLimiter((r) =>
+        r.egress((b) => b.bandwidth(1024 * 1024, 1000).bandwidthBurst(2 * 1024 * 1024)),
+      ),
+  )
+  .create();
+```
+
+</Accordion>
+
+## Secrets and live rotation
+
+Inject placeholders into the guest environment (`__MSB_SECRET_<ENV_VAR>__`) and substitute real credentials only on allowed HTTPS hosts.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">secretEnv()</span> / <span className="msb-hn">secret()</span>
+
+```typescript
+secretEnv(envVar: string, value: string, allowedHost: string): this
+secret(configure: (b: SecretBuilder) => SecretBuilder): this
+```
+
+On `NetworkBuilder`, you can also call `.secretEnvSimple(envVar, value, allowedHost)`, `.secretEnv(envVar, value, placeholder, allowedHost)`, `.secret(configure)`, and `.secretViolationAction("block" | "block-and-log" | "block-and-terminate")`.
+
+`SecretBuilder` supports `.env(varName)`, `.value(value)`, `.placeholder(placeholder)`, `.allow(host)`, `.allowAnyHostDangerous(bool)`, `.allowPlaceholderFor(host)` (alias `.allowPassthroughFor(host)`), `.requireTlsIdentity(bool)`, `.substituteInHeaders(bool)`, `.substituteInHeaderFields(fields)`, `.substituteInQuery(bool)`, `.substituteInBody(bool)`, and `.violationAction(action)`.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+
+```typescript
+rotateSecret(name: string, value: string): Promise<void>
+removeSecret(name: string): Promise<void>
+setSecretAllowedHosts(name: string, hosts: readonly string[]): Promise<void>
+```
+
+Update secret values, replace host allow-lists, or revoke secrets on a running sandbox without restarting the guest. Throws `UnsupportedError` when the sandbox has no active secrets engine.
+
+<Accordion title="Example">
+
+```typescript
+const sb = await Sandbox.builder("api-client")
+  .image("alpine")
+  .worker(false)
+  .network((n) =>
+    n
+      .backend(createNativeBridgeNet(bridge))
+      .secret((s) =>
+        s
+          .env("API_TOKEN")
+          .value(initialToken)
+          .allow("api.example.com")
+          .substituteInHeaders(true)
+          .violationAction("block-and-log"),
+      ),
+  )
+  .create();
+
+await sb.rotateSecret("API_TOKEN", rotatedToken);
+await sb.setSecretAllowedHosts("API_TOKEN", ["api.example.com", "eu.api.example.com"]);
+await sb.removeSecret("API_TOKEN");
+```
+
+</Accordion>

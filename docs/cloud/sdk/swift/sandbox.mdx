@@ -1,6 +1,8 @@
 ---
 title: "Sandbox"
-description: "Create and manage a sandbox with Swift on our cloud."
+sidebarTitle: "Sandbox"
+"og:title": "Swift Cloud sandbox SDK - Microsandbox"
+description: "Create and manage Cloud sandboxes with the Swift SDK."
 ---
 
 [Set up access to Cloud](/cloud/overview) and set `MSB_API_KEY` in the process that runs this code. `RemoteContext.fromEnv()` reads the key and the optional `MSB_API_URL`. Use `RemoteContext.fromProfile("work")` for a saved profile.
@@ -11,6 +13,8 @@ import Microsandbox
 let remote = try RemoteContext.fromEnv()
 let sb = try await remote.sandbox("workspace")
     .image("alpine")
+    .cpus(2)
+    .memory(512.mib)
     .create()
 ```
 
@@ -18,15 +22,19 @@ let sb = try await remote.sandbox("workspace")
 
 ```swift
 public init(apiKey: String, url: String? = nil, requestTimeoutMs: Int? = nil) throws
+public init(_ options: RemoteContextOptions) throws
 public static func fromEnv() throws -> RemoteContext
 public static func fromProfile(_ name: String) throws -> RemoteContext
 public func sandbox(_ name: String = "sandbox") -> SandboxBuilder
 ```
 
+Use `remote.sandbox("name")` to configure `image`, `cpus`, `memory`, `env`, `envs`, `label`, `labels`, `workdir`, `shell`, `user`, `ephemeral`, `maxDurationSeconds`, `idleTimeoutSeconds`, `volume`, `network`, `secret`, and `secretEnv`, then call `.create()` or `.connectOrCreate()`.
+
 Pass `engine: remote.engine` to static `Sandbox` helpers to target your remote context:
 
 ```swift
 public static func get(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox
+public static func getRunning(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox
 public static func list(engine: (any SandboxEngine)? = nil) async throws -> SandboxPage
 public static func start(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox
 public static func remove(_ name: String, engine: (any SandboxEngine)? = nil) async throws
@@ -44,6 +52,15 @@ public func config() async throws -> SandboxConfig
 
 Inspect live metadata, lifecycle state, and persisted configuration.
 
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+
+```swift
+public func ping() async throws -> SandboxPingResult
+public func touch() async throws -> SandboxTouchResult
+```
+
+Check sandbox responsiveness (`latencyMs`) or reset the idle timeout timer on a running sandbox.
+
 <Note>
 Bounded historical `logs()` and SDK `metrics()` are not supported on Cloud and return unsupported or local-only errors. Stream live output while the sandbox runs, or view metrics through the Cloud dashboard and REST API. See [Cloud monitoring](/cloud/monitoring).
 </Note>
@@ -57,3 +74,12 @@ public func destroy() async throws
 ```
 
 Gracefully stop, cleanly restart, or permanently destroy the sandbox.
+
+## Reference
+
+- [Cloud sandboxes overview](/cloud/sandboxes/overview)
+- [Swift execution SDK](/cloud/sdk/swift/execution)
+- [Swift volumes SDK](/cloud/sdk/swift/volumes)
+- [Swift networking SDK](/cloud/sdk/swift/networking)
+- [Swift secrets SDK](/cloud/sdk/swift/secrets)
+- [Swift SSH SDK](/cloud/sdk/swift/ssh)

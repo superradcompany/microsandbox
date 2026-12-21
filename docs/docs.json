@@ -626,7 +626,10 @@
                     "pages": [
                       "mobile/sdk/typescript/sandbox",
                       "mobile/sdk/typescript/execution",
-                      "mobile/sdk/typescript/filesystem"
+                      "mobile/sdk/typescript/filesystem",
+                      "mobile/sdk/typescript/networking",
+                      "mobile/sdk/typescript/snapshots",
+                      "mobile/sdk/typescript/volumes"
                     ]
                   },
                   {
@@ -934,8 +937,11 @@
                     "pages": [
                       "cloud/sdk/swift/sandbox",
                       "cloud/sdk/swift/execution",
+                      "cloud/sdk/swift/ssh",
                       "cloud/sdk/swift/filesystem",
-                      "cloud/sdk/swift/networking"
+                      "cloud/sdk/swift/volumes",
+                      "cloud/sdk/swift/networking",
+                      "cloud/sdk/swift/secrets"
                     ]
                   },
                   {
@@ -945,8 +951,11 @@
                     "pages": [
                       "cloud/sdk/kotlin/sandbox",
                       "cloud/sdk/kotlin/execution",
+                      "cloud/sdk/kotlin/ssh",
                       "cloud/sdk/kotlin/filesystem",
-                      "cloud/sdk/kotlin/networking"
+                      "cloud/sdk/kotlin/volumes",
+                      "cloud/sdk/kotlin/networking",
+                      "cloud/sdk/kotlin/secrets"
                     ]
                   },
                   {
@@ -955,7 +964,9 @@
                     "expanded": false,
                     "pages": [
                       "cloud/sdk/dart/sandbox",
-                      "cloud/sdk/dart/execution"
+                      "cloud/sdk/dart/execution",
+                      "cloud/sdk/dart/filesystem",
+                      "cloud/sdk/dart/networking"
                     ]
                   }
                 ],
@@ -1014,20 +1025,28 @@
                 "pages": [
                   "desktop/native/how-to/agents/claude-code",
                   "desktop/wasm/how-to/agents/claude-code",
+                  "cloud/how-to/agents/claude-code",
                   "desktop/native/how-to/agents/codex",
                   "desktop/wasm/how-to/agents/codex",
+                  "cloud/how-to/agents/codex",
                   "desktop/native/how-to/agents/opencode",
                   "desktop/wasm/how-to/agents/opencode",
+                  "cloud/how-to/agents/opencode",
                   "desktop/native/how-to/agents/openclaw",
                   "desktop/wasm/how-to/agents/openclaw",
+                  "cloud/how-to/agents/openclaw",
                   "desktop/native/how-to/agents/goose",
                   "desktop/wasm/how-to/agents/goose",
+                  "cloud/how-to/agents/goose",
                   "desktop/native/how-to/agents/gemini-cli",
                   "desktop/wasm/how-to/agents/gemini-cli",
+                  "cloud/how-to/agents/gemini-cli",
                   "desktop/native/how-to/agents/hermes-agent",
                   "desktop/wasm/how-to/agents/hermes-agent",
+                  "cloud/how-to/agents/hermes-agent",
                   "desktop/native/how-to/agents/pi",
-                  "desktop/wasm/how-to/agents/pi"
+                  "desktop/wasm/how-to/agents/pi",
+                  "cloud/how-to/agents/pi"
                 ]
               },
               {
@@ -1041,10 +1060,13 @@
                   "desktop/wasm/how-to/development/jetbrains-acp",
                   "desktop/native/how-to/development/code-server",
                   "desktop/wasm/how-to/development/code-server",
+                  "cloud/how-to/development/code-server",
                   "desktop/native/how-to/development/jupyterlab",
                   "desktop/wasm/how-to/development/jupyterlab",
+                  "cloud/how-to/development/jupyterlab",
                   "desktop/native/how-to/development/vnc-desktop",
-                  "desktop/wasm/how-to/development/vnc-desktop"
+                  "desktop/wasm/how-to/development/vnc-desktop",
+                  "cloud/how-to/development/vnc-desktop"
                 ]
               },
               {
@@ -1053,8 +1075,10 @@
                 "pages": [
                   "desktop/native/how-to/browser-automation/browser-use",
                   "desktop/wasm/how-to/browser-automation/browser-use",
+                  "cloud/how-to/browser-automation/browser-use",
                   "desktop/native/how-to/browser-automation/playwright",
-                  "desktop/wasm/how-to/browser-automation/playwright"
+                  "desktop/wasm/how-to/browser-automation/playwright",
+                  "cloud/how-to/browser-automation/playwright"
                 ]
               },
               {
@@ -1063,16 +1087,22 @@
                 "pages": [
                   "desktop/native/how-to/file-processing/ffmpeg",
                   "desktop/wasm/how-to/file-processing/ffmpeg",
+                  "cloud/how-to/file-processing/ffmpeg",
                   "desktop/native/how-to/file-processing/libreoffice-pdf",
                   "desktop/wasm/how-to/file-processing/libreoffice-pdf",
+                  "cloud/how-to/file-processing/libreoffice-pdf",
                   "desktop/native/how-to/plugins/terraform",
                   "desktop/wasm/how-to/plugins/terraform",
+                  "cloud/how-to/plugins/terraform",
                   "desktop/native/how-to/data/migration-rehearsal",
                   "desktop/wasm/how-to/data/migration-rehearsal",
+                  "cloud/how-to/data/migration-rehearsal",
                   "desktop/native/how-to/web-automation/scrapy",
                   "desktop/wasm/how-to/web-automation/scrapy",
+                  "cloud/how-to/web-automation/scrapy",
                   "desktop/native/how-to/automation/parallel-batch-jobs",
-                  "desktop/wasm/how-to/automation/parallel-batch-jobs"
+                  "desktop/wasm/how-to/automation/parallel-batch-jobs",
+                  "cloud/how-to/automation/parallel-batch-jobs"
                 ]
               },
               {
@@ -1082,6 +1112,7 @@
                   "desktop/native/how-to/docker/docker-in-sandbox",
                   "desktop/native/how-to/docker/local-images",
                   "desktop/native/how-to/guest/systemd-services",
+                  "cloud/how-to/guest/systemd-services",
                   "desktop/native/how-to/sandboxing/warm-workers",
                   "desktop/wasm/how-to/sandboxing/warm-workers"
                 ]
@@ -1100,10 +1131,13 @@
                 "pages": [
                   "desktop/native/how-to/data/postgresql",
                   "desktop/wasm/how-to/data/postgresql",
+                  "cloud/how-to/data/postgresql",
                   "desktop/native/how-to/data/redis",
                   "desktop/wasm/how-to/data/redis",
+                  "cloud/how-to/data/redis",
                   "desktop/native/how-to/data/juicefs-s3",
-                  "desktop/wasm/how-to/data/juicefs-s3"
+                  "desktop/wasm/how-to/data/juicefs-s3",
+                  "cloud/how-to/data/juicefs-s3"
                 ]
               },
               {
@@ -1112,14 +1146,29 @@
                 "pages": [
                   "desktop/native/how-to/ci-cd/github-actions-runner",
                   "desktop/wasm/how-to/ci-cd/github-actions-runner",
+                  "cloud/how-to/ci-cd/github-actions-runner",
                   "desktop/native/how-to/ci-cd/pr-checks",
                   "desktop/wasm/how-to/ci-cd/pr-checks",
+                  "cloud/how-to/ci-cd/pr-checks",
                   "desktop/native/how-to/ci-cd/compose-tests",
                   "desktop/wasm/how-to/ci-cd/compose-tests",
                   "desktop/native/how-to/ci-cd/preview-deploys",
                   "desktop/wasm/how-to/ci-cd/preview-deploys",
+                  "cloud/how-to/ci-cd/preview-deploys",
                   "desktop/native/how-to/automation/dependency-audits",
-                  "desktop/wasm/how-to/automation/dependency-audits"
+                  "desktop/wasm/how-to/automation/dependency-audits",
+                  "cloud/how-to/automation/dependency-audits"
+                ]
+              },
+              {
+                "group": "Embedded apps",
+                "expanded": false,
+                "pages": [
+                  "web/how-to/embedded/interactive-terminal",
+                  "web/how-to/embedded/code-runner",
+                  "mobile/how-to/embedded/code-runner",
+                  "web/how-to/embedded/wisp-api-client",
+                  "mobile/how-to/embedded/ai-agent-workspace"
                 ]
               },
               {
@@ -1282,6 +1331,7 @@
       },
       {
         "tab": "Playground",
+        "icon": "terminal",
         "groups": [
           {
             "group": "Playground",

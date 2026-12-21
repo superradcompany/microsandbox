@@ -1,7 +1,11 @@
 ---
 title: "Filesystem"
-description: "Read and write guest files with Kotlin on our cloud."
+sidebarTitle: "Filesystem"
+"og:title": "Kotlin Cloud filesystem SDK - Microsandbox"
+description: "Read, write, inspect, and transfer guest files on Cloud sandboxes with the Kotlin SDK."
 ---
+
+Call `sb.fs()` on a running Cloud sandbox to read, write, list, and transfer files directly from Kotlin coroutines.
 
 ## SandboxFsOps (`sb.fs()`)
 
@@ -58,3 +62,9 @@ fs.copyToHost("/tmp/output.bin", File(filesDir, "output.bin"))
 ```
 
 </Accordion>
+
+## Reference
+
+- [Filesystem guide](/cloud/sandboxes/filesystem)
+- [Kotlin sandbox SDK](/cloud/sdk/kotlin/sandbox)
+- [Kotlin volumes SDK](/cloud/sdk/kotlin/volumes)

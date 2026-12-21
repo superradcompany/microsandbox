@@ -1,21 +1,147 @@
 ---
 title: "Execution"
-description: "Run Linux commands through the Dart client."
+"og:title": "Dart SDK Execution reference (Wasm VM)"
+description: "Run Linux commands, shell scripts, and native SSH sessions with the Dart SDK in a local Wasm VM."
+keywords: ["Dart SDK", "Dart execution", "microsandbox execution", "Wasm VM"]
 ---
 
-Use `context.client` from the [sandbox example](/desktop/wasm/sdk/dart/sandbox) while the sandbox is running.
+Use `context.client` from [Sandbox](/desktop/wasm/sdk/dart/sandbox) while the Wasm sandbox is running. Non-zero exit codes are returned in [`ExecOutput`](#execoutput) rather than thrown as exceptions. See [Commands](/desktop/wasm/sandboxes/commands) for general command execution behavior.
 
-## Run a command
-
-Pass arguments separately to `exec`. Use `shell` when the script needs shell features like pipes.
+<Note>
+`client.exec(...)`, `client.shell(...)`, and `client.sshExec(...)` work identically against sandboxes created with `.runtime('wasm')`.
+</Note>
 
 ```dart
-final client = context.client;
-final result = client.exec('workspace', 'cat', ['/etc/alpine-release']);
-print(result.stdout());
+import 'package:microsandbox/microsandbox.dart';
+
+final context = LocalContext();
+try {
+  final client = context.client;
+  final result = client.exec('workspace', 'cat', ['/etc/alpine-release']);
+  print('exit=${result.code} out=${result.stdout().trim()}');
+} finally {
+  context.close();
+}
 ```
 
-## SSH
+## Buffered execution
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">exec()</span>
+
+```dart
+ExecOutput exec(
+  String name,
+  String cmd, [
+  List<String> args = const [],
+  Map<String, dynamic>? options,
+])
+```
+
+<Accordion title="Example">
+
+```dart
+final out = context.client.exec(
+  'workspace',
+  'sh',
+  ['-c', 'pwd && echo "\$MSG" && cat'],
+  {
+    'cwd': '/tmp',
+    'env': {'MSG': 'hello from dart wasm'},
+    'timeoutMs': 10000,
+    'stdinText': 'piped input\n',
+  },
+);
+
+if (out.success) {
+  print(out.stdout());
+} else {
+  print('failed (${out.code}): ${out.stderr()}');
+}
+```
+
+</Accordion>
+
+Run `cmd` inside the named Wasm sandbox, wait for it to finish, and return collected stdout, stderr, and exit code in [`ExecOutput`](#execoutput). Positional `args` are prepended ahead of any `'args'` list passed in `options`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Target sandbox name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Program or path to execute (for example, <code>'python3'</code> or <code>'/bin/ls'</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>args</code><span className="msb-type">List&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Positional command arguments. Defaults to <code>const []</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>options</code><span className="msb-type">Map&lt;String, dynamic&gt;?</span></div>
+    <div className="msb-param-desc">Optional per-execution overrides map (or the output of <code>ExecOptionsBuilder.toJson()</code>).</div>
+  </div>
+</div>
+
+<p className="msb-label">Supported options keys</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>args</code><span className="msb-type">List&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Additional arguments appended after positional <code>args</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cwd</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Working directory override for this command.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>user</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Guest user override for this command.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env</code><span className="msb-type">Map&lt;String, String&gt;</span></div>
+    <div className="msb-param-desc">Per-command environment variables.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>timeoutMs</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Execution timeout in milliseconds. Throws <code>MicrosandboxErrorCode.execTimeout</code> on expiry.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>stdinText</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">UTF-8 string written to the command's stdin.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>stdinBase64</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Base64-encoded raw bytes written to stdin (takes precedence over <code>stdinText</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>stdinMode</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Set to <code>'null'</code> to connect stdin to <code>/dev/null</code>.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">shell()</span>
+
+```dart
+ExecOutput shell(String name, String script)
+```
+
+<Accordion title="Example">
+
+```dart
+final out = context.client.shell(
+  'workspace',
+  'ls -la /etc | head -n 5 && echo done',
+);
+print(out.stdout());
+```
+
+</Accordion>
+
+Execute `script` through the sandbox's configured shell (defaults to `/bin/sh`). Use `shell` when you need shell features such as pipes, redirection, globs, or `&&` chaining.
+
+## Native SSH
 
 #### <span className="msb-recv">client.</span><span className="msb-hn">sshExec()</span>
 
@@ -23,9 +149,134 @@ print(result.stdout());
 ExecOutput sshExec(String name, String command, {int? inactivityTimeoutSecs})
 ```
 
-Run a command over the sandbox’s SSH session. Set `inactivityTimeoutSecs` to change the idle timeout.
+<Accordion title="Example">
 
 ```dart
-final output = context.client.sshExec('workspace', 'uname -a');
-print(output.stdout());
+// Default 10-minute idle timeout
+final out = context.client.sshExec('workspace', 'uname -a');
+print(out.stdout());
+
+// Custom idle timeout (30 minutes)
+final longOut = context.client.sshExec(
+  'workspace',
+  'python3 long_job.py',
+  inactivityTimeoutSecs: 1800,
+);
+print(longOut.code);
+
+// Disable inactivity timeout
+final unbounded = context.client.sshExec(
+  'workspace',
+  'tail -n 20 /var/log/messages',
+  inactivityTimeoutSecs: 0,
+);
 ```
+
+</Accordion>
+
+Run a command over an in-process native SSH session without opening a host TCP listener or requiring a host `ssh` binary.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Target sandbox name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>command</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Shell command string to execute over SSH.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>inactivityTimeoutSecs</code><span className="msb-type">int?</span></div>
+    <div className="msb-param-desc">Optional idle timeout in seconds. Omit to use the default 10-minute timeout; pass <code>0</code> to disable the inactivity timeout.</div>
+  </div>
+</div>
+
+## ExecOutput
+
+Returned by `client.exec(...)`, `client.shell(...)`, and `client.sshExec(...)`.
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>code</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Process exit code (<code>0</code> indicates success).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>success</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Convenience getter equal to <code>code == 0</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>stdoutBytes</code><span className="msb-type">Uint8List</span></div>
+    <div className="msb-param-desc">Raw standard output bytes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>stderrBytes</code><span className="msb-type">Uint8List</span></div>
+    <div className="msb-param-desc">Raw standard error bytes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>stdout()</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Decode <code>stdoutBytes</code> as UTF-8.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>stderr()</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Decode <code>stderrBytes</code> as UTF-8.</div>
+  </div>
+</div>
+
+## ExecOptionsBuilder
+
+Build a reusable options map for `client.exec(...)` with fluent setters:
+
+```dart
+final opts = ExecOptionsBuilder()
+    .args(['-c', 'echo \$GREETING'])
+    .cwd('/app')
+    .user('root')
+    .env('GREETING', 'hi')
+    .timeoutMilliseconds(5000)
+    .toJson();
+
+final out = context.client.exec('workspace', 'sh', const [], opts);
+print(out.stdout().trim());
+```
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>arg(String value)</code> / <code>args(List&lt;String&gt; values)</code><span className="msb-type">ExecOptionsBuilder</span></div>
+    <div className="msb-param-desc">Append one or more command arguments.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cwd(String path)</code><span className="msb-type">ExecOptionsBuilder</span></div>
+    <div className="msb-param-desc">Set working directory.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>user(String value)</code><span className="msb-type">ExecOptionsBuilder</span></div>
+    <div className="msb-param-desc">Set guest user.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env(String key, String value)</code><span className="msb-type">ExecOptionsBuilder</span></div>
+    <div className="msb-param-desc">Set an environment variable.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>timeoutMilliseconds(int ms)</code><span className="msb-type">ExecOptionsBuilder</span></div>
+    <div className="msb-param-desc">Set command timeout in milliseconds.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>tty([bool enabled = true])</code> / <code>ttySize(int rows, int cols)</code><span className="msb-type">ExecOptionsBuilder</span></div>
+    <div className="msb-param-desc">PTY options used by streaming sessions on <code>WebViewBridgeEngine</code>; ignored by buffered <code>LocalContext</code> calls.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>toJson()</code><span className="msb-type">Map&lt;String, dynamic&gt;</span></div>
+    <div className="msb-param-desc">Serialize configured options into a map suitable for <code>client.exec(...)</code>.</div>
+  </div>
+</div>
+
+## Errors
+
+Execution failures (other than ordinary non-zero exit codes) throw [`MicrosandboxException`](/desktop/wasm/sdk/errors):
+
+- `MicrosandboxErrorCode.execFailed`: command failed to spawn inside the guest.
+- `MicrosandboxErrorCode.execTimeout`: command exceeded `timeoutMs`.
+- `MicrosandboxErrorCode.sandboxNotFound` / `MicrosandboxErrorCode.sandboxNotRunning`: target sandbox does not exist or is not running.
+- `MicrosandboxErrorCode.invalidConfig` / `MicrosandboxErrorCode.runtime`: malformed options or runtime communication error.

@@ -96,4 +96,16 @@
   <symbol id="preview-deploys" viewBox="0 0 24 24">
     <g stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M2 8h20m-13 9 6-6m-5 0h5v5"/></g>
   </symbol>
+  <symbol id="embedded-terminal" viewBox="0 0 24 24">
+    <g stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m7 9 3 3-3 3m5 0h5"/></g>
+  </symbol>
+  <symbol id="code-runner" viewBox="0 0 24 24">
+    <g stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 4l-4 16"/></g>
+  </symbol>
+  <symbol id="wisp-relay" viewBox="0 0 24 24">
+    <g stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></g>
+  </symbol>
+  <symbol id="mobile-agent" viewBox="0 0 24 24">
+    <g stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10 18h4m-4-9 2 2-2 2m3 0h2"/></g>
+  </symbol>
 </svg>

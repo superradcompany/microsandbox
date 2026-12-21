@@ -1,0 +1,154 @@
+---
+title: Redis
+"og:title": Run Redis on Cloud - Microsandbox
+description: Run an authenticated Redis service with persistent data
+icon: "database"
+---
+
+This guide starts Redis 7 on Cloud with password authentication, append-only persistence on a sized root disk, and private access via `msb exec --remote` or a [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh) tunnel.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on each CLI command). Persistent named sandboxes and volumes require a [paid plan](/cloud/pricing).
+
+## Run Redis
+
+<Steps>
+<Step title="Start Redis">
+
+Set a strong temporary password in your local shell:
+
+<CodeGroup>
+```sh macOS & Linux
+export REDIS_PASSWORD="$(openssl rand -hex 24)"
+```
+
+```powershell Windows
+$bytes = New-Object byte[] 24
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:REDIS_PASSWORD = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+```
+</CodeGroup>
+
+Create the sandbox and start Redis bound to guest loopback (`127.0.0.1`):
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name redis-demo \
+  --cpus 1 --memory 512M --root-disk 2G \
+  redis:7-alpine
+
+msb exec --remote --no-tty -e REDIS_PASSWORD="$REDIS_PASSWORD" redis-demo -- \
+  sh -c 'setsid redis-server --bind 127.0.0.1 --protected-mode yes --appendonly yes --requirepass "$REDIS_PASSWORD" >/tmp/redis.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name redis-demo `
+  --cpus 1 --memory 512M --root-disk 2G `
+  redis:7-alpine
+
+msb exec --remote --no-tty -e "REDIS_PASSWORD=$env:REDIS_PASSWORD" redis-demo -- `
+  sh -c 'setsid redis-server --bind 127.0.0.1 --protected-mode yes --appendonly yes --requirepass "$REDIS_PASSWORD" >/tmp/redis.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+`setsid` starts `redis-server` in its own session with output written to `/tmp/redis.log`, so Redis keeps running after `msb exec --remote` exits. Wait until Redis is listening:
+
+```sh
+msb exec --remote redis-demo -- \
+  sh -c 'until redis-cli -h 127.0.0.1 ping >/dev/null 2>&1; do sleep 1; done'
+```
+
+To persist the append-only database beyond the sandbox lifecycle, pre-create a [Cloud named volume](/cloud/sandboxes/volumes) (`msb volume create --remote redis-data`) and mount it at `/data` with `-v redis-data:/data`.
+
+</Step>
+
+<Step title="Verify reads and writes">
+
+Write a test value:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote redis-demo -- \
+  redis-cli --raw -a "$REDIS_PASSWORD" --no-auth-warning SET example ready
+```
+
+```powershell Windows
+msb exec --remote redis-demo -- `
+  redis-cli --raw -a $env:REDIS_PASSWORD --no-auth-warning SET example ready
+```
+</CodeGroup>
+
+Read it back:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote redis-demo -- \
+  redis-cli --raw -a "$REDIS_PASSWORD" --no-auth-warning GET example
+```
+
+```powershell Windows
+msb exec --remote redis-demo -- `
+  redis-cli --raw -a $env:REDIS_PASSWORD --no-auth-warning GET example
+```
+</CodeGroup>
+
+Check that the server responds:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote redis-demo -- \
+  redis-cli --raw -a "$REDIS_PASSWORD" --no-auth-warning PING
+```
+
+```powershell Windows
+msb exec --remote redis-demo -- `
+  redis-cli --raw -a $env:REDIS_PASSWORD --no-auth-warning PING
+```
+</CodeGroup>
+
+The three commands should return `OK`, `ready`, and `PONG`.
+
+Cloud Services forward HTTP, WebSocket, and SSE traffic, not raw Redis TCP. To connect from a local `redis-cli` or application on your machine, authorize your SSH public key for `redis-demo` in the dashboard (see [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)) and forward port `6379` over SSH. Replace `<slug>` with the sandbox slug shown in the dashboard:
+
+```sh
+ssh -N -L 6379:127.0.0.1:6379 <slug>@msb.run
+```
+
+While the tunnel stays open, local clients can connect to `127.0.0.1:6379` using `$REDIS_PASSWORD`.
+
+<Warning>
+  `--requirepass` places the demo password in the guest process arguments. For production workloads, keep Redis bound to `127.0.0.1`, copy a restricted Redis ACL file into the sandbox with `msb copy --remote`, and use [Cloud secrets](/cloud/sandboxes/secrets) for outbound API credentials.
+</Warning>
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox and its append-only database:
+
+```sh
+msb stop --remote redis-demo
+msb rm --remote redis-demo
+```
+
+Clear the password from your local shell:
+
+<CodeGroup>
+```sh macOS & Linux
+unset REDIS_PASSWORD
+```
+
+```powershell Windows
+Remove-Item Env:REDIS_PASSWORD
+```
+</CodeGroup>
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)
+- [Cloud volumes](/cloud/sandboxes/volumes)
+- [Cloud limitations](/cloud/limitations)

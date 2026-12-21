@@ -1,0 +1,119 @@
+---
+title: Give a mobile AI agent a local Linux workspace
+sidebarTitle: On-device AI agent workspace
+"og:title": Give a mobile AI agent a local Linux sandbox workspace - Microsandbox
+description: Mount an app-managed workspace directory, scope outbound API access, and run tool commands inside an on-device mobile sandbox.
+icon: "robot"
+---
+
+Give an on-device or mobile AI assistant a real Linux shell and filesystem for code execution, file transforms, and tool calls without uploading user documents to a remote execution server.
+
+## Prerequisites
+
+- Complete [iOS setup](/mobile/ios) or [Android setup](/mobile/android) so your app bundles the WebView runtime and bridges native networking.
+
+## Create a workspace with scoped secrets and tool execution
+
+Mount an app-managed directory at `/workspace` (keeping the rest of the phone's storage inaccessible), inject an API key scoped to one provider hostname, and run tool commands from your agent loop:
+
+<CodeGroup>
+```swift Swift
+import Microsandbox
+
+let engine = WKWebViewEngine(configuration: .bundled(in: .main))
+let sandbox = try await Sandbox.builder("agent-workspace")
+    .engine(engine)
+    .image("alpine")
+    .memory(512.mib)
+    .volume("/workspace") { $0.named("agent-files") }
+    .network { net in
+        net.policy(
+            NetworkPolicy.builder()
+                .defaultDeny()
+                .egress { $0.tcp().port(443).allowDomain("api.openai.com") }
+        )
+        net.secretEnv("OPENAI_API_KEY", value: apiKey, allowedHost: "api.openai.com")
+    }
+    .workdir("/workspace")
+    .create()
+
+// Execute a tool call requested by the model
+let result = try await sandbox.execWith("sh") {
+    $0.args(["-c", "ls -la /workspace && wc -l /workspace/*.txt 2>/dev/null || true"])
+        .cwd("/workspace")
+        .timeout(15)
+}
+print(try result.stdout())
+```
+
+```kotlin Kotlin
+import dev.microsandbox.AndroidWebViewEngine
+import dev.microsandbox.MiB
+import dev.microsandbox.NetworkPolicy
+import dev.microsandbox.Sandbox
+import kotlin.time.Duration.Companion.seconds
+
+val engine = AndroidWebViewEngine(context)
+val sandbox = Sandbox.builder("agent-workspace", engine)
+    .image("alpine")
+    .memory(512.MiB)
+    .volume("/workspace") { named("agent-files") }
+    .network {
+        policy(
+            NetworkPolicy.builder()
+                .defaultDeny()
+                .egress {
+                    tcp()
+                    port(443)
+                    allowDomain("api.openai.com")
+                },
+        )
+        secretEnv("OPENAI_API_KEY", apiKey, "api.openai.com")
+    }
+    .workdir("/workspace")
+    .create()
+
+// Execute a tool call requested by the model
+val result = sandbox.execWith("sh") {
+    args("-c", "ls -la /workspace && wc -l /workspace/*.txt 2>/dev/null || true")
+    cwd("/workspace")
+    timeout(15.seconds)
+}
+println(result.stdout())
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final sandbox = await Sandbox.builder('agent-workspace')
+    .engine(engine)
+    .image('alpine')
+    .memory(512.mib)
+    .volume('/workspace', (m) => m.named('agent-files'))
+    .network((n) => n
+        .policy(
+          NetworkPolicy.builder()
+              .defaultDeny()
+              .egress((r) => r.tcp().port(443).allowDomain('api.openai.com')),
+        )
+        .secretEnv('OPENAI_API_KEY', apiKey, 'api.openai.com'))
+    .workdir('/workspace')
+    .create();
+
+final result = await sandbox.execWith('sh', (b) {
+  b.args(['-c', 'ls -la /workspace && wc -l /workspace/*.txt 2>/dev/null || true'])
+      .cwd('/workspace')
+      .timeoutMs(15000);
+});
+print(result.stdout());
+```
+</CodeGroup>
+
+Keep the sandbox running across turns in the conversation, and call `sandbox.suspend()` (or rely on Android's `autoSuspendOnBackground`) when the user switches away so the next tool call resumes quickly.
+
+## Reference
+
+- [Mobile networking](/mobile/networking)
+- [Mobile secrets](/mobile/secrets)
+- [Mobile volumes](/mobile/volumes)
+- [WebView bridge](/mobile/bridge)

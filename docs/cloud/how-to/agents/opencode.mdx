@@ -1,0 +1,184 @@
+---
+title: OpenCode
+sidebarTitle: OpenCode
+"og:title": Run OpenCode on Cloud - Microsandbox
+description: Run the OpenCode terminal agent inside a Microsandbox Cloud sandbox
+icon: "/images/recipes/agents/opencode.svg"
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on CLI commands). Persistent named sandboxes and [Cloud volumes](/cloud/sandboxes/volumes) require a [paid plan](/cloud/pricing).
+
+This guide installs OpenCode in a Cloud sandbox and opens its terminal UI in a project copied to `/workspace`. OpenCode edits the copied source checkout inside the sandbox while its tools and dependencies stay isolated from your host.
+
+## Run OpenCode
+
+<Steps>
+<Step title="Create the sandbox and upload your project">
+
+Create a persistent Cloud sandbox, then copy your local project directory into `/workspace` (local workstation directories cannot be mounted directly into Cloud microVMs). Replace `./my-project` with the project directory you want OpenCode to work on:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name opencode-demo \
+  --cpus 2 --memory 2G --root-disk 4G \
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project opencode-demo:/workspace
+```
+
+```powershell Windows
+msb create --remote --name opencode-demo `
+  --cpus 2 --memory 2G --root-disk 4G `
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project opencode-demo:/workspace
+```
+</CodeGroup>
+
+<Warning>
+  `msb copy` uploads every file in the directory recursively without applying `.gitignore` rules, including `.env` files, local credentials, and `.git`. Upload from a clean checkout or transfer committed files only with `git archive HEAD | msb exec --remote --stream <sandbox> -- tar -x -C /workspace`. If `/workspace` already exists (for example as a mounted volume), `msb copy ./my-project <sandbox>:/workspace` places files under `/workspace/my-project`.
+</Warning>
+
+<Tip>
+  Instead of uploading a local folder, you can clone a repository directly inside the sandbox, or run `msb exec --remote opencode-demo -- mkdir -p /workspace` to try the TUI without a project. You can also inject provider API keys without exposing them to the guest using `--secret 'ENV_VAR@host'`; see [Secrets](/cloud/sandboxes/secrets).
+</Tip>
+
+</Step>
+
+<Step title="Install and start OpenCode">
+
+Start an interactive TTY session to install the pinned package and launch OpenCode:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -t -w /workspace opencode-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g opencode-ai@1.18.4 &&
+  exec opencode
+'
+```
+
+```powershell Windows
+msb exec --remote -t -w /workspace opencode-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g opencode-ai@1.18.4 &&
+  exec opencode
+'
+```
+</CodeGroup>
+
+The first run downloads the package and may take a couple of minutes. OpenCode renders its prompt and offers `/connect` for provider setup. Its XDG configuration, provider connections, and session data live on the sandbox's 4 GiB root disk and remain available when the sandbox stops and starts.
+
+</Step>
+
+<Step title="Start another session">
+
+After leaving OpenCode, return to the same sandbox and workspace with:
+
+```sh
+msb exec --remote -t -w /workspace opencode-demo -- opencode
+```
+
+</Step>
+
+<Step title="Verify the installation">
+
+Exit the TUI, then run:
+
+```sh
+msb exec --remote opencode-demo -- opencode --version
+```
+
+The pinned example prints `1.18.4`.
+
+</Step>
+
+<Step title="Review and export changes">
+
+Review the diff inside the sandbox:
+
+```sh
+msb exec --remote opencode-demo -- sh -lc 'cd /workspace && git status --short && git diff --stat && git diff'
+```
+
+Export a patch from the sandbox:
+
+```sh
+msb exec --remote opencode-demo -- sh -lc 'cd /workspace && git add -N . && git diff --binary > /tmp/opencode.patch'
+```
+
+Copy the patch back to your host:
+
+```sh
+msb copy --remote opencode-demo:/tmp/opencode.patch ./opencode.patch
+```
+
+Check that it applies cleanly before applying it:
+
+```sh
+git apply --check ./opencode.patch
+```
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox when finished:
+
+```sh
+msb stop --remote opencode-demo
+msb rm --remote opencode-demo
+```
+
+Removing the sandbox also removes its provider connections, sessions, and OpenCode configuration. Never copy an agent's entire home directory back to your host.
+
+</Step>
+</Steps>
+
+## Persist OpenCode state across sandboxes
+
+To reuse OpenCode's configuration, provider connections, and session history across fresh Cloud sandboxes, pre-create [named volumes](/cloud/sandboxes/volumes) before mounting them (Cloud rejects inline volume creation):
+
+```sh
+msb volume create --remote opencode-config
+msb volume create --remote opencode-data
+msb volume create --remote opencode-state
+```
+
+Attach those volumes when creating a sandbox for any project:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name opencode-project \
+  --cpus 2 --memory 2G --root-disk 4G \
+  -v opencode-config:/root/.config/opencode \
+  -v opencode-data:/root/.local/share/opencode \
+  -v opencode-state:/root/.local/state/opencode \
+  node:24-bookworm-slim
+```
+
+```powershell Windows
+msb create --remote --name opencode-project `
+  --cpus 2 --memory 2G --root-disk 4G `
+  -v opencode-config:/root/.config/opencode `
+  -v opencode-data:/root/.local/share/opencode `
+  -v opencode-state:/root/.local/state/opencode `
+  node:24-bookworm-slim
+```
+</CodeGroup>
+
+Upload a project with `msb copy --remote ./my-project opencode-project:/workspace` (or clone a repository inside the sandbox), then run OpenCode with `msb exec --remote -t -w /workspace opencode-project -- ...`. When you later stop and remove `opencode-project`, the three named volumes remain until you remove them explicitly:
+
+```sh
+msb volume rm --remote opencode-config opencode-data opencode-state
+```
+
+See [Volume commands](/cloud/cli/volume-commands) for inspecting and managing Cloud volumes.
+
+## Reference
+
+- [OpenCode installation](https://opencode.ai/docs/)
+- [Cloud volumes](/cloud/sandboxes/volumes)
+- [Cloud filesystem and copy](/cloud/sandboxes/filesystem)

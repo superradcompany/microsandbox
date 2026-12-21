@@ -1,33 +1,36 @@
 ---
 title: Microsandbox for teams
 sidebarTitle: Overview
-description: Plan how your team will distribute the runtime, manage access, and verify updates.
+"og:title": Enterprise deployment overview - Microsandbox
+description: Plan runtime distribution, access controls, network policy, and rollout verification across your organization.
+icon: "building"
 ---
 
-## Choose your deployment
+Roll out Microsandbox consistently across employee workstations, Cloud organizations, mobile and browser apps, and self-hosted infrastructure. Most teams combine more than one model: for example, managed local installs on developer laptops alongside isolated CI or production workloads on Microsandbox Cloud.
 
-Start with the part of the deployment you manage. A team can use more than one of these guides. For example, you might install the CLI on company laptops and run production workloads on Microsandbox Cloud.
+## Choose your deployment track
 
-| What you manage | Where to start |
-| --- | --- |
-| Employee computers | [Prepare a test device](/enterprise/prepare-environment) with an approved runtime and images. |
-| A Cloud organization | [Set up team access](/enterprise/cloud) and check the audit log. |
-| An iOS, Android, or web app | [Plan an app release](/enterprise/apps) that includes the kernel, guest agent, and filesystem. |
-| Your own servers | [Plan a deployment](/enterprise/infrastructure) around your workloads and host requirements. |
+| What you manage | Control plane | Where to start |
+| --- | --- | --- |
+| **Employee desktops** | Managed policy file and MDM distribution | [Prepare your environment](/enterprise/prepare-environment) |
+| **Cloud organizations** | Roles, scoped API keys, and audit logs | [Cloud access](/enterprise/cloud) |
+| **Mobile and web apps** | Bundled Wasm assets, browser isolation headers, and bridge policy | [Mobile and web apps](/enterprise/apps) |
+| **Self-hosted servers** | Host hypervisor or Wasm worker capacity planning | [Your infrastructure](/enterprise/infrastructure) |
 
 ## Roll out to employee devices
 
-Test on one representative device before pushing a configuration to the whole team. The managed desktop guides cover the native runtime and clients that read `managed.json`. Cloud roles and app permissions have their own controls.
+Test every policy change on one representative machine before pushing to a broader group. The managed desktop guides cover the native runtime and clients that enforce a managed policy file:
 
-1. [Prepare your environment](/enterprise/prepare-environment). Verify that approved packages, images, and the runtime work on the device.
-2. [Connect to company services](/enterprise/corporate-networking). Test DNS, proxies, and certificate trust from inside a sandbox.
-3. [Apply managed settings](/enterprise/managed-configuration). Choose which settings employees can change.
-4. [Deploy and verify](/enterprise/deploy-and-verify). Start with a pilot group and test rollback.
+1. **[Prepare your environment](/enterprise/prepare-environment):** Verify approved CLI, SDK, runtime, and image versions on a test machine, including offline packaging when devices cannot download assets directly.
+2. **[Connect to company services](/enterprise/corporate-networking):** Configure corporate DNS, outbound HTTP proxies, private registry endpoints, and custom CA certificates inside sandboxes.
+3. **[Apply managed settings](/enterprise/managed-configuration):** Lock security baselines, approved registries, and backend selection while deciding which fields developers may override.
+4. **[Deploy and verify](/enterprise/deploy-and-verify):** Roll out to a pilot cohort, run automated health and policy checks, and validate rollback before full distribution.
 
-### Deployment responsibilities
+## Shared responsibility boundaries
 
-Your team manages device permissions, software distribution, credentials, and updates. Supported clients enforce the settings in the protected policy file. A local administrator can remove that file or replace the runtime.
+- **Your team manages** device permissions, software distribution, secret storage, approved base images, and upgrade cadence.
+- **Microsandbox clients enforce** protected managed settings, sandbox isolation, and network allowlists at launch time. Local administrators on an employee device can still modify OS-protected policy files or replace unsigned binaries, so rely on MDM, code signing, and privilege separation for tamper resistance.
 
-## Discuss your deployment
+## Plan a multi-environment rollout
 
-[Contact our team](/enterprise/contact) if you need help planning a deployment across multiple environments.
+[Contact our team](/enterprise/contact) if you need architecture review, custom Cloud limits, dedicated regions, or rollout assistance across mixed environments.

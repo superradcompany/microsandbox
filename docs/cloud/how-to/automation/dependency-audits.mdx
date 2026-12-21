@@ -1,0 +1,90 @@
+---
+title: Schedule dependency audits
+sidebarTitle: Dependency audits
+"og:title": Schedule dependency audits on Cloud - Microsandbox
+description: Run npm audit in a short-lived Cloud sandbox and copy out the report
+icon: "clock-rotate-left"
+---
+
+Keep the scheduler on your host or CI system and make each audit a fresh Cloud microVM. The sandbox receives only the package manifests, can reach only the npm registry, and stops after two minutes.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` to each CLI command). Persistent named sandboxes require a [paid plan](/cloud/pricing).
+
+## Run an audit
+
+<Steps>
+<Step title="Run the audit">
+
+Run this beside `package.json` and `package-lock.json`. Create a bounded Cloud sandbox, copy only the two manifest files into `/workspace`, and run `npm audit`:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name dependency-audit \
+  --memory 512M --max-duration 2m \
+  --net-default deny --net-rule 'allow@registry.npmjs.org:tcp:443' \
+  --workdir /workspace --user node --security restricted \
+  node:24.18.1-alpine3.23
+msb exec --remote --user root dependency-audit -- install -d -o node -g node /workspace
+msb copy --remote ./package.json dependency-audit:/workspace/package.json
+msb copy --remote ./package-lock.json dependency-audit:/workspace/package-lock.json
+msb exec --remote --workdir /workspace --user node --rlimit fsize=8388608 \
+  dependency-audit -- sh -lc 'npm audit --json > /var/tmp/npm-audit.json'
+```
+
+```powershell Windows
+msb create --remote --name dependency-audit `
+  --memory 512M --max-duration 2m `
+  --net-default deny --net-rule 'allow@registry.npmjs.org:tcp:443' `
+  --workdir /workspace --user node --security restricted `
+  node:24.18.1-alpine3.23
+msb exec --remote --user root dependency-audit -- install -d -o node -g node /workspace
+msb copy --remote ./package.json dependency-audit:/workspace/package.json
+msb copy --remote ./package-lock.json dependency-audit:/workspace/package-lock.json
+msb exec --remote --workdir /workspace --user node --rlimit fsize=8388608 `
+  dependency-audit -- sh -lc 'npm audit --json > /var/tmp/npm-audit.json'
+```
+</CodeGroup>
+
+`npm audit` exits nonzero when it finds vulnerabilities. That is expected; the running sandbox still contains `/var/tmp/npm-audit.json`.
+
+</Step>
+
+<Step title="Copy out the report">
+
+<CodeGroup>
+```sh macOS & Linux
+mkdir -p .artifacts
+msb copy --remote dependency-audit:/var/tmp/npm-audit.json .artifacts/npm-audit.json
+```
+
+```powershell Windows
+New-Item -ItemType Directory -Force .artifacts | Out-Null
+msb copy --remote dependency-audit:/var/tmp/npm-audit.json .artifacts/npm-audit.json
+```
+</CodeGroup>
+
+Inspect the vulnerability summary:
+
+```sh
+jq '.metadata.vulnerabilities' .artifacts/npm-audit.json
+```
+
+The `fsize` limit bounds the guest report to 8 MiB. Treat the report as sensitive for private projects because it contains package names and versions.
+
+</Step>
+
+<Step title="Schedule and clean up">
+
+Put the steps in a checked-in script, run it once manually, then call it from cron, a systemd timer, or your CI scheduler. The scheduler belongs outside the sandbox; the audit is the disposable part.
+
+Remove the Cloud sandbox when finished:
+
+```sh
+msb stop --remote dependency-audit
+msb rm --remote dependency-audit
+```
+
+Use a unique sandbox name (such as `dependency-audit-$(date +%s)`) when scheduled audit jobs may overlap.
+
+</Step>
+</Steps>

@@ -1,30 +1,228 @@
 ---
 title: WebView quickstart
 sidebarTitle: Quickstart
-"og:title": Custom mobile WebView quickstart - Microsandbox
-description: Embed Linux in a custom iOS or Android WebView and persist sessions.
+"og:title": Mobile WebView quickstart - Microsandbox
+description: Bundle the mobile Wasm runtime and run Linux sandboxes from TypeScript, Swift, Kotlin, or Dart.
 icon: "rocket"
 ---
 
-The app runs Linux on the device using a Wasm kernel inside a WebView. The [mobile example](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd/examples/mobile-wasm) uses a shared web page. The iOS and Android hosts supply the files and native features the page needs.
+Microsandbox runs Linux on iOS and Android devices using a WebAssembly kernel (`unkernel.wasm`) and `agentd` inside a WebView. The native host supplies isolated asset serving, outbound networking, contained 9P file shares, and disk-backed snapshot storage over the `msb.v1` bridge.
 
-Using Swift, Kotlin or Flutter directly? Start with [SDK setup](/mobile/sdk-setup). The steps below are for apps that host their own web page.
+Looking for platform package installation instructions? Start with [SDK setup](/mobile/sdk-setup).
 
 ## Prepare the assets
 
-Bundle the web page with the Wasm kernel, an arm64 Linux build of `agentd`, and the Alpine filesystem image. The example expects `unkernel.wasm`, `agentd`, and `alpine.erofs` beside `index.html`.
+Build the self-contained WebView runtime bundle from the [preview source tree](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd) using the [bundle preparation script](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/sdk/swift/Examples/MicrosandboxDemo/prepare-bundle.sh):
 
-Build the web entry point in `examples/mobile-wasm/web` with your app’s bundler. Keep the generated JavaScript and the three assets under the same URL origin. In the WebView, check that all three requests succeed before starting the VM.
+```bash
+./sdk/swift/Examples/MicrosandboxDemo/prepare-bundle.sh ./WebViewBundle
+```
 
-## Choose the host
+The script invokes `packages/wasm/scripts/build-webview-bundle.mjs` and writes the runtime assets into one directory:
 
-- [iOS with WKWebView](/mobile/ios) — Use `MsbWebViewBridge.swift` to configure `WKWebView`, register the message handler, and serve the bundled page.
-- [Android WebView](/mobile/android) — Use `MsbWebViewBridge.kt` to configure the asset handler and the JavaScript interface on your `WebView`.
+| File | Purpose |
+| --- | --- |
+| `index.html` &amp; `runtime.mjs` | Entry page calling `attachWindowWebViewHost(...)` from `@microsandbox/wasm/webview-host`. |
+| `unkernel.wasm` | WebAssembly Linux kernel for engines with native WebAssembly JSPI (Android WebView, iOS 27+). |
+| `unkernel-asyncify.wasm` | Asyncify-transformed kernel fallback for engines without native JSPI (iOS 26 and earlier). |
+| `agentd-aarch64` | Static `aarch64-unknown-linux-musl` guest agent binary. |
+| `images/alpine.erofs` | Read-only Alpine Linux `aarch64` EROFS root filesystem image. |
 
-Start with a single CPU. For multiple CPUs, check that the page reports `window.crossOriginIsolated` and can access `SharedArrayBuffer`.
+Place the generated folder in your app bundle:
 
-## Save progress
+- **iOS**: add `WebViewBundle` as a folder reference under **Copy Bundle Resources**. See [iOS setup](/mobile/ios).
+- **Android**: copy the folder to `src/main/assets/msb-runtime/` and add `androidResources.noCompress += listOf("erofs", "wasm")`. See [Android setup](/mobile/android).
+- **Custom WebView page**: bundle your page built on `@microsandbox/wasm` (for example `examples/mobile-wasm/web`) alongside `unkernel.wasm`, `agentd`, and `alpine.erofs` under the same isolated origin.
 
-A mobile operating system can reclaim a backgrounded WebView. Save important work before the user leaves the screen. The example uses `attachPageLifecycle` to suspend the VM when the page goes into the background.
+## Boot a sandbox and run a command
 
-Use [the bridge reference](/mobile/bridge) to connect the page to native code. See [Suspend and resume](/mobile/snapshots) for the storage requirements.
+Create an Alpine sandbox, execute a command, read and write a guest file, and clean up when done.
+
+<CodeGroup>
+```typescript TypeScript
+import { MiB, Sandbox, memoryRoDisk } from "@microsandbox/wasm";
+
+const [agentdBytes, rootfsBytes] = await Promise.all([
+  fetch("./agentd-aarch64").then((r) => r.arrayBuffer()).then((b) => new Uint8Array(b)),
+  fetch("./images/alpine.erofs").then((r) => r.arrayBuffer()).then((b) => new Uint8Array(b)),
+]);
+
+const sb = await Sandbox.builder("hello")
+  .agentd(agentdBytes)
+  .imageWith((img) => img.blockDevice(memoryRoDisk(rootfsBytes)))
+  .kernel("./unkernel.wasm")
+  .memory(MiB(128))
+  .cpus(1)
+  .worker(false)
+  .create();
+
+try {
+  const out = await sb.exec("uname", ["-a"]);
+  console.log(out.stdout());
+
+  await sb.fs().write("/tmp/note.txt", "Hello from WebView!");
+  console.log(await sb.fs().readToString("/tmp/note.txt"));
+} finally {
+  await sb.destroy();
+}
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("hello")
+    .image("alpine")
+    .memory(256.mib)
+    .create()
+
+defer {
+    Task { try? await sb.destroy() }
+}
+
+let out = try await sb.exec("uname", args: ["-a"])
+print(out.stdout())
+
+try await sb.fs().write("/tmp/note.txt", text: "Hello from iOS!")
+print(try await sb.fs().readToString("/tmp/note.txt"))
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("hello")
+    .image("alpine")
+    .memory(256.MiB)
+    .create()
+
+try {
+    val out = sb.exec("uname", "-a")
+    println(out.stdout())
+
+    sb.fs().write("/tmp/note.txt", "Hello from Android!")
+    println(sb.fs().readToString("/tmp/note.txt"))
+} finally {
+    sb.destroy()
+}
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('hello')
+    .image('alpine')
+    .memory(256.mib)
+    .create();
+
+try {
+  final out = await sb.exec('uname', ['-a']);
+  print(out.stdout());
+
+  await sb.fs().writeString('/tmp/note.txt', 'Hello from Flutter!');
+  print(await sb.fs().readToString('/tmp/note.txt'));
+} finally {
+  await sb.destroy();
+}
+```
+</CodeGroup>
+
+## Mount storage and suspend
+
+Mobile operating systems reclaim backgrounded WebViews under memory pressure. Keep user files in a mounted share and checkpoint guest memory with `suspend()` before entering the background, then restore with `resume()`.
+
+<CodeGroup>
+```typescript TypeScript
+import { MiB, Sandbox, SnapshotStore, attachPageLifecycle } from "@microsandbox/wasm";
+
+const store = await SnapshotStore.open("msb-mobile");
+
+const sb = await Sandbox.builder("session")
+  .image("alpine")
+  .memory(MiB(128))
+  .worker(false)
+  .volume("/workspace", (v) => v.memory({ "README.txt": "hello\n" }))
+  .snapshotStore(store)
+  .create();
+
+// Suspend explicitly or wire background lifecycle events
+const detach = attachPageLifecycle({
+  onBackground: async () => {
+    await sb.suspend("primary");
+  },
+});
+
+const saved = await sb.suspend("primary");
+console.log(`Saved ${saved.bytes} bytes`);
+detach();
+
+const resumed = await Sandbox.builder("session")
+  .image("alpine")
+  .memory(MiB(128))
+  .worker(false)
+  .volume("/workspace", (v) => v.memory({ "README.txt": "hello\n" }))
+  .snapshotStore(store)
+  .resume("primary");
+```
+
+```swift Swift
+import Microsandbox
+
+let sb = try await Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.mib)
+    .volume("/workspace") { $0.bind("workspace") }
+    .create()
+
+let saved = try await sb.suspend(snapshotId: "primary")
+
+let resumed = try await Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.mib)
+    .volume("/workspace") { $0.bind("workspace") }
+    .resume(snapshotId: saved.snapshotId)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.MiB
+import dev.microsandbox.Sandbox
+
+val sb = Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.MiB)
+    .volume("/workspace") { bind("workspace") }
+    .create()
+
+val saved = sb.suspend("primary")
+
+val resumed = Sandbox.builder("session")
+    .image("alpine")
+    .memory(256.MiB)
+    .volume("/workspace") { bind("workspace") }
+    .resume(saved.snapshotId)
+```
+
+```dart Dart
+import 'package:microsandbox_flutter/microsandbox_flutter.dart';
+
+final sb = await Sandbox.builder('session')
+    .image('alpine')
+    .memory(256.mib)
+    .volume('/workspace', (v) => v.bind('workspace'))
+    .create();
+
+final saved = await sb.suspend(snapshotId: 'primary');
+
+final resumed = await Sandbox.builder('session')
+    .image('alpine')
+    .memory(256.mib)
+    .volume('/workspace', (v) => v.bind('workspace'))
+    .resume(snapshotId: saved.snapshotId);
+```
+</CodeGroup>
+
+## Next steps
+
+- [iOS integration](/mobile/ios): SwiftPM setup, `WKWebViewEngine`, custom URL scheme COOP/COEP headers, and Jetsam limits.
+- [Android integration](/mobile/android): Gradle setup, `AndroidWebViewEngine`, `MsbAssetRequestHandler`, and `ProcessLifecycleOwner` auto-suspend.
+- [Native bridge](/mobile/bridge): `msb.v1` JSON-RPC framing, host service channels (`fs.*`, `net.*`, `store.*`), and error propagation.
+- [TypeScript SDK reference](/mobile/sdk/typescript/sandbox): full `@microsandbox/wasm` and `@microsandbox/wasm/webview-host` API for mobile WebView hosts.

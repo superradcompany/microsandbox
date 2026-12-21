@@ -1,21 +1,52 @@
 ---
 title: "Volume commands"
 sidebarTitle: "Volumes"
-description: "Create and inspect a persistent directory in your organization."
+"og:title": Cloud CLI volume commands - Microsandbox
+description: "Create, list, inspect, mount, and delete persistent named volumes on Cloud."
+icon: "hard-drive"
 ---
 
-[Set `MSB_BACKEND=remote`](/cloud/overview#switch-to-cloud) before running these commands.
+[Set `MSB_BACKEND=remote`](/cloud/overview#switch-to-cloud) or pass `--remote` on each command. Named volumes require a [paid plan](/cloud/pricing) and must be created before mounting them in a sandbox.
 
 ## msb volume create
 
+Create a directory-backed persistent volume in your organization:
+
 ```bash
-msb volume create reports
-msb volumes
-msb volume inspect reports
+msb volume create --remote reports
 ```
 
-Mount the directory in a sandbox with `-v reports:/data`. See [Cloud volumes](/cloud/sandboxes/volumes).
+Pass `-q` / `--quiet` to print only the created volume name.
+
+Cloud named volumes are directory-backed only: `--kind disk` and `--size` are local-only options and are rejected on Cloud. To set optional whole-GiB storage quotas or labels when creating a Cloud volume, use the [SDKs or REST API](/cloud/sandboxes/volumes).
+
+## Mount in a sandbox
+
+Attach a pre-created volume when creating or running a Cloud sandbox:
+
+```bash
+msb create --remote --name worker -v reports:/data alpine
+```
+
+Custom inline named-volume creation (quotas, labels, or disk kinds) and mounting local workstation directories (`-v ./local:/data`) are not supported on Cloud. Bind mounts on Cloud resolve inside your organization's default volume, and default ensure-exists directory mounts are provisioned automatically.
+
+## msb volume ls and inspect
+
+List all volumes in your organization (`msb volumes` and `msb volume list` are aliases) or inspect a single volume:
+
+```bash
+msb volume ls --remote
+msb volume ls --remote --format json
+msb volume ls --remote --quiet
+msb volume inspect --remote reports
+```
 
 ## msb volume rm
 
-After releasing the volume from all sandboxes, `msb volume rm reports` permanently deletes it and its contents.
+Delete one or more volumes after stopping or removing any sandboxes that mount them:
+
+```bash
+msb volume rm --remote reports
+```
+
+Deleting a volume permanently removes all files stored in it. See [Cloud volumes](/cloud/sandboxes/volumes) for SDK examples and default organization volume staging.

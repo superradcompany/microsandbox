@@ -1,0 +1,120 @@
+---
+title: "Volumes"
+sidebarTitle: "Volumes"
+"og:title": "Mobile TypeScript SDK Volumes reference - Microsandbox"
+description: "Mount native app shares, OPFS directories, in-memory trees, and named volumes in mobile WebViews."
+icon: "hard-drive"
+---
+
+Mount persistent native app folders, Origin Private File System (OPFS) directories, in-memory trees, single files, or named volumes into a mobile WebView sandbox using `.volume(guestPath, configure)` (`MountBuilder`). See [Volumes](/mobile/volumes) for cross-platform storage concepts.
+
+## Mounting shares on a sandbox
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">volume()</span> &amp; <span className="msb-hn">MountBuilder</span>
+
+```typescript
+volume(guestPath: string, configure: (b: MountBuilder) => MountBuilder): SandboxBuilder
+```
+
+`MountBuilder` provides WebView and host share setters on the same builder:
+
+| `MountBuilder` method | Purpose |
+| --- | --- |
+| `.share(backend, options?)` | Mount any `ShareBackend`, including `createNativeBridgeShare(bridge, shareId)` for an app-owned iOS or Android folder. Pass `{ singleFile: { filename } }` to bind a single file. |
+| `.bind(hostPath)` | Mount a host path resolved through `builder.hostShareResolver(...)` or `Microsandbox.configure({ hostShareResolver })`. `WebViewRuntimeHost` wires this automatically to `createNativeBridgeShare`. |
+| `.memory(initial?)` | Mount an in-memory `MemoryShare` seeded with an optional `Record<string, MemoryTreeEntry>` tree. |
+| `.opfs(directory)` | Mount a browser `FileSystemDirectoryHandle` via `OpfsShare` so files persist in WebView OPFS storage. |
+| `.file(content, filename?)` | Mount a single string or `Uint8Array` as a file at `guestPath` via `SingleFileShare`. |
+| `.named(name)` / `.namedWith(name, mode?, kind?, sizeMib?, quotaMib?)` | Mount a named `Volume` shared across sandboxes in the active WebView (`mode`: `"existing" \| "create" \| "ensure-exists"`). |
+| `.owned(options?)` / `.tmpfs()` | Mount a per-sandbox in-memory directory (`MemoryShare`). |
+| `.readonly()` / `.noexec()` / `.nosuid()` / `.nodev()` | Apply standard POSIX mount flags inside the guest. |
+
+<Accordion title="Example">
+
+```typescript
+import {
+  MemoryShare,
+  NativeBridgeClient,
+  Sandbox,
+  createNativeBridgeShare,
+} from "@microsandbox/wasm";
+
+// Mount an app-owned native directory, an OPFS folder, an in-memory tree, and a read-only config file
+const nativeShare = createNativeBridgeShare(bridge, "workspace");
+const opfsRoot = await navigator.storage.getDirectory();
+const cacheDir = await opfsRoot.getDirectoryHandle("sandbox-cache", { create: true });
+
+const sb = await Sandbox.builder("app")
+  .image("alpine")
+  .worker(false)
+  .volume("/workspace", (m) => m.share(nativeShare))
+  .volume("/cache", (m) => m.opfs(cacheDir))
+  .volume("/scratch", (m) => m.memory({ "README.txt": "ephemeral scratch\n" }))
+  .volume("/etc/app.toml", (m) => m.file('env = "mobile"\n').readonly())
+  .create();
+```
+
+</Accordion>
+
+### Resolving `.bind(hostPath)` through `hostShareResolver`
+
+To use `.volume("/workspace", (m) => m.bind("workspace"))` consistently with Swift, Kotlin, and Dart, register a `hostShareResolver` once via `Microsandbox.configure(...)` or per sandbox via `.hostShareResolver(...)`:
+
+```typescript
+import { Microsandbox, Sandbox, createNativeBridgeShare } from "@microsandbox/wasm";
+
+Microsandbox.configure({
+  hostShareResolver: (hostPath, readonly) =>
+    createNativeBridgeShare(bridge, hostPath, { readonly }),
+});
+
+const sb = await Sandbox.builder("app")
+  .image("alpine")
+  .worker(false)
+  .volume("/workspace", (m) => m.bind("workspace"))
+  .volume("/assets", (m) => m.bind("assets").readonly())
+  .create();
+```
+
+Calling `.bind(hostPath)` without a configured `hostShareResolver` throws `UnsupportedError`. Ensure your native `fs.*` bridge enforces strict path containment inside the app's share root so guest requests cannot escape via `..` or symlinks.
+
+## Named volumes
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">remove()</span>
+
+```typescript
+static builder(name: string): VolumeBuilder
+static list(): Promise<Volume[]>
+static get(name: string): Promise<Volume>
+static remove(name: string): Promise<void>
+```
+
+Create and manage named volumes shared across sandboxes running in the same WebView session. `VolumeBuilder` supports `.kind("dir" | "disk")`, `.quota(mib)`, `.size(mib)`, `.format(format)`, `.fstype(fstype)`, `.label(key, value)`, `.labels(record)`, and `.shareBackend(share)` to back a named volume with an `OpfsShare` or `createNativeBridgeShare` instead of the default in-memory `MemoryShare`.
+
+Use `vol.fs()` (`VolumeFs`: `read`, `readToString`, `write`, `list`, `mkdir`, `remove`, `removeDir`, `exists`), `vol.info()`, and `vol.destroy()` to inspect and manage a volume directly from TypeScript.
+
+<Accordion title="Example">
+
+```typescript
+import { Sandbox, Volume, createNativeBridgeShare } from "@microsandbox/wasm";
+
+const shared = await Volume.builder("shared-data")
+  .shareBackend(createNativeBridgeShare(bridge, "shared-data"))
+  .label("scope", "workspace")
+  .create();
+
+await shared.fs().write("greeting.txt", "hello from host\n");
+
+const sb = await Sandbox.builder("worker")
+  .image("alpine")
+  .worker(false)
+  .volume("/shared", (m) => m.named(shared.name))
+  .create();
+
+console.log(await sb.fs().readToString("/shared/greeting.txt"));
+
+await sb.destroy();
+await Volume.remove(shared.name);
+```
+
+</Accordion>

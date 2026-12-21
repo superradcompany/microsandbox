@@ -1,8 +1,12 @@
 ---
 title: "Filesystem"
 sidebarTitle: "Filesystem"
-description: "Use sb.fs() to read and write files inside Linux."
+"og:title": "Mobile TypeScript SDK Filesystem reference - Microsandbox"
+description: "Read, write, stream, and manage guest files inside a mobile WebView sandbox."
+icon: "folder-open"
 ---
+
+Use `sb.fs()` to read, write, stream, list, and manage files directly inside the Linux guest. All paths are absolute guest paths (for example `/tmp/note.txt`). By default, the guest's writable overlay lives in memory; mount a share with [Volumes](/mobile/sdk/typescript/volumes) for persistence outside the guest overlay.
 
 ## Sandbox
 
@@ -12,50 +16,99 @@ description: "Use sb.fs() to read and write files inside Linux."
 fs(): SandboxFsOps
 ```
 
-Paths refer to the guest filesystem. By default the writable layer lives in memory.
+Returns a guest filesystem handle routed over `agentd`'s `core.fs.request` protocol.
 
 ## SandboxFsOps
 
-#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span>
+#### <span className="msb-recv">fs.</span><span className="msb-hn">write()</span> / <span className="msb-hn">writeStream()</span>
 
 ```typescript
 write(path: string, data: Uint8Array | string): Promise<void>
+writeStream(path: string): Promise<FsWriteSink>
 ```
 
-Write text or bytes to a guest path.
+Create or truncate and overwrite a file from UTF-8 text, a `Uint8Array`, or a chunked `FsWriteSink` (`write(chunk)`, `close()`, `AsyncDisposable`). Parent directories must exist before writing.
 
-#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span>
+#### <span className="msb-recv">fs.</span><span className="msb-hn">read()</span> / <span className="msb-hn">readToString()</span> / <span className="msb-hn">readStream()</span>
 
 ```typescript
 read(path: string): Promise<Uint8Array>
-```
-
-Read the file as bytes.
-
-#### <span className="msb-recv">fs.</span><span className="msb-hn">readToString()</span>
-
-```typescript
 readToString(path: string): Promise<string>
+readStream(path: string): Promise<FsReadStream>
 ```
 
-Read the file as text.
-
-#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span>
-
-```typescript
-list(path: string): Promise<FsEntry[]>
-```
-
-List the entries in a directory.
+Read a guest file into memory as bytes or a UTF-8 string, or stream large files incrementally with `FsReadStream` (`recv()`, `collect()`, `AsyncIterable<Uint8Array>`, `AsyncDisposable`).
 
 <Accordion title="Example">
 
 ```typescript
 const fs = sb.fs();
-await fs.write("/tmp/status", "ready");
-console.log(await fs.readToString("/tmp/status"));
+
+// Buffered read and write
+await fs.write("/tmp/status.txt", "ready\n");
+console.log(await fs.readToString("/tmp/status.txt"));
+
+// Streaming write and read for larger binary payloads
+const sink = await fs.writeStream("/tmp/data.bin");
+try {
+  await sink.write(new Uint8Array([1, 2, 3, 4]));
+} finally {
+  await sink.close();
+}
+
+const stream = await fs.readStream("/tmp/data.bin");
+const bytes = await stream.collect();
+console.log("Read bytes:", bytes.byteLength);
 ```
 
 </Accordion>
 
-See [Files and storage](/mobile/files) to run the complete example.
+#### <span className="msb-recv">fs.</span><span className="msb-hn">list()</span> / <span className="msb-hn">stat()</span> / <span className="msb-hn">exists()</span>
+
+```typescript
+list(path: string): Promise<FsEntry[]>
+stat(path: string): Promise<FsMetadata>
+exists(path: string): Promise<boolean>
+```
+
+- `list(path)` returns directory entries (`{ path, kind, size, mode, modified }`).
+- `stat(path)` returns metadata (`{ kind, size, mode, readonly, modified, created }`) where `kind` is `"file" | "directory" | "symlink" | "other"`.
+- `exists(path)` returns `true` when the path exists inside the guest.
+
+#### <span className="msb-recv">fs.</span><span className="msb-hn">mkdir()</span> / <span className="msb-hn">remove()</span> / <span className="msb-hn">removeDir()</span> / <span className="msb-hn">copy()</span> / <span className="msb-hn">rename()</span>
+
+```typescript
+mkdir(path: string): Promise<void>
+remove(path: string): Promise<void>
+removeDir(path: string): Promise<void>
+copy(from: string, to: string): Promise<void>
+rename(from: string, to: string): Promise<void>
+```
+
+Create directories, copy or move guest files, remove files (`remove`), and recursively delete directories (`removeDir`).
+
+<Accordion title="Example">
+
+```typescript
+const fs = sb.fs();
+await fs.mkdir("/tmp/out");
+await fs.write("/tmp/out/draft.txt", "v1");
+await fs.copy("/tmp/out/draft.txt", "/tmp/out/backup.txt");
+await fs.rename("/tmp/out/draft.txt", "/tmp/out/final.txt");
+
+if (await fs.exists("/tmp/out/final.txt")) {
+  const meta = await fs.stat("/tmp/out/final.txt");
+  console.log(meta.kind, meta.size, meta.mode);
+}
+
+for (const entry of await fs.list("/tmp/out")) {
+  console.log(entry.path, entry.kind);
+}
+
+await fs.remove("/tmp/out/backup.txt");
+await fs.removeDir("/tmp/out");
+```
+
+</Accordion>
+
+See [Filesystem](/mobile/files) for cross-platform usage and [Volumes](/mobile/sdk/typescript/volumes) to mount app-owned directories directly into the guest.

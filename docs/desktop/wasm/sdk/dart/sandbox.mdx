@@ -1,32 +1,426 @@
 ---
 title: "Sandbox"
-description: "Create a sandbox with the Dart native client."
+"og:title": "Dart SDK Sandbox reference (Wasm VM)"
+description: "Create, configure, inspect, and manage local Wasm VM sandboxes with the Dart SDK."
+keywords: ["Dart SDK", "Dart sandbox", "microsandbox sandbox", "Wasm VM"]
 ---
 
-[Set up the runtime](/desktop/wasm/quickstart) before creating a sandbox. The Dart SDK calls the native client through `dart:ffi`. Close the context when you finish using it.
+[Set up the Wasm worker runtime](/desktop/wasm/quickstart) before creating a sandbox. On desktop, the Dart SDK calls `libmicrosandbox_uniffi` directly through `dart:ffi` via `LocalContext` and `RustNativeClient`. Always close `LocalContext` in a `finally` block so native handles are freed.
+
+See [Execution](/desktop/wasm/sdk/dart/execution) for running commands and native SSH sessions, and [Runtime](/desktop/wasm/sandboxes/vm-backends) for Wasm worker capabilities.
+
+<Note>
+Select the Wasm runtime per sandbox by passing `.runtime('wasm')` on `SandboxBuilder`. The chosen runtime is persisted with the sandbox when you stop and restart it. The Wasm worker runs without a hypervisor and supports up to 16 vCPUs and 16 block devices (including the root disk); 4 GiB or more of memory requires the `memory64` Wasm kernel.
+</Note>
 
 ```dart
 import 'package:microsandbox/microsandbox.dart';
 
-final context = LocalContext();
-try {
-  final config = Sandbox.builder('workspace')
-      .image('alpine')
-      .runtime('wasm')
-      .memory(256.mib)
-      .build();
-  context.client.createSandbox(config);
+void main() {
+  final context = LocalContext();
   try {
-    final out = context.client.exec('workspace', 'uname', ['-s']);
-    print(out.stdout());
+    final config = Sandbox.builder('workspace')
+        .image('alpine')
+        .runtime('wasm')
+        .cpus(2)
+        .memory(256.mib)
+        .env('APP_ENV', 'dev')
+        .build();
+
+    context.client.createSandbox(config);
+    try {
+      final out = context.client.exec('workspace', 'uname', ['-s']);
+      print(out.stdout().trim());
+    } finally {
+      context.client.destroySandbox('workspace');
+    }
   } finally {
-    context.client.destroySandbox('workspace');
+    context.close();
   }
+}
+```
+
+## Runtime setup helpers
+
+#### <span className="msb-hn">isRuntimeInstalled()</span> / <span className="msb-hn">ensureRuntime()</span>
+
+```dart
+bool isRuntimeInstalled({RustCore? core})
+Future<ResolvedRuntime> ensureRuntime({RustCore? core})
+```
+
+<Accordion title="Example">
+
+```dart
+if (!isRuntimeInstalled()) {
+  final resolved = await ensureRuntime();
+  print('msb: ${resolved.msbPath}');
+}
+```
+
+</Accordion>
+
+Check whether the local desktop runtime is installed or install it on demand. `ResolvedRuntime` exposes `msbPath: String?`, `libkrunfwPath: String?`, and `bundled: bool`. To install and verify the Wasm worker itself, run `msb self runtime install wasm` and `msb self runtime list`.
+
+#### <span className="msb-recv">RustCore.</span><span className="msb-hn">load()</span>
+
+```dart
+factory RustCore.load({String? libraryPath})
+```
+
+Load `libmicrosandbox_uniffi` from the default platform library name or an explicit `libraryPath`. `RustCore` also exposes `sdkVersion()`, `hasLocalRuntime()`, `hasCloudRuntime()`, `validateSandboxName(name)`, `validateNetworkPolicy(policy)`, `buildSandboxConfig(config)`, and `buildVolumeConfig(spec)`.
+
+## LocalContext
+
+#### <span className="msb-hn">LocalContext()</span>
+
+```dart
+class LocalContext {
+  final RustNativeClient client;
+
+  LocalContext({RustCore? core, Map<String, dynamic>? options});
+  void close();
+}
+```
+
+<Accordion title="Example">
+
+```dart
+final context = LocalContext(options: {
+  'home': '/tmp/msb-home',
+  'defaultCpus': 2,
+  'defaultMemoryMib': 256,
+});
+try {
+  // Use context.client ...
 } finally {
   context.close();
 }
 ```
 
-## Manage the sandbox
+</Accordion>
 
-Use `context.client.listSandboxes()` to find names and `context.client.sandboxStatus(name)` to check a sandbox. Call `stopSandbox(name)` to stop it and `startSandbox(name)` to use it again. `destroySandbox(name)` removes it.
+Open a desktop local runtime context backed by `msb`. Pass `core` if you loaded `libmicrosandbox_uniffi` from a custom path.
+
+<p className="msb-label">Supported options keys</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>home</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Override the Microsandbox home directory (<code>MSB_HOME</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>sandboxesDir</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Directory for sandbox state and root disks.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>volumesDir</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Directory for named volumes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>snapshotsDir</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Directory for captured snapshots.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cacheDir</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Directory for cached OCI image layers.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>defaultCpus</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Default vCPU count for newly created sandboxes.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>defaultMemoryMib</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Default guest memory in MiB for newly created sandboxes.</div>
+  </div>
+</div>
+
+## SandboxBuilder
+
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
+
+```dart
+static SandboxBuilder builder([String name = 'sandbox'])
+```
+
+Create a fluent `SandboxBuilder`, configure image, `.runtime('wasm')`, compute, mounts, and networking, then call `.build()` to materialize a `SandboxConfig` for `context.client.createSandbox(config)`.
+
+<Accordion title="Example">
+
+```dart
+final config = Sandbox.builder('api-worker')
+    .image('python:3.12-slim')
+    .runtime('wasm')
+    .cpus(2)
+    .maxCpus(4)
+    .memory(512.mib)
+    .maxMemory(2.gib)
+    .hostname('api-worker')
+    .workdir('/app')
+    .shell('/bin/sh')
+    .env('PYTHONUNBUFFERED', '1')
+    .label('role', 'worker')
+    .volume('/app/src', (m) => m.bind('./src').readonly())
+    .volume('/scratch', (m) => m.tmpfs().size(256.mib))
+    .network((n) => n
+        .policy(NetworkPolicy.publicOnly())
+        .port(8080, 8000)
+        .secretEnv('API_TOKEN', 'secret-value', 'api.example.com'))
+    .security('restricted')
+    .replace()
+    .build();
+```
+
+</Accordion>
+
+<p className="msb-member-group">Image, runtime, and compute</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>image(String ref)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">OCI image reference (for example, <code>'alpine'</code> or <code>'python:3.12'</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>runtime(String rt)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Runtime selector string: pass <code>'wasm'</code> for the local Wasm worker (also accepts <code>'vm'</code> or <code>'auto'</code>). The selected runtime is persisted with the sandbox across restarts.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cpus(int n)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Initial vCPU count (default <code>1</code>; up to 16 on the Wasm worker).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>maxCpus(int n)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Maximum vCPU ceiling for scaling.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>memory(Size size)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Initial guest memory (default <code>256.mib</code>). Use <code>int</code> helpers <code>.kib</code>, <code>.mib</code>, <code>.gib</code>, <code>.tib</code> or <code>Size.mib(n)</code> / <code>Size.gib(n)</code>. 4 GiB or more requires the <code>memory64</code> Wasm kernel.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>maxMemory(Size size)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Maximum guest memory ceiling for scaling.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Guest environment, commands, and metadata</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>hostname(String value)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Guest hostname (defaults to the sandbox name).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>workdir(String path)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Default working directory inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>shell(String path)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Shell binary used by <code>client.shell(...)</code> (default <code>'/bin/sh'</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>user(String value)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Default guest user.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>env(String key, String value)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Set an environment variable inside the sandbox.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>label(String key, String value)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Attach a string metadata label.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>entrypoint(List&lt;String&gt; argv)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Override the image entrypoint argv.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cmd(List&lt;String&gt; argv)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Override the image default command argv.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>script(String name, String content)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Register a named script on the sandbox configuration.</div>
+  </div>
+</div>
+
+<p className="msb-member-group">Volumes, networking, security, and lifecycle flags</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>volume(String guestPath, MountBuilder Function(MountBuilder) configure)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Attach a volume mount at <code>guestPath</code>. <code>MountBuilder</code> supports <code>bind(hostPath)</code>, <code>named(name)</code>, <code>tmpfs()</code>, <code>readonly()</code>, and <code>size(Size)</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>disableNetwork()</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Disable guest networking completely.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>network(NetworkBuilder Function(NetworkBuilder) configure)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Configure networking via <code>NetworkBuilder</code>: <code>enabled(bool)</code>, <code>policy(...)</code> (accepts <code>NetworkPolicy.publicOnly()</code>, <code>NetworkPolicy.none()</code>, <code>NetworkPolicy.allowAll()</code>, or <code>NetworkPolicy.builder()</code>), <code>port(host, guest)</code>, <code>secretEnv(envVar, value, allowedHost)</code>, <code>strict(bool)</code>, and <code>trustHostCAs(bool)</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>security(String profile)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Security profile: <code>'default'</code> or <code>'restricted'</code> (enforces guest ASLR and mount restrictions inside the Wasm guest).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ephemeral(bool value)</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Mark the sandbox ephemeral so its state is cleaned up on stop.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>replace()</code><span className="msb-type">SandboxBuilder</span></div>
+    <div className="msb-param-desc">Replace an existing sandbox with the same name during creation.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>build()</code><span className="msb-type">SandboxConfig</span></div>
+    <div className="msb-param-desc">Materialize the immutable <code>SandboxConfig</code> passed to <code>context.client.createSandbox(config)</code>.</div>
+  </div>
+</div>
+
+### Size helpers
+
+`memory(...)`, `maxMemory(...)`, and `MountBuilder.size(...)` accept `Size`. Construct sizes with lowercase `int` extension getters or `Size` factories:
+
+```dart
+final a = 256.mib;          // 256 MiB
+final b = 2.gib;            // 2048 MiB
+final c = Size.gib(2);      // 2048 MiB
+final d = 1.tib;            // 1048576 MiB
+final e = 2048.kib;         // 2 MiB (integer division by 1024)
+```
+
+### Custom network policies
+
+Use `NetworkPolicy.builder()` with `RuleBuilder` to define egress and ingress rules:
+
+```dart
+final policy = NetworkPolicy.builder()
+    .defaultDeny()
+    .egress((r) => r
+        .tcp()
+        .port(443)
+        .allowDomain('pypi.org')
+        .allowDomainSuffix('.pythonhosted.org')
+        .denyPrivate())
+    .build();
+
+final config = Sandbox.builder('restricted')
+    .image('python')
+    .runtime('wasm')
+    .network((n) => n.policy(policy))
+    .build();
+```
+
+`RuleBuilder` supports `egress()`, `ingress()`, `any()`, `tcp()`, `udp()`, `port(p)`, `portRange(lo, hi)`, `allowDomain(domain)`, `denyDomain(domain)`, `allowDomainSuffix(suffix)`, `allowIp(ip)`, `allowCidr(cidr)`, `allowPublic()`, and `denyPrivate()`.
+
+## Manage sandboxes (`RustNativeClient`)
+
+`context.client` exposes synchronous native FFI methods for sandbox lifecycle and guest filesystem access.
+
+<p className="msb-member-group">Lifecycle methods</p>
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">createSandbox()</span> / <span className="msb-hn">getSandbox()</span> / <span className="msb-hn">listSandboxes()</span>
+
+```dart
+Map<String, dynamic> createSandbox(SandboxConfig config)
+Map<String, dynamic> getSandbox(String name)
+Map<String, dynamic> listSandboxes()
+```
+
+<Accordion title="Example">
+
+```dart
+final created = context.client.createSandbox(config);
+print('Created: ${created['name']}');
+
+final page = context.client.listSandboxes();
+final items = (page['items'] as List<dynamic>?) ?? const [];
+for (final item in items) {
+  final info = SandboxInfo.fromJson(item as Map<String, dynamic>);
+  print('${info.name}: ${info.status.wireValue}');
+}
+```
+
+</Accordion>
+
+Create a new sandbox, look up an existing sandbox record, or list all known sandboxes (`items` and optional `nextCursor`).
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">sandboxStatus()</span> / <span className="msb-hn">startSandbox()</span> / <span className="msb-hn">stopSandbox()</span>
+
+```dart
+String sandboxStatus(String name)
+Map<String, dynamic> startSandbox(String name)
+void stopSandbox(String name)
+```
+
+<Accordion title="Example">
+
+```dart
+context.client.stopSandbox('workspace');
+print(context.client.sandboxStatus('workspace')); // 'stopped'
+
+context.client.startSandbox('workspace');
+print(context.client.sandboxStatus('workspace')); // 'running'
+```
+
+</Accordion>
+
+Inspect lifecycle state (`'running'`, `'stopped'`, or `'suspended'`), gracefully stop a running sandbox, or boot a stopped sandbox using its persisted Wasm runtime and configuration.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">destroySandbox()</span> / <span className="msb-hn">removeSandbox()</span>
+
+```dart
+void destroySandbox(String name)
+void removeSandbox(String name)
+```
+
+`destroySandbox(name)` stops the sandbox if running and deletes its managed state. `removeSandbox(name)` deletes a stopped sandbox by name and fails if it is still running.
+
+<p className="msb-member-group">Guest filesystem methods</p>
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">fsRead()</span> / <span className="msb-hn">fsWrite()</span> / <span className="msb-hn">fsList()</span>
+
+```dart
+Uint8List fsRead(String name, String path)
+void fsWrite(String name, String path, Uint8List data)
+List<Map<String, dynamic>> fsList(String name, String path)
+```
+
+<Accordion title="Example">
+
+```dart
+import 'dart:convert';
+import 'dart:typed_data';
+
+context.client.fsWrite(
+  'workspace',
+  '/tmp/hello.txt',
+  Uint8List.fromList(utf8.encode('hello from dart\n')),
+);
+
+final bytes = context.client.fsRead('workspace', '/tmp/hello.txt');
+print(utf8.decode(bytes));
+
+for (final entry in context.client.fsList('workspace', '/tmp')) {
+  print('${entry['name'] ?? entry['path']} (${entry['kind']})');
+}
+```
+
+</Accordion>
+
+Read, write, and list files inside a running Wasm sandbox directly through `RustNativeClient`.
+
+## Errors
+
+All native operations throw [`MicrosandboxException`](/desktop/wasm/sdk/errors) with a `MicrosandboxErrorCode` (`code`) and diagnostic `message`:
+
+```dart
+try {
+  context.client.getSandbox('missing');
+} on MicrosandboxException catch (e) {
+  if (e.code == MicrosandboxErrorCode.sandboxNotFound) {
+    print('Sandbox does not exist: ${e.message}');
+  }
+}
+```
+
+Common error codes: `sandboxNotFound`, `sandboxAlreadyExists`, `sandboxNotRunning`, `sandboxStillRunning`, `invalidConfig`, `networkBuilder`, `sandboxFsOps`, `unsupported`, and `runtime`.

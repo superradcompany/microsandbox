@@ -1,9 +1,11 @@
 ---
 title: "Networking"
-description: "Configure outbound connections with Kotlin on our cloud."
+sidebarTitle: "Networking"
+"og:title": "Kotlin Cloud networking SDK - Microsandbox"
+description: "Configure outbound network policies, DNS, HTTP, and TLS settings on Cloud sandboxes with the Kotlin SDK."
 ---
 
-Use the [remote context](/cloud/sdk/kotlin/sandbox) to apply the policy at creation.
+Apply networking rules on `remote.sandbox("name")` at sandbox creation using `disableNetwork()` or `.network { ... }`.
 
 ## Disable networking
 
@@ -14,15 +16,32 @@ val sb = remote.sandbox("offline")
     .create()
 ```
 
+## Policy presets
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">publicOnly()</span> / <span className="msb-hn">none()</span> / <span className="msb-hn">allowAll()</span>
+
+```kotlin
+fun publicOnly(): NetworkPolicy
+fun none(): NetworkPolicy
+fun allowAll(): NetworkPolicy
+fun builder(): NetworkPolicyBuilder
+fun build(configure: NetworkPolicyBuilder.() -> Unit): NetworkPolicy
+```
+
+Pass a preset directly to `.network { policy(NetworkPolicy.publicOnly()) }`:
+
+```kotlin
+val sb = remote.sandbox("public-only")
+    .image("alpine")
+    .network { policy(NetworkPolicy.publicOnly()) }
+    .create()
+```
+
 ## Custom network policies
 
 #### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
 
-```kotlin
-fun builder(): NetworkPolicyBuilder
-```
-
-Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp()`, `udp()`), and port range. Attach via the `.network { policy { ... } }` DSL or pass a `NetworkPolicyBuilder` directly to `policy(...)`:
+Define allow or deny rules with `NetworkPolicyBuilder` (`defaultDeny()`, `defaultAllow()`, `defaultEgress(action)`, `defaultIngress(action)`, `egress { ... }`, `ingress { ... }`, `any { ... }`) and `RuleBuilder` (`tcp()`, `udp()`, `port(port)`, `portRange(lo, hi)`, `ports(...)`, `allowDomain(name)`, `denyDomain(name)`, `allowDomainSuffix(suffix)`, `denyDomainSuffix(suffix)`, `allowPublic()`, `denyPrivate()`, `allow { ... }`, `deny { ... }` using `RuleDestinationBuilder` for `ip`, `cidr`, `domain`, `domainSuffix`, `group`, or `any`):
 
 ```kotlin
 val sb = remote.sandbox("restricted")
@@ -32,7 +51,33 @@ val sb = remote.sandbox("restricted")
             defaultDeny()
             egress { tcp().port(443).allowDomain("api.example.com") }
             egress { tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+            egress { tcp().port(443).allow { cidr("203.0.113.0/24") } }
         }
     }
     .create()
 ```
+
+## NetworkBuilder options
+
+Configure connection limits, DNS, HTTP denial responses, TLS interception, and secrets inside `.network { ... }`:
+
+```kotlin
+fun enabled(enabled: Boolean): NetworkBuilder
+fun policy(policy: NetworkPolicy): NetworkBuilder
+fun policy(builder: NetworkPolicyBuilder): NetworkBuilder
+fun policy(configure: NetworkPolicyBuilder.() -> Unit): NetworkBuilder
+fun dns(configure: DnsBuilder.() -> Unit): NetworkBuilder
+fun http(configure: HttpBuilder.() -> Unit): NetworkBuilder
+fun tls(configure: TlsBuilder.() -> Unit = {}): NetworkBuilder
+fun maxTcpConnections(max: Int): NetworkBuilder
+fun maxUdpConnections(max: Int): NetworkBuilder
+fun strict(enabled: Boolean): NetworkBuilder
+fun secret(configure: SecretBuilder.() -> Unit): NetworkBuilder
+fun secretViolationAction(action: ViolationAction): NetworkBuilder
+```
+
+## Reference
+
+- [Cloud networking guide](/cloud/networking/overview)
+- [Kotlin secrets SDK](/cloud/sdk/kotlin/secrets)
+- [Kotlin sandbox SDK](/cloud/sdk/kotlin/sandbox)

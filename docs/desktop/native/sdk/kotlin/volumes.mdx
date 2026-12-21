@@ -1,17 +1,551 @@
 ---
 title: "Volumes"
-description: "Manage named volumes with Kotlin in a native VM."
+"og:title": "Kotlin SDK Volumes reference (Native VM)"
+description: "Create, inspect, remove, and mount persistent sandbox volumes with Kotlin in a native VM."
+keywords: ["Kotlin SDK", "Kotlin volumes", "microsandbox volumes", "native VM"]
 ---
 
-## Named volumes
+See [Volumes](/desktop/native/sandboxes/volumes) for volume concepts and [Sandbox](/desktop/native/sdk/kotlin/sandbox) for creating a `LocalContext` and sandbox handle.
 
-#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">get()</span> / <span className="msb-hn">remove()</span>
+Call suspending methods from a coroutine. All `Volume` companion methods use the active default `SandboxEngine` unless you pass `engine = local.engine`. Close `LocalContext` when you finish using it.
 
 ```kotlin
-fun builder(name: String): VolumeBuilder
-suspend fun list(): List<Volume>
-suspend fun get(name: String): Volume
-suspend fun remove(name: String)
+import dev.microsandbox.*
+
+LocalContext().use { local ->
+    val cache = Volume.builder("pip-cache", engine = local.engine)
+        .quota(2.GiB)
+        .label("env", "dev")
+        .create()
+
+    val sb = local.sandbox("workspace")
+        .runtime(SandboxRuntimeName.VM)
+        .image("python")
+        .volume("/root/.cache/pip") { named(cache.name) }
+        .volume("/app/src") { bind("./src"); readonly(); noexec() }
+        .create()
+}
 ```
 
-Create and manage named volumes across sandboxes in the active engine.
+## Volume
+
+`Volume` is a live handle returned by `VolumeBuilder.create()`, `Volume.get(...)`, and `Volume.list(...)`. Discarding a `Volume` handle does not delete its backing storage.
+
+<p className="msb-member-group" id="instance-properties">Instance properties</p>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">id</span>
+
+`String`
+
+Opaque identifier captured when the handle was created or fetched.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">name</span>
+
+`String`
+
+The named volume's unique name.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">kind</span>
+
+[`VolumeKind`](#volumekind)
+
+Backing storage kind (`VolumeKind.DIR` or `VolumeKind.DISK`).
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">isDefault</span> / <span className="msb-hn">diskFormat</span> / <span className="msb-hn">diskFstype</span> / <span className="msb-hn">createdAtIso</span>
+
+```kotlin
+val isDefault: Boolean
+val diskFormat: String?
+val diskFstype: String?
+val createdAtIso: String?
+```
+
+Cached metadata fields from the last `VolumeInfo` snapshot. Call [`info()`](#volume-info) to refresh from the engine.
+
+<p className="msb-member-group">Companion methods</p>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span>
+
+```kotlin
+fun builder(name: String, engine: SandboxEngine? = null): VolumeBuilder
+```
+
+<Accordion title="Example">
+
+```kotlin
+val disk = Volume.builder("docker-data", engine = local.engine)
+    .kind(VolumeKind.DISK)
+    .size(20.GiB)
+    .format("raw")
+    .fstype("ext4")
+    .label("role", "docker")
+    .create()
+```
+
+</Accordion>
+
+Begin building a named volume. Directory-backed volumes (`VolumeKind.DIR`) are the default; call `.kind(VolumeKind.DISK)` and `.size(...)` to allocate a disk-backed volume. See [`VolumeBuilder`](#volumebuilder) for all options.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Unique volume name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>engine</code><span className="msb-type">SandboxEngine?</span></div>
+    <div className="msb-param-desc">Optional target engine (for example, <code>local.engine</code>). Defaults to the active default engine.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volumebuilder">VolumeBuilder</a></div>
+    <div className="msb-param-desc">Fluent builder for configuring and creating the volume.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get()</span>
+
+```kotlin
+suspend fun get(name: String, engine: SandboxEngine? = null): Volume
+```
+
+<Accordion title="Example">
+
+```kotlin
+val vol = Volume.get("pip-cache", engine = local.engine)
+val details = vol.info()
+println("${details.name} (${details.kind.wireValue})")
+```
+
+</Accordion>
+
+Look up an existing named volume by name. Throws `VolumeNotFoundException` if the volume does not exist.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Volume name to look up.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>engine</code><span className="msb-type">SandboxEngine?</span></div>
+    <div className="msb-param-desc">Optional target engine. Defaults to the active default engine.</div>
+  </div>
+</div>
+
+<p className="msb-label">Returns</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#volume">Volume</a></div>
+    <div className="msb-param-desc">Live handle bound to the resolved engine.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">list()</span>
+
+```kotlin
+suspend fun list(engine: SandboxEngine? = null): List<Volume>
+```
+
+<Accordion title="Example">
+
+```kotlin
+for (vol in Volume.list(engine = local.engine)) {
+    println("${vol.name} (${vol.kind.wireValue})")
+}
+```
+
+</Accordion>
+
+List all named volumes managed by the engine. Owned (sandbox-scoped) mounts are not listed here.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">remove()</span>
+
+```kotlin
+suspend fun remove(name: String, engine: SandboxEngine? = null)
+```
+
+<Accordion title="Example">
+
+```kotlin
+Volume.remove("pip-cache", engine = local.engine)
+```
+
+</Accordion>
+
+Delete a named volume and its contents by name. Fails if the volume is currently mounted by a sandbox.
+
+<p className="msb-member-group" id="instance-methods">Instance methods</p>
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info()</span>
+
+```kotlin
+suspend fun info(): VolumeInfo
+```
+
+Fetch fresh metadata from the engine and update cached properties on this handle. Throws `VolumeNotFoundException` if the volume has been removed.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">destroy()</span>
+
+```kotlin
+suspend fun destroy()
+```
+
+Delete this volume through its bound engine. Equivalent to `Volume.remove(volume.name, engine = ...)`.
+
+## VolumeBuilder
+
+Fluent builder obtained from [`Volume.builder(name, engine)`](#volume-builder). Every setter returns `VolumeBuilder` for chaining.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">engine()</span>
+
+```kotlin
+fun engine(engine: SandboxEngine): VolumeBuilder
+```
+
+Bind this builder to a specific engine (such as `local.engine`) instead of the default engine.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">kind()</span>
+
+```kotlin
+fun kind(kind: VolumeKind): VolumeBuilder
+fun kind(kind: String): VolumeBuilder
+```
+
+Select the backing storage type: `VolumeKind.DIR` (default, or `"dir"`) or `VolumeKind.DISK` (or `"disk"`).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">quota()</span>
+
+```kotlin
+fun quota(mib: Int): VolumeBuilder
+fun quota(size: Mebibytes): VolumeBuilder
+```
+
+Set a metadata quota in MiB for directory-backed volumes. Accepts either a raw `Int` MiB count or [`Mebibytes`](#mebibytes-and-size-helpers) helpers such as `512.MiB` or `2.GiB`.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">size()</span>
+
+```kotlin
+fun size(mib: Int): VolumeBuilder
+fun size(size: Mebibytes): VolumeBuilder
+```
+
+Set the disk capacity in MiB for `VolumeKind.DISK` volumes (for example, `20.GiB`, `GiB(20)`, or `20480`).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">format()</span>
+
+```kotlin
+fun format(format: String): VolumeBuilder
+```
+
+Set the on-disk image format for disk volumes (for example, `"raw"`).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">fstype()</span>
+
+```kotlin
+fun fstype(fstype: String): VolumeBuilder
+```
+
+Set the inner guest filesystem for disk volumes (for example, `"ext4"`).
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">label()</span> / <span className="msb-hn">labels()</span>
+
+```kotlin
+fun label(key: String, value: String): VolumeBuilder
+fun labels(labels: Map<String, String>): VolumeBuilder
+```
+
+Attach one or more string key-value metadata labels to the volume.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">buildSpec()</span>
+
+```kotlin
+fun buildSpec(): VolumeCreateSpec
+```
+
+Materialize the immutable [`VolumeCreateSpec`](#volumecreatespec) without creating the volume on disk.
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">create()</span>
+
+```kotlin
+suspend fun create(): Volume
+```
+
+Validate the specification through `RustCore` when loaded, create the volume on the target engine, and return a [`Volume`](#volume) handle.
+
+## Mounting volumes on a sandbox
+
+Attach mounts to a sandbox with `SandboxBuilder.volume(guestPath) { ... }`. The DSL receiver is a [`MountBuilder`](#mountbuilder) bound to `guestPath`.
+
+```kotlin
+val sb = local.sandbox("dev")
+    .runtime(SandboxRuntimeName.VM)
+    .image("python")
+    .volume("/app/src") { bind("./src"); readonly(); noexec() }
+    .volume("/data") { named("shared-data") }
+    .volume("/var/lib/work") { owned(kind = VolumeKind.DISK, sizeMib = 2048) }
+    .volume("/scratch") { tmpfs(); size(256.MiB) }
+    .create()
+```
+
+### MountBuilder
+
+<p className="msb-member-group">Mount source selectors</p>
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">bind()</span>
+
+```kotlin
+fun bind(host: String): MountBuilder
+```
+
+Bind-mount a host directory into the sandbox. Relative paths are resolved against the working directory at creation time and persisted as absolute paths.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">named()</span>
+
+```kotlin
+fun named(name: String): MountBuilder
+```
+
+Mount a named volume using `NamedVolumeMode.ENSURE_EXISTS`.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">namedWith()</span>
+
+```kotlin
+fun namedWith(
+    name: String,
+    mode: NamedVolumeMode = NamedVolumeMode.ENSURE_EXISTS,
+    kind: VolumeKind = VolumeKind.DIR,
+    sizeMib: Int? = null,
+    quotaMib: Int? = null,
+): MountBuilder
+
+fun namedWith(
+    name: String,
+    mode: String,
+    kind: String = "dir",
+    sizeMib: Int? = null,
+    quotaMib: Int? = null,
+): MountBuilder
+```
+
+Mount a named volume with an explicit open/create mode (`EXISTING`, `CREATE`, or `ENSURE_EXISTS`), storage kind (`DIR` or `DISK`), and optional size or quota in MiB.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">owned()</span>
+
+```kotlin
+fun owned(options: OwnedVolumeOptions): MountBuilder
+fun owned(
+    kind: VolumeKind = VolumeKind.DIR,
+    sizeMib: Int? = null,
+    quotaMib: Int? = null,
+): MountBuilder
+```
+
+Attach private, sandbox-scoped storage that starts empty, persists across stop/start, and is deleted when the sandbox is destroyed.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">tmpfs()</span>
+
+```kotlin
+fun tmpfs(): MountBuilder
+```
+
+Mount an in-memory tmpfs filesystem. Pair with `size(...)` to bound capacity.
+
+#### <span className="msb-recv">mount.</span><span className="msb-hn">disk()</span>
+
+```kotlin
+fun disk(host: String): MountBuilder
+```
+
+Attach a host disk image file at `host`. Combine with `format(...)` and `fstype(...)` when needed.
+
+<p className="msb-member-group">Mount options and flags</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>readonly()</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Mount the filesystem read-only inside the guest.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>noexec()</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Disallow executing binaries from the mounted filesystem.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nosuid()</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Ignore set-user-ID and set-group-ID bits on the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>nodev()</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Do not interpret character or block special devices on the mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>size(mib: Int) / size(size: Mebibytes)</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Set capacity in MiB for tmpfs or disk mounts (for example, <code>256.MiB</code> or <code>4.GiB</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>quota(mib: Int) / quota(size: Mebibytes)</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Set metadata quota in MiB for directory mounts.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>format(format: String)</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Specify disk image format (for example, <code>"raw"</code> or <code>"qcow2"</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>fstype(fstype: String)</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Specify guest filesystem type (for example, <code>"ext4"</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>captured()</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Mark this mount for inclusion when capturing sandbox snapshots.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>statVirtualization(policy: String)</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Configure stat virtualization policy for directory mounts.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>hostPermissions(policy: String)</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Configure host permission handling policy for directory mounts.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>owner(uid: Int, gid: Int)</code><span className="msb-type">MountBuilder</span></div>
+    <div className="msb-param-desc">Override guest UID and GID reported for files on a directory mount.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>build()</code><span className="msb-type">VolumeMount</span></div>
+    <div className="msb-param-desc">Materialize the immutable <code>VolumeMount</code> data class.</div>
+  </div>
+</div>
+
+## Types and size helpers
+
+### VolumeKind
+
+```kotlin
+enum class VolumeKind(val wireValue: String) {
+    DIR("dir"),
+    DISK("disk"),
+}
+```
+
+### MountKind
+
+```kotlin
+enum class MountKind(val wireValue: String) {
+    BIND("bind"),
+    NAMED("named"),
+    OWNED("owned"),
+    TMPFS("tmpfs"),
+    DISK("disk"),
+}
+```
+
+### NamedVolumeMode
+
+```kotlin
+enum class NamedVolumeMode(val wireValue: String) {
+    EXISTING("existing"),
+    CREATE("create"),
+    ENSURE_EXISTS("ensure-exists"),
+}
+```
+
+### OwnedVolumeOptions
+
+```kotlin
+data class OwnedVolumeOptions(
+    val kind: VolumeKind = VolumeKind.DIR,
+    val sizeMib: Int? = null,
+    val quotaMib: Int? = null,
+)
+```
+
+### VolumeInfo
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>id</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Volume identifier.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>name</code><span className="msb-type">String</span></div>
+    <div className="msb-param-desc">Volume name.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>kind</code><a className="msb-type" href="#volumekind">VolumeKind</a></div>
+    <div className="msb-param-desc">Storage kind (<code>VolumeKind.DIR</code> or <code>VolumeKind.DISK</code>).</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>isDefault</code><span className="msb-type">Boolean</span></div>
+    <div className="msb-param-desc">Whether this is the default volume.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>quotaMib</code><span className="msb-type">Int?</span></div>
+    <div className="msb-param-desc">Configured metadata quota in MiB, if set.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>usedBytes</code><span className="msb-type">Long?</span></div>
+    <div className="msb-param-desc">Observed usage in bytes when reported by the backend.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>capacityBytes</code><span className="msb-type">Long?</span></div>
+    <div className="msb-param-desc">Disk capacity in bytes for disk volumes, if available.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>diskFormat</code><span className="msb-type">String?</span></div>
+    <div className="msb-param-desc">Disk image format, if applicable.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>diskFstype</code><span className="msb-type">String?</span></div>
+    <div className="msb-param-desc">Inner disk filesystem type, if applicable.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>labels</code><span className="msb-type">Map&lt;String, String&gt;</span></div>
+    <div className="msb-param-desc">Attached key-value labels.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>createdAtIso</code><span className="msb-type">String?</span></div>
+    <div className="msb-param-desc">ISO-8601 creation timestamp, if reported.</div>
+  </div>
+</div>
+
+### VolumeCreateSpec
+
+```kotlin
+data class VolumeCreateSpec(
+    val name: String,
+    val kind: VolumeKind = VolumeKind.DIR,
+    val quotaMib: Int? = null,
+    val sizeMib: Int? = null,
+    val format: String? = null,
+    val fstype: String? = null,
+    val labels: Map<String, String> = emptyMap(),
+)
+```
+
+### Mebibytes and size helpers
+
+`VolumeBuilder` and `MountBuilder` accept both raw `Int` MiB values and strongly typed `Mebibytes` values via capitalized `Int` extension properties (`.KiB`, `.MiB`, `.GiB`, `.TiB`) and top-level constructors (`KiB(n)`, `MiB(n)`, `GiB(n)`, `TiB(n)`):
+
+```kotlin
+val a = 512.MiB      // Mebibytes(512)
+val b = 2.GiB        // Mebibytes(2048)
+val c = GiB(20)      // Mebibytes(20480)
+val d = 1.TiB        // Mebibytes(1048576)
+val e = 2048.KiB     // Mebibytes(2)
+```
+
+## Errors
+
+Volume operations throw typed subclasses of [`MicrosandboxException`](/desktop/native/sdk/errors):
+
+- `VolumeAlreadyExistsException` (`MicrosandboxErrorCode.VOLUME_ALREADY_EXISTS`): a volume with the same name already exists.
+- `VolumeNotFoundException` (`MicrosandboxErrorCode.VOLUME_NOT_FOUND`): the named volume does not exist.
+- `InvalidConfigException` (`MicrosandboxErrorCode.INVALID_CONFIG`): invalid volume name, missing disk size, or invalid mount combination.
+- `UnsupportedOperationMicrosandboxException` / `SandboxRuntimeException`: backend or runtime failure (for example, attempting to remove a volume still mounted by a sandbox).

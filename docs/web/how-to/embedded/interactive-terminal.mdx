@@ -1,0 +1,91 @@
+---
+title: Embed a Linux terminal in a web app
+sidebarTitle: Interactive terminal
+"og:title": Embed a Linux terminal in a web app with xterm.js - Microsandbox
+description: Connect a browser Wasm Linux sandbox to xterm.js with persistent OPFS storage and automatic resize handling.
+icon: "terminal"
+---
+
+Boot an in-browser Linux microVM in a Web Worker and connect its PTY directly to an `xterm.js` terminal using `attachXterm`. Files written under `/workspace` persist across page reloads in the Origin Private File System (OPFS).
+
+## Prerequisites
+
+- Serve your web app over HTTPS (or `http://localhost`) with cross-origin isolation headers (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`). See [Frameworks and headers](/web/frameworks).
+- Install the Wasm SDK and `xterm.js`:
+
+```bash
+npm install @microsandbox/wasm @xterm/xterm @xterm/addon-fit
+```
+
+## Connect xterm.js to a browser sandbox
+
+<Steps>
+<Step title="Configure runtime assets and open the sandbox">
+
+Create a sandbox with an OPFS-backed workspace volume so files survive refreshes:
+
+```typescript TypeScript
+import { Microsandbox, Sandbox, attachXterm } from "@microsandbox/wasm";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import "@xterm/xterm/css/xterm.css";
+
+Microsandbox.configure({
+  wasmBaseUrl: "/msb/",
+  imageBaseUrl: "/images/",
+});
+
+const term = new Terminal({ cursorBlink: true, fontFamily: "ui-monospace, monospace" });
+const fit = new FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById("terminal")!);
+fit.fit();
+
+const sandbox = await Sandbox.builder("web-shell")
+  .image("alpine")
+  .memory(512)
+  .volume("/workspace", (m) => m.opfs("web-shell-workspace"))
+  .workdir("/workspace")
+  .onAssetProgress((p) => {
+    term.write(`\rLoading ${p.asset} (${Math.round(p.ratio * 100)}%)`);
+  })
+  .create();
+
+term.reset();
+```
+
+</Step>
+
+<Step title="Attach the PTY and handle window resizes">
+
+`attachXterm` opens a PTY session, forwards keystrokes and resize events to the guest, and cleans up listeners when you call `dispose()`:
+
+```typescript TypeScript
+const session = await attachXterm(sandbox, term, {
+  cmd: "/bin/sh",
+  cwd: "/workspace",
+  env: { TERM: "xterm-256color" },
+  onExit: ({ code }) => {
+    term.writeln(`\r\n[process exited with code ${code}]`);
+  },
+});
+
+const onResize = () => fit.fit();
+window.addEventListener("resize", onResize);
+
+// Clean up when the component unmounts
+window.addEventListener("beforeunload", () => {
+  window.removeEventListener("resize", onResize);
+  session.dispose();
+  void sandbox.stop();
+});
+```
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Terminal SDK reference](/web/sdk/typescript/terminal)
+- [Volumes and OPFS](/web/volumes)
+- [Frameworks and headers](/web/frameworks)

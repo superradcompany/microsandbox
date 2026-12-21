@@ -1,0 +1,144 @@
+---
+title: Pi coding agent
+sidebarTitle: Pi
+"og:title": Run Pi coding agent on Cloud - Microsandbox
+description: Run the Pi terminal coding agent inside a Microsandbox Cloud sandbox
+icon: "/images/recipes/agents/pi.svg"
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on CLI commands). Persistent named sandboxes and [Cloud volumes](/cloud/sandboxes/volumes) require a [paid plan](/cloud/pricing).
+
+Pi is a terminal coding agent distributed as a Node.js package. This guide pins the tested package version inside a Node.js Cloud sandbox and uploads your project into `/workspace`.
+
+## Run Pi
+
+<Steps>
+<Step title="Create the sandbox and upload your project">
+
+Create a persistent Cloud sandbox, then copy your local project directory into `/workspace` (local workstation directories cannot be mounted directly into Cloud microVMs). Replace `./my-project` with the project directory you want Pi to work on:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name pi-demo \
+  --cpus 2 --memory 2G --root-disk 4G \
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project pi-demo:/workspace
+```
+
+```powershell Windows
+msb create --remote --name pi-demo `
+  --cpus 2 --memory 2G --root-disk 4G `
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project pi-demo:/workspace
+```
+</CodeGroup>
+
+<Warning>
+  `msb copy` uploads every file in the directory recursively without applying `.gitignore` rules, including `.env` files, local credentials, and `.git`. Upload from a clean checkout or transfer committed files only with `git archive HEAD | msb exec --remote --stream <sandbox> -- tar -x -C /workspace`. If `/workspace` already exists (for example as a mounted volume), `msb copy ./my-project <sandbox>:/workspace` places files under `/workspace/my-project`.
+</Warning>
+
+<Tip>
+  Instead of uploading a local folder, you can clone a repository directly inside the sandbox, or pre-create a persistent [named volume](/cloud/sandboxes/volumes) (`msb volume create --remote my-workspace`) and pass `-v my-workspace:/workspace` on `msb create --remote`. Pass provider API keys safely with `--secret 'ENV_VAR@host'`; see [Secrets](/cloud/sandboxes/secrets).
+</Tip>
+
+</Step>
+
+<Step title="Install and start Pi">
+
+Start an interactive TTY session to install the pinned package and launch Pi:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -t -w /workspace pi-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @mariozechner/pi-coding-agent@0.73.1 &&
+  exec pi
+'
+```
+
+```powershell Windows
+msb exec --remote -t -w /workspace pi-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @mariozechner/pi-coding-agent@0.73.1 &&
+  exec pi
+'
+```
+</CodeGroup>
+
+The tested install downloads 188 packages and takes about a minute once the Node image is pulled. Configure a provider from the TUI when prompted.
+
+</Step>
+
+<Step title="Start another session">
+
+After leaving Pi, return to the same sandbox and workspace with:
+
+```sh
+msb exec --remote -t -w /workspace pi-demo -- pi
+```
+
+</Step>
+
+<Step title="Verify the installation">
+
+Exit Pi and run:
+
+```sh
+msb exec --remote pi-demo -- pi --version
+```
+
+The pinned example prints `0.73.1`.
+
+</Step>
+
+<Step title="Review and export changes">
+
+Review the diff inside the sandbox:
+
+```sh
+msb exec --remote pi-demo -- sh -lc 'cd /workspace && git status --short && git diff --stat && git diff'
+```
+
+Create a patch inside the sandbox:
+
+```sh
+msb exec --remote pi-demo -- sh -lc 'cd /workspace && git add -N . && git diff --binary > /tmp/pi.patch'
+```
+
+Copy the patch back to your host:
+
+```sh
+msb copy --remote pi-demo:/tmp/pi.patch ./pi.patch
+```
+
+Check that it applies cleanly before applying it:
+
+```sh
+git apply --check ./pi.patch
+```
+
+You can also push a branch from inside `/workspace` or copy specific output files back with [`msb copy`](/cloud/sandboxes/filesystem#copy-between-local-host-and-cloud-sandbox).
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox when finished:
+
+```sh
+msb stop --remote pi-demo
+msb rm --remote pi-demo
+```
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Pi repository](https://github.com/badlogic/pi-mono)
+- [Cloud filesystem and copy](/cloud/sandboxes/filesystem)
+- [Cloud secrets](/cloud/sandboxes/secrets)

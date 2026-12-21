@@ -153,8 +153,8 @@ For Docker-based workflows, pass `/dev/kvm` into the container. See [Run microsa
 
 On Linux x86 hosts, `msb doctor` reports the interrupt acceleration setting when it can read the relevant KVM capability.
 
-- **AMD** — Look for `KVM AVIC`. An enabled host reports `enabled` or `enabled (x2AVIC available)`.
-- **Intel** — Look for `KVM APICv`. An enabled host reports `enabled by KVM policy`.
+- **AMD:** Look for `KVM AVIC`. An enabled host reports `enabled` or `enabled (x2AVIC available)`.
+- **Intel:** Look for `KVM APICv`. An enabled host reports `enabled by KVM policy`.
 
 These checks describe the host. They can’t tell you whether a specific VM used interrupt acceleration.
 

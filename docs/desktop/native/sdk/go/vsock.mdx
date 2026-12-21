@@ -34,8 +34,8 @@ Append one or more guest-to-host VSock routes to the sandbox configuration.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `HostSocket` | `string` | — | Existing Unix socket or local Windows named-pipe path |
-| `Port` | `uint32` | — | Guest-facing port on host CID `2` |
+| `HostSocket` | `string` | None | Existing Unix socket or local Windows named-pipe path |
+| `Port` | `uint32` | None | Guest-facing port on host CID `2` |
 | `SocketType` | `VsockSocketType` | `""` (stream) | Stream or datagram message semantics |
 
 Use `VsockSocketTypeDgram` for a datagram route. Datagram routes are unavailable on Windows. Host paths must be absolute, and each socket type and port pair must be unique.

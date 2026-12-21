@@ -1,0 +1,156 @@
+---
+title: Automate a browser
+sidebarTitle: Playwright
+"og:title": Run Playwright on Cloud - Microsandbox
+description: Capture pages or expose a remote browser server without a GPU
+icon: "globe"
+---
+
+Headless Chromium does not require GPU acceleration. This guide uses Microsoft's Playwright image on Cloud to capture a screenshot and optionally run a persistent browser server for a local test runner or agent.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on each CLI command). Persistent named sandboxes require a [paid plan](/cloud/pricing).
+
+<Note>
+  The Playwright image is large. Its first pull can take several minutes, while cached browser launches are much faster. Capture a [Cloud disk snapshot](/cloud/sandboxes/snapshots) of a prepared browser sandbox for repeated jobs.
+</Note>
+
+## Use Playwright
+
+<Steps>
+
+<Step title="Capture a screenshot">
+
+Create a Cloud sandbox and run Playwright inside it to capture a screenshot:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote mcr.microsoft.com/playwright:v1.61.0-noble \
+  --name playwright-shot \
+  --cpus 2 --memory 2G --root-disk 4G
+
+msb exec --remote playwright-shot -- sh -lc '
+  npx -y playwright@1.61.0 screenshot \
+    --browser chromium \
+    https://example.com \
+    /root/example.png &&
+  stat -c "%s bytes" /root/example.png
+'
+```
+
+```powershell Windows
+msb create --remote mcr.microsoft.com/playwright:v1.61.0-noble `
+  --name playwright-shot `
+  --cpus 2 --memory 2G --root-disk 4G
+
+msb exec --remote playwright-shot -- sh -lc '
+  npx -y playwright@1.61.0 screenshot \
+    --browser chromium \
+    https://example.com \
+    /root/example.png &&
+  stat -c "%s bytes" /root/example.png
+'
+```
+</CodeGroup>
+
+Copy the screenshot out of the running sandbox:
+
+```sh
+msb copy --remote playwright-shot:/root/example.png ./example.png
+```
+
+The smoke test used for this guide produced a valid 15,909-byte PNG. Rendering can vary slightly between releases and environments, so verify the file rather than asserting an exact byte count.
+
+</Step>
+
+<Step title="Optional: run a remote server">
+
+Create a sandbox and start a Playwright server in the background, bound to guest loopback (`127.0.0.1:3000`):
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name playwright-server \
+  --cpus 2 --memory 2G --root-disk 4G \
+  mcr.microsoft.com/playwright:v1.61.0-noble
+
+msb exec --remote --no-tty playwright-server -- \
+  sh -c 'setsid npx -y playwright@1.61.0 run-server --host 127.0.0.1 --port 3000 >/tmp/playwright.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name playwright-server `
+  --cpus 2 --memory 2G --root-disk 4G `
+  mcr.microsoft.com/playwright:v1.61.0-noble
+
+msb exec --remote --no-tty playwright-server -- `
+  sh -c 'setsid npx -y playwright@1.61.0 run-server --host 127.0.0.1 --port 3000 >/tmp/playwright.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+`setsid` starts the Playwright server in its own session with output written to `/tmp/playwright.log`, so it keeps running after `msb exec --remote` exits.
+
+Follow `/tmp/playwright.log` until the server prints its listening message, then press `Ctrl+C`:
+
+```sh
+msb exec --remote playwright-server -- tail -f /tmp/playwright.log
+```
+
+To connect privately from your local machine, authorize your SSH public key for `playwright-server` in the dashboard (see [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)) and forward port `3000` over SSH. Replace `<slug>` with the sandbox slug from the dashboard:
+
+```sh
+ssh -N -L 3000:127.0.0.1:3000 <slug>@msb.run
+```
+
+In another terminal, verify the forwarded endpoint:
+
+<CodeGroup>
+```sh macOS & Linux
+curl http://127.0.0.1:3000/
+```
+
+```powershell Windows
+curl.exe http://127.0.0.1:3000/
+```
+</CodeGroup>
+
+The server returns `Running`. Connect a matching Playwright client to `ws://127.0.0.1:3000/`. Keep the client and server versions aligned.
+
+<Warning>
+  `playwright run-server` has no built-in authentication. Do not publish it on a public [Cloud Service](/cloud/sandboxes/services) URL without an authenticated reverse proxy in front of it. Use [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh) port forwarding so only authorized SSH keys can reach the browser server.
+</Warning>
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandboxes:
+
+```sh
+msb stop --remote playwright-shot
+msb rm --remote playwright-shot
+msb stop --remote playwright-server
+msb rm --remote playwright-server
+```
+
+Delete the copied screenshot only if you no longer need it:
+
+<CodeGroup>
+```sh macOS & Linux
+rm ./example.png
+```
+
+```powershell Windows
+Remove-Item ./example.png
+```
+</CodeGroup>
+
+</Step>
+
+</Steps>
+
+## Reference
+
+- [Playwright Docker images](https://playwright.dev/docs/docker)
+- [Playwright remote connections](https://playwright.dev/docs/api/class-browsertype#browser-type-connect)
+- [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh)
+- [Cloud snapshots](/cloud/sandboxes/snapshots)
+- [Cloud filesystem](/cloud/sandboxes/filesystem)

@@ -1,6 +1,8 @@
 ---
 title: "Sandbox"
-description: "Create and manage a sandbox with Kotlin on our cloud."
+sidebarTitle: "Sandbox"
+"og:title": "Kotlin Cloud sandbox SDK - Microsandbox"
+description: "Create and manage Cloud sandboxes with the Kotlin SDK."
 ---
 
 [Set up access to Cloud](/cloud/overview) and set `MSB_API_KEY` in the process that runs this code. `RemoteContext.fromEnv()` reads the key and the optional `MSB_API_URL`. Use `RemoteContext.fromProfile("work")` for a saved profile. Call suspending methods from a coroutine and close the context with `.use { ... }` when you finish.
@@ -11,6 +13,8 @@ import dev.microsandbox.*
 RemoteContext.fromEnv().use { remote ->
     val sb = remote.sandbox("workspace")
         .image("alpine")
+        .cpus(2)
+        .memory(512.MiB)
         .create()
 }
 ```
@@ -18,16 +22,20 @@ RemoteContext.fromEnv().use { remote ->
 ## RemoteContext
 
 ```kotlin
-class RemoteContext(apiKey: String, url: String? = null, requestTimeoutMs: Long? = null) : AutoCloseable
+class RemoteContext(options: RemoteContextOptions) : AutoCloseable
+constructor(apiKey: String, url: String? = null, requestTimeoutMs: Long? = null)
 RemoteContext.fromEnv(): RemoteContext
 RemoteContext.fromProfile(name: String): RemoteContext
 fun sandbox(name: String = "sandbox"): SandboxBuilder
 ```
 
+Use `remote.sandbox("name")` to configure `image`, `cpus`, `memory`, `env`, `envs`, `label`, `labels`, `workdir`, `shell`, `user`, `ephemeral`, `maxDurationSeconds`, `idleTimeoutSeconds`, `volume`, `network`, `secret`, and `secretEnv`, then call `.create()` or `.connectOrCreate()`.
+
 Pass `remote.engine` to `Sandbox` companion helpers to target your remote context:
 
 ```kotlin
 suspend fun Sandbox.get(name: String, engine: SandboxEngine? = null): Sandbox
+suspend fun Sandbox.getRunning(name: String, engine: SandboxEngine? = null): Sandbox
 suspend fun Sandbox.list(engine: SandboxEngine? = null): SandboxPage
 suspend fun Sandbox.start(name: String, engine: SandboxEngine? = null): Sandbox
 suspend fun Sandbox.remove(name: String, engine: SandboxEngine? = null)
@@ -35,15 +43,25 @@ suspend fun Sandbox.remove(name: String, engine: SandboxEngine? = null)
 
 ## Manage the sandbox
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span> / <span className="msb-hn">configJson()</span>
 
 ```kotlin
 suspend fun info(): SandboxInfo
 suspend fun status(): SandboxStatus
 fun config(): SandboxConfig
+suspend fun configJson(): JsonObject
 ```
 
-Inspect live metadata, lifecycle state, and persisted configuration.
+Inspect live metadata, lifecycle state, cached configuration, or the live backend configuration JSON.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
+
+```kotlin
+suspend fun ping(): SandboxPingResult
+suspend fun touch(): SandboxTouchResult
+```
+
+Check sandbox responsiveness (`latencyMs`) or reset the idle timeout timer on a running sandbox.
 
 <Note>
 Bounded historical `logs()` and SDK `metrics()` are not supported on Cloud and return unsupported or local-only errors. Stream live output while the sandbox runs, or view metrics through the Cloud dashboard and REST API. See [Cloud monitoring](/cloud/monitoring).
@@ -58,3 +76,12 @@ suspend fun destroy()
 ```
 
 Gracefully stop, cleanly restart, or permanently destroy the sandbox.
+
+## Reference
+
+- [Cloud sandboxes overview](/cloud/sandboxes/overview)
+- [Kotlin execution SDK](/cloud/sdk/kotlin/execution)
+- [Kotlin volumes SDK](/cloud/sdk/kotlin/volumes)
+- [Kotlin networking SDK](/cloud/sdk/kotlin/networking)
+- [Kotlin secrets SDK](/cloud/sdk/kotlin/secrets)
+- [Kotlin SSH SDK](/cloud/sdk/kotlin/ssh)

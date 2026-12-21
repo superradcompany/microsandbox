@@ -1,0 +1,147 @@
+---
+title: code-server
+"og:title": Run code-server on Cloud - Microsandbox
+description: Open an isolated VS Code workspace in the browser
+icon: "code"
+---
+
+Run VS Code in a hosted Cloud microVM when you want an editable Linux workspace without installing its tools or extensions on your local machine. The project is copied into the sandbox, so edits stay isolated until you explicitly copy them back.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and select Cloud for your shell (`export MSB_BACKEND=remote`, or `$env:MSB_BACKEND = "remote"` in PowerShell, or a Cloud profile via `msb context use`). `msb service` commands require an active Cloud backend or profile rather than `--remote`. Persistent named sandboxes require a [paid plan](/cloud/pricing).
+
+## Use the editor
+
+<Steps>
+<Step title="Start the editor">
+
+Generate a strong password in your local shell so the editor is protected before you expose it on a public Cloud Service URL:
+
+<CodeGroup>
+```sh macOS & Linux
+export CODE_SERVER_PASSWORD="$(openssl rand -hex 24)"
+```
+
+```powershell Windows
+$bytes = New-Object byte[] 24
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+$env:CODE_SERVER_PASSWORD = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+```
+</CodeGroup>
+
+Create the sandbox and launch `code-server` in its own session with password authentication enabled:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name code-server-demo \
+  --cpus 2 --memory 2G --root-disk 4G \
+  -e PASSWORD="$CODE_SERVER_PASSWORD" \
+  codercom/code-server:4.130.0
+msb exec --remote --no-tty code-server-demo -- \
+  sh -c 'setsid code-server --bind-addr 0.0.0.0:8080 --auth password /home/coder/project >/tmp/code-server.log 2>&1 </dev/null &'
+```
+
+```powershell Windows
+msb create --remote --name code-server-demo `
+  --cpus 2 --memory 2G --root-disk 4G `
+  -e "PASSWORD=$env:CODE_SERVER_PASSWORD" `
+  codercom/code-server:4.130.0
+msb exec --remote --no-tty code-server-demo -- `
+  sh -c 'setsid code-server --bind-addr 0.0.0.0:8080 --auth password /home/coder/project >/tmp/code-server.log 2>&1 </dev/null &'
+```
+</CodeGroup>
+
+`setsid` starts `code-server` in its own session so it keeps running after `msb exec --remote` exits. To inspect startup output, run `msb exec --remote code-server-demo -- cat /tmp/code-server.log`.
+
+</Step>
+
+<Step title="Publish a Cloud Service">
+
+Create a [Cloud Service](/cloud/sandboxes/services) targeting guest port `8080` to get a public HTTPS URL. Choose another slug if `code-server-demo` is already taken:
+
+```sh
+msb service create code-server-demo --target code-server-demo:8080
+```
+
+Note the `https://...` URL printed by the command. Cloud terminates TLS at the Service gateway and forwards HTTP and WebSocket traffic to the editor.
+
+<Warning>
+  Cloud Service URLs are public. Always run `code-server` with `--auth password` and a strong random password, never `--auth none`, and remove the Service when you finish.
+</Warning>
+
+</Step>
+
+<Step title="Add a project">
+
+Replace `./my-project` with the directory you want to edit, then copy it into the running sandbox:
+
+```sh
+msb copy --remote ./my-project/. code-server-demo:/home/coder/project
+msb exec --remote -u root code-server-demo -- chown -R coder:coder /home/coder/project
+```
+
+Open the Service HTTPS URL from the previous step and sign in with the `CODE_SERVER_PASSWORD` value you generated. The editor, terminal, extensions, and project commands all run inside the Cloud microVM.
+
+</Step>
+
+<Step title="Check the service">
+
+Replace `<service-url>` with the URL from `msb service inspect code-server-demo`:
+
+<CodeGroup>
+```sh macOS & Linux
+curl -fsSI "<service-url>/" | head -n 1
+```
+
+```powershell Windows
+curl.exe -fsSI "<service-url>/" | Select-Object -First 1
+```
+</CodeGroup>
+
+A healthy server responds with an HTTP status line, usually a redirect to the login page or workspace.
+
+</Step>
+
+<Step title="Copy changes back">
+
+Export the edited project into a new local directory:
+
+```sh
+msb copy --remote code-server-demo:/home/coder/project ./code-server-output
+```
+
+Review `code-server-output` before merging its changes into your original checkout.
+
+</Step>
+
+<Step title="Clean up">
+
+Remove the Service, stop the sandbox, and delete it:
+
+```sh
+msb service remove code-server-demo
+msb stop --remote code-server-demo
+msb rm --remote code-server-demo
+```
+
+Clear the password from your local shell:
+
+<CodeGroup>
+```sh macOS & Linux
+unset CODE_SERVER_PASSWORD
+```
+
+```powershell Windows
+Remove-Item Env:CODE_SERVER_PASSWORD
+```
+</CodeGroup>
+
+</Step>
+</Steps>
+
+## Reference
+
+- [code-server documentation](https://coder.com/docs/code-server)
+- [Cloud Services](/cloud/sandboxes/services)
+- [Cloud filesystem](/cloud/sandboxes/filesystem)

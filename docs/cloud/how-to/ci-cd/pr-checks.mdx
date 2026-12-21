@@ -1,0 +1,106 @@
+---
+title: Run isolated PR checks
+sidebarTitle: PR checks
+"og:title": Run isolated PR checks on Cloud - Microsandbox
+description: Stream a commit into a bounded Cloud microVM and run its tests there
+icon: "check-double"
+---
+
+Boot a clean Cloud worker, transfer only committed files into it, and run the pull request's install and test commands inside the remote microVM. Your CI runner never executes code from the checkout.
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` to each CLI command). Persistent named sandboxes require a [paid plan](/cloud/pricing).
+
+<Note>
+  Because the microVM executes on Microsandbox Cloud, standard hosted CI runners (GitHub Actions, GitLab CI, CircleCI, and similar services) do not need KVM or nested virtualization. Cloud offloads the microVM over HTTPS without special runner hardware.
+</Note>
+
+This guide uses Node.js. The same `create -> copy -> exec` shape works for other toolchains.
+
+## Run the checks
+
+<Steps>
+<Step title="Create the worker">
+
+Use a unique sandbox name per CI run (for example `pr-check-$GITHUB_RUN_ID`) so concurrent pull requests never collide:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name pr-check \
+  --cpus 2 --memory 2G --root-disk 3G --max-duration 10m \
+  --net-default deny \
+  --net-rule 'allow@registry.npmjs.org:tcp:443' \
+  --security restricted \
+  node:24.18.1-bookworm-slim
+msb exec --remote --user root pr-check -- install -d -o node -g node /workspace
+```
+
+```powershell Windows
+msb create --remote --name pr-check `
+  --cpus 2 --memory 2G --root-disk 3G --max-duration 10m `
+  --net-default deny `
+  --net-rule 'allow@registry.npmjs.org:tcp:443' `
+  --security restricted `
+  node:24.18.1-bookworm-slim
+msb exec --remote --user root pr-check -- install -d -o node -g node /workspace
+```
+</CodeGroup>
+
+Only the npm registry is reachable. Do not pass CI secrets into this worker.
+
+</Step>
+
+<Step title="Copy the commit">
+
+<CodeGroup>
+```sh macOS & Linux
+git archive HEAD | \
+  msb exec --remote --stream --user node pr-check -- tar -x -C /workspace
+```
+
+```powershell Windows
+git archive --format=tar --output=pr-check.tar HEAD
+msb copy --remote ./pr-check.tar pr-check:/tmp/pr-check.tar
+msb exec --remote --user node pr-check -- tar -x -f /tmp/pr-check.tar -C /workspace
+Remove-Item ./pr-check.tar
+```
+</CodeGroup>
+
+`git archive` excludes `.git`, checkout credentials, and uncommitted host files. In CI, make sure `HEAD` is the exact pull-request commit you intend to test.
+
+</Step>
+
+<Step title="Install and test">
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote --timeout 8m \
+  --user node --workdir /workspace \
+  --rlimit nproc=256 --rlimit nofile=1024 \
+  pr-check -- sh -lc 'npm ci && npm test'
+```
+
+```powershell Windows
+msb exec --remote --timeout 8m `
+  --user node --workdir /workspace `
+  --rlimit nproc=256 --rlimit nofile=1024 `
+  pr-check -- sh -lc 'npm ci && npm test'
+```
+</CodeGroup>
+
+Package lifecycle scripts and tests execute inside the Cloud microVM. Their exit code becomes the `msb exec --remote` exit code, so the same command works directly in CI pipelines.
+
+If the project installs from another registry, add the smallest required network rule. For fully offline checks, install reviewed dependencies once into a base sandbox, capture a Cloud disk snapshot, and restore each worker with `--no-net`; see [Snapshots](/cloud/sandboxes/snapshots).
+
+</Step>
+
+<Step title="Clean up">
+
+```sh
+msb stop --remote pr-check
+msb rm --remote pr-check
+```
+
+`--max-duration 10m` also stops an abandoned worker automatically if a CI job is canceled before the cleanup step runs.
+
+</Step>
+</Steps>

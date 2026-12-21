@@ -1,0 +1,149 @@
+---
+title: Codex CLI
+sidebarTitle: Codex
+"og:title": Run Codex CLI on Cloud - Microsandbox
+description: Run OpenAI Codex CLI inside a Microsandbox Cloud sandbox
+icon: "/images/recipes/agents/codex.svg"
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on CLI commands). Persistent named sandboxes and [Cloud volumes](/cloud/sandboxes/volumes) require a [paid plan](/cloud/pricing).
+
+This guide installs a pinned Codex CLI release inside a Node.js Cloud sandbox and uploads your project with `msb copy`. Codex works on the copied project inside `/workspace`, while its executable, authentication, configuration, and sessions stay inside the sandbox.
+
+## Run Codex CLI
+
+<Steps>
+<Step title="Create the sandbox and upload your project">
+
+Create a persistent Cloud sandbox, then copy your local project directory into `/workspace` (local workstation directories cannot be mounted directly into Cloud microVMs). Replace `./my-project` with the project directory you want Codex to work on:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name codex-demo \
+  --cpus 2 --memory 2G --root-disk 4G \
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project codex-demo:/workspace
+```
+
+```powershell Windows
+msb create --remote --name codex-demo `
+  --cpus 2 --memory 2G --root-disk 4G `
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project codex-demo:/workspace
+```
+</CodeGroup>
+
+<Warning>
+  `msb copy` uploads every file in the directory recursively without applying `.gitignore` rules, including `.env` files, local credentials, and `.git`. Upload from a clean checkout or transfer committed files only with `git archive HEAD | msb exec --remote --stream <sandbox> -- tar -x -C /workspace`. If `/workspace` already exists (for example as a mounted volume), `msb copy ./my-project <sandbox>:/workspace` places files under `/workspace/my-project`.
+</Warning>
+
+<Tip>
+  Instead of uploading a local folder, you can clone a repository directly inside the sandbox, or pre-create a persistent [named volume](/cloud/sandboxes/volumes) (`msb volume create --remote my-workspace`) and pass `-v my-workspace:/workspace` on `msb create --remote` so your workspace survives sandbox replacement. If you authenticate with an API key, pass `--secret 'OPENAI_API_KEY@api.openai.com'` on `msb create --remote` so the real credential stays outside the guest; see [Secrets](/cloud/sandboxes/secrets).
+</Tip>
+
+</Step>
+
+<Step title="Install and start Codex">
+
+Start an interactive TTY session to install the pinned package and launch Codex:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -t -w /workspace codex-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @openai/codex@0.148.0 &&
+  exec codex
+'
+```
+
+```powershell Windows
+msb exec --remote -t -w /workspace codex-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @openai/codex@0.148.0 &&
+  exec codex
+'
+```
+</CodeGroup>
+
+On first launch, choose Sign in with Device Code or provide an API key. Device-code sign-in completes in a browser on your host while the resulting Codex credentials are stored on the sandbox's root disk.
+
+</Step>
+
+<Step title="Start another session">
+
+After leaving Codex, return to the same sandbox and workspace with:
+
+```sh
+msb exec --remote -t -w /workspace codex-demo -- codex
+```
+
+The sandbox root disk retains the files under `/root/.codex`, including authentication, configuration, and session history across `msb stop --remote` and `msb start --remote`.
+
+</Step>
+
+<Step title="Verify the installation">
+
+Exit the TUI and run:
+
+```sh
+msb exec --remote codex-demo -- codex --version
+```
+
+The pinned example prints `codex-cli 0.148.0`.
+
+</Step>
+
+<Step title="Review and export changes">
+
+Review the diff inside the sandbox:
+
+```sh
+msb exec --remote codex-demo -- sh -lc 'cd /workspace && git status --short && git diff --stat && git diff'
+```
+
+Create a patch inside the sandbox:
+
+```sh
+msb exec --remote codex-demo -- sh -lc 'cd /workspace && git add -N . && git diff --binary > /tmp/codex.patch'
+```
+
+Copy the patch back to your host:
+
+```sh
+msb copy --remote codex-demo:/tmp/codex.patch ./codex.patch
+```
+
+Check that it applies cleanly before applying it:
+
+```sh
+git apply --check ./codex.patch
+```
+
+You can also push a branch from inside `/workspace` or copy specific output files back with [`msb copy`](/cloud/sandboxes/filesystem#copy-between-local-host-and-cloud-sandbox).
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox when finished to end compute and storage charges:
+
+```sh
+msb stop --remote codex-demo
+msb rm --remote codex-demo
+```
+
+Removing the sandbox also removes its Codex credentials, configuration, and sessions.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Codex CLI](https://developers.openai.com/codex/cli/)
+- [Codex CLI repository](https://github.com/openai/codex)
+- [Cloud filesystem and copy](/cloud/sandboxes/filesystem)
+- [Cloud secrets](/cloud/sandboxes/secrets)

@@ -1,0 +1,85 @@
+---
+title: Run untrusted code in a browser worker
+sidebarTitle: Sandboxed code runner
+"og:title": Run untrusted Python or shell code in a browser sandbox - Microsandbox
+description: Execute user-submitted scripts inside a networkless browser Wasm Linux sandbox with streaming output and hard timeouts.
+icon: "code"
+---
+
+Execute user-submitted Python, Node.js, or shell code entirely client-side inside a Web Worker with zero server compute. Network access is disabled and execution is bounded by memory and command timeouts.
+
+## Prerequisites
+
+- Serve your page with COOP/COEP headers for Web Worker isolation; see [Frameworks and headers](/web/frameworks).
+- Install `@microsandbox/wasm` and host a Python or Alpine EROFS image under `/images/`:
+
+```bash
+npm install @microsandbox/wasm
+```
+
+## Run user code with streaming output
+
+<Steps>
+<Step title="Start an offline sandbox">
+
+Disable networking and mount an in-memory directory for scratch inputs so each run starts clean:
+
+```typescript TypeScript
+import { Microsandbox, Sandbox } from "@microsandbox/wasm";
+
+Microsandbox.configure({
+  wasmBaseUrl: "/msb/",
+  imageBaseUrl: "/images/",
+});
+
+const sandbox = await Sandbox.builder("code-runner")
+  .image("python-3.12")
+  .memory(512)
+  .disableNetwork()
+  .volume("/workspace", (m) => m.memory({ "input.json": '{"values":[3,1,4,1,5]}' }))
+  .workdir("/workspace")
+  .create();
+```
+
+</Step>
+
+<Step title="Write user code and stream stdout/stderr">
+
+Write the user's script through the guest filesystem API and stream output line-by-line with a 10-second timeout:
+
+```typescript TypeScript
+export async function runUserScript(
+  code: string,
+  onChunk: (stream: "stdout" | "stderr", text: string) => void,
+): Promise<number> {
+  await sandbox.fs().write("/workspace/main.py", code);
+
+  const handle = await sandbox.execStreamWith("python3", (b) =>
+    b.args(["/workspace/main.py"]).cwd("/workspace").timeout(10_000),
+  );
+
+  const decoder = new TextDecoder();
+  let exitCode = -1;
+
+  for await (const event of handle) {
+    if (event.kind === "stdout" || event.kind === "stderr") {
+      onChunk(event.kind, decoder.decode(event.data, { stream: true }));
+    } else if (event.kind === "exited") {
+      exitCode = event.code;
+    }
+  }
+
+  return exitCode;
+}
+```
+
+To reset state between untrusted submissions without rebooting from scratch, capture a snapshot right after boot (`await sandbox.snapshot("clean")`) and restore from it with `Sandbox.restoreFrom("clean", ...)`.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Commands and streaming](/web/commands)
+- [Snapshots and checkpoints](/web/snapshots)
+- [TypeScript Sandbox SDK](/web/sdk/typescript/sandbox)

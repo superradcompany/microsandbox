@@ -19,20 +19,24 @@ Cloud manages the hypervisor, storage, and network perimeter for you. Some local
 
 See [Pricing](/cloud/pricing) for rates and included credits, and [Service limits](/cloud/services) for forwarding details.
 
-## Key differences from local sandboxes
+## How Cloud differs from local
 
-- **Snapshots:** Disk-only from stopped persistent sandboxes. Full memory checkpoints, live forks, and `.msb` archive imports are unavailable. See [Snapshots](/cloud/sandboxes/snapshots).
-- **Resizing:** Set CPU, memory, and mounts at creation; start a new sandbox to change size. Only [secrets](/cloud/sandboxes/secrets) can be updated on a running sandbox.
-- **Volumes:** Pre-create [named volumes](/cloud/sandboxes/volumes) (whole GiB quotas) before mounting. Host bind mounts and inline volume creation are rejected.
-- **Background jobs:** Detached jobs (`execDetached`) are unsupported. Run long-lived processes in a persistent sandbox and expose them with a [Service](/cloud/sandboxes/services).
-- **Logs and metrics:** Live log streaming is supported, while bounded historical SDK logs and SDK `metrics()` return unsupported errors. Use [Monitoring](/cloud/monitoring) or the REST API for metrics and retained logs.
-- **Access:** Use a [Service](/cloud/sandboxes/services) for public HTTPS URLs or [SSH](/cloud/sandboxes/ssh) for an interactive shell.
+| Area | Available on Cloud | Not available |
+| --- | --- | --- |
+| [Snapshots](/cloud/sandboxes/snapshots) | Disk snapshots from stopped persistent sandboxes | Full memory checkpoints, live forks, archive imports |
+| **Resizing** | Fixed CPU, memory, and mounts; update [secrets](/cloud/sandboxes/secrets) live | Live CPU, memory, or root disk resizing |
+| [Volumes](/cloud/sandboxes/volumes) | Named directory volumes (whole GiB quotas), default ensure-exists mounts, bind and disk-image mounts from your Cloud default volume | Mounting local machine directories, named disk volumes, sandbox-owned volumes, custom inline volume options |
+| **Background jobs** | Long-lived processes in persistent sandboxes | Detached background job management |
+| [Logs and metrics](/cloud/monitoring) | Live log streaming, dashboard monitoring, REST API | Historical SDK log queries, SDK metrics polling |
+| **Access** | Public HTTPS [Services](/cloud/sandboxes/services) and [SSH](/cloud/sandboxes/ssh) | Direct host port publishing |
 
-## Local-only options rejected on Cloud
+## Rejected local-only options
 
-Because Cloud owns the host perimeter, validation rejects these local settings up front:
+Cloud owns the host perimeter, so validation rejects local host settings up front:
 
-- **Runtime and compute:** `--wasm` / `--vm` runtime selection, nested virtualization, CPU/memory resize ceilings, and host CPU affinity.
-- **Images and storage:** custom registry CA bundles, local image caches, inline named-volume creation, sandbox-owned local storage, non-managed root disks, and host bind mounts.
-- **Networking:** direct host port mappings, custom DNS resolvers, host CA trust, rate limiting, custom NAT64 prefixes, outbound proxies, HTTP deny responses, inbound TCP tuning, and vsock.
-- **Secrets and telemetry:** store-backed secret sources and local metrics sampling overrides.
+| Category | Rejected settings |
+| --- | --- |
+| **Runtime and compute** | Local runtime selection, nested virtualization, live resize ceilings, host CPU affinity |
+| **Images and storage** | Custom registry CA bundles, local image caches, named disk volumes, custom inline volume options, sandbox-owned storage, unmanaged root disks |
+| **Networking** | Direct host port bindings, custom DNS resolvers, host CA trust, rate limiting, custom NAT64 prefixes, outbound proxies, custom HTTP deny responses, inbound TCP tuning, vsock |
+| **Secrets and telemetry** | Local secret stores, local metrics sampling overrides |

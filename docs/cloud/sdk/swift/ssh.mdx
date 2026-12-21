@@ -1,0 +1,100 @@
+---
+title: "SSH"
+sidebarTitle: "SSH"
+"og:title": "Swift Cloud SSH SDK - Microsandbox"
+description: "Run commands over native in-process SSH on Cloud sandboxes with the Swift SDK."
+---
+
+Connect to a running Cloud sandbox using `RemoteContext` and run commands over an in-process native SSH session without opening a TCP listener or requiring a local `ssh` binary. Closing the session leaves the sandbox running for another connection.
+
+```swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await Sandbox.get("workshop", engine: remote.engine)
+
+let out = try await sb.sshExec("uname -a")
+print(out.stdout(), terminator: "")
+```
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">sshExec()</span>
+
+```swift
+public func sshExec(_ command: String, inactivityTimeoutSecs: Int? = nil) async throws -> ExecOutput
+```
+
+Open a native SSH session to the running sandbox, execute `command`, close the session, and return `ExecOutput`.
+
+### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `command` | `String` | Command string to execute over SSH. |
+| `inactivityTimeoutSecs` | `Int?` | Idle timeout in seconds. Pass `nil` for the 10-minute (600s) default, or `0` to disable the inactivity timeout. |
+
+```swift
+let out = try await sb.sshExec("make test", inactivityTimeoutSecs: 1800)
+if out.success {
+    print(out.stdout())
+} else {
+    print("exit \(out.code): \(out.stderr())")
+}
+```
+
+### Return value (`ExecOutput`)
+
+Non-zero exit codes are returned in `ExecOutput` rather than throwing an error.
+
+```swift
+public struct ExecOutput: Sendable, Equatable {
+    public let code: Int
+    public var success: Bool
+    public var status: ExitStatus
+    public let stdoutBytes: Data
+    public let stderrBytes: Data
+    public func stdout() -> String
+    public func stderr() -> String
+}
+```
+
+## Error handling
+
+Transport, lifecycle, and backend failures throw `MicrosandboxError`, exposing a typed `code` (`MicrosandboxErrorCode`) and diagnostic `message`:
+
+```swift
+do {
+    let out = try await sb.sshExec("uname -a", inactivityTimeoutSecs: 300)
+    print(out.stdout())
+} catch let err as MicrosandboxError {
+    switch err.code {
+    case .sandboxNotRunning:
+        print("Start the sandbox before running sshExec: \(err.message)")
+    case .unsupported, .unsupportedOperation:
+        print("Native SSH is unavailable in this build: \(err.message)")
+    default:
+        print("[\(err.code.rawValue)] \(err.message)")
+    }
+}
+```
+
+## Scope and Hosted SSH
+
+Swift exposes one-shot `sshExec(_:inactivityTimeoutSecs:)` only; it does not expose interactive PTY SSH shells, persistent `SshClient` handles, or SFTP sessions.
+
+<Note>
+For interactive terminal access with OpenSSH, add your SSH public key to the sandbox (or organization) in the Cloud dashboard and connect through Hosted SSH at `msb.run`:
+
+```bash
+ssh -i ~/.ssh/id_ed25519 devbox@msb.run
+```
+
+Replace `devbox` with the sandbox slug shown in the dashboard. Use `devbox+app@msb.run` to pick a specific guest user.
+</Note>
+
+## Reference
+
+- [SSH guide](/cloud/sandboxes/ssh)
+- [Swift execution SDK](/cloud/sdk/swift/execution)
+- [Swift sandbox SDK](/cloud/sdk/swift/sandbox)

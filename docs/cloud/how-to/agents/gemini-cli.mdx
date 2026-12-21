@@ -1,0 +1,150 @@
+---
+title: Gemini CLI
+sidebarTitle: Gemini CLI
+"og:title": Run Gemini CLI on Cloud - Microsandbox
+description: Run Google's Gemini CLI inside a Microsandbox Cloud sandbox
+icon: "/images/recipes/agents/gemini-cli.svg"
+---
+
+[Set your API key](/cloud/quickstart#set-your-api-key) and run `export MSB_BACKEND=remote` (or pass `--remote` on CLI commands). Persistent named sandboxes and [Cloud volumes](/cloud/sandboxes/volumes) require a [paid plan](/cloud/pricing).
+
+This guide runs the official scoped Gemini CLI package inside a Node.js Cloud sandbox. Your project is copied into `/workspace`, while Gemini authentication and settings live on the sandbox's root disk.
+
+## Run Gemini CLI
+
+<Steps>
+<Step title="Create the sandbox and upload your project">
+
+Create a persistent Cloud sandbox, then copy your local project directory into `/workspace` (local workstation directories cannot be mounted directly into Cloud microVMs). Replace `./my-project` with the project directory you want Gemini CLI to work on:
+
+<CodeGroup>
+```sh macOS & Linux
+msb create --remote --name gemini-demo \
+  --cpus 2 --memory 2G --root-disk 4G \
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project gemini-demo:/workspace
+```
+
+```powershell Windows
+msb create --remote --name gemini-demo `
+  --cpus 2 --memory 2G --root-disk 4G `
+  node:24-bookworm-slim
+
+msb copy --remote ./my-project gemini-demo:/workspace
+```
+</CodeGroup>
+
+<Warning>
+  `msb copy` uploads every file in the directory recursively without applying `.gitignore` rules, including `.env` files, local credentials, and `.git`. Upload from a clean checkout or transfer committed files only with `git archive HEAD | msb exec --remote --stream <sandbox> -- tar -x -C /workspace`. If `/workspace` already exists (for example as a mounted volume), `msb copy ./my-project <sandbox>:/workspace` places files under `/workspace/my-project`.
+</Warning>
+
+<Tip>
+  Instead of uploading a local folder, you can clone a repository directly inside the sandbox, or pre-create a persistent [named volume](/cloud/sandboxes/volumes) (`msb volume create --remote my-workspace`) and pass `-v my-workspace:/workspace` on `msb create --remote`. If you authenticate with a Gemini API key, pass `--secret 'GEMINI_API_KEY@generativelanguage.googleapis.com'` on `msb create --remote` so the real credential stays outside the guest; see [Secrets](/cloud/sandboxes/secrets).
+</Tip>
+
+</Step>
+
+<Step title="Install and start Gemini CLI">
+
+Start an interactive TTY session to install the pinned package and launch Gemini CLI:
+
+<CodeGroup>
+```sh macOS & Linux
+msb exec --remote -t -w /workspace gemini-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @google/gemini-cli@0.52.0 &&
+  exec gemini
+'
+```
+
+```powershell Windows
+msb exec --remote -t -w /workspace gemini-demo -- sh -lc '
+  apt-get update &&
+  apt-get install -y --no-install-recommends ca-certificates git &&
+  npm install -g @google/gemini-cli@0.52.0 &&
+  exec gemini
+'
+```
+</CodeGroup>
+
+Gemini CLI first asks whether you trust the workspace. Review the workspace, then continue to authentication.
+
+<Warning>
+  Install the scoped package exactly as shown: `@google/gemini-cli`. Do not substitute similarly named unscoped packages.
+</Warning>
+
+</Step>
+
+<Step title="Start another session">
+
+After leaving Gemini CLI, return to the same sandbox and workspace with:
+
+```sh
+msb exec --remote -t -w /workspace gemini-demo -- gemini
+```
+
+</Step>
+
+<Step title="Verify the installation">
+
+Exit the TUI and run:
+
+```sh
+msb exec --remote gemini-demo -- gemini --version
+```
+
+The pinned example prints `0.52.0`.
+
+</Step>
+
+<Step title="Review and export changes">
+
+Review the diff inside the sandbox:
+
+```sh
+msb exec --remote gemini-demo -- sh -lc 'cd /workspace && git status --short && git diff --stat && git diff'
+```
+
+Create a patch inside the sandbox:
+
+```sh
+msb exec --remote gemini-demo -- sh -lc 'cd /workspace && git add -N . && git diff --binary > /tmp/gemini.patch'
+```
+
+Copy the patch back to your host:
+
+```sh
+msb copy --remote gemini-demo:/tmp/gemini.patch ./gemini.patch
+```
+
+Check that it applies cleanly before applying it:
+
+```sh
+git apply --check ./gemini.patch
+```
+
+You can also push a branch from inside `/workspace` or copy specific output files back with [`msb copy`](/cloud/sandboxes/filesystem#copy-between-local-host-and-cloud-sandbox).
+
+</Step>
+
+<Step title="Clean up">
+
+Stop and remove the sandbox when finished:
+
+```sh
+msb stop --remote gemini-demo
+msb rm --remote gemini-demo
+```
+
+Removing the sandbox also removes its Gemini authentication and settings.
+
+</Step>
+</Steps>
+
+## Reference
+
+- [Gemini CLI installation](https://google-gemini.github.io/gemini-cli/docs/get-started/deployment.html)
+- [Cloud filesystem and copy](/cloud/sandboxes/filesystem)
+- [Cloud secrets](/cloud/sandboxes/secrets)

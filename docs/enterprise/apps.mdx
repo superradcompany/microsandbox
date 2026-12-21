@@ -1,18 +1,28 @@
 ---
 title: Release Linux with your app
 sidebarTitle: Mobile and web apps
-description: Plan which files you ship and what happens to a user’s work when you update the app.
+"og:title": Ship Microsandbox in mobile and web apps - Microsandbox
+description: Version Wasm runtime assets together, verify COOP/COEP and native bridge delivery, and test safe app upgrades.
+icon: "mobile-screen"
 ---
 
-## Keep the runtime files together
+When embedding Microsandbox in an iOS, Android, Flutter, or browser application, your app ships or serves the WebAssembly VM assets directly. Treat the Wasm kernel, guest agent, and root filesystem image as a single versioned release bundle.
 
-Build the WebAssembly kernel, guest agent, and filesystem into the same release. Record the versions you tested. If you need to roll back, restore the full set.
+## Keep runtime assets version-matched
 
-## Test the delivery path
+- Build and pin the WebAssembly runtime, guest agent, and root filesystem image together for every release.
+- Verify asset integrity with SHA-256 digests when loading images over HTTPS so partially cached or corrupted downloads fail cleanly.
+- Keep previous asset bundles immutable at versioned URLs or paths so rollbacks restore the exact matching set without breaking active clients.
 
-- **Mobile** — On a fresh install, check that the [iOS](/mobile/ios) or [Android](/mobile/android) host serves the bundled files. Write a file through the [native bridge](/mobile/bridge), close the app, and verify that the file is still there after reopening it.
-- **Web** — On a device with an empty cache, check that the [browser can load the image](/web/files#choose-an-image). Test the production server’s headers and range requests. Show [download progress](/web/configuration#startup-progress) while the VM starts.
+## Verify the delivery path
 
-## Test the upgrade
+- **Mobile (iOS and Android):** On a clean device install, confirm the [iOS](/mobile/ios) or [Android](/mobile/android) host serves bundled assets locally without network fallback. Write a file through the [WebView bridge](/mobile/bridge), force-quit the app, reopen it, and confirm persisted user data survives restarts. Validate memory ceilings on lower-RAM devices before shipping.
+- **Browser:** From an empty browser cache, verify the [image loads cleanly](/web/images) with HTTP byte-range support, proper Wasm MIME types, and cross-origin isolation headers for SharedArrayBuffer workers. Surface [download progress](/web/configuration#startup-progress) during first boot.
+- **Networking and secrets:** If guest code makes outbound requests in the browser, audit your [Wisp relay](/web/networking/wisp) authentication and SSRF controls, and scope host-injected secrets to explicit target hostnames.
 
-Run the old release and save a session. Install the new build and test both resume and a fresh boot. Give users a way to keep important files if the new kernel can’t resume an older session. See the update instructions for [mobile](/migrations/overview#wasm-previews) and [web](/migrations/overview#wasm-previews).
+## Plan safe upgrades and rollbacks
+
+1. Boot the previous app release and save user files plus a snapshot if your app uses resume.
+2. Install the candidate release over the previous build and test both snapshot resume and cold boot.
+3. Provide a recovery path so users keep their workspace files through persistent storage or host-synced directories even if a kernel or image upgrade cannot resume an older memory snapshot.
+4. Review compatibility notes in [Migrations](/migrations/overview#wasm-previews) before bumping Wasm runtime versions.

@@ -1,7 +1,7 @@
 // Keep Mintlify's individual pages and URLs. Within Guide, neighboring pages
 // with the same topic path are alternatives, not consecutive reading steps.
 (() => {
-  const labels = { native: "Native VM", wasm: "Wasm VM", cloud: "Cloud", mobile: "Mobile", web: "Web" };
+  const labels = { native: "Native VM", wasm: "Wasm VM", cloud: "Cloud", web: "Browser", mobile: "Mobile" };
   const key = "msb-guide-platform";
   // Prefer the last explicitly selected runtime that the topic supports.
   // Reading a Cloud guide, for instance, should not erase a Wasm preference.
@@ -153,7 +153,7 @@
       chips.setAttribute("aria-label", "Filter by runtime");
       const specs = [
         { id: "all", label: "All" },
-        ...["native", "wasm", "cloud"].filter(id => availablePlatforms.has(id)).map(id => ({ id, label: labels[id] })),
+        ...["native", "wasm", "cloud", "web", "mobile"].filter(id => availablePlatforms.has(id)).map(id => ({ id, label: labels[id] })),
         { id: "demo", label: "Try in browser", hidden: true },
       ];
       for (const spec of specs) {

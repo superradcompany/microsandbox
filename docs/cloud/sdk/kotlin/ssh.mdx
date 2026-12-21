@@ -1,0 +1,98 @@
+---
+title: "SSH"
+sidebarTitle: "SSH"
+"og:title": "Kotlin Cloud SSH SDK - Microsandbox"
+description: "Run commands over native in-process SSH on Cloud sandboxes with the Kotlin SDK."
+---
+
+Connect to a running Cloud sandbox using `RemoteContext` and run commands over an in-process native SSH session without opening a TCP listener or requiring a local `ssh` binary. Closing the session leaves the sandbox running for another connection.
+
+```kotlin
+import dev.microsandbox.RemoteContext
+import dev.microsandbox.Sandbox
+
+RemoteContext.fromEnv().use { remote ->
+    val sb = Sandbox.get("workshop", remote.engine)
+    val out = sb.sshExec("uname -a")
+    print(out.stdout())
+}
+```
+
+## Sandbox
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">sshExec()</span>
+
+```kotlin
+suspend fun sshExec(command: String, inactivityTimeoutSecs: Long? = null): ExecOutput
+```
+
+Open a native SSH session to the running sandbox, execute `command`, close the session, and return `ExecOutput`.
+
+### Parameters
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `command` | `String` | Command string to execute over SSH. |
+| `inactivityTimeoutSecs` | `Long?` | Idle timeout in seconds. Pass `null` for the 10-minute (600s) default, or `0L` to disable the inactivity timeout. |
+
+```kotlin
+val out = sb.sshExec("make test", inactivityTimeoutSecs = 1800L)
+if (out.success) {
+    println(out.stdout())
+} else {
+    System.err.println("exit ${out.code}: ${out.stderr()}")
+}
+```
+
+### Return value (`ExecOutput`)
+
+Non-zero exit codes are returned in `ExecOutput` rather than throwing an exception.
+
+```kotlin
+class ExecOutput {
+    val code: Int
+    val success: Boolean
+    val status: ExitStatus
+    fun stdout(): String
+    fun stderr(): String
+    fun stdoutBytes(): ByteArray
+    fun stderrBytes(): ByteArray
+}
+```
+
+## Error handling
+
+Transport, lifecycle, and backend failures throw subclasses of `MicrosandboxException`, each carrying a `code` (`MicrosandboxErrorCode`) and diagnostic `message`:
+
+```kotlin
+try {
+    val out = sb.sshExec("uname -a", inactivityTimeoutSecs = 300L)
+    println(out.stdout())
+} catch (e: SandboxNotRunningException) {
+    System.err.println("Start the sandbox first: ${e.message}")
+} catch (e: UnsupportedOperationMicrosandboxException) {
+    System.err.println("Native SSH is unavailable in this build: ${e.message}")
+} catch (e: MicrosandboxException) {
+    System.err.println("[${e.code.wireCode}] ${e.message}")
+}
+```
+
+## Scope and Hosted SSH
+
+Kotlin exposes one-shot `sshExec(command, inactivityTimeoutSecs)` only; it does not expose interactive PTY SSH shells, persistent `SshClient` handles, or SFTP sessions.
+
+<Note>
+For interactive terminal access with OpenSSH, add your SSH public key to the sandbox (or organization) in the Cloud dashboard and connect through Hosted SSH at `msb.run`:
+
+```bash
+ssh -i ~/.ssh/id_ed25519 devbox@msb.run
+```
+
+Replace `devbox` with the sandbox slug shown in the dashboard. Use `devbox+app@msb.run` to pick a specific guest user.
+</Note>
+
+## Reference
+
+- [SSH guide](/cloud/sandboxes/ssh)
+- [Kotlin execution SDK](/cloud/sdk/kotlin/execution)
+- [Kotlin sandbox SDK](/cloud/sdk/kotlin/sandbox)

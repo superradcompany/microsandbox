@@ -1,8 +1,12 @@
 ---
 title: "Cloud CLI"
 sidebarTitle: "Overview"
-description: "Install msb and run a command with an organization API key."
+"og:title": Microsandbox Cloud CLI overview - Microsandbox
+description: "Install msb, connect with an organization API key, and manage Cloud sandboxes, volumes, and Services."
+icon: "terminal"
 ---
+
+Use the same `msb` binary for local and Cloud sandboxes. Pass `--remote` on individual commands, set `MSB_BACKEND=remote` for a shell session, or save a named profile with `msb context`.
 
 ## Install
 
@@ -20,14 +24,35 @@ irm https://install.microsandbox.dev/windows | iex
 ```
 </CodeGroup>
 
-On Linux and macOS, the install script writes the runtime to `~/.microsandbox/` and creates command links in `~/.local/bin/`. It does not edit shell startup files. If `~/.local/bin` is not on your `PATH`, the installer prints the command to add it. On macOS, Homebrew provides the same CLI through the official tap. On Windows, use PowerShell. Windows support is currently in preview.
+On Linux and macOS, the install script writes the runtime to `~/.microsandbox/` and links `msb` in `~/.local/bin/` without editing shell startup files. On macOS, Homebrew provides the same CLI through the official tap. Windows support is currently in preview.
 
 ## Quick start
 
-[Set your API key](/cloud/quickstart#set-your-api-key), then run a temporary sandbox.
+[Set your API key](/cloud/quickstart#set-your-api-key), then run a temporary sandbox on Cloud:
 
 ```bash
 msb run --remote alpine -- uname -s
 ```
 
-The `--remote` flag selects Cloud for this command. To use the rest of the examples, set `export MSB_BACKEND=remote` in this shell. Run `msb context` to check the destination.
+To direct all subsequent CLI commands in your shell to Cloud without repeating `--remote`:
+
+```bash
+export MSB_BACKEND=remote
+msb context
+```
+
+## Command reference
+
+| Area | Commands | Guide |
+| --- | --- | --- |
+| **Sandboxes** | `msb run`, `msb create`, `msb exec`, `msb logs`, `msb ls`, `msb inspect`, `msb stop`, `msb start`, `msb restart`, `msb rm` | [Sandbox commands](/cloud/cli/sandbox-commands) |
+| **Files and secrets** | `msb copy` (`msb cp`), `msb modify --secret` | [Sandbox commands](/cloud/cli/sandbox-commands#msb-copy) |
+| **Services** | `msb service create`, `update`, `enable`, `disable`, `inspect`, `ls`, `rm` | [Sandbox commands](/cloud/cli/sandbox-commands#msb-service) |
+| **Disk snapshots** | `msb snap restore --remote` (creation and deletion use SDKs or REST API) | [Snapshots](/cloud/sandboxes/snapshots) |
+| **Volumes** | `msb volume create`, `msb volume ls`, `msb volume inspect`, `msb volume rm` | [Volume commands](/cloud/cli/volume-commands) |
+| **SSH** | `msb ssh`, `msb ssh serve`, `msb ssh authorize` | [SSH commands](/cloud/cli/ssh-commands) |
+| **Profiles and config** | `msb context`, `msb context list`, `msb context use`, `msb context reset` | [CLI configuration](/cloud/cli/configuration) |
+
+## Local-only commands
+
+Because Cloud manages the host runtime and perimeter, local-only commands and flags (`msb jobs`, `msb exec -d`, `msb snap create` / `verify`, `msb rm -f`, `-p host:guest`, `--replace`, `--copy-file`, local workstation bind mounts, and `--wasm` / `--vm`) are not supported on `--remote`. See [Limitations](/cloud/limitations) for the full list.

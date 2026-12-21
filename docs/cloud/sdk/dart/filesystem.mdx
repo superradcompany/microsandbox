@@ -1,0 +1,91 @@
+---
+title: "Filesystem"
+sidebarTitle: "Filesystem"
+"og:title": "Dart Cloud filesystem SDK - Microsandbox"
+description: "Read, write, and list guest files in running Cloud sandboxes with the Dart native client."
+---
+
+Use `RemoteContext.client` to read, write, and list files inside a running Cloud sandbox synchronously over `dart:ffi`. Always close the `RemoteContext` in a `finally` block.
+
+```dart
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  context.client.fsWrite(
+    'workspace',
+    '/tmp/note.txt',
+    Uint8List.fromList(utf8.encode('hello from dart\n')),
+  );
+
+  final bytes = context.client.fsRead('workspace', '/tmp/note.txt');
+  print(utf8.decode(bytes).trimRight());
+
+  final entries = context.client.fsList('workspace', '/tmp');
+  for (final entry in entries) {
+    print('${entry['kind']} ${entry['path']} (${entry['size']} bytes)');
+  }
+} finally {
+  context.close();
+}
+```
+
+## RustNativeClient filesystem methods
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">fsWrite()</span>
+
+```dart
+void fsWrite(String name, String path, Uint8List data)
+```
+
+Create or replace a file at `path` inside the running sandbox `name` with raw `Uint8List` bytes. Encode UTF-8 text with `Uint8List.fromList(utf8.encode(text))`.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">fsRead()</span>
+
+```dart
+Uint8List fsRead(String name, String path)
+```
+
+Read the full contents of a guest file at `path` as a `Uint8List`. Decode UTF-8 text with `utf8.decode(bytes)`.
+
+#### <span className="msb-recv">client.</span><span className="msb-hn">fsList()</span>
+
+```dart
+List<Map<String, dynamic>> fsList(String name, String path)
+```
+
+List entries inside the guest directory `path`. Each returned map contains the entry fields reported by the native runtime:
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `path` | `String` | Full guest path of the entry. |
+| `kind` | `String` | Entry kind (`"file"`, `"dir"`, `"symlink"`, or `"other"`). |
+| `size` | `int` | Size in bytes. |
+| `mode` | `int` | POSIX permission mode bits. |
+| `uid` | `int` | Owner user ID. |
+| `gid` | `int` | Owner group ID. |
+| `modifiedMs` | `int?` | Modification time in Unix milliseconds, when available. |
+
+<Note>
+The Dart native cloud client (`RemoteContext.client`) exposes `fsRead`, `fsWrite`, and `fsList`. For directory creation, file deletion, renaming, or metadata checks on Cloud, run commands through `context.client.exec(...)` or `context.client.shell(...)`.
+</Note>
+
+## Error handling
+
+Filesystem and sandbox state failures throw `MicrosandboxException` with a typed `code` (`MicrosandboxErrorCode`) and diagnostic `message`:
+
+```dart
+try {
+  context.client.fsRead('workspace', '/missing.txt');
+} on MicrosandboxException catch (e) {
+  print('${e.code.wireCode}: ${e.message}');
+}
+```
+
+## Reference
+
+- [Filesystem guide](/cloud/sandboxes/filesystem)
+- [Dart sandbox SDK](/cloud/sdk/dart/sandbox)
+- [Dart execution SDK](/cloud/sdk/dart/execution)

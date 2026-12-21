@@ -1,9 +1,11 @@
 ---
 title: "Execution"
-description: "Run Linux commands, SSH commands, and guest file operations through the Dart cloud client."
+sidebarTitle: "Execution"
+"og:title": "Dart Cloud execution SDK - Microsandbox"
+description: "Run Linux commands and native SSH commands on Cloud sandboxes with the Dart native client."
 ---
 
-Create a `RemoteContext` with `RemoteContext.fromEnv()` or `RemoteContext(apiKey: ...)` (see [Dart sandbox](/cloud/sdk/dart/sandbox)), then call the synchronous execution methods on `context.client` while the sandbox is running.
+Create a `RemoteContext` with `RemoteContext.fromEnv()` or `RemoteContext(apiKey: ...)`, then call the synchronous execution methods on `context.client` while the sandbox is running.
 
 ## Run a command
 
@@ -48,7 +50,7 @@ try {
 ExecOutput sshExec(String name, String command, {int? inactivityTimeoutSecs})
 ```
 
-Run a command over a native in-process SSH session. Set `inactivityTimeoutSecs` to change the idle timeout, or pass `0` to disable it.
+Run a command over a native in-process SSH session without opening a TCP listener or requiring a local `ssh` binary. Set `inactivityTimeoutSecs` to change the 10-minute default idle timeout, or pass `0` to disable it.
 
 ```dart
 final output = context.client.sshExec(
@@ -57,25 +59,6 @@ final output = context.client.sshExec(
   inactivityTimeoutSecs: 1800,
 );
 print(output.stdout().trimRight());
-```
-
-## Guest files
-
-Read, write, and list guest files alongside command execution using `fsRead`, `fsWrite`, and `fsList`:
-
-```dart
-import 'dart:convert';
-import 'dart:typed_data';
-
-context.client.fsWrite(
-  'workspace',
-  '/tmp/input.txt',
-  Uint8List.fromList(utf8.encode('payload\n')),
-);
-final bytes = context.client.fsRead('workspace', '/tmp/input.txt');
-print(utf8.decode(bytes).trimRight());
-final entries = context.client.fsList('workspace', '/tmp');
-print(entries.length);
 ```
 
 ## Error handling
@@ -89,3 +72,11 @@ try {
   print('${e.code.wireCode}: ${e.message}');
 }
 ```
+
+## Reference
+
+- [Run commands guide](/cloud/sandboxes/commands)
+- [SSH guide](/cloud/sandboxes/ssh)
+- [Dart sandbox SDK](/cloud/sdk/dart/sandbox)
+- [Dart filesystem SDK](/cloud/sdk/dart/filesystem)
+- [Dart networking SDK](/cloud/sdk/dart/networking)

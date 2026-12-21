@@ -1,9 +1,11 @@
 ---
 title: "Networking"
-description: "Configure outbound connections with Swift on our cloud."
+sidebarTitle: "Networking"
+"og:title": "Swift Cloud networking SDK - Microsandbox"
+description: "Configure outbound network policies, DNS, HTTP, and TLS settings on Cloud sandboxes with the Swift SDK."
 ---
 
-Use the [remote context](/cloud/sdk/swift/sandbox) to apply the policy at creation.
+Apply networking rules on `remote.sandbox("name")` at sandbox creation using `disableNetwork()` or `.network { ... }`.
 
 ## Disable networking
 
@@ -14,24 +16,65 @@ let sb = try await remote.sandbox("offline")
     .create()
 ```
 
+## Policy presets
+
+#### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">publicOnly()</span> / <span className="msb-hn">none()</span> / <span className="msb-hn">allowAll()</span>
+
+```swift
+public static func publicOnly() -> NetworkPolicy
+public static func none() -> NetworkPolicy
+public static func allowAll() -> NetworkPolicy
+public static func builder() -> NetworkPolicyBuilder
+```
+
+Pass a preset directly to `.network { $0.policy(NetworkPolicy.publicOnly()) }`:
+
+```swift
+let sb = try await remote.sandbox("public-only")
+    .image("alpine")
+    .network { $0.policy(.publicOnly()) }
+    .create()
+```
+
 ## Custom network policies
 
 #### <span className="msb-recv">NetworkPolicy.</span><span className="msb-hn">builder()</span>
 
-```swift
-public static func builder() -> NetworkPolicyBuilder
-```
-
-Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group, protocol (`tcp`, `udp`), and port range, then pass the `NetworkPolicyBuilder` directly to `.network { $0.policy(policy) }`:
+Define allow or deny rules with `NetworkPolicyBuilder` (`defaultDeny()`, `defaultAllow()`, `defaultEgress(_:)`, `defaultIngress(_:)`, `egress(_:)`, `ingress(_:)`, `any(_:)`) and `RuleBuilder` (`tcp()`, `udp()`, `port(_:)`, `portRange(_:_:)`, `ports(_:)`, `allowDomain(_:)`, `denyDomain(_:)`, `allowDomainSuffix(_:)`, `denyDomainSuffix(_:)`, `allowPublic()`, `denyPrivate()`, `allow(_:)`, `deny(_:)` using `RuleDestinationBuilder` for `ip`, `cidr`, `domain`, `domainSuffix`, `group`, or `any`):
 
 ```swift
 let policy = NetworkPolicy.builder()
     .defaultDeny()
     .egress { $0.tcp().port(443).allowDomain("api.example.com") }
     .egress { $0.tcp().port(443).allowDomainSuffix("alpinelinux.org") }
+    .egress { $0.tcp().port(443).allow { $0.cidr("203.0.113.0/24") } }
 
 let sb = try await remote.sandbox("restricted")
     .image("alpine")
     .network { $0.policy(policy) }
     .create()
 ```
+
+## NetworkBuilder options
+
+Configure connection limits, DNS, HTTP denial responses, TLS interception, and secrets inside `.network { ... }`:
+
+```swift
+public func enabled(_ enabled: Bool) -> Self
+public func policy(_ policy: NetworkPolicy) -> Self
+public func policy(_ builder: NetworkPolicyBuilder) -> Self
+public func dns(_ configure: (DnsBuilder) -> DnsBuilder) -> Self
+public func http(_ configure: (HttpBuilder) -> HttpBuilder) -> Self
+public func tls(_ configure: (TlsBuilder) -> TlsBuilder) -> Self
+public func maxTcpConnections(_ max: Int) -> Self
+public func maxUdpConnections(_ max: Int) -> Self
+public func strict(_ enabled: Bool) -> Self
+public func secret(_ configure: (SecretBuilder) -> SecretBuilder) -> Self
+public func secretViolationAction(_ action: ViolationAction) -> Self
+```
+
+## Reference
+
+- [Cloud networking guide](/cloud/networking/overview)
+- [Swift secrets SDK](/cloud/sdk/swift/secrets)
+- [Swift sandbox SDK](/cloud/sdk/swift/sandbox)

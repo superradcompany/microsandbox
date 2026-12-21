@@ -1,17 +1,90 @@
 ---
 title: "SSH"
 sidebarTitle: "SSH"
-description: "Open a native SSH session through the sandbox connection with the Ruby SDK."
+"og:title": "Ruby Cloud SSH SDK - Microsandbox"
+description: "Run commands over native in-process SSH on Cloud sandboxes with the Ruby SDK."
 ---
 
-[Select Cloud](/cloud/overview#switch-to-cloud) in the environment that runs your Ruby application. Use a running sandbox. Closing a session leaves the sandbox available for another connection. See [opening a shell](/cloud/sandboxes/ssh).
+[Select Cloud](/cloud/overview#switch-to-cloud) in the environment that runs your Ruby application, or connect explicitly with `Microsandbox::Sandbox.remote`. Run commands over an in-process native SSH session without opening a TCP listener or installing a host `ssh` binary. Closing the session leaves the sandbox running for another connection.
+
+```ruby
+require "microsandbox"
+
+sb = Microsandbox::Sandbox.remote.get("workshop")
+out = sb.ssh_exec("uname -a")
+
+puts out["stdout"]
+puts "exit=#{out['exit_code']} ok=#{out['success']}"
+```
 
 ## Sandbox
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">ssh_exec()</span>
 
 ```ruby
-sandbox.ssh_exec(command, **options) # => Hash
+sandbox.ssh_exec(command, inactivity_timeout: nil) # => Hash
 ```
 
-Start or connect to the sandbox, run a command over SSH, and collect its output. The active session keeps using that run; explicit stop can interrupt it. Managed settings take precedence over the supplied timeout. Ruby does not expose interactive SSH or SFTP sessions.
+Connect to the sandbox over native SSH, execute `command`, and return the collected output hash.
+
+### Options
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `inactivity_timeout:` | `Numeric \| nil` | Idle timeout in seconds for the SSH session. Omit or pass `nil` for the 10-minute (600s) default. Pass `0` to disable the inactivity timeout. Must be a finite, non-negative number. |
+
+```ruby
+out = sb.ssh_exec("long-running-build", inactivity_timeout: 1800)
+```
+
+### Return value
+
+`ssh_exec` returns a `Hash` with string keys. A non-zero guest exit status is returned in `"exit_code"` and `"success"` rather than raising an exception.
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `"stdout"` | `String` | Raw standard output bytes from the command. |
+| `"stderr"` | `String` | Raw standard error bytes from the command. |
+| `"exit_code"` | `Integer` | Process exit status code. |
+| `"success"` | `Boolean` | `true` when `"exit_code"` is `0`, otherwise `false`. |
+
+## Error handling
+
+Invalid arguments (unknown keyword arguments, negative values, or non-finite numbers such as `Float::NAN` or `Float::INFINITY` for `inactivity_timeout:`) raise `ArgumentError`.
+
+Session, transport, and backend errors raise subclasses of `Microsandbox::Error`, each carrying a stable `.code` string:
+
+```ruby
+begin
+  out = sb.ssh_exec("uname -a", inactivity_timeout: 300)
+  warn out["stderr"] unless out["success"]
+rescue ArgumentError => e
+  warn "Invalid ssh_exec option: #{e.message}"
+rescue Microsandbox::SandboxNotRunningError => e
+  warn "Start the sandbox first (#{e.code}): #{e.message}"
+rescue Microsandbox::CloudHttpError, Microsandbox::IoError => e
+  warn "Cloud SSH connection failed (#{e.code}): #{e.message}"
+rescue Microsandbox::Error => e
+  warn "Microsandbox error (#{e.code}): #{e.message}"
+end
+```
+
+## Scope and Hosted SSH
+
+Ruby exposes one-shot `ssh_exec` only; it does not expose interactive PTY SSH shells, persistent `SshClient` handles, or SFTP sessions.
+
+<Note>
+For interactive shell sessions with standard OpenSSH, add your SSH public key to the sandbox (or organization) in the Cloud dashboard and connect through Hosted SSH at `msb.run`:
+
+```bash
+ssh -i ~/.ssh/id_ed25519 devbox@msb.run
+```
+
+Replace `devbox` with the sandbox slug shown in the dashboard. Use `devbox+app@msb.run` to pick a specific guest user.
+</Note>
+
+## Reference
+
+- [SSH guide](/cloud/sandboxes/ssh)
+- [Cloud CLI SSH commands](/cloud/cli/ssh-commands)
+- [Ruby sandbox SDK](/cloud/sdk/ruby/sandbox)

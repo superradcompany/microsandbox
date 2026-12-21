@@ -1,17 +1,62 @@
 ---
 title: "CLI configuration"
 sidebarTitle: "Configuration"
-description: "Keep credentials in the shell or select a saved profile."
+"og:title": Cloud CLI configuration and profiles - Microsandbox
+description: "Switch between local and Cloud backends with flags, environment variables, and saved profiles."
+icon: "sliders"
 ---
 
-## One command
+Control whether `msb` targets your local machine or Microsandbox Cloud using per-command flags, shell environment variables, or saved profiles.
 
-`msb run --remote alpine -- uname -s` reads `MSB_API_KEY` and the optional endpoint `MSB_API_URL` from your shell.
+## Selection precedence
 
-## One session
+When multiple settings are present, `msb` resolves the destination in this order:
 
-Set `MSB_BACKEND=remote` and [provide an API key](/cloud/quickstart#set-your-api-key). Run `msb context` to see which connection is active.
+1. **Command flags** (`--remote`, `--local`, or `--profile <name>`)
+2. **Environment variables** (`MSB_PROFILE`, `MSB_BACKEND`, `MSB_API_KEY`, `MSB_API_URL`)
+3. **Saved user preference** (`msb context use <name>`)
+4. **Default** (local runtime)
 
-## Saved profiles
+## Environment variables
 
-[Create a named profile](/cloud/configuration#profiles), then run `msb context list`. Use `msb context use team` to select the profile named `team` for future commands. Use `msb context reset` to clear the saved selection.
+| Variable | Purpose |
+| --- | --- |
+| `MSB_API_KEY` | Organization API key (`msb_...`) used to authenticate Cloud requests. |
+| `MSB_BACKEND` | Set to `remote` to direct all CLI and SDK calls in the shell to Cloud (`local` switches back). |
+| `MSB_PROFILE` | Select a named profile from `~/.microsandbox/config.json` for one command or shell session. |
+| `MSB_API_URL` | Optional custom API endpoint for self-hosted or regional Cloud deployments. |
+
+### One command vs. one shell
+
+```bash
+# Single command on Cloud
+msb run --remote alpine -- uname -s
+
+# Whole shell on Cloud
+export MSB_BACKEND=remote
+msb ls
+
+# One command with a named profile
+MSB_PROFILE=staging msb ls
+```
+
+## msb context
+
+Inspect the active destination or switch between saved profiles stored in `~/.microsandbox/config.json`:
+
+```bash
+# Show the active backend and source
+msb context
+
+# List all configured profiles and policy status
+msb context list
+msb context list --format json
+
+# Save a named profile as your default
+msb context use team
+
+# Clear the saved preference and return to defaults
+msb context reset
+```
+
+See [Cloud configuration](/cloud/configuration#profiles) for the `~/.microsandbox/config.json` profile schema and credential sources (`env:MSB_API_KEY` and keyring storage).

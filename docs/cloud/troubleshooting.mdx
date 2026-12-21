@@ -25,7 +25,7 @@ Temporary (`ephemeral`) sandboxes are deleted automatically when they stop. For 
 
 Some local hypervisor features are not available on our cloud and fail validation before creating a sandbox:
 
-- Host bind mounts, custom host disk images, and local vsock sockets.
+- Mounting local workstation directories directly, named disk volumes, and local vsock sockets.
 - Full memory snapshots and live forks (cloud snapshots are disk-only).
 - Hardware tuning options such as `nested_virt`, `thp`, and host CPU placement.
 - SDK `metrics()` calls (use the dashboard or Cloud REST API for metrics; see [Monitoring](/cloud/monitoring)).

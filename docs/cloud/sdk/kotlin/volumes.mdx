@@ -1,0 +1,94 @@
+---
+title: "Volumes"
+sidebarTitle: "Volumes"
+"og:title": "Kotlin Cloud volumes SDK - Microsandbox"
+description: "Create, list, inspect, mount, and remove persistent Cloud volumes with the Kotlin SDK."
+---
+
+Set `MSB_API_KEY` and open a `RemoteContext` with `RemoteContext.fromEnv().use { ... }`. Pass `remote.engine` to `Volume` methods to create and manage persistent named volumes in your Cloud organization, then mount them into sandboxes with `.volume(...)`.
+
+```kotlin
+import dev.microsandbox.*
+
+RemoteContext.fromEnv().use { remote ->
+    val vol = Volume.builder("reports", remote.engine)
+        .quota(2.GiB)
+        .label("env", "staging")
+        .create()
+
+    val sb = remote.sandbox("worker")
+        .image("alpine")
+        .volume("/data") { named(vol.name) }
+        .create()
+}
+```
+
+## Volume
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">builder()</span>
+
+```kotlin
+fun builder(name: String, engine: SandboxEngine? = null): VolumeBuilder
+```
+
+Start configuring a named volume. Pass `remote.engine` (or call `.engine(remote.engine)` on the builder) before `.create()` to target Cloud.
+
+#### <span className="msb-recv">Volume.</span><span className="msb-hn">get()</span> / <span className="msb-hn">list()</span> / <span className="msb-hn">remove()</span>
+
+```kotlin
+suspend fun get(name: String, engine: SandboxEngine? = null): Volume
+suspend fun list(engine: SandboxEngine? = null): List<Volume>
+suspend fun remove(name: String, engine: SandboxEngine? = null)
+```
+
+Look up a named volume, list all named volumes in your organization, or delete a volume by name. Removing a volume fails if it is currently mounted by a sandbox.
+
+#### <span className="msb-recv">volume.</span><span className="msb-hn">info()</span> / <span className="msb-hn">destroy()</span>
+
+```kotlin
+suspend fun info(): VolumeInfo
+suspend fun destroy()
+```
+
+Fetch current volume metadata (`id`, `name`, `kind`) or remove the volume through its bound engine.
+
+## VolumeBuilder
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">engine()</span> / <span className="msb-hn">kind()</span> / <span className="msb-hn">quota()</span> / <span className="msb-hn">label()</span> / <span className="msb-hn">labels()</span> / <span className="msb-hn">create()</span>
+
+```kotlin
+fun engine(engine: SandboxEngine): VolumeBuilder
+fun kind(kind: VolumeKind): VolumeBuilder
+fun quota(size: Mebibytes): VolumeBuilder
+fun quota(mib: Int): VolumeBuilder
+fun label(key: String, value: String): VolumeBuilder
+fun labels(labels: Map<String, String>): VolumeBuilder
+fun buildSpec(): VolumeCreateSpec
+suspend fun create(): Volume
+```
+
+Specify Cloud quotas in whole GiB using `1.GiB`, `2.GiB`, or `GiB(n)`. Cloud creates directory-backed volumes (`VolumeKind.DIR`, the default).
+
+## Mount a volume in a sandbox
+
+Attach a named volume at sandbox creation with `SandboxBuilder.volume(guestPath) { ... }`:
+
+```kotlin
+val sb = remote.sandbox("reader")
+    .image("alpine")
+    .volume("/data") {
+        named("reports")
+        readonly()
+    }
+    .create()
+```
+
+<Note>
+The Kotlin Cloud client does not expose the organization default volume (`getDefault`) or direct host-side volume filesystem operations (`volume.fs()`). Read or write files in a Cloud volume through a sandbox that mounts it, or use the CLI or REST API for direct volume file access.
+</Note>
+
+## Reference
+
+- [Volumes guide](/cloud/sandboxes/volumes)
+- [Kotlin sandbox SDK](/cloud/sdk/kotlin/sandbox)
+- [Kotlin filesystem SDK](/cloud/sdk/kotlin/filesystem)
