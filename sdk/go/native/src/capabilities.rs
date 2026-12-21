@@ -67,3 +67,9 @@ pub extern "C" fn msb_supports_snapshot_import_budget() {}
 pub extern "C" fn msb_supports_host_secret_store() -> bool {
     true
 }
+
+/// Capability marker for owned volume size modification in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_volume_size_modification() -> bool {
+    true
+}
