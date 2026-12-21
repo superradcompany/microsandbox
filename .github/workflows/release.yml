@@ -1643,3 +1643,15 @@ jobs:
               "${IMAGE}@${AMD64_DIGEST}" \
               "${IMAGE}@${ARM64_DIGEST}"
           done
+
+  # ---------------------------------------------------------------------------
+  # Update install.microsandbox.dev with the released install.sh / install.ps1
+  # ---------------------------------------------------------------------------
+  deploy-install-edge:
+    name: Deploy install.microsandbox.dev
+    needs: [release-context, assemble]
+    if: needs.release-context.outputs.publish == 'true' && needs.release-context.outputs.channel == 'stable'
+    uses: ./.github/workflows/deploy-install-edge.yml
+    with:
+      ref: ${{ needs.release-context.outputs.source_sha }}
+      attach_custom_domain: true

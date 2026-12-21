@@ -1,9 +1,22 @@
 name: Deploy / Install Edge
 # Deploys https://install.microsandbox.dev with scripts/install.sh and
 # scripts/install.ps1 bundled directly into the Cloudflare Worker.
+# Called by release.yml after stable GitHub Releases are published (GitHub
+# suppresses `release: published` events emitted with GITHUB_TOKEN), or run
+# manually via workflow_dispatch.
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or commit SHA to bundle and deploy"
+        type: string
+        required: false
+        default: ""
+      attach_custom_domain:
+        description: "Attach install.microsandbox.dev custom domain route"
+        type: boolean
+        required: false
+        default: true
   workflow_dispatch:
     inputs:
       attach_custom_domain:
@@ -17,7 +30,6 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
     runs-on: ubuntu-22.04
     environment: install-edge-production
     defaults:
@@ -28,6 +40,8 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: pnpm/action-setup@v4
         with:
           version: 11.9.0
@@ -40,7 +54,7 @@ jobs:
       - run: pnpm run typecheck
       - name: Deploy Worker
         run: |
-          if [[ "${{ github.event_name == 'release' || inputs.attach_custom_domain }}" == "true" ]]; then
+          if [[ "${{ inputs.attach_custom_domain }}" == "true" ]]; then
             pnpm exec wrangler deploy --env production
           else
             pnpm exec wrangler deploy --env=""
