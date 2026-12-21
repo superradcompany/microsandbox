@@ -3,17 +3,26 @@ main = "src/index.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true
 
-[[kv_namespaces]]
-binding = "INSTALL_CACHE"
-# Replaced at deploy time by scripts/deploy-config.mjs.
-id = "00000000000000000000000000000000"
+[[rules]]
+type = "Text"
+globs = ["**/*.sh", "**/*.ps1"]
+fallthrough = true
 
 [[analytics_engine_datasets]]
 binding = "INSTALL_METRICS"
 dataset = "msb_install_edge"
 
-[vars]
-GITHUB_REPO = "superradcompany/microsandbox"
-
 [observability]
 enabled = true
+
+[env.production]
+name = "msb-install-edge"
+workers_dev = true
+routes = [{ pattern = "install.microsandbox.dev", custom_domain = true }]
+
+[env.production.observability]
+enabled = true
+
+[[env.production.analytics_engine_datasets]]
+binding = "INSTALL_METRICS"
+dataset = "msb_install_edge"

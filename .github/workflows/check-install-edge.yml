@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - packaging/install-edge/**
+      - scripts/install.sh
+      - scripts/install.ps1
       - .github/workflows/check-install-edge.yml
       - .github/workflows/deploy-install-edge.yml
 permissions:
