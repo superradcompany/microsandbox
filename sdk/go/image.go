@@ -231,6 +231,8 @@ type ImagePruneReport struct {
 	LayersRemoved    uint32
 	FsmetaRemoved    uint32
 	VMDKRemoved      uint32
+	FlatRefsRemoved  uint32
+	FlatBlobsRemoved uint32
 	BytesReclaimed   *uint64
 }
 
@@ -272,6 +274,8 @@ func imagePruneReportFromInfo(info *ffi.ImagePruneReportInfo) *ImagePruneReport 
 		LayersRemoved:    info.LayersRemoved,
 		FsmetaRemoved:    info.FsmetaRemoved,
 		VMDKRemoved:      info.VMDKRemoved,
+		FlatRefsRemoved:  info.FlatRefsRemoved,
+		FlatBlobsRemoved: info.FlatBlobsRemoved,
 		BytesReclaimed:   info.BytesReclaimed,
 	}
 }

@@ -173,6 +173,10 @@ pub struct ImagePruneArgs {
     #[arg(long)]
     pub dangling_only: bool,
 
+    /// Prune an isolated OCI image cache directory instead of the default global cache.
+    #[arg(long = "cache-dir", value_name = "PATH")]
+    pub cache_dir: Option<PathBuf>,
+
     /// Output format (json).
     #[arg(long, value_name = "FORMAT", value_enum)]
     pub format: Option<OutputFormat>,
@@ -932,6 +936,7 @@ pub async fn run_remove(args: ImageRemoveArgs) -> anyhow::Result<()> {
 /// Execute `msb image prune`.
 pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
     validate_prune_filters(args.dangling_only, &args.exclude_from)?;
+    let cache_dir = resolve_prune_cache_dir(args.cache_dir.as_deref())?;
     let excluded_refs = load_exclude_from_files(&args.exclude_from)?;
     let backend = crate::commands::common::resolve_local_backend()?;
     let local = crate::commands::common::local_backend_ref(&backend)?;
@@ -957,6 +962,7 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
     let options = ImagePruneOptions {
         dangling_only: args.dangling_only,
         keep_references: excluded_refs,
+        cache_dir,
     };
     let report = Image::prune_local_with_options(local, &options).await?;
 
@@ -967,6 +973,8 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
             "layers_removed": report.layers_removed,
             "fsmeta_removed": report.fsmeta_removed,
             "vmdk_removed": report.vmdk_removed,
+            "flat_refs_removed": report.flat_refs_removed,
+            "flat_blobs_removed": report.flat_blobs_removed,
             "bytes_reclaimed": report.bytes_reclaimed,
             "skipped_in_use": report.skipped_in_use,
         });
@@ -983,6 +991,8 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
         && report.layers_removed == 0
         && report.fsmeta_removed == 0
         && report.vmdk_removed == 0
+        && report.flat_refs_removed == 0
+        && report.flat_blobs_removed == 0
     {
         if report.skipped_in_use > 0 {
             eprintln!(
@@ -1007,6 +1017,14 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
 
     if report.vmdk_removed > 0 {
         ui::detail_kv_indent("VMDK", &report.vmdk_removed.to_string());
+    }
+
+    if report.flat_refs_removed > 0 {
+        ui::detail_kv_indent("Flat refs", &report.flat_refs_removed.to_string());
+    }
+
+    if report.flat_blobs_removed > 0 {
+        ui::detail_kv_indent("Flat blobs", &report.flat_blobs_removed.to_string());
     }
 
     if let Some(bytes) = report.bytes_reclaimed {
@@ -1109,6 +1127,21 @@ fn prune_confirmation_prompt(dangling_only: bool) -> &'static str {
 }
 
 /// Load and validate OCI image references from one or more `--exclude-from` files.
+/// Resolve `--cache-dir` once against the process working directory without collapsing symlinks.
+fn resolve_prune_cache_dir(cache_dir: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    let Some(dir) = cache_dir else {
+        return Ok(None);
+    };
+    if dir.as_os_str().is_empty() {
+        anyhow::bail!("--cache-dir must not be empty");
+    }
+    if dir.is_absolute() {
+        Ok(Some(dir.to_path_buf()))
+    } else {
+        Ok(Some(std::env::current_dir()?.join(dir)))
+    }
+}
+
 fn load_exclude_from_files(paths: &[PathBuf]) -> anyhow::Result<Vec<String>> {
     let mut excluded_refs = Vec::new();
     for path in paths {
@@ -1275,6 +1308,25 @@ mod tests {
                 "docker.io/library/alpine:3.20",
                 "docker.io/library/python:3.12-slim",
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_prune_cache_dir_resolves_relative_and_rejects_empty() {
+        assert_eq!(resolve_prune_cache_dir(None).unwrap(), None);
+        assert!(resolve_prune_cache_dir(Some(Path::new(""))).is_err());
+
+        let cwd = std::env::current_dir().unwrap();
+        let relative = Path::new("orgs/org-a");
+        assert_eq!(
+            resolve_prune_cache_dir(Some(relative)).unwrap(),
+            Some(cwd.join(relative))
+        );
+
+        let absolute = cwd.join("abs-cache");
+        assert_eq!(
+            resolve_prune_cache_dir(Some(&absolute)).unwrap(),
+            Some(absolute)
         );
     }
 }
