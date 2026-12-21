@@ -3,7 +3,7 @@
 Public Cloudflare Worker serving `https://install.microsandbox.dev`:
 
 - `/` and `/install.sh` → `scripts/install.sh`
-- `/install.ps1` → `scripts/install.ps1`
+- `/windows` and `/install.ps1` → `scripts/install.ps1`
 - `/healthz` → `200 ok`
 
 Both installer scripts are bundled directly into the Worker at deploy time — no KV namespace, no runtime GitHub API calls, and no cron jobs.
