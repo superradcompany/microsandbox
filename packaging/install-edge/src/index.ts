@@ -15,7 +15,9 @@ const SCRIPTS: Record<ScriptKind, string> = {
 
 function resolveKind(pathname: string): ScriptKind | null {
   if (pathname === "/" || pathname === "/install.sh") return "sh";
-  if (pathname === "/install.ps1") return "ps1";
+  if (pathname === "/windows" || pathname === "/windows/" || pathname === "/install.ps1") {
+    return "ps1";
+  }
   return null;
 }
 
