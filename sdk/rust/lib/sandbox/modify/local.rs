@@ -24,6 +24,7 @@ use microsandbox_types::{
     canonical_guest_mount_path,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::Expr};
+use tokio::task::JoinHandle;
 
 #[cfg(feature = "local")]
 use crate::context::local::control::LabelUpdateOwner;
@@ -1512,6 +1513,27 @@ async fn grow_root_disk_now(
     target_mib: u32,
     transition_timeout: Option<Duration>,
 ) -> MicrosandboxResult<()> {
+    queue_stopped_root_growth(
+        backend,
+        name,
+        expected_id,
+        config,
+        target_mib,
+        transition_timeout,
+    )
+    .await?
+    .await
+    .map_err(|error| MicrosandboxError::Runtime(format!("disk growth task failed: {error}")))?
+}
+
+async fn queue_stopped_root_growth(
+    backend: &Arc<dyn Context>,
+    name: &str,
+    expected_id: i32,
+    config: &SandboxConfig,
+    target_mib: u32,
+    transition_timeout: Option<Duration>,
+) -> MicrosandboxResult<JoinHandle<MicrosandboxResult<()>>> {
     let local_backend = backend.as_local().ok_or_else(|| {
         crate::MicrosandboxError::unsupported(
             Operation::SandboxModify,
@@ -1554,7 +1576,7 @@ async fn grow_root_disk_now(
     crate::runtime::protected_state::prepare(local_backend, config, &sandbox_dir).await?;
     let config = config.clone();
     let runtime_dir = sandbox_dir.join("runtime");
-    tokio::task::spawn_blocking(move || {
+    let worker = tokio::task::spawn_blocking(move || {
         // Keep ownership in the worker, including across the asynchronous fallback helpers.
         // Canceling the caller or shutting down its executor must not release a live writer's lock.
         let _guard = guard;
@@ -1595,9 +1617,8 @@ async fn grow_root_disk_now(
             )
             .await
         })
-    })
-    .await
-    .map_err(|error| MicrosandboxError::Runtime(format!("disk growth task failed: {error}")))?
+    });
+    Ok(worker)
 }
 
 /// Discover which live-control operations the running sandbox serves.
@@ -4427,20 +4448,21 @@ mod tests {
                     .unwrap()
                     .unwrap();
             let backend: Arc<dyn Context> = local.clone();
-            let mut pending = tokio::spawn(async move {
-                grow_root_disk_now(&backend, "growth", id, &config, 1, None).await
+            let (queued, submitted) = tokio::sync::oneshot::channel();
+            let pending = tokio::spawn(async move {
+                let worker = queue_stopped_root_growth(&backend, "growth", id, &config, 1, None)
+                    .await
+                    .unwrap();
+                queued.send(worker.abort_handle()).unwrap();
+                worker.await.unwrap()
             });
+            let lineage_path =
+                microsandbox_runtime::ipc::snapshot_lineage_lock_path(&run_dir, "growth");
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while let Some(lineage) =
-                    microsandbox_runtime::ipc::try_acquire_snapshot_lineage_guard(
-                        &run_dir, "growth",
-                    )
-                    .unwrap()
-                {
-                    drop(lineage);
+                while !lineage_path.is_file() {
                     assert!(
                         !pending.is_finished(),
-                        "growth ended before acquiring lineage"
+                        "growth ended before opening the lineage lock"
                     );
                     tokio::task::yield_now().await;
                 }
@@ -4455,26 +4477,12 @@ mod tests {
             });
             ready.await.unwrap();
             drop(lifecycle);
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    match CreationStorage::acquire(&local, "growth") {
-                        Ok(storage) => drop(storage),
-                        Err(error) => {
-                            assert!(error.to_string().contains("retry"), "{error}");
-                            break;
-                        }
-                    }
-                    if pending.is_finished() {
-                        panic!(
-                            "growth ended before reserving storage: {:?}",
-                            (&mut pending).await
-                        );
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+
+            // Lock contention alone cannot show that the blocking worker owns the guards.
+            let worker = tokio::time::timeout(std::time::Duration::from_secs(5), submitted)
+                .await
+                .expect("growth did not queue its blocking worker")
+                .expect("growth ended before queuing its blocking worker");
             pending.abort();
             assert!(pending.await.unwrap_err().is_cancelled());
             assert!(CreationStorage::acquire(&local, "growth").is_err());
@@ -4489,21 +4497,17 @@ mod tests {
             release.send(()).unwrap();
             blocker.await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if let Some(owner) = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
-                        &local.config().run_dir(),
-                        "growth",
-                    )
-                    .unwrap()
-                    {
-                        drop(owner);
-                        break;
-                    }
+                while !worker.is_finished() {
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .unwrap();
+            .expect("the detached growth worker did not finish");
+            assert!(
+                microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, "growth")
+                    .unwrap()
+                    .is_some()
+            );
             CreationStorage::acquire(&local, "growth").unwrap();
         });
     }
@@ -5008,6 +5012,12 @@ mod tests {
                 .build()
                 .unwrap();
             seed_control_run(&local, "api").await;
+            let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+                &local.config().run_dir(),
+                "api",
+            )
+            .unwrap()
+            .unwrap();
             let mut active = config(1, if current_mib == 128 { 128 } else { 512 });
             active.spec.resources.max_cpus = 4;
             active.spec.resources.max_memory_mib = 1024;
@@ -5943,6 +5953,12 @@ mod tests {
         current.spec.resources.max_cpus = 4;
         current.spec.labels.insert("team".into(), "old".into());
         let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         run::ActiveModel {
             sandbox_id: Set(sandbox_id),
             pid: Set(Some(std::process::id() as i32)),
@@ -6460,6 +6476,12 @@ mod tests {
         chosen.spec.runtime.workdir = Some(Some("/app".into()));
         current.caller_config_overrides = Some(Box::new(chosen));
         let sandbox_id = seed_running_labeled(&local, &current, &current).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &current.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         seed_running_run(&local, sandbox_id).await;
         save_caller_overrides(&local, sandbox_id, &current).await;
         let agent = serve_fake_agent(
@@ -6646,6 +6668,12 @@ mod tests {
         let (local, backend) = label_backend(temp.path()).await;
         let before = exec_default_config();
         let sandbox_id = seed_running_labeled(&local, &before, &before).await;
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &before.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         seed_running_run(&local, sandbox_id).await;
         let mut during = before.clone();
         during.spec.env.push(EnvVar::new("ADDED", "1"));
@@ -6760,8 +6788,19 @@ mod tests {
     async fn running_sandbox_object(
         backend: &Arc<dyn Context>,
         config: SandboxConfig,
-    ) -> (crate::sandbox::Sandbox, tokio::io::DuplexStream, i32) {
+    ) -> (
+        crate::sandbox::Sandbox,
+        tokio::io::DuplexStream,
+        i32,
+        microsandbox_runtime::ipc::SandboxLifecycleGuard,
+    ) {
         let local = backend.as_local().unwrap();
+        let lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &config.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         let sandbox_id = seed_running_labeled(local, &config, &config).await;
         let run_id = seed_running_run(local, sandbox_id).await;
         let (client, server_io) = idle_agent_client().await;
@@ -6777,7 +6816,7 @@ mod tests {
             },
             config,
         );
-        (sandbox, server_io, sandbox_id)
+        (sandbox, server_io, sandbox_id, lifecycle_guard)
     }
 
     #[tokio::test]
@@ -6786,7 +6825,7 @@ mod tests {
         let (_, backend) = label_backend(temp.path()).await;
         let backend: Arc<dyn Context> = backend;
         let current = exec_default_config();
-        let (sandbox, _relay, _) = running_sandbox_object(&backend, current.clone()).await;
+        let (sandbox, _relay, _, _guard) = running_sandbox_object(&backend, current.clone()).await;
         let kept = sandbox.clone();
 
         sandbox
@@ -6817,7 +6856,8 @@ mod tests {
         let (local, backend) = label_backend(temp.path()).await;
         let backend: Arc<dyn Context> = backend;
         let saved = workdir_cleared_by_caller();
-        let (sandbox, _relay, sandbox_id) = running_sandbox_object(&backend, saved.clone()).await;
+        let (sandbox, _relay, sandbox_id, _guard) =
+            running_sandbox_object(&backend, saved.clone()).await;
         save_caller_overrides(&local, sandbox_id, &saved).await;
 
         sandbox.modify().env("NEW", "1").apply().await.unwrap();
@@ -6833,6 +6873,12 @@ mod tests {
         let (local, backend) = label_backend(temp.path()).await;
         let backend: Arc<dyn Context> = backend;
         let old_config = exec_default_config();
+        let _lifecycle_guard = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+            &local.config().run_dir(),
+            &old_config.spec.name,
+        )
+        .unwrap()
+        .unwrap();
         let json = serde_json::to_string(&old_config).unwrap();
         let pools = local.db().await.unwrap();
         let model = sandbox_entity::ActiveModel {
@@ -7032,7 +7078,7 @@ mod tests {
         let (local, backend) = label_backend(temp.path()).await;
         let backend: Arc<dyn Context> = backend;
         let old_config = exec_default_config();
-        let (sandbox, _relay, sandbox_id) =
+        let (sandbox, _relay, sandbox_id, _guard) =
             running_sandbox_object(&backend, old_config.clone()).await;
 
         let preparing = sandbox.binding.preparation.lock().await;
@@ -7106,7 +7152,7 @@ mod tests {
         let backend: Arc<dyn Context> = backend;
         let mut current = exec_default_config();
         current.spec.labels.insert("team".into(), "old".into());
-        let (sandbox, _relay, sandbox_id) = running_sandbox_object(&backend, current).await;
+        let (sandbox, _relay, sandbox_id, _guard) = running_sandbox_object(&backend, current).await;
 
         let plan = sandbox
             .modify()

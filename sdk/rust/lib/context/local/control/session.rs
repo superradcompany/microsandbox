@@ -21,6 +21,7 @@ use super::registry::{Entry, SharedError};
 // Capture copies and syncs RAM/disks and can exceed the short control deadline under load.
 // Match the bounded cloud snapshot wait without retrying an ambiguously delivered mutation.
 const CAPTURE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(super) const LIVE_DISK_COMPACT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -283,11 +284,17 @@ impl ControlSession {
         &self,
         request: &R,
     ) -> Result<R::Response, SharedError> {
-        self.request_with_options(
-            request,
-            RequestOptions::default().request_timeout(CAPTURE_REQUEST_TIMEOUT),
-        )
-        .await
+        self.request_with_timeout(request, CAPTURE_REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn request_with_timeout<R: CompatibleControlRequest>(
+        &self,
+        request: &R,
+        timeout: Duration,
+    ) -> Result<R::Response, SharedError> {
+        self.request_with_options(request, RequestOptions::default().request_timeout(timeout))
+            .await
     }
 
     async fn request_with_options<R: CompatibleControlRequest>(

@@ -568,8 +568,11 @@ fn allocated_bytes(metadata: &fs::Metadata) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::process::Command;
+
     use microsandbox_utils::process_lock::{lock_exclusive, lock_shared, open_lock_file};
+
+    use super::*;
 
     fn branch(root: &Path, name: &str) -> PathBuf {
         fs::create_dir_all(root.join("branches")).unwrap();
@@ -579,8 +582,30 @@ mod tests {
         path
     }
 
+    fn run_isolated(worker: &str) {
+        // A parallel fork can retain a fixture's RAM pin or handoff lock until exec.
+        let test = format!("checkpoint::cache_storage::tests::{worker}");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{test} failed: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+
     #[test]
     fn dry_run_revalidates_new_pins_and_preserves_stable_locks() {
+        run_isolated("isolated_dry_run_worker");
+    }
+
+    #[test]
+    #[ignore = "subprocess-only pin revalidation assertions"]
+    fn isolated_dry_run_worker() {
         let root = tempfile::tempdir().unwrap();
         let path = branch(root.path(), "child");
         let lock = path.with_extension("handoff-lock");
@@ -601,7 +626,7 @@ mod tests {
         assert_eq!(report.files_removed, 0);
         drop(pin);
         let report = prune_memory_cache(root.path(), &MemoryPruneOptions::default()).unwrap();
-        assert_eq!(report.files_removed, 1);
+        assert_eq!(report.files_removed, 1, "{report:?}");
         assert_eq!(report.logical_bytes_removed, 4096);
         assert_eq!(report.physical_bytes_reclaimed, None);
         assert!(lock.exists());
@@ -628,24 +653,7 @@ mod tests {
 
     #[test]
     fn age_boundary_is_inclusive_and_future_mtime_stays_protected() {
-        // A parallel fork can inherit the fixture's short-lived handoff lock and
-        // turn the age assertion into an unrelated PendingHandoff observation.
-        // Isolate this exact boundary check; retain all original assertions below.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "checkpoint::cache_storage::tests::isolated_age_boundary_worker",
-                "--ignored",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        run_isolated("isolated_age_boundary_worker");
     }
 
     #[test]
@@ -750,6 +758,12 @@ mod tests {
 
     #[test]
     fn complete_session_starts_at_the_beginning_despite_an_opportunistic_cursor() {
+        run_isolated("isolated_complete_session_worker");
+    }
+
+    #[test]
+    #[ignore = "subprocess-only complete scan assertions"]
+    fn isolated_complete_session_worker() {
         let root = tempfile::tempdir().unwrap();
         for id in 0..5 {
             branch(root.path(), &format!("child{id}"));

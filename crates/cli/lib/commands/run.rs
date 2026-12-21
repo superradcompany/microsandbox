@@ -41,6 +41,11 @@ pub struct RunArgs {
     #[arg(long, conflicts_with = "tty")]
     pub no_stdin: bool,
 
+    /// Stream stdin/stdout bidirectionally without a PTY
+    /// (no echo/CRLF translation — safe for JSON lines).
+    #[arg(long, conflicts_with_all = ["tty", "detach"])]
+    pub stream: bool,
+
     /// Kill the command after this duration (e.g. 30s, 5m, 1h).
     #[arg(long)]
     pub timeout: Option<String>,
@@ -73,6 +78,7 @@ struct ExecOpts {
     inherited_command: bool,
     tty: bool,
     no_stdin: bool,
+    stream: bool,
     timeout: Option<Duration>,
     rlimits: Vec<(RlimitResource, u64, u64)>,
     detach_keys: Option<String>,
@@ -96,6 +102,7 @@ impl ExecOpts {
             inherited_command: args.command.is_empty() || args.sandbox.entrypoint.is_none(),
             tty: args.tty,
             no_stdin: args.no_stdin,
+            stream: args.stream,
             timeout,
             rlimits,
             detach_keys: args.detach_keys.clone(),
@@ -109,6 +116,15 @@ impl ExecOpts {
 
 /// Execute the `msb run` command.
 pub async fn run(args: RunArgs, log_level: Option<microsandbox::LogLevel>) -> anyhow::Result<()> {
+    // Fail fast before creating or starting anything: `--stream` targets a piped
+    // host driver (matching `msb exec --stream`).
+    let stdin_is_terminal = io::stdin().is_terminal();
+    if args.stream && stdin_is_terminal && !args.no_stdin {
+        anyhow::bail!(
+            "`--stream` requires piped stdin or `--no-stdin`; use `--tty` for an interactive terminal session"
+        );
+    }
+
     let is_named = args.sandbox.name.is_some();
     let name = args.sandbox.name.clone().unwrap_or_else(ui::generate_name);
 
@@ -160,8 +176,10 @@ async fn run_existing(name: String, args: RunArgs) -> anyhow::Result<()> {
 
     let mut exec_opts = ExecOpts::parse(&args)?;
     exec_opts.inherited_command = true;
-    let interactive =
-        common::use_interactive_tty(io::stdin().is_terminal(), args.no_tty || args.no_stdin);
+    let interactive = common::use_interactive_tty(
+        io::stdin().is_terminal(),
+        args.no_tty || args.no_stdin || args.stream,
+    );
 
     let result: anyhow::Result<i32> = async {
         let (cmd, cmd_args) =
@@ -192,7 +210,9 @@ async fn run_new(
     let exec_opts = ExecOpts::parse(&args)?;
     let launch_started_at = chrono::Utc::now();
     let resolved = sandbox_config::resolve(&args.sandbox.config)?;
-    let builder = resolved.apply(common::selected_context()?.sandboxes().builder(&name))?;
+    let context = common::selected_context()?;
+    let is_local = context.as_local().is_some();
+    let builder = resolved.apply(context.sandboxes().builder(&name))?;
     let (builder, display_label) = args
         .snapshot
         .apply(&resolved, args.image.as_deref(), builder)
@@ -239,9 +259,19 @@ async fn run_new(
     }
 
     display.finish();
-    let sandbox = task
-        .await
-        .map_err(|e| anyhow::anyhow!("create task panicked: {e}"))??;
+    let sandbox = match task.await {
+        Ok(Ok(sandbox)) => sandbox,
+        Ok(Err(e)) => {
+            return Err(common::render_create_sandbox_error(
+                is_local,
+                e,
+                &name,
+                is_named,
+                &args.sandbox,
+            ));
+        }
+        Err(e) => return Err(anyhow::anyhow!("create task panicked: {e}")),
+    };
 
     common::display_restore_warnings(&sandbox).await;
 
@@ -252,13 +282,24 @@ async fn run_new(
         return Ok(());
     }
 
-    let interactive =
-        common::use_interactive_tty(io::stdin().is_terminal(), args.no_tty || args.no_stdin);
+    let interactive = common::use_interactive_tty(
+        io::stdin().is_terminal(),
+        args.no_tty || args.no_stdin || args.stream,
+    );
 
     if sandbox
         .launch_info()
         .is_some_and(|info| info.init_owns_boot_workload)
     {
+        if exec_opts.stream {
+            if let Err(error) = sandbox.stop().await {
+                ui::warn(&format!("failed to stop sandbox: {error}"));
+            }
+            super::finish_stopped_memory_cleanup().await;
+            anyhow::bail!(
+                "`--stream` is not supported for init-owned workloads; start the sandbox and run the command with `msb exec --stream`"
+            );
+        }
         let observe = observe_init_owned_workload(&sandbox, launch_started_at);
         let result = match exec_opts.timeout {
             Some(duration) => match tokio::time::timeout(duration, observe).await {
@@ -401,13 +442,33 @@ async fn exec_in_sandbox(
         let tty = opts.tty;
 
         // `--no-tty` from a terminal keeps ignoring terminal input.
-        if !opts.no_stdin && !io::stdin().is_terminal() {
-            let mut options = ExecOptionsBuilder::default().args(cmd_args).tty(tty);
+        if opts.stream || (!opts.no_stdin && !io::stdin().is_terminal()) {
+            let mut options = ExecOptionsBuilder::default()
+                .with_inherited_command(opts.inherited_command)
+                .args(cmd_args)
+                .tty(tty);
             for (resource, soft, hard) in rlimits {
                 options = options.rlimit_range(resource, soft, hard);
             }
-            return super::exec::run_piped(sandbox, cmd.to_string(), options, timeout, false, tty)
+            if opts.no_stdin {
+                return super::exec::run_stream_no_stdin(
+                    sandbox,
+                    cmd.to_string(),
+                    options,
+                    timeout,
+                    opts.stream,
+                )
                 .await;
+            }
+            return super::exec::run_piped(
+                sandbox,
+                cmd.to_string(),
+                options,
+                timeout,
+                opts.stream,
+                tty,
+            )
+            .await;
         }
 
         let has_opts = opts.inherited_command
@@ -902,5 +963,20 @@ mod tests {
         let args = parse_run_args(&["--name", "box", "--memory", "1G"]);
 
         assert_eq!(ignored_existing_inputs(&args), Some("creation flags"));
+    }
+
+    #[test]
+    fn stream_flag_parses_and_conflicts_with_tty_and_detach() {
+        let args = parse_run_args(&["alpine", "--stream", "--", "omp", "acp"]);
+        assert!(args.stream);
+        assert_eq!(args.command, vec!["omp".to_string(), "acp".to_string()]);
+
+        let no_stdin = parse_run_args(&["alpine", "--stream", "--no-stdin", "--", "echo", "hi"]);
+        assert!(no_stdin.stream);
+        assert!(no_stdin.no_stdin);
+
+        assert!(TestCli::try_parse_from(["msb", "alpine", "--stream", "--tty"]).is_err());
+        assert!(TestCli::try_parse_from(["msb", "alpine", "--stream", "--detach"]).is_err());
+        assert!(TestCli::try_parse_from(["msb", "alpine", "--stream", "-d"]).is_err());
     }
 }

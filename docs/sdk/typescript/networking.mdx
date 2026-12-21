@@ -797,7 +797,7 @@ Enable or disable networking entirely. When `false`, no network interface is cre
 secretViolationAction(action: "block" | "block-and-log" | "block-and-terminate"): this
 ```
 
-Set the sandbox-wide blocking action. Passthrough hosts are configured per secret with `allowPlaceholderFor()`.
+Set the sandbox-wide blocking action. For new code, use [`SandboxBuilder.secrets()`](/sdk/typescript/secrets#sandboxbuilder-secrets) to set the action alongside sandbox-wide passthrough hosts.
 
 #### <span className="msb-recv" id="nb-secret">network.</span><span className="msb-hn">secret()</span>
 
@@ -1016,7 +1016,7 @@ Open a multi-rule batch closure. Direction must be set inside via `.egress()`, `
 build(): NetworkPolicy
 ```
 
-Materialize the accumulated state into a [`NetworkPolicy`](#networkpolicy). Lazily parses every recorded `.ip()` / `.cidr()` / `.domain()` / `.domainSuffix()` input, validates direction-set and ICMP-egress-only invariants, and emits a host-side warning for each shadowed rule pair.
+Materialize the accumulated state into a [`NetworkPolicy`](#networkpolicy). Lazily parses every recorded `.ip()` / `.cidr()` / `.domain()` / `.domainSuffix()` input, validates direction-set, ICMP-egress-only, and ICMP-without-ports invariants, and emits a host-side warning for each shadowed rule pair.
 
 <p className="msb-label">Returns</p>
 
@@ -1081,7 +1081,7 @@ Add `udp` to the protocols set.
 icmpv4(): this
 ```
 
-Add `icmpv4` to the protocols set. Egress-only; an ICMP rule on an `ingress` or `any` direction fails build.
+Add `icmpv4` to the protocols set. Egress-only; an ICMP rule on an `ingress` or `any` direction fails build. ICMP has no ports, so an ICMP rule that also sets a port filter fails build too.
 
 #### <span className="msb-recv">rule.</span><span className="msb-hn">icmpv6()</span>
 
@@ -1605,7 +1605,7 @@ Override upstream nameservers. Replaces any previously-set nameservers.
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>servers</code><span className="msb-type">string[]</span></div>
-    <div className="msb-param-desc">Each entry is <code>IP</code>, <code>IP:PORT</code>, <code>HOST</code>, or <code>HOST:PORT</code>.</div>
+    <div className="msb-param-desc">Each entry is <code>IP</code>, <code>IP:PORT</code>, <code>HOST</code>, or <code>HOST:PORT</code> with an explicit port from 1 to 65535.</div>
   </div>
 </div>
 
