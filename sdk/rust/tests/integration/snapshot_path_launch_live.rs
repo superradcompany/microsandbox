@@ -90,7 +90,7 @@ async fn scenario(backend: &dyn Context, home: &Path, full: bool) {
     assert!(backend.snapshots().list().await.unwrap().is_empty());
 
     if full {
-        for option in ["command", "init", "hostname", "thp", "security"] {
+        for option in ["command", "init", "thp", "security"] {
             let builder = backend
                 .sandboxes()
                 .builder("path-child")
@@ -99,7 +99,6 @@ async fn scenario(backend: &dyn Context, home: &Path, full: bool) {
             let builder = match option {
                 "command" => builder.foreground_command(["echo", "must-not-run"]),
                 "init" => builder.init("auto"),
-                "hostname" => builder.hostname("replacement"),
                 "thp" => builder.thp(microsandbox::sandbox::TransparentHugePagePolicy::Never),
                 "security" => builder.security(microsandbox::sandbox::SecurityProfile::Default),
                 _ => unreachable!(),

@@ -884,7 +884,7 @@ export declare class RestoreBuilder {
   init(cmd: string, args?: Array<string> | undefined | null): this
   /** Set guest PID 1, arguments and environment for disk boot only. */
   initWith(cmd: string, configure: (arg: InitOptionsBuilder) => InitOptionsBuilder): this
-  /** Set the guest hostname for disk boot; full-memory resume rejects replacement. */
+  /** Set the guest hostname, including on full-memory resume, where the guest applies it before captured processes run. */
   hostname(hostname: string): this
   /** Set only host-side network policy, without DNS, TLS, or guest bootstrap changes. */
   networkPolicyJson(json: string): this

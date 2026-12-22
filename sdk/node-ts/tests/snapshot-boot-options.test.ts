@@ -11,7 +11,7 @@ describe.skipIf(!archive)("snapshot destination boot options", () => {
     const names: string[] = [];
     try {
       if (full) {
-        for (const option of ["init", "hostname"] as const) {
+        for (const option of ["init"] as const) {
           const name = `refuse-${randomUUID()}`;
           names.push(name);
           await expect(checkpoint.spawnSandboxWith(b => b.name(name)[option]("auto")))

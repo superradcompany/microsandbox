@@ -213,6 +213,30 @@ impl WorkloadLatch {
         Ok(())
     }
 
+    pub(crate) fn refreeze_if_uncertain(&mut self, attempt_id: &str) -> bool {
+        match &self.state {
+            LatchState::Frozen {
+                attempt_id: current,
+            } if current == attempt_id => true,
+            LatchState::RecoveryRequired {
+                attempt_id: current,
+            } if current == attempt_id => {
+                let Ok(freezer) = self.freezer() else {
+                    return false;
+                };
+                if freezer.set_frozen(true).is_ok() {
+                    self.state = LatchState::Frozen {
+                        attempt_id: attempt_id.to_string(),
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn with_freezer(freezer: Box<dyn FreezerControl>) -> Self {
         Self {
             freezer: Some(freezer),
@@ -748,11 +772,31 @@ pub(crate) mod tests {
         }
     }
 
+    struct FailingThawFreezer;
+
+    impl FreezerControl for FailingThawFreezer {
+        fn placement(&self) -> io::Result<WorkloadPlacement> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "not needed"))
+        }
+
+        fn set_frozen(&self, frozen: bool) -> io::Result<()> {
+            if frozen {
+                Ok(())
+            } else {
+                Err(io::Error::other("simulated thaw failure"))
+            }
+        }
+    }
+
     /// Exercise the real latch/handler without freezing the test runner's cgroup.
     pub(crate) fn fake_latch() -> WorkloadLatch {
         WorkloadLatch::with_freezer(Box::new(FakeFreezer {
             states: Arc::new(Mutex::new(Vec::new())),
         }))
+    }
+
+    pub(crate) fn fake_latch_failing_thaw() -> WorkloadLatch {
+        WorkloadLatch::with_freezer(Box::new(FailingThawFreezer))
     }
 
     #[test]

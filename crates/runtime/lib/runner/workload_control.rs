@@ -574,6 +574,7 @@ mod tests {
             GuestReady {
                 applied_security_profile: None,
                 restore_tcp_reset_version: None,
+                restore_hostname_version: None,
                 freeze_resources_version: None,
                 private_exec_defaults: false,
                 public: Ready::default(),

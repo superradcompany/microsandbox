@@ -27,6 +27,9 @@ pub struct GuestReady {
     pub private_exec_defaults: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_observation: Option<InitObservation>,
+    /// A restore thaw may carry a replacement hostname only for a guest advertising this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_hostname_version: Option<u8>,
 }
 
 /// Private extension to the existing freeze envelope. Only a capable guest receives the query.
@@ -65,6 +68,9 @@ pub struct GuestFrozen {
 pub struct GuestThaw {
     pub attempt_id: String,
     pub mode: GuestThawMode,
+    /// Hostname applied before a restored workload runs. Sent only to a capable guest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +108,7 @@ impl From<Ready> for GuestReady {
             freeze_resources_version: None,
             private_exec_defaults: false,
             init_observation: None,
+            restore_hostname_version: None,
         }
     }
 }
@@ -127,6 +134,7 @@ mod tests {
         assert_eq!(decoded.restore_tcp_reset_version, None);
         assert!(!decoded.private_exec_defaults);
         assert_eq!(decoded.applied_security_profile, None);
+        assert_eq!(decoded.restore_hostname_version, None);
         let capable = GuestReady {
             applied_security_profile: Some(crate::bootstrap::BootstrapSecurityProfile::Restricted),
             public: legacy,
@@ -134,6 +142,7 @@ mod tests {
             freeze_resources_version: Some(1),
             private_exec_defaults: true,
             init_observation: Some(InitObservation::Builtin),
+            restore_hostname_version: Some(1),
         };
         wire.clear();
         ciborium::into_writer(&capable, &mut wire).unwrap();
@@ -144,6 +153,7 @@ mod tests {
             observed.applied_security_profile,
             capable.applied_security_profile
         );
+        assert_eq!(observed.restore_hostname_version, Some(1));
     }
 
     #[test]
@@ -156,6 +166,7 @@ mod tests {
             let mut wire = Vec::new();
             ciborium::into_writer(&legacy, &mut wire).unwrap();
             let decoded: GuestThaw = ciborium::from_reader(wire.as_slice()).unwrap();
+            assert_eq!(decoded.hostname, None);
             wire.clear();
             ciborium::into_writer(&decoded, &mut wire).unwrap();
             assert_eq!(
@@ -168,10 +179,43 @@ mod tests {
             &GuestThaw {
                 attempt_id: "cut".into(),
                 mode: GuestThawMode::RestoreResetTcp,
+                hostname: None,
             },
             &mut wire,
         )
         .unwrap();
         assert!(ciborium::from_reader::<WorkloadThaw, _>(wire.as_slice()).is_err());
+    }
+
+    #[test]
+    fn restore_hostname_round_trips_and_is_absent_from_the_legacy_wire() {
+        let renamed = GuestThaw {
+            attempt_id: "cut".into(),
+            mode: GuestThawMode::Restore,
+            hostname: Some("tenant-a".into()),
+        };
+        let mut wire = Vec::new();
+        ciborium::into_writer(&renamed, &mut wire).unwrap();
+        let decoded: GuestThaw = ciborium::from_reader(wire.as_slice()).unwrap();
+        assert_eq!(decoded.attempt_id, "cut");
+        assert_eq!(decoded.mode, GuestThawMode::Restore);
+        assert_eq!(decoded.hostname.as_deref(), Some("tenant-a"));
+
+        let unnamed = GuestThaw {
+            hostname: None,
+            ..renamed
+        };
+        let mut unnamed_wire = Vec::new();
+        ciborium::into_writer(&unnamed, &mut unnamed_wire).unwrap();
+        let mut legacy_wire = Vec::new();
+        ciborium::into_writer(
+            &WorkloadThaw {
+                attempt_id: "cut".into(),
+                mode: WorkloadThawMode::Restore,
+            },
+            &mut legacy_wire,
+        )
+        .unwrap();
+        assert_eq!(unnamed_wire, legacy_wire);
     }
 }

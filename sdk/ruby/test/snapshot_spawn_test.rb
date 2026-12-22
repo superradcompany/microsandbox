@@ -138,7 +138,7 @@ class SnapshotSpawnTest < Test::Unit::TestCase
     assert_raise(Microsandbox::UnsupportedError) do
       created.checkpoint.spawn_sandbox(name: child_name("full-security"), security: :restricted)
     end
-    [{ init: "auto" }, { hostname: "full-child" }].each do |options|
+    [{ init: "auto" }].each do |options|
       assert_raise(Microsandbox::InvalidConfigError) do
         created.checkpoint.spawn_sandbox(name: child_name("full-boot"), **options)
       end

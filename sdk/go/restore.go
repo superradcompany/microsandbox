@@ -39,7 +39,8 @@ type RestoreConfig struct {
 	MaxMemoryMiB *uint32
 	// Labels annotate the new sandbox, never its source snapshot.
 	Labels map[string]string
-	// Init and Hostname apply only to disk boot. Full-memory resume refuses either override.
+	// Init applies only to disk boot; full-memory resume refuses it. Hostname also applies
+	// on full-memory resume, before captured processes run.
 	Init *InitConfig
 	// A pointer preserves an explicit empty hostname so validation can reject it.
 	Hostname *string
@@ -217,7 +218,7 @@ func WithRestoreInit(init InitConfig) RestoreOption {
 	return func(o *RestoreConfig) { o.Init = &init }
 }
 
-// WithRestoreHostname selects the guest hostname for disk boot only.
+// WithRestoreHostname selects the guest hostname, including on full-memory resume.
 func WithRestoreHostname(hostname string) RestoreOption {
 	return func(o *RestoreConfig) { o.Hostname = &hostname }
 }

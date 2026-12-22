@@ -81,7 +81,7 @@ use crate::sandbox::{
     PullPolicy, RootDisk, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig, SandboxConfigPatch,
     SandboxStatus, apply_patches, build_flat_tree, build_upper_tree, config::SnapshotRestoreMode,
     remove_dir_if_exists, validate_env, validate_guest_workdir, validate_hostname, validate_labels,
-    validate_sandbox_name, validate_volume_mounts, validate_workdir,
+    validate_restore_hostname, validate_sandbox_name, validate_volume_mounts, validate_workdir,
 };
 use crate::secret_store::ManagedSecretRefs;
 use crate::timing::{self, TARGET};
@@ -1263,6 +1263,8 @@ impl LocalContext {
             _transition_guard,
             created_named_volumes.clone(),
         );
+
+        bind_restore_hostname(&mut config)?;
 
         // Persist the fully prepared config before launch. The recovery row remains armed
         // until all create-time validation and publication have succeeded.
@@ -2943,6 +2945,18 @@ fn validate_snapshot_image_architecture(raw_config: &str) -> MicrosandboxResult<
     Ok(())
 }
 
+fn bind_restore_hostname(config: &mut SandboxConfig) -> MicrosandboxResult<()> {
+    let Some(restore) = config.checkpoint_restore.as_mut() else {
+        return Ok(());
+    };
+    if !config.restore_boot_overrides.hostname {
+        return Ok(());
+    }
+    validate_restore_hostname(config.spec.runtime.hostname.as_deref())?;
+    restore.hostname = config.spec.runtime.hostname.clone();
+    Ok(())
+}
+
 /// Repoint only extracted child-owned paths after same-filesystem publication.
 /// Disk headers use relative basenames, so moving the whole directory preserves
 /// root and owned-volume chains without rewriting or copying their contents.
@@ -3750,6 +3764,7 @@ esac
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: true,
+            hostname: None,
             closure: directory.path().join("pending-checkpoint"),
             checkpoint_root: "blake3:pending".into(),
             checkpoint_id: "pending".into(),
@@ -4535,6 +4550,7 @@ esac
             unavailable_disks: Default::default(),
             local_branch: false,
             forked: true,
+            hostname: None,
             closure: temp.path().join("checkpoint"),
             checkpoint_root: "blake3:pending".into(),
             checkpoint_id: "pending".into(),
