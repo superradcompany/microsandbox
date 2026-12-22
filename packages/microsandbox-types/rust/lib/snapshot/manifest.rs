@@ -1023,6 +1023,45 @@ mod tests {
     }
 
     #[test]
+    fn owned_inventory_never_carries_a_page_cache_policy() {
+        use super::super::{
+            OwnedDirectoryPayload, OwnedMountSnapshot, OwnedVolumeCapture, OwnedVolumeData,
+        };
+        let mount = |cache| crate::VolumeMount::Owned {
+            guest: "/cache".into(),
+            storage: crate::OwnedVolumeStorage::Directory { quota_mib: None },
+            options: crate::MountOptions {
+                cache,
+                ..Default::default()
+            },
+            stat_virtualization: crate::StatVirtualization::Strict,
+            host_permissions: crate::HostPermissions::Private,
+        };
+        for cache in [
+            crate::MountCachePolicy::Auto,
+            crate::MountCachePolicy::Always,
+        ] {
+            assert!(OwnedMountSnapshot::from_mount(&mount(Some(cache))).is_err());
+        }
+
+        let mut volume = OwnedVolumeCapture {
+            mount_id: crate::owned_volume_mount_id("/cache"),
+            mount: OwnedMountSnapshot::from_mount(&mount(None)).unwrap(),
+            data: OwnedVolumeData::Directory {
+                descriptor: OwnedDirectoryPayload {
+                    digest: "a".repeat(64),
+                    bytes: 20,
+                },
+                files: Vec::new(),
+            },
+        };
+        let released = serde_json::to_value(&volume).unwrap();
+        assert!(released["mount"]["options"].get("cache").is_none());
+        volume.mount.options.cache = Some(crate::MountCachePolicy::Always);
+        assert!(descriptor().set_owned_volumes(vec![volume]).is_err());
+    }
+
+    #[test]
     fn canonical_descriptor_round_trips() {
         let descriptor = descriptor();
         let bytes = descriptor.to_canonical_bytes().unwrap();

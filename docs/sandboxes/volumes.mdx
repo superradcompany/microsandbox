@@ -523,7 +523,7 @@ msb create python --name search \
 
 Use `cache=always` only while nothing but this one sandbox writes to the mounted files. If the host or another sandbox changes them, the guest can keep reading stale contents. Guest writes still go to the host as they do by default, and writing to a file still drops its cached pages, so the policy helps most with files that are read far more often than written.
 
-The policy applies to bind mounts and directory-backed named or owned volumes on Linux and macOS hosts; Windows hosts reject `cache=always`. A sandbox restored from a snapshot with its memory uses `auto` until it next starts normally, because its cached pages may not match the files it is restored onto. `cache` is available in the CLI, Sandboxfiles, and the Rust SDK.
+The policy applies to bind mounts and directory-backed named volumes on Linux and macOS hosts; sandbox-owned volumes do not accept it, and Windows hosts and cloud sandboxes reject `cache=always`. A sandbox restored from a snapshot with its memory uses `auto` until it next starts normally, because its cached pages may not match the files it is restored onto. `cache` is available in the CLI, Sandboxfiles, and the Rust SDK.
 
 ### CLI syntax and flags
 
@@ -535,7 +535,7 @@ Most CLI mount flags use `SOURCE:DEST[:OPTIONS]`; `--mount-owned` only needs `DE
 | `--mount-file` | Host file | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `stat-virt=strict\|relaxed\|off`, `host-perms=private\|mirror`, `cache=auto\|always`, `quota=<size>`, paired `uid=<N>,gid=<N>` |
 | `--mount-named` | Named volume | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `kind=dir\|disk`, `size=<size>` for `kind=disk`, `quota=<size>` for directory volumes; directory-backed named volumes also support `stat-virt=strict\|relaxed\|off`, `host-perms=private\|mirror`, `cache=auto\|always`, paired `uid=<N>,gid=<N>` |
 | `--mount-disk` | Host disk image | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `format=raw\|qcow2\|vmdk`, `fstype=<type>` |
-| `--mount-owned` | Guest path | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `kind=dir\|disk`; disks require `size=<size>`; directories accept `quota=<size>`, `stat-virt=strict\|relaxed\|off`, `host-perms=private\|mirror`, `cache=auto\|always`, paired `uid=<N>,gid=<N>` |
+| `--mount-owned` | Guest path | `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `kind=dir\|disk`; disks require `size=<size>`; directories accept `quota=<size>`, `stat-virt=strict\|relaxed\|off`, `host-perms=private\|mirror`, paired `uid=<N>,gid=<N>` |
 | `--tmpfs` | Guest path | `ro`, `rw`, `noexec`, `nosuid`, `nodev`; size may be passed as `PATH:SIZE[:OPTIONS]` |
 
 ## Combining mounts

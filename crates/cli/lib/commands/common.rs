@@ -2385,6 +2385,9 @@ fn owned_mount_from_spec(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
     if options.follow_root_symlinks {
         anyhow::bail!("mount-owned does not accept follow-root-symlinks");
     }
+    if options.cache.is_some() {
+        anyhow::bail!("mount-owned does not accept cache");
+    }
     // Keep storage options in the owned sub-builder; applying .size() to the
     // outer mount builder would accidentally select tmpfs-only semantics.
     let mount = MountBuilder::new(guest).owned_with(|mut volume| {
@@ -5434,6 +5437,7 @@ mod tests {
             "/data:size=1G",
             "/data:kind=disk,size=1G,stat-virt=strict",
             "/data:kind=disk,size=1G,quota=0",
+            "/data:cache=always",
         ] {
             assert!(
                 validate_mount_owned_spec(spec).is_err(),

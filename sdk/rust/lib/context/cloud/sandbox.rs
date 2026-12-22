@@ -1008,6 +1008,18 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     {
         return Err(unsupported("sandbox-owned volumes"));
     }
+    // Servers ignore mount options they do not know, so `always` would be dropped silently.
+    // `auto` is what they already do.
+    if config.spec.mounts.iter().any(|mount| {
+        let (microsandbox_types::VolumeMount::Owned { options, .. }
+        | microsandbox_types::VolumeMount::Bind { options, .. }
+        | microsandbox_types::VolumeMount::Named { options, .. }
+        | microsandbox_types::VolumeMount::Tmpfs { options, .. }
+        | microsandbox_types::VolumeMount::DiskImage { options, .. }) = mount;
+        options.cache == Some(microsandbox_types::MountCachePolicy::Always)
+    }) {
+        return Err(unsupported("mount cache=always"));
+    }
     if config.snapshot_upper_source.is_some() || config.snapshot_archive_source.is_some() {
         return Err(unsupported("from_snapshot"));
     }
@@ -2752,6 +2764,23 @@ mod tests {
             let mut config = base_cloud_config();
             config.spec.mounts.push(mount);
             assert_unsupported_config_field(config, "sandbox-owned volumes");
+        }
+    }
+
+    #[test]
+    fn cloud_create_rejects_mount_cache_always_before_sending_request() {
+        for mount in [
+            crate::sandbox::MountBuilder::new("/data").bind("/host/data"),
+            crate::sandbox::MountBuilder::new("/data").named("data"),
+        ] {
+            let mut config = base_cloud_config();
+            config.spec.mounts.push(
+                mount
+                    .cache(microsandbox_types::MountCachePolicy::Always)
+                    .build()
+                    .unwrap(),
+            );
+            assert_unsupported_config_field(config, "mount cache=always");
         }
     }
 

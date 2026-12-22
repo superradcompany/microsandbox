@@ -1381,7 +1381,7 @@ let sb = Sandbox::builder("worker")
 fn cache(self, policy: MountCachePolicy) -> Self
 ```
 
-Set the [guest page cache](/sandboxes/volumes#guest-page-cache) policy for a virtiofs-backed mount. Default: [`Auto`](#mountcachepolicy). Use [`Always`](#mountcachepolicy) only while nothing but this guest writes to the mounted files. Valid only for bind and directory-backed named or owned mounts. `Always` fails to start on a runtime that does not support it.
+Set the [guest page cache](/sandboxes/volumes#guest-page-cache) policy for a virtiofs-backed mount. Default: [`Auto`](#mountcachepolicy). Use [`Always`](#mountcachepolicy) only while nothing but this guest writes to the mounted files. Valid only for bind and directory-backed named mounts. `Always` is refused for cloud sandboxes, and fails to start on a runtime that does not support it.
 
 <p className="msb-label">Parameters</p>
 

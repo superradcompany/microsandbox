@@ -282,6 +282,13 @@ fn validate_mount(mount: &SavedMount) -> SnapshotManifestResult<()> {
             ..
         } => match storage {
             OwnedVolumeStorage::Directory { .. } => {
+                if options.cache.is_some() {
+                    return invalid(
+                        "SCFG_VALUE",
+                        "active.storage.mounts.options",
+                        "owned storage cannot carry a page cache policy",
+                    );
+                }
                 validate_directory(options, *stat_virtualization, *host_permissions)?
             }
             OwnedVolumeStorage::Disk { capacity_mib } => {
