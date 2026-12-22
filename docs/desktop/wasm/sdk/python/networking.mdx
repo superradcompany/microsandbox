@@ -30,6 +30,7 @@ Network(
     tcp_accept_queue_size: int | None = None,
     max_inbound_tcp_connections: int | None = None,
     secret_violation_action: ViolationAction = ViolationAction.BLOCK_AND_LOG,
+    allow_secret_placeholders_for: Sequence[str] = (),
     http: HttpConfig | None = None,
 )
 ```
@@ -174,11 +175,19 @@ Default: `BLOCK_AND_LOG`.
 
 Sandbox-wide action when a secret placeholder reaches a disallowed host
 
+#### <span className="msb-recv">network.</span><span className="msb-hn">allow_secret_placeholders_for</span>
+
+`Sequence[str]` · Default `()`.
+
+Hosts allowed to receive unchanged secret placeholders by default. A per-secret blocking action overrides this default. Use `Secret.env(..., allow_placeholder_for=...)` to grant the permission for one secret.
+
 #### <span className="msb-recv">network.</span><span className="msb-hn">http</span>
+
+<Tooltip tip="Not configurable on microsandbox cloud, which always returns the default JSON responses."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 `HttpConfig | None` · Default: `None`
 
-Local denial responses default to JSON `403` errors. Set `HttpConfig(deny_response=False)` to disable them. `network_deny_message` and `secret_deny_message` customize the respective messages. Requires a supporting local runtime. See [HTTP denial responses](/desktop/wasm/networking/overview#http-denial-responses).
+Denial responses default to JSON `403` errors. Set `HttpConfig(deny_response=False)` to disable them. `network_deny_message` and `secret_deny_message` customize the respective messages. Requires a supporting local runtime. See [HTTP denial responses](/desktop/wasm/networking/overview#http-denial-responses).
 
 <Accordion title="Example">
 

@@ -3,6 +3,7 @@ title: Connect
 sidebarTitle: Connect
 "og:title": Connect CLI and SDKs to Microsandbox Cloud - Microsandbox
 description: Switch the CLI and SDKs to Cloud, save profiles, and configure custom endpoints.
+keywords: ["managed cloud", "hosted sandboxes", "cloud API keys"]
 icon: "plug"
 ---
 
@@ -10,9 +11,13 @@ icon: "plug"
 <span id="what-you-get" />
 <span id="get-started" />
 <span id="run-a-cloud-sandbox" />
-<span id="pricing" />
-<span id="plan-your-workload" />
 <span id="create-a-named-sandbox" />
+<span id="start-locally-switch-when-you-need-to" />
+<span id="keep-the-same-sandbox-code" />
+<span id="use-the-same-cli-commands" />
+<span id="connect-remotely" />
+<span id="connect" />
+<span id="switch-connections" />
 
 [Set your API key](/cloud/quickstart#set-your-api-key) first. To run a single command on Cloud without changing your default backend, pass `--remote`:
 
@@ -20,12 +25,7 @@ icon: "plug"
 msb run --remote alpine -- uname -s
 ```
 
-<span id="start-locally-switch-when-you-need-to" />
-<span id="switch-connections" />
-<span id="keep-the-same-sandbox-code" />
-<span id="use-the-same-cli-commands" />
-<span id="connect-remotely" />
-<span id="connect" />
+<span id="switch-to-cloud" />
 
 ## Switch to cloud
 
@@ -104,6 +104,10 @@ msb create python --name task
 <span id="start-locally" />
 
 New builders and lookups use the configured destination. Use an explicit [resource selector](#resource-selectors) to override it for one workflow. Existing builders and resources keep their original connection.
+
+<Accordion title="Connection settings">
+`MSB_BACKEND=remote` switches unqualified SDK calls and CLI commands to remote. `MSB_API_KEY` supplies credentials; setting it alone does not switch where commands run. `cloud` remains an alias for `remote`. Set `MSB_API_URL` to use another API, or save a [profile](#profiles) for later commands. Set `MSB_BACKEND=local` to switch back to local execution.
+</Accordion>
 
 <span id="profiles" />
 <span id="connect-from-an-sdk" />
@@ -197,6 +201,8 @@ val remote = RemoteContext.fromProfile("work")
 ### Another endpoint
 
 The default endpoint is `https://api.microsandbox.dev`. Set an explicit URL to target another compatible API; an empty URL is an error.
+
+Explicit `http://` endpoints are supported for deployments that manage transport protection separately, such as local development or an encrypted tunnel. HTTP itself does not encrypt the API key, request body, or response. Use HTTPS when you need the SDK connection to provide transport encryption and server-certificate verification.
 
 <Accordion title="Set another endpoint">
 <CodeGroup>
@@ -322,6 +328,30 @@ Request timeouts and user agents can be set when constructing or deriving a cont
 <span id="cli-profiles" />
 <span id="precedence" />
 <span id="explicit-cli-selection" />
+<Accordion title="Which CLI setting wins?">
+CLI selection uses this order:
+
+1. Explicit `--local` or `--remote` on a supported resource command
+2. Managed `active_profile`
+3. `MSB_BACKEND=local|remote`
+4. `MSB_PROFILE`
+5. Saved `active_profile`
+6. Local runtime
+
+Explicit flags override a managed active profile but still enforce `allowed_backends`.
+
+`--remote` uses `MSB_API_KEY` and optional `MSB_API_URL` (otherwise the hosted default), not the credentials or URL of the saved profile. Missing environment credentials are an error. `--local` selects the local context. These flags apply to the current command and do not save a new profile preference.
+
+Environment and managed settings can override `msb context use`; the command warns when they do. `reset` clears only the saved preference. Missing credentials or a blocked connection cause an error. The command will not run locally instead.
+
+A managed `active_profile` of `null` or `""` clears saved and environment-selected profiles, while preserving `MSB_BACKEND`. To enforce local execution, choose a named managed local profile. Managed profile entries replace same-named user entries.
+</Accordion>
+
+<Accordion title="Allow only local or remote execution">
+Set `allowed_backends` to `["local"]`, `["remote"]`, or `["local", "remote"]` in user configuration or managed overrides. `cloud` remains an input alias for `remote`. Both are allowed by default; an empty list is invalid. `null` removes the restriction, and managed values replace user values.
+
+This controls where execution is allowed. It does not switch the current connection. Changes apply to newly created contexts. See [managed configuration](/enterprise/managed-configuration).
+</Accordion>
 
 ## Check your connection
 
@@ -372,15 +402,18 @@ volumes = Microsandbox::Volume.remote.list
 ```
 </CodeGroup>
 
-A resource keeps the credentials and endpoint it captured when you created it.
+Remote selectors capture `MSB_API_KEY` and optional `MSB_API_URL` at the call, ignoring ambient backend or profile selection. A resource keeps the credentials and endpoint it captured when you created it. Use `Resource.ctx(context)` or context collections when selecting a named profile or custom configuration; Rust `local_state()` and `remote_state()` expose retained backend-specific state without performing live inspection.
 
 ### Agent connection timeouts
 
 Agent connection timeout errors identify the phase that exhausted the connection deadline: `identity` is the sandbox lookup, `websocket` covers connection establishment and upgrade, and `handshake` is the guest-agent protocol handshake. The deadline covers the whole attempt. A timeout does not retry the command or change TLS verification; retain the phase when reporting an intermittent connection failure.
 
+<span id="plan-your-workload" />
+<span id="pricing" />
 <span id="compatibility" />
 <span id="local-and-cloud" />
 <span id="cloud-limitations" />
+<span id="next-steps" />
 <span id="publish-and-manage" />
 <span id="rest-api" />
 <span id="account-and-policy" />
@@ -388,7 +421,7 @@ Agent connection timeout errors identify the phase that exhausted the connection
 
 ## Next steps
 
-- [Check Cloud limitations](/cloud/limitations) when moving an existing local workload to Cloud.
+- [Check Cloud limitations](/cloud/limitations) and [pricing](/cloud/pricing) when moving an existing local workload to Cloud.
 - [Publish a port](/cloud/sandboxes/services) on a public HTTPS URL with a Cloud Service.
-- [Monitor logs and metrics](/cloud/monitoring) or [review audit logs](/cloud/audit-logs).
+- [Manage team access](/cloud/team-access), [monitor logs and metrics](/cloud/monitoring), or [review audit logs](/cloud/audit-logs).
 - [Use the REST API](/cloud/api-reference/overview) to manage sandboxes and track usage directly.

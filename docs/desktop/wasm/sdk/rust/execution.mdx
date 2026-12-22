@@ -702,6 +702,48 @@ Set a resource limit with different soft and hard values. [`build()`](#exec_opti
   </div>
 </div>
 
+#### <span className="msb-recv">exec_options.</span><span className="msb-hn">rlimits()</span>
+
+```rust
+fn rlimits(self, limits: impl IntoIterator<Item = Rlimit>) -> Self
+```
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::sandbox::{Rlimit, RlimitResource};
+
+let out = sb
+    .exec_with("./worker", |e| {
+        e.rlimits([
+            Rlimit {
+                resource: RlimitResource::Nofile,
+                soft: 1024,
+                hard: 2048,
+            },
+            Rlimit {
+                resource: RlimitResource::Core,
+                soft: 0,
+                hard: 0,
+            },
+        ])
+    })
+    .await?;
+```
+
+</Accordion>
+
+Append multiple resource limits in order. An empty iterator leaves the existing limits unchanged. [`build()`](#exec_options-build) errors if any limit has `soft > hard`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>limits</code><span className="msb-type">impl IntoIterator&lt;Item = <a className="msb-type" href="#rlimit">Rlimit</a>&gt;</span></div>
+    <div className="msb-param-desc">Resource limits to append in order.</div>
+  </div>
+</div>
+
 #### <span className="msb-recv">exec_options.</span><span className="msb-hn">build()</span>
 
 ```rust
@@ -892,6 +934,23 @@ Set a resource limit with different soft and hard values for the attached proces
   <div className="msb-param">
     <div className="msb-param-key"><code>hard</code><span className="msb-type">u64</span></div>
     <div className="msb-param-desc">Hard ceiling.</div>
+  </div>
+</div>
+
+#### <span className="msb-recv">attach_options.</span><span className="msb-hn">rlimits()</span>
+
+```rust
+fn rlimits(self, limits: impl IntoIterator<Item = Rlimit>) -> Self
+```
+
+Append multiple resource limits in order for the attached process. An empty iterator leaves the existing limits unchanged. [`build()`](#attach_options-build) errors if any limit has `soft > hard`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>limits</code><span className="msb-type">impl IntoIterator&lt;Item = <a className="msb-type" href="#rlimit">Rlimit</a>&gt;</span></div>
+    <div className="msb-param-desc">Resource limits to append in order.</div>
   </div>
 </div>
 
@@ -1200,9 +1259,9 @@ The exit status of a completed process.
 
 ### Rlimit
 
-<p className="msb-backref">Configured via <a href="#rlimit">rlimit()</a> · <a href="#exec_options-rlimit_range">rlimit_range()</a></p>
+<p className="msb-backref">Configured via <a href="#exec_options-rlimit">exec_options.rlimit()</a> · <a href="#exec_options-rlimit_range">exec_options.rlimit_range()</a> · <a href="#exec_options-rlimits">exec_options.rlimits()</a> · <a href="#attach_options-rlimit">attach_options.rlimit()</a> · <a href="#attach_options-rlimit_range">attach_options.rlimit_range()</a> · <a href="#attach_options-rlimits">attach_options.rlimits()</a> · <a href="/desktop/wasm/sdk/rust/sandbox#sandbox-rlimit">sandbox.rlimit()</a> · <a href="/desktop/wasm/sdk/rust/sandbox#sandbox-rlimit_range">sandbox.rlimit_range()</a> · <a href="/desktop/wasm/sdk/rust/sandbox#sandbox-rlimits">sandbox.rlimits()</a></p>
 
-A POSIX resource limit. Built indirectly by [`rlimit()`](#rlimit) and [`rlimit_range()`](#exec_options-rlimit_range) on the option builders; you rarely construct it by hand.
+A POSIX resource limit. The exec, attach, and sandbox builders accept `Rlimit` values directly through [`rlimits()`](#exec_options-rlimits), while [`rlimit()`](#exec_options-rlimit) and [`rlimit_range()`](#exec_options-rlimit_range) are shorthands for the common cases.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -1212,7 +1271,7 @@ A POSIX resource limit. Built indirectly by [`rlimit()`](#rlimit) and [`rlimit_r
 
 ### RlimitResource
 
-<p className="msb-backref">Used by <a href="#rlimit">rlimit()</a> · <a href="#exec_options-rlimit_range">rlimit_range()</a> · <a href="#attach_options-rlimit">AttachOptionsBuilder.rlimit()</a></p>
+<p className="msb-backref">Used by <a href="#exec_options-rlimit">exec_options.rlimit()</a> · <a href="#exec_options-rlimit_range">exec_options.rlimit_range()</a> · <a href="#exec_options-rlimits">exec_options.rlimits()</a> · <a href="#attach_options-rlimit">attach_options.rlimit()</a> · <a href="#attach_options-rlimit_range">attach_options.rlimit_range()</a> · <a href="#attach_options-rlimits">attach_options.rlimits()</a> · <a href="/desktop/wasm/sdk/rust/sandbox#sandbox-rlimit">sandbox.rlimit()</a> · <a href="/desktop/wasm/sdk/rust/sandbox#sandbox-rlimit_range">sandbox.rlimit_range()</a> · <a href="/desktop/wasm/sdk/rust/sandbox#sandbox-rlimits">sandbox.rlimits()</a></p>
 
 POSIX resource limit identifiers. Each maps to an `RLIMIT_*` constant.
 

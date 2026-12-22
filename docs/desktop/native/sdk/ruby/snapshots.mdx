@@ -312,7 +312,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 group.info # => Hash
 ```
 
-Returns `name`, `path`, optional `head`, `checkpoint_count` and optional `source` as string-keyed hash fields. Head and count come from one protected read. Source fields are `database_uuid`, `sandbox_id`, `recorded_name`, `current_name` and `status`. An unbound group has no source; other statuses are `available`, `missing_sandbox` or `different_catalog`. Availability is observed separately and does not guarantee future capture readiness. A replacement sandbox with the old name never replaces the recorded identity.
+Returns `name`, optional `path` (`nil` on cloud), optional `head`, `checkpoint_count`, and optional `source` as string-keyed hash fields. Head and count come from one protected read. Source fields are optional `database_uuid`, optional `sandbox_id`, `recorded_name`, `current_name`, and `status`. An unbound group has no source; other statuses are `available`, `missing_sandbox`, or `different_catalog`. Availability is observed separately and does not guarantee future capture readiness. A replacement sandbox with the old name never replaces the recorded identity.
 
 `info` preserves Ruby's standard `Object#inspect` diagnostic. Invalid metadata or database failures raise errors; inspection does not change head or manufacture a missing catalog identity. Use `group.get_checkpoint(member)` for immutable checkpoint metadata.
 

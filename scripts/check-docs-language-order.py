@@ -73,6 +73,7 @@ def check_navigation() -> List[str]:
     config = json.loads((DOCS / "docs.json").read_text())
     failures = []
     registered = set()
+    openapi_dirs = set()
     homepage = "getting-started/introduction"
     platforms = {
         "Native VM": "desktop/native",
@@ -121,8 +122,10 @@ def check_navigation() -> List[str]:
             if sdk_languages and not item.get("icon"):
                 failures.append(f"docs.json: missing SDK language icon for {item.get('group')}")
             if "openapi" in item:
+                openapi_dir = item["openapi"]["directory"].rstrip("/")
                 if not item["openapi"]["directory"].startswith(owner + "/"):
                     failures.append(f"docs.json: API output is outside {owner}/")
+                openapi_dirs.add(openapi_dir)
                 continue
             children = item.get("pages", [])
             if item.get("group") == "SDKs":
@@ -234,7 +237,12 @@ def check_navigation() -> List[str]:
         target = row["destination"].split("#")[0]
         if source.lstrip("/") in files or target in sources:
             failures.append(f"docs.json: redirect hides a page or forms a chain: {source}")
-        if target.startswith("/") and ":" not in target and target[1:] not in files:
+        if (
+            target.startswith("/")
+            and ":" not in target
+            and target[1:] not in files
+            and not any(target[1:].startswith(d + "/") for d in openapi_dirs)
+        ):
             failures.append(f"docs.json: missing redirect destination: {target}")
     return failures
 

@@ -158,6 +158,12 @@ pub struct SandboxConfig {
     /// The existing runtime CMD is unchanged; older records have no such evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) command_provenance: Option<CommandProvenance>,
+    /// One-shot foreground CMD override recorded only in `active_config` for live status display.
+    ///
+    /// Stripped by `clone_for_persistence()` so it never mutates durable sandbox configs,
+    /// snapshot saved configs, forks, or default `msb exec` resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_foreground_command: Option<Vec<String>>,
     /// Reconstruction from a record without command evidence cannot recover original intent.
     /// This guard is local to building; omission in persisted data is still represented by None.
     #[serde(skip)]
@@ -403,6 +409,12 @@ pub struct SandboxConfig {
     #[serde(skip)]
     pub(crate) launch_cmd_before_override: Option<Option<Vec<String>>>,
 
+    /// Caller's `spec.network.tcp_nagle` before a host `network.tcp.nagle` override was applied.
+    /// Restored by [`Self::clone_for_persistence`] so removing a host override restores
+    /// the caller's choice on the next restart.
+    #[serde(skip)]
+    pub(crate) network_tcp_nagle_before_host_override: Option<Option<bool>>,
+
     /// Whether image-init routing consumed the requested boot workload.
     #[serde(skip)]
     pub(crate) init_owns_workload: bool,
@@ -638,6 +650,11 @@ impl SandboxConfig {
     /// Return the resolved OCI manifest digest pinned at sandbox creation, if any.
     pub fn manifest_digest(&self) -> Option<&str> {
         self.manifest_digest.as_deref()
+    }
+
+    /// Return the one-shot foreground command override recorded for an active `msb run`, if any.
+    pub fn active_foreground_command(&self) -> Option<&[String]> {
+        self.active_foreground_command.as_deref()
     }
 
     /// Only a proven omission with unchanged defaults may select a legacy response behavior.
@@ -935,8 +952,12 @@ impl SandboxConfig {
         }
         // Caller overrides are persisted separately from the resolved configuration.
         config.restore_boot_overrides = Default::default();
+        config.active_foreground_command = None;
         config.launch_intent = LaunchIntent::None;
         config.launch_cmd_before_override = None;
+        if let Some(tcp_nagle) = config.network_tcp_nagle_before_host_override.take() {
+            config.spec.network.tcp_nagle = tcp_nagle;
+        }
         config.init_owns_workload = false;
         if config.init_workload_arg_count > 0 {
             if let Some(init) = config.spec.init.as_mut() {
@@ -953,6 +974,20 @@ impl SandboxConfig {
                 *create = None;
             }
         }
+        config
+    }
+
+    /// Return the active-config snapshot persisted while the sandbox is running.
+    ///
+    /// Preserves a one-shot foreground command override so `msb status` reports the command
+    /// actually launched by `msb run` without mutating the durable `config` row.
+    #[cfg(feature = "local")]
+    pub(crate) fn clone_for_active_persistence(&self) -> Self {
+        let mut config = self.clone_for_persistence();
+        config.active_foreground_command = match &self.launch_intent {
+            LaunchIntent::Foreground { command } => command.clone(),
+            _ => self.active_foreground_command.clone(),
+        };
         config
     }
 
@@ -987,6 +1022,9 @@ impl SandboxConfig {
     pub(crate) fn suppress_launch_for_full_restore(&mut self) {
         if let Some(previous) = self.launch_cmd_before_override.take() {
             self.spec.runtime.cmd = previous;
+        }
+        if let LaunchIntent::Foreground { command } = &self.launch_intent {
+            self.active_foreground_command = command.clone();
         }
         self.launch_intent = LaunchIntent::None;
         self.resumed_from_full_snapshot = true;
@@ -1165,6 +1203,12 @@ impl SandboxConfig {
             .args
             .extend(command.args);
         self.init_owns_workload = true;
+
+        // Preserve a foreground command override for active-config status display before clearing
+        // launch intent, since PID 1 now owns the workload argv.
+        if let LaunchIntent::Foreground { command } = &self.launch_intent {
+            self.active_foreground_command = command.clone();
+        }
 
         // The startup command is now part of PID 1's argv. Clearing launch intent prevents the
         // direct runtime from issuing a duplicate agent exec for a detached invocation.
@@ -1546,6 +1590,7 @@ impl Default for SandboxConfig {
             restored_exec_limits: None,
             init_provenance_unknown: false,
             command_provenance: None,
+            active_foreground_command: None,
             command_provenance_unknown: false,
             environment_provenance: None,
             environment_provenance_unknown: false,
@@ -1622,6 +1667,7 @@ impl Default for SandboxConfig {
             restore_boot_overrides: Default::default(),
             launch_intent: LaunchIntent::None,
             launch_cmd_before_override: None,
+            network_tcp_nagle_before_host_override: None,
             init_owns_workload: false,
             init_workload_arg_count: 0,
         }
@@ -3285,6 +3331,8 @@ mod layering_tests {
             metrics: _,
             snapshots: _,
             dns: _,
+            network: _,
+            secrets: _,
         } = crate::config::GlobalConfig::default();
         // Every global field is mapped here, excluded below, or handled separately.
         // Each mapped field has its own null semantics; omission always stays sparse.
@@ -3418,6 +3466,8 @@ mod layering_tests {
             json!({"metrics":{"capacity":128}}),
             json!({"snapshots":{"max_filesystem_state_mib":64}}),
             json!({"dns":{"nameservers":["9.9.9.9"]}}),
+            json!({"network":{"tcp":{"nagle":true}}}),
+            json!({"secrets":{"store":"file"}}),
             json!({"sandbox_defaults":{"oci":{"root_disk":{"kind":"tmpfs"},"upper_size_mib":null}}}),
         ] {
             let global: GlobalConfigPatch = serde_json::from_value(input.clone()).unwrap();
@@ -3579,5 +3629,61 @@ mod layering_tests {
                 .unwrap()
                 .insert(path.to_owned(), value);
         }
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn active_persistence_retains_foreground_command_without_mutating_durable_config() {
+        let mut config = SandboxConfig::default();
+        config.spec.runtime.entrypoint = Some(vec!["omp".into()]);
+        config.spec.runtime.cmd = Some(vec!["--config".into(), "/default.yml".into()]);
+        config.launch_intent = LaunchIntent::Foreground {
+            command: Some(vec!["acp".into(), "--config".into(), "/overlay.yml".into()]),
+        };
+
+        let durable = config.clone_for_persistence();
+        assert_eq!(durable.active_foreground_command(), None);
+        assert_eq!(
+            durable.spec.runtime.cmd,
+            Some(vec!["--config".into(), "/default.yml".into()])
+        );
+
+        let active = config.clone_for_active_persistence();
+        assert_eq!(
+            active.active_foreground_command(),
+            Some(
+                &[
+                    "acp".to_string(),
+                    "--config".to_string(),
+                    "/overlay.yml".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            active.spec.runtime.cmd,
+            Some(vec!["--config".into(), "/default.yml".into()])
+        );
+        assert_eq!(
+            active.clone_for_persistence().active_foreground_command(),
+            None
+        );
+
+        config.suppress_launch_for_full_restore();
+        assert_eq!(
+            config
+                .clone_for_active_persistence()
+                .active_foreground_command(),
+            Some(
+                &[
+                    "acp".to_string(),
+                    "--config".to_string(),
+                    "/overlay.yml".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(
+            config.clone_for_persistence().active_foreground_command(),
+            None
+        );
     }
 }

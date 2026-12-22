@@ -5,7 +5,7 @@
     "url": "git+https://github.com/superradcompany/microsandbox.git",
     "directory": "sdk/node-ts"
   },
-  "version": "0.8.5",
+  "version": "0.8.7",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -68,11 +68,11 @@
     "vitest": "^5.0"
   },
   "optionalDependencies": {
-    "@superradcompany/microsandbox-darwin-arm64": "0.8.5",
-    "@superradcompany/microsandbox-linux-arm64-gnu": "0.8.5",
-    "@superradcompany/microsandbox-linux-x64-gnu": "0.8.5",
-    "@superradcompany/microsandbox-win32-arm64-msvc": "0.8.5",
-    "@superradcompany/microsandbox-win32-x64-msvc": "0.8.5"
+    "@superradcompany/microsandbox-darwin-arm64": "0.8.7",
+    "@superradcompany/microsandbox-linux-arm64-gnu": "0.8.7",
+    "@superradcompany/microsandbox-linux-x64-gnu": "0.8.7",
+    "@superradcompany/microsandbox-win32-arm64-msvc": "0.8.7",
+    "@superradcompany/microsandbox-win32-x64-msvc": "0.8.7"
   },
   "files": [
     "dist",
@@ -84,7 +84,7 @@
     "README.md"
   ],
   "peerDependencies": {
-    "@microsandbox/wasm": "0.8.5"
+    "@microsandbox/wasm": "0.8.7"
   },
   "peerDependenciesMeta": {
     "@microsandbox/wasm": {
@@ -92,7 +92,7 @@
     }
   },
   "dependencies": {
-    "@microsandbox/types": "0.8.5"
+    "@microsandbox/types": "0.8.7"
   },
   "workspaces": [
     "../../packages/microsandbox-types/typescript"

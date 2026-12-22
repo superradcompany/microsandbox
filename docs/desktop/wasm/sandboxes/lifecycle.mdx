@@ -106,7 +106,7 @@ Use `resume` for a paused sandbox and `start` for a stopped one. Repeating `paus
 
 ## Stop and start again
 
-Stopping shuts down the sandbox and its processes while keeping its configuration and filesystem. Starting it again boots a new VM; it does not resume the old processes.
+Stopping shuts down the sandbox and its processes. A persistent sandbox keeps its configuration and disk, and starting it again boots a fresh VM.
 
 `stop()` waits for graceful shutdown with no default timeout. Use your SDK's stop-with-timeout method to limit the wait. A timeout returns an error without force-killing; the shutdown may still finish later. Resume a paused sandbox before stopping it.
 
@@ -167,7 +167,7 @@ msb start worker
 ```
 </CodeGroup>
 
-Use `restart` to stop and start in one operation. If the sandbox is already stopped or crashed, it starts directly.
+Use the CLI's `restart` command to stop and start in one operation. If the sandbox is already stopped or crashed, it starts directly.
 
 <CodeGroup>
 ```bash CLI
@@ -182,8 +182,6 @@ let restarted = try await sb.restart()
 val restarted = sb.restart()
 ```
 </CodeGroup>
-
-Larger values fail before the restart request is sent.
 
 If graceful shutdown times out, restart fails without starting a new VM. For a sandbox that will not stop, see [stopping stuck sandboxes](#stop-an-unresponsive-sandbox).
 
@@ -514,7 +512,7 @@ To wait for a specific lifecycle state, use your SDK's status-wait method (see [
 
 ## Change configuration
 
-Use `msb modify`, or the SDK `modify()` methods, to change an existing sandbox without recreating it. Locally, you can resize resources and update settings; env and workdir changes apply to commands started afterwards. Some changes apply immediately and others take effect at the next start.
+Use `msb modify` or the SDK `modify()` methods to resize resources and update settings on a local sandbox; env and workdir changes apply to commands started afterwards, while other changes take effect on the next start or restart.
 
 <CodeGroup>
 ```typescript TypeScript

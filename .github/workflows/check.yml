@@ -73,9 +73,15 @@ jobs:
             code:
               - '**'
               - '!docs/**'
+              - '!packaging/install-edge/**'
+              - '!.github/workflows/check-install-edge.yml'
+              - '!.github/workflows/deploy-install-edge.yml'
             core:
               - '**'
               - '!docs/**'
+              - '!packaging/install-edge/**'
+              - '!.github/workflows/check-install-edge.yml'
+              - '!.github/workflows/deploy-install-edge.yml'
               - '!README.md'
               - '!AGENTS.md'
               - '!COMPATIBILITY.md'
@@ -829,6 +835,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           cargo +stable test --no-default-features --features local,net -p microsandbox --lib --target ${{ matrix.rust_target }} -- `
             sandbox::patch::tests::bind_patch_ `
+            local_create_fits_on_one_mib_stack `
             host_paths `
             config_paths `
             metrics_lookup `
@@ -843,9 +850,11 @@ jobs:
             external_import_alias_has_one_row_and_preserves_distinct_copies `
             import_requires_durable_ownership_and_recovers_failed_completion `
             storage::usage::local_usage::tests `
+            secret_store:: `
             stopped_memory_sweep_registration_clears_on_runtime_shutdown `
             legacy_terminal_row_waits_for_exact_process_even_without_its_sidecar `
             modern_lifecycle_lock_release_still_waits_for_recorded_process_exit
+          cargo +stable test --no-default-features --features local,net -p microsandbox --test secret_auto_store --target ${{ matrix.rust_target }}
 
       - name: Test Windows DNS resolver and strict UDP egress
         shell: pwsh
@@ -2073,6 +2082,8 @@ jobs:
           path: build/
 
       - name: Run CLI KVM smoke tests
+        env:
+          MSB_SECRET_STORE: "file"
         run: |
           chmod +x build/msb
           ln -sf libkrunfw.so.${{ env.LIBKRUNFW_VERSION }} build/libkrunfw.so.${{ env.LIBKRUNFW_ABI }}
@@ -2171,17 +2182,17 @@ jobs:
             sudo chmod 0666 /dev/kvm
           fi
 
-      - name: Clean workspace
-        run: |
-          rm -rf "${{ github.workspace }}"/{build}
-          rm -rf ~/.microsandbox
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Clean runner disk
         run: scripts/ci/clean-runner-disk.sh
 
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2
+        env:
+          # install-action uses fixed temporary filenames under HOME. Other
+          # KVM jobs on the same host must have their own download directory.
+          HOME: ${{ runner.temp }}/msb-nextest-home
+          CARGO_HOME: ${{ runner.temp }}/msb-nextest-home/.cargo
         with:
           tool: cargo-nextest@0.9.143
 
@@ -2198,21 +2209,15 @@ jobs:
           name: rust-integration-tests-linux-x86_64
           path: build/
 
-      # -- Install msb + libkrunfw --
-      - name: Install msb
-        run: |
-          chmod +x build/msb
-          mkdir -p ~/.microsandbox/bin ~/.microsandbox/lib
-          install -m755 build/msb ~/.microsandbox/bin/msb
-          install -m644 build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }} ~/.microsandbox/lib/
-          ln -sf libkrunfw.so.${{ env.LIBKRUNFW_VERSION }} ~/.microsandbox/lib/libkrunfw.so.${{ env.LIBKRUNFW_ABI }}
-          ln -sf libkrunfw.so.${{ env.LIBKRUNFW_ABI }} ~/.microsandbox/lib/libkrunfw.so
-
-      - name: Prepare pre-built agentd
+      - name: Prepare runtime artifacts
         id: integration_ready
-        # upload-artifact normalizes executable bits. The runtime build already
-        # produced agentd; restore its mode instead of compiling it again here.
-        run: chmod +x build/agentd
+        # Keep the runtime in the job workspace. Other jobs clean the shared
+        # runner home. Artifact uploads normalize executable bits.
+        run: |
+          chmod +x build/msb build/agentd
+          test -f "build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}"
+          ln -sf "libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}" "build/libkrunfw.so.${{ env.LIBKRUNFW_ABI }}"
+          ln -sf "libkrunfw.so.${{ env.LIBKRUNFW_ABI }}" build/libkrunfw.so
 
       # -- Run integration tests --
       # MSB_TEST_ISOLATE_HOME=1 turns on per-test ~/.microsandbox isolation
@@ -2224,6 +2229,7 @@ jobs:
         if: matrix.suite == 'standard' || startsWith(matrix.suite, 'standard-')
         env:
           MSB_TEST_ISOLATE_HOME: "1"
+          MSB_SECRET_STORE: "file"
           # Self-provisioning fixtures may select a fresh backend home. Resolve the
           # downloaded runtime explicitly instead of looking inside that empty home.
           MSB_PATH: ${{ github.workspace }}/build/msb
@@ -2233,9 +2239,8 @@ jobs:
           RUNNER_ENV: ${{ runner.environment }}
           SUITE_NAME: ${{ matrix.suite }}
         run: |
-          export PATH="$HOME/.microsandbox/bin:$PATH"
-          export LD_LIBRARY_PATH="${{ github.workspace }}/build:$HOME/.microsandbox/lib"
-          ln -sf "libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}" build/libkrunfw.so
+          export PATH="$GITHUB_WORKSPACE/build:$PATH"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build"
           # Share one OCI image cache across per-test isolated homes so tests do not
           # re-pull Alpine, curl, and Python images from scratch on every test.
           # Functional VM tests deliberately create multiple writable-root sandboxes. Give this
@@ -2266,8 +2271,9 @@ jobs:
           # Portable-defaults qualification requires an external archive; this
           # self-provisioning batch cannot supply that fixture.
           # The six saved-config assertions consume records produced by the dedicated step below.
-          # OS-keyring tests write disposable entries to the host user's credential store and
+          # OS-keyring unit tests write disposable entries to the host user's credential store and
           # require an active Secret Service session on Linux, which headless CI runners do not run.
+          # Integration tests use MSB_SECRET_STORE=file inside their per-test isolated MSB_HOME.
           saved_config_tests="$(python3 scripts/smoke/cli/saved-config-integration.py --nextest-filter)"
           # Keep the extraction inside job-owned build output. An interrupted
           # nextest run can leave its automatic /tmp archive behind; build/ is
@@ -2294,7 +2300,7 @@ jobs:
             --workspace-remap "${{ github.workspace }}" \
             --run-ignored=only \
             "${partition_args[@]}" \
-            -E "not ((binary(=integration) & (test(/^jobs::/) or test(/^creation_progress_live::/) or test(/^eager_lifecycle_live::/) or test(/^portable_defaults_live::/) or test(/^plain_http_secret::stored_secret_/))) or test(=secret_store::tests::stored_secrets_resolve_for_launch_and_rotation_without_changing_saved_config) or test(=context::profile::tests::api_key_ref_keyring_reads_credentials_and_reports_invalid_entries) or test(/^context::local::control::.*::live_/) or test(=context::local::control::database_tests::database_child) or test(=runtime::handle::reap_tests::reaping_performance) or test(=runtime::owned_volumes::tests::disk_teardown_probe_worker) or test(/^runtime::launch_contract::tests::released_/) or test(/^context::local::snapshot::/) or test(/^context::local::database::tests::live_sdk_upgrades_catalog_with_previous_version_runtime$/)) and not ($saved_config_tests)" \
+            -E "not ((binary(=integration) & (test(/^jobs::/) or test(/^creation_progress_live::/) or test(/^eager_lifecycle_live::/) or test(/^portable_defaults_live::/))) or test(=secret_store::resolver::tests::stored_secrets_resolve_for_launch_and_rotation_without_changing_saved_config) or test(=context::profile::tests::api_key_ref_keyring_reads_credentials_and_reports_invalid_entries) or test(/^context::local::control::.*::live_/) or test(=context::local::control::database_tests::database_child) or test(=runtime::handle::reap_tests::reaping_performance) or test(=runtime::owned_volumes::tests::disk_teardown_probe_worker) or test(/^runtime::launch_contract::tests::released_/) or test(/^context::local::snapshot::/) or test(/^context::local::database::tests::live_sdk_upgrades_catalog_with_previous_version_runtime$/)) and not ($saved_config_tests)" \
             --test-threads "$test_threads"
 
       - name: Extract nextest archive once for fixture suites
@@ -2312,7 +2318,7 @@ jobs:
         if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'saved-config') && steps.extract_fixtures.outcome == 'success' }}
         timeout-minutes: 15
         run: |
-          export LD_LIBRARY_PATH="${{ github.workspace }}/build:$HOME/.microsandbox/lib"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build"
           python3 scripts/smoke/cli/saved-config-integration.py \
             --binary build/msb --agent build/agentd \
             --firmware "build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}" \
@@ -2392,7 +2398,7 @@ jobs:
         # A failed test may be followed by independent fixtures; failed setup may not.
         if: ${{ !cancelled() && (matrix.suite == 'fixtures' || matrix.suite == 'checkpoint-lifecycle') && steps.extract_fixtures.outcome == 'success' }}
         run: |
-          export LD_LIBRARY_PATH="${{ github.workspace }}/build:$HOME/.microsandbox/lib"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build"
           python3 scripts/smoke/cli/checkpoint-integration.py \
             --binary build/msb --agent build/agentd \
             --firmware "build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}" \
@@ -2547,6 +2553,8 @@ jobs:
       - name: Run SDK live tests (Node)
         if: matrix.runtime == 'node'
         working-directory: sdk/node-ts
+        env:
+          MSB_SECRET_STORE: "file"
         # Linux unix-socket paths are 108 bytes — anchor MSB_HOME under
         # /tmp with a cleanup-friendly prefix so sandboxes/<long-name>/runtime/agent.sock fits.
         # Unit tests already ran on ubuntu-latest in node-sdk-build.
@@ -2572,6 +2580,8 @@ jobs:
       - name: Run SDK live tests (Bun)
         if: matrix.runtime == 'bun'
         working-directory: sdk/node-ts
+        env:
+          MSB_SECRET_STORE: "file"
         # Linux unix-socket paths are 108 bytes — anchor MSB_HOME under
         # /tmp with a cleanup-friendly prefix so sandboxes/<long-name>/runtime/agent.sock fits.
         # Unit tests already ran on ubuntu-latest in node-sdk-build.
@@ -2645,6 +2655,7 @@ jobs:
       - name: Run Python integration tests
         env:
           MSB_PATH: ${{ github.workspace }}/build/msb
+          MSB_SECRET_STORE: "file"
           LD_LIBRARY_PATH: ${{ github.workspace }}/build
         run: |
           chmod +x "${MSB_PATH}"
@@ -2792,6 +2803,7 @@ jobs:
           # Force the SDK to spawn the freshly-built msb (mirrors node-sdk-test
           # reasoning: avoid running against a stale bundled binary).
           MSB_PATH: ${{ github.workspace }}/build/msb
+          MSB_SECRET_STORE: "file"
         # Linux unix-socket paths are 108 bytes — anchor MSB_HOME under
         # /tmp with a cleanup-friendly prefix so sandboxes/<long-name>/runtime/agent.sock fits.
         run: |

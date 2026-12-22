@@ -2,7 +2,6 @@
 title: "Week of August 14, 2026"
 sidebarTitle: "Week of the 14th"
 description: "Release notes for the local CLI, SDKs, and runtime."
-icon: "bolt"
 ---
 
 <div className="msb-platforms">
@@ -82,7 +81,7 @@ See [host sockets](/desktop/native/networking/host-sockets).
 
 ## Bug fixes
 
-- Interactive `msb` attach on Windows now renders non-ASCII guest output correctly and forwards typed non-ASCII input as UTF-8. The previous byte-oriented console APIs reinterpreted bytes in the active code page, so characters like `—` printed as `ΓÇö` under `chcp 437`.
+- Interactive `msb` attach on Windows now renders non-ASCII guest output correctly and forwards typed non-ASCII input as UTF-8. The previous byte-oriented console APIs reinterpreted bytes in the active code page, so characters like an em dash (U+2014) printed as `ΓÇö` under `chcp 437`.
 The managed worker applies its own policy, and local configuration keeps all three controls unchanged.
 - Bind-mount failures now surface a clear "permission denied" error naming the host path, instead of a generic mount error, when a host directory cannot be read.
 - Image `save` now preserves symbolic-link and hard-link targets longer than the legacy tar 100-byte field. Guest symlink bytes are preserved across Linux, macOS, and Windows hosts.

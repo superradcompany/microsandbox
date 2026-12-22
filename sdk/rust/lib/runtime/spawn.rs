@@ -91,6 +91,8 @@ use crate::runtime::handle::WindowsJob;
 use crate::runtime::handle::{ProcessHandle, StartupProcess};
 use crate::runtime::launch_contract;
 use crate::sandbox::SecurityProfile;
+#[cfg(feature = "net")]
+use crate::secret_store::LocalSecretResolver;
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     config::{BlockWritebackConfig, RuntimeConfig},
@@ -106,9 +108,6 @@ use crate::{
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
-
-#[cfg(unix)]
-static SIGCHLD_ALT_STACK_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 // Handle inheritance flags belong to the process, so overlapping SDK launches must share
 // this short critical section. It ends immediately after CreateProcess, before readiness.
@@ -355,7 +354,6 @@ impl LocalContext {
         #[cfg(not(feature = "embed-binaries"))]
         let resolved_runtime =
             crate::setup::resolve_runtime_for_backend(global, config.vm_backend.as_deref())?;
-        ensure_sigchld_handler_uses_alt_stack_before_spawn().await?;
         launch_contract::require_protected_guest_state(&resolved_runtime.msb_path).await?;
         let launch_contract = launch_contract::resolve(&resolved_runtime.msb_path).await?;
         let retention_supported = launch_contract.machine
@@ -373,7 +371,10 @@ impl LocalContext {
             network.http =
                 launch_contract::select_http_deny_response(&resolved_runtime.msb_path, config)
                     .await?;
-            crate::secret_store::resolve_network_config(network).await?
+            let store = self.secret_store()?;
+            LocalSecretResolver::new(store)
+                .resolve_network(network)
+                .await?
         };
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;
@@ -822,6 +823,21 @@ impl LocalContext {
                         dup_inherited_fd(mapping.src, mapping.dst)?;
                     }
 
+                    // Unblock SIGPIPE before exec so spawned runtimes and child
+                    // processes do not inherit a blocked mask from FFI worker
+                    // threads (e.g. the Go SDK's Tokio runtime).
+                    let mut sigpipe: libc::sigset_t = std::mem::zeroed();
+                    if libc::sigemptyset(&mut sigpipe) != 0
+                        || libc::sigaddset(&mut sigpipe, libc::SIGPIPE) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let rc =
+                        libc::pthread_sigmask(libc::SIG_UNBLOCK, &sigpipe, std::ptr::null_mut());
+                    if rc != 0 {
+                        return Err(std::io::Error::from_raw_os_error(rc));
+                    }
+
                     Ok(())
                 });
             }
@@ -851,8 +867,6 @@ impl LocalContext {
             }
             cmd.stderr(Stdio::from(runtime_log));
         }
-
-        ensure_sigchld_handler_uses_alt_stack_before_spawn().await?;
 
         // Spawn and Windows lock release form one handoff, before waiting for startup JSON.
         let child = {
@@ -1132,7 +1146,7 @@ fn spawn_runtime_command(
     cmd: &mut Command,
     _mode: SpawnMode,
     #[cfg(not(unix))] lifecycle_guard: Option<SandboxLifecycleGuard>,
-) -> std::io::Result<tokio::process::Child> {
+) -> std::io::Result<super::child_process::Child> {
     // The caller retains its transition guard through readiness; only the runtime ownership
     // moves to the child. Keeping this handle during startup creates a parent/child deadlock.
     #[cfg(not(unix))]
@@ -1173,7 +1187,7 @@ fn spawn_runtime_command(
         };
     }
 
-    cmd.spawn()
+    super::child_process::spawn(cmd)
 }
 
 fn block_writeback_policy(
@@ -1589,7 +1603,7 @@ fn write_launch_config_file(
 
 #[cfg(unix)]
 async fn read_startup_line(
-    child: &mut tokio::process::Child,
+    child: &mut super::child_process::Child,
     startup_pipe: Option<Pipe>,
 ) -> MicrosandboxResult<(String, Box<dyn AsyncBufRead + Send + Unpin>)> {
     let mut reader: Box<dyn AsyncBufRead + Send + Unpin> = match startup_pipe {
@@ -1615,7 +1629,7 @@ async fn read_startup_line(
 
 #[cfg(windows)]
 async fn read_startup_line(
-    child: &mut tokio::process::Child,
+    child: &mut super::child_process::Child,
     startup_pipe: Option<StartupPipe>,
 ) -> MicrosandboxResult<(String, Box<dyn AsyncBufRead + Send + Unpin>)> {
     let mut reader: Box<dyn AsyncBufRead + Send + Unpin> = match startup_pipe {
@@ -1781,48 +1795,6 @@ fn release_metrics_reservation(config: &SandboxConfig, reservation: Option<&Metr
     };
     if let Err(err) = registry.release_reserved(reservation.slot, reservation.generation) {
         tracing::debug!(error = %err, sandbox = %config.spec.name, "release: metrics slot release failed");
-    }
-}
-
-#[cfg(unix)]
-async fn ensure_sigchld_handler_uses_alt_stack_before_spawn() -> MicrosandboxResult<()> {
-    SIGCHLD_ALT_STACK_INIT
-        .get_or_try_init(|| async {
-            install_tokio_sigchld_handler()?;
-            patch_sigchld_handler_uses_alt_stack();
-            Ok::<(), MicrosandboxError>(())
-        })
-        .await?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-async fn ensure_sigchld_handler_uses_alt_stack_before_spawn() -> MicrosandboxResult<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn install_tokio_sigchld_handler() -> MicrosandboxResult<()> {
-    let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
-    let _ = Box::leak(Box::new(signal));
-    Ok(())
-}
-
-#[cfg(unix)]
-fn patch_sigchld_handler_uses_alt_stack() {
-    unsafe {
-        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
-        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) != 0 {
-            return;
-        }
-
-        let mut action = action.assume_init();
-        if action.sa_flags & libc::SA_ONSTACK != 0 {
-            return;
-        }
-
-        action.sa_flags |= libc::SA_ONSTACK;
-        let _ = libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
     }
 }
 
@@ -3691,8 +3663,7 @@ mod tests {
             command
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true);
+                .stderr(std::process::Stdio::null());
             unsafe {
                 command.pre_exec(move || {
                     let source = match destination {
@@ -3715,7 +3686,8 @@ mod tests {
                     super::dup_inherited_fd(mapping.src, mapping.dst)
                 });
             }
-            let mut child = command.spawn().unwrap();
+            let mut child =
+                crate::runtime::child_process::spawn_kill_on_drop(&mut command).unwrap();
             assert!(child.try_wait().unwrap().is_none());
             assert_ne!(
                 unsafe { libc::fcntl(selected_fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
@@ -3759,7 +3731,7 @@ mod tests {
                 super::inherit_disk_lock_fds(&mut [fd], &mut next_spare_fd)
             });
         }
-        let child = command.spawn().unwrap();
+        let child = crate::runtime::child_process::spawn_kill_on_drop(&mut command).unwrap();
         assert_ne!(
             unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
             0
@@ -3776,7 +3748,9 @@ mod tests {
         let lock = super::lock_disk_image_unix(disk.path(), false, None, false).unwrap();
         // No handoff callback: a concurrently spawned ordinary process must not keep this
         // disk busy after the creator releases it, even while the unrelated child stays alive.
-        let mut child = unix_disk_lock_test_command().spawn().unwrap();
+        let mut child =
+            crate::runtime::child_process::spawn_kill_on_drop(&mut unix_disk_lock_test_command())
+                .unwrap();
         let mut reader = tokio::io::BufReader::new(child.stdout.take().unwrap());
         let mut ready = String::new();
         tokio::time::timeout(
@@ -3867,7 +3841,7 @@ mod tests {
                 Ok(())
             });
         }
-        let child = command.spawn().unwrap();
+        let child = crate::runtime::child_process::spawn_kill_on_drop(&mut command).unwrap();
         let paths = disks.each_ref().map(|disk| disk.path());
         assert_unix_disk_lock_child_handoff(child, locks, &paths).await;
     }
@@ -3878,14 +3852,13 @@ mod tests {
         command
             .args(["-c", "printf 'ready\\n'; read -r reply"])
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stdout(std::process::Stdio::piped());
         command
     }
 
     #[cfg(unix)]
     async fn assert_unix_disk_lock_child_handoff(
-        mut child: tokio::process::Child,
+        mut child: crate::runtime::child_process::Child,
         locks: Vec<std::fs::File>,
         disks: &[&Path],
     ) {
@@ -3995,27 +3968,6 @@ mod tests {
         parent_gate.write_all(&[1]).unwrap();
         assert!(spawning.join().unwrap().unwrap().wait().unwrap().success());
         let _acquired = waiting.await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_sigchld_handler_uses_alt_stack_after_prepare() {
-        super::ensure_sigchld_handler_uses_alt_stack_before_spawn()
-            .await
-            .unwrap();
-
-        unsafe {
-            let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
-            let rc = libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr());
-            assert_eq!(rc, 0, "failed to read SIGCHLD action");
-
-            let action = action.assume_init();
-            assert_ne!(
-                action.sa_flags & libc::SA_ONSTACK,
-                0,
-                "SIGCHLD handler should run on the alternate signal stack"
-            );
-        }
     }
 
     //----------------------------------------------------------------------------------------------
@@ -6061,7 +6013,7 @@ mod tests {
                 super::inherit_disk_lock_fds(&mut [fd], &mut next_spare_fd)
             });
         }
-        let child = command.spawn().unwrap();
+        let child = crate::runtime::child_process::spawn_kill_on_drop(&mut command).unwrap();
         assert_ne!(
             unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
             0

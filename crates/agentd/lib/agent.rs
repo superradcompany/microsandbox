@@ -1,6 +1,7 @@
 //! Main agent loop: serial I/O, session management, heartbeat.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::File;
 use std::io;
@@ -13,6 +14,7 @@ use std::time::Instant;
 use bytes::BytesMut;
 use chrono::Utc;
 use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::{self, Duration};
 
@@ -32,9 +34,9 @@ use microsandbox_protocol::core::{
     WorkloadFrozen, WorkloadThawed, WorkloadTransportCredit, WorkloadTransportPosition,
 };
 use microsandbox_protocol::exec::{
-    ExecExited, ExecFailed, ExecFailureKind, ExecOutputAck, ExecRequest, ExecResize, ExecSignal,
-    ExecStarted, ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
-    MAX_EXEC_CONTROL_BYTES,
+    ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecExited, ExecFailed, ExecFailureKind,
+    ExecOutputAck, ExecRequest, ExecResize, ExecSignal, ExecStarted, ExecStderr, ExecStdin,
+    ExecStdinAck, ExecStdinError, ExecStdout, MAX_EXEC_CONTROL_BYTES,
 };
 use microsandbox_protocol::fs::{
     FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsReadFileRequest, FsRequest, FsResponse,
@@ -175,13 +177,31 @@ struct AgentState {
     bulk_received_offsets: HashMap<u32, u64>,
     pending_bulk_finishes: HashMap<u32, BulkFinish>,
     fs: FsState,
+    exec_defaults: LiveExecDefaults,
+}
+
+/// Live exec defaults updated via generation-13 `core.exec.defaults.update`.
+#[derive(Default)]
+struct LiveExecDefaults {
+    default_cwd: Option<String>,
+    clear_cwd: bool,
+    env_overrides: BTreeMap<String, String>,
+    removed_env: BTreeSet<String>,
 }
 
 /// Bounded command path for one filesystem bulk write, isolated from the control loop.
 struct FsBulkWriteWorker {
     records: tokio::sync::mpsc::Sender<AdmittedBulkRecord>,
     finish: tokio::sync::mpsc::Sender<BulkFinish>,
+    /// Set only after the worker has queued its terminal `RawSessionCompletion::FsWrite` frame.
+    terminal_queued: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// Outcome of dispatching a host-to-guest bulk write record to its worker.
+enum FsBulkWriteDispatch {
+    Enqueued,
+    AlreadyCompleted,
 }
 
 /// One host-to-guest record whose global input capacity remains charged until the destination
@@ -315,7 +335,77 @@ impl Default for AgentState {
             bulk_received_offsets: HashMap::new(),
             pending_bulk_finishes: HashMap::new(),
             fs: FsState::default(),
+            exec_defaults: LiveExecDefaults::default(),
         }
+    }
+}
+
+impl LiveExecDefaults {
+    fn apply(&mut self, request: ExecDefaultsUpdateRequest) -> Result<(), String> {
+        let mut parsed_set = Vec::with_capacity(request.env_set.len());
+        for entry in request.env_set {
+            let Some((key, value)) = entry.split_once('=') else {
+                return Err("env_set entries must have KEY=VALUE format".into());
+            };
+            if key.is_empty() || key.contains('\0') || value.contains('\0') {
+                return Err("env_set key must be non-empty and NUL-free".into());
+            }
+            parsed_set.push((key.to_string(), value.to_string()));
+        }
+        for key in &request.env_remove {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err("env_remove keys must be non-empty and contain no '=' or NUL".into());
+            }
+        }
+        if request.clear_cwd && request.cwd.is_some() {
+            return Err("cwd cannot be set and cleared in the same update".into());
+        }
+        if let Some(ref cwd) = request.cwd
+            && (cwd.is_empty() || !cwd.starts_with('/') || cwd.contains('\0'))
+        {
+            return Err("cwd must be an absolute path without NUL bytes".into());
+        }
+
+        if request.validate_only {
+            return Ok(());
+        }
+
+        let agentd_owned = tls::installed_env_keys();
+        for key in request.env_remove {
+            self.env_overrides.remove(&key);
+            if !agentd_owned.contains(&key.as_str()) {
+                self.removed_env.insert(key);
+            }
+        }
+        for (key, value) in parsed_set {
+            self.removed_env.remove(&key);
+            self.env_overrides.insert(key, value);
+        }
+        if request.clear_cwd || request.cwd.is_some() {
+            self.default_cwd = request.cwd;
+            self.clear_cwd = request.clear_cwd;
+        }
+        Ok(())
+    }
+
+    fn prepare_exec(&self, config: &AgentdConfig, req: &mut ExecRequest) -> Vec<String> {
+        if req.cwd.is_none() && !self.clear_cwd {
+            req.cwd = self
+                .default_cwd
+                .clone()
+                .or_else(|| config.default_cwd().map(str::to_string));
+        }
+        if !self.env_overrides.is_empty() {
+            let mut merged = Vec::with_capacity(self.env_overrides.len() + req.env.len());
+            for (key, value) in &self.env_overrides {
+                merged.push(format!("{key}={value}"));
+            }
+            merged.append(&mut req.env);
+            req.env = merged;
+        }
+        let path_removed = self.removed_env.contains("PATH");
+        prepend_scripts_to_path(req, path_removed);
+        self.removed_env.iter().cloned().collect()
     }
 }
 
@@ -592,7 +682,6 @@ pub async fn run(
                 // the runtime over the guest consoles, so the runtime injects this capability later.
                 local_transport: None,
                 workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
-                replace_default_env_version: config.replace_default_env_version(),
                 exec_limits: config.exec_limits,
                 fs_inline_max_bytes: Some(FS_INLINE_MAX_BYTES as u32),
             },
@@ -608,6 +697,7 @@ pub async fn run(
             restore_tcp_reset_version: crate::network_reset::supported().then_some(1),
             freeze_resources_version: Some(1),
             p9_resume_version: backend.preserves_host_shares().then_some(1),
+            private_exec_defaults: true,
         },
     )
     .map_err(|e| AgentdError::ExecSession(format!("encode ready: {e}")))?;
@@ -2525,41 +2615,45 @@ fn report_init_failure_with_wait(
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
 
-fn ensure_fs_bulk_write_worker(
+fn ensure_fs_bulk_write_worker<'a>(
     id: u32,
-    state: &mut AgentState,
+    state: &'a mut AgentState,
     session_tx: &SessionOutputSender,
-) -> Result<(), String> {
-    if state.bulk_write_workers.contains_key(&id) {
-        return Ok(());
-    }
+) -> Result<&'a FsBulkWriteWorker, String> {
+    match state.bulk_write_workers.entry(id) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let session = state
+                .write_sessions
+                .remove(&id)
+                .ok_or_else(|| format!("unknown filesystem write session: {id}"))?;
+            if !session.is_bulk() {
+                state.write_sessions.insert(id, session);
+                return Err("raw bulk record sent to a generation-6 filesystem write".into());
+            }
 
-    let session = state
-        .write_sessions
-        .remove(&id)
-        .ok_or_else(|| format!("unknown filesystem write session: {id}"))?;
-    if !session.is_bulk() {
-        state.write_sessions.insert(id, session);
-        return Err("raw bulk record sent to a generation-6 filesystem write".into());
+            let (records, record_rx) = tokio::sync::mpsc::channel(FS_BULK_INPUT_ITEM_CAPACITY);
+            // Finish is a lifecycle cut, not another data record. Its dedicated slot cannot be
+            // consumed by a legal full 8 MiB data window.
+            let (finish, finish_rx) = tokio::sync::mpsc::channel(1);
+            let terminal_queued = Arc::new(AtomicBool::new(false));
+            let output = session_tx.clone();
+            let task = tokio::spawn(run_fs_bulk_write_worker(
+                id,
+                session,
+                record_rx,
+                finish_rx,
+                Arc::clone(&terminal_queued),
+                output,
+            ));
+            Ok(entry.insert(FsBulkWriteWorker {
+                records,
+                finish,
+                terminal_queued,
+                task,
+            }))
+        }
     }
-
-    let (records, record_rx) = tokio::sync::mpsc::channel(FS_BULK_INPUT_ITEM_CAPACITY);
-    // Finish is a lifecycle cut, not another data record. Its dedicated slot cannot be consumed by
-    // a legal full 8 MiB data window.
-    let (finish, finish_rx) = tokio::sync::mpsc::channel(1);
-    let output = session_tx.clone();
-    let task = tokio::spawn(run_fs_bulk_write_worker(
-        id, session, record_rx, finish_rx, output,
-    ));
-    state.bulk_write_workers.insert(
-        id,
-        FsBulkWriteWorker {
-            records,
-            finish,
-            task,
-        },
-    );
-    Ok(())
 }
 
 fn enqueue_fs_bulk_record(
@@ -2567,21 +2661,20 @@ fn enqueue_fs_bulk_record(
     record: AdmittedBulkRecord,
     state: &mut AgentState,
     session_tx: &SessionOutputSender,
-) -> Result<(), String> {
-    ensure_fs_bulk_write_worker(id, state, session_tx)?;
-    let result = state
-        .bulk_write_workers
-        .get(&id)
-        .expect("filesystem bulk worker was just established")
-        .records
-        .try_send(record)
-        .map_err(|error| format!("filesystem bulk input queue is unavailable: {error}"));
-    if result.is_err()
-        && let Some(worker) = state.bulk_write_workers.remove(&id)
-    {
-        worker.task.abort();
+) -> Result<FsBulkWriteDispatch, String> {
+    let worker = ensure_fs_bulk_write_worker(id, state, session_tx)?;
+    match worker.records.try_send(record) {
+        Ok(()) => Ok(FsBulkWriteDispatch::Enqueued),
+        Err(TrySendError::Closed(_record)) if worker.terminal_queued.load(Ordering::Acquire) => {
+            // The worker already queued its terminal FsResponse (for example ENOSPC) on
+            // session_tx and exited. Discard trailing records admitted under prior credit so
+            // they cannot overtake that terminal response with a synthetic BulkCancel.
+            Ok(FsBulkWriteDispatch::AlreadyCompleted)
+        }
+        Err(error) => Err(format!(
+            "filesystem bulk input queue is unavailable: {error}"
+        )),
     }
-    result
 }
 
 fn finish_fs_bulk_write(
@@ -2590,20 +2683,16 @@ fn finish_fs_bulk_write(
     state: &mut AgentState,
     session_tx: &SessionOutputSender,
 ) -> Result<(), String> {
-    ensure_fs_bulk_write_worker(id, state, session_tx)?;
-    let result = state
-        .bulk_write_workers
-        .get(&id)
-        .expect("filesystem bulk worker was just established")
-        .finish
-        .try_send(finish)
-        .map_err(|error| format!("filesystem bulk finish path is unavailable: {error}"));
-    if result.is_err()
-        && let Some(worker) = state.bulk_write_workers.remove(&id)
-    {
-        worker.task.abort();
+    let worker = ensure_fs_bulk_write_worker(id, state, session_tx)?;
+    match worker.finish.try_send(finish) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Closed(_finish)) if worker.terminal_queued.load(Ordering::Acquire) => {
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "filesystem bulk finish path is unavailable: {error}"
+        )),
     }
-    result
 }
 
 async fn run_fs_bulk_write_worker(
@@ -2611,6 +2700,7 @@ async fn run_fs_bulk_write_worker(
     mut session: FsWriteSession,
     mut record_rx: tokio::sync::mpsc::Receiver<AdmittedBulkRecord>,
     mut finish_rx: tokio::sync::mpsc::Receiver<BulkFinish>,
+    terminal_queued: Arc<AtomicBool>,
     output_tx: SessionOutputSender,
 ) {
     let mut pending_finish = None;
@@ -2619,7 +2709,7 @@ async fn run_fs_bulk_write_worker(
     let mut pending_activity_bytes = 0usize;
     let mut pending_record = None;
 
-    loop {
+    let terminal = loop {
         let record = if pending_record.is_some() {
             pending_record.take()
         } else {
@@ -2656,13 +2746,7 @@ async fn run_fs_bulk_write_worker(
                     fs_bytes: std::mem::take(&mut pending_activity_bytes),
                     ..RawActivity::default()
                 };
-                let output = crate::session::RawSessionOutput::new(
-                    frame,
-                    activity,
-                    Some(RawSessionCompletion::FsWrite),
-                );
-                let _ = output_tx.send(id, SessionOutput::Raw(output)).await;
-                return;
+                break RawSessionOutput::new(frame, activity, Some(RawSessionCompletion::FsWrite));
             }
             if record_rx.is_closed() {
                 return;
@@ -2757,11 +2841,17 @@ async fn run_fs_bulk_write_worker(
             fs_bytes: std::mem::take(&mut pending_activity_bytes),
             ..RawActivity::default()
         };
-        let completion = completed.then_some(RawSessionCompletion::FsWrite);
-        let output = crate::session::RawSessionOutput::new(frame, activity, completion);
-        if !output_tx.send(id, SessionOutput::Raw(output)).await || completed {
+        if completed {
+            break RawSessionOutput::new(frame, activity, Some(RawSessionCompletion::FsWrite));
+        }
+        let output = RawSessionOutput::new(frame, activity, None);
+        if !output_tx.send(id, SessionOutput::Raw(output)).await {
             return;
         }
+    };
+
+    if output_tx.send(id, SessionOutput::Raw(terminal)).await {
+        terminal_queued.store(true, Ordering::Release);
     }
 }
 
@@ -2796,11 +2886,13 @@ async fn handle_bulk_record(
                 return Ok(());
             }
 
-            if let Err(error) = enqueue_fs_bulk_record(id, record, state, session_tx) {
-                encode_bulk_fs_failure(id, error, out_buf)?;
-                cancel_bulk_correlation(id, BulkKind::Filesystem, state, session_tx);
-            } else {
-                accepted = true;
+            match enqueue_fs_bulk_record(id, record, state, session_tx) {
+                Ok(FsBulkWriteDispatch::Enqueued) => accepted = true,
+                Ok(FsBulkWriteDispatch::AlreadyCompleted) => {}
+                Err(error) => {
+                    encode_bulk_fs_failure(id, error, out_buf)?;
+                    cancel_bulk_correlation(id, BulkKind::Filesystem, state, session_tx);
+                }
             }
         }
         BulkKind::Tcp => {
@@ -2883,7 +2975,10 @@ fn has_bulk_receive_session(state: &AgentState, id: u32, kind: BulkKind) -> bool
                 .write_sessions
                 .get(&id)
                 .is_some_and(FsWriteSession::is_bulk)
-                || state.bulk_write_workers.contains_key(&id)
+                || state
+                    .bulk_write_workers
+                    .get(&id)
+                    .is_some_and(|worker| !worker.finish.is_closed())
         }
         BulkKind::Tcp => state.tcp_sessions.get(&id).is_some_and(TcpSession::is_bulk),
     }
@@ -3622,6 +3717,53 @@ async fn handle_message_with_charge(
             }
         }
 
+        MessageType::ExecDefaultsUpdate => {
+            if !MessageType::ExecDefaultsUpdated.is_available_at(msg.v) {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::UnsupportedProtocolGeneration,
+                    "exec default updates require protocol generation 13".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let Some(request) =
+                decode_payload_or_core_error::<ExecDefaultsUpdateRequest>(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            if workload.is_frozen() {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::InvalidSession,
+                    "sandbox workload is frozen for checkpoint activation".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            if let Err(message) = state.exec_defaults.apply(request) {
+                return encode_core_error_if_supported(
+                    &msg,
+                    msg.id,
+                    CoreErrorKind::InvalidPayload,
+                    message,
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let reply = Message::with_payload(
+                MessageType::ExecDefaultsUpdated,
+                msg.id,
+                &ExecDefaultsUpdated {},
+            )
+            .map_err(|e| AgentdError::ExecSession(format!("encode exec defaults updated: {e}")))?;
+            codec::encode_to_buf(&reply, out_buf).map_err(|e| {
+                AgentdError::ExecSession(format!("encode exec defaults updated frame: {e}"))
+            })?;
+        }
+
         MessageType::ExecRequest => {
             let Some(mut req) = decode_payload_or_core_error::<ExecRequest>(&msg, out_buf)? else {
                 return Ok(());
@@ -3645,11 +3787,7 @@ async fn handle_message_with_charge(
                 )?;
                 return Ok(());
             }
-            if req.cwd.is_none() {
-                req.cwd = config.default_cwd().map(str::to_string);
-            }
-            let removed_env = take_removed_default_env(config, &mut req);
-            prepend_scripts_to_path(&mut req);
+            let removed_env = state.exec_defaults.prepare_exec(config, &mut req);
             if workload.is_frozen() {
                 encode_exec_failed(
                     msg.id,
@@ -4257,7 +4395,9 @@ fn private_lifecycle_message(message: &Message) -> bool {
     message.id == u32::MAX
         && matches!(
             message.t,
-            MessageType::WorkloadFreeze | MessageType::WorkloadThaw
+            MessageType::WorkloadFreeze
+                | MessageType::WorkloadThaw
+                | MessageType::ExecDefaultsUpdate
         )
         && message.flags == message.t.flags()
 }
@@ -4721,26 +4861,13 @@ fn errno_name(code: i32) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Boot defaults the child of `req` must not inherit. An agentd that does not
-/// advertise the capability clears the flag, since the host sets it unchecked.
-fn take_removed_default_env(config: &AgentdConfig, req: &mut ExecRequest) -> Vec<String> {
-    if config.replace_default_env_version().is_none() {
-        req.replace_default_env = false;
-    }
-    if !req.replace_default_env {
-        return Vec::new();
-    }
-    config.omitted_default_env(&req.env, tls::installed_env_keys(), |key| env::var_os(key))
-}
-
-fn prepend_scripts_to_path(req: &mut microsandbox_protocol::exec::ExecRequest) {
+fn prepend_scripts_to_path(req: &mut microsandbox_protocol::exec::ExecRequest, path_removed: bool) {
     // Entries apply in order, so the child sees the request's last PATH.
     if let Some(entry) = req.env.iter_mut().rfind(|e| e.starts_with("PATH=")) {
         let existing = &entry["PATH=".len()..];
         *entry = format!("PATH={}", scripts_path(Some(existing)));
-    } else if req.replace_default_env {
-        // The request's defaults have no PATH, so the boot one is not inherited
-        // either: start from the default guest PATH, as boot does without one.
+    } else if path_removed {
+        // Boot PATH was removed and not replaced: start from the default guest PATH.
         req.env.push(format!("PATH={}", scripts_path(None)));
     } else {
         let inherited = env::var("PATH").ok();
@@ -5111,6 +5238,8 @@ mod tests {
     use std::os::fd::OwnedFd;
 
     use bytes::Bytes;
+    use microsandbox_protocol::bulk::BulkOffer;
+    use microsandbox_protocol::fs::{FsOp, FsOpenOptions, FsResponseData};
     use microsandbox_protocol::transport::relay_client_id_range;
     use microsandbox_protocol::{exec::ExecLimits, message::PROTOCOL_VERSION};
     use tokio::io::AsyncReadExt;
@@ -5133,7 +5262,7 @@ mod tests {
             }
         }
 
-        async fn handle(&mut self, message: Message, sender: &mut SessionOutputSender) {
+        async fn handle(&mut self, message: Message, sender: &mut SessionOutputSender) -> Vec<u8> {
             let mut activity = ActivityTracker::new();
             let config = AgentdConfig {
                 exec_limits: None,
@@ -5141,7 +5270,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = WorkloadLatch::unavailable("test process has no workload cgroup");
             let heartbeat = heartbeat::HeartbeatControl::default();
@@ -5158,6 +5286,7 @@ mod tests {
             ))
             .await
             .unwrap();
+            output
         }
 
         fn connect(
@@ -5441,7 +5570,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -5568,7 +5696,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -5808,7 +5935,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = crate::workload::tests::fake_latch();
             let heartbeat = heartbeat::HeartbeatControl::default();
@@ -7197,6 +7323,7 @@ mod tests {
         let worker = FsBulkWriteWorker {
             records,
             finish,
+            terminal_queued: Arc::new(AtomicBool::new(false)),
             task: tokio::spawn(std::future::pending::<()>()),
         };
         let payload = Bytes::from(vec![0u8; MIN_BULK_RECORD_PAYLOAD as usize]);
@@ -7297,7 +7424,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let mut workload = crate::workload::tests::fake_latch();
         let owner = [0x51; CLIENT_INCARNATION_SIZE];
@@ -7450,7 +7576,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let mut workload = crate::workload::tests::fake_latch();
             workload.freeze("stdin-cut").unwrap();
@@ -7472,7 +7597,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let session = ExecSession::spawn(
                 1,
@@ -7662,7 +7786,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let request = ExecRequest {
                 cmd: "/bin/sh".into(),
@@ -7674,7 +7797,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let mut encoded = Vec::new();
             handle_message(
@@ -7757,7 +7879,6 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 rlimits: vec![],
-                replace_default_env: false,
             };
             let session = ExecSession::spawn(
                 id,
@@ -8077,63 +8198,198 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_secret_placeholders_make_agentd_ignore_default_env_replacement() {
-        let request = || ExecRequest {
-            cmd: "/bin/true".into(),
-            args: vec![],
-            env: vec![],
-            cwd: None,
-            user: None,
-            tty: false,
-            rows: 24,
-            cols: 80,
-            rlimits: vec![],
-            replace_default_env: true,
-        };
-        let config = |secret_env_keys| AgentdConfig {
+    fn live_exec_defaults_applies_env_set_remove_cwd_and_rejects_invalid_atomically() {
+        let config = AgentdConfig {
             exec_limits: None,
             user: None,
             security_profile: Default::default(),
-            default_cwd: None,
-            default_env: vec![microsandbox_protocol::bootstrap::BootstrapEnvVar {
-                key: "API_KEY".into(),
-                value: "$MSB_API_KEY".into(),
-            }],
-            secret_env_keys,
+            default_cwd: Some("/boot".into()),
+            default_env: Vec::new(),
         };
+        let mut defaults = LiveExecDefaults::default();
 
-        // An older runtime appended the placeholder without naming it.
-        let older = config(None);
-        assert_eq!(older.replace_default_env_version(), None);
-        let mut req = request();
-        assert!(take_removed_default_env(&older, &mut req).is_empty());
-        assert!(!req.replace_default_env);
-
-        let current = config(Some(vec!["API_KEY".into()]));
-        assert_eq!(
-            current.replace_default_env_version(),
-            Some(microsandbox_protocol::core::REPLACE_DEFAULT_ENV_VERSION)
+        // Invalid entry must leave state untouched.
+        assert!(
+            defaults
+                .apply(ExecDefaultsUpdateRequest {
+                    env_set: vec!["GOOD=1".into(), "MISSING_EQUALS".into()],
+                    env_remove: vec!["OLD".into()],
+                    cwd: Some("/next".into()),
+                    ..Default::default()
+                })
+                .is_err()
         );
-        let mut req = request();
-        take_removed_default_env(&current, &mut req);
-        assert!(req.replace_default_env);
+        assert!(defaults.env_overrides.is_empty());
+        assert!(defaults.removed_env.is_empty());
+        assert_eq!(defaults.default_cwd, None);
+
+        // Apply live set, removal, and workdir update.
+        defaults
+            .apply(ExecDefaultsUpdateRequest {
+                env_set: vec!["MODE=prod".into()],
+                env_remove: vec!["LEGACY".into(), "PATH".into()],
+                cwd: Some("/workspace".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut req = ExecRequest {
+            cmd: "/bin/true".into(),
+            env: vec!["MODE=override".into(), "CALLER=1".into()],
+            ..ExecRequest::default()
+        };
+        let removed = defaults.prepare_exec(&config, &mut req);
+        assert_eq!(req.cwd.as_deref(), Some("/workspace"));
+        assert!(removed.contains(&"LEGACY".to_string()));
+        assert!(removed.contains(&"PATH".to_string()));
+        // Live default precedes per-exec override so per-exec wins, and removed PATH resets to guest default + scripts dir.
+        assert_eq!(
+            req.env,
+            vec![
+                "MODE=prod".to_string(),
+                "MODE=override".to_string(),
+                "CALLER=1".to_string(),
+                format!("PATH={}", scripts_path(None)),
+            ]
+        );
+
+        // Re-setting a previously removed key clears it from removed_env.
+        defaults
+            .apply(ExecDefaultsUpdateRequest {
+                env_set: vec!["LEGACY=restored".into()],
+                env_remove: Vec::new(),
+                cwd: None,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!defaults.removed_env.contains("LEGACY"));
+        assert_eq!(
+            defaults.env_overrides.get("LEGACY").map(String::as_str),
+            Some("restored")
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_defaults_update_message_validates_generation_and_payload() {
+        use microsandbox_protocol::core::CoreErrorKind;
+
+        let mut state = AgentState::default();
+        let (mut sender, _output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: Some("/boot".into()),
+            default_env: Vec::new(),
+        };
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let mut workload = crate::workload::tests::fake_latch();
+
+        // Generation 12 is rejected before mutating state.
+        let mut old_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            10,
+            &ExecDefaultsUpdateRequest {
+                env_set: vec!["A=1".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        old_msg.v = 12;
+        let mut out = Vec::new();
+        handle_message(
+            old_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::CoreError);
+        assert_eq!(
+            reply.payload::<CoreError>().unwrap().kind,
+            CoreErrorKind::UnsupportedProtocolGeneration
+        );
+        assert!(state.exec_defaults.env_overrides.is_empty());
+
+        // Generation 13 succeeds and updates live defaults.
+        let ok_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            11,
+            &ExecDefaultsUpdateRequest {
+                env_set: vec!["MODE=prod".into()],
+                env_remove: vec!["OLD".into()],
+                cwd: Some("/srv".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        out.clear();
+        handle_message(
+            ok_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::ExecDefaultsUpdated);
+        assert_eq!(reply.id, 11);
+        assert_eq!(reply.v, microsandbox_protocol::message::PROTOCOL_VERSION);
+        assert_eq!(state.exec_defaults.default_cwd.as_deref(), Some("/srv"));
+        assert!(state.exec_defaults.removed_env.contains("OLD"));
+
+        // Invalid payload is rejected without disturbing previous defaults.
+        let bad_msg = Message::with_payload(
+            MessageType::ExecDefaultsUpdate,
+            12,
+            &ExecDefaultsUpdateRequest {
+                cwd: Some("relative/dir".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        out.clear();
+        handle_message(
+            bad_msg,
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+        let reply = codec::try_decode_from_buf(&mut out).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::CoreError);
+        assert_eq!(
+            reply.payload::<CoreError>().unwrap().kind,
+            CoreErrorKind::InvalidPayload
+        );
+        assert_eq!(state.exec_defaults.default_cwd.as_deref(), Some("/srv"));
     }
 
     #[test]
     fn scripts_dir_goes_on_the_last_path_entry() {
         let mut req = ExecRequest {
             cmd: "/bin/true".into(),
-            args: vec![],
             env: vec!["PATH=/first".into(), "PATH=/last".into()],
-            cwd: None,
-            user: None,
-            tty: false,
-            rows: 24,
-            cols: 80,
-            rlimits: vec![],
-            replace_default_env: false,
+            ..ExecRequest::default()
         };
-        prepend_scripts_to_path(&mut req);
+        prepend_scripts_to_path(&mut req, false);
         assert_eq!(
             req.env,
             vec![
@@ -8161,7 +8417,6 @@ mod tests {
             security_profile: Default::default(),
             default_cwd: None,
             default_env: Vec::new(),
-            secret_env_keys: None,
         };
         let heartbeat = heartbeat::HeartbeatControl::default();
         let mut workload = crate::workload::tests::fake_latch();
@@ -8320,7 +8575,6 @@ mod tests {
                 security_profile: Default::default(),
                 default_cwd: None,
                 default_env: Vec::new(),
-                secret_env_keys: None,
             };
             let heartbeat = heartbeat::HeartbeatControl::default();
             let mut workload = crate::workload::tests::fake_latch();
@@ -8406,5 +8660,246 @@ mod tests {
                 initial_credit.control_bytes
             );
         });
+    }
+
+    async fn send_fs_bulk_record(
+        ctx: &mut MessageTestContext,
+        sender: &SessionOutputSender,
+        id: u32,
+        offset: u64,
+        payload: Bytes,
+    ) -> Vec<u8> {
+        let mut activity = ActivityTracker::new();
+        let mut out = Vec::new();
+        test_timeout(handle_bulk_record(
+            AdmittedBulkRecord::for_test(BulkRecord {
+                id,
+                kind: BulkKind::Filesystem,
+                flow: BulkFlow::HostToGuest,
+                offset,
+                payload,
+            }),
+            &mut ctx.state,
+            &mut activity,
+            &mut out,
+            sender,
+        ))
+        .await
+        .unwrap();
+        out
+    }
+
+    async fn send_fs_bulk_finish(
+        ctx: &mut MessageTestContext,
+        sender: &mut SessionOutputSender,
+        id: u32,
+        final_offset: u64,
+    ) -> Vec<u8> {
+        let finish = BulkFinish {
+            kind: BulkKind::Filesystem,
+            flow: BulkFlow::HostToGuest,
+            final_offset,
+        };
+        let msg = Message::with_payload(MessageType::BulkFinish, id, &finish).unwrap();
+        ctx.handle(msg, sender).await
+    }
+
+    fn crashed_fs_worker() -> FsBulkWriteWorker {
+        let (records, _) = tokio::sync::mpsc::channel(1);
+        let (finish, _) = tokio::sync::mpsc::channel(1);
+        FsBulkWriteWorker {
+            records,
+            finish,
+            terminal_queued: Arc::new(AtomicBool::new(false)),
+            task: tokio::spawn(async {}),
+        }
+    }
+
+    fn assert_bulk_fs_cancel_and_response(out: &[u8], expected_substr: &str) {
+        let mut bytes = BytesMut::from(out);
+        let cancel = decode_reply_skipping_credit(&mut bytes);
+        assert_eq!(cancel.t, MessageType::BulkCancel);
+        let cancel: BulkCancel = cancel.payload().unwrap();
+        assert!(
+            cancel.message.contains(expected_substr),
+            "{}",
+            cancel.message
+        );
+        let reply = decode_reply_skipping_credit(&mut bytes);
+        assert_eq!(reply.t, MessageType::FsResponse);
+        assert!(!reply.payload::<FsResponse>().unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn fs_bulk_write_enospc_preserves_terminal_error_across_trailing_input() {
+        let mut ctx = MessageTestContext::new();
+        let (mut sender, mut output) = SessionOutputSender::channel();
+        let write_id = 2;
+
+        // Open /dev/full so guest writes fail deterministically with ENOSPC.
+        let open_req = FsRequest {
+            op: FsOp::OpenFile {
+                path: "/dev/full".into(),
+                options: FsOpenOptions {
+                    write: true,
+                    ..Default::default()
+                },
+            },
+            bulk: None,
+        };
+        let out = ctx
+            .handle(
+                Message::with_payload(MessageType::FsRequest, 1, &open_req).unwrap(),
+                &mut sender,
+            )
+            .await;
+        let mut open_bytes = BytesMut::from(out.as_slice());
+        let Some(FsResponseData::Handle(handle)) = decode_reply_skipping_credit(&mut open_bytes)
+            .payload::<FsResponse>()
+            .unwrap()
+            .data
+        else {
+            panic!("expected file handle for /dev/full");
+        };
+
+        let write_req = FsRequest {
+            op: FsOp::Write {
+                handle,
+                offset: 0,
+                len: None,
+            },
+            bulk: Some(BulkOffer::filesystem_write()),
+        };
+        let out = ctx
+            .handle(
+                Message::with_payload(MessageType::FsRequest, write_id, &write_req).unwrap(),
+                &mut sender,
+            )
+            .await;
+        let mut accept_bytes = BytesMut::from(out.as_slice());
+        assert_eq!(
+            decode_reply_skipping_credit(&mut accept_bytes).t,
+            MessageType::BulkAccepted
+        );
+
+        // Defer BulkFinish before spawning the worker so the deferred state is executor-independent,
+        // then queue two chunks (6 MiB + 64 KiB <= 8 MiB default credit) to surface ENOSPC even if
+        // Tokio buffers the first write.
+        let chunk = Bytes::from(vec![b'x'; FS_BULK_WRITE_COALESCE_BYTES]);
+        let chunk_len = chunk.len() as u64;
+        let trailing = Bytes::from(vec![b'x'; 64 * 1024]);
+        let final_offset = chunk_len * 2 + trailing.len() as u64;
+        assert!(final_offset <= DEFAULT_BULK_WINDOW);
+
+        let expected_finish = BulkFinish {
+            kind: BulkKind::Filesystem,
+            flow: BulkFlow::HostToGuest,
+            final_offset,
+        };
+        let out = send_fs_bulk_finish(&mut ctx, &mut sender, write_id, final_offset).await;
+        assert!(out.is_empty());
+        assert_eq!(
+            ctx.state.pending_bulk_finishes.get(&write_id),
+            Some(&expected_finish)
+        );
+
+        for index in 0..2u64 {
+            let out = send_fs_bulk_record(
+                &mut ctx,
+                &sender,
+                write_id,
+                index * chunk_len,
+                chunk.clone(),
+            )
+            .await;
+            assert!(out.is_empty());
+        }
+
+        // Wait until the worker queues ENOSPC on `output` and exits before draining `output`.
+        let worker = &ctx.state.bulk_write_workers[&write_id];
+        test_timeout(async {
+            worker.records.closed().await;
+            worker.finish.closed().await;
+        })
+        .await;
+
+        let offset_before_trailing = ctx.state.bulk_received_offsets.get(&write_id).copied();
+        assert!(offset_before_trailing.is_some());
+
+        // A trailing in-window record reaching `final_offset` must neither emit BulkCancel nor
+        // advance `bulk_received_offsets` or dispatch the deferred finish.
+        let out = send_fs_bulk_record(&mut ctx, &sender, write_id, chunk_len * 2, trailing).await;
+        assert!(
+            out.is_empty(),
+            "trailing record before session output drain must not emit BulkCancel"
+        );
+        assert_eq!(
+            ctx.state.bulk_received_offsets.get(&write_id).copied(),
+            offset_before_trailing
+        );
+        assert_eq!(
+            ctx.state.pending_bulk_finishes.get(&write_id),
+            Some(&expected_finish)
+        );
+
+        // Defensive check: a late BulkFinish arriving after worker exit must also be discarded
+        // silently without emitting a synthetic BulkCancel ahead of the queued terminal error.
+        let out = send_fs_bulk_finish(&mut ctx, &mut sender, write_id, final_offset).await;
+        assert!(
+            out.is_empty(),
+            "trailing BulkFinish before session output drain must not emit BulkCancel"
+        );
+        assert!(!ctx.state.pending_bulk_finishes.contains_key(&write_id));
+
+        let envelope = test_timeout(output.recv()).await.unwrap();
+        assert_eq!(envelope.id, write_id);
+        let SessionOutput::Raw(mut raw) = envelope.output else {
+            panic!("expected raw FsResponse output");
+        };
+        assert!(matches!(
+            raw.completion,
+            Some(RawSessionCompletion::FsWrite)
+        ));
+        let reply = codec::try_decode_from_buf(&mut raw.frame).unwrap().unwrap();
+        assert_eq!(reply.t, MessageType::FsResponse);
+        let response: FsResponse = reply.payload().unwrap();
+        assert!(!response.ok);
+        let expected_enospc = std::io::Error::from_raw_os_error(libc::ENOSPC).to_string();
+        assert!(
+            response
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("write:") && err.contains(&expected_enospc)),
+            "unexpected FsResponse error: {:?}",
+            response.error
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_bulk_write_unknown_and_crashed_worker_still_emit_failure() {
+        let mut ctx = MessageTestContext::new();
+        let (mut sender, _output) = SessionOutputSender::channel();
+
+        // Unopened correlation IDs must still fail rather than being silently ignored.
+        let out = send_fs_bulk_record(&mut ctx, &sender, 99, 0, Bytes::from_static(b"data")).await;
+        assert_bulk_fs_cancel_and_response(&out, "unknown filesystem write session: 99");
+
+        // Record queue closed without queuing a terminal response (e.g. unexpected panic).
+        ctx.state
+            .bulk_write_workers
+            .insert(100, crashed_fs_worker());
+        let out = send_fs_bulk_record(&mut ctx, &sender, 100, 0, Bytes::from_static(b"data")).await;
+        assert_bulk_fs_cancel_and_response(&out, "filesystem bulk input queue is unavailable");
+        assert!(!ctx.state.bulk_write_workers.contains_key(&100));
+
+        // Finish queue closed without queuing a terminal response, for both immediate and
+        // higher-offset BulkFinish frames.
+        for (id, final_offset) in [(101u32, 0u64), (102u32, DEFAULT_BULK_WINDOW)] {
+            ctx.state.bulk_write_workers.insert(id, crashed_fs_worker());
+            let out = send_fs_bulk_finish(&mut ctx, &mut sender, id, final_offset).await;
+            assert_bulk_fs_cancel_and_response(&out, "filesystem bulk finish path is unavailable");
+            assert!(!ctx.state.bulk_write_workers.contains_key(&id));
+            assert!(!ctx.state.pending_bulk_finishes.contains_key(&id));
+        }
     }
 }

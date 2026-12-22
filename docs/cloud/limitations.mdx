@@ -21,14 +21,15 @@ See [Pricing](/cloud/pricing) for rates and included credits, and [Service limit
 
 ## How Cloud differs from local
 
-| Area | Available on Cloud | Not available |
+| Area | Available on Cloud | Local-only |
 | --- | --- | --- |
-| [Snapshots](/cloud/sandboxes/snapshots) | Disk snapshots from stopped persistent sandboxes | Full memory checkpoints, live forks, archive imports |
-| **Resizing** | Fixed CPU, memory, and mounts; update [secrets](/cloud/sandboxes/secrets) live | Live CPU, memory, or root disk resizing |
-| [Volumes](/cloud/sandboxes/volumes) | Named directory volumes (whole GiB quotas), default ensure-exists mounts, bind and disk-image mounts from your Cloud default volume | Mounting local machine directories, named disk volumes, sandbox-owned volumes, custom inline volume options |
-| **Background jobs** | Long-lived processes in persistent sandboxes | Detached background job management |
-| [Logs and metrics](/cloud/monitoring) | Live log streaming, dashboard monitoring, REST API | Historical SDK log queries, SDK metrics polling |
-| **Access** | Public HTTPS [Services](/cloud/sandboxes/services) and [SSH](/cloud/sandboxes/ssh) | Direct host port publishing |
+| [Snapshots](/cloud/sandboxes/snapshots) | Disk snapshot groups and live disk snapshots on persistent sandboxes | Full memory checkpoints, live forks, client-local archive import and export |
+| **Reconfiguration** | Edit CPU and memory in the dashboard while created or stopped for the next start; grow root disk on eligible OCI sandboxes before the first start; update [secrets](/cloud/sandboxes/secrets) live or on next start | Live CPU, memory, or root disk resizing; changing mounts in place |
+| [Volumes](/cloud/sandboxes/volumes) | Pre-created managed directory volumes (whole GiB quotas), default ensure-exists mounts, bind and disk-image mounts from your Cloud default volume | Mounting local machine directories, disk-backed named volumes, creating a named volume during mount, sandbox-owned volumes, custom inline volume options |
+| **Filesystem and jobs** | Guest file read/write/transfer and long-lived processes in persistent sandboxes | Low-level open-handle filesystem operations; retained background jobs, job history, and reconnectable job attachments |
+| [Logs and metrics](/cloud/monitoring) | Live log streaming, dashboard and REST API metrics, organization-level OpenTelemetry export | Historical or bounded SDK log reads, SDK metrics polling, `msb metrics`, `msb-metrics` exporters |
+| **Access and networking** | Public HTTPS [Services](/cloud/sandboxes/services), [Hosted SSH](/cloud/sandboxes/ssh#hosted-ssh), default TLS interception used by secrets | Direct host port publishing, `msb ssh serve` (reusable SDK servers require explicit keys), custom nameservers, interface overrides, user-configured rate limits |
+| **Process controls** | Start, stop, and restart | Pause/resume, force kill, drain, ping, and touch |
 
 ## Rejected local-only options
 
@@ -37,6 +38,6 @@ Cloud owns the host perimeter, so validation rejects local host settings up fron
 | Category | Rejected settings |
 | --- | --- |
 | **Runtime and compute** | Local runtime selection, nested virtualization, live resize ceilings, host CPU affinity |
-| **Images and storage** | Custom registry CA bundles, local image caches, named disk volumes, custom inline volume options, sandbox-owned storage, unmanaged root disks |
-| **Networking** | Direct host port bindings, custom DNS resolvers, host CA trust, rate limiting, custom NAT64 prefixes, outbound proxies, custom HTTP deny responses, inbound TCP tuning, vsock |
+| **Images and storage** | Local image cache commands, plain-HTTP registries, custom registry CA bundles, disk-backed named volumes, custom inline volume options, sandbox-owned storage, unmanaged root disks |
+| **Networking** | Direct host port bindings, custom DNS resolvers, interface overrides, host CA trust, user-configured rate limits (Cloud still applies plan limits), custom TLS settings, custom NAT64 prefixes, outbound proxies, custom HTTP deny responses, inbound TCP tuning, vsock |
 | **Secrets and telemetry** | Local secret stores, local metrics sampling overrides |

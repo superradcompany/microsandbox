@@ -236,7 +236,7 @@ maintenance effort when deciding which applications to support.
 
 ## Intercepted ports
 
-TLS interception applies to port `443` by default. To inspect HTTPS on non-standard ports (including under default strict hostname mode, where non-intercepted HTTPS fails closed), list every port to intercept. Setting custom ports replaces the `[443]` default, so include `443` when standard HTTPS is also needed.
+TLS interception applies to port `443` by default. To inspect HTTPS on non-standard ports, list every port to intercept. This also applies under the default strict hostname mode, where HTTPS on a port that is not intercepted fails closed. Setting custom ports replaces the `[443]` default, so include `443` when standard HTTPS is also needed.
 
 <CodeGroup>
 ```typescript TypeScript

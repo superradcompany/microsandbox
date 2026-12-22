@@ -13,17 +13,19 @@ Local microsandbox has no usage charges. On Cloud, you pay only for sandbox CPU,
 
 | Plan | Price | Included credit | Sandboxes & compute |
 | --- | --- | --- | --- |
-| **Free** | \$0/month | Free tier | Temporary sandboxes (up to 1 hour), Shared compute |
+| **Free** | \$0/month | \$10 one-time credit (14 days) | Temporary sandboxes (up to 1 hour), Shared compute |
 | **Builder** | \$20/month | \$20/month | Persistent sandboxes, Shared and Performance compute |
 | **Teams** | \$200/month | \$200/month | Persistent sandboxes, team access, Shared and Performance compute |
 
-Monthly credit applies across compute, root disks, volumes, and snapshots, and does not roll over. Usage above included credit is billed separately. See the [pricing calculator](https://microsandbox.dev/pricing) for full plan details.
+Monthly credit applies across compute, root disks, volumes, and snapshots, and does not roll over. Usage above included credit is billed separately. See the [pricing calculator](https://microsandbox.dev/pricing) for full plan details and [your organization's quotas](/cloud/api-reference/endpoints/quotas/get-quota-usage) for current limits.
+
+If Billing asks for a payment method to enable outbound internet on the Free plan, Free sandboxes can run offline until you add one in [Billing](https://dashboard.microsandbox.dev/billing) and start a new sandbox.
 
 <span id="standard-or-shared" />
 
 ## Usage rates
 
-Shared compute is built for agents waiting on APIs, dev environments, and occasional commands; Performance provides dedicated CPU capacity for builds and sustained workloads. Memory is fully reserved on both.
+Shared compute is built for agents waiting on APIs, dev environments, and occasional commands; Performance provides dedicated CPU capacity for builds and sustained workloads. Memory stays fully reserved on both, and root disk rates are the same. Check [your organization's quotas](/cloud/api-reference/endpoints/quotas/get-quota-usage) to see which compute types your plan allows.
 
 | Resource | Shared | Performance |
 | --- | --- | --- |
@@ -52,7 +54,7 @@ Volumes, snapshots, and retained root disks after stopping are billed separately
 
 ## Choose a compute type
 
-Set `computeType` on your `RemoteContext`. New sandboxes and snapshot restores created through that context inherit it; omitting it uses your plan default.
+Set `computeType` on your `RemoteContext`. New sandboxes and snapshot restores created through that context inherit it; omitting it uses your organization's default. A sandbox keeps its compute type for its lifetime.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -88,6 +90,8 @@ if err != nil {
 remote = Microsandbox::RemoteContext.new(compute_type: "performance")
 ```
 </CodeGroup>
+
+Set Shared explicitly if you do not want to depend on the server default. Managed cloud also accepts `standard` as an input alias for `performance`.
 
 <span id="what-happens-when-you-stop-a-sandbox" />
 

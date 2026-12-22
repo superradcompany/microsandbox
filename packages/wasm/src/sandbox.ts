@@ -1551,15 +1551,12 @@ export class Sandbox implements AsyncDisposable {
                 ([key, value]) => ({ key, value }),
               );
               const existingKeys = new Set(mergedEnv.map((e) => e.key));
-              const secretKeys: string[] = [];
               for (const entry of networkBootstrap.secretEnv) {
-                secretKeys.push(entry.key);
                 if (!existingKeys.has(entry.key)) {
                   mergedEnv.push({ key: entry.key, value: entry.value });
                 }
               }
               bootstrap.default_env = mergedEnv;
-              bootstrap.secret_env_keys = secretKeys;
             }
           } else {
             bootstrap.network = {

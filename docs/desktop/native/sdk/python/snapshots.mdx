@@ -233,7 +233,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 async def inspect(self) -> SnapshotGroupInfo
 ```
 
-Returns the group's name, backend path, optional head, member count and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpoint_count`, `source.recorded_name`, `source.current_name`, `source.database_uuid`, `source.sandbox_id`; access them as dictionary keys, for example `info["source"]["recorded_name"]`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox` or `different_catalog`. Saved and current names distinguish renames; identity is the catalog UUID plus sandbox row ID, so deleting and recreating the same name does not rebind the group.
+Returns the group's name, optional backend path (`None` on cloud), optional head, member count, and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpoint_count`, `source.recorded_name`, `source.current_name`, optional `source.database_uuid`, and optional `source.sandbox_id`; access them as dictionary keys, for example `info["source"]["recorded_name"]`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox`, or `different_catalog`. Saved and current names distinguish renames; deleting and recreating a sandbox with the same name does not rebind the group.
 
 Source availability is observed separately from group metadata and is not a guarantee of later capture readiness. Inspection does not change the selected head or create a missing catalog identity. Invalid metadata and database failures remain errors, rather than being reported as unbound. Obtain a member with `get_checkpoint` for its immutable metadata.
 
@@ -404,7 +404,7 @@ A paused disk capture needs a matching prior flush. See [guest flush policy refe
 
 <div className="msb-tags"><span className="msb-tag is-type">class</span></div>
 
-<p className="msb-backref">Returned by <a href="#handle-snapshot">snapshot()</a> · <a href="#snapshot-create">Checkpoint.create()</a> · <a href="#snapshot-open">Checkpoint.open()</a> · <a href="#snapshot-list_dir">Checkpoint.list_dir()</a></p>
+<p className="msb-backref">Returned by <a href="#handle-snapshot">snapshot()</a> · <a href="#checkpoint-create">Checkpoint.create()</a> · <a href="#checkpoint-open">Checkpoint.open()</a> · <a href="#checkpoint-list_dir">Checkpoint.list_dir()</a></p>
 
 Create, open, and manage snapshots. See [properties](#snapshot-properties) for returned metadata.
 
@@ -437,7 +437,7 @@ Create a disk snapshot, or set `full=True` to include memory and execution state
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>from_sandbox</code><span className="msb-type">str</span></div>
-    <div className="msb-param-desc">Name of the source sandbox.</div>
+    <div className="msb-param-desc">Name of the source sandbox. Local disk capture supports running, paused, stopped, and crashed sources. Required.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>dest_dir</code><span className="msb-type">str | os.PathLike[str] | None</span></div>
@@ -457,7 +457,7 @@ Create a disk snapshot, or set `full=True` to include memory and execution state
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>full</code><span className="msb-type">bool</span></div>
-    <div className="msb-param-desc">Value reported by the local runtime.</div>
+    <div className="msb-param-desc">When <code>True</code>, capture disk, memory, execution, and device state from a running or paused sandbox. Default <code>False</code> captures disk state from a running, paused, stopped, or crashed source.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>guest_flush</code><span className="msb-type">GuestFlush | None</span></div>
@@ -469,7 +469,7 @@ Create a disk snapshot, or set `full=True` to include memory and execution state
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">The captured snapshot.</div>
   </div>
 </div>
@@ -550,7 +550,7 @@ Open an existing artifact by group head, `group:member`, or path. This validates
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">The opened snapshot.</div>
   </div>
 </div>
@@ -586,7 +586,7 @@ Look up a handle by group head, `group:member`, stable snapshot ID, descriptor d
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">Operational snapshot with metadata loaded on demand.</div>
   </div>
 </div>
@@ -613,7 +613,7 @@ List snapshots visible through the active backend. Local uses its index. Host-vo
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">list[Checkpoint]</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">list[Checkpoint]</a></div>
     <div className="msb-param-desc">Indexed snapshot resources.</div>
   </div>
 </div>
@@ -640,7 +640,7 @@ Walk a local directory and parse each subdirectory's manifest. Does not touch th
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">list[Checkpoint]</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">list[Checkpoint]</a></div>
     <div className="msb-param-desc">One snapshot per valid artifact directory.</div>
   </div>
 </div>
@@ -820,7 +820,7 @@ Unpack a snapshot archive (`.msb` or `.tar`) into the selected or generated grou
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">Handle to the loaded snapshot.</div>
   </div>
 </div>
@@ -1034,7 +1034,7 @@ Checkpoint this sandbox into its default group with the given member name. Local
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">The captured snapshot.</div>
   </div>
 </div>

@@ -146,10 +146,14 @@ Administrators can enforce these same fields via a protected `managed.json` file
 | `paths` | [reference](#paths) | Path overrides for binaries and data directories |
 | `sandbox_defaults` | [reference](#sandbox_defaults) | Defaults applied to new sandboxes |
 | `runtime` | [reference](#runtime) | Host runtime safety, staging, placement, and writeback policies |
+| `supervisor` | [reference](#supervisor) | Local supervisor and Linux jailer settings in `v0.9.0-rc.2` |
 | `registries` | [reference](#registries) | Container registry auth and CA certificates |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
 | `snapshots` | [reference](#snapshots) | Snapshot state limits and copy behavior |
+| `dns` | [reference](#dns) | Multi-tenant DNS resolvers |
+| `network` | [reference](#network) | Host-owned TCP relay settings |
+| `secrets` | [reference](#secrets) | Host-owned secret-store settings |
 | `active_profile` | `null` | Default [profile](#profiles) name |
 | `allowed_backends` | `null` | Permitted backends (e.g. `["local"]`); `null` allows any, `[]` is invalid |
 | `profiles` | [reference](#profiles) | Named [profiles](#profiles) |
@@ -175,7 +179,7 @@ Enforce one isolation policy across every sandbox on this host:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `url` | `null` | Database URL; defaults to SQLite under `home` |
-| `max_connections` | `5` | Maximum connection pool size |
+| `max_connections` | `5` | Maximum size of the database read pool. Must be at least `1`. |
 | `connect_timeout_secs` | `30` | Connection acquisition timeout |
 | `busy_timeout_secs` | `5` | SQLite write-lock wait timeout |
 
@@ -337,6 +341,55 @@ Controls Linux buffered writeback limits and cross-sandbox pressure sharing.
 
 `pool_mib` is a live fair-share budget (not eagerly allocated RAM) and never rejects new sandbox creation. See [Performance](/desktop/native/sandboxes/optimization) for measurement guidance.
 
+## `supervisor`
+
+These settings apply to the local backend in Microsandbox `v0.9.0-rc.2`. See [Supervisor](/desktop/native/operations/supervisor).
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `enabled` | `true` | Enable or disable local supervision for newly constructed CLI/SDK backends |
+| `jailer` | `null` | Optional Linux host confinement policy (`linux-jail-v1`). See [`supervisor.jailer`](#supervisor-jailer) |
+
+Set `"supervisor": {"enabled": false}` to disable local supervision for newly constructed CLI/SDK backends. `MSB_SUPERVISOR_ENABLED=true|false` overrides the user file and programmatic defaults, while administrator-managed `supervisor.enabled` takes precedence over the environment. Existing supervised sandbox ownership is preserved; see [Disable supervision globally](/desktop/native/operations/supervisor#disable-supervision-globally).
+
+### `supervisor.jailer`
+
+Configures host prerequisites and resource guardrails for `--isolation-profile linux-jail-v1` on Linux. Omitting this object keeps ordinary supervised mode (`none`) working while refusing `linux-jail-v1` requests. See the [Jailer guide](/desktop/native/operations/jailer).
+
+<CodeGroup>
+```json JSON
+{
+  "supervisor": {
+    "enabled": true,
+    "jailer": {
+      "cgroup_parent": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/msb-supervisor.service/jails",
+      "bundle_directory": "/home/ubuntu/.microsandbox/verity-bundles",
+      "memory_overhead_mib": 768,
+      "limits": {
+        "runtime_scratch_mib": { "min": 16, "default": 96, "max": 256 },
+        "max_tasks": { "min": 32, "default": 256, "max": 512 },
+        "max_open_files": { "min": 1024, "default": 4096, "max": 8192 }
+      }
+    }
+  }
+}
+```
+</CodeGroup>
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `cgroup_parent` | Yes | Owner-controlled, delegated cgroup v2 directory with `memory` and `pids` enabled in `cgroup.subtree_control` (plus `cpu`/`io` if those limits are configured) |
+| `bundle_directory` | No | Directory on an `fs-verity`-capable filesystem for immutable launcher bundles. Defaults to `{home}/bundles/jailer` |
+| `executable` | No | Explicit path to the matching `msb-jailer` executable (`msb-jail-runtime` must live beside it). Defaults to the sibling of `paths.msb` |
+| `memory_overhead_mib` | Yes | Host memory allowance (MiB) added above each sandbox's `max_memory_mib` to compute its cgroup `memory.max` |
+| `limits.runtime_scratch_mib` | Yes | `{ min?, default, max }` capacity in MiB for each jailed runtime's private writable `/tmp` mount (floor `1`) |
+| `limits.max_tasks` | Yes | `{ min?, default, max }` process/thread limit inside each run's cgroup (`pids.max`, floor `1`) |
+| `limits.max_open_files` | Yes | `{ min?, default, max }` per-process `RLIMIT_NOFILE` limit (floor `1024`; `max` cannot exceed the supervisor's inherited `RLIMIT_NOFILE`) |
+| `limits.cpu_quota_millicores` | No | Optional `{ min?, default, max }` host CPU quota in thousandths of a CPU (`1000` = 1 core) |
+| `limits.cpu_weight` | No | Optional `{ min?, default, max }` relative cgroup v2 CPU weight (`1..=10000`) |
+| `limits.disk_read_bytes_per_sec` | No | Optional `{ min?, default?, max }` cgroup v2 disk read bandwidth cap in bytes/sec |
+| `limits.disk_read_iops` | No | Optional `{ min?, default?, max }` cgroup v2 disk read IOPS cap |
+
 ## `registries`
 
 | Field | Default | Description |
@@ -371,7 +424,7 @@ Each host entry accepts `insecure` (`true` for plain HTTP) and an optional `auth
 | `username` | Yes | Registry username |
 | `store` | One of 3 | OS credential store (`"keyring"`) |
 | `password_env` | One of 3 | Host environment variable holding the password/token |
-| `secret_name` | One of 3 | Filename under `{home}/secrets/registries/` |
+| `secret_name` | One of 3 | Single owner-private filename (no path separators or symlinks, mode `0600` on Unix) under `{home}/secrets/registries/` |
 
 ### Auth resolution order
 
@@ -419,6 +472,44 @@ Operator DNS resolvers used in `multi-tenant` mode (queried on port 53; ignored 
 ```
 
 Choose resolvers that cannot answer private infrastructure names. Omitting `dns.nameservers` defaults to `1.1.1.1` and `1.0.0.1`. Restart multi-tenant sandboxes after changing the list.
+
+## `network`
+
+By default, guest-facing TCP relays send short segments without waiting for an ACK of earlier data when the TCP window permits, avoiding delayed-ACK stalls. To re-enable Nagle batching for new sandbox starts, set `network.tcp.nagle` in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+```json
+{
+  "network": {
+    "tcp": {
+      "nagle": true
+    }
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `tcp.nagle` | `null` (`false`) | Enable Nagle batching on guest-facing TCP relays for outbound replies and locally published TCP ports. Requires a runtime supporting `tcp_nagle` when set to `true`. |
+
+Restart running sandboxes after changing this setting so new networks pick it up.
+
+## `secrets`
+
+By default, microsandbox stores host secrets in the OS credential store (`keyring`). On headless Linux or CI hosts without a keyring daemon, configure the owner-private file backend in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+```json
+{
+  "secrets": {
+    "store": "file"
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `store` | `null` (`"keyring"`) | Default host secret-store backend: `"keyring"` (OS credential store) or `"file"` (owner-private files under `<home>/secrets/` with `0700` directories, `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal) |
+
+Precedence from highest to lowest: `managed.json` overrides, `MSB_SECRET_STORE`, programmatic backend overrides, `config.json`, and the built-in `keyring` default. Inspect the active store with `msb secret status` or `msb doctor`; see [Secret commands](/desktop/native/cli/secret-commands).
 
 ## `profiles`
 

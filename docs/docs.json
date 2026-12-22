@@ -275,6 +275,9 @@
                   {
                     "group": "Runtime",
                     "pages": [
+                      "desktop/native/operations/overview",
+                      "desktop/native/operations/supervisor",
+                      "desktop/native/operations/jailer",
                       "desktop/native/sandboxes/vm-backends",
                       "desktop/native/operations/configuration",
                       "desktop/native/sdk/storage",
@@ -1204,7 +1207,20 @@
           {
             "group": "Releases",
             "pages": [
-              "changelog/v0.8.0",
+              {
+                "group": "v0.8",
+                "expanded": true,
+                "pages": [
+                  "changelog/v0.8.7",
+                  "changelog/v0.8.6",
+                  "changelog/v0.8.5",
+                  "changelog/v0.8.4",
+                  "changelog/v0.8.3",
+                  "changelog/v0.8.2",
+                  "changelog/v0.8.1",
+                  "changelog/v0.8.0"
+                ]
+              },
               {
                 "group": "v0.7",
                 "expanded": false,
@@ -1229,6 +1245,13 @@
                 ]
               },
               {
+                "group": "Pre-releases",
+                "expanded": false,
+                "pages": [
+                  "changelog/v0.9.0-rc.2"
+                ]
+              },
+              {
                 "group": "Past updates",
                 "expanded": false,
                 "pages": [
@@ -1236,7 +1259,6 @@
                     "group": "September 2026",
                     "expanded": false,
                     "pages": [
-                      "changelog/2026-09-25",
                       "changelog/2026-09-11",
                       "changelog/2026-09-04"
                     ]
@@ -2469,7 +2491,7 @@
     },
     {
       "source": "/vm/changelog/2026-09-25",
-      "destination": "/changelog/2026-09-25"
+      "destination": "/changelog/v0.7.3"
     },
     {
       "source": "/vm/changelog/v0.7.0",
@@ -4165,7 +4187,7 @@
     },
     {
       "source": "/desktop/native/changelog/2026-09-25",
-      "destination": "/changelog/2026-09-25"
+      "destination": "/changelog/v0.7.3"
     },
     {
       "source": "/desktop/native/changelog/v0.7.0",
@@ -4298,6 +4320,70 @@
     {
       "source": "/desktop/wasm/snapshots",
       "destination": "/desktop/wasm/sandboxes/snapshots"
+    },
+    {
+      "source": "/api-reference/personal/sandboxes/suggest-a-sandbox-name",
+      "destination": "/cloud/api-reference/personal/sandboxes/suggest-a-sandbox-slug"
+    },
+    {
+      "source": "/cloud/api-reference/personal/sandboxes/suggest-a-sandbox-name",
+      "destination": "/cloud/api-reference/personal/sandboxes/suggest-a-sandbox-slug"
+    },
+    {
+      "source": "/api-reference/personal/billing/get-estimated-usage-costs",
+      "destination": "/cloud/api-reference/personal/billing/get-the-upcoming-invoice-preview-from-the-billing-provider"
+    },
+    {
+      "source": "/cloud/api-reference/personal/billing/get-estimated-usage-costs",
+      "destination": "/cloud/api-reference/personal/billing/get-the-upcoming-invoice-preview-from-the-billing-provider"
+    },
+    {
+      "source": "/api-reference/service-gateway-errors",
+      "destination": "/cloud/api-reference/overview#service-gateway-errors"
+    },
+    {
+      "source": "/api-reference/service-audit-events",
+      "destination": "/cloud/api-reference/overview#service-audit-events"
+    },
+    {
+      "source": "/changelog/2026-09-25",
+      "destination": "/changelog/v0.7.3"
+    },
+    {
+      "source": "/sandboxes/customize",
+      "destination": "/desktop/native/sandboxes/bootstrap"
+    },
+    {
+      "source": "/examples/systemd-services",
+      "destination": "/desktop/native/how-to/guest/systemd-services"
+    },
+    {
+      "source": "/guides/getting-started",
+      "destination": "/desktop/native/quickstart"
+    },
+    {
+      "source": "/quickstart",
+      "destination": "/desktop/native/quickstart"
+    },
+    {
+      "source": "/security/tls-interception",
+      "destination": "/desktop/native/networking/tls"
+    },
+    {
+      "source": "/sandboxes/networking/overview",
+      "destination": "/desktop/native/networking/overview"
+    },
+    {
+      "source": "/operations/overview",
+      "destination": "/desktop/native/operations/overview"
+    },
+    {
+      "source": "/operations/supervisor",
+      "destination": "/desktop/native/operations/supervisor"
+    },
+    {
+      "source": "/operations/jailer",
+      "destination": "/desktop/native/operations/jailer"
     }
   ],
   "integrations": {

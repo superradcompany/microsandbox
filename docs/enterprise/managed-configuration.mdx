@@ -50,7 +50,7 @@ Save the settings you want to enforce as `managed.json`:
   | Other maps | Merge by key; replace each supplied entry |
   | Array or tagged value | Replace the whole value |
 
-  Tagged values need their discriminator, such as `kind`, `mode`, or `protocol`.
+  Tagged values need their discriminator, such as `kind`, `mode`, or `protocol`. See [registry rules](/desktop/native/configuration#auth-resolution-order) and [backend selection](/cloud/overview#precedence) for their specific behavior.
 </Accordion>
 
 ## Understand policy coverage
@@ -67,6 +67,8 @@ Supported CLI and SDK backends apply managed settings on the employee device.
 | Sandbox defaults, such as CPU and memory | Local creation |
 | Outbound proxy | Local sandboxes |
 | Runtime and data paths | The local backend |
+| Host secret store (`secrets.store`) | `msb secret`, `HostSecretStore`, and local sandbox/proxy secret resolution; overrides `config.json` and `MSB_SECRET_STORE` |
+| SSH inactivity timeout | New CLI/SDK SSH sessions, including connections to cloud sandboxes |
 | DNS, destination rules, guest CA trust, published ports | Per-sandbox configuration, rather than individual managed overrides |
 
 An enforced `multi-tenant` [deployment profile](/desktop/native/networking/overview#deployment-profiles) restricts several network settings together. Snapshot restores reject policy that conflicts with the captured root-disk layout or full-checkpoint CPU and memory geometry.

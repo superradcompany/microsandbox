@@ -608,7 +608,6 @@ impl UnkernelBackend {
         let mut disks = Vec::new();
         let mut bootstrap = config.vm.bootstrap.clone();
         bootstrap.init_failure_ack = true;
-        bootstrap.secret_env_keys.get_or_insert_with(Vec::new);
 
         // 1. Assemble rootfs block devices in deterministic `/dev/wda`, `/dev/wdb` order.
         let root_guest_name = translate_rootfs_disks(&config.vm, &mut disks, &mut bootstrap)?;

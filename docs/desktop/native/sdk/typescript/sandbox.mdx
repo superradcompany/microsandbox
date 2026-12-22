@@ -594,7 +594,7 @@ After a successful apply, this sandbox object uses the config the running VM now
 
 `cpus` and `memory` resize live within the [`maxCpus`](#sandboxbuilder-maxcpus) / [`maxMemory`](#sandboxbuilder-maxmemory) ceilings; raising a ceiling requires a restart.
 
-`rootDiskSize` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
+`rootDiskSize` grows owned managed and flat ext4 roots live, including checkpoint-backed roots. Tmpfs root disks can change in either direction on the next boot. User-supplied disk images are rejected.
 
 Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
@@ -842,7 +842,7 @@ Wait without a built-in timeout until this exact persisted sandbox reaches `stat
 restart(options?: { force?: boolean; timeoutMs?: number; detached?: boolean }): Promise<Sandbox>
 ```
 
-Restart this exact sandbox. Defaults to graceful shutdown, a 10_000 ms timeout, and attached local start. A stopped, crashed, or created sandbox starts directly; `Starting` is observed until it settles. Set `force` to kill, `timeoutMs` to change how long shutdown can take, or `detached` for a local background start.
+Restart this exact sandbox. Defaults to graceful shutdown, a 10_000 ms timeout, and attached local start. A stopped, crashed, or created sandbox starts directly; `Starting` is observed until it settles. Set `force` to kill, `timeoutMs` to change how long shutdown can take, or `detached` for a local background start. `timeoutMs` must be an integer from 0 to 4294967295; other values reject with `RangeError` before calling native.
 
 Larger values fail before the restart request is sent.
 
@@ -852,7 +852,7 @@ Larger values fail before the restart request is sent.
 destroy(options?: { force?: boolean; timeoutMs?: number }): Promise<void>
 ```
 
-Stop and remove this exact sandbox. Defaults to graceful shutdown with a 10_000 ms timeout. Identity checks throw `SandboxReplacedError` instead of deleting a replacement that reused the name.
+Stop and remove this exact sandbox. Defaults to graceful shutdown with a 10_000 ms timeout. `timeoutMs` must be an integer from 0 to 4294967295; other values reject with `RangeError` before calling native. Identity checks throw `SandboxReplacedError` instead of deleting a replacement that reused the name.
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">stopWithTimeout()</span>
 
@@ -1857,6 +1857,14 @@ Set the in-guest security profile.
     <div className="msb-param-desc">Security profile.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">secrets()</span>
+
+```typescript
+secrets(configure: (s: SecretsBuilder) => SecretsBuilder): this
+```
+
+Configure [sandbox-wide secret defaults](/desktop/native/sdk/typescript/secrets#sandboxbuilder-secrets), including the blocking action and hosts that can receive unchanged placeholders.
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">secret()</span>
 

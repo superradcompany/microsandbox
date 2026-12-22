@@ -18,6 +18,7 @@ export type { DeploymentProfile } from "./deployment-profile.js";
 // Sandbox lifecycle and execution
 export { PullProgressCreate, Sandbox, SandboxListBuilder } from "./sandbox.js";
 export type { CommandArgs, RestoreBuilder, RestoreNetworkBuilder } from "./sandbox.js";
+export type { NapiSecretsBuilder as SecretsBuilder } from "./internal/napi.js";
 import { Sandbox as _Sandbox, type SandboxBuilder as _SBT } from "./sandbox.js";
 /**
  * Native fluent builder for a sandbox. `new SandboxBuilder(name)` is

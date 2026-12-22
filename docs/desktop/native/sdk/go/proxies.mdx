@@ -8,14 +8,7 @@ Configure one HTTP CONNECT, SOCKS4, or SOCKS5 proxy for outbound sandbox connect
 
 See [Proxies](/desktop/native/networking/outbound-proxy) for routing behavior, security considerations, and limits.
 
-## Typical flow
-
-```go
-sb, err := m.CreateSandbox(ctx, "worker",
-    m.WithImage("python"),
-    m.WithProxy(m.SOCKS5Proxy("127.0.0.1:1080")),
-)
-```
+<span id="typical-flow" />
 
 ## Functions
 
@@ -24,6 +17,17 @@ sb, err := m.CreateSandbox(ctx, "worker",
 ```go
 func WithProxy(proxy *OutboundProxy) SandboxOption
 ```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "worker",
+    m.WithImage("python"),
+    m.WithProxy(m.SOCKS5Proxy("127.0.0.1:1080")),
+)
+```
+
+</Accordion>
 
 Set the single proxy used for outbound sandbox connections.
 
@@ -86,7 +90,7 @@ Create a host environment-variable reference for a SOCKS5 or HTTP CONNECT passwo
 func SecretSourceStore(reference string) SecretSource
 ```
 
-Create an OS credential-store reference for a SOCKS5 or HTTP CONNECT password. Populate it with `msb secret set REFERENCE` before starting the sandbox.
+Reference a SOCKS5 or HTTP CONNECT password in the local host secret store. Store the value with [`HostSecretStore.Set()`](/desktop/native/sdk/go/secrets#secrets-set) or `msb secret set REFERENCE` before starting the sandbox.
 
 ## OutboundProxy
 
@@ -98,6 +102,11 @@ Opaque host-side secret source constructed with [`SecretSourceEnv`](#m-secretsou
 
 ## SOCKS4ProxyOptions
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `UserID` | `string` | `""` | Optional user ID sent during the SOCKS4 handshake |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UserID</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Optional user ID sent during the SOCKS4 handshake. Default <code>""</code>.</div>
+  </div>
+</div>

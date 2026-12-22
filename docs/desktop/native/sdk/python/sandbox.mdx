@@ -643,7 +643,7 @@ After a successful apply, this sandbox object uses the config the running VM now
 
 `cpus` and `memory` resize live within the `max_cpus` / `max_memory` ceilings; raising a ceiling requires a restart.
 
-`root_disk_size` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
+`root_disk_size` grows owned managed and flat ext4 roots live, including checkpoint-backed roots. Tmpfs root disks can change in either direction on the next boot. User-supplied disk images are rejected.
 
 Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
@@ -1605,7 +1605,8 @@ The keyword arguments accepted by [`create()`](#sandbox-create) and [`create_wit
 | network | [`Network`](/desktop/native/sdk/python/networking#network) | public profile | Network policy and configuration |
 | proxy | [`OutboundProxy`](/desktop/native/sdk/python/proxies#outboundproxy)` \| None` | `None` | Single proxy used for outbound connections. See [Proxies](/desktop/native/sdk/python/proxies) |
 | secrets | `Sequence[`[`SecretEntry`](/desktop/native/sdk/python/secrets#secretentry)`]` | `[]` | Secret injection |
-| secret_violation_action | [`ViolationAction`](/desktop/native/sdk/python/secrets#violationaction) | `BLOCK_AND_LOG` | Sandbox-wide default action when a secret placeholder would leak to a non-eligible destination. Shorthand for `Network.secret_violation_action`; if both are provided, this top-level value takes precedence. |
+| secret_defaults | [`SecretDefaults`](/desktop/native/sdk/python/secrets#secretdefaults) | `None` | Sandbox-wide passthrough hosts and blocking action. |
+| secret_violation_action | [`ViolationAction`](/desktop/native/sdk/python/secrets#violationaction) | `BLOCK_AND_LOG` | Sandbox-wide blocking action. This shorthand takes precedence over `Network.secret_violation_action`. An explicit `secret_defaults.violation_action` takes precedence over both. |
 | detached | `bool` | `False` | If `True`, spawn without automatic shutdown ownership; no subsequent detach call is required |
 
 ### InitConfig

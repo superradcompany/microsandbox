@@ -95,7 +95,6 @@ async fn run_exec(client: &AgentClient, cmd: &str, args: &[&str]) -> (String, St
         rows: 24,
         cols: 80,
         rlimits: vec![],
-        replace_default_env: false,
     };
 
     let (_id, mut rx) = client

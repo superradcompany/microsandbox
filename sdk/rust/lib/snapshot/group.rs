@@ -300,7 +300,7 @@ impl Snapshot {
         let checkpoint = self
             .backend
             .snapshot_ops()
-            .checkpoint(self.backend.clone(), config)
+            .checkpoint_group(self.backend.clone(), &self.reference, config)
             .await?;
         let head_update = captured_head(&checkpoint)?;
         Ok(CheckpointCaptureResult {
@@ -391,7 +391,10 @@ impl Snapshot {
                     .to_string_lossy()
                     .into_owned(),
             ),
-            _ => SnapshotReference::Auto(name.into()),
+            _ => match checkpoint.group_id.clone() {
+                Some(group_id) if !group_id.is_empty() => SnapshotReference::Id(group_id),
+                _ => SnapshotReference::Auto(name.into()),
+            },
         };
         let snapshot = Self {
             backend,

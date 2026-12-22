@@ -428,7 +428,7 @@ Known conflicts are rejected before saving, though host ports are not reserved u
 These settings also work through `modify` and are covered in full in their own guides:
 
 - **[Labels](/desktop/native/sandboxes/labels#change-while-running):** Add, change, or remove labels live; lists, label filters, and [`msb-metrics`](/desktop/native/observability/msb-metrics) pick them up immediately (or on next start with `next_start`).
-- **[Secrets](/desktop/native/sandboxes/secrets#update-secrets):** Rotating an existing secret's value or allowed hosts, or removing a secret, applies live at the host network boundary. Adding a new secret or changing its placeholder requires `restart` or `next_start`.
+- **[Secrets](/desktop/native/sandboxes/secrets#update-secrets):** Rotating an existing secret's value or allowed hosts, or removing a secret, applies live at the host network boundary. New connections use the rotated value while requests over existing connections keep using the previous value (close pooled connections to the affected host so the next request uses the new value). Adding a new secret or changing its placeholder requires `restart` or `next_start`.
 - **[Mounts](/desktop/native/sandboxes/volumes):** Add or replace bind, named, tmpfs, or disk mounts with `restart` or `next_start`. Private owned volumes (`--mount-owned`) cannot be added or removed via `modify`.
 
 ## Reference

@@ -13,7 +13,7 @@ use microsandbox::context::{Context, LocalContext};
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, DiskImageFormat, FlatClone, GuestClockPolicy, MountBuilder,
     Patch, RootDiskBuilder, Sandbox, SandboxBuilder, SandboxRecord, SecurityProfile,
-    TransparentHugePagePolicy, VolumeMount, VsockSocketType,
+    TransparentHugePagePolicy, VolumeMount, VsockRouteSpec, VsockSocketType,
 };
 #[cfg(feature = "net")]
 use microsandbox_network::config::{PortProtocol, PublishedPort};
@@ -1795,11 +1795,7 @@ fn apply_sandbox_opts_inner(
 
     // --- Host communication ---
     for route in &opts.vsock {
-        let (host_socket, port, socket_type) = parse_vsock_route(route)?;
-        builder = match socket_type {
-            VsockSocketType::Stream => builder.vsock(host_socket, port),
-            VsockSocketType::Dgram => builder.vsock_dgram(host_socket, port),
-        };
+        builder = builder.vsock_route(parse_vsock_route(route, "--vsock", None)?);
     }
 
     // --- Networking ---
@@ -1818,12 +1814,16 @@ pub(crate) fn guest_clock_parser() -> impl TypedValueParser<Value = GuestClockPo
 
 /// Parse `HOST_PATH:PORT[/stream|/dgram]` without treating colons in the
 /// host path as separators. Stream is intentionally the compact default.
-pub(crate) fn parse_vsock_route(spec: &str) -> anyhow::Result<(PathBuf, u32, VsockSocketType)> {
+pub(crate) fn parse_vsock_route(
+    spec: &str,
+    source: &str,
+    base: Option<&Path>,
+) -> anyhow::Result<VsockRouteSpec> {
     let (host_socket, endpoint) = spec.rsplit_once(':').ok_or_else(|| {
-        anyhow::anyhow!("--vsock must use HOST_PATH:PORT[/stream|/dgram], got {spec:?}")
+        anyhow::anyhow!("{source} must use HOST_PATH:PORT[/stream|/dgram], got {spec:?}")
     })?;
     if host_socket.is_empty() {
-        anyhow::bail!("--vsock host path cannot be empty");
+        anyhow::bail!("{source} host path cannot be empty");
     }
 
     let (port, socket_type) = match endpoint.rsplit_once('/') {
@@ -1831,21 +1831,32 @@ pub(crate) fn parse_vsock_route(spec: &str) -> anyhow::Result<(PathBuf, u32, Vso
         Some((port, "stream")) => (port, VsockSocketType::Stream),
         Some((port, "dgram")) => (port, VsockSocketType::Dgram),
         Some((_, kind)) => {
-            anyhow::bail!("--vsock socket type must be stream or dgram, got {kind:?}")
+            anyhow::bail!("{source} socket type must be stream or dgram, got {kind:?}")
         }
     };
     let port = port.parse::<u32>().map_err(|_| {
-        anyhow::anyhow!("--vsock port must be an unsigned 32-bit integer, got {port:?}")
+        anyhow::anyhow!("{source} port must be an unsigned 32-bit integer, got {port:?}")
     })?;
-    let host_socket = PathBuf::from(host_socket);
-    if !host_socket.is_absolute() {
+    let mut path = PathBuf::from(host_socket);
+    if cfg!(unix)
+        && let Some(base) = base
+        && path.is_relative()
+        && !crate::snapshot_source::windows_root(host_socket)
+    {
+        path = base.join(path);
+    }
+    if !path.is_absolute() {
         anyhow::bail!(
-            "--vsock host path must be absolute, got {}",
-            host_socket.display()
+            "{source} host path must be absolute, got {}",
+            path.display()
         );
     }
 
-    Ok((host_socket, port, socket_type))
+    Ok(VsockRouteSpec {
+        host_socket: path,
+        port,
+        socket_type,
+    })
 }
 
 /// Parsed `--root-disk` value, classified before it touches the builder.
@@ -3084,9 +3095,9 @@ pub fn parse_duration_secs(s: &str) -> anyhow::Result<u64> {
     if let Some(n) = s.strip_suffix('s') {
         Ok(n.trim().parse::<u64>()?)
     } else if let Some(n) = s.strip_suffix('m') {
-        Ok(n.trim().parse::<u64>()? * 60)
+        scale_secs(s, n, 60)
     } else if let Some(n) = s.strip_suffix('h') {
-        Ok(n.trim().parse::<u64>()? * 3600)
+        scale_secs(s, n, 3600)
     } else {
         Ok(s.parse::<u64>()?)
     }
@@ -3102,16 +3113,21 @@ pub fn parse_duration(s: &str) -> anyhow::Result<std::time::Duration> {
     } else if let Some(n) = s.strip_suffix('s') {
         Ok(std::time::Duration::from_secs(n.trim().parse::<u64>()?))
     } else if let Some(n) = s.strip_suffix('m') {
-        Ok(std::time::Duration::from_secs(
-            n.trim().parse::<u64>()? * 60,
-        ))
+        scale_secs(s, n, 60).map(std::time::Duration::from_secs)
     } else if let Some(n) = s.strip_suffix('h') {
-        Ok(std::time::Duration::from_secs(
-            n.trim().parse::<u64>()? * 3600,
-        ))
+        scale_secs(s, n, 3600).map(std::time::Duration::from_secs)
     } else {
         Ok(std::time::Duration::from_secs(s.parse::<u64>()?))
     }
+}
+
+/// Parse `n` and multiply by `unit` seconds, rejecting overflow instead of
+/// wrapping (release) or panicking (debug).
+fn scale_secs(s: &str, n: &str, unit: u64) -> anyhow::Result<u64> {
+    n.trim()
+        .parse::<u64>()?
+        .checked_mul(unit)
+        .ok_or_else(|| anyhow::anyhow!("duration {s:?} is too large"))
 }
 
 /// Parsed values of one direction's `--net-{egress,ingress}-*` rate limit flags.
@@ -3968,6 +3984,51 @@ pub async fn resolve_bulk_targets(
     Ok(resolved)
 }
 
+/// Compute a CLI `--replace` hint when local sandbox creation fails with
+/// `SandboxAlreadyExists`, or `None` when replacement does not apply (remote
+/// context, `--replace` already passed, or a non-directory leftover entry).
+pub(crate) fn sandbox_already_exists_replace_hint(
+    is_local: bool,
+    error: &microsandbox::MicrosandboxError,
+    name: &str,
+    is_named: bool,
+    opts: &SandboxOpts,
+) -> Option<String> {
+    let microsandbox::MicrosandboxError::SandboxAlreadyExists(message) = error else {
+        return None;
+    };
+    if !is_local
+        || opts.replace
+        || opts.replace_with_timeout.is_some()
+        || !message.contains(".replace()")
+    {
+        return None;
+    }
+    if is_named {
+        Some(format!("rerun with --replace to recreate '{name}'"))
+    } else {
+        Some(format!(
+            "rerun with --name '{name}' --replace to recreate '{name}'"
+        ))
+    }
+}
+
+/// Render a sandbox-creation error, adding a local `--replace` CLI hint when applicable.
+pub(crate) fn render_create_sandbox_error(
+    is_local: bool,
+    error: microsandbox::MicrosandboxError,
+    name: &str,
+    is_named: bool,
+    opts: &SandboxOpts,
+) -> anyhow::Error {
+    if let Some(hint) = sandbox_already_exists_replace_hint(is_local, &error, name, is_named, opts)
+    {
+        ui::error_with_lines(&error.to_string(), &[ui::ErrorLine::Hint(&hint)]);
+        return ui::AlreadyRenderedError.into();
+    }
+    error.into()
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -4163,33 +4224,33 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn parse_vsock_route_defaults_to_stream() {
-        let route = parse_vsock_route("/run/host-api.sock:5000").unwrap();
-        assert_eq!(route.0, PathBuf::from("/run/host-api.sock"));
-        assert_eq!(route.1, 5000);
-        assert_eq!(route.2, VsockSocketType::Stream);
+        let route = parse_vsock_route("/run/host-api.sock:5000", "--vsock", None).unwrap();
+        assert_eq!(route.host_socket, PathBuf::from("/run/host-api.sock"));
+        assert_eq!(route.port, 5000);
+        assert_eq!(route.socket_type, VsockSocketType::Stream);
     }
 
     #[cfg(unix)]
     #[test]
     fn parse_vsock_route_accepts_explicit_socket_types() {
-        let stream = parse_vsock_route("/run/host-api.sock:5000/stream").unwrap();
-        let dgram = parse_vsock_route("/run/events.sock:5001/dgram").unwrap();
+        let stream = parse_vsock_route("/run/host-api.sock:5000/stream", "--vsock", None).unwrap();
+        let dgram = parse_vsock_route("/run/events.sock:5001/dgram", "--vsock", None).unwrap();
 
-        assert_eq!(stream.2, VsockSocketType::Stream);
-        assert_eq!(dgram.2, VsockSocketType::Dgram);
+        assert_eq!(stream.socket_type, VsockSocketType::Stream);
+        assert_eq!(dgram.socket_type, VsockSocketType::Dgram);
     }
 
     #[cfg(unix)]
     #[test]
     fn parse_vsock_route_rejects_relative_paths_and_unknown_types() {
         assert!(
-            parse_vsock_route("run/host-api.sock:5000")
+            parse_vsock_route("run/host-api.sock:5000", "--vsock", None)
                 .unwrap_err()
                 .to_string()
                 .contains("absolute")
         );
         assert!(
-            parse_vsock_route("/run/host-api.sock:5000/seqpacket")
+            parse_vsock_route("/run/host-api.sock:5000/seqpacket", "--vsock", None)
                 .unwrap_err()
                 .to_string()
                 .contains("stream or dgram")
@@ -4199,10 +4260,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn parse_vsock_route_accepts_named_pipe_with_default_stream() {
-        let route = parse_vsock_route(r"\\.\pipe\host-api:5000").unwrap();
-        assert_eq!(route.0, PathBuf::from(r"\\.\pipe\host-api"));
-        assert_eq!(route.1, 5000);
-        assert_eq!(route.2, VsockSocketType::Stream);
+        let route = parse_vsock_route(r"\\.\pipe\host-api:5000", "--vsock", None).unwrap();
+        assert_eq!(route.host_socket, PathBuf::from(r"\\.\pipe\host-api"));
+        assert_eq!(route.port, 5000);
+        assert_eq!(route.socket_type, VsockSocketType::Stream);
     }
 
     #[test]
@@ -6496,5 +6557,62 @@ mod tests {
         .build_network_policy()
         .unwrap_err();
         assert_eq!(err.to_string(), "--net `all` may only be specified once");
+    }
+
+    #[test]
+    fn sandbox_already_exists_replace_hint_guards_local_and_flags() {
+        let mut opts = SandboxOpts::default();
+        let replaceable = microsandbox::MicrosandboxError::SandboxAlreadyExists(
+            "sandbox 'dev' already exists; recreate with .replace()".into(),
+        );
+        let non_dir = microsandbox::MicrosandboxError::SandboxAlreadyExists(
+            "sandbox 'dev' has no catalog record, but /tmp/dev already exists as a non-directory entry".into(),
+        );
+
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts).as_deref(),
+            Some("rerun with --replace to recreate 'dev'")
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", false, &opts).as_deref(),
+            Some("rerun with --name 'dev' --replace to recreate 'dev'")
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(false, &replaceable, "dev", true, &opts),
+            None
+        );
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &non_dir, "dev", true, &opts),
+            None
+        );
+
+        opts.replace = true;
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
+            None
+        );
+
+        opts.replace = false;
+        opts.replace_with_timeout = Some("5s".into());
+        assert_eq!(
+            sandbox_already_exists_replace_hint(true, &replaceable, "dev", true, &opts),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_duration_rejects_overflow() {
+        assert_eq!(parse_duration_secs("1h").unwrap(), 3600);
+        assert_eq!(parse_duration_secs("90m").unwrap(), 5400);
+        assert_eq!(parse_duration("2h").unwrap().as_secs(), 7200);
+        for s in [
+            "307445734561825862m",
+            "5124095576030432h",
+            "18446744073709551615h",
+        ] {
+            let e = parse_duration_secs(s).unwrap_err().to_string();
+            assert!(e.contains("too large"), "{e}");
+            assert!(parse_duration(s).is_err());
+        }
     }
 }

@@ -277,7 +277,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 inspect(): Promise<SnapshotGroupInfo>
 ```
 
-Returns the group's name, backend path, optional head, member count and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpointCount`, `source.recordedName`, `source.currentName`, `source.databaseUuid`, `source.sandboxId`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox` or `different_catalog`. Saved and current names distinguish renames; identity is the catalog UUID plus sandbox row ID, so deleting and recreating the same name does not rebind the group.
+Returns the group's name, optional backend path (`null` on cloud), optional head, member count, and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpointCount`, `source.recordedName`, `source.currentName`, optional `source.databaseUuid`, and optional `source.sandboxId`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox`, or `different_catalog`. Saved and current names distinguish renames; deleting and recreating a sandbox with the same name does not rebind the group.
 
 Source availability is observed separately from group metadata and is not a guarantee of later capture readiness. Inspection does not change the selected head or create a missing catalog identity. Invalid metadata and database failures remain errors, rather than being reported as unbound. Obtain a member with `getCheckpoint` for its immutable metadata.
 
@@ -650,7 +650,7 @@ Open an existing snapshot artifact by group head, `group:member`, or path. Cheap
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">The opened snapshot.</div>
   </div>
 </div>
@@ -671,7 +671,7 @@ console.log(h.digest, h.createdAt);
 </Accordion>
 
 Look up a snapshot through the active backend and return a lightweight
-[`Checkpoint`](#snapshot).
+[`Checkpoint`](#checkpoint).
 
 <p className="msb-label">Parameters</p>
 
@@ -686,7 +686,7 @@ Look up a snapshot through the active backend and return a lightweight
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">Operational snapshot with metadata loaded on demand.</div>
   </div>
 </div>
@@ -713,7 +713,7 @@ List snapshots visible through the active backend.
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint[]&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint[]&gt;</a></div>
     <div className="msb-param-desc">All indexed snapshot resources.</div>
   </div>
 </div>
@@ -739,7 +739,7 @@ Walk a local directory and parse each subdirectory's manifest. Does not touch th
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint[]&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint[]&gt;</a></div>
     <div className="msb-param-desc">Parsed snapshots found in the directory.</div>
   </div>
 </div>
@@ -874,7 +874,7 @@ Unpack a snapshot archive (`.msb` or `.tar`) into the snapshots directory. Struc
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">Handle to the loaded snapshot.</div>
   </div>
 </div>
@@ -955,7 +955,7 @@ Checkpoint this sandbox into its default group with the given member name. Calle
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">The created snapshot artifact.</div>
   </div>
 </div>
@@ -1192,7 +1192,7 @@ Set the sandbox to capture. Required; [`.create()`](#create) fails without it.
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>sourceSandbox</code><span className="msb-type">string</span></div>
-    <div className="msb-param-desc">Name of the source sandbox.</div>
+    <div className="msb-param-desc">Name of the source sandbox. Local disk capture supports running, paused, stopped, and crashed sources.</div>
   </div>
 </div>
 
@@ -1204,7 +1204,7 @@ Set the sandbox to capture. Required; [`.create()`](#create) fails without it.
 group(name: string): this
 ```
 
-Set the local snapshot group. Defaults to the source sandbox’s name. Direct archive capture does not accept a group.
+Local-only: set the snapshot group (defaults to the source sandbox’s name locally; direct archive capture rejects a group). On cloud, omitting `group()` creates a standalone checkpoint; use `sandbox.snapshotWith()` or `group.checkpointWith()` for cloud groups.
 
 #### <span className="msb-recv">.</span><span className="msb-hn">destDir()</span>
 <div className="msb-tags"><span className="msb-tag is-builder">builder</span></div>
@@ -1307,7 +1307,7 @@ Capture the configured snapshot and return the resulting artifact.
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">The created snapshot artifact.</div>
   </div>
 </div>
@@ -1780,7 +1780,7 @@ Results include aggregate counts and per-disk entries keyed by `guestPath`. `mat
 
 ### SaveOpts <span className="msb-tag is-type">interface</span>
 
-Bundle options for [`Checkpoint.save()`](#snapshot-save) and instance `saveTo()` methods. Boolean fields default to `false`; selective-export fields are omitted by default.
+Bundle options for [`Checkpoint.save()`](#checkpoint-save) and instance `saveTo()` methods. Boolean fields default to `false`; selective-export fields are omitted by default.
 
 <div className="msb-params">
   <div className="msb-param">

@@ -219,8 +219,6 @@ Run `<configured-shell> -c command` with streaming output. The shell comes from 
 
 ## ExecHandle
 
-<p className="msb-backref">Returned by <a href="#sb-execstream">sb.ExecStream()</a> · <a href="#sb-shellstream">sb.ShellStream()</a></p>
-
 A handle to a running streaming execution and its events.
 
 A configured streaming timeout is enforced by the SDK even when the caller is not reading output. At expiry, the SDK waits for process startup before sending SIGKILL. Waiting or collecting reports `ErrExecTimeout` after the guest confirms exit; cancelling a pending wait does not cancel the deadline. Raw event readers receive the actual exit event. If termination cannot be delivered, the SDK reports a separate error without claiming the process exited. The SDK connection must remain open for this client-owned deadline to run.
@@ -491,8 +489,6 @@ Release the Rust-side exec handle. Does not kill the running process; call [`Sig
 
 Collected `Exec` and `ExecDefault` output preserves arbitrary bytes, including invalid UTF-8 and NUL bytes. Use `StdoutBytes()` and `StderrBytes()` for binary data. The native response retains its legacy text fields and adds a base64 field only for a stream containing invalid UTF-8, so ordinary text keeps its existing response size and older readers remain compatible. With an older native library, the SDK falls back to the text fields; recovering invalid UTF-8 requires the updated native library. Collected responses must fit the 1 MiB FFI buffer after JSON and any base64 encoding; use streaming execution and consume events incrementally for larger output.
 
-<p className="msb-backref">Returned by <a href="#sb-exec">sb.Exec()</a> · <a href="#sb-shell">sb.Shell()</a> · <a href="#h-collect">h.Collect()</a></p>
-
 Collected output and exit status. Non-zero exit codes are results, not Go errors.
 
 #### <span className="msb-recv">out.</span><span className="msb-hn">Stdout()</span>
@@ -598,8 +594,6 @@ Reports whether the command exited with code `0`.
 </div>
 
 ## ExecSink
-
-<p className="msb-backref">Returned by <a href="#h-takestdin">h.TakeStdin()</a></p>
 
 ```go
 type ExecSink = ffi.ExecSink
@@ -757,7 +751,41 @@ func WithExecStdinPipe() ExecOption
 
 Collected `Exec`, `ExecDefault` and `Shell` reject this option with `ErrInvalidConfig`. Use a streaming method to obtain the stdin sink.
 
-Enable a stdin pipe for the exec session, allowing data to be written via [`ExecHandle.TakeStdin`](#h-takestdin).
+Enable a stdin pipe for the exec session, allowing data to be written via [`ExecHandle.TakeStdin`](#h-takestdin). Applying a stdin option later clears this one; the last stdin option wins.
+
+#### <span className="msb-hn">WithExecStdinBytes()</span>
+
+```go
+func WithExecStdinBytes(data []byte) ExecOption
+```
+
+<Accordion title="Example">
+
+```go
+out, err := sb.Exec(ctx, "cat", nil, m.WithExecStdinBytes([]byte("hello")))
+if err != nil {
+    return err
+}
+fmt.Print(out.Stdout())
+```
+
+</Accordion>
+
+Supply fixed stdin bytes and close stdin after they are written. The slice is copied. Collected and streaming methods both accept it. It is mutually exclusive with [`WithExecStdinPipe`](#withexecstdinpipe); the last stdin option applied wins, so applying this option after the pipe option clears the pipe.
+
+A `nil` slice passed to the option means explicit empty input; leaving `ExecConfig.StdinBytes` unset means no fixed input.
+
+Detached jobs map fixed bytes to the job input. That path requires no TTY and at most 64 KiB; larger input must use an attachment. Combining `WithJobInput` with `WithExecStdinBytes` returns `ErrInvalidConfig`.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>data</code><span className="msb-type">[]byte</span></div>
+    <div className="msb-param-desc">Fixed input bytes. The slice is copied.</div>
+  </div>
+</div>
+
 
 #### <span className="msb-hn">WithExecTTY()</span>
 
@@ -850,25 +878,67 @@ Add per-command environment variables. Called repeatedly, maps merge; later keys
   </div>
 </div>
 
+#### <span className="msb-hn">WithExecRlimits()</span>
+
+```go
+func WithExecRlimits(limits ...Rlimit) ExecOption
+```
+
+<Accordion title="Example">
+
+```go
+out, err := sb.Exec(ctx, "sh", []string{"-c", "ulimit -n"},
+    m.WithExecRlimits(m.Rlimit{Resource: m.RlimitNofile, Soft: 128, Hard: 128}),
+)
+```
+
+</Accordion>
+
+Set per-command resource limits. The slice is copied, and each call replaces the previous exec limits; calling it with no arguments clears them. Limits apply to `Exec`, `ExecDefault`, `Shell`, and every streaming variant, including the collected fast path.
+
+Unknown resources and `Soft > Hard` return `ErrInvalidConfig` before dispatch. Duplicate resources are applied in order, with the last entry winning. `ExecDetached` maps this option onto the existing job-limit path and does not require the exec capability marker. Combining it with `WithJobResourceLimits` or `WithJobRlimits` returns `ErrInvalidConfig`, regardless of option order.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>limits</code><span className="msb-type">...Rlimit</span></div>
+    <div className="msb-param-desc">Per-command resource limits.</div>
+  </div>
+</div>
+
 ## Types
 
 ### ExecEvent
 
-<p className="msb-backref">Returned by <a href="#h-recv">h.Recv()</a></p>
-
 One event from a streaming exec session. [`Kind`](#execeventkind) identifies which fields are populated.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `Kind` | [`ExecEventKind`](#execeventkind) | Identifies which fields are populated |
-| `PID` | `uint32` | Guest process id, set on `ExecEventStarted` |
-| `Data` | `[]byte` | Chunk of stdout or stderr, set on `ExecEventStdout` / `ExecEventStderr` |
-| `ExitCode` | `int` | Process exit code, set on `ExecEventExited` |
-| `Failure` | [`*ExecFailure`](#execfailure) | Failure detail, set on `ExecEventFailed` and `ExecEventStdinError` |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Kind</code><a className="msb-type" href="#execeventkind">ExecEventKind</a></div>
+    <div className="msb-param-desc">Identifies which fields are populated</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>PID</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Guest process id, set on <code>ExecEventStarted</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Data</code><span className="msb-type">[]byte</span></div>
+    <div className="msb-param-desc">Chunk of stdout or stderr, set on <code>ExecEventStdout</code> / <code>ExecEventStderr</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ExitCode</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Process exit code, set on <code>ExecEventExited</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Failure</code><a className="msb-type" href="#execfailure">*ExecFailure</a></div>
+    <div className="msb-param-desc">Failure detail, set on <code>ExecEventFailed</code> and <code>ExecEventStdinError</code></div>
+  </div>
+</div>
 
 ### ExecEventKind
-
-<p className="msb-backref">Field of <a href="#execevent">ExecEvent</a></p>
 
 ```go
 type ExecEventKind = ffi.ExecEventKind
@@ -876,19 +946,63 @@ type ExecEventKind = ffi.ExecEventKind
 
 Identifies what an [`ExecEvent`](#execevent) carries.
 
-| Constant | Description |
-|----------|-------------|
-| `ExecEventStarted` | Sent once when the guest process starts; `PID` is valid |
-| `ExecEventStdout` | A chunk of stdout; in TTY mode, carries the combined terminal output stream. `Data` is valid |
-| `ExecEventStderr` | A chunk of stderr; not emitted separately in TTY mode. `Data` is valid |
-| `ExecEventExited` | The process exited; `ExitCode` is valid |
-| `ExecEventFailed` | The user program never started (binary missing, permission denied, ...); `Failure` is valid and `ExitCode` is not meaningful |
-| `ExecEventStdinError` | A stdin write failed; `Failure` is valid. Non-terminal: the process may still exit normally |
-| `ExecEventDone` | All events have been consumed |
+#### <span className="msb-hn">ExecEventStarted</span>
+
+```go
+const ExecEventStarted ExecEventKind = ffi.ExecEventStarted
+```
+
+Sent once when the guest process starts; `PID` is valid
+
+#### <span className="msb-hn">ExecEventStdout</span>
+
+```go
+const ExecEventStdout ExecEventKind = ffi.ExecEventStdout
+```
+
+A chunk of stdout; in TTY mode, carries the combined terminal output stream. `Data` is valid
+
+#### <span className="msb-hn">ExecEventStderr</span>
+
+```go
+const ExecEventStderr ExecEventKind = ffi.ExecEventStderr
+```
+
+A chunk of stderr; not emitted separately in TTY mode. `Data` is valid
+
+#### <span className="msb-hn">ExecEventExited</span>
+
+```go
+const ExecEventExited ExecEventKind = ffi.ExecEventExited
+```
+
+The process exited; `ExitCode` is valid
+
+#### <span className="msb-hn">ExecEventFailed</span>
+
+```go
+const ExecEventFailed ExecEventKind = ffi.ExecEventFailed
+```
+
+The user program never started (binary missing, permission denied, ...); `Failure` is valid and `ExitCode` is not meaningful
+
+#### <span className="msb-hn">ExecEventStdinError</span>
+
+```go
+const ExecEventStdinError ExecEventKind = ffi.ExecEventStdinError
+```
+
+A stdin write failed; `Failure` is valid. Non-terminal: the process may still exit normally
+
+#### <span className="msb-hn">ExecEventDone</span>
+
+```go
+const ExecEventDone ExecEventKind = ffi.ExecEventDone
+```
+
+All events have been consumed
 
 ### ExecFailure
-
-<p className="msb-backref">Field of <a href="#execevent">ExecEvent</a></p>
 
 ```go
 type ExecFailure = ffi.ExecFailure
@@ -896,38 +1010,62 @@ type ExecFailure = ffi.ExecFailure
 
 Structured detail about a failed-to-start exec, populated on `ExecEventFailed` and `ExecEventStdinError`. Failure kinds use the snake-case forms of the [failure-kind definitions](/desktop/wasm/sdk/rust/execution#execfailurekind). See [Error handling](/desktop/wasm/sdk/errors#spawn-time-exec-failures) for branching examples.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `Kind` | `string` | Failure category, e.g. `not_found`, `permission_denied` |
-| `Errno` | `*int` | Underlying errno, if known |
-| `ErrnoName` | `string` | Symbolic errno name, if known |
-| `Message` | `string` | Human-readable failure message |
-| `Path` | `string` | Offending path, if applicable |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Kind</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Failure category, e.g. <code>not_found</code>, <code>permission_denied</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Errno</code><span className="msb-type">*int</span></div>
+    <div className="msb-param-desc">Underlying errno, if known</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ErrnoName</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Symbolic errno name, if known</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Message</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Human-readable failure message</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Path</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Offending path, if applicable</div>
+  </div>
+</div>
 
 ### ExecConfig
 
-<p className="msb-backref">Populated by <a href="#execoption">ExecOption</a></p>
-
-Configures a single [`Exec`](#sb-exec) or [`ExecStream`](#sb-execstream) call. Most callers set fields through the `WithExec*` functional options; `ExecConfig` is exported for parity with the other SDKs' config types.
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `Cwd` | `string` | Working directory inside the guest |
-| `Timeout` | `time.Duration` | Kill the process after this duration; sub-second precision is rounded up |
-| `StdinPipe` | `bool` | Enable a stdin pipe; required for [`TakeStdin`](#h-takestdin) |
-| `TTY` | `bool` | Allocate a pseudo-terminal; default `false` |
-| `User` | `string` | Guest user (UID or name) |
-| `Env` | `map[string]string` | Per-command environment variables |
+Configures a single [`Exec`](#sb-exec) or [`ExecStream`](#sb-execstream) call. Most callers set fields through the `WithExec*` functional options in [Options](#options); `ExecConfig` is exported for parity with the other SDKs' config types.
 
 ### ExecOption
-
-<p className="msb-backref">Accepted by <a href="#sb-exec">sb.Exec()</a> · <a href="#sb-shell">sb.Shell()</a> · <a href="#sb-execstream">sb.ExecStream()</a> · <a href="#sb-shellstream">sb.ShellStream()</a></p>
 
 ```go
 type ExecOption func(*ExecConfig)
 ```
 
 A functional option that mutates an [`ExecConfig`](#execconfig). Construct them with the `WithExec*` functions below.
+
+### Rlimit
+
+```go
+type Rlimit struct {
+    Resource RlimitResource
+    Soft     uint64
+    Hard     uint64
+}
+```
+
+One POSIX resource limit. `Soft` must not exceed `Hard`; unknown resources and inverted ranges return `ErrInvalidConfig` before dispatch.
+
+### RlimitResource
+
+```go
+type RlimitResource string
+```
+
+Lowercase resource name. Constants: `RlimitCPU`, `RlimitFsize`, `RlimitData`, `RlimitStack`, `RlimitCore`, `RlimitRSS`, `RlimitNproc`, `RlimitNofile`, `RlimitMemlock`, `RlimitAS`, `RlimitLocks`, `RlimitSigpending`, `RlimitMsgqueue`, `RlimitNice`, `RlimitRtprio`, `RlimitRttime`.
 
 ## Managed jobs
 
@@ -1134,13 +1272,33 @@ func WithJobInput(data []byte) JobExecOption
 
 Send at most 64 KiB of input, then EOF. Use attachment writes for larger input.
 
+#### <span className="msb-hn">WithJobResourceLimits()</span>
+
+```go
+func WithJobResourceLimits(limits ...Rlimit) JobExecOption
+```
+
+Set per-command Linux resource limits using the canonical [`Rlimit`](#rlimit) type. Values are validated before dispatch.
+
 #### <span className="msb-hn">WithJobRlimits()</span>
 
 ```go
 func WithJobRlimits(limits ...JobRlimit) JobExecOption
 ```
 
+<p className="msb-label">Deprecated</p>
+
 Set Linux resource limits. `JobRlimit` contains `Resource string`, `Soft uint64`, and `Hard uint64`.
+
+Deprecated: use [`Rlimit`](#rlimit) and [`WithJobResourceLimits`](#withjobresourcelimits). The legacy option remains source-compatible; [`JobRlimit.ToRlimit`](#jobrlimit-torlimit) converts an old value to the canonical type.
+
+#### <span className="msb-hn">JobRlimit.ToRlimit()</span>
+
+```go
+func (r JobRlimit) ToRlimit() Rlimit
+```
+
+Convert a legacy `JobRlimit` to a typed [`Rlimit`](#rlimit).
 
 #### <span className="msb-hn">WithExecStdinNull()</span>
 

@@ -1,6 +1,6 @@
 {
   "name": "@microsandbox/wasm",
-  "version": "0.8.5",
+  "version": "0.8.7",
   "description": "Universal browser, mobile (iOS WKWebView / Android WebView), and Node Microsandbox SDK on WebAssembly Linux",
   "private": true,
   "type": "module",

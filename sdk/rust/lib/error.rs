@@ -784,6 +784,8 @@ pub enum Operation {
     SnapshotOps,
     /// The free function `config` (ambient local-config accessor).
     Config,
+    /// Context-scoped host secret-store administration.
+    HostSecretStore,
 }
 
 /// Why a backend declined an [`Operation`].
@@ -914,6 +916,7 @@ impl Operation {
             Operation::ImageSave => "Image::save",
             Operation::SnapshotOps => "snapshot operations",
             Operation::Config => "config",
+            Operation::HostSecretStore => "host secret-store administration",
         }
     }
 }
@@ -1225,6 +1228,12 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Image::prune is not supported by this backend: use a local backend"
+        );
+
+        let err = MicrosandboxError::local_only(Operation::HostSecretStore);
+        assert_eq!(
+            err.to_string(),
+            "host secret-store administration is not supported by this backend: use a local backend"
         );
 
         let err = MicrosandboxError::unsupported(

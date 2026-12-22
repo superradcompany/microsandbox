@@ -4536,6 +4536,7 @@ mod tests {
                 restore_tcp_reset_version: None,
                 freeze_resources_version: None,
                 p9_resume_version: Some(1),
+                private_exec_defaults: false,
                 public: Ready::default(),
                 init_observation: None,
             },

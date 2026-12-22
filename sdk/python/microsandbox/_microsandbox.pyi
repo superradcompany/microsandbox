@@ -50,6 +50,7 @@ from microsandbox.types import (
     SandboxModificationPlan,
     SandboxModificationResult,
     SandboxStatus,
+    SecretDefaults,
     SecretEntry,
     SecretModifySpec,
     SecurityProfile,
@@ -299,6 +300,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -346,6 +348,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -415,6 +418,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> PullSession: ...
@@ -1162,7 +1166,11 @@ class Image:
     @staticmethod
     async def remove(reference: str, *, force: bool = False) -> None: ...
     @staticmethod
-    async def prune() -> ImagePruneReport: ...
+    async def prune(
+        *,
+        dangling_only: bool = False,
+        cache_dir: str | os.PathLike[str] | None = None,
+    ) -> ImagePruneReport: ...
     @staticmethod
     async def load(input_path: str, *, tag: str | None = None) -> builtins.list[ImageHandle]: ...
     @staticmethod
@@ -1246,6 +1254,10 @@ class ImagePruneReport:
     def fsmeta_removed(self) -> int: ...
     @property
     def vmdk_removed(self) -> int: ...
+    @property
+    def flat_refs_removed(self) -> int: ...
+    @property
+    def flat_blobs_removed(self) -> int: ...
     @property
     def bytes_reclaimed(self) -> int | None: ...
 
@@ -1709,6 +1721,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> PullSession: ...
@@ -1758,6 +1771,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -1805,6 +1819,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...

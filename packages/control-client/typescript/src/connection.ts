@@ -80,7 +80,7 @@ export class ControlConnection {
   }
   async request(message: OutboundMessage, options: RequestOptions = {}): Promise<ControlReply> {
     if (!this.session.framed) return { kind: "json", reply: await this.session.json.operation(nativeJsonRequest(message), options) };
-    return { kind: "cbor", frame: await this.framedOperation(options, remaining => this.session.framed!.request(message, remaining)) };
+    return { kind: "cbor", frame: await this.framedOperation(options, framedOptions => this.session.framed!.request(message, framedOptions)) };
   }
   async requestTyped<T>(request: AnyControlRequest<T>, options: RequestOptions = {}): Promise<T> {
     if (!this.session.framed) return request.decodeJson(await this.session.json.operation(request.jsonRequest(), options));
@@ -93,31 +93,28 @@ export class ControlConnection {
     const configurationFreezeResources = "requiresConfigurationFreezeResources" in request && request.requiresConfigurationFreezeResources === true;
     const configurationStorage = "requiresConfigurationStorage" in request && request.requiresConfigurationStorage === true;
     const configurationCapture = configurationBlockCapacity || configurationExecLimits || configurationFreezeResources || configurationStorage || "requiresConfigurationCapture" in request && request.requiresConfigurationCapture === true;
-    return this.framedOperation(options, async remaining => {
-      if (!configurationCapture) return this.session.framed!.requestTyped(request, remaining);
+    return this.framedOperation(options, async (framedOptions, attempt) => {
+      if (!configurationCapture) return this.session.framed!.requestTyped(request, framedOptions);
       // Use the actual framed connection, not discovery from a potentially replaced socket.
       // Both the read-only probe and the one mutation share the original operation deadline.
-      const attempt = new ControlAttempt(remaining.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, [remaining.signal]);
+      let capabilities: RuntimeCapabilities;
       try {
-        let capabilities: RuntimeCapabilities;
-        try {
-          capabilities = await this.session.framed!.requestTyped(new GetRuntimeCapabilities(), { ...remaining, signal: attempt.signal, requestTimeoutMs: attempt.remaining() });
-          attempt.check();
-        } catch (error) {
-          // The generic client may label an aborted deadline signal as cancellation.
-          // Preserve this operation's timeout/cancellation cause before classifying delivery.
-          attempt.check();
-          const failure = controlError(error);
-          throw failure instanceof ClientError ? failure.withDelivery("not_sent") : new ClientError("invalid_data");
-        }
-        if (!capabilities.configuration_capture || (configurationStorage && !capabilities.configuration_storage) || (configurationBlockCapacity && !capabilities.configuration_block_capacity) || (configurationExecLimits && !capabilities.configuration_exec_limits) || (configurationFreezeResources && !capabilities.configuration_freeze_resources)) throw new ClientError("unsupported_operation");
-        return await this.session.framed!.requestTyped(request, { ...remaining, signal: attempt.signal, requestTimeoutMs: attempt.remaining() });
-      } finally { attempt.dispose(); }
+        capabilities = await this.session.framed!.requestTyped(new GetRuntimeCapabilities(), framedOptions);
+        attempt.check();
+      } catch (error) {
+        // A failed probe leaves the mutation unsent, even if the probe was admitted.
+        attempt.check();
+        const failure = controlError(error);
+        throw failure instanceof ClientError ? failure.withDelivery("not_sent") : new ClientError("invalid_data");
+      }
+      if (!capabilities.configuration_capture || (configurationStorage && !capabilities.configuration_storage) || (configurationBlockCapacity && !capabilities.configuration_block_capacity) || (configurationExecLimits && !capabilities.configuration_exec_limits) || (configurationFreezeResources && !capabilities.configuration_freeze_resources)) throw new ClientError("unsupported_operation");
+      return this.session.framed!.requestTyped(request, framedOptions);
     });
   }
-  private async framedOperation<T>(options: RequestOptions, operation: (options: RequestOptions) => Promise<T>): Promise<T> {
+  private async framedOperation<T>(options: RequestOptions, operation: (options: RequestOptions, attempt: ControlAttempt) => Promise<T>): Promise<T> {
     if (this.isClosed()) throw new ClientError("closed");
-    const attempt = new ControlAttempt(options.requestTimeoutMs ?? this.session.options.limits?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, [options.signal, this.session.closed.signal]);
+    const timeoutMs = options.requestTimeoutMs ?? this.session.options.limits?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    const attempt = new ControlAttempt(timeoutMs, [options.signal, this.session.closed.signal]);
     try {
       try {
         const verifier = this.session.dialer.verifier;
@@ -129,7 +126,15 @@ export class ControlConnection {
         const failure = controlError(error);
         throw failure instanceof ClientError ? failure.withDelivery("not_sent") : failure;
       }
-      return await operation({ ...options, signal: attempt.signal, requestTimeoutMs: attempt.remaining() });
+      // The signal owns the original deadline. Give each framed call the full
+      // budget so its own timer cannot expire before that signal.
+      return await operation({ ...options, signal: attempt.signal, requestTimeoutMs: timeoutMs }, attempt);
+    } catch (error) {
+      const reason = attempt.signal.reason;
+      if (error instanceof ClientError && error.code === "cancelled" && reason instanceof ClientError && reason.code === "timeout") {
+        throw reason.withDelivery(error.delivery);
+      }
+      throw error;
     } finally { attempt.dispose(); }
   }
 }
