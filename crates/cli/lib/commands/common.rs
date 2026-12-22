@@ -14,7 +14,7 @@ use microsandbox::context::{Context, LocalContext};
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, DiskImageFormat, FlatClone, GuestClockPolicy, MountBuilder,
     Patch, RootDiskBuilder, Sandbox, SandboxBuilder, SandboxRecord, SecurityProfile,
-    TransparentHugePagePolicy, VolumeMount, VsockSocketType,
+    TransparentHugePagePolicy, VolumeMount, VsockRouteSpec, VsockSocketType,
 };
 #[cfg(feature = "net")]
 use microsandbox_network::config::{PortProtocol, PublishedPort};
@@ -1679,11 +1679,7 @@ fn apply_sandbox_opts_inner(
 
     // --- Host communication ---
     for route in &opts.vsock {
-        let (host_socket, port, socket_type) = parse_vsock_route(route)?;
-        builder = match socket_type {
-            VsockSocketType::Stream => builder.vsock(host_socket, port),
-            VsockSocketType::Dgram => builder.vsock_dgram(host_socket, port),
-        };
+        builder = builder.vsock_route(parse_vsock_route(route, "--vsock", None)?);
     }
 
     // --- Networking ---
@@ -1702,12 +1698,16 @@ pub(crate) fn guest_clock_parser() -> impl TypedValueParser<Value = GuestClockPo
 
 /// Parse `HOST_PATH:PORT[/stream|/dgram]` without treating colons in the
 /// host path as separators. Stream is intentionally the compact default.
-pub(crate) fn parse_vsock_route(spec: &str) -> anyhow::Result<(PathBuf, u32, VsockSocketType)> {
+pub(crate) fn parse_vsock_route(
+    spec: &str,
+    source: &str,
+    base: Option<&Path>,
+) -> anyhow::Result<VsockRouteSpec> {
     let (host_socket, endpoint) = spec.rsplit_once(':').ok_or_else(|| {
-        anyhow::anyhow!("--vsock must use HOST_PATH:PORT[/stream|/dgram], got {spec:?}")
+        anyhow::anyhow!("{source} must use HOST_PATH:PORT[/stream|/dgram], got {spec:?}")
     })?;
     if host_socket.is_empty() {
-        anyhow::bail!("--vsock host path cannot be empty");
+        anyhow::bail!("{source} host path cannot be empty");
     }
 
     let (port, socket_type) = match endpoint.rsplit_once('/') {
@@ -1715,21 +1715,32 @@ pub(crate) fn parse_vsock_route(spec: &str) -> anyhow::Result<(PathBuf, u32, Vso
         Some((port, "stream")) => (port, VsockSocketType::Stream),
         Some((port, "dgram")) => (port, VsockSocketType::Dgram),
         Some((_, kind)) => {
-            anyhow::bail!("--vsock socket type must be stream or dgram, got {kind:?}")
+            anyhow::bail!("{source} socket type must be stream or dgram, got {kind:?}")
         }
     };
     let port = port.parse::<u32>().map_err(|_| {
-        anyhow::anyhow!("--vsock port must be an unsigned 32-bit integer, got {port:?}")
+        anyhow::anyhow!("{source} port must be an unsigned 32-bit integer, got {port:?}")
     })?;
-    let host_socket = PathBuf::from(host_socket);
-    if !host_socket.is_absolute() {
+    let mut path = PathBuf::from(host_socket);
+    if cfg!(unix)
+        && let Some(base) = base
+        && path.is_relative()
+        && !crate::snapshot_source::windows_root(host_socket)
+    {
+        path = base.join(path);
+    }
+    if !path.is_absolute() {
         anyhow::bail!(
-            "--vsock host path must be absolute, got {}",
-            host_socket.display()
+            "{source} host path must be absolute, got {}",
+            path.display()
         );
     }
 
-    Ok((host_socket, port, socket_type))
+    Ok(VsockRouteSpec {
+        host_socket: path,
+        port,
+        socket_type,
+    })
 }
 
 /// Parsed `--root-disk` value, classified before it touches the builder.
@@ -4097,33 +4108,33 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn parse_vsock_route_defaults_to_stream() {
-        let route = parse_vsock_route("/run/host-api.sock:5000").unwrap();
-        assert_eq!(route.0, PathBuf::from("/run/host-api.sock"));
-        assert_eq!(route.1, 5000);
-        assert_eq!(route.2, VsockSocketType::Stream);
+        let route = parse_vsock_route("/run/host-api.sock:5000", "--vsock", None).unwrap();
+        assert_eq!(route.host_socket, PathBuf::from("/run/host-api.sock"));
+        assert_eq!(route.port, 5000);
+        assert_eq!(route.socket_type, VsockSocketType::Stream);
     }
 
     #[cfg(unix)]
     #[test]
     fn parse_vsock_route_accepts_explicit_socket_types() {
-        let stream = parse_vsock_route("/run/host-api.sock:5000/stream").unwrap();
-        let dgram = parse_vsock_route("/run/events.sock:5001/dgram").unwrap();
+        let stream = parse_vsock_route("/run/host-api.sock:5000/stream", "--vsock", None).unwrap();
+        let dgram = parse_vsock_route("/run/events.sock:5001/dgram", "--vsock", None).unwrap();
 
-        assert_eq!(stream.2, VsockSocketType::Stream);
-        assert_eq!(dgram.2, VsockSocketType::Dgram);
+        assert_eq!(stream.socket_type, VsockSocketType::Stream);
+        assert_eq!(dgram.socket_type, VsockSocketType::Dgram);
     }
 
     #[cfg(unix)]
     #[test]
     fn parse_vsock_route_rejects_relative_paths_and_unknown_types() {
         assert!(
-            parse_vsock_route("run/host-api.sock:5000")
+            parse_vsock_route("run/host-api.sock:5000", "--vsock", None)
                 .unwrap_err()
                 .to_string()
                 .contains("absolute")
         );
         assert!(
-            parse_vsock_route("/run/host-api.sock:5000/seqpacket")
+            parse_vsock_route("/run/host-api.sock:5000/seqpacket", "--vsock", None)
                 .unwrap_err()
                 .to_string()
                 .contains("stream or dgram")
@@ -4133,10 +4144,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn parse_vsock_route_accepts_named_pipe_with_default_stream() {
-        let route = parse_vsock_route(r"\\.\pipe\host-api:5000").unwrap();
-        assert_eq!(route.0, PathBuf::from(r"\\.\pipe\host-api"));
-        assert_eq!(route.1, 5000);
-        assert_eq!(route.2, VsockSocketType::Stream);
+        let route = parse_vsock_route(r"\\.\pipe\host-api:5000", "--vsock", None).unwrap();
+        assert_eq!(route.host_socket, PathBuf::from(r"\\.\pipe\host-api"));
+        assert_eq!(route.port, 5000);
+        assert_eq!(route.socket_type, VsockSocketType::Stream);
     }
 
     #[test]

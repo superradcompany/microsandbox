@@ -12,7 +12,7 @@ use microsandbox::sandbox::{
     DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
     IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
     SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch, SandboxRuntimeOptionsPatch,
-    SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
+    SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount, VsockSpecPatch,
 };
 #[cfg(feature = "net")]
 use microsandbox::sandbox::{
@@ -29,11 +29,9 @@ use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, Options};
 
-#[cfg(any(test, feature = "net"))]
-use crate::commands::common::SandboxOpts;
 use crate::commands::common::{
-    SandboxConfigKind, SandboxConfigSources, materialize_bind_mount, parse_duration_secs,
-    validate_shell,
+    SandboxConfigKind, SandboxConfigSources, SandboxOpts, materialize_bind_mount,
+    parse_duration_secs, parse_vsock_route, validate_shell,
 };
 use crate::ui;
 
@@ -100,6 +98,12 @@ pub enum ResolvedImage {
     Snapshot(String),
 }
 
+enum ConfigResolution {
+    Launch { replace_file_vsock: bool },
+    Reuse,
+    Check,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Types: Sparse Schema
 //--------------------------------------------------------------------------------------------------
@@ -140,6 +144,15 @@ struct SandboxConfigInput {
     #[config_patch(merge)]
     scripts: Option<BTreeMap<String, String>>,
     ports: Option<Vec<String>>,
+    vsock: Option<VsockInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+struct VsockInput {
+    routes: Vec<String>,
+    #[serde(skip)]
+    base: PathBuf,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -788,12 +801,32 @@ impl<'de> Deserialize<'de> for SecretValueInput {
 
 /// Load and merge the root and scoped sparse configuration inputs.
 pub fn resolve(sources: &SandboxConfigSources) -> anyhow::Result<ResolvedSandboxConfig> {
-    resolve_with_host_sources(sources, true)
+    let mode = ConfigResolution::Launch {
+        replace_file_vsock: false,
+    };
+    resolve_config(sources, mode)
+}
+
+/// Resolve files for a launch that will apply explicit CLI options afterward.
+pub(crate) fn resolve_for_launch(opts: &SandboxOpts) -> anyhow::Result<ResolvedSandboxConfig> {
+    let mode = ConfigResolution::Launch {
+        replace_file_vsock: !opts.vsock.is_empty(),
+    };
+    resolve_config(&opts.config, mode)
+}
+
+/// Find the configured snapshot when deciding whether to reuse a named sandbox.
+pub(crate) fn snapshot_source_for_reuse(sources: &SandboxConfigSources) -> Option<String> {
+    let resolved = resolve_config(sources, ConfigResolution::Reuse).ok()?;
+    match resolved.image {
+        Some(ResolvedImage::Snapshot(source)) => Some(source),
+        _ => None,
+    }
 }
 
 /// Check a complete Sandboxfile without a backend, network, or runtime state.
 pub fn check(sources: &SandboxConfigSources) -> anyhow::Result<()> {
-    let resolved = resolve_with_host_sources(sources, false)?;
+    let resolved = resolve_config(sources, ConfigResolution::Check)?;
     let image = resolved.image.ok_or_else(|| {
         anyhow::anyhow!("missing required sandbox field `image`; set `image` in the checked file")
     })?;
@@ -822,9 +855,9 @@ pub fn check(sources: &SandboxConfigSources) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve_with_host_sources(
+fn resolve_config(
     sources: &SandboxConfigSources,
-    inspect_host_sources: bool,
+    mode: ConfigResolution,
 ) -> anyhow::Result<ResolvedSandboxConfig> {
     let mut input = SandboxConfigInput::default();
     let mut image = None;
@@ -932,11 +965,24 @@ fn resolve_with_host_sources(
 
     input.normalize();
 
+    // Reuse keeps the running or stored routes. An explicit CLI list replaces the file routes.
+    // Neither operation needs to validate file routes that it will not apply.
+    if matches!(
+        mode,
+        ConfigResolution::Reuse
+            | ConfigResolution::Launch {
+                replace_file_vsock: true
+            }
+    ) {
+        input.vsock = None;
+    }
+
     let config_scripts = input.scripts.clone().unwrap_or_default();
     for name in config_scripts.keys() {
         validate_script_name(name)?;
     }
 
+    let inspect_host_sources = !matches!(mode, ConfigResolution::Check);
     let config_patch = materialize_config_patch(&input, inspect_host_sources)?;
     #[cfg(feature = "net")]
     let config_patch = {
@@ -1244,6 +1290,9 @@ fn absolutize_input(input: &mut SandboxConfigInput, base: PathBuf) {
     if let Some(patches) = &mut input.patches {
         absolutize_patch_inputs(patches, &base);
     }
+    if let Some(vsock) = &mut input.vsock {
+        vsock.base = base;
+    }
 }
 
 fn absolutize_filesystem_input(input: &mut FilesystemConfigInput, base: PathBuf) {
@@ -1458,6 +1507,15 @@ fn materialize_config_patch(
         config_patch = config_patch.init(materialize_init(value)?);
     }
     config_patch = config_patch.runtime(runtime);
+
+    if let Some(vsock) = &input.vsock {
+        let routes = vsock
+            .routes
+            .iter()
+            .map(|route| parse_vsock_route(route, "vsock", Some(&vsock.base)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        config_patch = config_patch.vsock(VsockSpecPatch::new().routes(routes));
+    }
 
     if let Some(mounts) = &input.mounts {
         config_patch = config_patch.mounts(
@@ -2697,6 +2755,7 @@ registry: { username: higher, password_env: PATH }
             secret_violation_action,
             scripts,
             ports,
+            vsock,
         } = resolved.input;
 
         assert!(matches!(image, Some(ImageInput::String(value)) if value == "python:3.12"));
@@ -2751,6 +2810,7 @@ registry: { username: higher, password_env: PATH }
         assert!(secret_violation_action.is_none());
         assert_eq!(scripts.unwrap()["inherited"], "echo lower");
         assert!(ports.is_none());
+        assert!(vsock.is_none());
     }
 
     #[test]
@@ -3986,6 +4046,119 @@ scripts: { start: "python app.py" }
             config.spec.runtime.scripts["start"],
             "#!/bin/bash\npython app.py\n"
         );
+    }
+
+    #[test]
+    fn ignored_vsock_route_does_not_hide_snapshot_source() {
+        #[cfg(unix)]
+        let (foreign, local) = (r"\\.\pipe\service:5000", "/run/service.sock:5000");
+        #[cfg(windows)]
+        let (foreign, local) = ("/run/service.sock:5000", r"\\.\pipe\service:5000");
+
+        let dir = tempfile::tempdir().unwrap();
+        let contents = format!("image: {{snapshot: history}}\nvsock: ['{foreign}']\n");
+        let file = write_config(dir.path(), "Sandboxfile", &contents);
+        let opts = SandboxOpts {
+            config: SandboxConfigSources::default().source(SandboxConfigKind::Root, file),
+            vsock: vec![local.into()],
+            ..Default::default()
+        };
+
+        let error = check(&opts.config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("vsock host path must be absolute")
+        );
+
+        assert_eq!(
+            snapshot_source_for_reuse(&opts.config).as_deref(),
+            Some("history")
+        );
+
+        let resolved = resolve_for_launch(&opts).unwrap();
+        assert_eq!(resolved.snapshot_source(), Some("history"));
+        assert!(resolved.config_patch.vsock.routes.is_none());
+
+        let image = write_config(dir.path(), "image.yaml", "image: alpine\n");
+        let sources = opts.config.source(SandboxConfigKind::Root, image);
+        assert_eq!(snapshot_source_for_reuse(&sources), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vsock_file_and_cli_lists_replace_earlier_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let override_dir = dir.path().join("override");
+        fs::create_dir(&override_dir).unwrap();
+        let base = write_config(
+            dir.path(),
+            "base.yaml",
+            "image: alpine\nvsock: ['/run/base.sock:5000', '/run/removed.sock:5001']\n",
+        );
+        let later = write_config(
+            &override_dir,
+            "later.yaml",
+            "vsock: ['./link/../later.sock:5000', '/run/events.sock:5000/dgram']\n",
+        );
+        let empty = write_config(dir.path(), "empty.yaml", "vsock: []\n");
+        let sources = SandboxConfigSources::default()
+            .source(SandboxConfigKind::Root, base)
+            .source(SandboxConfigKind::Root, later);
+
+        let layered = resolve(&sources)
+            .unwrap()
+            .apply(SandboxBuilder::new("vsock-layered"))
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let routes = &layered.spec.vsock.routes;
+        assert_eq!(routes.len(), 2);
+        let expected = fs::canonicalize(&override_dir)
+            .unwrap()
+            .join("./link/../later.sock");
+        assert_eq!(routes[0].host_socket.as_os_str(), expected.as_os_str());
+        assert_eq!(routes[0].port, 5000);
+        assert_eq!(
+            routes[0].socket_type,
+            microsandbox::sandbox::VsockSocketType::Stream
+        );
+        assert_eq!(routes[1].host_socket, Path::new("/run/events.sock"));
+        assert_eq!(routes[1].port, 5000);
+        assert_eq!(
+            routes[1].socket_type,
+            microsandbox::sandbox::VsockSocketType::Dgram
+        );
+
+        let opts = SandboxOpts {
+            config: sources,
+            vsock: vec!["/run/cli.sock:5000".into(), "/run/extra.sock:5002".into()],
+            ..Default::default()
+        };
+        let builder = resolve_for_launch(&opts)
+            .unwrap()
+            .apply(SandboxBuilder::new("vsock-cli"))
+            .unwrap();
+        let overridden = crate::commands::common::apply_sandbox_opts_after_config(builder, &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let routes = &overridden.spec.vsock.routes;
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].host_socket, Path::new("/run/cli.sock"));
+        assert_eq!(routes[1].host_socket, Path::new("/run/extra.sock"));
+
+        let sources = opts.config.source(SandboxConfigKind::Root, empty);
+        let cleared = resolve(&sources)
+            .unwrap()
+            .apply(SandboxBuilder::new("vsock-cleared"))
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert!(cleared.spec.vsock.is_empty());
     }
 
     #[cfg(feature = "net")]

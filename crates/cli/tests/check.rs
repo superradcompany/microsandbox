@@ -113,6 +113,62 @@ fn parity(dir: &Path, contents: &str, valid: bool) {
 }
 
 #[test]
+fn vsock_routes_validate_without_opening_host_sockets() {
+    #[cfg(unix)]
+    let socket = "/run/msb-check-vsock-missing.sock";
+    #[cfg(windows)]
+    let socket = r"\\.\pipe\msb-check-vsock-missing";
+
+    parity(
+        parity_directory().path(),
+        &format!("image: alpine\nvsock: ['{socket}:5000']\n"),
+        true,
+    );
+
+    for routes in [
+        "':5000'".to_owned(),
+        format!("'{socket}:5000/udp'"),
+        format!("'{socket}:0'"),
+        format!("'{socket}:4294967295'"),
+        format!("'{socket}:5000', '{socket}:5000/stream'"),
+    ] {
+        parity(
+            parity_directory().path(),
+            &format!("image: alpine\nvsock: [{routes}]\n"),
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        parity(
+            parity_directory().path(),
+            &format!("image: alpine\nvsock: ['{socket}:123/dgram']\n"),
+            false,
+        );
+        parity(
+            parity_directory().path(),
+            "image: alpine\nvsock: ['./relative.sock:5000']\n",
+            true,
+        );
+    }
+
+    #[cfg(windows)]
+    for route in [
+        "relative.sock:5000".to_owned(),
+        format!("{socket}:5000/dgram"),
+        r"C:\api:5000".to_owned(),
+        r"\\server\pipe\api:5000".to_owned(),
+    ] {
+        parity(
+            parity_directory().path(),
+            &format!("image: alpine\nvsock: ['{route}']\n"),
+            false,
+        );
+    }
+}
+
+#[test]
 fn parser_failures_match_create_subprocess() {
     for contents in [
         "image: alpine\n---\nimage: ubuntu\n",

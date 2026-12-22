@@ -135,15 +135,10 @@ pub async fn run(args: RunArgs, log_level: Option<microsandbox::LogLevel>) -> an
     if is_named && !replace_requested && common::sandbox_record(&name).await.is_ok() {
         // Preserve image-run reuse (including ignored configuration), but never
         // discard a canonical snapshot source in favor of an existing sandbox.
-        let configured = sandbox_config::resolve(&args.sandbox.config).ok();
+        let configured = sandbox_config::snapshot_source_for_reuse(&args.sandbox.config);
         if args
             .snapshot
-            .resolve(
-                configured
-                    .as_ref()
-                    .and_then(|config| config.snapshot_source()),
-                args.image.is_some(),
-            )?
+            .resolve(configured.as_deref(), args.image.is_some())?
             .is_some()
         {
             anyhow::bail!(
@@ -209,7 +204,7 @@ async fn run_new(
     // stop a destination. An invalid duration/rlimit must not create a guest.
     let exec_opts = ExecOpts::parse(&args)?;
     let launch_started_at = chrono::Utc::now();
-    let resolved = sandbox_config::resolve(&args.sandbox.config)?;
+    let resolved = sandbox_config::resolve_for_launch(&args.sandbox)?;
     let context = common::selected_context()?;
     let is_local = context.as_local().is_some();
     let builder = resolved.apply(context.sandboxes().builder(&name))?;
