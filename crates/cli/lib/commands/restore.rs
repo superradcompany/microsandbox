@@ -362,11 +362,13 @@ macro_rules! apply_resources {
                     builder = builder.volume(guest, |_| mount);
                 }
                 for route in &self.vsock {
-                    let (host, port, kind) = parse_vsock_route(route)?;
-                    builder = match kind {
-                        microsandbox::sandbox::VsockSocketType::Stream => builder.vsock(host, port),
+                    let route = parse_vsock_route(route, "--vsock")?;
+                    builder = match route.socket_type {
+                        microsandbox::sandbox::VsockSocketType::Stream => {
+                            builder.vsock(route.host_socket, route.port)
+                        }
                         microsandbox::sandbox::VsockSocketType::Dgram => {
-                            builder.vsock_dgram(host, port)
+                            builder.vsock_dgram(route.host_socket, route.port)
                         }
                     };
                 }
