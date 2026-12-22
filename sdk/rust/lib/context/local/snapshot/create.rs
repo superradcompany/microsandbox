@@ -27,7 +27,7 @@ use crate::{
 use super::configuration_capture::{
     CapturedSandboxConfiguration, ExpectedConfigurationCapture, StoppedConfigurationCapture,
 };
-use super::copy::{copy_private_payload, private_staging};
+use super::copy::{copy_private_payload, copy_private_payload_without_sync, private_staging};
 use super::{Snapshot, SnapshotArchive, SnapshotConfig};
 
 //--------------------------------------------------------------------------------------------------
@@ -2412,6 +2412,7 @@ fn materialize_checkpoint_tree(
 
     for member in ["objects", "layers", "owned"] {
         let source_member = source.join(member);
+        let sync_files = durability == CheckpointDurability::Durable || member != "objects";
         match std::fs::symlink_metadata(&source_member) {
             Ok(metadata) if metadata.file_type().is_dir() => {
                 copy_checkpoint_directory(
@@ -2419,6 +2420,7 @@ fn materialize_checkpoint_tree(
                     &destination.join(member),
                     durability,
                     copy_files,
+                    sync_files,
                 )?;
             }
             Ok(_) => {
@@ -2432,10 +2434,11 @@ fn materialize_checkpoint_tree(
         }
     }
 
-    copy_checkpoint_file(
+    copy_checkpoint_file_inner(
         &source.join("checkpoint.json"),
         &destination.join("checkpoint.json"),
         copy_files,
+        durability == CheckpointDurability::Durable,
     )?;
 
     if durability == CheckpointDurability::Durable {
@@ -2450,6 +2453,7 @@ fn copy_checkpoint_directory(
     destination: &Path,
     durability: CheckpointDurability,
     copy_files: bool,
+    sync_files: bool,
 ) -> std::io::Result<()> {
     std::fs::create_dir(destination)?;
 
@@ -2460,9 +2464,15 @@ fn copy_checkpoint_directory(
         let metadata = std::fs::symlink_metadata(&source_path)?;
 
         if metadata.file_type().is_dir() {
-            copy_checkpoint_directory(&source_path, &destination_path, durability, copy_files)?;
+            copy_checkpoint_directory(
+                &source_path,
+                &destination_path,
+                durability,
+                copy_files,
+                sync_files,
+            )?;
         } else if metadata.file_type().is_file() {
-            copy_checkpoint_file(&source_path, &destination_path, copy_files)?;
+            copy_checkpoint_file_inner(&source_path, &destination_path, copy_files, sync_files)?;
         } else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -2486,6 +2496,15 @@ pub(crate) fn copy_checkpoint_file(
     destination: &Path,
     copy_files: bool,
 ) -> std::io::Result<()> {
+    copy_checkpoint_file_inner(source, destination, copy_files, true)
+}
+
+fn copy_checkpoint_file_inner(
+    source: &Path,
+    destination: &Path,
+    copy_files: bool,
+    sync: bool,
+) -> std::io::Result<()> {
     let metadata = std::fs::symlink_metadata(source)?;
     if !metadata.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -2499,7 +2518,11 @@ pub(crate) fn copy_checkpoint_file(
     if !copy_files && std::fs::hard_link(source, destination).is_ok() {
         return Ok(());
     }
-    copy_private_payload(source, destination)
+    if sync {
+        copy_private_payload(source, destination)
+    } else {
+        copy_private_payload_without_sync(source, destination)
+    }
 }
 
 async fn write_descriptor(directory: &Path, canonical: &[u8]) -> MicrosandboxResult<()> {

@@ -39,6 +39,8 @@ pub(crate) use lifecycle::acquire_sandbox_lifecycle_guard;
 pub(crate) use sockets::{
     default_agent_socket_paths, remove_socket_artifacts_at, resolve_agent_socket_path,
 };
+#[doc(hidden)]
+pub use spawn::sweep_restore_garbage;
 pub use spawn::{SpawnMode, spawn_sandbox};
 
 /// Resolve the host-side path of a sandbox's agentd relay socket by name.

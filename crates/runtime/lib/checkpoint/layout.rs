@@ -169,23 +169,39 @@ pub fn initialize_new(runtime_dir: &Path) -> Result<(), String> {
         return prepare(runtime_dir, None);
     }
     // Restore materialization may already have created trusted host-side chains. Only the
-    // SDK's still-owned catalog creation reservation may select this entry point.
-    if read_optional(&runtime_dir.join("root-disk.json"))?.is_some() {
+    // SDK's still-owned catalog creation reservation may select this entry point. A guard left
+    // by an interrupted initialization is the exact value written below, never a legacy journal.
+    let guard = runtime_dir.join("root-disk.json");
+    if read_optional(&guard)?.is_some_and(|bytes| bytes != UPGRADE_GUARD) {
         return Err(recovery(
             "new reservation unexpectedly contains legacy guest state",
         ));
     }
+    replace_data_synced(&guard, UPGRADE_GUARD)?;
+    let heartbeat = runtime_dir.join("heartbeat.json");
+    if let Ok(metadata) = fs::symlink_metadata(&heartbeat)
+        && (!metadata.is_dir() || metadata_is_link(&metadata))
+    {
+        remove_non_directory_or_link(&heartbeat, &metadata)?;
+    }
+    private_directory(&heartbeat, true)?;
+    sync_directory(runtime_dir)?;
+    let guest = guest_root(runtime_dir)?;
+    real_directory(&guest, true)?;
+    real_directory(&guest.join("scripts"), true)?;
+    sync_directory(sandbox)?;
     let record = LayoutRecord {
         schema: SCHEMA.into(),
-        phase: Phase::Preparing,
+        phase: Phase::Ready,
         binding: None,
         root: None,
     };
-    atomic_write(
+    replace_data_synced(
         &sandbox.join(MARKER),
         &serde_json::to_vec(&record).map_err(|e| e.to_string())?,
     )?;
-    finish(runtime_dir, record)
+    sync_directory(sandbox)?;
+    require_ready(runtime_dir)
 }
 
 /// Refuse runtime activation unless migration completed and both old-reader guards remain.
@@ -220,6 +236,17 @@ pub fn reset_guest_files(runtime_dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir(guest.join("scripts")).map_err(|e| e.to_string())?;
     sync_directory(host_root(runtime_dir)?)?;
     Ok(guest)
+}
+
+/// Guest files for a sandbox that has never booted. The empty skeleton created by
+/// [`initialize_new`] is reused as is; anything else gets the full [`reset_guest_files`].
+pub fn new_guest_files(runtime_dir: &Path) -> Result<PathBuf, String> {
+    require_ready(runtime_dir)?;
+    let guest = guest_root(runtime_dir)?;
+    if is_empty_guest_skeleton(&guest)? {
+        return Ok(guest);
+    }
+    reset_guest_files(runtime_dir)
 }
 
 /// Tighten known host-managed files for one stopped, already-protected sandbox.
@@ -648,6 +675,53 @@ fn atomic_write_inner(path: &Path, bytes: &[u8], public_certificate: bool) -> Re
     drop(file);
     super::replace_file(&temporary, path).map_err(|e| e.to_string())?;
     sync_directory(parent)
+}
+
+fn replace_data_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("metadata has no parent")?;
+    real_directory(parent, false)?;
+    let mut staging = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    microsandbox_utils::private_file::harden(staging.as_file(), false)
+        .map_err(|error| error.to_string())?;
+    staging
+        .write_all(bytes)
+        .and_then(|()| staging.as_file().sync_data())
+        .map_err(|e| e.to_string())?;
+    let (file, temporary) = staging.keep().map_err(|e| e.to_string())?;
+    drop(file);
+    if let Err(error) = super::replace_file(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn remove_non_directory_or_link(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    #[cfg(windows)]
+    if metadata.is_dir() {
+        return fs::remove_dir(path).map_err(|e| e.to_string());
+    }
+    let _ = metadata;
+    fs::remove_file(path).map_err(|e| e.to_string())
+}
+
+fn is_empty_guest_skeleton(guest: &Path) -> Result<bool, String> {
+    let mut entries = fs::read_dir(guest).map_err(|e| e.to_string())?;
+    let Some(scripts) = entries.next().transpose().map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if entries.next().is_some() || scripts.file_name() != "scripts" {
+        return Ok(false);
+    }
+    let metadata = fs::symlink_metadata(scripts.path()).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata_is_link(&metadata) {
+        return Ok(false);
+    }
+    Ok(fs::read_dir(scripts.path())
+        .map_err(|e| e.to_string())?
+        .next()
+        .is_none())
 }
 
 pub(crate) fn real_directory(path: &Path, create: bool) -> Result<(), String> {
@@ -1137,9 +1211,14 @@ pub(crate) fn private_directory(path: &Path, create: bool) -> Result<(), String>
         match fs::symlink_metadata(path) {
             Ok(_) => return real_directory(path, false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                microsandbox_utils::private_file::create_private_directory(path)
-                    .map_err(|error| error.to_string())?;
-                return real_directory(path, false);
+                #[cfg(windows)]
+                return real_directory(path, true);
+                #[cfg(not(windows))]
+                {
+                    microsandbox_utils::private_file::create_private_directory(path)
+                        .map_err(|error| error.to_string())?;
+                    return real_directory(path, false);
+                }
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -1849,6 +1928,77 @@ mod tests {
             fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn new_sandbox_is_ready_directly_and_initialization_is_retryable() {
+        let temporary = tempfile::tempdir().unwrap();
+        let sandbox = temporary.path().join("sandbox");
+        let runtime = sandbox.join("runtime");
+
+        initialize_new(&runtime).unwrap();
+        let record: LayoutRecord =
+            serde_json::from_slice(&fs::read(sandbox.join(MARKER)).unwrap()).unwrap();
+        assert!(record.phase == Phase::Ready && record.binding.is_none() && record.root.is_none());
+        assert_eq!(
+            fs::read(runtime.join("root-disk.json")).unwrap(),
+            UPGRADE_GUARD
+        );
+        assert!(
+            fs::symlink_metadata(runtime.join("heartbeat.json"))
+                .unwrap()
+                .is_dir()
+        );
+        let guest = guest_root(&runtime).unwrap();
+        assert!(is_empty_guest_skeleton(&guest).unwrap());
+        initialize_new(&runtime).unwrap();
+
+        fs::remove_file(sandbox.join(MARKER)).unwrap();
+        fs::remove_dir_all(&guest).unwrap();
+        initialize_new(&runtime).unwrap();
+        require_ready(&runtime).unwrap();
+        assert!(is_empty_guest_skeleton(&guest).unwrap());
+
+        let legacy = temporary.path().join("legacy/runtime");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("root-disk.json"), b"{}").unwrap();
+        assert!(initialize_new(&legacy).is_err());
+        assert!(fs::symlink_metadata(host_root(&legacy).unwrap().join(MARKER)).is_err());
+    }
+
+    #[test]
+    fn new_guest_files_reuse_only_the_pristine_skeleton() {
+        let temporary = tempfile::tempdir().unwrap();
+        let runtime = temporary.path().join("sandbox/runtime");
+        initialize_new(&runtime).unwrap();
+        let guest = guest_root(&runtime).unwrap();
+        let stale = guest.join("scripts/stale");
+
+        assert_eq!(new_guest_files(&runtime).unwrap(), guest);
+        fs::write(&stale, b"").unwrap();
+        assert_eq!(new_guest_files(&runtime).unwrap(), guest);
+        assert!(!stale.exists());
+        assert!(is_empty_guest_skeleton(&guest).unwrap());
+
+        fs::write(guest.join("guest-note"), b"guest data").unwrap();
+        new_guest_files(&runtime).unwrap();
+        assert!(!guest.join("guest-note").exists());
+        assert!(is_empty_guest_skeleton(&guest).unwrap());
+
+        #[cfg(unix)]
+        {
+            let outside = temporary.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::remove_dir(guest.join("scripts")).unwrap();
+            std::os::unix::fs::symlink(&outside, guest.join("scripts")).unwrap();
+            assert!(!is_empty_guest_skeleton(&guest).unwrap());
+            new_guest_files(&runtime).unwrap();
+            assert!(is_empty_guest_skeleton(&guest).unwrap());
+            assert!(outside.is_dir());
+        }
+
+        fs::remove_file(host_root(&runtime).unwrap().join(MARKER)).unwrap();
+        assert!(new_guest_files(&runtime).is_err());
     }
 
     #[cfg(unix)]

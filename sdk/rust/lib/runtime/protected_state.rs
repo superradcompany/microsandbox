@@ -180,10 +180,17 @@ pub(crate) async fn prepare_storage(
         }
         // Only this live creation call can authorize fresh initialization. An existing
         // sandbox cannot bypass legacy admission by changing creation_state in its catalog.
-        microsandbox_db::protected_state::admit(&database, id, &config.spec.name, &stored_config)
-            .await
-            .map_err(|error| MicrosandboxError::Runtime(format!("storage admission: {error}")))?;
-        return layout::initialize_new(&runtime).map_err(MicrosandboxError::Runtime);
+        let name = &config.spec.name;
+        crate::timing::measure(name, "protected_state_admit", async {
+            microsandbox_db::protected_state::admit(&database, id, name, &stored_config)
+                .await
+                .map_err(|error| MicrosandboxError::Runtime(format!("storage admission: {error}")))
+        })
+        .await?;
+        return crate::timing::measure(name, "layout_init", async {
+            layout::initialize_new(&runtime).map_err(MicrosandboxError::Runtime)
+        })
+        .await;
     }
     if creating.is_some() {
         return Err(MicrosandboxError::InvalidConfig(

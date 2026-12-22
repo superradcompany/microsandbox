@@ -1081,6 +1081,12 @@ pub(crate) async fn supports_configuration_retention(path: &Path) -> bool {
     })
 }
 
+pub(crate) async fn supports_restore_gc_sweeper(path: &Path) -> bool {
+    capabilities(path).await.ok().is_some_and(|capabilities| {
+        capabilities.protocols.contains(&2) && capabilities.restore_gc_sweeper
+    })
+}
+
 /// Probe only the new combination. Ordinary starts/restores keep their cached,
 /// process-free discovery path, and old runtimes still accept their existing wire.
 pub(crate) async fn require_restore_backing(path: &Path) -> MicrosandboxResult<()> {
@@ -2300,6 +2306,13 @@ mod tests {
             r#"test "$1" = __launch-protocol || exit 97; printf '%s' '{"protocols":[2,1],"configuration_retention":true}'"#,
         );
         assert!(supports_configuration_retention(&path).await);
+        assert!(!supports_restore_gc_sweeper(&path).await);
+        let sweeper_path = script(
+            dir.path(),
+            "supports-restore-gc-sweeper",
+            r#"test "$1" = __launch-protocol || exit 97; printf '%s' '{"protocols":[2,1],"restore_gc_sweeper":true}'"#,
+        );
+        assert!(supports_restore_gc_sweeper(&sweeper_path).await);
         // Existing strict readers receive no additional property on the unsupported path.
         let value = serde_json::to_value(LaunchConfig::default()).unwrap();
         assert!(value.get("retention_source").is_none());
@@ -2375,6 +2388,7 @@ mod tests {
             "multi_tenant": true,
             "deferred_command_bindings": true,
             "restored_exec_limits": true,
+            "restore_gc_sweeper": true,
         }))
         .unwrap()
     }
@@ -2426,6 +2440,10 @@ mod tests {
         check(
             "supports_configuration_retention",
             supports_configuration_retention(&path).await,
+        );
+        check(
+            "supports_restore_gc_sweeper",
+            supports_restore_gc_sweeper(&path).await,
         );
 
         let mut config = SandboxConfig::default();
@@ -2525,6 +2543,10 @@ mod tests {
         check(
             "supports_configuration_retention",
             supports_configuration_retention(&own).await,
+        );
+        check(
+            "supports_restore_gc_sweeper",
+            supports_restore_gc_sweeper(&own).await,
         );
 
         let mut config = SandboxConfig::default();
