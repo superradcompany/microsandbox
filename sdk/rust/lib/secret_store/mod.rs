@@ -1,6 +1,10 @@
 //! Host-side secret storage, SDK-managed secret lifecycle, and source resolution.
 
 pub(crate) mod backend;
+#[cfg(not(target_arch = "wasm32"))]
+mod file;
+#[cfg(target_arch = "wasm32")]
+#[path = "file_wasm.rs"]
 mod file;
 mod host;
 pub(crate) mod keyring;

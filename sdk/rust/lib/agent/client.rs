@@ -72,7 +72,7 @@ impl AgentClient {
     }
 
     /// Connect to an arbitrary agent relay socket path.
-    #[cfg(feature = "local")]
+    #[cfg(any(feature = "local", feature = "cloud"))]
     pub async fn connect(sock_path: impl AsRef<Path>) -> AgentClientResult<Self> {
         microsandbox_agent_client::OptimizedAgentClient::connect(sock_path)
             .await
@@ -100,7 +100,7 @@ impl AgentClient {
 
     /// Connect to an arbitrary agent relay socket path with an explicit
     /// handshake timeout.
-    #[cfg(feature = "local")]
+    #[cfg(any(feature = "local", feature = "cloud"))]
     pub async fn connect_with_timeout(
         sock_path: impl AsRef<Path>,
         timeout: Duration,
@@ -112,7 +112,7 @@ impl AgentClient {
 
     /// Connect to an arbitrary agent relay socket path with an explicit
     /// handshake deadline.
-    #[cfg(feature = "local")]
+    #[cfg(any(feature = "local", feature = "cloud"))]
     pub async fn connect_with_deadline(
         sock_path: impl AsRef<Path>,
         deadline: Instant,
@@ -127,7 +127,7 @@ impl AgentClient {
     /// Shared-memory upgrades are disabled even when the peer advertises them.
     /// Exec signals retain the advertised control route. The deadline bounds
     /// the handshake.
-    #[cfg(feature = "local")]
+    #[cfg(any(feature = "local", feature = "cloud"))]
     pub async fn connect_in_band_with_deadline(
         sock_path: impl AsRef<Path>,
         deadline: Instant,

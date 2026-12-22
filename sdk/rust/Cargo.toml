@@ -67,6 +67,8 @@ cloud = [
     "dep:rustls-platform-verifier",
     "dep:tempfile",
     "dep:tokio-tungstenite",
+    "microsandbox-agent-client/named-pipe",
+    "microsandbox-agent-client/uds",
     "tokio/fs",
     "tokio/io-std",
     "tokio/net",

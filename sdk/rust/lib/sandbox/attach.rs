@@ -755,7 +755,6 @@ pub(crate) mod agent {
     }
 
     pub(crate) async fn attach_on_client(
-        _backend: &dyn Context,
         _client: Arc<AgentClient>,
         _config: &SandboxConfig,
         _cmd: String,

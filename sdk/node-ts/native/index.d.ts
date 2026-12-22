@@ -72,7 +72,7 @@ export declare class AttachOptionsBuilder {
   detachKeys(keys: string): this
   rlimit(resource: string, limit: number): this
   rlimitRange(resource: string, soft: number, hard: number): this
-  /** Snapshot the accumulated configuration. */
+  /** Snapshot the accumulated configuration after validating rlimits and env pairs. */
   build(): AttachOptions
 }
 export type JsAttachOptionsBuilder = AttachOptionsBuilder
@@ -184,7 +184,7 @@ export declare class ExecOptionsBuilder {
   tty(enabled: boolean): this
   rlimit(resource: string, limit: number): this
   rlimitRange(resource: string, soft: number, hard: number): this
-  /** Snapshot the accumulated configuration. */
+  /** Snapshot the accumulated configuration after validating rlimits and env pairs. */
   build(): ExecOptions
 }
 export type JsExecOptionsBuilder = ExecOptionsBuilder
@@ -2304,7 +2304,8 @@ export declare function imageLoad(inputPath: string, tag?: string | undefined | 
 /**
  * Remove cached image data that is not used by any sandbox or indexed snapshot.
  * `danglingOnly` removes only manifests with no image reference or pin, and
- * never removes an image reference.
+ * never removes an image reference. `cacheDir` targets an isolated OCI image
+ * cache directory instead of the default global cache.
  */
 export declare function imagePrune(danglingOnly?: boolean | undefined | null, cacheDir?: string | undefined | null): Promise<ImagePruneReportJs>
 
@@ -2886,12 +2887,6 @@ export interface SnapshotCaptureOptions {
   labels?: Record<string, string>
 }
 
-/**
- * Report that this native build applies mount changes in `modify`, so the TypeScript layer
- * can refuse them cleanly when paired with an older native addon.
- */
-export declare function supportsModifyMounts(): boolean
-
 /** Built snapshot configuration produced by `SnapshotBuilder.build()`. */
 export interface SnapshotConfig {
   guestFlush: string
@@ -3045,9 +3040,17 @@ export interface StreamOpenResult {
   handle: bigint
 }
 
-/** Whether this native library supports dangling-only image prune. */
+/** Whether this native library supports isolated `cacheDir` image prune. */
 export declare function supportsCacheDirImagePrune(): boolean
+
+/** Whether this native library supports dangling-only image prune. */
 export declare function supportsDanglingOnlyImagePrune(): boolean
+
+/**
+ * Report that this native build applies mount changes in `modify`, so the TypeScript layer
+ * can refuse them cleanly when paired with an older native addon.
+ */
+export declare function supportsModifyMounts(): boolean
 
 /** Whether this native library understands published-port modification. */
 export declare function supportsPortModification(): boolean

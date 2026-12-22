@@ -153,8 +153,26 @@ void main() {
   });
 
   test('RustCore and RustBridgeClient drive sdk/rust BridgeContext via dart:ffi', () {
-    final dylib = File('../../target/release-small/libmicrosandbox_uniffi.dylib');
-    if (!dylib.existsSync()) return;
+    final envPath = Platform.environment['MSB_FFI_LIB'];
+    final libName = Platform.isMacOS
+        ? 'libmicrosandbox_uniffi.dylib'
+        : Platform.isWindows
+            ? 'microsandbox_uniffi.dll'
+            : 'libmicrosandbox_uniffi.so';
+    final candidates = <String>[
+      if (envPath != null && envPath.isNotEmpty) envPath,
+      '../../target/release-small/$libName',
+      '../../target/debug/$libName',
+    ];
+    File? dylib;
+    for (final candidate in candidates) {
+      final f = File(candidate);
+      if (f.existsSync()) {
+        dylib = f;
+        break;
+      }
+    }
+    if (dylib == null) return;
 
     final rust = RustCore.load(libraryPath: dylib.path);
     expect(rust.sdkVersion(), isNotEmpty);

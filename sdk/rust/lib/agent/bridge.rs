@@ -90,7 +90,7 @@ impl AgentBridge {
     }
 
     /// Connect to an arbitrary agentd relay socket.
-    #[cfg(feature = "local")]
+    #[cfg(any(feature = "local", feature = "cloud"))]
     pub async fn connect_path(path: &str) -> AgentClientResult<Self> {
         let client = AgentClient::connect(path).await?;
         Ok(Self::from_client(client))
@@ -98,7 +98,7 @@ impl AgentBridge {
 
     /// Connect to an arbitrary agentd relay socket with an explicit handshake
     /// timeout.
-    #[cfg(feature = "local")]
+    #[cfg(any(feature = "local", feature = "cloud"))]
     pub async fn connect_path_with_timeout(
         path: &str,
         timeout: Duration,

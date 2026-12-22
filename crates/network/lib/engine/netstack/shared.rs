@@ -118,6 +118,7 @@ pub struct SharedState {
     http: OnceLock<HttpConfig>,
 
     /// Whether guest-facing TCP relay sockets enable Nagle batching.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) tcp_nagle: bool,
 }
 
