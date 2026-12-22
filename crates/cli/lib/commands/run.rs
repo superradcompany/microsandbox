@@ -8,7 +8,7 @@ use futures::{FutureExt, StreamExt};
 use microsandbox::logs::{LogSource, LogStreamOptions, LogStreamStart};
 use microsandbox::sandbox::{ExecOptionsBuilder, ExecOutput, RlimitResource, Sandbox};
 
-use super::common::{self, SandboxOpts, apply_sandbox_opts, apply_sandbox_opts_after_config};
+use super::common::{self, SandboxOpts, apply_sandbox_opts};
 use crate::{sandbox_config, ui};
 
 //--------------------------------------------------------------------------------------------------
@@ -218,7 +218,7 @@ async fn run_new(
         args.sandbox.log_level = Some(log_level.to_string());
     }
     let mut builder = if resolved.loaded() {
-        apply_sandbox_opts_after_config(builder, &args.sandbox)?
+        resolved.apply_cli_options(builder, &args.sandbox)?
     } else {
         apply_sandbox_opts(builder, &args.sandbox)?
     };

@@ -839,3 +839,61 @@ fn check_help_lists_sandboxfile() {
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("sandboxfile"));
 }
+
+#[test]
+fn nested_config_validation_matches_create() {
+    for (contents, valid) in [
+        (
+            "image: alpine\nresources: {cpus: 2, max_cpus: 4, memory: 1G, max_memory: 2G}\nruntime: {cmd: [true]}\n",
+            false,
+        ),
+        (
+            "image: alpine\nresources: {cpus: 2, max_cpus: 4, memory: 1G, max_memory: 2G}\nruntime: {cmd: ['true']}\n",
+            true,
+        ),
+        (
+            "image: alpine\ncpus: 2\nmax_cpus: 4\nmemory: 1G\nmax_memory: 2G\n",
+            true,
+        ),
+        ("image: alpine\nresources: {cpus: 2, max_cpus: 1}\n", false),
+        (
+            "image: alpine\nresources: {memory: 2G, max_memory: 1G}\n",
+            false,
+        ),
+        ("image: alpine\ncpus: 2\nresources: {cpus: 2}\n", false),
+        ("image: alpine\nruntime: {max_cpus: 2}\n", false),
+    ] {
+        parity(parity_directory().path(), contents, valid);
+    }
+}
+
+#[test]
+fn snapshot_check_defers_comparison_with_inherited_starting_resources() {
+    for (resources, expected_error) in [
+        ("max_cpus: 2, max_memory: 384M", None),
+        ("max_cpus: 0", Some("max_cpus must be greater than 0")),
+        ("max_memory: 0M", Some("max_memory must be greater than 0")),
+        (
+            "cpus: 2, max_cpus: 1",
+            Some("max_cpus 1 must be greater than or equal to cpus 2"),
+        ),
+        (
+            "memory: 512M, max_memory: 384M",
+            Some("max_memory 384 MiB must be greater than or equal to memory 512 MiB"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = format!("image: {{ snapshot: saved }}\nresources: {{ {resources} }}\n");
+        let output = check(dir.path(), &contents);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if let Some(error) = expected_error {
+            assert_eq!(output.status.code(), Some(1), "{contents}: {stderr}");
+            assert!(stderr.contains(error), "{contents}: {stderr}");
+        } else {
+            assert!(output.status.success(), "{contents}: {stderr}");
+            assert!(stderr.is_empty(), "{contents}: {stderr}");
+        }
+        assert!(!dir.path().join("runtime").exists());
+    }
+}

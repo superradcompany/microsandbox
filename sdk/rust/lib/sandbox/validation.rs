@@ -21,7 +21,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 #[cfg(feature = "local")]
 use super::{
     SandboxConfig, SandboxConfigPatch,
-    builder::SandboxBuilder,
+    builder::{SandboxBuilder, StartingResources},
     types::{RootfsSource, VolumeMount},
 };
 #[cfg(feature = "local")]
@@ -54,6 +54,8 @@ impl SandboxConfig {
         let defaults = SandboxConfigPatch::from_defaults(&GlobalConfigPatch::from_present_fields(
             GlobalConfig::default(),
         ));
+        let explicit_cpus = options.spec.resources.cpus;
+        let explicit_memory_mib = options.spec.resources.memory_mib;
         let mut config = Self::default();
         config.apply_layers(None, options, Some(defaults))?;
         match &snapshot {
@@ -71,7 +73,20 @@ impl SandboxConfig {
         {
             parse_image_reference(&oci.reference)?;
         }
-        SandboxBuilder::validate_contents(&mut config)?;
+        // An omitted allocation can come from the snapshot. A built-in default is
+        // only a suitable comparison when there is no snapshot source.
+        let starting = if config.snapshot_reference.is_some() {
+            StartingResources {
+                cpus: explicit_cpus,
+                memory_mib: explicit_memory_mib,
+            }
+        } else {
+            StartingResources {
+                cpus: Some(config.spec.resources.cpus),
+                memory_mib: Some(config.spec.resources.memory_mib),
+            }
+        };
+        SandboxBuilder::validate_contents(&mut config, starting)?;
 
         #[cfg(feature = "net")]
         validate_offline_secret_store_refs(&config)?;
