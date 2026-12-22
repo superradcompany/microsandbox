@@ -810,3 +810,34 @@ fn nested_config_validation_matches_create() {
         parity(parity_directory().path(), contents, valid);
     }
 }
+
+#[test]
+fn snapshot_check_defers_comparison_with_inherited_starting_resources() {
+    for (resources, expected_error) in [
+        ("max_cpus: 2, max_memory: 384M", None),
+        ("max_cpus: 0", Some("max_cpus must be greater than 0")),
+        ("max_memory: 0M", Some("max_memory must be greater than 0")),
+        (
+            "cpus: 2, max_cpus: 1",
+            Some("max_cpus 1 must be greater than or equal to cpus 2"),
+        ),
+        (
+            "memory: 512M, max_memory: 384M",
+            Some("max_memory 384 MiB must be greater than or equal to memory 512 MiB"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = format!("image: {{ snapshot: saved }}\nresources: {{ {resources} }}\n");
+        let output = check(dir.path(), &contents);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        if let Some(error) = expected_error {
+            assert_eq!(output.status.code(), Some(1), "{contents}: {stderr}");
+            assert!(stderr.contains(error), "{contents}: {stderr}");
+        } else {
+            assert!(output.status.success(), "{contents}: {stderr}");
+            assert!(stderr.is_empty(), "{contents}: {stderr}");
+        }
+        assert!(!dir.path().join("runtime").exists());
+    }
+}
