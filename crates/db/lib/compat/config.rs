@@ -125,16 +125,16 @@ pub fn requires_downgrade(version: &Version) -> bool {
     )
 }
 
+/// Whether compatibility preparation for this destination can rewrite saved records.
+pub fn requires_rewrite(version: &Version) -> bool {
+    matches!((version.major, version.minor), (0, 6))
+}
+
 fn predates_store_secret_sources(version: &Version) -> bool {
     matches!(
         (version.major, version.minor, version.patch),
         (0, 6, _) | (0, 7, _) | (0, 8, 0..=4)
     )
-}
-
-/// Whether compatibility preparation for this destination can rewrite saved records.
-pub fn requires_rewrite(version: &Version) -> bool {
-    matches!((version.major, version.minor), (0, 6))
 }
 
 fn reject_isolated_image_cache_dir(raw: &str) -> Result<(), &'static str> {
