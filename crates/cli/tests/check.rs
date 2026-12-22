@@ -127,7 +127,6 @@ fn vsock_routes_validate_without_opening_host_sockets() {
 
     for routes in [
         "':5000'".to_owned(),
-        "'relative.sock:5000'".to_owned(),
         format!("'{socket}:5000/udp'"),
         format!("'{socket}:0'"),
         format!("'{socket}:4294967295'"),
@@ -141,14 +140,22 @@ fn vsock_routes_validate_without_opening_host_sockets() {
     }
 
     #[cfg(unix)]
-    parity(
-        parity_directory().path(),
-        &format!("image: alpine\nvsock: ['{socket}:123/dgram']\n"),
-        false,
-    );
+    {
+        parity(
+            parity_directory().path(),
+            &format!("image: alpine\nvsock: ['{socket}:123/dgram']\n"),
+            false,
+        );
+        parity(
+            parity_directory().path(),
+            "image: alpine\nvsock: ['./relative.sock:5000']\n",
+            true,
+        );
+    }
 
     #[cfg(windows)]
     for route in [
+        "relative.sock:5000".to_owned(),
         format!("{socket}:5000/dgram"),
         r"C:\api:5000".to_owned(),
         r"\\server\pipe\api:5000".to_owned(),

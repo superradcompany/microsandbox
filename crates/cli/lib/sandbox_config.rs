@@ -144,7 +144,15 @@ struct SandboxConfigInput {
     #[config_patch(merge)]
     scripts: Option<BTreeMap<String, String>>,
     ports: Option<Vec<String>>,
-    vsock: Option<Vec<String>>,
+    vsock: Option<VsockInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+struct VsockInput {
+    routes: Vec<String>,
+    #[serde(skip)]
+    base: PathBuf,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1282,6 +1290,9 @@ fn absolutize_input(input: &mut SandboxConfigInput, base: PathBuf) {
     if let Some(patches) = &mut input.patches {
         absolutize_patch_inputs(patches, &base);
     }
+    if let Some(vsock) = &mut input.vsock {
+        vsock.base = base;
+    }
 }
 
 fn absolutize_filesystem_input(input: &mut FilesystemConfigInput, base: PathBuf) {
@@ -1497,10 +1508,11 @@ fn materialize_config_patch(
     }
     config_patch = config_patch.runtime(runtime);
 
-    if let Some(routes) = &input.vsock {
-        let routes = routes
+    if let Some(vsock) = &input.vsock {
+        let routes = vsock
+            .routes
             .iter()
-            .map(|route| parse_vsock_route(route, "vsock"))
+            .map(|route| parse_vsock_route(route, "vsock", Some(&vsock.base)))
             .collect::<anyhow::Result<Vec<_>>>()?;
         config_patch = config_patch.vsock(VsockSpecPatch::new().routes(routes));
     }
@@ -4077,15 +4089,17 @@ scripts: { start: "python app.py" }
     #[tokio::test]
     async fn vsock_file_and_cli_lists_replace_earlier_routes() {
         let dir = tempfile::tempdir().unwrap();
+        let override_dir = dir.path().join("override");
+        fs::create_dir(&override_dir).unwrap();
         let base = write_config(
             dir.path(),
             "base.yaml",
             "image: alpine\nvsock: ['/run/base.sock:5000', '/run/removed.sock:5001']\n",
         );
         let later = write_config(
-            dir.path(),
+            &override_dir,
             "later.yaml",
-            "vsock: ['/run/link/../later.sock:5000', '/run/events.sock:5000/dgram']\n",
+            "vsock: ['./link/../later.sock:5000', '/run/events.sock:5000/dgram']\n",
         );
         let empty = write_config(dir.path(), "empty.yaml", "vsock: []\n");
         let sources = SandboxConfigSources::default()
@@ -4101,7 +4115,10 @@ scripts: { start: "python app.py" }
             .unwrap();
         let routes = &layered.spec.vsock.routes;
         assert_eq!(routes.len(), 2);
-        assert_eq!(routes[0].host_socket, Path::new("/run/link/../later.sock"));
+        let expected = fs::canonicalize(&override_dir)
+            .unwrap()
+            .join("./link/../later.sock");
+        assert_eq!(routes[0].host_socket.as_os_str(), expected.as_os_str());
         assert_eq!(routes[0].port, 5000);
         assert_eq!(
             routes[0].socket_type,

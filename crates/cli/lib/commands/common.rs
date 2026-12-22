@@ -1679,7 +1679,7 @@ fn apply_sandbox_opts_inner(
 
     // --- Host communication ---
     for route in &opts.vsock {
-        builder = builder.vsock_route(parse_vsock_route(route, "--vsock")?);
+        builder = builder.vsock_route(parse_vsock_route(route, "--vsock", None)?);
     }
 
     // --- Networking ---
@@ -1698,7 +1698,11 @@ pub(crate) fn guest_clock_parser() -> impl TypedValueParser<Value = GuestClockPo
 
 /// Parse `HOST_PATH:PORT[/stream|/dgram]` without treating colons in the
 /// host path as separators. Stream is intentionally the compact default.
-pub(crate) fn parse_vsock_route(spec: &str, source: &str) -> anyhow::Result<VsockRouteSpec> {
+pub(crate) fn parse_vsock_route(
+    spec: &str,
+    source: &str,
+    base: Option<&Path>,
+) -> anyhow::Result<VsockRouteSpec> {
     let (host_socket, endpoint) = spec.rsplit_once(':').ok_or_else(|| {
         anyhow::anyhow!("{source} must use HOST_PATH:PORT[/stream|/dgram], got {spec:?}")
     })?;
@@ -1717,16 +1721,23 @@ pub(crate) fn parse_vsock_route(spec: &str, source: &str) -> anyhow::Result<Vsoc
     let port = port.parse::<u32>().map_err(|_| {
         anyhow::anyhow!("{source} port must be an unsigned 32-bit integer, got {port:?}")
     })?;
-    let host_socket = PathBuf::from(host_socket);
-    if !host_socket.is_absolute() {
+    let mut path = PathBuf::from(host_socket);
+    if cfg!(unix)
+        && let Some(base) = base
+        && path.is_relative()
+        && !crate::snapshot_source::windows_root(host_socket)
+    {
+        path = base.join(path);
+    }
+    if !path.is_absolute() {
         anyhow::bail!(
             "{source} host path must be absolute, got {}",
-            host_socket.display()
+            path.display()
         );
     }
 
     Ok(VsockRouteSpec {
-        host_socket,
+        host_socket: path,
         port,
         socket_type,
     })
@@ -4097,7 +4108,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn parse_vsock_route_defaults_to_stream() {
-        let route = parse_vsock_route("/run/host-api.sock:5000", "--vsock").unwrap();
+        let route = parse_vsock_route("/run/host-api.sock:5000", "--vsock", None).unwrap();
         assert_eq!(route.host_socket, PathBuf::from("/run/host-api.sock"));
         assert_eq!(route.port, 5000);
         assert_eq!(route.socket_type, VsockSocketType::Stream);
@@ -4106,8 +4117,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn parse_vsock_route_accepts_explicit_socket_types() {
-        let stream = parse_vsock_route("/run/host-api.sock:5000/stream", "--vsock").unwrap();
-        let dgram = parse_vsock_route("/run/events.sock:5001/dgram", "--vsock").unwrap();
+        let stream = parse_vsock_route("/run/host-api.sock:5000/stream", "--vsock", None).unwrap();
+        let dgram = parse_vsock_route("/run/events.sock:5001/dgram", "--vsock", None).unwrap();
 
         assert_eq!(stream.socket_type, VsockSocketType::Stream);
         assert_eq!(dgram.socket_type, VsockSocketType::Dgram);
@@ -4117,13 +4128,13 @@ mod tests {
     #[test]
     fn parse_vsock_route_rejects_relative_paths_and_unknown_types() {
         assert!(
-            parse_vsock_route("run/host-api.sock:5000", "--vsock")
+            parse_vsock_route("run/host-api.sock:5000", "--vsock", None)
                 .unwrap_err()
                 .to_string()
                 .contains("absolute")
         );
         assert!(
-            parse_vsock_route("/run/host-api.sock:5000/seqpacket", "--vsock")
+            parse_vsock_route("/run/host-api.sock:5000/seqpacket", "--vsock", None)
                 .unwrap_err()
                 .to_string()
                 .contains("stream or dgram")
@@ -4133,7 +4144,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn parse_vsock_route_accepts_named_pipe_with_default_stream() {
-        let route = parse_vsock_route(r"\\.\pipe\host-api:5000", "--vsock").unwrap();
+        let route = parse_vsock_route(r"\\.\pipe\host-api:5000", "--vsock", None).unwrap();
         assert_eq!(route.host_socket, PathBuf::from(r"\\.\pipe\host-api"));
         assert_eq!(route.port, 5000);
         assert_eq!(route.socket_type, VsockSocketType::Stream);

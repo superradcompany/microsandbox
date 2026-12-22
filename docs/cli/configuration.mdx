@@ -347,7 +347,7 @@ vsock:
 ```
 </CodeGroup>
 
-Each entry uses `HOST_PATH:PORT[/stream|/dgram]`. Use an absolute Unix socket path or a local Windows named pipe such as `'\\.\pipe\host-api:5000'`. Stream is the default, and datagrams are only available on Unix hosts. The guest connects to host CID `2` on the specified port.
+Each entry uses `HOST_PATH:PORT[/stream|/dgram]`. On Unix, relative socket paths are resolved against the directory of the file that declares the route. On Windows, use a local named pipe such as `'\\.\pipe\host-api:5000'`. Stream is the default, and datagrams are only available on Unix hosts. The guest connects to host CID `2` on the specified port.
 
 A later file's `vsock` list replaces the earlier list. Use `vsock: []` to clear it. When you pass one or more `--vsock` flags, they replace the file's list for that launch.
 
