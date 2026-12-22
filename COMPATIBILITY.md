@@ -382,6 +382,8 @@ Snapshot descriptors carry a stable random `snap_...` ID; their canonical bytes 
 
 Archive compatibility includes compression detection, `archive.json`, canonical inventory order, transport digests, accepted path grammar, legacy paths, cache-closure entries, and rejection of duplicate, missing, or escaping paths.
 
+Encrypted snapshot archives and their embedded TLS credential receipts use the classic age v1 X25519 recipient format. The age 0.13 dependency keeps classic encryption enabled so readers using age 0.11 can open new archives. The SDK accepts both uppercase and lowercase Bech32 forms of classic recipients and identities, and rejects mixed-case strings. The Rust SDK import test includes an encrypted disk snapshot exported by released `msb` v0.8.5 with age 0.11.5.
+
 Installed snapshots now live under `snapshots/<group>/<snapshot_id>/`. `group.json` selects a head; `group-member.json` stores a local friendly name without changing descriptor identity. Bare selectors mean a group head, and `group:member` selects an exact member. Existing flat artifacts remain readable by explicit path; this change does not silently move their directories. The index keys local artifact paths rather than globally unique portable IDs/digests, so importing the same snapshot into two groups preserves both copies. Downgrade refuses grouped state before rewriting artifacts or rolling back the index.
 
 Capture records the actual source snapshot lineage in the existing descriptor `parent` field. Per-sandbox cursor publication serializes captures without holding a VM pause; group head publication is locked separately. Automatic head advancement requires known ancestry, not capture timestamps, export dependency bases, or import order. An explicit head selection may rewind or choose a sibling. Missing ancestry may prevent advancement but is not a missing payload dependency. Archives optionally carry friendly names in `msb-snapshot-member-names`; their snapshot IDs, payload paths and descriptor schema are unchanged.
@@ -468,6 +470,8 @@ Released SDKs and CLIs through v0.8.1 ignore both additions. Before rewriting lo
 
 `ImageConfig::parse` sorts the unordered OCI map-derived fields `exposed_ports` and `volumes` so newly written cached manifest entries are deterministic, and `image_metadata_json_equivalent` normalizes those two string arrays before comparison. New readers accept either sorted entries or pre-existing unsorted entries already on disk without clearing the cache; older readers keep order-sensitive array comparison on those two fields. Stored fields, ordered arrays (`env`, `cmd`, `entrypoint`, `layers`), and image digests are unchanged.
 
+Cancellable archive loads use a distinct name for each layer's spool and partial EROFS file. Later loads reclaim these work files only while holding the existing per-layer materializer lock. Older releases used different scratch names and could release the lock before a blocking writer completed, so recovery leaves those names alone. Published cache paths, layer identities, and archive formats stay the same.
+
 Sources: [`crates/image/MATERIALIZATION.md`](crates/image/MATERIALIZATION.md), [`crates/image/lib/config.rs`](crates/image/lib/config.rs), [`crates/image/lib/cache/store.rs`](crates/image/lib/cache/store.rs), and [`crates/image/lib/flat.rs`](crates/image/lib/flat.rs).
 
 ## 11. Host Filesystem Metadata
@@ -489,6 +493,8 @@ The runtime, embedded agentd, exact `msb_krun` version, libkrun ABI, firmware, a
 Sources: [`Cargo.toml`](Cargo.toml), [`crates/filesystem/build.rs`](crates/filesystem/build.rs), [`crates/filesystem/lib/agentd.rs`](crates/filesystem/lib/agentd.rs), [`crates/utils/lib/lib.rs`](crates/utils/lib/lib.rs), and [`vendor/libkrunfw/patches`](vendor/libkrunfw/patches).
 
 Do not independently substitute or upgrade one component because its upstream ABI appears compatible. Verify the release bundle as a unit on every supported OS and architecture, including the embedded matching agentd, firmware/kernel, library soname, device behavior, and package-version checks.
+
+The `msb_krun` and `msb_krun_utils` 0.1.48 crates publish the guest-memory observation and block capacity APIs already used by the runtime through its Git overrides. The runtime resolves both crates from crates.io and uses them with the existing firmware, guest protocol, and checkpoint encoding. Reattaching an admitted block backend makes its capacity observable while preserving the saved device state.
 
 The bundled Linux 6.12.118 kernel requires the virtio-fs completion-length fix in `msb_krun` 0.1.46. Ship the runtime and firmware together: older hosts report zero used-ring lengths and fail the kernel's response validation before guest initialization. The updated host also supports the previous 6.12.117 kernel. Full memory snapshots retain their captured kernel; installing new firmware does not add multigrain timestamps to those snapshots or already-running guests. A fresh guest boot uses the updated kernel. The backport improves observed nanosecond mtime/ctime updates on guest tmpfs, ext4, XFS and Btrfs without changing the timer frequency; it does not guarantee unique millisecond-rounded timestamps or change host-shared virtio-fs timestamp behavior.
 

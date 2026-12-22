@@ -52,7 +52,7 @@ members = [
 [workspace.package]
 authors = ["Super Rad Company <development@superrad.company>"]
 repository = "https://github.com/superradcompany/microsandbox"
-version = "0.8.5"
+version = "0.8.7"
 license = "Apache-2.0"
 edition = "2024"
 
@@ -100,25 +100,25 @@ strip = false
 # Exact (`=`) pins: these crates share private, unstable APIs across patch
 # releases, so every published version must resolve its siblings to the same
 # version. Caret would let an older release pull newer siblings and break.
-microsandbox = { version = "=0.8.5", path = "sdk/rust", default-features = false }
-microsandbox-agent-client = { version = "=0.8.5", path = "packages/agent-client/rust" }
-microsandbox-control-client = { version = "=0.8.5", path = "packages/control-client/rust" }
-microsandbox-protocol-client = { version = "=0.8.5", path = "packages/protocol-client/rust" }
-microsandbox-db = { version = "=0.8.5", path = "crates/db" }
-microsandbox-filesystem = { version = "=0.8.5", path = "crates/filesystem", default-features = false }
-microsandbox-image = { version = "=0.8.5", path = "crates/image" }
-microsandbox-metrics = { version = "=0.8.5", path = "crates/metrics" }
-microsandbox-types-macros = { version = "=0.8.5", path = "packages/microsandbox-types/macros" }
-microsandbox-types = { version = "=0.8.5", path = "packages/microsandbox-types/rust" }
-microsandbox-migration = { version = "=0.8.5", path = "crates/migration" }
-microsandbox-network = { version = "=0.8.5", path = "crates/network", default-features = false }
-microsandbox-protocol = { version = "=0.8.5", path = "crates/protocol" }
-microsandbox-runtime = { version = "=0.8.5", path = "crates/runtime", default-features = false }
-microsandbox-utils = { version = "=0.8.5", path = "crates/utils" }
-microsandbox-vsock = { version = "=0.8.5", path = "crates/vsock" }
+microsandbox = { version = "=0.8.7", path = "sdk/rust", default-features = false }
+microsandbox-agent-client = { version = "=0.8.7", path = "packages/agent-client/rust" }
+microsandbox-control-client = { version = "=0.8.7", path = "packages/control-client/rust" }
+microsandbox-protocol-client = { version = "=0.8.7", path = "packages/protocol-client/rust" }
+microsandbox-db = { version = "=0.8.7", path = "crates/db" }
+microsandbox-filesystem = { version = "=0.8.7", path = "crates/filesystem", default-features = false }
+microsandbox-image = { version = "=0.8.7", path = "crates/image" }
+microsandbox-metrics = { version = "=0.8.7", path = "crates/metrics" }
+microsandbox-types-macros = { version = "=0.8.7", path = "packages/microsandbox-types/macros" }
+microsandbox-types = { version = "=0.8.7", path = "packages/microsandbox-types/rust" }
+microsandbox-migration = { version = "=0.8.7", path = "crates/migration" }
+microsandbox-network = { version = "=0.8.7", path = "crates/network", default-features = false }
+microsandbox-protocol = { version = "=0.8.7", path = "crates/protocol" }
+microsandbox-runtime = { version = "=0.8.7", path = "crates/runtime", default-features = false }
+microsandbox-utils = { version = "=0.8.7", path = "crates/utils" }
+microsandbox-vsock = { version = "=0.8.7", path = "crates/vsock" }
 # Keep runtime APIs and shared metrics types on the same published release.
-msb_krun = "=0.1.47"
-msb_krun_utils = "=0.1.47"
+msb_krun = "=0.1.48"
+msb_krun_utils = "=0.1.48"
 test-macros = { path = "crates/testing/macros" }
 test-utils = { path = "crates/testing/utils" }
 
@@ -126,7 +126,7 @@ test-utils = { path = "crates/testing/utils" }
 anyhow = "1.0"
 astral-tokio-tar = "0.6"
 base64 = "0.23"
-age = { version = "0.11", default-features = false, features = ["async"] }
+age = { version = "0.13", default-features = false, features = ["async", "legacy"] }
 async-compression = "0.4"
 blake3 = "1.8"
 bytes = "1.9"
@@ -242,13 +242,7 @@ rpassword = "7"
 russh = "0.65.4"
 russh-sftp = "2.3.0"
 
-# Temporary native APIs from libkrun PR #173 on top of the 0.1.47 release.
-# Replace these patches with a published version that includes those APIs
-# before publishing dependent crates. Workspace patches do not propagate.
 [patch.crates-io]
-msb_krun = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
-msb_krun_utils = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
-
 # Temporary 0.18.0 backport for retrying token-service failures on denied pulls.
 # Remove after switching to a published release with compatible pull behavior.
 oci-client = { git = "https://github.com/superradcompany/rust-oci-client", rev = "da5739bc3520efcca8b7f0a1d9cc0bdb87a0a93f" }

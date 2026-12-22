@@ -13,9 +13,8 @@ use crate::ui;
 #[cfg(not(windows))]
 use super::common::shell_quote;
 use super::common::{
-    SandboxConfigSources, SandboxOpts, apply_sandbox_opts_after_config, validate_mount_dir_spec,
-    validate_mount_disk_spec, validate_mount_file_spec, validate_mount_named_spec,
-    validate_volume_spec,
+    SandboxConfigSources, SandboxOpts, validate_mount_dir_spec, validate_mount_disk_spec,
+    validate_mount_file_spec, validate_mount_named_spec, validate_volume_spec,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -170,7 +169,7 @@ pub async fn run(args: InstallArgs) -> anyhow::Result<()> {
             .builder("msb-install-check"),
     )?;
     let builder = image.apply(builder)?;
-    let builder = apply_sandbox_opts_after_config(builder, &cli_opts)?;
+    let builder = resolved.apply_cli_options(builder, &cli_opts)?;
     builder.build().await?;
 
     // Resolve and quote all config paths before a forced install can replace an existing alias.

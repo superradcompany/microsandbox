@@ -1818,13 +1818,14 @@ impl russh::server::Handler for SshSession {
         _pix_height: u32,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if let Some(ChannelState::Exec { control, .. }) = self.channels.get(&channel) {
-            control
-                .resize(
+        if let Some(ChannelState::Exec { control, .. }) = self.channels.get(&channel)
+            && control
+                .try_resize(
                     row_height.min(u16::MAX as u32) as u16,
                     col_width.min(u16::MAX as u32) as u16,
                 )
-                .await?;
+                .await?
+        {
             session.channel_success(channel)?;
         } else {
             session.channel_failure(channel)?;
@@ -1841,7 +1842,7 @@ impl russh::server::Handler for SshSession {
         if let Some(ChannelState::Exec { control, .. }) = self.channels.get(&channel)
             && let Some(signal) = signal_to_libc(signal)
         {
-            control.signal(signal).await?;
+            let _ = control.try_signal(signal).await?;
         }
         Ok(())
     }

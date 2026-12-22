@@ -57,6 +57,23 @@ impl CacheLockGuard {
         })
     }
 
+    /// Acquire an exclusive cache lock only when no other writer holds it.
+    pub(crate) fn try_acquire(path: &Path) -> ImageResult<Option<Self>> {
+        let key = Self::canonical_lock_path(path)?;
+        let file = Self::open_lock_file(&key)?;
+        if !microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
+            return Ok(None);
+        }
+
+        let gate = ASYNC_LOCK_GATES
+            .get_or_init(AsyncGateRegistry::new)
+            .gate(&key);
+        Ok(Some(Self {
+            file: Some(file),
+            gate,
+        }))
+    }
+
     /// Acquire an exclusive cache lock without parking an async blocking worker.
     pub(crate) async fn acquire_async(path: &Path) -> ImageResult<Self> {
         let path = path.to_path_buf();

@@ -14,9 +14,11 @@ Common image, resource, lifecycle, environment, policy, secret, script, and patc
 <CodeGroup>
 ```yaml Sandboxfile
 image: "python:3.12"
-cpus: 2
-memory: "1G"
-cmd: ["python", "--version"]
+resources:
+  cpus: 2
+  memory: "1G"
+runtime:
+  cmd: ["python", "--version"]
 ```
 </CodeGroup>
 
@@ -38,7 +40,8 @@ Start with `--file Sandboxfile` and add overrides in command-line order using `-
 
 <CodeGroup>
 ```yaml local.yaml
-memory: "2G"
+resources:
+  memory: "2G"
 ```
 </CodeGroup>
 
@@ -49,6 +52,8 @@ msb run --file Sandboxfile --conf local.yaml
 </CodeGroup>
 
 The example keeps the image, CPUs, and command from `Sandboxfile` and uses 2 GiB of memory from `local.yaml`. An explicit flag such as `--memory 3G` overrides the value from both files. You can interleave [scoped config files](#scoped-config-files) in the same stack. See [configuration precedence](/operations/configuration#precedence) for global and managed settings.
+
+Sandboxfiles accept `resources`, `runtime`, and `filesystem` sections. The equivalent flat keys still work, and either spelling can override the other in a later file. Within a single file, choose one spelling per field. When sharing a file with older CLIs, use the flat keys those versions support.
 
 Relative host paths are resolved against the file that contains them. Paths inside a file listed by `patch_files` are resolved against that patch file. See [merge precedence](/operations/configuration#merge-precedence) for rules by value type.
 
@@ -86,7 +91,7 @@ Scoped files contain one group of settings without its wrapper key. Unrelated fi
 | --- | --- |
 | `--file PATH`, `--conf PATH` | Any sandbox configuration field |
 | `--net-conf PATH` | `policy`, `allow`, `deny`, `ports`, `dns`, `tls`, `strict`, `proxy`, `trust_host_cas`, `max_tcp_connections`, `max_udp_connections`, `max_inbound_tcp_connections`, `tcp_accept_queue_size` |
-| `--resource-conf PATH` | `cpus`, `memory`, `max_duration`, `idle_timeout`, `rlimits` |
+| `--resource-conf PATH` | `cpus`, `max_cpus`, `memory`, `max_memory`, `max_duration`, `idle_timeout`, `rlimits` |
 | `--runtime-conf PATH` | `workdir`, `shell`, `user`, `hostname`, `security`, `entrypoint`, `cmd`, `env`, `labels`, `init` |
 | `--fs-conf PATH` | `mounts`, `patch_files`, `patches` |
 | `--secret-conf PATH` | A map of secret names to secret definitions |
@@ -147,43 +152,56 @@ Exactly one source is allowed. Project layer references are not valid in single-
 
 <CodeGroup>
 ```yaml YAML
-cpus: 2
-memory: "1G"
-max_duration: "12h"
-idle_timeout: "10m"
-rlimits:
-  - { resource: nofile, soft: 8192, hard: 16384 }
-  - { resource: nproc, soft: 512 }
+resources:
+  cpus: 2
+  max_cpus: 8
+  memory: "1G"
+  max_memory: "4G"
+  max_duration: "12h"
+  idle_timeout: "10m"
+  rlimits:
+    - { resource: nofile, soft: 8192, hard: 16384 }
+    - { resource: nproc, soft: 512 }
 ```
 </CodeGroup>
 
 When `hard` is omitted it equals `soft`.
 
+For local sandboxes, set `max_cpus` and `max_memory` at creation to leave room for [live resizing](/cli/sandbox-commands#msb-modify). When the merged file settings provide a starting size and omit its ceiling, the starting size also sets the ceiling. An explicit ceiling must be at least the starting size after applying the files and flags. Use `--max-cpus` or `--max-memory` to override a file's ceiling.
+
 ### Runtime
 
 <CodeGroup>
 ```yaml YAML
-workdir: "/app"
-shell: "/bin/bash"
-user: "app"
-hostname: "api"
-events:
-  record: [network]
-security: restricted       # default | restricted
-entrypoint: ["/usr/bin/tini", "--"]
-cmd: ["python", "app.py"]
-env:
-  MODE: "production"
-labels:
-  team: "platform"
-init:
-  cmd: auto                # auto or an absolute guest path
-  args: []
-  env: {}
+runtime:
+  workdir: "/app"
+  shell: "/bin/bash"
+  user: "app"
+  hostname: "api"
+  security: restricted       # default | restricted
+  entrypoint: ["/usr/bin/tini", "--"]
+  cmd: ["python", "app.py"]
+  env:
+    MODE: "production"
+  labels:
+    team: "platform"
+  init:
+    cmd: auto                # auto or an absolute guest path
+    args: []
+    env: {}
 ```
 </CodeGroup>
 
 `cmd` is the default workload for `msb run`. `msb create` stores it without launching it.
+
+### Events
+
+<CodeGroup>
+```yaml YAML
+events:
+  record: [network]
+```
+</CodeGroup>
 
 Set `events.record` to `[network]` to record network policy denials. Use filter
 objects to select a kind, outcomes, or directions. Omit `record` to inherit the
@@ -196,10 +214,11 @@ A string mount is a config-relative bind mount using the same `SOURCE:TARGET[:OP
 
 <CodeGroup>
 ```yaml YAML
-mounts:
-  - "./src:/app"
-  - "./certs:/etc/app/certs:ro,noexec"
-  - "./workspace:/workspace:uid=1000,gid=1000"
+filesystem:
+  mounts:
+    - "./src:/app"
+    - "./certs:/etc/app/certs:ro,noexec"
+    - "./workspace:/workspace:uid=1000,gid=1000"
 ```
 </CodeGroup>
 
@@ -340,6 +359,25 @@ network:
 </CodeGroup>
 
 Ranges pair ports in ascending order and expand into individual mappings before launch. Endpoints must be from 1 to 65535; reversed, malformed, out-of-bounds, and unequal-length ranges are rejected. The first entry opens 1,025 host sockets, so provision host socket/file-descriptor capacity accordingly. See [Published ports](/cli/sandbox-commands#published-ports) for bind addresses and resource considerations.
+
+### VSock routes
+
+Use the top-level `vsock` list to let a local sandbox connect to host sockets over vsock.
+
+<CodeGroup>
+```yaml Sandboxfile
+image: alpine
+vsock:
+  - "/run/host-api.sock:5000"
+  - "/run/events.sock:5001/dgram"
+```
+</CodeGroup>
+
+Each entry uses `HOST_PATH:PORT[/stream|/dgram]`. On Unix, relative socket paths are resolved against the directory of the file that declares the route. On Windows, use a local named pipe such as `'\\.\pipe\host-api:5000'`. Stream is the default, and datagrams are only available on Unix hosts. The guest connects to host CID `2` on the specified port.
+
+A later file's `vsock` list replaces the earlier list. Use `vsock: []` to clear it. When you pass one or more `--vsock` flags, they replace the file's list for that launch.
+
+See [Host sockets](/networking/host-sockets) for backend limitations and guest connection details.
 
 ### Secrets
 

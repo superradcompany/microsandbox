@@ -945,7 +945,8 @@ impl LocalContext {
                                 None
                             } else {
                                 let flat_ref = cache
-                                    .read_flat_ref(&pull_result.manifest_digest)?
+                                    .read_flat_ref_async(&pull_result.manifest_digest)
+                                    .await?
                                     .ok_or_else(|| {
                                     MicrosandboxError::Custom(
                                         "flat rootfs was not published by the image pull".into(),

@@ -227,6 +227,8 @@ The host kernel caps the queue at its own limit: `net.core.somaxconn` on Linux (
 
 Use the repeatable `--vsock HOST_PATH:PORT[/stream|/dgram]` flag to expose a host Unix socket or local Windows named pipe on guest host CID `2`. Stream is the default. Datagram routes preserve message boundaries and are unavailable on Windows.
 
+For reusable routes, set [vsock in a Sandboxfile](/cli/configuration#vsock-routes).
+
 See [Host sockets](/networking/host-sockets) for guest connection details, limits, and SDK examples.
 
 ### Network profiles

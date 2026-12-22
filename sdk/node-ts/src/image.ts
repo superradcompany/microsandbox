@@ -1,3 +1,5 @@
+import { isAbsolute, resolve, sep } from "node:path";
+import { UnsupportedOperationError } from "./errors.js";
 import { withMappedErrors } from "./internal/error-mapping.js";
 import { napi } from "./internal/napi.js";
 import type {
@@ -41,6 +43,8 @@ export interface ImagePruneReport {
   readonly layersRemoved: number;
   readonly fsmetaRemoved: number;
   readonly vmdkRemoved: number;
+  readonly flatRefsRemoved: number;
+  readonly flatBlobsRemoved: number;
   readonly bytesReclaimed: number | null;
 }
 
@@ -97,15 +101,60 @@ export class Image {
     await withMappedErrors(() => napi.imageRemove(reference, opts.force));
   }
 
-  /** Remove cached image data that is not used by sandboxes. */
-  static async prune(): Promise<ImagePruneReport> {
-    const raw = await withMappedErrors(() => napi.imagePrune());
+  /**
+   * Remove cached image data that is not used by sandboxes. `danglingOnly`
+   * removes only manifests with no image reference or pin, and never removes
+   * an image reference.
+   */
+  static async prune(
+    opts: { danglingOnly?: boolean; cacheDir?: string } = {},
+  ): Promise<ImagePruneReport> {
+    const prototype = opts !== null && typeof opts === "object"
+      ? Object.getPrototypeOf(opts)
+      : undefined;
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new TypeError("Image.prune options must be a plain object");
+    }
+
+    for (const key of Reflect.ownKeys(opts)) {
+      if (key !== "danglingOnly" && key !== "cacheDir") {
+        throw new TypeError(`Unknown Image.prune option: ${String(key)}`);
+      }
+    }
+
+    const { danglingOnly, cacheDir } = opts;
+    if (danglingOnly !== undefined && typeof danglingOnly !== "boolean") {
+      throw new TypeError("danglingOnly must be a boolean");
+    }
+    if (cacheDir !== undefined && (typeof cacheDir !== "string" || cacheDir.length === 0)) {
+      throw new TypeError("cacheDir must be a non-empty string");
+    }
+
+    if (danglingOnly && !napi.supportsDanglingOnlyImagePrune?.()) {
+      throw new UnsupportedOperationError(
+        "Native SDK does not support dangling-only image pruning; update the native SDK",
+      );
+    }
+    if (cacheDir !== undefined && !napi.supportsCacheDirImagePrune?.()) {
+      throw new UnsupportedOperationError(
+        "Native SDK does not support cacheDir image pruning; update the native SDK",
+      );
+    }
+    const anchoredCacheDir =
+      cacheDir === undefined ? undefined : anchorCacheDir(cacheDir);
+    const raw = await withMappedErrors(() =>
+      anchoredCacheDir !== undefined
+        ? napi.imagePrune(danglingOnly, anchoredCacheDir)
+        : napi.imagePrune(danglingOnly)
+    );
     return {
       imageRefsRemoved: raw.imageRefsRemoved,
       manifestsRemoved: raw.manifestsRemoved,
       layersRemoved: raw.layersRemoved,
       fsmetaRemoved: raw.fsmetaRemoved,
       vmdkRemoved: raw.vmdkRemoved,
+      flatRefsRemoved: raw.flatRefsRemoved ?? 0,
+      flatBlobsRemoved: raw.flatBlobsRemoved ?? 0,
       bytesReclaimed: numOrNull(raw.bytesReclaimed),
       skippedInUse: raw.skippedInUse ?? 0,
     };
@@ -192,4 +241,30 @@ function imageDetailFromNapi(d: NapiImageDetail): ImageDetail {
     config: d.config ? imageConfigFromNapi(d.config) : null,
     layers: d.layers.map(imageLayerFromNapi),
   };
+}
+
+/**
+ * Convert a relative, drive-relative, or root-relative cache path into an
+ * absolute path without collapsing `..` components, preserving symlink
+ * traversal semantics for native cache-path checks.
+ */
+function anchorCacheDir(cacheDir: string): string {
+  if (process.platform === "win32") {
+    if (/^[a-zA-Z]:[\\/]/.test(cacheDir) || /^[\\/]{2}/.test(cacheDir)) {
+      return cacheDir;
+    }
+    if (/^[\\/]/.test(cacheDir)) {
+      const driveMatch = /^[a-zA-Z]:/.exec(process.cwd());
+      return driveMatch ? `${driveMatch[0]}${cacheDir}` : cacheDir;
+    }
+    if (/^[a-zA-Z]:/.test(cacheDir)) {
+      const driveDir = resolve(cacheDir.slice(0, 2));
+      const rest = cacheDir.slice(2);
+      return /[\\/]$/.test(driveDir) ? `${driveDir}${rest}` : `${driveDir}${sep}${rest}`;
+    }
+  } else if (isAbsolute(cacheDir)) {
+    return cacheDir;
+  }
+  const cwd = process.cwd();
+  return cwd.endsWith(sep) ? `${cwd}${cacheDir}` : `${cwd}${sep}${cacheDir}`;
 }

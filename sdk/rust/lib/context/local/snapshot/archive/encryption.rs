@@ -156,11 +156,22 @@ pub(super) fn import_credentials(
     }
 }
 
+// Classic X25519 recipients are deprecated in age 0.13 in favor of PQ recipients;
+// keep supporting existing `age1...` recipient keys for archive compatibility.
+#[allow(deprecated)]
 pub(super) fn encryptor(recipients: &[String]) -> MicrosandboxResult<age::Encryptor> {
     let keys = recipients
         .iter()
-        .map(|value| value.parse::<x25519::Recipient>())
-        .collect::<Result<Vec<_>, _>>()
+        .map(|value| {
+            // age 0.11 also accepted uppercase recipients. Leave mixed case
+            // to the parser so it still rejects invalid Bech32 strings.
+            if value.bytes().any(|byte| byte.is_ascii_lowercase()) {
+                value.parse()
+            } else {
+                value.to_ascii_lowercase().parse()
+            }
+        })
+        .collect::<Result<Vec<x25519::Recipient>, _>>()
         .map_err(|_| {
             MicrosandboxError::InvalidConfig(
                 "an archive recipient must be an age X25519 public key".into(),
@@ -189,7 +200,15 @@ pub(super) fn read_identities(path: &Path) -> MicrosandboxResult<Arc<Vec<x25519:
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::parse)
+        .map(|value| {
+            // Older readers also accepted lowercase identity files. Keep the
+            // temporary uppercase copy subject to the same zeroization as the file.
+            if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                value.parse()
+            } else {
+                Zeroizing::new(value.to_ascii_uppercase()).parse()
+            }
+        })
         .collect::<Result<Vec<x25519::Identity>, _>>()
         .map_err(|_| {
             MicrosandboxError::InvalidConfig(
@@ -283,9 +302,45 @@ pub(super) fn decrypt(
 mod tests {
     use std::io::Write;
 
+    use age::secrecy::ExposeSecret;
+
     use super::*;
 
     #[test]
+    #[allow(deprecated)]
+    fn classic_archive_keys_accept_either_case_but_reject_mixed_case() {
+        let staging = tempfile::tempdir().unwrap();
+        let archive = staging.path().join("snapshot.msb");
+        let identity_path = staging.path().join("identity");
+        let identity = x25519::Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let secret = identity.to_string();
+        let uppercase_recipient = recipient.to_ascii_uppercase();
+        let lowercase_secret = Zeroizing::new(secret.expose_secret().to_ascii_lowercase());
+        let expected = b"snapshot contents";
+
+        let cipher = encryptor(&[uppercase_recipient]).unwrap();
+        let mut writer = cipher.wrap_output(File::create(&archive).unwrap()).unwrap();
+        writer.write_all(expected).unwrap();
+        writer.finish().unwrap();
+        std::fs::write(&identity_path, lowercase_secret.as_bytes()).unwrap();
+        let keys = read_identities(&identity_path).unwrap();
+        let mut actual = Vec::new();
+        decrypt(&archive, &keys, staging.path())
+            .unwrap()
+            .read_to_end(&mut actual)
+            .unwrap();
+
+        assert_eq!(actual, expected);
+        let mixed_recipient = format!("A{}", &recipient[1..]);
+        assert!(encryptor(&[mixed_recipient]).is_err());
+        let mixed_secret = Zeroizing::new(format!("a{}", &secret.expose_secret()[1..]));
+        std::fs::write(&identity_path, mixed_secret.as_bytes()).unwrap();
+        assert!(read_identities(&identity_path).is_err());
+    }
+
+    #[test]
+    #[allow(deprecated)]
     fn authenticates_the_entire_archive_before_returning_plaintext() {
         let staging = tempfile::tempdir().unwrap();
         let path = staging.path().join("checkpoint.msb");

@@ -72,9 +72,15 @@ jobs:
             code:
               - '**'
               - '!docs/**'
+              - '!packaging/install-edge/**'
+              - '!.github/workflows/check-install-edge.yml'
+              - '!.github/workflows/deploy-install-edge.yml'
             core:
               - '**'
               - '!docs/**'
+              - '!packaging/install-edge/**'
+              - '!.github/workflows/check-install-edge.yml'
+              - '!.github/workflows/deploy-install-edge.yml'
               - '!README.md'
               - '!AGENTS.md'
               - '!COMPATIBILITY.md'

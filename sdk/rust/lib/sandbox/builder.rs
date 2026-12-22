@@ -56,6 +56,12 @@ use crate::{LogLevel, MicrosandboxError, MicrosandboxResult, Operation, size::Me
 // Types
 //--------------------------------------------------------------------------------------------------
 
+/// Starting allocations available for checking the ceilings.
+pub(super) struct StartingResources {
+    pub cpus: Option<u8>,
+    pub memory_mib: Option<u32>,
+}
+
 /// Builder for constructing a [`SandboxConfig`] with a fluent API.
 pub struct SandboxBuilder {
     context: std::sync::Arc<dyn crate::Context>,
@@ -2539,7 +2545,11 @@ impl SandboxBuilder {
             return Err(err);
         }
 
-        Self::validate_contents(sandbox)?;
+        let starting = StartingResources {
+            cpus: Some(sandbox.spec.resources.cpus),
+            memory_mib: Some(sandbox.spec.resources.memory_mib),
+        };
+        Self::validate_contents(sandbox, starting)?;
 
         // Reject any two DiskImage mounts pointing at the same host file.
         // Each virtio-blk device caches independently on the host, so any
@@ -2566,7 +2576,10 @@ impl SandboxBuilder {
     }
 
     /// Validate configuration values without inspecting host resources.
-    pub(super) fn validate_contents(sandbox: &mut SandboxConfig) -> MicrosandboxResult<()> {
+    pub(super) fn validate_contents(
+        sandbox: &mut SandboxConfig,
+        starting: StartingResources,
+    ) -> MicrosandboxResult<()> {
         if sandbox.resumed_from_full_snapshot {
             let mut boot = sandbox.restore_boot_overrides;
             boot.new_command |= !matches!(sandbox.launch_intent, super::config::LaunchIntent::None);
@@ -2612,16 +2625,20 @@ impl SandboxBuilder {
                 "max_memory must be greater than 0".into(),
             ));
         }
-        if sandbox.spec.resources.max_cpus < sandbox.spec.resources.cpus {
+        if let Some(cpus) = starting.cpus
+            && sandbox.spec.resources.max_cpus < cpus
+        {
             return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                "max_cpus {} must be greater than or equal to cpus {}",
-                sandbox.spec.resources.max_cpus, sandbox.spec.resources.cpus
+                "max_cpus {} must be greater than or equal to cpus {cpus}",
+                sandbox.spec.resources.max_cpus
             )));
         }
-        if sandbox.spec.resources.max_memory_mib < sandbox.spec.resources.memory_mib {
+        if let Some(memory_mib) = starting.memory_mib
+            && sandbox.spec.resources.max_memory_mib < memory_mib
+        {
             return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                "max_memory {} MiB must be greater than or equal to memory {} MiB",
-                sandbox.spec.resources.max_memory_mib, sandbox.spec.resources.memory_mib
+                "max_memory {} MiB must be greater than or equal to memory {memory_mib} MiB",
+                sandbox.spec.resources.max_memory_mib
             )));
         }
 
