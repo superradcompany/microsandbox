@@ -2,7 +2,7 @@
 
 use clap::Args;
 
-use super::common::{self, SandboxOpts, apply_sandbox_opts, apply_sandbox_opts_after_config};
+use super::common::{self, SandboxOpts, apply_sandbox_opts};
 use crate::{sandbox_config, ui};
 
 //--------------------------------------------------------------------------------------------------
@@ -53,7 +53,7 @@ pub async fn run(
         .apply(&resolved, args.image.as_deref(), builder)
         .await?;
     let builder = if resolved.loaded() {
-        apply_sandbox_opts_after_config(builder, &args.sandbox)?
+        resolved.apply_cli_options(builder, &args.sandbox)?
     } else {
         apply_sandbox_opts(builder, &args.sandbox)?
     };

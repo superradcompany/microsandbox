@@ -35,7 +35,7 @@ use crate::commands::common::{
     SandboxConfigKind, SandboxConfigSources, materialize_bind_mount, parse_duration_secs,
     validate_shell,
 };
-use crate::ui;
+use crate::{commands::common, ui};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -55,6 +55,8 @@ pub struct ResolvedSandboxConfig {
     #[cfg(test)]
     input: SandboxConfigInput,
     config_patch: SandboxSpecPatch,
+    explicit_max_cpus: Option<u8>,
+    explicit_max_memory_mib: Option<u32>,
     config_scripts: BTreeMap<String, String>,
     image: Option<ResolvedImage>,
     registry_auth: Option<RegistryAuth>,
@@ -111,7 +113,9 @@ struct SandboxConfigInput {
     pull_policy: Option<PullPolicyInput>,
     registry: Option<RegistryInput>,
     cpus: Option<u8>,
+    max_cpus: Option<u8>,
     memory: Option<String>,
+    max_memory: Option<String>,
     max_duration: Option<String>,
     idle_timeout: Option<String>,
     rlimits: Option<Vec<RlimitInput>>,
@@ -146,7 +150,9 @@ struct SandboxConfigInput {
 #[serde(default, deny_unknown_fields)]
 struct ResourceConfigInput {
     cpus: Option<u8>,
+    max_cpus: Option<u8>,
     memory: Option<String>,
+    max_memory: Option<String>,
     max_duration: Option<String>,
     idle_timeout: Option<String>,
     rlimits: Option<Vec<RlimitInput>>,
@@ -615,6 +621,29 @@ impl ResolvedSandboxConfig {
         }
         Ok(builder)
     }
+
+    /// Apply flags over this file configuration, keeping separately specified ceilings.
+    pub(crate) fn apply_cli_options(
+        &self,
+        builder: SandboxBuilder,
+        opts: &common::SandboxOpts,
+    ) -> anyhow::Result<SandboxBuilder> {
+        let mut builder = common::apply_sandbox_opts_after_config(builder, opts)?;
+
+        // Changing the starting size through the builder can raise a ceiling.
+        // An explicit ceiling is changed by its corresponding flag.
+        if let Some(max_cpus) = self.explicit_max_cpus.filter(|_| opts.max_cpus.is_none()) {
+            builder = builder.max_cpus(max_cpus);
+        }
+        if let Some(max_memory) = self
+            .explicit_max_memory_mib
+            .filter(|_| opts.max_memory.is_none())
+        {
+            builder = builder.max_memory(max_memory);
+        }
+
+        Ok(builder)
+    }
 }
 
 impl ResolvedImage {
@@ -869,7 +898,9 @@ fn resolve_with_host_sources(
                 let scoped = load_typed::<ResourceConfigInput>(&source.path, "resource config")?;
                 SandboxConfigInput {
                     cpus: scoped.cpus,
+                    max_cpus: scoped.max_cpus,
                     memory: scoped.memory,
+                    max_memory: scoped.max_memory,
                     max_duration: scoped.max_duration,
                     idle_timeout: scoped.idle_timeout,
                     rlimits: scoped.rlimits,
@@ -954,6 +985,11 @@ fn resolve_with_host_sources(
     }
 
     Ok(ResolvedSandboxConfig {
+        explicit_max_cpus: input.max_cpus,
+        explicit_max_memory_mib: input
+            .max_memory
+            .as_ref()
+            .and(config_patch.resources.max_memory_mib),
         #[cfg(test)]
         input,
         config_patch,
@@ -970,6 +1006,9 @@ fn load_root(path: &Path) -> anyhow::Result<SandboxConfigInput> {
     interpolate_value(&mut value, &mut Vec::new()).map_err(|err| {
         anyhow::anyhow!("invalid sandbox configuration {}: {err}", path.display())
     })?;
+    normalize_root_sections(&mut value).map_err(|err| {
+        anyhow::anyhow!("invalid sandbox configuration {}: {err}", path.display())
+    })?;
     let mut input: SandboxConfigInput = serde_json::from_value(value).map_err(|err| {
         anyhow::anyhow!("invalid sandbox configuration {}: {err}", path.display())
     })?;
@@ -978,6 +1017,40 @@ fn load_root(path: &Path) -> anyhow::Result<SandboxConfigInput> {
     // scoped sources merge so a later network list can replace the root list as documented.
     input.normalize();
     Ok(input)
+}
+
+fn normalize_root_sections(value: &mut Value) -> anyhow::Result<()> {
+    let Some(root) = value.as_object_mut() else {
+        return Ok(());
+    };
+
+    // Normalize each file before layering so flat and nested keys have equal precedence.
+    flatten_root_section::<ResourceConfigInput>(root, "resources")?;
+    flatten_root_section::<RuntimeConfigInput>(root, "runtime")?;
+    flatten_root_section::<FilesystemConfigInput>(root, "filesystem")
+}
+
+fn flatten_root_section<T: DeserializeOwned>(
+    root: &mut serde_json::Map<String, Value>,
+    name: &str,
+) -> anyhow::Result<()> {
+    let Some(section) = root.remove(name) else {
+        return Ok(());
+    };
+    // Use the scoped file's schema to validate field names and types.
+    T::deserialize(&section).map_err(|err| anyhow::anyhow!("`{name}`: {err}"))?;
+
+    let Value::Object(fields) = section else {
+        anyhow::bail!("`{name}` must be a mapping");
+    };
+    for (key, value) in fields {
+        anyhow::ensure!(
+            !root.contains_key(&key),
+            "specify `{key}` or `{name}.{key}`, not both in one file"
+        );
+        root.insert(key, value);
+    }
+    Ok(())
 }
 
 fn load_typed<T: DeserializeOwned>(path: &Path, kind: &str) -> anyhow::Result<T> {
@@ -1381,11 +1454,26 @@ fn materialize_config_patch(
 
     let mut resources = SandboxResourcesPatch::new();
     if let Some(cpus) = input.cpus {
-        resources = resources.cpus(cpus).max_cpus(cpus);
+        resources = resources.cpus(cpus);
     }
-    if let Some(memory) = &input.memory {
-        let memory = parse_size("memory", memory)?;
-        resources = resources.memory_mib(memory).max_memory_mib(memory);
+    if let Some(max_cpus) = input.max_cpus.or(input.cpus) {
+        resources = resources.max_cpus(max_cpus);
+    }
+    let memory = input
+        .memory
+        .as_deref()
+        .map(|value| parse_size("memory", value))
+        .transpose()?;
+    if let Some(memory) = memory {
+        resources = resources.memory_mib(memory);
+    }
+    let max_memory = input
+        .max_memory
+        .as_deref()
+        .map(|value| parse_size("max_memory", value))
+        .transpose()?;
+    if let Some(max_memory) = max_memory.or(memory) {
+        resources = resources.max_memory_mib(max_memory);
     }
     config_patch = config_patch.resources(resources);
 
@@ -2674,7 +2762,9 @@ registry: { username: higher, password_env: PATH }
             pull_policy,
             registry,
             cpus,
+            max_cpus,
             memory,
+            max_memory,
             max_duration,
             idle_timeout,
             rlimits,
@@ -2705,7 +2795,9 @@ registry: { username: higher, password_env: PATH }
         assert_eq!(registry.username.as_deref(), Some("higher"));
         assert_eq!(registry.password_env.as_deref(), Some("PATH"));
         assert_eq!(cpus, Some(2));
+        assert!(max_cpus.is_none());
         assert_eq!(memory.as_deref(), Some("2G"));
+        assert!(max_memory.is_none());
         assert_eq!(max_duration.as_deref(), Some("3m"));
         assert_eq!(idle_timeout.as_deref(), Some("4m"));
         let rlimits = rlimits.unwrap();
@@ -3946,6 +4038,96 @@ secrets:
         let error = resolve(&sources).unwrap_err().to_string();
         assert!(error.contains("without a `network:` wrapper"));
         assert!(error.contains("use --file"));
+    }
+
+    #[tokio::test]
+    async fn nested_flat_and_scoped_configs_merge_with_explicit_ceilings() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("config");
+        fs::create_dir(&subdir).unwrap();
+        let root = write_config(
+            &subdir,
+            "Sandboxfile",
+            r#"
+image: alpine
+resources: { cpus: 2, max_cpus: 8, memory: "1G" }
+runtime: { workdir: "/app", env: { KEEP: "yes", MODE: "before" } }
+filesystem:
+  mounts:
+    - bind: "./data"
+      target: /data
+"#,
+        );
+        let flat = write_config(
+            dir.path(),
+            "flat.yaml",
+            "cpus: 4\nworkdir: /overridden\nenv: { MODE: after }\n",
+        );
+        let scoped = write_config(dir.path(), "resources.yaml", "max_memory: 4G\nmemory: 2G\n");
+        let sources = SandboxConfigSources::default()
+            .source(SandboxConfigKind::Root, root)
+            .source(SandboxConfigKind::Root, flat)
+            .source(SandboxConfigKind::Resources, scoped);
+
+        let resolved = resolve(&sources).unwrap();
+        let builder = resolved.apply(SandboxBuilder::new("nested")).unwrap();
+        let config = builder.build().await.unwrap();
+
+        assert_eq!(config.spec.resources.cpus, 4);
+        assert_eq!(config.spec.resources.max_cpus, 8);
+        assert_eq!(config.spec.resources.memory_mib, 2048);
+        assert_eq!(config.spec.resources.max_memory_mib, 4096);
+        assert_eq!(config.spec.runtime.workdir.as_deref(), Some("/overridden"));
+        assert_eq!(resolved.input.env.as_ref().unwrap()["KEEP"], "yes");
+        assert_eq!(resolved.input.env.as_ref().unwrap()["MODE"], "after");
+        assert!(matches!(
+            &resolved.input.mounts.as_ref().unwrap()[0],
+            MountInput::Object(mount) if mount.bind.as_deref() ==
+                Some(fs::canonicalize(&subdir).unwrap().join("./data").as_path())
+        ));
+
+        let opts = SandboxOpts {
+            cpus: Some(9),
+            memory: Some("5G".into()),
+            ..Default::default()
+        };
+        let builder = resolved.apply(SandboxBuilder::new("nested-cli")).unwrap();
+        let error = resolved
+            .apply_cli_options(builder, &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("max_cpus 8"));
+
+        let opts = SandboxOpts {
+            max_cpus: Some(10),
+            ..opts
+        };
+        let builder = resolved.apply(SandboxBuilder::new("nested-cli")).unwrap();
+        let error = resolved
+            .apply_cli_options(builder, &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("max_memory 4096 MiB"));
+
+        let opts = SandboxOpts {
+            max_memory: Some("6G".into()),
+            ..opts
+        };
+        let builder = resolved.apply(SandboxBuilder::new("nested-cli")).unwrap();
+        let config = resolved
+            .apply_cli_options(builder, &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(config.spec.resources.cpus, 9);
+        assert_eq!(config.spec.resources.max_cpus, 10);
+        assert_eq!(config.spec.resources.memory_mib, 5120);
+        assert_eq!(config.spec.resources.max_memory_mib, 6144);
     }
 
     #[tokio::test]

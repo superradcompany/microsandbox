@@ -783,3 +783,30 @@ fn check_help_lists_sandboxfile() {
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("sandboxfile"));
 }
+
+#[test]
+fn nested_config_validation_matches_create() {
+    for (contents, valid) in [
+        (
+            "image: alpine\nresources: {cpus: 2, max_cpus: 4, memory: 1G, max_memory: 2G}\nruntime: {cmd: [true]}\n",
+            false,
+        ),
+        (
+            "image: alpine\nresources: {cpus: 2, max_cpus: 4, memory: 1G, max_memory: 2G}\nruntime: {cmd: ['true']}\n",
+            true,
+        ),
+        (
+            "image: alpine\ncpus: 2\nmax_cpus: 4\nmemory: 1G\nmax_memory: 2G\n",
+            true,
+        ),
+        ("image: alpine\nresources: {cpus: 2, max_cpus: 1}\n", false),
+        (
+            "image: alpine\nresources: {memory: 2G, max_memory: 1G}\n",
+            false,
+        ),
+        ("image: alpine\ncpus: 2\nresources: {cpus: 2}\n", false),
+        ("image: alpine\nruntime: {max_cpus: 2}\n", false),
+    ] {
+        parity(parity_directory().path(), contents, valid);
+    }
+}
