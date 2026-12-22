@@ -159,6 +159,28 @@ rlimits:
 
 When `hard` is omitted it equals `soft`.
 
+For local sandboxes, a CPU or memory size in the Sandboxfile also sets its default ceiling for [live resizing](/cli/sandbox-commands#msb-modify).
+
+Save the following configuration as `Sandboxfile`.
+
+```yaml
+image: alpine
+cpus: 4
+memory: "4G"
+```
+
+This command starts the sandbox with 2 vCPUs and 1 GiB of memory. The ceilings stay at 4 vCPUs and 4 GiB.
+
+```bash
+msb create --file Sandboxfile -c 2 -m 1G
+```
+
+Set the ceilings explicitly to cap the sandbox at 2 vCPUs and 1 GiB.
+
+```bash
+msb create --file Sandboxfile -c 2 -m 1G --max-cpus 2 --max-memory 1G
+```
+
 ### Runtime
 
 <CodeGroup>
