@@ -456,6 +456,8 @@ msb create python --name api -p 8080:80
 ```
 </CodeGroup>
 
+microsandbox forwards each published connection to the guest's network address, not to the guest's loopback interface. The service inside the sandbox must listen on `0.0.0.0` (or dual-stack `::`). A service that listens only on `127.0.0.1` or `localhost` inside the guest works with `curl` from inside the sandbox, but connections through the published port fail, often as a connection reset on the host. The [JupyterLab](/how-to/development/jupyterlab) and [code-server](/how-to/development/code-server) guides show this pattern.
+
 <Accordion title="Bind addresses, port ranges, and Windows">
 
 Use an explicit bind address, such as `0.0.0.0`, only when you intentionally want to listen beyond localhost. `-p 8080:80` and SDK helpers like `.port(8080, 80)` bind to `127.0.0.1`; `-p 127.0.0.1:8080:80` is the same loopback-only shape. `-p 0.0.0.0:8080:80` or a specific LAN interface address makes the host listener reachable outside the machine, subject to your OS firewall and network policy.
