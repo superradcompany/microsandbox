@@ -142,6 +142,11 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// The `cache` policy of a virtiofs mount is honored by the runtime.
+    /// Older runtimes omit this capability and reject the mount option.
+    #[serde(default)]
+    pub mount_cache: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.

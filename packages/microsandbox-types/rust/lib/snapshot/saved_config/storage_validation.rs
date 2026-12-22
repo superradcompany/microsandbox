@@ -397,6 +397,13 @@ fn validate_non_virtiofs(options: &SavedMountOptions) -> SnapshotManifestResult<
             "guest ownership overrides require a filesystem overlay",
         );
     }
+    if options.cache.is_some() {
+        return invalid(
+            "SCFG_VALUE",
+            "active.storage.mounts.options",
+            "a page cache policy requires a virtiofs mount",
+        );
+    }
     Ok(())
 }
 

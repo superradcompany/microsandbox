@@ -3,8 +3,8 @@
 use clap::Args;
 use console::style;
 use microsandbox::sandbox::{
-    DeploymentProfile, HostPermissions, MountOptions, SandboxConfig, SandboxStatus,
-    SecurityProfile, StatVirtualization, VolumeMount,
+    DeploymentProfile, HostPermissions, MountCachePolicy, MountOptions, SandboxConfig,
+    SandboxStatus, SecurityProfile, StatVirtualization, VolumeMount,
 };
 use serde::Serialize;
 
@@ -50,6 +50,9 @@ fn mount_flags_suffix(options: MountOptions) -> String {
     }
     if options.nodev {
         flags.push("nodev");
+    }
+    if options.cache == Some(MountCachePolicy::Always) {
+        flags.push("cache=always");
     }
     format!(" ({})", flags.join(","))
 }

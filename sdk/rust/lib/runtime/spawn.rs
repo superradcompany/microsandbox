@@ -95,8 +95,8 @@ use crate::{
     context::LocalContext,
     runtime::handle::MetricsReservationCleanup,
     sandbox::{
-        DiskImageFormat, HostPermissions, MountOptions, RootfsSource, SandboxConfig,
-        StatVirtualization, VolumeMount,
+        DiskImageFormat, HostPermissions, MountCachePolicy, MountOptions, RootfsSource,
+        SandboxConfig, StatVirtualization, VolumeMount,
     },
     volume::VolumeKind,
 };
@@ -371,6 +371,7 @@ impl LocalContext {
         };
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;
+        launch_contract::validate_mount_cache(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_fs_state_limit(&resolved_runtime.msb_path, global).await?;
 
         #[cfg(feature = "net")]
@@ -2384,6 +2385,7 @@ fn push_dir_mount_arg_with_tag(
         follow_root_symlinks,
         options.override_uid,
         options.override_gid,
+        options.cache,
     );
     if let Some(mib) = quota_mib {
         opts.push(format!("quota={mib}"));
@@ -2415,6 +2417,7 @@ fn push_file_mount_arg(
         false,
         options.override_uid,
         options.override_gid,
+        options.cache,
     );
     opts.push(format!("quota={quota_mib}"));
     append_option_block(&mut arg, opts);
@@ -2502,6 +2505,7 @@ fn append_policy_options(
     follow_root_symlinks: bool,
     override_uid: Option<u32>,
     override_gid: Option<u32>,
+    cache: Option<MountCachePolicy>,
 ) {
     match stat_virtualization {
         StatVirtualization::Strict => {}
@@ -2528,6 +2532,12 @@ fn append_policy_options(
     }
     if let Some(gid) = override_gid {
         opts.push(format!("gid={gid}"));
+    }
+    // Host-side as well. `auto` is what every runtime does, so only a policy that
+    // changes behavior is sent.
+    match cache {
+        None | Some(MountCachePolicy::Auto) => {}
+        Some(MountCachePolicy::Always) => opts.push("cache=always".to_string()),
     }
 }
 
@@ -3218,8 +3228,9 @@ mod tests {
         config::{BlockWritebackConfig, RuntimeConfig},
         context::LocalContext,
         sandbox::{
-            DiskImageFormat, HostPermissions, MountOptions, OciRootfsSource, RlimitResource,
-            RootfsSource, SandboxBuilder, SandboxConfig, StatVirtualization, VolumeMount,
+            DiskImageFormat, HostPermissions, MountCachePolicy, MountOptions, OciRootfsSource,
+            RlimitResource, RootfsSource, SandboxBuilder, SandboxConfig, StatVirtualization,
+            VolumeMount,
         },
         volume::VolumeKind,
     };
@@ -5332,6 +5343,42 @@ mod tests {
             !dir_mounts.contains("uid=") && !dir_mounts.contains("gid="),
             "guest MSB_DIR_MOUNTS must not carry uid/gid, got {dir_mounts:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_machine_cli_args_bind_mount_cache_host_only() {
+        for (policy, expected) in [
+            (MountCachePolicy::Auto, false),
+            (MountCachePolicy::Always, true),
+        ] {
+            let config = SandboxBuilder::new("test")
+                .image("/tmp/rootfs")
+                .volume("/data", |m| m.bind("/host/data").cache(policy))
+                .build()
+                .await
+                .unwrap();
+            let rendered = render_args(&config);
+            let prefix = format!("{}:/host/data", super::guest_mount_tag("/data"));
+
+            let mount_arg = rendered
+                .windows(2)
+                .find(|p| p[0] == "--mount" && p[1].starts_with(&prefix))
+                .map(|p| p[1].clone())
+                .unwrap();
+            assert_eq!(
+                mount_arg.contains("cache=always"),
+                expected,
+                "{mount_arg:?}"
+            );
+            assert!(!mount_arg.contains("cache=auto"), "{mount_arg:?}");
+
+            // agentd rejects options it does not know, so the guest spec must not carry it.
+            let dir_mounts = rendered
+                .iter()
+                .find(|a| a.starts_with("MSB_DIR_MOUNTS="))
+                .unwrap();
+            assert!(!dir_mounts.contains("cache="), "{dir_mounts:?}");
+        }
     }
 
     #[tokio::test]

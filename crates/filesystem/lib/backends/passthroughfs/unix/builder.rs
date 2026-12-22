@@ -241,6 +241,7 @@ impl PassthroughFsBuilder {
             dir_handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1), // 0=init handle
             writeback: AtomicBool::new(false),
+            restored: AtomicBool::new(false),
             init_file,
             #[cfg(target_os = "linux")]
             has_openat2,

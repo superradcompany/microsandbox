@@ -327,6 +327,7 @@ pub(super) fn restore(fs: &PassthroughFs, bytes: &[u8]) -> io::Result<()> {
     fs.next_handle
         .store(prepared.next_handle, Ordering::Release);
     fs.writeback.store(prepared.writeback, Ordering::Release);
+    fs.restored.store(true, Ordering::Release);
     if let Some(options) = &fs.cfg.external_checkpoint {
         *options.invalid_inodes.lock().unwrap() = prepared.invalid_inodes.iter().copied().collect();
     }
@@ -1184,6 +1185,36 @@ mod tests {
             std::fs::metadata(root.path().join("data")).unwrap().ino()
         );
         assert_eq!(capture(&destination).unwrap(), encoded);
+    }
+
+    #[test]
+    fn cache_always_revalidates_opens_after_a_restore() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("data"), b"external").unwrap();
+        let mount = || {
+            PassthroughFs::new(super::super::PassthroughConfig {
+                root_dir: root.path().to_path_buf(),
+                inject_init: false,
+                stat_virtualization: StatVirtualization::Off,
+                cache_policy: super::super::CachePolicy::Always,
+                external_checkpoint: Some(Default::default()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        let source = mount();
+        source.init(FsOptions::empty()).unwrap();
+        let entry = source.lookup(context(), 1, c"data").unwrap();
+        let opened = source.open(context(), entry.inode, false, 0).unwrap();
+        assert_eq!(opened.1, crate::OpenOptions::KEEP_CACHE);
+
+        // The restored guest may hold pages of a file that has since changed here.
+        let destination = mount();
+        restore(&destination, &capture(&source).unwrap()).unwrap();
+        let reopened = destination.open(context(), entry.inode, false, 0).unwrap();
+        assert_eq!(reopened.1, crate::OpenOptions::empty());
+        assert_eq!(destination.cache_dir_options(), crate::OpenOptions::empty());
     }
 
     #[test]

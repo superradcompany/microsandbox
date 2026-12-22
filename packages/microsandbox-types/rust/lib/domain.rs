@@ -221,6 +221,20 @@ pub enum HostPermissions {
     Mirror,
 }
 
+/// Guest page cache policy for a virtiofs-backed volume mount.
+///
+/// Serializes/deserializes as the lowercase variant name (`"auto"`, `"always"`) to align with the CLI spelling (`cache=auto|always`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "lowercase")]
+pub enum MountCachePolicy {
+    /// Drop a file's cached pages whenever the guest opens it, so an open observes earlier host writes.
+    Auto,
+    /// Keep cached pages across opens. Only safe while nothing but this guest writes to the mounted files.
+    Always,
+}
+
 /// Sandbox-level in-guest security profile.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -294,6 +308,11 @@ pub struct MountOptions {
     /// must be set together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_gid: Option<u32>,
+
+    /// Guest page cache policy for virtiofs-backed mounts. `None` keeps the
+    /// default, [`MountCachePolicy::Auto`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<MountCachePolicy>,
 }
 
 /// Storage kind for a named volume.
@@ -3466,6 +3485,25 @@ mod tests {
         let decoded: MountOptions = serde_json::from_value(value).unwrap();
         assert_eq!(decoded.override_uid, None);
         assert_eq!(decoded.override_gid, None);
+    }
+
+    #[test]
+    fn mount_options_omit_unset_cache_but_round_trip_a_policy() {
+        let value = serde_json::to_value(MountOptions::default()).unwrap();
+        assert!(value.get("cache").is_none());
+        let decoded: MountOptions = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.cache, None);
+
+        let options = MountOptions {
+            cache: Some(MountCachePolicy::Always),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(options).unwrap();
+        assert_eq!(value["cache"], "always");
+        assert_eq!(
+            serde_json::from_value::<MountOptions>(value).unwrap(),
+            options
+        );
     }
 
     #[test]

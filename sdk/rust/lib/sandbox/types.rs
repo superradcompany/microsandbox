@@ -467,6 +467,17 @@ impl MountBuilder {
         self
     }
 
+    /// Set the guest page cache policy. Default: [`MountCachePolicy::Auto`].
+    ///
+    /// [`MountCachePolicy::Always`] keeps a file's cached pages when the guest opens it
+    /// again. Use it only while nothing but this guest writes to the mounted files:
+    /// the guest may otherwise keep reading stale contents. Valid only for bind mounts
+    /// and directory-backed named or owned mounts.
+    pub fn cache(mut self, policy: MountCachePolicy) -> Self {
+        self.options.cache = Some(policy);
+        self
+    }
+
     /// Set size limit (for tmpfs).
     ///
     /// Accepts bare `u32` (interpreted as MiB) or a [`SizeExt`](crate::size::SizeExt) helper:
@@ -608,6 +619,12 @@ impl MountBuilder {
                     .into(),
             ));
         }
+        if self.options.cache.is_some() && !is_virtiofs {
+            return Err(crate::MicrosandboxError::InvalidConfig(
+                ".cache() is only valid for bind and directory-backed named or owned volume mounts"
+                    .into(),
+            ));
+        }
         if let MountKind::Named {
             name,
             create: Some(create),
@@ -630,6 +647,11 @@ impl MountBuilder {
             if has_mount_owner(&self.options) {
                 return Err(crate::MicrosandboxError::InvalidConfig(format!(
                     "mount owner is only valid for directory named volumes: {name}"
+                )));
+            }
+            if self.options.cache.is_some() {
+                return Err(crate::MicrosandboxError::InvalidConfig(format!(
+                    "mount cache is only valid for directory named volumes: {name}"
                 )));
             }
         }
@@ -1457,6 +1479,12 @@ fn validate_non_virtiofs_ownership(options: &MountOptions) -> crate::Microsandbo
                 .into(),
         ));
     }
+    if options.cache.is_some() {
+        return Err(crate::MicrosandboxError::InvalidConfig(
+            "mount cache is only valid for bind and directory-backed named or owned volume mounts"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1479,6 +1507,11 @@ pub(crate) fn validate_named_disk_mount_options(
     if has_mount_owner(options) {
         return Err(crate::MicrosandboxError::InvalidConfig(format!(
             "mount owner is only valid for directory named volumes: {name}"
+        )));
+    }
+    if options.cache.is_some() {
+        return Err(crate::MicrosandboxError::InvalidConfig(format!(
+            "mount cache is only valid for directory named volumes: {name}"
         )));
     }
     Ok(())
@@ -1533,7 +1566,7 @@ impl From<PathBuf> for ImageSource {
 //--------------------------------------------------------------------------------------------------
 
 pub use microsandbox_types::{
-    DeploymentProfile, DiskImageFormat, FlatClone, HostPermissions, MountOptions,
+    DeploymentProfile, DiskImageFormat, FlatClone, HostPermissions, MountCachePolicy, MountOptions,
     NamedVolumeCreate, NamedVolumeMode, OciRootfsSource, OwnedVolumeStorage, Patch, RootDisk,
     RootfsSource, SecurityProfile, StatVirtualization, VolumeKind, VolumeMount,
 };
@@ -1772,6 +1805,28 @@ mod tests {
                 assert_eq!(options.override_gid, Some(1000));
             }
             other => panic!("expected bind mount, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mount_builder_cache_policy() {
+        let mount = MountBuilder::new("/data")
+            .bind("/host/data")
+            .cache(MountCachePolicy::Always)
+            .build()
+            .unwrap();
+        let VolumeMount::Bind { options, .. } = mount else {
+            panic!("expected bind mount, got {mount:?}");
+        };
+        assert_eq!(options.cache, Some(MountCachePolicy::Always));
+
+        for builder in [
+            MountBuilder::new("/data").tmpfs(),
+            MountBuilder::new("/data").disk("/host/data.raw"),
+            MountBuilder::new("/data").named_with("data", |v| v.create().disk().size(64u32)),
+        ] {
+            let err = builder.cache(MountCachePolicy::Auto).build().unwrap_err();
+            assert!(err.to_string().contains("cache"), "got: {err}");
         }
     }
 

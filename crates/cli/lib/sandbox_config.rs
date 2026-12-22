@@ -10,9 +10,10 @@ use base64::Engine;
 use microsandbox::HostSecretStore;
 use microsandbox::sandbox::{
     DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
-    IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
-    SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch, SandboxRuntimeOptionsPatch,
-    SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount, VsockSpecPatch,
+    IntoImage, MountBuilder, MountCachePolicy, Patch, PullPolicy, Rlimit, RlimitResource,
+    RootfsSource, SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch,
+    SandboxRuntimeOptionsPatch, SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
+    VsockSpecPatch,
 };
 #[cfg(feature = "net")]
 use microsandbox::sandbox::{
@@ -279,6 +280,7 @@ struct MountObject {
     host_permissions: Option<HostPermissionsInput>,
     uid: Option<u32>,
     gid: Option<u32>,
+    cache: Option<MountCachePolicy>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1777,6 +1779,9 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
     if object.uid.is_some() && object.bind.is_none() && object.named.is_none() {
         anyhow::bail!("mount.uid and mount.gid are only valid for bind or named mounts");
     }
+    if object.cache.is_some() && object.bind.is_none() && object.named.is_none() {
+        anyhow::bail!("mount.cache is only valid for bind or named mounts");
+    }
 
     let tmpfs_size = object
         .tmpfs
@@ -1833,6 +1838,9 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
     }
     if let (Some(uid), Some(gid)) = (object.uid, object.gid) {
         mount = mount.owner(uid, gid);
+    }
+    if let Some(cache) = object.cache {
+        mount = mount.cache(cache);
     }
     mount.build().map_err(Into::into)
 }
@@ -3307,6 +3315,30 @@ patches:
         };
         assert_eq!(host, &expected_host);
         assert_eq!(guest, "/x");
+    }
+
+    #[test]
+    fn mount_objects_accept_a_cache_policy_for_virtiofs_only() {
+        let mount = materialize_mount_object(&MountObject {
+            bind: Some("/host".into()),
+            target: Some("/data".to_string()),
+            cache: Some(MountCachePolicy::Always),
+            ..Default::default()
+        })
+        .unwrap();
+        let VolumeMount::Bind { options, .. } = mount else {
+            panic!("expected bind mount, got {mount:?}");
+        };
+        assert_eq!(options.cache, Some(MountCachePolicy::Always));
+
+        let error = materialize_mount_object(&MountObject {
+            tmpfs: Some(TmpfsInput::default()),
+            target: Some("/data".to_string()),
+            cache: Some(MountCachePolicy::Always),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("mount.cache"), "got: {error}");
     }
 
     #[test]
