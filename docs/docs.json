@@ -940,8 +940,10 @@
                       "cloud/sdk/swift/ssh",
                       "cloud/sdk/swift/filesystem",
                       "cloud/sdk/swift/volumes",
+                      "cloud/sdk/swift/services",
                       "cloud/sdk/swift/networking",
-                      "cloud/sdk/swift/secrets"
+                      "cloud/sdk/swift/secrets",
+                      "cloud/sdk/swift/snapshots"
                     ]
                   },
                   {
@@ -954,8 +956,10 @@
                       "cloud/sdk/kotlin/ssh",
                       "cloud/sdk/kotlin/filesystem",
                       "cloud/sdk/kotlin/volumes",
+                      "cloud/sdk/kotlin/services",
                       "cloud/sdk/kotlin/networking",
-                      "cloud/sdk/kotlin/secrets"
+                      "cloud/sdk/kotlin/secrets",
+                      "cloud/sdk/kotlin/snapshots"
                     ]
                   },
                   {
@@ -966,7 +970,10 @@
                       "cloud/sdk/dart/sandbox",
                       "cloud/sdk/dart/execution",
                       "cloud/sdk/dart/filesystem",
-                      "cloud/sdk/dart/networking"
+                      "cloud/sdk/dart/volumes",
+                      "cloud/sdk/dart/services",
+                      "cloud/sdk/dart/networking",
+                      "cloud/sdk/dart/snapshots"
                     ]
                   }
                 ],

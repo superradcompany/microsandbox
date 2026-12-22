@@ -18,7 +18,7 @@ Capture a disk snapshot of a prepared persistent sandbox so you can boot new san
 | **Source sandbox** | Must be a persistent sandbox and stopped before capture so pending disk writes are flushed cleanly. |
 | **Restore target** | Always boots a new sandbox with its own independent disk. Do not also pass an OCI `image` when restoring. |
 | **Local-only features** | Snapshot groups, non-`auto` `guest_flush`, local `verify` / `reindex`, `.msb` archive `save` / `load`, and archive restore flags (`disk_only`, `forked`, `snapshot_base`, `inherit_resources`) are rejected on Cloud. |
-| **SDK and CLI coverage** | Create, list, inspect, restore, and delete are supported in TypeScript, Rust, Python, Go, and Ruby (Swift, Kotlin, and Dart cloud clients do not expose Cloud snapshot CRUD). On the CLI, `msb snap restore` supports `--remote`; snapshot creation, listing, and deletion use the SDKs or REST API. |
+| **SDK and CLI coverage** | Create, list, inspect, restore, and delete are supported across all 8 SDKs (TypeScript, Rust, Python, Go, Ruby, Swift, Kotlin, and Dart). On the CLI, `msb snap restore` supports `--remote`; snapshot creation, listing, and deletion use the SDKs or REST API. |
 
 ## Capture a disk snapshot
 
@@ -106,6 +106,43 @@ snap = Microsandbox::Checkpoint.remote
   .from_sandbox("workshop")
   .create
 puts "#{snap.id} #{snap.reference}"
+```
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await Sandbox.get("workshop", engine: remote.engine)
+try await sb.stop()
+
+let result = try await sb.snapshot("workshop-base")
+print(result.snapshot.id, result.snapshot.name)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+import dev.microsandbox.Sandbox
+
+RemoteContext.fromEnv().use { remote ->
+    val sb = Sandbox.get("workshop", remote.engine)
+    sb.stop()
+
+    val result = sb.snapshot("workshop-base")
+    println("${result.snapshot.id} ${result.snapshot.name}")
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  context.client.stopSandbox('workshop');
+  final snap = context.client.createSnapshot('workshop', 'workshop-base');
+  print('${snap['id']} ${snap['name']}');
+} finally {
+  context.close();
+}
 ```
 </CodeGroup>
 
@@ -305,4 +342,4 @@ Microsandbox::Checkpoint.remote.remove("workshop-base")
 ## Reference
 
 - **Guides**: [Sandbox lifecycle](/cloud/sandboxes/lifecycle)
-- **Disk snapshots SDKs**: [TypeScript](/cloud/sdk/typescript/snapshots) · [Rust](/cloud/sdk/rust/snapshots) · [Python](/cloud/sdk/python/snapshots) · [Go](/cloud/sdk/go/snapshots) · [Ruby](/cloud/sdk/ruby/snapshots)
+- **Disk snapshots SDKs**: [TypeScript](/cloud/sdk/typescript/snapshots) · [Rust](/cloud/sdk/rust/snapshots) · [Python](/cloud/sdk/python/snapshots) · [Go](/cloud/sdk/go/snapshots) · [Ruby](/cloud/sdk/ruby/snapshots) · [Swift](/cloud/sdk/swift/snapshots) · [Kotlin](/cloud/sdk/kotlin/snapshots) · [Dart](/cloud/sdk/dart/snapshots)

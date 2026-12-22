@@ -5,6 +5,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import uniffi.microsandbox_uniffi.NativeBridgeClient
 import uniffi.microsandbox_uniffi.NativeBridgeException
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -63,8 +65,14 @@ data class RemoteContextOptions(
 class NativeRuntimeEngine private constructor(
     private val client: NativeBridgeClient,
     private val kind: String,
-) : SandboxEngine {
+) : SandboxEngine, CloudServiceEngine, HandleAwareSandboxEngine {
     private val jobSandboxes = ConcurrentHashMap<String, String>()
+    internal val handleNames = ConcurrentHashMap<String, String>()
+    private val releasedHandleQueue = ReferenceQueue<Any>()
+    private val trackedHandles = ConcurrentHashMap<WeakReference<Any>, String>()
+
+    @Volatile
+    private var closed = false
 
     companion object {
         /** Create a desktop local VM engine (`vm` by default, or `.runtime(SandboxRuntimeName.WASM)`). */
@@ -85,6 +93,39 @@ class NativeRuntimeEngine private constructor(
     private suspend fun <T> runBlockingIo(block: () -> T): T =
         withContext(Dispatchers.IO) { mapNativeRuntimeErrors(block) }
 
+    private fun rememberHandle(sandboxId: String, name: String) {
+        drainReleasedHandles()
+        handleNames[sandboxId] = name
+    }
+
+    internal fun drainReleasedHandles() {
+        while (true) {
+            val ref = releasedHandleQueue.poll() ?: break
+            val handleId = trackedHandles.remove(ref) ?: continue
+            handleNames.remove(handleId)
+            if (!closed) {
+                runCatching { client.releaseSandboxHandle(handleId) }
+            }
+        }
+    }
+
+    override fun releaseSandboxHandle(sandboxId: String) {
+        drainReleasedHandles()
+        handleNames.remove(sandboxId)
+        if (!closed) {
+            runCatching { client.releaseSandboxHandle(sandboxId) }
+        }
+    }
+
+    override fun trackSandboxHandle(owner: Any, sandboxId: String) {
+        drainReleasedHandles()
+        if (!closed) {
+            trackedHandles[WeakReference(owner, releasedHandleQueue)] = sandboxId
+        }
+    }
+
+    override val defaultSnapshotFull: Boolean get() = kind != "cloud"
+
     override suspend fun hostCapabilities(): HostCapabilities =
         HostCapabilities(
             protocol = "native-$kind",
@@ -97,14 +138,18 @@ class NativeRuntimeEngine private constructor(
         val replyJson = runBlockingIo { client.createSandbox(specJson) }
         val obj = JsonCodec.parseObject(replyJson)
         val name = obj.string("name") ?: config.name
-        return SandboxCreateResult(sandboxId = name, name = name, agentVersion = RustCore.version(), inWorker = false)
+        val sandboxId = obj.string("sandboxId") ?: name
+        rememberHandle(sandboxId, name)
+        return SandboxCreateResult(sandboxId = sandboxId, name = name, agentVersion = RustCore.version(), inWorker = false)
     }
 
     override suspend fun startSandbox(name: String): SandboxCreateResult {
         val replyJson = runBlockingIo { client.startSandbox(name) }
         val obj = JsonCodec.parseObject(replyJson)
         val resolved = obj.string("name") ?: name
-        return SandboxCreateResult(sandboxId = resolved, name = resolved, agentVersion = RustCore.version(), inWorker = false)
+        val sandboxId = obj.string("sandboxId") ?: resolved
+        rememberHandle(sandboxId, resolved)
+        return SandboxCreateResult(sandboxId = sandboxId, name = resolved, agentVersion = RustCore.version(), inWorker = false)
     }
 
     override suspend fun sshExec(
@@ -166,14 +211,14 @@ class NativeRuntimeEngine private constructor(
         val replyJson = runBlockingIo { client.sandboxPing(sandboxId) }
         val obj = JsonCodec.parseObject(replyJson)
         return SandboxPingResult(
-            name = sandboxId,
+            name = handleNames[sandboxId] ?: sandboxId,
             latencyMs = (obj.double("latencyMs") ?: 0.0).toLong(),
         )
     }
 
     override suspend fun sandboxTouch(sandboxId: String): SandboxTouchResult {
         runBlockingIo { client.sandboxTouch(sandboxId) }
-        return SandboxTouchResult(name = sandboxId, activitySeq = 1L)
+        return SandboxTouchResult(name = handleNames[sandboxId] ?: sandboxId, activitySeq = 1L)
     }
 
     override suspend fun sandboxModify(sandboxId: String, options: ModifyOptions): SandboxModificationPlan {
@@ -199,8 +244,10 @@ class NativeRuntimeEngine private constructor(
         val replyJson = runBlockingIo { client.sandboxFork(sandboxId, newName) }
         val obj = JsonCodec.parseObject(replyJson)
         val name = obj.string("name") ?: newName
+        val forkedId = obj.string("sandboxId") ?: name
+        rememberHandle(forkedId, name)
         return SandboxCreateResult(
-            sandboxId = obj.string("sandboxId") ?: name,
+            sandboxId = forkedId,
             name = name,
             agentVersion = RustCore.version(),
             inWorker = false,
@@ -209,16 +256,19 @@ class NativeRuntimeEngine private constructor(
 
     override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult {
         val replyJson = runBlockingIo { client.sandboxSuspend(sandboxId, snapshotId.ifBlank { null }) }
+        handleNames.remove(sandboxId)
         val obj = JsonCodec.parseObject(replyJson)
         return SuspendResult(bytes = obj.long("bytes") ?: 0L)
     }
 
     override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult {
-        sandboxStop(sandboxId)
-        val replyJson = runBlockingIo { client.startSandbox(sandboxId) }
+        val replyJson = runBlockingIo { client.restartSandbox(sandboxId) }
         val obj = JsonCodec.parseObject(replyJson)
-        val name = obj.string("name") ?: sandboxId
-        return SandboxCreateResult(sandboxId = name, name = name)
+        val fallbackName = handleNames[sandboxId] ?: sandboxId
+        val resolvedName = obj.string("name") ?: fallbackName
+        val newSandboxId = obj.string("sandboxId") ?: resolvedName
+        rememberHandle(newSandboxId, resolvedName)
+        return SandboxCreateResult(sandboxId = newSandboxId, name = resolvedName)
     }
 
     override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) {
@@ -227,6 +277,7 @@ class NativeRuntimeEngine private constructor(
 
     override suspend fun sandboxDestroy(sandboxId: String) {
         runBlockingIo { client.destroySandbox(sandboxId) }
+        handleNames.remove(sandboxId)
     }
 
     override suspend fun listSandboxes(): SandboxPage {
@@ -237,6 +288,22 @@ class NativeRuntimeEngine private constructor(
             SandboxInfo.fromJson(entry)
         }.orEmpty()
         return SandboxPage(items = items, nextCursor = obj.string("nextCursor"))
+    }
+
+    override suspend fun getSandboxHandle(name: String): Pair<String, SandboxInfo>? {
+        val replyJson = try {
+            runBlockingIo { client.getSandbox(name) }
+        } catch (_: SandboxNotFoundException) {
+            return null
+        }
+        val obj = JsonCodec.parseObject(replyJson)
+        val resolvedName = obj.string("name") ?: name
+        val sandboxId = obj.string("sandboxId") ?: resolvedName
+        val infoObj = obj.obj("info")
+            ?: throw ProtocolException("missing required object field 'info'")
+        val info = SandboxInfo.fromJson(infoObj)
+        rememberHandle(sandboxId, info.name)
+        return sandboxId to info
     }
 
     override suspend fun removeSandbox(name: String) {
@@ -289,7 +356,12 @@ class NativeRuntimeEngine private constructor(
     }
 
     private suspend fun resolveSandboxForJob(jobId: String): String {
-        jobSandboxes[jobId]?.let { return it }
+        jobSandboxes[jobId]?.let { cached ->
+            if (!cached.startsWith("__msb_handle:") || handleNames.containsKey(cached)) {
+                return cached
+            }
+            jobSandboxes.remove(jobId, cached)
+        }
         for (sb in listSandboxes().items) {
             val page = runCatching { listJobs(sb.name, includeAll = true, limit = 100, cursor = null) }.getOrNull()
                 ?: continue
@@ -312,7 +384,7 @@ class NativeRuntimeEngine private constructor(
         val optsJson = encodeExecOptions(args, options)
         val replyJson = runBlockingIo { client.startJob(sandboxId, cmd, optsJson) }
         val info = JobInfo.fromJson(JsonCodec.parseObject(replyJson))
-        jobSandboxes[info.id] = sandboxId
+        jobSandboxes[info.id] = handleNames[sandboxId] ?: sandboxId
         return info
     }
 
@@ -328,36 +400,36 @@ class NativeRuntimeEngine private constructor(
         val items = obj.array("items")?.elements?.mapNotNull { el ->
             (el as? JsonObject)?.let { JobInfo.fromJson(it) }
         }.orEmpty()
+        val ownerName = handleNames[sandboxId] ?: sandboxId
         for (item in items) {
-            jobSandboxes[item.id] = sandboxId
+            jobSandboxes[item.id] = ownerName
         }
         return JobPage(items = items, nextCursor = obj.string("nextCursor"))
     }
 
-    override suspend fun inspectJob(jobId: String): JobInfo {
-        val sandboxId = resolveSandboxForJob(jobId)
+    override suspend fun inspectJob(sandboxId: String, jobId: String): JobInfo {
         val replyJson = runBlockingIo { client.inspectJob(sandboxId, jobId) }
         return JobInfo.fromJson(JsonCodec.parseObject(replyJson))
     }
 
-    override suspend fun waitJob(jobId: String): JobExit {
-        val sandboxId = resolveSandboxForJob(jobId)
+    override suspend fun waitJob(sandboxId: String, jobId: String): JobExit {
         val replyJson = runBlockingIo { client.waitJob(sandboxId, jobId) }
         return JobExit.fromJson(JsonCodec.parseObject(replyJson))
     }
 
-    override suspend fun signalJob(jobId: String, signal: Int) {
-        val sandboxId = resolveSandboxForJob(jobId)
+    override suspend fun signalJob(sandboxId: String, jobId: String, signal: Int) {
         runBlockingIo { client.signalJob(sandboxId, jobId, signal) }
     }
 
-    override suspend fun killJob(jobId: String) {
-        val sandboxId = resolveSandboxForJob(jobId)
+    override suspend fun killJob(sandboxId: String, jobId: String) {
         runBlockingIo { client.killJob(sandboxId, jobId) }
     }
 
-    override suspend fun jobLogs(jobId: String, options: JobLogOptions): List<JobLogEntry> {
-        val sandboxId = resolveSandboxForJob(jobId)
+    override suspend fun jobLogs(
+        sandboxId: String,
+        jobId: String,
+        options: JobLogOptions,
+    ): List<JobLogEntry> {
         val optsJson = jsonObject {
             putIfNotNull("tail", options.tail)
             putIfNotNull("since", options.since)
@@ -371,6 +443,21 @@ class NativeRuntimeEngine private constructor(
             (el as? JsonObject)?.let { JobLogEntry.fromJson(it) }
         }
     }
+
+    override suspend fun inspectJob(jobId: String): JobInfo =
+        inspectJob(resolveSandboxForJob(jobId), jobId)
+
+    override suspend fun waitJob(jobId: String): JobExit =
+        waitJob(resolveSandboxForJob(jobId), jobId)
+
+    override suspend fun signalJob(jobId: String, signal: Int) =
+        signalJob(resolveSandboxForJob(jobId), jobId, signal)
+
+    override suspend fun killJob(jobId: String) =
+        killJob(resolveSandboxForJob(jobId), jobId)
+
+    override suspend fun jobLogs(jobId: String, options: JobLogOptions): List<JobLogEntry> =
+        jobLogs(resolveSandboxForJob(jobId), jobId, options)
 
     override suspend fun fsRead(sandboxId: String, path: String): ByteArray {
         val replyJson = runBlockingIo { client.fsRead(sandboxId, path) }
@@ -467,20 +554,72 @@ class NativeRuntimeEngine private constructor(
         runBlockingIo { client.removeSnapshot(nameOrGroup) }
     }
 
+    override suspend fun removeSnapshotById(id: String) {
+        runBlockingIo { client.removeSnapshotById(id) }
+    }
+
     override suspend fun restoreSnapshot(snapshotNameOrId: String, overrides: RestoreOverrides): SandboxCreateResult {
         val overridesJson = overrides.toJson(snapshotNameOrId).toJsonString()
         val replyJson = runBlockingIo { client.restoreSnapshot(snapshotNameOrId, overridesJson) }
         val obj = JsonCodec.parseObject(replyJson)
         val name = obj.string("name") ?: overrides.name ?: snapshotNameOrId
+        val restoredId = obj.string("sandboxId") ?: name
+        rememberHandle(restoredId, name)
         return SandboxCreateResult(
-            sandboxId = obj.string("sandboxId") ?: name,
+            sandboxId = restoredId,
             name = name,
             agentVersion = RustCore.version(),
             inWorker = false,
         )
     }
 
+    override suspend fun createService(slug: String, sandbox: String, port: Int): ServiceInfo {
+        val validatedPort = validateServicePort(port)
+        val replyJson = runBlockingIo { client.createService(slug, sandbox, validatedPort) }
+        return ServiceInfo.fromJson(JsonCodec.parseObject(replyJson))
+    }
+
+    override suspend fun getService(slug: String): ServiceInfo {
+        val replyJson = runBlockingIo { client.getService(slug) }
+        return ServiceInfo.fromJson(JsonCodec.parseObject(replyJson))
+    }
+
+    override suspend fun listServices(options: ServiceListOptions): ServiceInfoPage {
+        val optsObj = options.toJson()
+        val optsJson = if (optsObj.fields.isEmpty()) null else optsObj.toJsonString()
+        val replyJson = runBlockingIo { client.listServices(optsJson) }
+        val obj = JsonCodec.parseObject(replyJson)
+        val services = obj.array("services")?.elements?.mapNotNull { item ->
+            (item as? JsonObject)?.let { ServiceInfo.fromJson(it) }
+        }.orEmpty()
+        return ServiceInfoPage(services = services, nextCursor = obj.string("nextCursor"))
+    }
+
+    override suspend fun updateService(slug: String, sandbox: String, port: Int): ServiceInfo {
+        val validatedPort = validateServicePort(port)
+        val replyJson = runBlockingIo { client.updateService(slug, sandbox, validatedPort) }
+        return ServiceInfo.fromJson(JsonCodec.parseObject(replyJson))
+    }
+
+    override suspend fun enableService(slug: String): ServiceInfo {
+        val replyJson = runBlockingIo { client.enableService(slug) }
+        return ServiceInfo.fromJson(JsonCodec.parseObject(replyJson))
+    }
+
+    override suspend fun disableService(slug: String): ServiceInfo {
+        val replyJson = runBlockingIo { client.disableService(slug) }
+        return ServiceInfo.fromJson(JsonCodec.parseObject(replyJson))
+    }
+
+    override suspend fun removeService(slug: String) {
+        runBlockingIo { client.removeService(slug) }
+    }
+
     override fun close() {
+        closed = true
+        drainReleasedHandles()
+        trackedHandles.clear()
+        handleNames.clear()
         client.close()
     }
 }
@@ -508,6 +647,14 @@ class RemoteContext(options: RemoteContextOptions) : AutoCloseable {
     fun sandbox(name: String = "sandbox"): SandboxBuilder =
         Sandbox.builder(name, engine)
 
+    /** Create a fluent [ServiceBuilder] bound to this Managed Cloud context. */
+    fun service(slug: String): ServiceBuilder =
+        Service.builder(slug, engine)
+
+    /** Create a fluent [VolumeBuilder] bound to this Managed Cloud context. */
+    fun volume(name: String): VolumeBuilder =
+        Volume.builder(name, engine)
+
     override fun close() = engine.close()
 
     companion object {
@@ -517,6 +664,13 @@ class RemoteContext(options: RemoteContextOptions) : AutoCloseable {
         /** Construct from a named profile in `~/.microsandbox/config.json`. */
         fun fromProfile(name: String): RemoteContext = RemoteContext(RemoteContextOptions(profile = name))
     }
+}
+
+private fun validateServicePort(port: Int): UShort {
+    if (port !in 1..65535) {
+        throw InvalidConfigException("service target port must be between 1 and 65535 (got $port)")
+    }
+    return port.toUShort()
 }
 
 private fun encodeExecOptions(args: List<String>, options: BuiltExecOptions?): String? {
@@ -570,8 +724,16 @@ private inline fun <T> mapNativeRuntimeErrors(block: () -> T): T {
         throw SnapshotNotFoundException.raw(e.detail)
     } catch (e: NativeBridgeException.SnapshotAlreadyExists) {
         throw SnapshotAlreadyExistsException.raw(e.detail)
+    } catch (e: NativeBridgeException.ServiceNotFound) {
+        throw ServiceNotFoundException.raw(e.detail, e)
+    } catch (e: NativeBridgeException.ServiceAlreadyExists) {
+        throw ServiceAlreadyExistsException.raw(e.detail, e)
+    } catch (e: NativeBridgeException.ServiceException) {
+        throw ServiceException.fromNative(e.metadataJson, e.detail, e)
     } catch (e: NativeBridgeException.Unsupported) {
         throw UnsupportedOperationMicrosandboxException(e.detail)
+    } catch (e: NativeBridgeException.ConnectFailed) {
+        throw ConnectionFailedException(e.detail, e)
     } catch (e: NativeBridgeException.Transport) {
         throw SandboxRuntimeException(e.detail)
     }

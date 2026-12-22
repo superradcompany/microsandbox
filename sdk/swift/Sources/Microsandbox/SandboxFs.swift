@@ -66,10 +66,20 @@ public struct FsMetadata: Sendable, Codable, Equatable {
 public final class SandboxFsOps: Sendable {
     private let sandboxId: String
     private let engine: any SandboxEngine
+    private let handleLease: SandboxHandleLease?
 
-    public init(sandboxId: String, engine: any SandboxEngine) {
+    public convenience init(sandboxId: String, engine: any SandboxEngine) {
+        self.init(sandboxId: sandboxId, engine: engine, handleLease: nil)
+    }
+
+    internal init(
+        sandboxId: String,
+        engine: any SandboxEngine,
+        handleLease: SandboxHandleLease?
+    ) {
         self.sandboxId = sandboxId
         self.engine = engine
+        self.handleLease = handleLease
     }
 
     public func read(_ path: String) async throws -> Data {

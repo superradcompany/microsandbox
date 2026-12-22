@@ -185,6 +185,113 @@ struct RustCoreBridgeTests {
         try await Volume.remove("single-path-vol", engine: rustEngine)
     }
 
+    @Test("RustBridgeClient.releaseSandboxHandle releases retained handle tokens cleanly")
+    func releaseSandboxHandleReleasesRetainedToken() throws {
+        let client = try RustBridgeClient { method, _ in
+            switch method {
+            case "msb.sandbox.create", "msb.sandbox.start":
+                return #"{"sandboxId":"sbx-release-1","name":"release-demo","createdAt":"2026-12-10T20:00:00Z"}"#
+            case "msb.sandbox.info":
+                return #"{"id":"sbx-release-1","name":"release-demo","status":"running","createdAt":"2026-12-10T20:00:00Z"}"#
+            case "msb.sandbox.metrics":
+                return #"{"cpuPercent":1.0,"memoryBytes":4096,"memoryLimitBytes":134217728,"uptimeMs":100}"#
+            default:
+                return "{}"
+            }
+        }
+
+        let cfg = Sandbox.builder("release-demo")
+            .image("alpine")
+            .cpus(1)
+            .memory(Size.mib(128))
+            .disableNetwork()
+            .build()
+
+        func extractSandboxId(_ json: String) throws -> String {
+            let data = try #require(json.data(using: .utf8))
+            let obj = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            return try #require(obj["sandboxId"] as? String)
+        }
+
+        let operations: [() throws -> String] = [
+            { try client.createSandbox(cfg) },
+            { try client.startSandbox(name: "release-demo") },
+            { try client.getSandbox(name: "release-demo") },
+        ]
+
+        for op in operations {
+            let handle = try extractSandboxId(try op())
+            #expect(handle.hasPrefix("__msb_handle:"))
+            let metrics = try client.sandboxMetrics(name: handle)
+            #expect(metrics.contains("134217728"))
+
+            client.releaseSandboxHandle(handle)
+            // Releasing an already-released token or a plain name is a safe no-op.
+            client.releaseSandboxHandle(handle)
+            client.releaseSandboxHandle("release-demo")
+
+            do {
+                _ = try client.sandboxMetrics(name: handle)
+                Issue.record("Expected released handle \(handle) to be rejected with sandboxNotFound")
+            } catch let err as MicrosandboxError {
+                #expect(err.code == .sandboxNotFound)
+            }
+        }
+    }
+
+    @Test("RustBackedSandboxEngine releases discarded outer rustClient handles on createSandbox and startSandbox")
+    func rustBackedEngineDoesNotLeakOuterHandlesOnCreateAndStart() async throws {
+        let mock = MockSandboxEngine()
+        let rustEngine = try RustBackedSandboxEngine(wrapping: mock)
+
+        let iterations = 3
+        for idx in 0..<iterations {
+            let name = "outer-handle-check-\(idx)"
+            let cfg = Sandbox.builder(name)
+                .image("alpine")
+                .cpus(1)
+                .memory(Size.mib(128))
+                .disableNetwork()
+                .build()
+
+            let created = try await rustEngine.createSandbox(config: cfg)
+            #expect(created.name == name)
+
+            try await rustEngine.sandboxStop(sandboxId: created.sandboxId, timeoutMs: nil)
+
+            let started = try await rustEngine.startSandbox(name: name)
+            #expect(started.name == name)
+
+            let metrics = try await rustEngine.sandboxMetrics(sandboxId: started.sandboxId)
+            #expect(metrics.memoryLimitBytes == 128 * 1024 * 1024)
+        }
+
+        // Probe the next outer handle sequence number from rustClient to confirm handles
+        // 1...(iterations * 2) were allocated by createSandbox/startSandbox and then released.
+        let probeJSON = try await Task.detached(priority: .userInitiated) {
+            try rustEngine.rustClient.getSandbox(name: "outer-handle-check-0")
+        }.value
+        let probeData = try #require(probeJSON.data(using: .utf8))
+        let probeObj = try #require(JSONSerialization.jsonObject(with: probeData) as? [String: Any])
+        let probeHandle = try #require(probeObj["sandboxId"] as? String)
+        let expectedProbeSeq = iterations * 2 + 1
+        #expect(probeHandle == "__msb_handle:\(expectedProbeSeq)")
+
+        rustEngine.rustClient.releaseSandboxHandle(probeHandle)
+
+        for seq in 1...expectedProbeSeq {
+            let handle = "__msb_handle:\(seq)"
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try rustEngine.rustClient.sandboxMetrics(name: handle)
+                }.value
+                Issue.record("Expected outer handle \(handle) to have been released")
+            } catch let err as MicrosandboxError {
+                #expect(err.code == .sandboxNotFound)
+            }
+        }
+    }
+
     @Test("Desktop macOS slice exposes LocalContext and RemoteContext through NativeRuntimeEngine")
     func nativeLocalAndCloudRuntimeEnginesInitialize() async throws {
         #expect(RustCore.hasLocalRuntime)

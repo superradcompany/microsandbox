@@ -1,0 +1,76 @@
+---
+title: Snapshots
+sidebarTitle: Snapshots
+"og:title": Kotlin SDK Cloud Snapshots reference - Microsandbox
+description: "Capture, list, inspect, restore, and remove Cloud disk snapshots in Kotlin."
+---
+
+Capture disk-only snapshots from stopped persistent Cloud sandboxes and restore them into new independent sandboxes.
+
+## Capture a disk snapshot
+
+Stop the persistent sandbox first so its root disk flushes cleanly, then capture a disk snapshot (wrap the workflow in `RemoteContext.fromEnv().use { remote -> ... }` or call `remote.close()` when finished):
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+import dev.microsandbox.Sandbox
+
+val remote = RemoteContext.fromEnv()
+val sb = Sandbox.get("workshop", remote.engine)
+sb.stop()
+
+val result = sb.snapshot("workshop-base")
+println("${result.snapshot.id} ${result.snapshot.name} (${result.sizeBytes} bytes)")
+```
+
+Pass custom labels with `snapshotWith`:
+
+```kotlin Kotlin
+val result = sb.snapshotWith("workshop-base") {
+    label("stage", "prepared")
+}
+```
+
+Full memory checkpoints (`full(true)`) are local-only and are rejected on Cloud.
+
+## List and inspect
+
+```kotlin Kotlin
+import dev.microsandbox.Snapshot
+
+val all = Snapshot.list(remote.engine)
+for (snap in all) {
+    println("${snap.id} ${snap.name} (${snap.metadata.sizeBytes} bytes)")
+}
+
+val snap = Snapshot.get("workshop-base", remote.engine)
+```
+
+## Restore into a new sandbox
+
+```kotlin Kotlin
+import dev.microsandbox.GiB
+import dev.microsandbox.Sandbox
+
+val restored = Sandbox.restoreFrom(snap)
+    .name("workshop-clone")
+    .cpus(2)
+    .memory(2.GiB)
+    .restore()
+```
+
+Do not pass an OCI `.image(...)` when restoring from a snapshot.
+
+## Remove a snapshot
+
+```kotlin Kotlin
+snap.remove()
+remote.close()
+```
+
+You can also remove a snapshot directly by name or ID with `Snapshot.remove("workshop-base", remote.engine)` before closing `remote`.
+
+## Reference
+
+- [Cloud Snapshots guide](/cloud/sandboxes/snapshots)
+- [Kotlin Sandbox SDK](/cloud/sdk/kotlin/sandbox)

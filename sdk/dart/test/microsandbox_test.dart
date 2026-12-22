@@ -179,6 +179,12 @@ void main() {
       switch (method) {
         case 'msb.sandbox.create':
           return jsonEncode({'sandboxId': 'sbx-ffi-1', 'name': 'flutter-demo'});
+        case 'msb.sandbox.info':
+          return jsonEncode({
+            'id': 'sbx-ffi-1',
+            'name': 'flutter-demo',
+            'status': 'running',
+          });
         case 'msb.sandbox.list':
           return jsonEncode({
             'items': [
@@ -194,13 +200,55 @@ void main() {
     });
     try {
       final cfg = Sandbox.builder('flutter-demo').image('alpine').disableNetwork().build();
-      expect(client.createSandbox(cfg)['name'], equals('flutter-demo'));
+      final created = client.createSandbox(cfg);
+      expect(created['name'], equals('flutter-demo'));
+      final createdHandle = created['sandboxId'] as String?;
+      expect(createdHandle, isNotNull);
+      expect(createdHandle, startsWith('__msb_handle:'));
+
+      final fetched = client.getSandbox('flutter-demo');
+      expect(fetched['name'], equals('flutter-demo'));
+      final fetchedHandle = fetched['sandboxId'] as String?;
+      expect(fetchedHandle, isNotNull);
+      expect(fetchedHandle, startsWith('__msb_handle:'));
+      expect(fetchedHandle, isNot(equals(createdHandle)));
+
+      client.releaseSandboxHandle(createdHandle!);
+      client.releaseSandboxHandle(fetchedHandle!);
+
+      final rpcCountBeforeReleasedCall = recorded.length;
+      expect(
+        () => client.stopSandbox(fetchedHandle),
+        throwsA(
+          isA<MicrosandboxException>().having(
+            (e) => e.code,
+            'code',
+            MicrosandboxErrorCode.sandboxNotFound,
+          ),
+        ),
+      );
+      expect(recorded.length, equals(rpcCountBeforeReleasedCall));
+
       expect((client.listSandboxes()['items'] as List).length, equals(1));
       expect(client.createVolume({'name': 'cache', 'kind': 'dir', 'quotaMib': 64})['name'], equals('cache'));
-      expect(recorded, containsAll(['msb.sandbox.create', 'msb.sandbox.list', 'msb.volume.create']));
+      expect(
+        recorded,
+        containsAll(['msb.sandbox.create', 'msb.sandbox.info', 'msb.sandbox.list', 'msb.volume.create']),
+      );
     } finally {
       client.close();
     }
+
+    expect(
+      () => client.releaseSandboxHandle('__msb_handle:1'),
+      throwsA(
+        isA<MicrosandboxException>().having(
+          (e) => e.code,
+          'code',
+          MicrosandboxErrorCode.runtime,
+        ),
+      ),
+    );
 
     expect(rust.hasLocalRuntime(), isTrue);
     expect(rust.hasCloudRuntime(), isTrue);

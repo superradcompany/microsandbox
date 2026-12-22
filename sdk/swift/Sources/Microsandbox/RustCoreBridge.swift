@@ -186,6 +186,10 @@ public final class RustBridgeClient: @unchecked Sendable {
         try callRust { try client.startSandbox(name: name) }
     }
 
+    public func releaseSandboxHandle(_ handleId: String) {
+        client.releaseSandboxHandle(handleId: handleId)
+    }
+
     public func stopSandbox(name: String) throws {
         try callRust { try client.stopSandbox(name: name) }
     }
@@ -270,7 +274,7 @@ internal func blockingAwait<T: Sendable>(
 /// wrapped host engine (e.g. ``WKWebViewEngine``) via `NativeBridgeTransport`.
 public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
     public let underlying: any SandboxEngine
-    private let rustClient: RustBridgeClient
+    internal let rustClient: RustBridgeClient
     private let stateLock = NSLock()
     private var pendingCreateConfigs: [String: SandboxConfig] = [:]
     private var lastCreatedRecords: [String: SandboxCreatedRecord] = [:]
@@ -328,8 +332,10 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
             guard let found = try blockingAwait({ try await self.underlying.findSandbox(name: name) }) else {
                 throw MicrosandboxError(code: .sandboxNotFound, message: "sandbox `\(name)` not found")
             }
+            defer {
+                (self.underlying as? any HandleLifecycleEngine)?.releaseSandboxHandle(found.sandboxId)
+            }
             let info = try blockingAwait { try await self.underlying.sandboxInfo(sandboxId: found.sandboxId) }
-            withLock { sandboxIdToName[found.sandboxId] = found.name }
             return try encodeJSON([
                 "id": found.sandboxId,
                 "name": info.name,
@@ -366,6 +372,9 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
             let name = (params["name"] as? String) ?? ""
             let timeoutMs = params["timeoutMs"] as? Int
             if let found = try blockingAwait({ try await self.underlying.findSandbox(name: name) }) {
+                defer {
+                    (self.underlying as? any HandleLifecycleEngine)?.releaseSandboxHandle(found.sandboxId)
+                }
                 try blockingAwait { try await self.underlying.sandboxStop(sandboxId: found.sandboxId, timeoutMs: timeoutMs) }
             }
             return "{}"
@@ -379,6 +388,9 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
             let name = (params["name"] as? String) ?? ""
             guard let found = try blockingAwait({ try await self.underlying.findSandbox(name: name) }) else {
                 throw MicrosandboxError(code: .sandboxNotFound, message: "sandbox `\(name)` not found")
+            }
+            defer {
+                (self.underlying as? any HandleLifecycleEngine)?.releaseSandboxHandle(found.sandboxId)
             }
             let metrics = try blockingAwait { try await self.underlying.sandboxMetrics(sandboxId: found.sandboxId) }
             withLock { lastMetrics[name] = metrics }
@@ -445,13 +457,26 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         return String(decoding: data, as: UTF8.self)
     }
 
+    private static func releaseDiscardedOuterHandle(
+        from replyJSON: String,
+        on client: RustBridgeClient
+    ) {
+        guard let data = replyJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let outerId = obj["sandboxId"] as? String else {
+            return
+        }
+        client.releaseSandboxHandle(outerId)
+    }
+
     // MARK: - SandboxEngine Lifecycle (Driven by sdk/rust BridgeContext)
 
     public func createSandbox(config: SandboxConfig) async throws -> SandboxCreatedRecord {
         withLock { pendingCreateConfigs[config.name] = config }
         defer { _ = withLock { pendingCreateConfigs.removeValue(forKey: config.name) } }
-        _ = try await Task.detached(priority: .userInitiated) { [rustClient] in
-            try rustClient.createSandbox(config)
+        try await Task.detached(priority: .userInitiated) { [rustClient] in
+            let replyJSON = try rustClient.createSandbox(config)
+            Self.releaseDiscardedOuterHandle(from: replyJSON, on: rustClient)
         }.value
         if let rec = withLock({ lastCreatedRecords.removeValue(forKey: config.name) }) {
             return rec
@@ -485,8 +510,9 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
     }
 
     public func startSandbox(name: String) async throws -> SandboxCreatedRecord {
-        _ = try await Task.detached(priority: .userInitiated) { [rustClient] in
-            try rustClient.startSandbox(name: name)
+        try await Task.detached(priority: .userInitiated) { [rustClient] in
+            let replyJSON = try rustClient.startSandbox(name: name)
+            Self.releaseDiscardedOuterHandle(from: replyJSON, on: rustClient)
         }.value
         if let rec = withLock({ lastCreatedRecords.removeValue(forKey: name) }) {
             return rec
@@ -738,12 +764,36 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         try await underlying.removeSnapshot(name: name)
     }
 
+    public func removeSnapshotById(id: String) async throws {
+        try await underlying.removeSnapshotById(id: id)
+    }
+
     public func restoreSnapshot(snapshot: String, overrides: RestoreOverrides) async throws -> SandboxCreatedRecord {
         if let newName = overrides.name {
             try RustCore.validateSandboxName(newName)
         }
         let rec = try await underlying.restoreSnapshot(snapshot: snapshot, overrides: overrides)
         withLock { sandboxIdToName[rec.sandboxId] = rec.name }
+        return rec
+    }
+}
+
+extension RustBackedSandboxEngine: HandleLifecycleEngine {
+    internal func releaseSandboxHandle(_ sandboxId: String) {
+        withLock { _ = sandboxIdToName.removeValue(forKey: sandboxId) }
+        (underlying as? any HandleLifecycleEngine)?.releaseSandboxHandle(sandboxId)
+    }
+
+    internal func lookupRunningSandbox(name: String) async throws -> SandboxCreatedRecord {
+        if let lifecycleEngine = underlying as? any HandleLifecycleEngine {
+            return try await lifecycleEngine.lookupRunningSandbox(name: name)
+        }
+        guard let rec = try await underlying.findRunningSandbox(name: name) else {
+            if try await underlying.findSandbox(name: name) != nil {
+                throw MicrosandboxError.sandboxNotRunning(name)
+            }
+            throw MicrosandboxError.sandboxNotFound(name)
+        }
         return rec
     }
 }
@@ -772,8 +822,20 @@ private func mapNativeError(_ error: Error) -> MicrosandboxError {
             return MicrosandboxError(code: .snapshotNotFound, message: message)
         case .SnapshotAlreadyExists(let message):
             return MicrosandboxError(code: .snapshotAlreadyExists, message: message)
+        case .ServiceNotFound(let message):
+            return MicrosandboxError(code: .serviceNotFound, message: message)
+        case .ServiceAlreadyExists(let message):
+            return MicrosandboxError(code: .serviceAlreadyExists, message: message)
+        case .ServiceError(let metadataJson, let message):
+            return MicrosandboxError(
+                code: .serviceError,
+                message: message,
+                serviceError: ServiceErrorDetails.decode(metadataJson: metadataJson)
+            )
         case .Unsupported(let message):
             return MicrosandboxError(code: .unsupported, message: message)
+        case .ConnectFailed(let detail):
+            return .connectFailed(detail)
         case .Transport(let message):
             return MicrosandboxError(code: .runtime, message: message)
         }
@@ -801,8 +863,24 @@ private func mapToNativeError(_ error: MicrosandboxError) -> NativeBridgeError {
         return .SnapshotNotFound(detail: error.message)
     case .snapshotAlreadyExists:
         return .SnapshotAlreadyExists(detail: error.message)
+    case .serviceNotFound:
+        return .ServiceNotFound(detail: error.message)
+    case .serviceAlreadyExists:
+        return .ServiceAlreadyExists(detail: error.message)
+    case .serviceError:
+        let metadataJson: String = {
+            if let details = error.serviceError,
+               let data = try? JSONEncoder().encode(details),
+               let encoded = String(data: data, encoding: .utf8) {
+                return encoded
+            }
+            return "{}"
+        }()
+        return .ServiceError(metadataJson: metadataJson, detail: error.message)
     case .unsupported, .unsupportedOperation:
         return .Unsupported(detail: error.message)
+    case .connectFailed:
+        return .ConnectFailed(detail: error.message)
     default:
         return .Transport(detail: error.message)
     }

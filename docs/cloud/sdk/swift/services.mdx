@@ -1,0 +1,69 @@
+---
+title: Services
+sidebarTitle: Services
+"og:title": Swift SDK Cloud Services reference - Microsandbox
+description: "Create, list, update, enable, disable, and remove public HTTPS Services on Cloud in Swift."
+---
+
+Publish a port on a running Cloud sandbox over a public HTTPS URL using `Service` and `RemoteContext`.
+
+## Create a Service
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let svc = try await remote.service("my-app")
+    .target("web-1", 8080)
+    .create()
+
+print(svc.url, svc.status)
+```
+
+You can also pass `engine: remote.engine` to `Service.builder("my-app").engine(remote.engine)`.
+
+## Inspect, list, and update
+
+```swift Swift
+let current = try await Service.get("my-app", engine: remote.engine)
+
+// List with optional sandbox filter, limit (1...100), and pagination cursor
+let page = try await Service.list(
+    options: ServiceListOptions(sandbox: "web-1", limit: 20),
+    engine: remote.engine
+)
+for item in page.services {
+    print(item.slug, item.url, item.status)
+}
+
+// Move target to a replacement sandbox without changing the URL
+let moved = try await current.update(sandbox: "web-2", port: 8080)
+let disabled = try await moved.disable()
+let enabled = try await disabled.enable()
+let refreshed = try await enabled.refresh()
+```
+
+## Remove a Service
+
+```swift Swift
+try await refreshed.destroy()
+```
+
+You can also remove a Service directly by slug with `try await Service.remove("my-app", engine: remote.engine)`.
+
+## Error handling
+
+Service create, update, enable, disable, and remove send one request without retrying. Catch `MicrosandboxError` and inspect the Service before retrying if a change outcome is unknown. See [Service error handling](/cloud/sdk/errors#service-changes).
+
+## Types
+
+- `ServiceStatus`: `.enabled`, `.disabled`, `.detached`, `.unknown`
+- `ServiceTarget`: `sandbox: String`, `port: Int` (`1...65535`)
+- `ServiceInfo`: `slug`, `url`, `status`, `target`, `createdAt`, `updatedAt`
+- `ServiceListOptions`: `sandbox: String?`, `limit: Int?`, `cursor: String?`
+- `ServicePage`: `services: [Service]`, `nextCursor: String?`
+
+## Reference
+
+- [Cloud Services guide](/cloud/sandboxes/services)
+- [Swift Sandbox SDK](/cloud/sdk/swift/sandbox)

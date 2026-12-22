@@ -175,6 +175,167 @@ class Volume internal constructor(
 }
 
 // ---------------------------------------------------------------------------
+// Cloud Services
+// ---------------------------------------------------------------------------
+
+enum class ServiceStatus(val wireValue: String) {
+    ENABLED("enabled"),
+    DISABLED("disabled"),
+    DETACHED("detached"),
+    UNKNOWN("unknown");
+
+    companion object {
+        fun fromWire(value: String?): ServiceStatus =
+            entries.firstOrNull { it.wireValue == value } ?: UNKNOWN
+    }
+}
+
+data class ServiceTarget(
+    val sandbox: String,
+    val port: Int,
+) {
+    companion object {
+        fun fromJson(obj: JsonObject): ServiceTarget = ServiceTarget(
+            sandbox = obj.requireString("sandbox"),
+            port = obj.int("port")
+                ?: throw ProtocolException("missing required integer field 'port'"),
+        )
+    }
+}
+
+data class ServiceInfo(
+    val slug: String,
+    val url: String,
+    val status: ServiceStatus,
+    val target: ServiceTarget? = null,
+    val createdAtIso: String? = null,
+    val updatedAtIso: String? = null,
+) {
+    companion object {
+        fun fromJson(obj: JsonObject): ServiceInfo = ServiceInfo(
+            slug = obj.requireString("slug"),
+            url = obj.requireString("url"),
+            status = ServiceStatus.fromWire(obj.string("status")),
+            target = obj.obj("target")?.let { ServiceTarget.fromJson(it) },
+            createdAtIso = obj.string("createdAt"),
+            updatedAtIso = obj.string("updatedAt"),
+        )
+    }
+}
+
+data class ServiceListOptions(
+    val sandbox: String? = null,
+    val limit: Int? = null,
+    val cursor: String? = null,
+) {
+    fun toJson(): JsonObject = jsonObject {
+        putIfNotNull("sandbox", sandbox)
+        putIfNotNull("limit", limit)
+        putIfNotNull("cursor", cursor)
+    }
+}
+
+data class ServiceInfoPage(
+    val services: List<ServiceInfo>,
+    val nextCursor: String? = null,
+)
+
+data class ServicePage(
+    val services: List<Service>,
+    val nextCursor: String? = null,
+)
+
+class ServiceBuilder(
+    private val slug: String,
+    private var _engine: SandboxEngine? = null,
+) {
+    private var _target: ServiceTarget? = null
+
+    fun target(sandbox: String, port: Int): ServiceBuilder = apply {
+        _target = ServiceTarget(sandbox = sandbox, port = port)
+    }
+
+    fun engine(engine: SandboxEngine): ServiceBuilder = apply { _engine = engine }
+
+    suspend fun create(): Service {
+        val target = _target
+            ?: throw InvalidConfigException("service '$slug' requires a target sandbox and port")
+        if (target.port !in 1..65535) {
+            throw InvalidConfigException("service target port must be between 1 and 65535 (got ${target.port})")
+        }
+        val engine = _engine ?: Microsandbox.requireDefaultEngine()
+        val info = engine.createService(slug, target.sandbox, target.port)
+        return Service(cachedInfo = info, engine = engine)
+    }
+}
+
+class Service internal constructor(
+    private var cachedInfo: ServiceInfo,
+    private val engine: SandboxEngine,
+) {
+    val slug: String get() = cachedInfo.slug
+    val url: String get() = cachedInfo.url
+    val status: ServiceStatus get() = cachedInfo.status
+    val target: ServiceTarget? get() = cachedInfo.target
+    val createdAtIso: String? get() = cachedInfo.createdAtIso
+    val updatedAtIso: String? get() = cachedInfo.updatedAtIso
+
+    suspend fun update(sandbox: String, port: Int): Service {
+        if (port !in 1..65535) {
+            throw InvalidConfigException("service target port must be between 1 and 65535 (got $port)")
+        }
+        cachedInfo = engine.updateService(slug, sandbox, port)
+        return this
+    }
+
+    suspend fun enable(): Service {
+        cachedInfo = engine.enableService(slug)
+        return this
+    }
+
+    suspend fun disable(): Service {
+        cachedInfo = engine.disableService(slug)
+        return this
+    }
+
+    suspend fun refresh(): Service {
+        cachedInfo = engine.getService(slug)
+        return this
+    }
+
+    suspend fun destroy() {
+        engine.removeService(slug)
+    }
+
+    companion object {
+        fun builder(slug: String, engine: SandboxEngine? = null): ServiceBuilder =
+            ServiceBuilder(slug, engine)
+
+        suspend fun get(slug: String, engine: SandboxEngine? = null): Service {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            return Service(resolved.getService(slug), resolved)
+        }
+
+        suspend fun list(
+            options: ServiceListOptions = ServiceListOptions(),
+            engine: SandboxEngine? = null,
+        ): ServicePage {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            val page = resolved.listServices(options)
+            return ServicePage(
+                services = page.services.map { Service(it, resolved) },
+                nextCursor = page.nextCursor,
+            )
+        }
+
+        suspend fun remove(slug: String, engine: SandboxEngine? = null) {
+            val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            resolved.removeService(slug)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Snapshots & RestoreBuilder
 // ---------------------------------------------------------------------------
 
@@ -249,7 +410,11 @@ class Snapshot internal constructor(
     val name: String get() = metadata.name
 
     suspend fun remove() {
-        engine.removeSnapshot(id)
+        if (engine is HandleAwareSandboxEngine) {
+            engine.removeSnapshotById(id)
+        } else {
+            engine.removeSnapshot(id)
+        }
     }
 
     companion object {
@@ -572,13 +737,52 @@ class JobAttachOptionsBuilder {
 class Job internal constructor(
     val id: String,
     private val engine: SandboxEngine,
+    internal val handleLease: SandboxHandleLease? = null,
 ) {
-    suspend fun inspect(): JobInfo = engine.inspectJob(id)
-    suspend fun wait(): JobExit = engine.waitJob(id)
-    suspend fun signal(signal: Int) = engine.signalJob(id, signal)
-    suspend fun kill() = engine.killJob(id)
-    suspend fun logs(options: JobLogOptions = JobLogOptions()): List<JobLogEntry> =
-        engine.jobLogs(id, options)
+    suspend fun inspect(): JobInfo {
+        val lease = handleLease
+        return if (lease != null && engine is HandleAwareSandboxEngine) {
+            engine.inspectJob(lease.id, id)
+        } else {
+            engine.inspectJob(id)
+        }
+    }
+
+    suspend fun wait(): JobExit {
+        val lease = handleLease
+        return if (lease != null && engine is HandleAwareSandboxEngine) {
+            engine.waitJob(lease.id, id)
+        } else {
+            engine.waitJob(id)
+        }
+    }
+
+    suspend fun signal(signal: Int) {
+        val lease = handleLease
+        if (lease != null && engine is HandleAwareSandboxEngine) {
+            engine.signalJob(lease.id, id, signal)
+        } else {
+            engine.signalJob(id, signal)
+        }
+    }
+
+    suspend fun kill() {
+        val lease = handleLease
+        if (lease != null && engine is HandleAwareSandboxEngine) {
+            engine.killJob(lease.id, id)
+        } else {
+            engine.killJob(id)
+        }
+    }
+
+    suspend fun logs(options: JobLogOptions = JobLogOptions()): List<JobLogEntry> {
+        val lease = handleLease
+        return if (lease != null && engine is HandleAwareSandboxEngine) {
+            engine.jobLogs(lease.id, id, options)
+        } else {
+            engine.jobLogs(id, options)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

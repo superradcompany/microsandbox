@@ -69,6 +69,7 @@ data class FsMetadata(
 class SandboxFsOps internal constructor(
     private val sandboxId: String,
     private val engine: SandboxEngine,
+    internal val handleLease: SandboxHandleLease? = null,
 ) {
     suspend fun read(path: String): ByteArray = engine.fsRead(sandboxId, path)
 

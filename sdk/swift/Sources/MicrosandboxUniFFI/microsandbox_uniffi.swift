@@ -406,6 +406,22 @@ private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
+    typealias FfiType = UInt16
+    typealias SwiftType = UInt16
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt16 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
@@ -568,6 +584,11 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func createSandbox(specJson: String) throws  -> String
 
     /**
+     * Create a Cloud Service targeting `sandbox:port` and return JSON `ServiceInfo`.
+     */
+    func createService(slug: String, sandbox: String, port: UInt16) throws  -> String
+
+    /**
      * Validate and create a named volume via `sdk/rust`.
      */
     func createVolume(specJson: String) throws  -> String
@@ -576,6 +597,16 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
      * Stop and remove a sandbox in one operation.
      */
     func destroySandbox(name: String) throws
+
+    /**
+     * Disable a Cloud Service while retaining its target and return JSON `ServiceInfo`.
+     */
+    func disableService(slug: String) throws  -> String
+
+    /**
+     * Enable a disabled Cloud Service and return JSON `ServiceInfo`.
+     */
+    func enableService(slug: String) throws  -> String
 
     /**
      * Execute the sandbox's default OCI entrypoint/CMD and return JSON output.
@@ -648,9 +679,15 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func fsWrite(name: String, path: String, dataBase64: String) throws
 
     /**
-     * Look up a sandbox by name via `sdk/rust`.
+     * Look up a sandbox by name via `sdk/rust`, returning a unique per-handle `sandboxId`,
+     * `name`, and `info` from that single backend observation.
      */
     func getSandbox(name: String) throws  -> String
+
+    /**
+     * Look up a Cloud Service by slug and return JSON `ServiceInfo`.
+     */
+    func getService(slug: String) throws  -> String
 
     /**
      * Look up a named snapshot history and return JSON `SnapshotMetadata`.
@@ -693,6 +730,11 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func listSandboxes() throws  -> String
 
     /**
+     * List one page of Cloud Services and return `{ "services": [...], "nextCursor": ... }`.
+     */
+    func listServices(optionsJson: String?) throws  -> String
+
+    /**
      * List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
      */
     func listSnapshots() throws  -> String
@@ -703,9 +745,19 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func listVolumes() throws  -> String
 
     /**
+     * Release a retained per-handle sandbox token when discarded or deallocated by the host SDK.
+     */
+    func releaseSandboxHandle(handleId: String)
+
+    /**
      * Remove a sandbox by name.
      */
     func removeSandbox(name: String) throws
+
+    /**
+     * Remove a Cloud Service and release its slug.
+     */
+    func removeService(slug: String) throws
 
     /**
      * Remove a named snapshot history.
@@ -713,9 +765,19 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func removeSnapshot(name: String) throws
 
     /**
+     * Remove a snapshot strictly by its backend ID (never falling back to name lookup on Cloud).
+     */
+    func removeSnapshotById(id: String) throws
+
+    /**
      * Remove a named volume via `sdk/rust`.
      */
     func removeVolume(name: String) throws
+
+    /**
+     * Restart an existing sandbox using its retained identity when given a handle token.
+     */
+    func restartSandbox(name: String) throws  -> String
 
     /**
      * Restore a sandbox from a snapshot name, ID, or path with optional JSON overrides.
@@ -733,7 +795,7 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
     func sandboxFork(name: String, newName: String) throws  -> String
 
     /**
-     * Inspect a sandbox by name and return JSON `SandboxInfo`.
+     * Inspect a sandbox by name or handle token and return JSON `SandboxInfo`.
      */
     func sandboxInfo(name: String) throws  -> String
 
@@ -808,6 +870,11 @@ public protocol NativeBridgeClientProtocol: AnyObject, Sendable {
      * Gracefully stop a sandbox by name.
      */
     func stopSandbox(name: String) throws
+
+    /**
+     * Update a Cloud Service's target to `sandbox:port` and return JSON `ServiceInfo`.
+     */
+    func updateService(slug: String, sandbox: String, port: UInt16) throws  -> String
 
     /**
      * Wait for a detached job to finish and return JSON `JobExit`.
@@ -920,6 +987,19 @@ open func createSandbox(specJson: String)throws  -> String  {
 }
 
     /**
+     * Create a Cloud Service targeting `sandbox:port` and return JSON `ServiceInfo`.
+     */
+open func createService(slug: String, sandbox: String, port: UInt16)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_create_service(self.uniffiClonePointer(),
+        FfiConverterString.lower(slug),
+        FfiConverterString.lower(sandbox),
+        FfiConverterUInt16.lower(port),$0
+    )
+})
+}
+
+    /**
      * Validate and create a named volume via `sdk/rust`.
      */
 open func createVolume(specJson: String)throws  -> String  {
@@ -938,6 +1018,28 @@ open func destroySandbox(name: String)throws   {try rustCallWithError(FfiConvert
         FfiConverterString.lower(name),$0
     )
 }
+}
+
+    /**
+     * Disable a Cloud Service while retaining its target and return JSON `ServiceInfo`.
+     */
+open func disableService(slug: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_disable_service(self.uniffiClonePointer(),
+        FfiConverterString.lower(slug),$0
+    )
+})
+}
+
+    /**
+     * Enable a disabled Cloud Service and return JSON `ServiceInfo`.
+     */
+open func enableService(slug: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_enable_service(self.uniffiClonePointer(),
+        FfiConverterString.lower(slug),$0
+    )
+})
 }
 
     /**
@@ -1107,12 +1209,24 @@ open func fsWrite(name: String, path: String, dataBase64: String)throws   {try r
 }
 
     /**
-     * Look up a sandbox by name via `sdk/rust`.
+     * Look up a sandbox by name via `sdk/rust`, returning a unique per-handle `sandboxId`,
+     * `name`, and `info` from that single backend observation.
      */
 open func getSandbox(name: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
     uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_sandbox(self.uniffiClonePointer(),
         FfiConverterString.lower(name),$0
+    )
+})
+}
+
+    /**
+     * Look up a Cloud Service by slug and return JSON `ServiceInfo`.
+     */
+open func getService(slug: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_service(self.uniffiClonePointer(),
+        FfiConverterString.lower(slug),$0
     )
 })
 }
@@ -1210,6 +1324,17 @@ open func listSandboxes()throws  -> String  {
 }
 
     /**
+     * List one page of Cloud Services and return `{ "services": [...], "nextCursor": ... }`.
+     */
+open func listServices(optionsJson: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_services(self.uniffiClonePointer(),
+        FfiConverterOptionString.lower(optionsJson),$0
+    )
+})
+}
+
+    /**
      * List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
      */
 open func listSnapshots()throws  -> String  {
@@ -1230,11 +1355,31 @@ open func listVolumes()throws  -> String  {
 }
 
     /**
+     * Release a retained per-handle sandbox token when discarded or deallocated by the host SDK.
+     */
+open func releaseSandboxHandle(handleId: String)  {try! rustCall() {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_release_sandbox_handle(self.uniffiClonePointer(),
+        FfiConverterString.lower(handleId),$0
+    )
+}
+}
+
+    /**
      * Remove a sandbox by name.
      */
 open func removeSandbox(name: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
     uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_sandbox(self.uniffiClonePointer(),
         FfiConverterString.lower(name),$0
+    )
+}
+}
+
+    /**
+     * Remove a Cloud Service and release its slug.
+     */
+open func removeService(slug: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_service(self.uniffiClonePointer(),
+        FfiConverterString.lower(slug),$0
     )
 }
 }
@@ -1250,6 +1395,16 @@ open func removeSnapshot(name: String)throws   {try rustCallWithError(FfiConvert
 }
 
     /**
+     * Remove a snapshot strictly by its backend ID (never falling back to name lookup on Cloud).
+     */
+open func removeSnapshotById(id: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_snapshot_by_id(self.uniffiClonePointer(),
+        FfiConverterString.lower(id),$0
+    )
+}
+}
+
+    /**
      * Remove a named volume via `sdk/rust`.
      */
 open func removeVolume(name: String)throws   {try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
@@ -1257,6 +1412,17 @@ open func removeVolume(name: String)throws   {try rustCallWithError(FfiConverter
         FfiConverterString.lower(name),$0
     )
 }
+}
+
+    /**
+     * Restart an existing sandbox using its retained identity when given a handle token.
+     */
+open func restartSandbox(name: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_restart_sandbox(self.uniffiClonePointer(),
+        FfiConverterString.lower(name),$0
+    )
+})
 }
 
     /**
@@ -1295,7 +1461,7 @@ open func sandboxFork(name: String, newName: String)throws  -> String  {
 }
 
     /**
-     * Inspect a sandbox by name and return JSON `SandboxInfo`.
+     * Inspect a sandbox by name or handle token and return JSON `SandboxInfo`.
      */
 open func sandboxInfo(name: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
@@ -1469,6 +1635,19 @@ open func stopSandbox(name: String)throws   {try rustCallWithError(FfiConverterT
         FfiConverterString.lower(name),$0
     )
 }
+}
+
+    /**
+     * Update a Cloud Service's target to `sandbox:port` and return JSON `ServiceInfo`.
+     */
+open func updateService(slug: String, sandbox: String, port: UInt16)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeNativeBridgeError_lift) {
+    uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_update_service(self.uniffiClonePointer(),
+        FfiConverterString.lower(slug),
+        FfiConverterString.lower(sandbox),
+        FfiConverterUInt16.lower(port),$0
+    )
+})
 }
 
     /**
@@ -2253,9 +2432,45 @@ public enum NativeBridgeError: Swift.Error {
          */detail: String
     )
     /**
+     * Cloud Service was not found.
+     */
+    case ServiceNotFound(
+        /**
+         * Detailed error message.
+         */detail: String
+    )
+    /**
+     * Cloud Service already exists with a different target or state.
+     */
+    case ServiceAlreadyExists(
+        /**
+         * Detailed error message.
+         */detail: String
+    )
+    /**
+     * Cloud Service change was refused or its outcome is unknown.
+     */
+    case ServiceError(
+        /**
+         * JSON object with structured Service error metadata:
+         * `{ "slug", "reason", "changeState", "retryAfterMs"?, "rawCode"?, "httpStatus"? }`.
+         */metadataJson: String,
+        /**
+         * Detailed human-readable error message.
+         */detail: String
+    )
+    /**
      * Operation is unsupported on this backend/platform.
      */
     case Unsupported(
+        /**
+         * Detailed error message.
+         */detail: String
+    )
+    /**
+     * Connection to the backend could not be established (no request was sent; nothing changed).
+     */
+    case ConnectFailed(
         /**
          * Detailed error message.
          */detail: String
@@ -2311,10 +2526,23 @@ public struct FfiConverterTypeNativeBridgeError: FfiConverterRustBuffer {
         case 9: return .SnapshotAlreadyExists(
             detail: try FfiConverterString.read(from: &buf)
             )
-        case 10: return .Unsupported(
+        case 10: return .ServiceNotFound(
             detail: try FfiConverterString.read(from: &buf)
             )
-        case 11: return .Transport(
+        case 11: return .ServiceAlreadyExists(
+            detail: try FfiConverterString.read(from: &buf)
+            )
+        case 12: return .ServiceError(
+            metadataJson: try FfiConverterString.read(from: &buf),
+            detail: try FfiConverterString.read(from: &buf)
+            )
+        case 13: return .Unsupported(
+            detail: try FfiConverterString.read(from: &buf)
+            )
+        case 14: return .ConnectFailed(
+            detail: try FfiConverterString.read(from: &buf)
+            )
+        case 15: return .Transport(
             detail: try FfiConverterString.read(from: &buf)
             )
 
@@ -2374,13 +2602,34 @@ public struct FfiConverterTypeNativeBridgeError: FfiConverterRustBuffer {
             FfiConverterString.write(detail, into: &buf)
 
 
-        case let .Unsupported(detail):
+        case let .ServiceNotFound(detail):
             writeInt(&buf, Int32(10))
             FfiConverterString.write(detail, into: &buf)
 
 
-        case let .Transport(detail):
+        case let .ServiceAlreadyExists(detail):
             writeInt(&buf, Int32(11))
+            FfiConverterString.write(detail, into: &buf)
+
+
+        case let .ServiceError(metadataJson,detail):
+            writeInt(&buf, Int32(12))
+            FfiConverterString.write(metadataJson, into: &buf)
+            FfiConverterString.write(detail, into: &buf)
+
+
+        case let .Unsupported(detail):
+            writeInt(&buf, Int32(13))
+            FfiConverterString.write(detail, into: &buf)
+
+
+        case let .ConnectFailed(detail):
+            writeInt(&buf, Int32(14))
+            FfiConverterString.write(detail, into: &buf)
+
+
+        case let .Transport(detail):
+            writeInt(&buf, Int32(15))
             FfiConverterString.write(detail, into: &buf)
 
         }
@@ -2679,7 +2928,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_func_has_cloud_runtime() != 15176) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_microsandbox_uniffi_checksum_func_has_local_runtime() != 34911) {
+    if (uniffi_microsandbox_uniffi_checksum_func_has_local_runtime() != 17484) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_func_is_runtime_installed() != 58990) {
@@ -2697,10 +2946,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_sandbox() != 19329) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_service() != 25543) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_volume() != 33281) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_destroy_sandbox() != 29802) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_disable_service() != 62076) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_enable_service() != 46438) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_default_sandbox() != 28879) {
@@ -2745,7 +3003,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_write() != 26044) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_sandbox() != 58312) {
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_sandbox() != 37104) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_service() != 48865) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_snapshot() != 22651) {
@@ -2772,19 +3033,34 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_sandboxes() != 6894) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_services() != 58640) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_snapshots() != 8911) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_volumes() != 10077) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_release_sandbox_handle() != 55869) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_sandbox() != 3006) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_service() != 14042) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot() != 56470) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot_by_id() != 38300) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_volume() != 53564) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restart_sandbox() != 63021) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restore_snapshot() != 19790) {
@@ -2796,7 +3072,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_fork() != 32312) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_info() != 22270) {
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_info() != 43682) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_logs() != 13276) {
@@ -2841,6 +3117,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_stop_sandbox() != 44267) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_update_service() != 44976) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_wait_job() != 54318) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2877,7 +3156,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_cloud() != 23848) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_local() != 36230) {
+    if (uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_local() != 15545) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_microsandbox_uniffi_checksum_constructor_nativenetworksession_new() != 13042) {

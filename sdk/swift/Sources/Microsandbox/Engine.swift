@@ -135,10 +135,24 @@ public protocol SandboxEngine: Sendable {
     func listSnapshots() async throws -> [SnapshotMetadata]
     func getSnapshot(name: String) async throws -> SnapshotMetadata
     func removeSnapshot(name: String) async throws
+    func removeSnapshotById(id: String) async throws
     func restoreSnapshot(snapshot: String, overrides: RestoreOverrides) async throws -> SandboxCreatedRecord
+
+    // MARK: Cloud Services
+    func createService(slug: String, sandbox: String, port: Int) async throws -> ServiceInfo
+    func getService(slug: String) async throws -> ServiceInfo
+    func listServices(options: ServiceListOptions) async throws -> ServiceInfoPage
+    func updateService(slug: String, sandbox: String, port: Int) async throws -> ServiceInfo
+    func enableService(slug: String) async throws -> ServiceInfo
+    func disableService(slug: String) async throws -> ServiceInfo
+    func removeService(slug: String) async throws
 }
 
 public extension SandboxEngine {
+    func removeSnapshotById(id: String) async throws {
+        try await removeSnapshot(name: id)
+    }
+
     func sshExec(
         sandboxId: String,
         command: String,
@@ -148,6 +162,41 @@ public extension SandboxEngine {
             "Native SSH sessions require a desktop (macOS/Linux) or Cloud runtime."
         )
     }
+
+    func createService(slug: String, sandbox: String, port: Int) async throws -> ServiceInfo {
+        throw MicrosandboxError.unsupportedOperation("Cloud Services require a Cloud runtime.")
+    }
+
+    func getService(slug: String) async throws -> ServiceInfo {
+        throw MicrosandboxError.unsupportedOperation("Cloud Services require a Cloud runtime.")
+    }
+
+    func listServices(options: ServiceListOptions) async throws -> ServiceInfoPage {
+        throw MicrosandboxError.unsupportedOperation("Cloud Services require a Cloud runtime.")
+    }
+
+    func updateService(slug: String, sandbox: String, port: Int) async throws -> ServiceInfo {
+        throw MicrosandboxError.unsupportedOperation("Cloud Services require a Cloud runtime.")
+    }
+
+    func enableService(slug: String) async throws -> ServiceInfo {
+        throw MicrosandboxError.unsupportedOperation("Cloud Services require a Cloud runtime.")
+    }
+
+    func disableService(slug: String) async throws -> ServiceInfo {
+        throw MicrosandboxError.unsupportedOperation("Cloud Services require a Cloud runtime.")
+    }
+
+    func removeService(slug: String) async throws {
+        throw MicrosandboxError.unsupportedOperation("Cloud Services require a Cloud runtime.")
+    }
+}
+
+/// Internal protocol for engines that retain per-handle native sandbox tokens
+/// and support single-lookup running checks.
+internal protocol HandleLifecycleEngine: SandboxEngine {
+    func releaseSandboxHandle(_ sandboxId: String)
+    func lookupRunningSandbox(name: String) async throws -> SandboxCreatedRecord
 }
 
 /// Thread-safe global storage for the default ``SandboxEngine``.

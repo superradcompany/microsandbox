@@ -1,5 +1,22 @@
 import Foundation
 
+/// Shared reference-counted lease that retains a native sandbox handle until both
+/// the owning ``Sandbox`` and every derived handle (`SandboxFsOps`, `Job`,
+/// `ExecHandle`, `ExecSink`) have been deallocated.
+internal final class SandboxHandleLease: @unchecked Sendable {
+    let id: String
+    private let engine: any SandboxEngine
+
+    init(id: String, engine: any SandboxEngine) {
+        self.id = id
+        self.engine = engine
+    }
+
+    deinit {
+        (engine as? any HandleLifecycleEngine)?.releaseSandboxHandle(id)
+    }
+}
+
 /// High-level handle to a running or managed Microsandbox.
 public final class Sandbox: Sendable {
     /// Unique runtime sandbox identifier.
@@ -17,6 +34,8 @@ public final class Sandbox: Sendable {
     /// Backing ``SandboxEngine`` powering this sandbox.
     public let engine: any SandboxEngine
 
+    internal let handleLease: SandboxHandleLease
+
     public init(
         id: String,
         name: String,
@@ -29,6 +48,7 @@ public final class Sandbox: Sendable {
         self.agentVersion = agentVersion
         self.inWorker = inWorker
         self.engine = engine
+        self.handleLease = SandboxHandleLease(id: id, engine: engine)
     }
 
     // MARK: - Default Engine Registry
@@ -101,11 +121,17 @@ public final class Sandbox: Sendable {
     /// Look up an existing running sandbox by name.
     public static func getRunning(_ name: String, engine: (any SandboxEngine)? = nil) async throws -> Sandbox {
         let resolved = try engine ?? requireDefaultEngine()
-        guard let rec = try await resolved.findRunningSandbox(name: name) else {
-            if try await resolved.findSandbox(name: name) != nil {
-                throw MicrosandboxError.sandboxNotRunning(name)
+        let rec: SandboxCreatedRecord
+        if let lifecycleEngine = resolved as? any HandleLifecycleEngine {
+            rec = try await lifecycleEngine.lookupRunningSandbox(name: name)
+        } else {
+            guard let found = try await resolved.findRunningSandbox(name: name) else {
+                if try await resolved.findSandbox(name: name) != nil {
+                    throw MicrosandboxError.sandboxNotRunning(name)
+                }
+                throw MicrosandboxError.sandboxNotFound(name)
             }
-            throw MicrosandboxError.sandboxNotFound(name)
+            rec = found
         }
         return Sandbox(
             id: rec.sandboxId,
@@ -171,7 +197,7 @@ public final class Sandbox: Sendable {
     /// Start a streaming command execution session.
     public func execStream(_ cmd: String, args: [String] = []) async throws -> ExecHandle {
         let session = try await engine.execStreamStart(sandboxId: id, cmd: cmd, args: args, options: nil)
-        return ExecHandle(stream: session.stream, control: session.control)
+        return ExecHandle(stream: session.stream, control: session.control, handleLease: handleLease)
     }
 
     /// Start a streaming command execution session with fluent ``ExecOptionsBuilder`` configuration.
@@ -186,7 +212,7 @@ public final class Sandbox: Sendable {
             args: opts.args ?? [],
             options: opts
         )
-        return ExecHandle(stream: session.stream, control: session.control)
+        return ExecHandle(stream: session.stream, control: session.control, handleLease: handleLease)
     }
 
     /// Execute the sandbox's default entrypoint/cmd.
@@ -225,7 +251,7 @@ public final class Sandbox: Sendable {
             args: opts.args ?? defaultArgs,
             options: opts
         )
-        return ExecHandle(stream: session.stream, control: session.control)
+        return ExecHandle(stream: session.stream, control: session.control, handleLease: handleLease)
     }
 
     /// Run a shell script via the sandbox's configured shell (`-c`).
@@ -256,7 +282,7 @@ public final class Sandbox: Sendable {
     /// Launch a detached background job inside the sandbox.
     public func execDetached(_ cmd: String, args: [String] = []) async throws -> Job {
         let info = try await engine.startJob(sandboxId: id, cmd: cmd, args: args, options: nil)
-        return Job(id: info.id, sandboxId: id, engine: engine)
+        return Job(id: info.id, sandboxId: id, engine: engine, handleLease: handleLease)
     }
 
     /// Launch a detached background job with fluent ``ExecOptionsBuilder`` configuration.
@@ -271,13 +297,13 @@ public final class Sandbox: Sendable {
             args: opts.args ?? [],
             options: opts
         )
-        return Job(id: info.id, sandboxId: id, engine: engine)
+        return Job(id: info.id, sandboxId: id, engine: engine, handleLease: handleLease)
     }
 
     /// Look up a detached job by ID.
     public func getJob(_ jobId: String) async throws -> Job {
         _ = try await engine.inspectJob(sandboxId: id, jobId: jobId)
-        return Job(id: jobId, sandboxId: id, engine: engine)
+        return Job(id: jobId, sandboxId: id, engine: engine, handleLease: handleLease)
     }
 
     /// List detached jobs in this sandbox.
@@ -300,7 +326,7 @@ public final class Sandbox: Sendable {
 
     /// Access guest filesystem operations.
     public func fs() -> SandboxFsOps {
-        SandboxFsOps(sandboxId: id, engine: engine)
+        SandboxFsOps(sandboxId: id, engine: engine, handleLease: handleLease)
     }
 
     // MARK: - Observability & Live Modification

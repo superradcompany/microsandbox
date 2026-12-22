@@ -132,6 +132,67 @@ interface SandboxEngine : Closeable {
 }
 
 /**
+ * Optional capability interface implemented by [SandboxEngine] backends that support
+ * Managed Cloud Services (for example, [NativeRuntimeEngine] and [RustBackedSandboxEngine]).
+ */
+interface CloudServiceEngine {
+    suspend fun createService(slug: String, sandbox: String, port: Int): ServiceInfo
+    suspend fun getService(slug: String): ServiceInfo
+    suspend fun listServices(options: ServiceListOptions = ServiceListOptions()): ServiceInfoPage
+    suspend fun updateService(slug: String, sandbox: String, port: Int): ServiceInfo
+    suspend fun enableService(slug: String): ServiceInfo
+    suspend fun disableService(slug: String): ServiceInfo
+    suspend fun removeService(slug: String)
+}
+
+suspend fun SandboxEngine.createService(slug: String, sandbox: String, port: Int): ServiceInfo =
+    (this as? CloudServiceEngine)?.createService(slug, sandbox, port)
+        ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+suspend fun SandboxEngine.getService(slug: String): ServiceInfo =
+    (this as? CloudServiceEngine)?.getService(slug)
+        ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+suspend fun SandboxEngine.listServices(options: ServiceListOptions = ServiceListOptions()): ServiceInfoPage =
+    (this as? CloudServiceEngine)?.listServices(options)
+        ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+suspend fun SandboxEngine.updateService(slug: String, sandbox: String, port: Int): ServiceInfo =
+    (this as? CloudServiceEngine)?.updateService(slug, sandbox, port)
+        ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+suspend fun SandboxEngine.enableService(slug: String): ServiceInfo =
+    (this as? CloudServiceEngine)?.enableService(slug)
+        ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+suspend fun SandboxEngine.disableService(slug: String): ServiceInfo =
+    (this as? CloudServiceEngine)?.disableService(slug)
+        ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+suspend fun SandboxEngine.removeService(slug: String): Unit =
+    (this as? CloudServiceEngine)?.removeService(slug)
+        ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+internal class SandboxHandleLease(val id: String)
+
+internal interface HandleAwareSandboxEngine {
+    val defaultSnapshotFull: Boolean
+    suspend fun getSandboxHandle(name: String): Pair<String, SandboxInfo>?
+    suspend fun removeSnapshotById(id: String)
+    fun releaseSandboxHandle(sandboxId: String)
+    fun trackSandboxHandle(owner: Any, sandboxId: String)
+    suspend fun inspectJob(sandboxId: String, jobId: String): JobInfo
+    suspend fun waitJob(sandboxId: String, jobId: String): JobExit
+    suspend fun signalJob(sandboxId: String, jobId: String, signal: Int)
+    suspend fun killJob(sandboxId: String, jobId: String)
+    suspend fun jobLogs(
+        sandboxId: String,
+        jobId: String,
+        options: JobLogOptions = JobLogOptions(),
+    ): List<JobLogEntry>
+}
+
+/**
  * Global default [SandboxEngine] holder so callers can use `Sandbox.builder(...)`,
  * `Volume.builder(...)`, and `Snapshot.list()` without threading an engine everywhere.
  */

@@ -1,0 +1,58 @@
+---
+title: Services
+sidebarTitle: Services
+"og:title": Dart SDK Cloud Services reference - Microsandbox
+description: "Create, list, update, enable, disable, and remove public HTTPS Services on Cloud in Dart."
+---
+
+Publish a port on a running Cloud sandbox over a public HTTPS URL through `RemoteContext.client`. Always close `context` in a `finally` block when your workflow finishes.
+
+## Create a Service
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+final svc = context.client.createService(
+  'my-app',
+  sandbox: 'web-1',
+  port: 8080,
+);
+print('${svc.url} (${svc.status.wireValue})');
+```
+
+## Inspect, list, update, and remove
+
+```dart Dart
+final current = context.client.getService('my-app');
+
+// Paginated listing with optional sandbox filter and limit (1..100)
+final page = context.client.listServices(sandbox: 'web-1', limit: 20);
+for (final item in page.services) {
+  print('${item.slug} -> ${item.url} (${item.status.wireValue})');
+}
+
+// Switch target without changing the public HTTPS URL
+final moved = context.client.updateService('my-app', sandbox: 'web-2', port: 8080);
+final disabled = context.client.disableService('my-app');
+final enabled = context.client.enableService('my-app');
+
+context.client.removeService('my-app');
+context.close();
+```
+
+## Error handling
+
+Service create, update, enable, disable, and remove send one request without retrying. Catch `MicrosandboxException` and inspect the Service before retrying if a change outcome is unknown. See [Service error handling](/cloud/sdk/errors#service-changes).
+
+## Types
+
+- `ServiceStatus`: `enabled`, `disabled`, `detached`, `unknown`
+- `ServiceTarget`: `sandbox` (`String`), `port` (`int`, `1..65535`)
+- `ServiceInfo`: `slug`, `url`, `status`, `target`, `createdAt`, `updatedAt`
+- `ServicePage`: `services` (`List<ServiceInfo>`), `nextCursor` (`String?`)
+
+## Reference
+
+- [Cloud Services guide](/cloud/sandboxes/services)
+- [Dart Sandbox SDK](/cloud/sdk/dart/sandbox)

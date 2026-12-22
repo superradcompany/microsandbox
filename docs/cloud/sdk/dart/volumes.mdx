@@ -1,0 +1,58 @@
+---
+title: Volumes
+sidebarTitle: Volumes
+"og:title": Dart SDK Cloud Volumes reference - Microsandbox
+description: "Create, inspect, list, mount, and remove persistent Cloud named volumes in Dart."
+---
+
+Create, inspect, list, and delete Cloud named volumes through `RemoteContext.client`, and mount them into Cloud sandboxes with `Sandbox.builder(...).volume(...)`. Always close `context` in a `finally` block when your workflow finishes.
+
+## Create, list, and inspect
+
+Cloud named volumes are directory-backed (`kind: 'dir'`), and optional quotas must be whole GiB multiples:
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+final spec = Volume.builder('reports')
+    .quota(2.gib)
+    .label('team', 'data')
+    .build();
+final created = context.client.createVolume(spec);
+print(created['name']);
+
+final info = context.client.getVolume('reports');
+print(info);
+
+final all = context.client.listVolumes();
+for (final vol in all) {
+  print(vol['name']);
+}
+```
+
+## Mount in a sandbox
+
+```dart Dart
+final config = Sandbox.builder('writer')
+    .image('alpine')
+    .volume('/data', (m) => m.named('reports'))
+    .build();
+context.client.createSandbox(config);
+context.client.shell('writer', 'echo ready > /data/status');
+context.client.destroySandbox('writer');
+```
+
+## Remove a volume
+
+Delete a named volume once no sandbox mounts it:
+
+```dart Dart
+context.client.removeVolume('reports');
+context.close();
+```
+
+## Reference
+
+- [Cloud Volumes guide](/cloud/sandboxes/volumes)
+- [Dart Sandbox SDK](/cloud/sdk/dart/sandbox)

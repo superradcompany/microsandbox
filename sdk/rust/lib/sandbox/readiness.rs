@@ -51,7 +51,9 @@ impl Sandbox {
         ))
     }
 
-    pub(crate) fn from_record(record: SandboxRecord) -> Self {
+    /// Construct a [`Sandbox`] handle from a backend [`SandboxRecord`] observation.
+    #[doc(hidden)]
+    pub fn from_record(record: SandboxRecord) -> Self {
         let mut backend = record.backend.clone();
         if let Some(remote) = record.remote_state() {
             backend = backend

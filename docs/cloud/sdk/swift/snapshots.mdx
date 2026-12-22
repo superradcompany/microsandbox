@@ -1,0 +1,68 @@
+---
+title: Snapshots
+sidebarTitle: Snapshots
+"og:title": Swift SDK Cloud Snapshots reference - Microsandbox
+description: "Capture, list, inspect, restore, and remove Cloud disk snapshots in Swift."
+---
+
+Capture disk-only snapshots from stopped persistent Cloud sandboxes and restore them into new independent sandboxes.
+
+## Capture a disk snapshot
+
+Stop the persistent sandbox first so its root disk flushes cleanly, then capture a snapshot:
+
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let sb = try await Sandbox.get("workshop", engine: remote.engine)
+try await sb.stop()
+
+let result = try await sb.snapshot("workshop-base")
+print(result.snapshot.id, result.snapshot.name, result.sizeBytes)
+```
+
+Pass custom labels with `snapshotWith`:
+
+```swift Swift
+let opts = SnapshotCaptureOptions(labels: ["stage": "prepared"])
+let result = try await sb.snapshotWith("workshop-base", options: opts)
+```
+
+Full memory checkpoints (`full: true`) are local-only and are rejected on Cloud.
+
+## List and inspect
+
+```swift Swift
+let all = try await Snapshot.list(engine: remote.engine)
+for snap in all {
+    print(snap.id, snap.name, snap.metadata.sizeBytes)
+}
+
+let snap = try await Snapshot.get("workshop-base", engine: remote.engine)
+```
+
+## Restore into a new sandbox
+
+```swift Swift
+let restored = try await Sandbox.restoreFrom(snap)
+    .name("workshop-clone")
+    .cpus(2)
+    .memory(2.gib)
+    .restore()
+```
+
+Do not pass an OCI `.image(...)` when restoring from a snapshot.
+
+## Remove a snapshot
+
+```swift Swift
+try await snap.destroy()
+```
+
+You can also remove a snapshot directly by name or ID with `try await Snapshot.remove("workshop-base", engine: remote.engine)`.
+
+## Reference
+
+- [Cloud Snapshots guide](/cloud/sandboxes/snapshots)
+- [Swift Sandbox SDK](/cloud/sdk/swift/sandbox)

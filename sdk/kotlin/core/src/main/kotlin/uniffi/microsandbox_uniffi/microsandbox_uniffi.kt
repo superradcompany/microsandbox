@@ -904,6 +904,26 @@ internal open class UniffiVTableCallbackInterfaceNativeNetworkFrameSink(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is
 // rather `InterfaceTooLargeException`, caused by too many methods
@@ -939,9 +959,15 @@ fun uniffi_microsandbox_uniffi_checksum_func_validate_sandbox_name(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_sandbox(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_service(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_volume(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_destroy_sandbox(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_disable_service(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_enable_service(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_default_sandbox(
 ): Short
@@ -973,6 +999,8 @@ fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_write(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_sandbox(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_service(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_snapshot(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_volume(
@@ -989,15 +1017,25 @@ fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_jobs(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_sandboxes(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_services(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_snapshots(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_volumes(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_release_sandbox_handle(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_sandbox(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_service(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot(
 ): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot_by_id(
+): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_volume(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restart_sandbox(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restore_snapshot(
 ): Short
@@ -1034,6 +1072,8 @@ fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_start_job(
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_start_sandbox(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_stop_sandbox(
+): Short
+fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_update_service(
 ): Short
 fun uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_wait_job(
 ): Short
@@ -1126,10 +1166,16 @@ fun uniffi_microsandbox_uniffi_fn_constructor_nativebridgeclient_new_local(`opti
 ): Pointer
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_create_sandbox(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_create_service(`ptr`: Pointer,`slug`: RustBuffer.ByValue,`sandbox`: RustBuffer.ByValue,`port`: Short,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_create_volume(`ptr`: Pointer,`specJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_destroy_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_disable_service(`ptr`: Pointer,`slug`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_enable_service(`ptr`: Pointer,`slug`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_exec_default_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_exec_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,`cmd`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
@@ -1160,6 +1206,8 @@ fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_fs_write(`ptr`: Poin
 ): Unit
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_service(`ptr`: Pointer,`slug`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_snapshot(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_volume(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
@@ -1176,16 +1224,26 @@ fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_jobs(`ptr`: Poi
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_sandboxes(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_services(`ptr`: Pointer,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_snapshots(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_volumes(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_release_sandbox_handle(`ptr`: Pointer,`handleId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_service(`ptr`: Pointer,`slug`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_snapshot(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_snapshot_by_id(`ptr`: Pointer,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_volume(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_restart_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_restore_snapshot(`ptr`: Pointer,`snapshot`: RustBuffer.ByValue,`overridesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_sandbox_config(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
@@ -1222,6 +1280,8 @@ fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_start_sandbox(`ptr`:
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_stop_sandbox(`ptr`: Pointer,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
+fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_update_service(`ptr`: Pointer,`slug`: RustBuffer.ByValue,`sandbox`: RustBuffer.ByValue,`port`: Short,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_wait_job(`ptr`: Pointer,`sandboxName`: RustBuffer.ByValue,`jobId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 fun uniffi_microsandbox_uniffi_fn_clone_nativebridgetransport(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus,
@@ -1416,7 +1476,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_func_has_cloud_runtime() != 15176.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_microsandbox_uniffi_checksum_func_has_local_runtime() != 34911.toShort()) {
+    if (lib.uniffi_microsandbox_uniffi_checksum_func_has_local_runtime() != 17484.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_func_is_runtime_installed() != 58990.toShort()) {
@@ -1434,10 +1494,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_sandbox() != 19329.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_service() != 25543.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_create_volume() != 33281.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_destroy_sandbox() != 29802.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_disable_service() != 62076.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_enable_service() != 46438.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_exec_default_sandbox() != 28879.toShort()) {
@@ -1482,7 +1551,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_fs_write() != 26044.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_sandbox() != 58312.toShort()) {
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_sandbox() != 37104.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_service() != 48865.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_get_snapshot() != 22651.toShort()) {
@@ -1509,19 +1581,34 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_sandboxes() != 6894.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_services() != 58640.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_snapshots() != 8911.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_list_volumes() != 10077.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_release_sandbox_handle() != 55869.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_sandbox() != 3006.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_service() != 14042.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot() != 56470.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_snapshot_by_id() != 38300.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_remove_volume() != 53564.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restart_sandbox() != 63021.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_restore_snapshot() != 19790.toShort()) {
@@ -1533,7 +1620,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_fork() != 32312.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_info() != 22270.toShort()) {
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_info() != 43682.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_sandbox_logs() != 13276.toShort()) {
@@ -1578,6 +1665,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_stop_sandbox() != 44267.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_update_service() != 44976.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_microsandbox_uniffi_checksum_method_nativebridgeclient_wait_job() != 54318.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1614,7 +1704,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_cloud() != 23848.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_local() != 36230.toShort()) {
+    if (lib.uniffi_microsandbox_uniffi_checksum_constructor_nativebridgeclient_new_local() != 15545.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_microsandbox_uniffi_checksum_constructor_nativenetworksession_new() != 13042.toShort()) {
@@ -1792,6 +1882,29 @@ private class JavaLangRefCleanable(
     val cleanable: java.lang.ref.Cleaner.Cleanable
 ) : UniffiCleaner.Cleanable {
     override fun clean() = cleanable.clean()
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterUShort: FfiConverter<UShort, Short> {
+    override fun lift(value: Short): UShort {
+        return value.toUShort()
+    }
+
+    override fun read(buf: ByteBuffer): UShort {
+        return lift(buf.getShort())
+    }
+
+    override fun lower(value: UShort): Short {
+        return value.toShort()
+    }
+
+    override fun allocationSize(value: UShort) = 2UL
+
+    override fun write(value: UShort, buf: ByteBuffer) {
+        buf.putShort(value.toShort())
+    }
 }
 
 /**
@@ -2099,6 +2212,11 @@ public interface NativeBridgeClientInterface {
     fun `createSandbox`(`specJson`: kotlin.String): kotlin.String
 
     /**
+     * Create a Cloud Service targeting `sandbox:port` and return JSON `ServiceInfo`.
+     */
+    fun `createService`(`slug`: kotlin.String, `sandbox`: kotlin.String, `port`: kotlin.UShort): kotlin.String
+
+    /**
      * Validate and create a named volume via `sdk/rust`.
      */
     fun `createVolume`(`specJson`: kotlin.String): kotlin.String
@@ -2107,6 +2225,16 @@ public interface NativeBridgeClientInterface {
      * Stop and remove a sandbox in one operation.
      */
     fun `destroySandbox`(`name`: kotlin.String)
+
+    /**
+     * Disable a Cloud Service while retaining its target and return JSON `ServiceInfo`.
+     */
+    fun `disableService`(`slug`: kotlin.String): kotlin.String
+
+    /**
+     * Enable a disabled Cloud Service and return JSON `ServiceInfo`.
+     */
+    fun `enableService`(`slug`: kotlin.String): kotlin.String
 
     /**
      * Execute the sandbox's default OCI entrypoint/CMD and return JSON output.
@@ -2179,9 +2307,15 @@ public interface NativeBridgeClientInterface {
     fun `fsWrite`(`name`: kotlin.String, `path`: kotlin.String, `dataBase64`: kotlin.String)
 
     /**
-     * Look up a sandbox by name via `sdk/rust`.
+     * Look up a sandbox by name via `sdk/rust`, returning a unique per-handle `sandboxId`,
+     * `name`, and `info` from that single backend observation.
      */
     fun `getSandbox`(`name`: kotlin.String): kotlin.String
+
+    /**
+     * Look up a Cloud Service by slug and return JSON `ServiceInfo`.
+     */
+    fun `getService`(`slug`: kotlin.String): kotlin.String
 
     /**
      * Look up a named snapshot history and return JSON `SnapshotMetadata`.
@@ -2224,6 +2358,11 @@ public interface NativeBridgeClientInterface {
     fun `listSandboxes`(): kotlin.String
 
     /**
+     * List one page of Cloud Services and return `{ "services": [...], "nextCursor": ... }`.
+     */
+    fun `listServices`(`optionsJson`: kotlin.String?): kotlin.String
+
+    /**
      * List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
      */
     fun `listSnapshots`(): kotlin.String
@@ -2234,9 +2373,19 @@ public interface NativeBridgeClientInterface {
     fun `listVolumes`(): kotlin.String
 
     /**
+     * Release a retained per-handle sandbox token when discarded or deallocated by the host SDK.
+     */
+    fun `releaseSandboxHandle`(`handleId`: kotlin.String)
+
+    /**
      * Remove a sandbox by name.
      */
     fun `removeSandbox`(`name`: kotlin.String)
+
+    /**
+     * Remove a Cloud Service and release its slug.
+     */
+    fun `removeService`(`slug`: kotlin.String)
 
     /**
      * Remove a named snapshot history.
@@ -2244,9 +2393,19 @@ public interface NativeBridgeClientInterface {
     fun `removeSnapshot`(`name`: kotlin.String)
 
     /**
+     * Remove a snapshot strictly by its backend ID (never falling back to name lookup on Cloud).
+     */
+    fun `removeSnapshotById`(`id`: kotlin.String)
+
+    /**
      * Remove a named volume via `sdk/rust`.
      */
     fun `removeVolume`(`name`: kotlin.String)
+
+    /**
+     * Restart an existing sandbox using its retained identity when given a handle token.
+     */
+    fun `restartSandbox`(`name`: kotlin.String): kotlin.String
 
     /**
      * Restore a sandbox from a snapshot name, ID, or path with optional JSON overrides.
@@ -2264,7 +2423,7 @@ public interface NativeBridgeClientInterface {
     fun `sandboxFork`(`name`: kotlin.String, `newName`: kotlin.String): kotlin.String
 
     /**
-     * Inspect a sandbox by name and return JSON `SandboxInfo`.
+     * Inspect a sandbox by name or handle token and return JSON `SandboxInfo`.
      */
     fun `sandboxInfo`(`name`: kotlin.String): kotlin.String
 
@@ -2339,6 +2498,11 @@ public interface NativeBridgeClientInterface {
      * Gracefully stop a sandbox by name.
      */
     fun `stopSandbox`(`name`: kotlin.String)
+
+    /**
+     * Update a Cloud Service's target to `sandbox:port` and return JSON `ServiceInfo`.
+     */
+    fun `updateService`(`slug`: kotlin.String, `sandbox`: kotlin.String, `port`: kotlin.UShort): kotlin.String
 
     /**
      * Wait for a detached job to finish and return JSON `JobExit`.
@@ -2465,6 +2629,22 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
+     * Create a Cloud Service targeting `sandbox:port` and return JSON `ServiceInfo`.
+     */
+    @Throws(NativeBridgeException::class)override fun `createService`(`slug`: kotlin.String, `sandbox`: kotlin.String, `port`: kotlin.UShort): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_create_service(
+        it, FfiConverterString.lower(`slug`),FfiConverterString.lower(`sandbox`),FfiConverterUShort.lower(`port`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
      * Validate and create a named volume via `sdk/rust`.
      */
     @Throws(NativeBridgeException::class)override fun `createVolume`(`specJson`: kotlin.String): kotlin.String {
@@ -2492,6 +2672,38 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 }
     }
 
+
+
+
+    /**
+     * Disable a Cloud Service while retaining its target and return JSON `ServiceInfo`.
+     */
+    @Throws(NativeBridgeException::class)override fun `disableService`(`slug`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_disable_service(
+        it, FfiConverterString.lower(`slug`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Enable a disabled Cloud Service and return JSON `ServiceInfo`.
+     */
+    @Throws(NativeBridgeException::class)override fun `enableService`(`slug`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_enable_service(
+        it, FfiConverterString.lower(`slug`),_status)
+}
+    }
+    )
+    }
 
 
 
@@ -2712,7 +2924,8 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
-     * Look up a sandbox by name via `sdk/rust`.
+     * Look up a sandbox by name via `sdk/rust`, returning a unique per-handle `sandboxId`,
+     * `name`, and `info` from that single backend observation.
      */
     @Throws(NativeBridgeException::class)override fun `getSandbox`(`name`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -2720,6 +2933,22 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
     uniffiRustCallWithError(NativeBridgeException) { _status ->
     UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_sandbox(
         it, FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Look up a Cloud Service by slug and return JSON `ServiceInfo`.
+     */
+    @Throws(NativeBridgeException::class)override fun `getService`(`slug`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_get_service(
+        it, FfiConverterString.lower(`slug`),_status)
 }
     }
     )
@@ -2854,6 +3083,22 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
+     * List one page of Cloud Services and return `{ "services": [...], "nextCursor": ... }`.
+     */
+    @Throws(NativeBridgeException::class)override fun `listServices`(`optionsJson`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_list_services(
+        it, FfiConverterOptionalString.lower(`optionsJson`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
      * List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
      */
     @Throws(NativeBridgeException::class)override fun `listSnapshots`(): kotlin.String {
@@ -2886,6 +3131,20 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
+     * Release a retained per-handle sandbox token when discarded or deallocated by the host SDK.
+     */override fun `releaseSandboxHandle`(`handleId`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_release_sandbox_handle(
+        it, FfiConverterString.lower(`handleId`),_status)
+}
+    }
+
+
+
+
+    /**
      * Remove a sandbox by name.
      */
     @Throws(NativeBridgeException::class)override fun `removeSandbox`(`name`: kotlin.String)
@@ -2894,6 +3153,21 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
     uniffiRustCallWithError(NativeBridgeException) { _status ->
     UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_sandbox(
         it, FfiConverterString.lower(`name`),_status)
+}
+    }
+
+
+
+
+    /**
+     * Remove a Cloud Service and release its slug.
+     */
+    @Throws(NativeBridgeException::class)override fun `removeService`(`slug`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_service(
+        it, FfiConverterString.lower(`slug`),_status)
 }
     }
 
@@ -2916,6 +3190,21 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
+     * Remove a snapshot strictly by its backend ID (never falling back to name lookup on Cloud).
+     */
+    @Throws(NativeBridgeException::class)override fun `removeSnapshotById`(`id`: kotlin.String)
+        =
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_remove_snapshot_by_id(
+        it, FfiConverterString.lower(`id`),_status)
+}
+    }
+
+
+
+
+    /**
      * Remove a named volume via `sdk/rust`.
      */
     @Throws(NativeBridgeException::class)override fun `removeVolume`(`name`: kotlin.String)
@@ -2927,6 +3216,22 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 }
     }
 
+
+
+
+    /**
+     * Restart an existing sandbox using its retained identity when given a handle token.
+     */
+    @Throws(NativeBridgeException::class)override fun `restartSandbox`(`name`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_restart_sandbox(
+        it, FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
 
 
 
@@ -2979,7 +3284,7 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 
 
     /**
-     * Inspect a sandbox by name and return JSON `SandboxInfo`.
+     * Inspect a sandbox by name or handle token and return JSON `SandboxInfo`.
      */
     @Throws(NativeBridgeException::class)override fun `sandboxInfo`(`name`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -3214,6 +3519,22 @@ open class NativeBridgeClient: Disposable, AutoCloseable, NativeBridgeClientInte
 }
     }
 
+
+
+
+    /**
+     * Update a Cloud Service's target to `sandbox:port` and return JSON `ServiceInfo`.
+     */
+    @Throws(NativeBridgeException::class)override fun `updateService`(`slug`: kotlin.String, `sandbox`: kotlin.String, `port`: kotlin.UShort): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(NativeBridgeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_microsandbox_uniffi_fn_method_nativebridgeclient_update_service(
+        it, FfiConverterString.lower(`slug`),FfiConverterString.lower(`sandbox`),FfiConverterUShort.lower(`port`),_status)
+}
+    }
+    )
+    }
 
 
 
@@ -4402,9 +4723,71 @@ sealed class NativeBridgeException: kotlin.Exception() {
     }
 
     /**
+     * Cloud Service was not found.
+     */
+    class ServiceNotFound(
+
+        /**
+         * Detailed error message.
+         */
+        val `detail`: kotlin.String
+        ) : NativeBridgeException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+
+    /**
+     * Cloud Service already exists with a different target or state.
+     */
+    class ServiceAlreadyExists(
+
+        /**
+         * Detailed error message.
+         */
+        val `detail`: kotlin.String
+        ) : NativeBridgeException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+
+    /**
+     * Cloud Service change was refused or its outcome is unknown.
+     */
+    class ServiceException(
+
+        /**
+         * JSON object with structured Service error metadata:
+         * `{ "slug", "reason", "changeState", "retryAfterMs"?, "rawCode"?, "httpStatus"? }`.
+         */
+        val `metadataJson`: kotlin.String,
+
+        /**
+         * Detailed human-readable error message.
+         */
+        val `detail`: kotlin.String
+        ) : NativeBridgeException() {
+        override val message
+            get() = "metadataJson=${ `metadataJson` }, detail=${ `detail` }"
+    }
+
+    /**
      * Operation is unsupported on this backend/platform.
      */
     class Unsupported(
+
+        /**
+         * Detailed error message.
+         */
+        val `detail`: kotlin.String
+        ) : NativeBridgeException() {
+        override val message
+            get() = "detail=${ `detail` }"
+    }
+
+    /**
+     * Connection to the backend could not be established (no request was sent; nothing changed).
+     */
+    class ConnectFailed(
 
         /**
          * Detailed error message.
@@ -4472,10 +4855,23 @@ public object FfiConverterTypeNativeBridgeError : FfiConverterRustBuffer<NativeB
             9 -> NativeBridgeException.SnapshotAlreadyExists(
                 FfiConverterString.read(buf),
                 )
-            10 -> NativeBridgeException.Unsupported(
+            10 -> NativeBridgeException.ServiceNotFound(
                 FfiConverterString.read(buf),
                 )
-            11 -> NativeBridgeException.Transport(
+            11 -> NativeBridgeException.ServiceAlreadyExists(
+                FfiConverterString.read(buf),
+                )
+            12 -> NativeBridgeException.ServiceException(
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
+                )
+            13 -> NativeBridgeException.Unsupported(
+                FfiConverterString.read(buf),
+                )
+            14 -> NativeBridgeException.ConnectFailed(
+                FfiConverterString.read(buf),
+                )
+            15 -> NativeBridgeException.Transport(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -4529,7 +4925,28 @@ public object FfiConverterTypeNativeBridgeError : FfiConverterRustBuffer<NativeB
                 4UL
                 + FfiConverterString.allocationSize(value.`detail`)
             )
+            is NativeBridgeException.ServiceNotFound -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is NativeBridgeException.ServiceAlreadyExists -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is NativeBridgeException.ServiceException -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`metadataJson`)
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
             is NativeBridgeException.Unsupported -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`detail`)
+            )
+            is NativeBridgeException.ConnectFailed -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
                 + FfiConverterString.allocationSize(value.`detail`)
@@ -4589,13 +5006,34 @@ public object FfiConverterTypeNativeBridgeError : FfiConverterRustBuffer<NativeB
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is NativeBridgeException.Unsupported -> {
+            is NativeBridgeException.ServiceNotFound -> {
                 buf.putInt(10)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
-            is NativeBridgeException.Transport -> {
+            is NativeBridgeException.ServiceAlreadyExists -> {
                 buf.putInt(11)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is NativeBridgeException.ServiceException -> {
+                buf.putInt(12)
+                FfiConverterString.write(value.`metadataJson`, buf)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is NativeBridgeException.Unsupported -> {
+                buf.putInt(13)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is NativeBridgeException.ConnectFailed -> {
+                buf.putInt(14)
+                FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+            is NativeBridgeException.Transport -> {
+                buf.putInt(15)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }

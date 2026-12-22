@@ -139,6 +139,7 @@ interface ExecStreamSession {
  */
 class ExecHandle internal constructor(
     private val session: ExecStreamSession,
+    internal val handleLease: SandboxHandleLease? = null,
 ) : Closeable {
     private val stdinTaken = AtomicBoolean(false)
     private val ended = AtomicBoolean(false)

@@ -62,7 +62,7 @@ String sandboxStatus(String name)
 Use `Sandbox.builder(name)` to configure `image`, `cpus`, `maxCpus`, `memory`, `maxMemory`, `hostname`, `env`, `label`, `workdir`, `shell`, `user`, `entrypoint`, `cmd`, `ephemeral`, `replace`, named volume mounts (`.volume('/data', (m) => m.named('reports'))`), outbound network policies (`.network((n) => n.policy(...))`), and host-bound secrets (`.network((n) => n.secretEnv(...))`).
 
 <Note>
-The Dart native cloud client (`RemoteContext.client`) does not expose Cloud snapshots, volume CRUD, live log streams, Services, or sandbox modification. You can still mount an existing Cloud named volume at sandbox creation via `.volume('/data', (m) => m.named('reports'))`, and use the CLI, REST API, or another Cloud SDK to create or delete volumes.
+The Dart native cloud client (`RemoteContext.client`) supports sandboxes, exec/SSH, guest filesystem, Cloud volumes, Cloud Services, and Cloud disk snapshots. Live log streaming and live secret modification currently use the CLI, REST API, or another Cloud SDK.
 </Note>
 
 ## Error handling
@@ -86,4 +86,7 @@ try {
 - [Cloud sandboxes overview](/cloud/sandboxes/overview)
 - [Dart execution SDK](/cloud/sdk/dart/execution)
 - [Dart filesystem SDK](/cloud/sdk/dart/filesystem)
+- [Dart volumes SDK](/cloud/sdk/dart/volumes)
+- [Dart Services SDK](/cloud/sdk/dart/services)
 - [Dart networking SDK](/cloud/sdk/dart/networking)
+- [Dart snapshots SDK](/cloud/sdk/dart/snapshots)

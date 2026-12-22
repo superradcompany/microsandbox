@@ -357,7 +357,7 @@ public final class Snapshot: Sendable {
     }
 
     public func destroy() async throws {
-        try await engine.removeSnapshot(name: id)
+        try await engine.removeSnapshotById(id: id)
     }
 }
 
@@ -665,11 +665,22 @@ public final class Job: Sendable {
     public let id: String
     private let sandboxId: String
     private let engine: any SandboxEngine
+    private let handleLease: SandboxHandleLease?
 
-    public init(id: String, sandboxId: String, engine: any SandboxEngine) {
+    public convenience init(id: String, sandboxId: String, engine: any SandboxEngine) {
+        self.init(id: id, sandboxId: sandboxId, engine: engine, handleLease: nil)
+    }
+
+    internal init(
+        id: String,
+        sandboxId: String,
+        engine: any SandboxEngine,
+        handleLease: SandboxHandleLease?
+    ) {
         self.id = id
         self.sandboxId = sandboxId
         self.engine = engine
+        self.handleLease = handleLease
     }
 
     public func inspect() async throws -> JobInfo {
@@ -875,5 +886,235 @@ public struct SuspendResult: Sendable, Codable, Equatable {
     public init(snapshotId: String, bytes: Int) {
         self.snapshotId = snapshotId
         self.bytes = bytes
+    }
+}
+
+// MARK: - Cloud Services
+
+/// Routing state of a Managed Cloud ``Service``.
+public enum ServiceStatus: String, Sendable, Codable, Hashable {
+    case enabled
+    case disabled
+    case detached
+    case unknown
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self = ServiceStatus(rawValue: raw) ?? .unknown
+    }
+}
+
+/// Target sandbox and port exposed by a Managed Cloud ``Service``.
+public struct ServiceTarget: Sendable, Codable, Equatable, Hashable {
+    public let sandbox: String
+    public let port: Int
+
+    public init(sandbox: String, port: Int) {
+        self.sandbox = sandbox
+        self.port = port
+    }
+}
+
+/// Point-in-time metadata describing a Managed Cloud ``Service``.
+public struct ServiceInfo: Sendable, Codable, Equatable {
+    public let slug: String
+    public let url: String
+    public let status: ServiceStatus
+    public let target: ServiceTarget?
+    public let createdAt: String
+    public let updatedAt: String
+
+    public init(
+        slug: String,
+        url: String,
+        status: ServiceStatus,
+        target: ServiceTarget? = nil,
+        createdAt: String = "",
+        updatedAt: String = ""
+    ) {
+        self.slug = slug
+        self.url = url
+        self.status = status
+        self.target = target
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Pagination and filtering options for ``Service/list(options:engine:)``.
+public struct ServiceListOptions: Sendable, Codable, Equatable {
+    public var sandbox: String?
+    public var limit: Int?
+    public var cursor: String?
+
+    public init(
+        sandbox: String? = nil,
+        limit: Int? = nil,
+        cursor: String? = nil
+    ) {
+        self.sandbox = sandbox
+        self.limit = limit
+        self.cursor = cursor
+    }
+}
+
+/// Wire-level paginated list of Cloud Service metadata returned by ``SandboxEngine/listServices(options:)``.
+public struct ServiceInfoPage: Sendable, Codable, Equatable {
+    public let services: [ServiceInfo]
+    public let nextCursor: String?
+
+    public init(services: [ServiceInfo], nextCursor: String? = nil) {
+        self.services = services
+        self.nextCursor = nextCursor
+    }
+}
+
+/// One page of Managed Cloud ``Service`` handles.
+public struct ServicePage: Sendable {
+    public let services: [Service]
+    public let nextCursor: String?
+
+    public init(services: [Service], nextCursor: String? = nil) {
+        self.services = services
+        self.nextCursor = nextCursor
+    }
+}
+
+/// Fluent builder for creating a Managed Cloud ``Service``.
+public final class ServiceBuilder: @unchecked Sendable {
+    private let lock = NSLock()
+    private let _slug: String
+    private var _target: ServiceTarget?
+    private var _engine: (any SandboxEngine)?
+
+    public init(_ slug: String) {
+        self._slug = slug
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    /// Set the target sandbox name and port that receive requests.
+    @discardableResult public func target(_ sandbox: String, _ port: Int) -> Self {
+        withLock { _target = ServiceTarget(sandbox: sandbox, port: port) }
+        return self
+    }
+
+    /// Bind this builder to a specific ``SandboxEngine``.
+    @discardableResult public func engine(_ engine: any SandboxEngine) -> Self {
+        withLock { _engine = engine }
+        return self
+    }
+
+    /// Create the Cloud Service without retrying.
+    public func create() async throws -> Service {
+        let (slug, target, explicitEngine) = withLock { (_slug, _target, _engine) }
+        guard let target else {
+            throw MicrosandboxError.invalidConfig("service \(slug) requires a target")
+        }
+        guard target.port >= 1 && target.port <= Int(UInt16.max) else {
+            throw MicrosandboxError.invalidConfig(
+                "service target port must be between 1 and 65535 (got \(target.port))"
+            )
+        }
+        let resolved = try explicitEngine ?? Sandbox.requireDefaultEngine()
+        let info = try await resolved.createService(
+            slug: slug,
+            sandbox: target.sandbox,
+            port: target.port
+        )
+        return Service(info: info, engine: resolved)
+    }
+}
+
+/// Handle to a Managed Cloud Service exposing a sandbox port over HTTPS.
+public final class Service: Sendable {
+    public let slug: String
+    public let url: String
+    public let status: ServiceStatus
+    public let target: ServiceTarget?
+    public let createdAt: String
+    public let updatedAt: String
+    public let cachedInfo: ServiceInfo
+    private let engine: any SandboxEngine
+
+    public init(info: ServiceInfo, engine: any SandboxEngine) {
+        self.slug = info.slug
+        self.url = info.url
+        self.status = info.status
+        self.target = info.target
+        self.createdAt = info.createdAt
+        self.updatedAt = info.updatedAt
+        self.cachedInfo = info
+        self.engine = engine
+    }
+
+    /// Create a fluent ``ServiceBuilder`` for a new Cloud Service with the given slug.
+    public static func builder(_ slug: String) -> ServiceBuilder {
+        ServiceBuilder(slug)
+    }
+
+    /// Look up an existing Cloud Service by slug.
+    public static func get(_ slug: String, engine: (any SandboxEngine)? = nil) async throws -> Service {
+        let resolved = try engine ?? Sandbox.requireDefaultEngine()
+        let info = try await resolved.getService(slug: slug)
+        return Service(info: info, engine: resolved)
+    }
+
+    /// List one page of Cloud Services.
+    public static func list(
+        options: ServiceListOptions = ServiceListOptions(),
+        engine: (any SandboxEngine)? = nil
+    ) async throws -> ServicePage {
+        let resolved = try engine ?? Sandbox.requireDefaultEngine()
+        let page = try await resolved.listServices(options: options)
+        return ServicePage(
+            services: page.services.map { Service(info: $0, engine: resolved) },
+            nextCursor: page.nextCursor
+        )
+    }
+
+    /// Remove a Cloud Service by slug and release its slug.
+    public static func remove(_ slug: String, engine: (any SandboxEngine)? = nil) async throws {
+        let resolved = try engine ?? Sandbox.requireDefaultEngine()
+        try await resolved.removeService(slug: slug)
+    }
+
+    /// Update the Cloud Service's target to `sandbox:port` and return the updated handle.
+    public func update(sandbox: String, port: Int) async throws -> Service {
+        guard port >= 1 && port <= Int(UInt16.max) else {
+            throw MicrosandboxError.invalidConfig(
+                "service target port must be between 1 and 65535 (got \(port))"
+            )
+        }
+        let info = try await engine.updateService(slug: slug, sandbox: sandbox, port: port)
+        return Service(info: info, engine: engine)
+    }
+
+    /// Enable a disabled Cloud Service and return the updated handle.
+    public func enable() async throws -> Service {
+        let info = try await engine.enableService(slug: slug)
+        return Service(info: info, engine: engine)
+    }
+
+    /// Disable a Cloud Service while retaining its target and return the updated handle.
+    public func disable() async throws -> Service {
+        let info = try await engine.disableService(slug: slug)
+        return Service(info: info, engine: engine)
+    }
+
+    /// Fetch the latest state of this Cloud Service and return a refreshed handle.
+    public func refresh() async throws -> Service {
+        let info = try await engine.getService(slug: slug)
+        return Service(info: info, engine: engine)
+    }
+
+    /// Remove this Cloud Service and release its slug.
+    public func destroy() async throws {
+        try await engine.removeService(slug: slug)
     }
 }

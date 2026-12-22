@@ -249,11 +249,37 @@ class VolumeInfo {
       );
 }
 
+/// Specification for creating a named [Volume].
+class VolumeCreateSpec {
+  final String name;
+  final String kind;
+  final int? quotaMib;
+  final int? sizeMib;
+  final Map<String, String> labels;
+
+  const VolumeCreateSpec({
+    required this.name,
+    this.kind = 'dir',
+    this.quotaMib,
+    this.sizeMib,
+    this.labels = const {},
+  });
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'kind': kind,
+        if (quotaMib != null) 'quotaMib': quotaMib,
+        if (sizeMib != null) 'sizeMib': sizeMib,
+        if (labels.isNotEmpty) 'labels': labels,
+      };
+}
+
 /// Fluent builder for creating a named [Volume].
 class VolumeBuilder {
   final String _name;
   String _kind = 'dir';
   int? _quotaMib;
+  int? _sizeMib;
   final Map<String, String> _labels = {};
 
   VolumeBuilder(this._name);
@@ -268,17 +294,25 @@ class VolumeBuilder {
     return this;
   }
 
+  VolumeBuilder size(Size size) {
+    _sizeMib = size.mib;
+    return this;
+  }
+
   VolumeBuilder label(String key, String value) {
     _labels[key] = value;
     return this;
   }
 
-  Map<String, dynamic> toJson() => {
-        'name': _name,
-        'kind': _kind,
-        if (_quotaMib != null) 'quotaMib': _quotaMib,
-        if (_labels.isNotEmpty) 'labels': _labels,
-      };
+  VolumeCreateSpec build() => VolumeCreateSpec(
+        name: _name,
+        kind: _kind,
+        quotaMib: _quotaMib,
+        sizeMib: _sizeMib,
+        labels: Map.unmodifiable(_labels),
+      );
+
+  Map<String, dynamic> toJson() => build().toJson();
 
   Future<Volume> create([WebViewBridgeEngine? engine]) =>
       (engine ?? Microsandbox.requireDefaultEngine()).createVolume(toJson());
@@ -352,4 +386,92 @@ class Job {
   Future<int> wait() => engine.waitJob(sandboxId, id);
   Future<void> signal(int sig) => engine.signalJob(sandboxId, id, sig);
   Future<void> kill() => engine.killJob(sandboxId, id);
+}
+
+/// Cloud Service status.
+enum ServiceStatus {
+  enabled('enabled'),
+  disabled('disabled'),
+  detached('detached'),
+  unknown('unknown');
+
+  final String wireValue;
+  const ServiceStatus(this.wireValue);
+
+  static ServiceStatus fromWire(String? raw) {
+    for (final s in values) {
+      if (s.wireValue == raw) return s;
+    }
+    return ServiceStatus.unknown;
+  }
+}
+
+/// Target sandbox and port for a Cloud Service.
+class ServiceTarget {
+  final String sandbox;
+  final int port;
+
+  const ServiceTarget({required this.sandbox, required this.port});
+
+  factory ServiceTarget.fromJson(Map<String, dynamic> json) => ServiceTarget(
+        sandbox: (json['sandbox'] as String?) ?? '',
+        port: (json['port'] as num?)?.toInt() ?? 0,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'sandbox': sandbox,
+        'port': port,
+      };
+}
+
+/// Metadata for a Managed Cloud Service.
+class ServiceInfo {
+  final String slug;
+  final String url;
+  final ServiceStatus status;
+  final ServiceTarget? target;
+  final String createdAt;
+  final String updatedAt;
+
+  const ServiceInfo({
+    required this.slug,
+    required this.url,
+    required this.status,
+    required this.target,
+    required this.createdAt,
+    required this.updatedAt,
+  });
+
+  factory ServiceInfo.fromJson(Map<String, dynamic> json) {
+    final rawTarget = json['target'];
+    return ServiceInfo(
+      slug: (json['slug'] as String?) ?? '',
+      url: (json['url'] as String?) ?? '',
+      status: ServiceStatus.fromWire(json['status'] as String?),
+      target: rawTarget is Map<String, dynamic> ? ServiceTarget.fromJson(rawTarget) : null,
+      createdAt: (json['createdAt'] as String?) ?? '',
+      updatedAt: (json['updatedAt'] as String?) ?? '',
+    );
+  }
+}
+
+/// Paginated list of Cloud Services.
+class ServicePage {
+  final List<ServiceInfo> services;
+  final String? nextCursor;
+
+  const ServicePage({
+    required this.services,
+    this.nextCursor,
+  });
+
+  factory ServicePage.fromJson(Map<String, dynamic> json) {
+    final rawServices = (json['services'] as List<dynamic>?) ?? const [];
+    return ServicePage(
+      services: rawServices
+          .map((e) => ServiceInfo.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      nextCursor: json['nextCursor'] as String?,
+    );
+  }
 }

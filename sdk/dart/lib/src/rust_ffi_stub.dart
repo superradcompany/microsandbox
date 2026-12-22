@@ -50,6 +50,7 @@ class RustBridgeClient {
 
   Map<String, dynamic> createSandbox(SandboxConfig config) => _unsupported();
   Map<String, dynamic> getSandbox(String name) => _unsupported();
+  void releaseSandboxHandle(String handleId) => _unsupported();
   Map<String, dynamic> listSandboxes() => _unsupported();
   Map<String, dynamic> startSandbox(String name) => _unsupported();
   void stopSandbox(String name) => _unsupported();

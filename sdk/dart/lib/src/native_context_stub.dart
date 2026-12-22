@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'builders.dart';
 import 'errors.dart';
+import 'resources.dart';
 import 'rust_ffi_stub.dart';
 import 'sandbox.dart';
 
@@ -19,6 +20,7 @@ class RustNativeClient {
 
   Map<String, dynamic> createSandbox(SandboxConfig config) => _unsupported();
   Map<String, dynamic> getSandbox(String name) => _unsupported();
+  void releaseSandboxHandle(String handleId) => _unsupported();
   Map<String, dynamic> listSandboxes() => _unsupported();
   Map<String, dynamic> startSandbox(String name) => _unsupported();
   void stopSandbox(String name) => _unsupported();
@@ -31,7 +33,35 @@ class RustNativeClient {
   ExecOutput sshExec(String name, String command, {int? inactivityTimeoutSecs}) => _unsupported();
   Uint8List fsRead(String name, String path) => _unsupported();
   void fsWrite(String name, String path, Uint8List data) => _unsupported();
-  List<dynamic> fsList(String name, String path) => _unsupported();
+  List<Map<String, dynamic>> fsList(String name, String path) => _unsupported();
+
+  Map<String, dynamic> createVolume(VolumeCreateSpec spec) => _unsupported();
+  Map<String, dynamic> getVolume(String name) => _unsupported();
+  List<Map<String, dynamic>> listVolumes() => _unsupported();
+  void removeVolume(String name) => _unsupported();
+
+  Map<String, dynamic> createSnapshot(
+    String sandboxName,
+    String name, {
+    Map<String, dynamic>? options,
+  }) =>
+      _unsupported();
+  List<Map<String, dynamic>> listSnapshots() => _unsupported();
+  Map<String, dynamic> getSnapshot(String nameOrId) => _unsupported();
+  void removeSnapshot(String nameOrId) => _unsupported();
+  void removeSnapshotById(String id) => _unsupported();
+  Map<String, dynamic> restoreSnapshot(String snapshot, {Map<String, dynamic>? overrides}) =>
+      _unsupported();
+
+  ServiceInfo createService(String slug, {required String sandbox, required int port}) =>
+      _unsupported();
+  ServiceInfo getService(String slug) => _unsupported();
+  ServicePage listServices({String? sandbox, int? limit, String? cursor}) => _unsupported();
+  ServiceInfo updateService(String slug, {required String sandbox, required int port}) =>
+      _unsupported();
+  ServiceInfo enableService(String slug) => _unsupported();
+  ServiceInfo disableService(String slug) => _unsupported();
+  void removeService(String slug) => _unsupported();
 }
 
 /// Web stub for [LocalContext].

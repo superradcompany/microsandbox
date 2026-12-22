@@ -10,11 +10,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use microsandbox::{
-    Checkpoint, Context, ContextKind, JobError, JobId, JobInfo, MicrosandboxError, Sandbox,
-    SandboxConfig, SandboxListBuilder, Snapshot, SnapshotScope,
+    Checkpoint, CloudCreateServiceRequest, CloudUpdateServiceRequest, Context, ContextKind,
+    JobError, JobId, JobInfo, MicrosandboxError, Sandbox, SandboxConfig, SandboxListBuilder,
+    Service, ServiceListBuilder, ServiceStatus, ServiceTarget, Snapshot, SnapshotScope,
     jobs::{JobLogOptions, JobOutputSource, JobState},
     sandbox::{FsEntryKind, RootfsSource, SandboxRecord, SandboxStatus, SecurityProfile},
-    snapshot::GuestFlush,
+    snapshot::{GuestFlush, SnapshotReference},
 };
 use microsandbox_types::{
     Action, Destination, DestinationGroup, Direction, NetworkPolicy, OutboundProxy, Protocol,
@@ -205,6 +206,14 @@ pub(crate) fn ensure_local_runtime_json() -> Result<String, NativeBridgeError> {
 // Functions: Sandbox Lookup & Execution
 //--------------------------------------------------------------------------------------------------
 
+/// Prefix for opaque per-handle keys retained in `NativeBridgeClient.sandboxes`.
+pub(crate) const SANDBOX_HANDLE_PREFIX: &str = "__msb_handle:";
+
+/// Return `true` if `key` is an opaque per-handle token rather than a sandbox name.
+pub(crate) fn is_sandbox_handle_key(key: &str) -> bool {
+    key.starts_with(SANDBOX_HANDLE_PREFIX)
+}
+
 /// Resolve a live retained `Sandbox` handle or look it up through `ctx`.
 pub(crate) async fn resolve_sandbox(
     ctx: &Arc<dyn Context>,
@@ -215,6 +224,12 @@ pub(crate) async fn resolve_sandbox(
         && let Some(sb) = guard.get(name)
     {
         return Ok(sb.clone());
+    }
+
+    if is_sandbox_handle_key(name) {
+        return Err(NativeBridgeError::SandboxNotFound {
+            detail: format!("sandbox handle '{name}' is no longer active"),
+        });
     }
 
     let sb = ctx
@@ -497,27 +512,51 @@ pub(crate) async fn list_sandboxes_json(
 /// Inspect a sandbox by name and return JSON `SandboxInfo`.
 pub(crate) async fn sandbox_info_json(
     ctx: &Arc<dyn Context>,
+    retained: &Mutex<HashMap<String, Sandbox>>,
     name: &str,
 ) -> Result<String, NativeBridgeError> {
-    let record = ctx
-        .sandbox_ops()
-        .get(ctx.clone(), name)
-        .await
-        .map_err(NativeBridgeError::from)?;
+    let record = resolve_sandbox_record(ctx, retained, name).await?;
     Ok(serialize_sandbox_record_info(&record, ctx.kind()).to_string())
 }
 
 /// Inspect a sandbox's persisted/active configuration and return portable JSON `SandboxConfig`.
 pub(crate) async fn sandbox_config_json(
     ctx: &Arc<dyn Context>,
+    retained: &Mutex<HashMap<String, Sandbox>>,
     name: &str,
 ) -> Result<String, NativeBridgeError> {
-    let record = ctx
-        .sandbox_ops()
+    let record = resolve_sandbox_record(ctx, retained, name).await?;
+    Ok(serialize_sandbox_record_config(&record, ctx.kind()).to_string())
+}
+
+async fn resolve_sandbox_record(
+    ctx: &Arc<dyn Context>,
+    retained: &Mutex<HashMap<String, Sandbox>>,
+    name: &str,
+) -> Result<SandboxRecord, NativeBridgeError> {
+    if is_sandbox_handle_key(name) {
+        let sb = resolve_sandbox(ctx, retained, name).await?;
+        let record = ctx
+            .sandbox_ops()
+            .get(ctx.clone(), sb.name())
+            .await
+            .map_err(NativeBridgeError::from)?;
+        if record.id() != sb.id() {
+            return Err(NativeBridgeError::from(
+                MicrosandboxError::SandboxReplaced {
+                    name: sb.name().to_owned(),
+                    expected: sb.id().to_string(),
+                    actual: record.id().to_string(),
+                },
+            ));
+        }
+        return Ok(record);
+    }
+
+    ctx.sandbox_ops()
         .get(ctx.clone(), name)
         .await
-        .map_err(NativeBridgeError::from)?;
-    Ok(serialize_sandbox_record_config(&record, ctx.kind()).to_string())
+        .map_err(NativeBridgeError::from)
 }
 
 /// Apply a resource/config modification patch to a sandbox and return JSON plan.
@@ -592,6 +631,120 @@ pub(crate) async fn sandbox_modify_json(
     })
 }
 
+struct ParsedSnapshotCaptureOptions {
+    name: Option<String>,
+    full: Option<bool>,
+    record_integrity: Option<bool>,
+    guest_flush: Option<GuestFlush>,
+    labels: Vec<(String, String)>,
+}
+
+fn parse_snapshot_capture_options(
+    options_json: Option<&str>,
+) -> Result<ParsedSnapshotCaptureOptions, NativeBridgeError> {
+    let opts_val = match options_json.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => parse_json(raw)?,
+        None => json!({}),
+    };
+    let obj = opts_val
+        .as_object()
+        .ok_or_else(|| NativeBridgeError::InvalidConfig {
+            detail: "snapshot capture options must be a JSON object".to_owned(),
+        })?;
+
+    let mut parsed = ParsedSnapshotCaptureOptions {
+        name: None,
+        full: None,
+        record_integrity: None,
+        guest_flush: None,
+        labels: Vec::new(),
+    };
+
+    for (key, value) in obj {
+        match key.as_str() {
+            "name" => match value {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return Err(NativeBridgeError::InvalidConfig {
+                            detail: "snapshot option 'name' must not be empty".to_owned(),
+                        });
+                    }
+                    parsed.name = Some(trimmed.to_owned());
+                }
+                _ => {
+                    return Err(NativeBridgeError::InvalidConfig {
+                        detail: "snapshot option 'name' must be a string".to_owned(),
+                    });
+                }
+            },
+            "full" => match value {
+                Value::Bool(b) => parsed.full = Some(*b),
+                _ => {
+                    return Err(NativeBridgeError::InvalidConfig {
+                        detail: "snapshot option 'full' must be a boolean".to_owned(),
+                    });
+                }
+            },
+            "recordIntegrity" => match value {
+                Value::Bool(b) => parsed.record_integrity = Some(*b),
+                _ => {
+                    return Err(NativeBridgeError::InvalidConfig {
+                        detail: "snapshot option 'recordIntegrity' must be a boolean".to_owned(),
+                    });
+                }
+            },
+            "guestFlush" => match value {
+                Value::String(s) => {
+                    let policy = match s.as_str() {
+                        "auto" => GuestFlush::Auto,
+                        "required" => GuestFlush::Required,
+                        "skip" => GuestFlush::Skip,
+                        other => {
+                            return Err(NativeBridgeError::InvalidConfig {
+                                detail: format!(
+                                    "snapshot option 'guestFlush' has invalid value '{other}' (expected 'auto', 'required', or 'skip')"
+                                ),
+                            });
+                        }
+                    };
+                    parsed.guest_flush = Some(policy);
+                }
+                _ => {
+                    return Err(NativeBridgeError::InvalidConfig {
+                        detail: "snapshot option 'guestFlush' must be a string".to_owned(),
+                    });
+                }
+            },
+            "labels" => match value {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        let Some(val) = v.as_str() else {
+                            return Err(NativeBridgeError::InvalidConfig {
+                                detail: format!("snapshot option 'labels.{k}' must be a string"),
+                            });
+                        };
+                        parsed.labels.push((k.clone(), val.to_owned()));
+                    }
+                }
+                _ => {
+                    return Err(NativeBridgeError::InvalidConfig {
+                        detail: "snapshot option 'labels' must be a JSON object of string values"
+                            .to_owned(),
+                    });
+                }
+            },
+            other => {
+                return Err(NativeBridgeError::InvalidConfig {
+                    detail: format!("unknown snapshot capture option '{other}'"),
+                });
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
 /// Capture a named snapshot for a sandbox and return JSON `SnapshotMetadata`.
 pub(crate) async fn sandbox_snapshot_json(
     ctx: &Arc<dyn Context>,
@@ -599,36 +752,55 @@ pub(crate) async fn sandbox_snapshot_json(
     group: &str,
     options_json: Option<&str>,
 ) -> Result<String, NativeBridgeError> {
-    let opts_val = match options_json.filter(|s| !s.trim().is_empty()) {
-        Some(raw) => parse_json(raw)?,
-        None => json!({}),
-    };
+    let opts = parse_snapshot_capture_options(options_json)?;
+
+    if ctx.kind() == ContextKind::Remote {
+        let snap_name = opts.name.as_deref().unwrap_or(group);
+        let mut builder = ctx
+            .checkpoints()
+            .builder(snap_name)
+            .from_sandbox(sandbox.name());
+        if opts.full == Some(true) {
+            builder = builder.full();
+        }
+        if opts.record_integrity == Some(true) {
+            builder = builder.record_integrity();
+        }
+        if let Some(policy) = opts.guest_flush {
+            builder = builder.guest_flush(policy);
+        }
+        for (k, v) in opts.labels {
+            builder = builder.label(k, v);
+        }
+        let config = builder.build().map_err(NativeBridgeError::from)?;
+        let checkpoint = ctx
+            .snapshot_ops()
+            .create_from(ctx.clone(), config, &sandbox.id())
+            .await
+            .map_err(NativeBridgeError::from)?;
+        let display_name = checkpoint.name().unwrap_or(snap_name);
+        let meta =
+            serialize_checkpoint_metadata(ctx, display_name, Some(sandbox.name()), &checkpoint)
+                .await;
+        return Ok(meta.to_string());
+    }
 
     let created = sandbox
         .snapshot_with(group, |mut capture| {
-            if let Some(name) = opts_val.get("name").and_then(Value::as_str) {
+            if let Some(name) = opts.name.as_deref() {
                 capture = capture.name(name);
             }
-            if opts_val.get("full").and_then(Value::as_bool) == Some(true) {
+            if opts.full == Some(true) {
                 capture = capture.full();
             }
-            if opts_val.get("recordIntegrity").and_then(Value::as_bool) == Some(true) {
+            if opts.record_integrity == Some(true) {
                 capture = capture.record_integrity();
             }
-            if let Some(flush) = opts_val.get("guestFlush").and_then(Value::as_str) {
-                let policy = match flush {
-                    "required" => GuestFlush::Required,
-                    "skip" => GuestFlush::Skip,
-                    _ => GuestFlush::Auto,
-                };
+            if let Some(policy) = opts.guest_flush {
                 capture = capture.guest_flush(policy);
             }
-            if let Some(labels) = opts_val.get("labels").and_then(Value::as_object) {
-                for (k, v) in labels {
-                    if let Some(val) = v.as_str() {
-                        capture = capture.label(k.clone(), val.to_owned());
-                    }
-                }
+            for (k, v) in opts.labels {
+                capture = capture.label(k, v);
             }
             capture
         })
@@ -688,10 +860,24 @@ pub(crate) async fn sandbox_suspend_json(
     .to_string())
 }
 
-/// List snapshot histories and return `{ "items": [SnapshotMetadata, ...] }`.
+/// List snapshot histories (or Cloud disk snapshots) and return `{ "items": [SnapshotMetadata, ...] }`.
 pub(crate) async fn list_snapshots_json(
     ctx: &Arc<dyn Context>,
 ) -> Result<String, NativeBridgeError> {
+    if ctx.kind() == ContextKind::Remote {
+        let checkpoints = ctx
+            .checkpoints()
+            .list()
+            .await
+            .map_err(NativeBridgeError::from)?;
+        let mut items = Vec::with_capacity(checkpoints.len());
+        for cp in checkpoints {
+            let group = cp.name().unwrap_or(cp.id()).to_owned();
+            items.push(serialize_checkpoint_metadata(ctx, &group, None, &cp).await);
+        }
+        return Ok(json!({ "items": items }).to_string());
+    }
+
     let groups = ctx
         .snapshots()
         .list()
@@ -704,11 +890,22 @@ pub(crate) async fn list_snapshots_json(
     Ok(json!({ "items": items }).to_string())
 }
 
-/// Inspect a named snapshot history and return `SnapshotMetadata` JSON.
+/// Inspect a named snapshot history (or Cloud disk snapshot by name or ID) and return `SnapshotMetadata` JSON.
 pub(crate) async fn get_snapshot_json(
     ctx: &Arc<dyn Context>,
     name: &str,
 ) -> Result<String, NativeBridgeError> {
+    if ctx.kind() == ContextKind::Remote {
+        let cp = ctx
+            .checkpoints()
+            .get(name)
+            .await
+            .map_err(|err| map_snapshot_lookup_error(name, err))?;
+        let group = cp.name().unwrap_or(cp.id()).to_owned();
+        let meta = serialize_checkpoint_metadata(ctx, &group, None, &cp).await;
+        return Ok(meta.to_string());
+    }
+
     let group = ctx
         .snapshots()
         .get(name)
@@ -718,11 +915,35 @@ pub(crate) async fn get_snapshot_json(
     Ok(meta.to_string())
 }
 
-/// Remove a named snapshot history.
+/// Remove a named snapshot history (or managed Cloud disk snapshot by name or ID).
 pub(crate) async fn remove_snapshot(
     ctx: &Arc<dyn Context>,
     name: &str,
 ) -> Result<(), NativeBridgeError> {
+    if ctx.kind() == ContextKind::Remote {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed == "."
+            || trimmed == ".."
+        {
+            return Err(NativeBridgeError::InvalidConfig {
+                detail: "cloud snapshot removal requires a managed snapshot name or ID, not a volume path"
+                    .to_owned(),
+            });
+        }
+        let cp = ctx
+            .checkpoints()
+            .get(trimmed)
+            .await
+            .map_err(|err| map_snapshot_lookup_error(trimmed, err))?;
+        cp.destroy(false)
+            .await
+            .map_err(|err| map_snapshot_lookup_error(trimmed, err))?;
+        return Ok(());
+    }
+
     let group = ctx
         .snapshots()
         .get(name)
@@ -733,6 +954,209 @@ pub(crate) async fn remove_snapshot(
         .await
         .map_err(|err| map_snapshot_lookup_error(name, err))?;
     Ok(())
+}
+
+/// Remove a snapshot strictly by its backend identity (ID-only on Cloud, never falling back to name lookup).
+pub(crate) async fn remove_snapshot_by_id(
+    ctx: &Arc<dyn Context>,
+    id: &str,
+) -> Result<(), NativeBridgeError> {
+    if ctx.kind() == ContextKind::Remote {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed == "."
+            || trimmed == ".."
+        {
+            return Err(NativeBridgeError::InvalidConfig {
+                detail: "cloud snapshot removal requires a managed snapshot ID, not a volume path"
+                    .to_owned(),
+            });
+        }
+        ctx.snapshot_ops()
+            .remove(
+                ctx.clone(),
+                SnapshotReference::Id(trimmed.to_owned()),
+                false,
+            )
+            .await
+            .map_err(|err| map_snapshot_lookup_error(trimmed, err))?;
+        return Ok(());
+    }
+
+    remove_snapshot(ctx, id).await
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions: Cloud Services
+//--------------------------------------------------------------------------------------------------
+
+/// Create a Cloud Service targeting `sandbox:port` and return JSON `ServiceInfo`.
+pub(crate) async fn create_service_json(
+    ctx: &Arc<dyn Context>,
+    slug: &str,
+    sandbox: &str,
+    port: u16,
+) -> Result<String, NativeBridgeError> {
+    if port == 0 {
+        return Err(NativeBridgeError::InvalidConfig {
+            detail: "service target port must be between 1 and 65535".to_owned(),
+        });
+    }
+    let request = CloudCreateServiceRequest {
+        slug: slug.to_owned(),
+        target: ServiceTarget {
+            sandbox: sandbox.to_owned(),
+            port,
+        },
+    };
+    let service = ctx
+        .service_ops()
+        .create(ctx.clone(), request)
+        .await
+        .map_err(NativeBridgeError::from)?;
+    Ok(serialize_service(&service).to_string())
+}
+
+/// Fetch a Cloud Service by slug and return JSON `ServiceInfo`.
+pub(crate) async fn get_service_json(
+    ctx: &Arc<dyn Context>,
+    slug: &str,
+) -> Result<String, NativeBridgeError> {
+    let service = ctx
+        .service_ops()
+        .get(ctx.clone(), slug)
+        .await
+        .map_err(NativeBridgeError::from)?;
+    Ok(serialize_service(&service).to_string())
+}
+
+/// List one page of Cloud Services and return `{ "services": [ServiceInfo, ...], "nextCursor": string | null }`.
+pub(crate) async fn list_services_json(
+    ctx: &Arc<dyn Context>,
+    options_json: Option<&str>,
+) -> Result<String, NativeBridgeError> {
+    let opts_val = match options_json.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => parse_json(raw)?,
+        None => json!({}),
+    };
+
+    let mut query = ServiceListBuilder::default();
+    if let Some(sandbox) = parse_opt_str(&opts_val, "sandbox")? {
+        query = query.sandbox(sandbox);
+    }
+    if let Some(cursor) = parse_opt_str(&opts_val, "cursor")? {
+        query = query.cursor(cursor);
+    }
+    if let Some(raw_limit) = opts_val.get("limit").filter(|v| !v.is_null()) {
+        let limit = raw_limit
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=100).contains(n))
+            .ok_or_else(|| NativeBridgeError::InvalidConfig {
+                detail: "service list limit must be an integer between 1 and 100".to_owned(),
+            })?;
+        query = query.limit(limit);
+    }
+
+    let page = ctx
+        .service_ops()
+        .list(ctx.clone(), query)
+        .await
+        .map_err(NativeBridgeError::from)?;
+    let services: Vec<Value> = page.services.iter().map(serialize_service).collect();
+    Ok(json!({
+        "services": services,
+        "nextCursor": page.next_cursor,
+    })
+    .to_string())
+}
+
+/// Update a Cloud Service's target to `sandbox:port` and return JSON `ServiceInfo`.
+pub(crate) async fn update_service_json(
+    ctx: &Arc<dyn Context>,
+    slug: &str,
+    sandbox: &str,
+    port: u16,
+) -> Result<String, NativeBridgeError> {
+    if port == 0 {
+        return Err(NativeBridgeError::InvalidConfig {
+            detail: "service target port must be between 1 and 65535".to_owned(),
+        });
+    }
+    let request = CloudUpdateServiceRequest {
+        target: Some(ServiceTarget {
+            sandbox: sandbox.to_owned(),
+            port,
+        }),
+    };
+    let service = ctx
+        .service_ops()
+        .update(ctx.clone(), slug, request)
+        .await
+        .map_err(NativeBridgeError::from)?;
+    Ok(serialize_service(&service).to_string())
+}
+
+/// Enable a disabled Cloud Service and return JSON `ServiceInfo`.
+pub(crate) async fn enable_service_json(
+    ctx: &Arc<dyn Context>,
+    slug: &str,
+) -> Result<String, NativeBridgeError> {
+    let service = ctx
+        .service_ops()
+        .enable(ctx.clone(), slug)
+        .await
+        .map_err(NativeBridgeError::from)?;
+    Ok(serialize_service(&service).to_string())
+}
+
+/// Disable a Cloud Service while retaining its target and return JSON `ServiceInfo`.
+pub(crate) async fn disable_service_json(
+    ctx: &Arc<dyn Context>,
+    slug: &str,
+) -> Result<String, NativeBridgeError> {
+    let service = ctx
+        .service_ops()
+        .disable(ctx.clone(), slug)
+        .await
+        .map_err(NativeBridgeError::from)?;
+    Ok(serialize_service(&service).to_string())
+}
+
+/// Remove a Cloud Service and release its slug.
+pub(crate) async fn remove_service(
+    ctx: &Arc<dyn Context>,
+    slug: &str,
+) -> Result<(), NativeBridgeError> {
+    ctx.service_ops()
+        .remove(ctx.clone(), slug)
+        .await
+        .map_err(NativeBridgeError::from)
+}
+
+fn serialize_service(service: &Service) -> Value {
+    let status = match service.status() {
+        ServiceStatus::Enabled => "enabled",
+        ServiceStatus::Disabled => "disabled",
+        ServiceStatus::Detached => "detached",
+        _ => "unknown",
+    };
+    let target = service.target().map(|t| {
+        json!({
+            "sandbox": t.sandbox,
+            "port": t.port,
+        })
+    });
+    json!({
+        "slug": service.slug(),
+        "url": service.url(),
+        "status": status,
+        "target": target,
+        "createdAt": service.created_at().to_rfc3339(),
+        "updatedAt": service.updated_at().to_rfc3339(),
+    })
 }
 
 /// Restore a sandbox from a snapshot name, ID, or path with optional JSON overrides.
@@ -1231,7 +1655,7 @@ fn rootfs_source_image_string(image: &RootfsSource) -> String {
     }
 }
 
-fn serialize_sandbox_record_info(record: &SandboxRecord, kind: ContextKind) -> Value {
+pub(crate) fn serialize_sandbox_record_info(record: &SandboxRecord, kind: ContextKind) -> Value {
     let name = record.name();
     let status = sandbox_status_wire(record.status_snapshot());
     let created_at = record
@@ -1649,7 +2073,16 @@ async fn serialize_checkpoint_metadata(
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
     let labels = checkpoint.labels().await.unwrap_or_default();
-    let source = source_sandbox.unwrap_or("");
+    let manifest = checkpoint.manifest().await.ok();
+    let source = source_sandbox
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|m| m.capture.source_lineage.as_deref())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
 
     // Derive checkpoint config strictly from the immutable checkpoint manifest
     // so deleting/recreating a sandbox with the same name never alters existing
@@ -1668,7 +2101,7 @@ async fn serialize_checkpoint_metadata(
         Value::String(default_runtime_for_context(ctx.kind()).to_owned()),
     );
 
-    if let Ok(manifest) = checkpoint.manifest().await {
+    if let Some(manifest) = &manifest {
         if let SnapshotState::Checkpoint(cp) = &manifest.state {
             if let Some(vcpus) = cp.requirements_summary.get("vcpus").and_then(Value::as_u64) {
                 cfg_map.insert("cpus".to_owned(), json!(vcpus));
@@ -1748,9 +2181,18 @@ async fn serialize_checkpoint_metadata(
         }
     }
 
+    let reference_value = checkpoint.reference().value().to_owned();
+    let id = if ctx.kind() == ContextKind::Remote {
+        reference_value.as_str()
+    } else {
+        group
+    };
+
     json!({
-        "id": group,
+        "id": id,
         "checkpointId": checkpoint_id,
+        "reference": reference_value,
+        "imageRef": checkpoint.image_ref(),
         "group": group,
         "name": name,
         "sourceSandbox": source,

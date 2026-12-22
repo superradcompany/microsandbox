@@ -55,6 +55,35 @@ svc = Microsandbox::Service.create("my-app", target: target)
 puts svc.url
 ```
 
+```swift Swift
+import Microsandbox
+
+let remote = try RemoteContext.fromEnv()
+let svc = try await remote.service("my-app").target("my-sandbox", 8080).create()
+print(svc.url)
+```
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+
+RemoteContext.fromEnv().use { remote ->
+    val svc = remote.service("my-app").target("my-sandbox", 8080).create()
+    println(svc.url)
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final svc = context.client.createService('my-app', sandbox: 'my-sandbox', port: 8080);
+  print(svc.url);
+} finally {
+  context.close();
+}
+```
+
 ```bash CLI
 msb service create my-app --target my-sandbox:8080
 ```
@@ -113,6 +142,34 @@ svc = Microsandbox::Service.get("my-app")
 svc = svc.update(target: Microsandbox::ServiceTarget.new("new-sandbox", 8080))
 svc = svc.disable
 svc = svc.enable
+```
+
+```swift Swift
+var svc = try await Service.get("my-app", engine: remote.engine)
+svc = try await svc.update(sandbox: "new-sandbox", port: 8080)
+svc = try await svc.disable()
+svc = try await svc.enable()
+```
+
+```kotlin Kotlin
+RemoteContext.fromEnv().use { remote ->
+    var svc = Service.get("my-app", remote.engine)
+    svc = svc.update("new-sandbox", 8080)
+    svc = svc.disable()
+    svc = svc.enable()
+}
+```
+
+```dart Dart
+final context = RemoteContext.fromEnv();
+try {
+  var svc = context.client.getService('my-app');
+  svc = context.client.updateService('my-app', sandbox: 'new-sandbox', port: 8080);
+  svc = context.client.disableService('my-app');
+  svc = context.client.enableService('my-app');
+} finally {
+  context.close();
+}
 ```
 
 ```bash CLI
@@ -174,3 +231,6 @@ See [Audit logs](/cloud/audit-logs#service-audit-events) to review Service chang
 - [Python Services SDK](/cloud/sdk/python/services)
 - [Go Services SDK](/cloud/sdk/go/services)
 - [Ruby Services SDK](/cloud/sdk/ruby/services)
+- [Swift Services SDK](/cloud/sdk/swift/services)
+- [Kotlin Services SDK](/cloud/sdk/kotlin/services)
+- [Dart Services SDK](/cloud/sdk/dart/services)

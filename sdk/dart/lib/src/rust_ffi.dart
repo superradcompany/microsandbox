@@ -223,9 +223,14 @@ class RustCore {
       if (decoded['ok'] == true) {
         return decoded['result'] as String?;
       }
+      final rawServiceError = decoded['serviceError'];
+      final serviceError = rawServiceError is Map
+          ? ServiceErrorDetails.fromJson(Map<String, dynamic>.from(rawServiceError))
+          : null;
       throw MicrosandboxException.fromWire(
         decoded['code'] as String?,
         (decoded['message'] as String?) ?? 'Unknown Rust FFI error',
+        serviceError: serviceError,
       );
     } finally {
       _freeString(raw);
@@ -258,6 +263,7 @@ class RustBridgeClient {
   final _ClientUnaryDart _getVolume;
   final _ClientNullaryDart _listVolumes;
   final _ClientUnaryDart _removeVolume;
+  final Map<String, Function> _optionalSymbols = {};
 
   RustBridgeClient._(this._core, RustBridgeRpcHandler handler)
       : _rpcCallable = NativeCallable<_RpcCallbackNative>.isolateLocal(
@@ -373,10 +379,33 @@ class RustBridgeClient {
     }
   }
 
+  _ClientUnaryDart _lookupOptionalUnary(String symbol) {
+    final cached = _optionalSymbols[symbol];
+    if (cached != null) return cached as _ClientUnaryDart;
+    try {
+      final fn = _core._lib.lookupFunction<_ClientUnaryNative, _ClientUnaryDart>(symbol);
+      _optionalSymbols[symbol] = fn;
+      return fn;
+    } on ArgumentError catch (e) {
+      throw MicrosandboxException(
+        MicrosandboxErrorCode.unsupported,
+        'Loaded libmicrosandbox_uniffi does not export $symbol; upgrade the native library ($e)',
+      );
+    }
+  }
+
   Map<String, dynamic> createSandbox(SandboxConfig config) =>
       _callUnaryMap(_createSandbox, jsonEncode(config.toJson()));
 
   Map<String, dynamic> getSandbox(String name) => _callUnaryMap(_getSandbox, name);
+
+  /// Release a retained per-handle sandbox token (`__msb_handle:...`) returned by
+  /// [createSandbox], [getSandbox], or [startSandbox].
+  void releaseSandboxHandle(String handleId) {
+    _requireHandle();
+    final fn = _lookupOptionalUnary('msb_ffi_client_release_sandbox_handle');
+    _callUnaryVoid(fn, handleId);
+  }
 
   Map<String, dynamic> listSandboxes() {
     final h = _requireHandle();

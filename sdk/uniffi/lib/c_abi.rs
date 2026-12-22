@@ -117,6 +117,7 @@ impl NativeBridgeTransport for CallbackTransport {
                     NativeBridgeError::SnapshotAlreadyExists { detail }
                 }
                 "UNSUPPORTED" | "unsupported" => NativeBridgeError::Unsupported { detail },
+                "CONNECT_FAILED" | "connectFailed" => NativeBridgeError::ConnectFailed { detail },
                 _ => NativeBridgeError::Transport { detail },
             });
         }
@@ -185,7 +186,15 @@ pub unsafe extern "C" fn msb_ffi_client_new_local_with_error(
     if !out_error.is_null() {
         unsafe { *out_error = ptr::null_mut() };
     }
-    let opts = unsafe { read_c_str(options_json) };
+    let opts = match unsafe { read_optional_c_str(options_json, "options_json") } {
+        Ok(opts) => opts,
+        Err(msg) => {
+            if !out_error.is_null() {
+                unsafe { *out_error = err_envelope("INVALID_CONFIG", &msg) };
+            }
+            return ptr::null_mut();
+        }
+    };
     match NativeBridgeClient::new_local(opts) {
         Ok(inner) => Box::into_raw(Box::new(MsbFfiClient { inner })),
         Err(err) => {
@@ -223,7 +232,15 @@ pub unsafe extern "C" fn msb_ffi_client_new_cloud_with_error(
     if !out_error.is_null() {
         unsafe { *out_error = ptr::null_mut() };
     }
-    let opts = unsafe { read_c_str(options_json) };
+    let opts = match unsafe { read_optional_c_str(options_json, "options_json") } {
+        Ok(opts) => opts,
+        Err(msg) => {
+            if !out_error.is_null() {
+                unsafe { *out_error = err_envelope("INVALID_CONFIG", &msg) };
+            }
+            return ptr::null_mut();
+        }
+    };
     match NativeBridgeClient::new_cloud(opts) {
         Ok(inner) => Box::into_raw(Box::new(MsbFfiClient { inner })),
         Err(err) => {
@@ -381,6 +398,28 @@ pub unsafe extern "C" fn msb_ffi_client_get_sandbox(
         return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
     };
     result_envelope(client.inner.get_sandbox(name))
+}
+
+/// Release a retained per-handle sandbox token (`__msb_handle:...`).
+///
+/// # Safety
+/// `client` and `handle_id` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_release_sandbox_handle(
+    client: *const MsbFfiClient,
+    handle_id: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(handle_id) = (unsafe { read_c_str(handle_id) }) else {
+        return err_envelope(
+            "INVALID_CONFIG",
+            "handle_id pointer was null or invalid UTF-8",
+        );
+    };
+    client.inner.release_sandbox_handle(handle_id);
+    unit_envelope(Ok(()))
 }
 
 /// List sandboxes through `sdk/rust` `BridgeContext`.
@@ -615,7 +654,10 @@ pub unsafe extern "C" fn msb_ffi_client_exec_sandbox(
     let Some(cmd) = (unsafe { read_c_str(cmd) }) else {
         return err_envelope("INVALID_CONFIG", "cmd pointer was null or invalid UTF-8");
     };
-    let opts = unsafe { read_c_str(options_json) };
+    let opts = match unsafe { read_optional_c_str(options_json, "options_json") } {
+        Ok(opts) => opts,
+        Err(msg) => return err_envelope("INVALID_CONFIG", &msg),
+    };
     result_envelope(client.inner.exec_sandbox(name, cmd, opts))
 }
 
@@ -763,6 +805,272 @@ pub unsafe extern "C" fn msb_ffi_client_ssh_exec(
     result_envelope(client.inner.ssh_exec(name, command, timeout))
 }
 
+//--------------------------------------------------------------------------------------------------
+// Functions: Snapshots & Cloud Services (C ABI)
+//--------------------------------------------------------------------------------------------------
+
+/// Capture a snapshot (local group or Cloud disk snapshot) for a sandbox.
+///
+/// # Safety
+/// `client`, `name`, and `group` must be valid non-null pointers; `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_sandbox_snapshot(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+    group: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    let Some(group) = (unsafe { read_c_str(group) }) else {
+        return err_envelope("INVALID_CONFIG", "group pointer was null or invalid UTF-8");
+    };
+    let options = match unsafe { read_optional_c_str(options_json, "options_json") } {
+        Ok(opts) => opts,
+        Err(msg) => return err_envelope("INVALID_CONFIG", &msg),
+    };
+    result_envelope(client.inner.sandbox_snapshot(name, group, options))
+}
+
+/// List snapshots (local groups or Cloud disk snapshots).
+///
+/// # Safety
+/// `client` must be a valid non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_list_snapshots(client: *const MsbFfiClient) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    result_envelope(client.inner.list_snapshots())
+}
+
+/// Look up a snapshot by name or ID.
+///
+/// # Safety
+/// `client` and `name` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_get_snapshot(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    result_envelope(client.inner.get_snapshot(name))
+}
+
+/// Remove a snapshot by name, ID, or path.
+///
+/// # Safety
+/// `client` and `name` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_remove_snapshot(
+    client: *const MsbFfiClient,
+    name: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(name) = (unsafe { read_c_str(name) }) else {
+        return err_envelope("INVALID_CONFIG", "name pointer was null or invalid UTF-8");
+    };
+    unit_envelope(client.inner.remove_snapshot(name))
+}
+
+/// Remove a snapshot strictly by its backend ID (ID-only on Cloud, never falling back to name lookup).
+///
+/// # Safety
+/// `client` and `id` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_remove_snapshot_by_id(
+    client: *const MsbFfiClient,
+    id: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(id) = (unsafe { read_c_str(id) }) else {
+        return err_envelope("INVALID_CONFIG", "id pointer was null or invalid UTF-8");
+    };
+    unit_envelope(client.inner.remove_snapshot_by_id(id))
+}
+
+/// Restore a sandbox from a snapshot name, ID, or path.
+///
+/// # Safety
+/// `client` and `snapshot` must be valid non-null pointers; `overrides_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_restore_snapshot(
+    client: *const MsbFfiClient,
+    snapshot: *const c_char,
+    overrides_json: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(snapshot) = (unsafe { read_c_str(snapshot) }) else {
+        return err_envelope(
+            "INVALID_CONFIG",
+            "snapshot pointer was null or invalid UTF-8",
+        );
+    };
+    let overrides = match unsafe { read_optional_c_str(overrides_json, "overrides_json") } {
+        Ok(opts) => opts,
+        Err(msg) => return err_envelope("INVALID_CONFIG", &msg),
+    };
+    result_envelope(client.inner.restore_snapshot(snapshot, overrides))
+}
+
+/// Create a Cloud Service targeting `sandbox:port`.
+///
+/// # Safety
+/// `client`, `slug`, and `sandbox` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_create_service(
+    client: *const MsbFfiClient,
+    slug: *const c_char,
+    sandbox: *const c_char,
+    port: u16,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(slug) = (unsafe { read_c_str(slug) }) else {
+        return err_envelope("INVALID_CONFIG", "slug pointer was null or invalid UTF-8");
+    };
+    let Some(sandbox) = (unsafe { read_c_str(sandbox) }) else {
+        return err_envelope(
+            "INVALID_CONFIG",
+            "sandbox pointer was null or invalid UTF-8",
+        );
+    };
+    result_envelope(client.inner.create_service(slug, sandbox, port))
+}
+
+/// Look up a Cloud Service by slug.
+///
+/// # Safety
+/// `client` and `slug` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_get_service(
+    client: *const MsbFfiClient,
+    slug: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(slug) = (unsafe { read_c_str(slug) }) else {
+        return err_envelope("INVALID_CONFIG", "slug pointer was null or invalid UTF-8");
+    };
+    result_envelope(client.inner.get_service(slug))
+}
+
+/// List one page of Cloud Services (`options_json` may be null or `{ sandbox, limit, cursor }`).
+///
+/// # Safety
+/// `client` must be a valid non-null pointer; `options_json` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_list_services(
+    client: *const MsbFfiClient,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let options = match unsafe { read_optional_c_str(options_json, "options_json") } {
+        Ok(opts) => opts,
+        Err(msg) => return err_envelope("INVALID_CONFIG", &msg),
+    };
+    result_envelope(client.inner.list_services(options))
+}
+
+/// Update a Cloud Service's target to `sandbox:port`.
+///
+/// # Safety
+/// `client`, `slug`, and `sandbox` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_update_service(
+    client: *const MsbFfiClient,
+    slug: *const c_char,
+    sandbox: *const c_char,
+    port: u16,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(slug) = (unsafe { read_c_str(slug) }) else {
+        return err_envelope("INVALID_CONFIG", "slug pointer was null or invalid UTF-8");
+    };
+    let Some(sandbox) = (unsafe { read_c_str(sandbox) }) else {
+        return err_envelope(
+            "INVALID_CONFIG",
+            "sandbox pointer was null or invalid UTF-8",
+        );
+    };
+    result_envelope(client.inner.update_service(slug, sandbox, port))
+}
+
+/// Enable a disabled Cloud Service.
+///
+/// # Safety
+/// `client` and `slug` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_enable_service(
+    client: *const MsbFfiClient,
+    slug: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(slug) = (unsafe { read_c_str(slug) }) else {
+        return err_envelope("INVALID_CONFIG", "slug pointer was null or invalid UTF-8");
+    };
+    result_envelope(client.inner.enable_service(slug))
+}
+
+/// Disable a Cloud Service while retaining its target.
+///
+/// # Safety
+/// `client` and `slug` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_disable_service(
+    client: *const MsbFfiClient,
+    slug: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(slug) = (unsafe { read_c_str(slug) }) else {
+        return err_envelope("INVALID_CONFIG", "slug pointer was null or invalid UTF-8");
+    };
+    result_envelope(client.inner.disable_service(slug))
+}
+
+/// Remove a Cloud Service and release its slug.
+///
+/// # Safety
+/// `client` and `slug` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_ffi_client_remove_service(
+    client: *const MsbFfiClient,
+    slug: *const c_char,
+) -> *mut c_char {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return err_envelope("INVALID_CONFIG", "client pointer was null");
+    };
+    let Some(slug) = (unsafe { read_c_str(slug) }) else {
+        return err_envelope("INVALID_CONFIG", "slug pointer was null or invalid UTF-8");
+    };
+    unit_envelope(client.inner.remove_service(slug))
+}
+
 /// Free a string previously returned by an `msb_ffi_*` function.
 ///
 /// # Safety
@@ -788,6 +1096,16 @@ unsafe fn read_c_str(ptr: *const c_char) -> Option<String> {
         .map(str::to_owned)
 }
 
+unsafe fn read_optional_c_str(ptr: *const c_char, field: &str) -> Result<Option<String>, String> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map(|s| Some(s.to_owned()))
+        .map_err(|_| format!("{field} pointer contained invalid UTF-8"))
+}
+
 fn into_c_string(value: String) -> *mut c_char {
     match CString::new(value) {
         Ok(c) => c.into_raw(),
@@ -798,15 +1116,35 @@ fn into_c_string(value: String) -> *mut c_char {
 fn result_envelope(res: Result<String, NativeBridgeError>) -> *mut c_char {
     match res {
         Ok(canonical) => into_c_string(json!({ "ok": true, "result": canonical }).to_string()),
-        Err(err) => err_envelope(err.code(), &err.to_string()),
+        Err(err) => native_err_envelope(&err),
     }
 }
 
 fn unit_envelope(res: Result<(), NativeBridgeError>) -> *mut c_char {
     match res {
         Ok(()) => into_c_string(json!({ "ok": true }).to_string()),
-        Err(err) => err_envelope(err.code(), &err.to_string()),
+        Err(err) => native_err_envelope(&err),
     }
+}
+
+fn native_err_envelope(err: &NativeBridgeError) -> *mut c_char {
+    if let NativeBridgeError::ServiceError {
+        metadata_json,
+        detail,
+    } = err
+    {
+        let service_error = serde_json::from_str::<Value>(metadata_json).unwrap_or(Value::Null);
+        return into_c_string(
+            json!({
+                "ok": false,
+                "code": err.code(),
+                "message": detail,
+                "serviceError": service_error,
+            })
+            .to_string(),
+        );
+    }
+    err_envelope(err.code(), &err.to_string())
 }
 
 fn err_envelope(code: &str, message: &str) -> *mut c_char {

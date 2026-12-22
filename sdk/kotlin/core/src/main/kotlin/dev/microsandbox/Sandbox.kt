@@ -17,6 +17,11 @@ class Sandbox internal constructor(
     val inWorker: Boolean = false,
 ) : Closeable {
     private var cachedConfig: SandboxConfig = initialConfig
+    internal val handleLease = SandboxHandleLease(id)
+
+    init {
+        (engine as? HandleAwareSandboxEngine)?.trackSandboxHandle(handleLease, id)
+    }
 
     // -- Execution -----------------------------------------------------------
 
@@ -33,7 +38,7 @@ class Sandbox internal constructor(
 
     suspend fun execStream(cmd: String, args: List<String> = emptyList()): ExecHandle {
         val session = engine.execStreamStart(id, cmd, args, null)
-        return ExecHandle(session)
+        return ExecHandle(session, handleLease)
     }
 
     suspend fun execStream(cmd: String, firstArg: String, vararg moreArgs: String): ExecHandle =
@@ -42,7 +47,7 @@ class Sandbox internal constructor(
     suspend fun execStreamWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): ExecHandle {
         val built = ExecOptionsBuilder().apply(configure).build()
         val session = engine.execStreamStart(id, cmd, built.args, built)
-        return ExecHandle(session)
+        return ExecHandle(session, handleLease)
     }
 
     suspend fun execDefault(): ExecOutput = engine.execDefault(id, null)
@@ -75,7 +80,7 @@ class Sandbox internal constructor(
 
     suspend fun execDetached(cmd: String, args: List<String> = emptyList()): Job {
         val info = engine.startJob(id, cmd, args, null)
-        return Job(info.id, engine)
+        return Job(info.id, engine, handleLease)
     }
 
     suspend fun execDetached(cmd: String, firstArg: String, vararg moreArgs: String): Job =
@@ -84,13 +89,17 @@ class Sandbox internal constructor(
     suspend fun execDetachedWith(cmd: String, configure: ExecOptionsBuilder.() -> Unit): Job {
         val built = ExecOptionsBuilder().apply(configure).build()
         val info = engine.startJob(id, cmd, built.args, built)
-        return Job(info.id, engine)
+        return Job(info.id, engine, handleLease)
     }
 
     suspend fun getJob(jobId: String): Job {
         // Validate job exists via inspect.
-        engine.inspectJob(jobId)
-        return Job(jobId, engine)
+        if (engine is HandleAwareSandboxEngine) {
+            engine.inspectJob(handleLease.id, jobId)
+        } else {
+            engine.inspectJob(jobId)
+        }
+        return Job(jobId, engine, handleLease)
     }
 
     suspend fun listJobs(): JobPage = listJobsWith {}
@@ -107,7 +116,7 @@ class Sandbox internal constructor(
 
     // -- Filesystem ----------------------------------------------------------
 
-    fun fs(): SandboxFsOps = SandboxFsOps(id, engine)
+    fun fs(): SandboxFsOps = SandboxFsOps(id, engine, handleLease)
 
     // -- Observability -------------------------------------------------------
 
@@ -149,7 +158,8 @@ class Sandbox internal constructor(
         group: String,
         configure: SnapshotCaptureOptions.() -> Unit,
     ): SnapshotCreateResult {
-        val opts = SnapshotCaptureOptions().apply(configure)
+        val defaultFull = (engine as? HandleAwareSandboxEngine)?.defaultSnapshotFull ?: true
+        val opts = SnapshotCaptureOptions(full = defaultFull).apply(configure)
         val meta = engine.sandboxSnapshot(id, group, opts)
         return SnapshotCreateResult(
             group = meta.group,
@@ -228,6 +238,11 @@ class Sandbox internal constructor(
 
         suspend fun get(name: String, engine: SandboxEngine? = null): Sandbox {
             val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            if (resolved is HandleAwareSandboxEngine) {
+                val (handleId, found) = resolved.getSandboxHandle(name)
+                    ?: throw SandboxNotFoundException(name)
+                return fromInfo(found, resolved, sandboxId = handleId)
+            }
             val found = resolved.listSandboxes().items.firstOrNull { it.name == name }
                 ?: throw SandboxNotFoundException(name)
             return fromInfo(found, resolved)
@@ -235,6 +250,15 @@ class Sandbox internal constructor(
 
         suspend fun getRunning(name: String, engine: SandboxEngine? = null): Sandbox {
             val resolved = engine ?: Microsandbox.requireDefaultEngine()
+            if (resolved is HandleAwareSandboxEngine) {
+                val (handleId, found) = resolved.getSandboxHandle(name)
+                    ?: throw SandboxNotFoundException(name)
+                if (found.status != SandboxStatus.RUNNING) {
+                    resolved.releaseSandboxHandle(handleId)
+                    throw SandboxNotRunningException(name)
+                }
+                return fromInfo(found, resolved, sandboxId = handleId)
+            }
             val found = resolved.listSandboxes().items.firstOrNull { it.name == name }
                 ?: throw SandboxNotFoundException(name)
             if (found.status != SandboxStatus.RUNNING) {
@@ -257,6 +281,14 @@ class Sandbox internal constructor(
         }
 
         internal suspend fun getRunningOrNull(name: String, engine: SandboxEngine): Sandbox? {
+            if (engine is HandleAwareSandboxEngine) {
+                val (handleId, found) = engine.getSandboxHandle(name) ?: return null
+                if (found.status != SandboxStatus.RUNNING) {
+                    engine.releaseSandboxHandle(handleId)
+                    return null
+                }
+                return fromInfo(found, engine, sandboxId = handleId)
+            }
             val found = engine.listSandboxes().items.firstOrNull {
                 it.name == name && it.status == SandboxStatus.RUNNING
             } ?: return null
@@ -283,8 +315,12 @@ class Sandbox internal constructor(
             return RestoreBuilder(snapshotNameOrId, resolved)
         }
 
-        private fun fromInfo(info: SandboxInfo, engine: SandboxEngine): Sandbox = Sandbox(
-            id = info.id,
+        private fun fromInfo(
+            info: SandboxInfo,
+            engine: SandboxEngine,
+            sandboxId: String = info.id,
+        ): Sandbox = Sandbox(
+            id = sandboxId,
             name = info.name,
             initialConfig = SandboxConfig(
                 name = info.name,

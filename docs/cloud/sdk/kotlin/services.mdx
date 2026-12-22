@@ -1,0 +1,71 @@
+---
+title: Services
+sidebarTitle: Services
+"og:title": Kotlin SDK Cloud Services reference - Microsandbox
+description: "Create, list, update, enable, disable, and remove public HTTPS Services on Cloud in Kotlin."
+---
+
+Publish a port on a running Cloud sandbox over a public HTTPS URL using `Service` and `RemoteContext`. Wrap the workflow in `RemoteContext.fromEnv().use { remote -> ... }` or call `remote.close()` when finished.
+
+## Create a Service
+
+```kotlin Kotlin
+import dev.microsandbox.RemoteContext
+
+val remote = RemoteContext.fromEnv()
+val svc = remote.service("my-app")
+    .target("web-1", 8080)
+    .create()
+
+println("${svc.url} (${svc.status})")
+```
+
+## Inspect, list, and update
+
+```kotlin Kotlin
+import dev.microsandbox.Service
+import dev.microsandbox.ServiceListOptions
+
+val current = Service.get("my-app", remote.engine)
+
+// List with optional sandbox filter, limit (1..100), and cursor
+val page = Service.list(
+    options = ServiceListOptions(sandbox = "web-1", limit = 20),
+    engine = remote.engine,
+)
+for (item in page.services) {
+    println("${item.slug} -> ${item.url} (${item.status})")
+}
+
+// Switch target without changing the public HTTPS URL
+val moved = current.update("web-2", 8080)
+val disabled = moved.disable()
+val enabled = disabled.enable()
+val refreshed = enabled.refresh()
+```
+
+## Remove a Service
+
+```kotlin Kotlin
+refreshed.destroy()
+remote.close()
+```
+
+You can also remove a Service directly by slug with `Service.remove("my-app", remote.engine)` before closing `remote`.
+
+## Error handling
+
+Service create, update, enable, disable, and remove send one request without retrying. Catch `MicrosandboxException` and inspect the Service before retrying if a change outcome is unknown. See [Service error handling](/cloud/sdk/errors#service-changes).
+
+## Types
+
+- `ServiceStatus`: `ENABLED`, `DISABLED`, `DETACHED`, `UNKNOWN`
+- `ServiceTarget(sandbox: String, port: Int)` (`port in 1..65535`)
+- `ServiceInfo`: `slug`, `url`, `status`, `target`, `createdAtIso`, `updatedAtIso`
+- `ServiceListOptions(sandbox: String? = null, limit: Int? = null, cursor: String? = null)`
+- `ServicePage(services: List<Service>, nextCursor: String?)`
+
+## Reference
+
+- [Cloud Services guide](/cloud/sandboxes/services)
+- [Kotlin Sandbox SDK](/cloud/sdk/kotlin/sandbox)

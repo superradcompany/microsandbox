@@ -15,6 +15,8 @@ import uniffi.microsandbox_uniffi.isRuntimeInstalled as nativeIsRuntimeInstalled
 import uniffi.microsandbox_uniffi.sdkVersion
 import uniffi.microsandbox_uniffi.validateNetworkPolicyJson
 import uniffi.microsandbox_uniffi.validateSandboxName as nativeValidateSandboxName
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.WeakReference
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 
@@ -171,6 +173,8 @@ class RustBridgeClient(rpcHandler: RustBridgeRpcHandler) : AutoCloseable {
 
     fun startSandbox(name: String): String = mapNativeErrors { client.startSandbox(name) }
 
+    fun releaseSandboxHandle(handleId: String) = client.releaseSandboxHandle(handleId)
+
     fun stopSandbox(name: String) = mapNativeErrors { client.stopSandbox(name) }
 
     fun killSandbox(name: String) = mapNativeErrors { client.killSandbox(name) }
@@ -202,13 +206,23 @@ class RustBridgeClient(rpcHandler: RustBridgeRpcHandler) : AutoCloseable {
  */
 class RustBackedSandboxEngine(
     val underlying: SandboxEngine,
-) : SandboxEngine {
+) : SandboxEngine, CloudServiceEngine, HandleAwareSandboxEngine {
     private val pendingCreateConfigs = ConcurrentHashMap<String, SandboxConfig>()
     private val lastCreatedRecords = ConcurrentHashMap<String, SandboxCreateResult>()
     private val pendingVolumeSpecs = ConcurrentHashMap<String, VolumeCreateSpec>()
     private val lastVolumeInfos = ConcurrentHashMap<String, VolumeInfo>()
     private val sandboxIdToName = ConcurrentHashMap<String, String>()
+    private val trackedHandleQueue = ReferenceQueue<Any>()
+    private val trackedHandles = ConcurrentHashMap<WeakReference<Any>, String>()
     private val lastMetrics = ConcurrentHashMap<String, SandboxMetrics>()
+
+    private fun drainReleasedHandles() {
+        while (true) {
+            val ref = trackedHandleQueue.poll() ?: break
+            val releasedId = trackedHandles.remove(ref) ?: continue
+            sandboxIdToName.remove(releasedId)
+        }
+    }
 
     @Volatile
     private var lastSandboxPage: SandboxPage? = null
@@ -216,8 +230,15 @@ class RustBackedSandboxEngine(
     @Volatile
     private var lastVolumeList: List<VolumeInfo>? = null
 
-    private val rustClient = RustBridgeClient { method, paramsJson ->
+    internal val rustClient = RustBridgeClient { method, paramsJson ->
         handleRustTransportRpc(method, paramsJson)
+    }
+
+    private fun releaseOuterSandboxHandle(replyJson: String) {
+        val outerId = runCatching { JsonCodec.parseObject(replyJson).string("sandboxId") }.getOrNull()
+        if (!outerId.isNullOrEmpty()) {
+            rustClient.releaseSandboxHandle(outerId)
+        }
     }
 
     private fun handleRustTransportRpc(method: String, paramsJson: String): String {
@@ -271,6 +292,18 @@ class RustBackedSandboxEngine(
                             },
                         ),
                     )
+                }.toJsonString()
+            }
+
+            "msb.sandbox.start" -> {
+                val name = params.string("name") ?: ""
+                val started = runBlocking { underlying.startSandbox(name) }
+                lastCreatedRecords[name] = started
+                sandboxIdToName[started.sandboxId] = started.name
+                jsonObject {
+                    put("sandboxId", started.sandboxId)
+                    put("name", started.name)
+                    put("createdAt", Instant.now().toString())
                 }.toJsonString()
             }
 
@@ -363,18 +396,30 @@ class RustBackedSandboxEngine(
         }
     }
 
+    override val defaultSnapshotFull: Boolean
+        get() = (underlying as? HandleAwareSandboxEngine)?.defaultSnapshotFull ?: true
+
     override suspend fun hostCapabilities(): HostCapabilities = underlying.hostCapabilities()
 
     override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult =
         withContext(Dispatchers.IO) {
             pendingCreateConfigs[config.name] = config
             try {
-                rustClient.createSandbox(config)
+                val replyJson = rustClient.createSandbox(config)
+                releaseOuterSandboxHandle(replyJson)
                 lastCreatedRecords.remove(config.name)
                     ?: SandboxCreateResult(sandboxId = config.name, name = config.name)
             } finally {
                 pendingCreateConfigs.remove(config.name)
             }
+        }
+
+    override suspend fun startSandbox(name: String): SandboxCreateResult =
+        withContext(Dispatchers.IO) {
+            val replyJson = rustClient.startSandbox(name)
+            releaseOuterSandboxHandle(replyJson)
+            lastCreatedRecords.remove(name)
+                ?: SandboxCreateResult(sandboxId = name, name = name)
         }
 
     override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult {
@@ -416,8 +461,11 @@ class RustBackedSandboxEngine(
         return underlying.sandboxFork(sandboxId, newName)
     }
 
-    override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult =
-        underlying.sandboxSuspend(sandboxId, snapshotId)
+    override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult {
+        val result = underlying.sandboxSuspend(sandboxId, snapshotId)
+        sandboxIdToName.remove(sandboxId)
+        return result
+    }
 
     override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult =
         underlying.sandboxRestart(sandboxId)
@@ -431,11 +479,33 @@ class RustBackedSandboxEngine(
         underlying.sandboxStop(sandboxId, timeoutMs)
     }
 
-    override suspend fun sandboxDestroy(sandboxId: String) = underlying.sandboxDestroy(sandboxId)
+    override suspend fun sandboxDestroy(sandboxId: String) {
+        underlying.sandboxDestroy(sandboxId)
+        sandboxIdToName.remove(sandboxId)
+    }
 
     override suspend fun listSandboxes(): SandboxPage {
         withContext(Dispatchers.IO) { rustClient.listSandboxes() }
         return lastSandboxPage ?: underlying.listSandboxes()
+    }
+
+    override suspend fun getSandboxHandle(name: String): Pair<String, SandboxInfo>? =
+        if (underlying is HandleAwareSandboxEngine) {
+            underlying.getSandboxHandle(name)
+        } else {
+            underlying.listSandboxes().items.firstOrNull { it.name == name }?.let { it.id to it }
+        }
+
+    override fun releaseSandboxHandle(sandboxId: String) {
+        drainReleasedHandles()
+        sandboxIdToName.remove(sandboxId)
+        (underlying as? HandleAwareSandboxEngine)?.releaseSandboxHandle(sandboxId)
+    }
+
+    override fun trackSandboxHandle(owner: Any, sandboxId: String) {
+        drainReleasedHandles()
+        trackedHandles[WeakReference(owner, trackedHandleQueue)] = sandboxId
+        (underlying as? HandleAwareSandboxEngine)?.trackSandboxHandle(owner, sandboxId)
     }
 
     override suspend fun removeSandbox(name: String) {
@@ -472,6 +542,40 @@ class RustBackedSandboxEngine(
         limit: Int,
         cursor: String?,
     ): JobPage = underlying.listJobs(sandboxId, includeAll, limit, cursor)
+
+    override suspend fun inspectJob(sandboxId: String, jobId: String): JobInfo =
+        (underlying as? HandleAwareSandboxEngine)?.inspectJob(sandboxId, jobId)
+            ?: underlying.inspectJob(jobId)
+
+    override suspend fun waitJob(sandboxId: String, jobId: String): JobExit =
+        (underlying as? HandleAwareSandboxEngine)?.waitJob(sandboxId, jobId)
+            ?: underlying.waitJob(jobId)
+
+    override suspend fun signalJob(sandboxId: String, jobId: String, signal: Int) {
+        val handleAware = underlying as? HandleAwareSandboxEngine
+        if (handleAware != null) {
+            handleAware.signalJob(sandboxId, jobId, signal)
+        } else {
+            underlying.signalJob(jobId, signal)
+        }
+    }
+
+    override suspend fun killJob(sandboxId: String, jobId: String) {
+        val handleAware = underlying as? HandleAwareSandboxEngine
+        if (handleAware != null) {
+            handleAware.killJob(sandboxId, jobId)
+        } else {
+            underlying.killJob(jobId)
+        }
+    }
+
+    override suspend fun jobLogs(
+        sandboxId: String,
+        jobId: String,
+        options: JobLogOptions,
+    ): List<JobLogEntry> =
+        (underlying as? HandleAwareSandboxEngine)?.jobLogs(sandboxId, jobId, options)
+            ?: underlying.jobLogs(jobId, options)
 
     override suspend fun inspectJob(jobId: String): JobInfo = underlying.inspectJob(jobId)
     override suspend fun waitJob(jobId: String): JobExit = underlying.waitJob(jobId)
@@ -522,6 +626,43 @@ class RustBackedSandboxEngine(
     override suspend fun listSnapshots(): List<SnapshotMetadata> = underlying.listSnapshots()
     override suspend fun getSnapshot(nameOrGroup: String): SnapshotMetadata = underlying.getSnapshot(nameOrGroup)
     override suspend fun removeSnapshot(nameOrGroup: String) = underlying.removeSnapshot(nameOrGroup)
+    override suspend fun removeSnapshotById(id: String) {
+        val handleAware = underlying as? HandleAwareSandboxEngine
+        if (handleAware != null) {
+            handleAware.removeSnapshotById(id)
+        } else {
+            underlying.removeSnapshot(id)
+        }
+    }
+
+    override suspend fun createService(slug: String, sandbox: String, port: Int): ServiceInfo =
+        (underlying as? CloudServiceEngine)?.createService(slug, sandbox, port)
+            ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+    override suspend fun getService(slug: String): ServiceInfo =
+        (underlying as? CloudServiceEngine)?.getService(slug)
+            ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+    override suspend fun listServices(options: ServiceListOptions): ServiceInfoPage =
+        (underlying as? CloudServiceEngine)?.listServices(options)
+            ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+    override suspend fun updateService(slug: String, sandbox: String, port: Int): ServiceInfo =
+        (underlying as? CloudServiceEngine)?.updateService(slug, sandbox, port)
+            ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+    override suspend fun enableService(slug: String): ServiceInfo =
+        (underlying as? CloudServiceEngine)?.enableService(slug)
+            ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+    override suspend fun disableService(slug: String): ServiceInfo =
+        (underlying as? CloudServiceEngine)?.disableService(slug)
+            ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+
+    override suspend fun removeService(slug: String) {
+        (underlying as? CloudServiceEngine)?.removeService(slug)
+            ?: throw UnsupportedOperationMicrosandboxException("Cloud Services require a Cloud runtime.")
+    }
 
     override suspend fun restoreSnapshot(
         snapshotNameOrId: String,
@@ -532,6 +673,8 @@ class RustBackedSandboxEngine(
     }
 
     override fun close() {
+        trackedHandles.clear()
+        sandboxIdToName.clear()
         rustClient.close()
         underlying.close()
     }
@@ -556,7 +699,11 @@ private fun mapNativeError(err: NativeBridgeException): MicrosandboxException {
         is NativeBridgeException.VolumeAlreadyExists -> VolumeAlreadyExistsException.raw(err.detail, err)
         is NativeBridgeException.SnapshotNotFound -> SnapshotNotFoundException.raw(err.detail, err)
         is NativeBridgeException.SnapshotAlreadyExists -> SnapshotAlreadyExistsException.raw(err.detail, err)
+        is NativeBridgeException.ServiceNotFound -> ServiceNotFoundException.raw(err.detail, err)
+        is NativeBridgeException.ServiceAlreadyExists -> ServiceAlreadyExistsException.raw(err.detail, err)
+        is NativeBridgeException.ServiceException -> ServiceException.fromNative(err.metadataJson, err.detail, err)
         is NativeBridgeException.Unsupported -> UnsupportedException(err.detail, err)
+        is NativeBridgeException.ConnectFailed -> ConnectionFailedException(err.detail, err)
         is NativeBridgeException.Transport -> SandboxRuntimeException(err.detail, err)
     }
 }
@@ -572,6 +719,24 @@ private fun mapToNativeError(err: MicrosandboxException): NativeBridgeException 
         MicrosandboxErrorCode.VOLUME_ALREADY_EXISTS -> NativeBridgeException.VolumeAlreadyExists(err.message)
         MicrosandboxErrorCode.SNAPSHOT_NOT_FOUND -> NativeBridgeException.SnapshotNotFound(err.message)
         MicrosandboxErrorCode.SNAPSHOT_ALREADY_EXISTS -> NativeBridgeException.SnapshotAlreadyExists(err.message)
+        MicrosandboxErrorCode.SERVICE_NOT_FOUND -> NativeBridgeException.ServiceNotFound(err.message)
+        MicrosandboxErrorCode.SERVICE_ALREADY_EXISTS -> NativeBridgeException.ServiceAlreadyExists(err.message)
+        MicrosandboxErrorCode.SERVICE_ERROR -> {
+            val metaJson = if (err is ServiceException) {
+                jsonObject {
+                    put("slug", err.slug)
+                    put("reason", err.reason)
+                    put("changeState", err.changeState)
+                    putIfNotNull("retryAfterMs", err.retryAfterMs)
+                    putIfNotNull("rawCode", err.rawCode)
+                    putIfNotNull("httpStatus", err.httpStatus)
+                }.toJsonString()
+            } else {
+                "{}"
+            }
+            NativeBridgeException.ServiceException(metaJson, err.message)
+        }
+        MicrosandboxErrorCode.CONNECT_FAILED -> NativeBridgeException.ConnectFailed(err.message)
         MicrosandboxErrorCode.UNSUPPORTED, MicrosandboxErrorCode.UNSUPPORTED_OPERATION ->
             NativeBridgeException.Unsupported(err.message)
         else -> NativeBridgeException.Transport(err.message)

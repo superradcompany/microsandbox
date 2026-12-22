@@ -1,0 +1,53 @@
+---
+title: Snapshots
+sidebarTitle: Snapshots
+"og:title": Dart SDK Cloud Snapshots reference - Microsandbox
+description: "Capture, list, inspect, restore, and remove Cloud disk snapshots in Dart."
+---
+
+Capture disk-only snapshots from stopped persistent Cloud sandboxes and restore them into new independent sandboxes through `RemoteContext.client`. Always close `context` in a `finally` block when your workflow finishes.
+
+## Capture a disk snapshot
+
+Stop the persistent sandbox first, then capture its disk:
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+context.client.stopSandbox('workshop');
+
+final snap = context.client.createSnapshot(
+  'workshop',
+  'workshop-base',
+  options: {'labels': {'stage': 'prepared'}},
+);
+print('${snap['id']} ${snap['name']} (${snap['sizeBytes']} bytes)');
+```
+
+Full memory checkpoints (`{'full': true}`) are local-only and are rejected on Cloud.
+
+## List, inspect, restore, and remove
+
+```dart Dart
+final all = context.client.listSnapshots();
+for (final item in all) {
+  print('${item['id']} ${item['name']}');
+}
+
+final fetched = context.client.getSnapshot('workshop-base');
+
+final restored = context.client.restoreSnapshot(
+  fetched['id'] as String,
+  overrides: {'name': 'workshop-clone', 'cpus': 2, 'memoryMib': 2048},
+);
+print(restored['name']);
+
+context.client.removeSnapshot('workshop-base');
+context.close();
+```
+
+## Reference
+
+- [Cloud Snapshots guide](/cloud/sandboxes/snapshots)
+- [Dart Sandbox SDK](/cloud/sdk/dart/sandbox)

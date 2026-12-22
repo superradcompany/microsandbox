@@ -4,6 +4,7 @@ import Foundation
 public enum MicrosandboxErrorCode: String, Sendable, Codable, Hashable, CaseIterable {
     case agentClient
     case bootStart
+    case connectFailed
     case execFailed
     case execTimeout
     case invalidConfig
@@ -18,6 +19,9 @@ public enum MicrosandboxErrorCode: String, Sendable, Codable, Hashable, CaseIter
     case sandboxNotFound
     case sandboxNotRunning
     case sandboxStillRunning
+    case serviceAlreadyExists
+    case serviceError
+    case serviceNotFound
     case snapshotAlreadyExists
     case snapshotNotFound
     case stopTimeout
@@ -26,6 +30,53 @@ public enum MicrosandboxErrorCode: String, Sendable, Codable, Hashable, CaseIter
     case volumeAlreadyExists
     case volumeNotFound
     case custom
+}
+
+/// Whether a failed operation is known to have left remote or local state unchanged.
+public enum ChangeState: String, Sendable, Equatable, Hashable, Codable {
+    case unchanged
+    case unknown
+}
+
+/// Structured metadata attached to Cloud Service errors (`MicrosandboxErrorCode.serviceError`).
+public struct ServiceErrorDetails: Sendable, Equatable, Codable {
+    /// Target Cloud Service slug.
+    public let slug: String
+
+    /// Machine-readable reason code (e.g. `"target_unreachable"`, `"outcome_unknown"`).
+    public let reason: String
+
+    /// Whether the service state is known to be unchanged or unknown (`"unchanged"` or `"unknown"`).
+    public let changeState: String
+
+    /// Optional server-advised retry delay in milliseconds.
+    public let retryAfterMs: UInt64?
+
+    /// Optional raw cloud API error code.
+    public let rawCode: String?
+
+    /// Optional HTTP status code returned by the Cloud API.
+    public let httpStatus: UInt16?
+
+    public init(
+        slug: String,
+        reason: String,
+        changeState: String,
+        retryAfterMs: UInt64? = nil,
+        rawCode: String? = nil,
+        httpStatus: UInt16? = nil
+    ) {
+        self.slug = slug
+        self.reason = reason
+        self.changeState = changeState
+        self.retryAfterMs = retryAfterMs
+        self.rawCode = rawCode
+        self.httpStatus = httpStatus
+    }
+
+    internal static func decode(metadataJson: String) -> ServiceErrorDetails? {
+        try? JSONDecoder().decode(ServiceErrorDetails.self, from: Data(metadataJson.utf8))
+    }
 }
 
 /// Typed error thrown by all Microsandbox SDK operations.
@@ -39,10 +90,19 @@ public struct MicrosandboxError: Error, LocalizedError, Sendable, Equatable, Cus
     /// Optional associated job identifier.
     public let jobId: String?
 
-    public init(code: MicrosandboxErrorCode, message: String, jobId: String? = nil) {
+    /// Optional structured Cloud Service error metadata (present when `code == .serviceError`).
+    public let serviceError: ServiceErrorDetails?
+
+    public init(
+        code: MicrosandboxErrorCode,
+        message: String,
+        jobId: String? = nil,
+        serviceError: ServiceErrorDetails? = nil
+    ) {
         self.code = code
         self.message = message
         self.jobId = jobId
+        self.serviceError = serviceError
     }
 
     public var errorDescription: String? {
@@ -51,6 +111,28 @@ public struct MicrosandboxError: Error, LocalizedError, Sendable, Equatable, Cus
 
     public var description: String {
         "MicrosandboxError(\(code.rawValue): \(message))"
+    }
+
+    /// Whether the failed operation is known to have left state unchanged or whether the outcome is unknown.
+    ///
+    /// Fails closed to ``ChangeState/unknown`` for errors that may have occurred after a mutation was sent.
+    public var changed: ChangeState {
+        if let serviceError {
+            return serviceError.changeState == "unchanged" ? .unchanged : .unknown
+        }
+        switch code {
+        case .connectFailed,
+             .invalidConfig,
+             .networkBuilder,
+             .serviceNotFound,
+             .serviceAlreadyExists,
+             .sandboxNotFound,
+             .unsupported,
+             .unsupportedOperation:
+            return .unchanged
+        default:
+            return .unknown
+        }
     }
 
     /// Construct a ``MicrosandboxError`` from a raw `msb.v1` JSON-RPC error payload.
@@ -67,6 +149,10 @@ public struct MicrosandboxError: Error, LocalizedError, Sendable, Equatable, Cus
 
     public static func bootStart(_ message: String) -> MicrosandboxError {
         MicrosandboxError(code: .bootStart, message: message)
+    }
+
+    public static func connectFailed(_ detail: String) -> MicrosandboxError {
+        MicrosandboxError(code: .connectFailed, message: detail)
     }
 
     public static func execFailed(_ message: String) -> MicrosandboxError {
@@ -125,6 +211,21 @@ public struct MicrosandboxError: Error, LocalizedError, Sendable, Equatable, Cus
 
     public static func sandboxStillRunning(_ name: String) -> MicrosandboxError {
         MicrosandboxError(code: .sandboxStillRunning, message: "sandbox \"\(name)\" is still running")
+    }
+
+    public static func serviceAlreadyExists(_ slug: String) -> MicrosandboxError {
+        MicrosandboxError(code: .serviceAlreadyExists, message: "service \"\(slug)\" already exists")
+    }
+
+    public static func serviceError(
+        _ message: String,
+        details: ServiceErrorDetails? = nil
+    ) -> MicrosandboxError {
+        MicrosandboxError(code: .serviceError, message: message, serviceError: details)
+    }
+
+    public static func serviceNotFound(_ slug: String) -> MicrosandboxError {
+        MicrosandboxError(code: .serviceNotFound, message: "service \"\(slug)\" not found")
     }
 
     public static func snapshotAlreadyExists(_ name: String) -> MicrosandboxError {

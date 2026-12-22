@@ -84,10 +84,25 @@ import dev.microsandbox.RemoteContext
 import dev.microsandbox.Volume
 
 RemoteContext.fromEnv().use { remote ->
-    val volume = Volume.builder("reports", remote.engine)
+    val volume = remote.volume("reports")
         .quota(2.GiB)
         .label("team", "data")
         .create()
+}
+```
+
+```dart Dart
+import 'package:microsandbox/microsandbox.dart';
+
+final context = RemoteContext.fromEnv();
+try {
+  final spec = Volume.builder('reports')
+      .quota(2.gib)
+      .label('team', 'data')
+      .build();
+  context.client.createVolume(spec);
+} finally {
+  context.close();
 }
 ```
 
@@ -272,5 +287,5 @@ In SDKs, `volume.destroy()` deletes the volume by its captured server UUID so a 
 
 ## Reference
 
-- **Volumes SDKs**: [TypeScript](/cloud/sdk/typescript/volumes) · [Rust](/cloud/sdk/rust/volumes) · [Python](/cloud/sdk/python/volumes) · [Go](/cloud/sdk/go/volumes) · [Ruby](/cloud/sdk/ruby/volumes)
+- **Volumes SDKs**: [TypeScript](/cloud/sdk/typescript/volumes) · [Rust](/cloud/sdk/rust/volumes) · [Python](/cloud/sdk/python/volumes) · [Go](/cloud/sdk/go/volumes) · [Ruby](/cloud/sdk/ruby/volumes) · [Swift](/cloud/sdk/swift/volumes) · [Kotlin](/cloud/sdk/kotlin/volumes) · [Dart](/cloud/sdk/dart/volumes)
 - **CLI commands**: [Volume commands](/cloud/cli/volume-commands)

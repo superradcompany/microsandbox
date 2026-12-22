@@ -62,6 +62,27 @@ public struct RemoteContextOptions: Sendable, Codable, Equatable {
 public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
     private let client: NativeBridgeClient
     private let kind: String
+    private let handleLock = NSLock()
+    private var handleNames: [String: String] = [:]
+
+    private func rememberHandle(_ sandboxId: String, name: String) {
+        handleLock.lock()
+        handleNames[sandboxId] = name
+        handleLock.unlock()
+    }
+
+    private func resolvedName(for sandboxId: String) -> String {
+        handleLock.lock()
+        let name = handleNames[sandboxId]
+        handleLock.unlock()
+        return name ?? sandboxId
+    }
+
+    private func forgetHandle(_ sandboxId: String) {
+        handleLock.lock()
+        handleNames.removeValue(forKey: sandboxId)
+        handleLock.unlock()
+    }
 
     private init(client: NativeBridgeClient, kind: String) {
         self.client = client
@@ -113,8 +134,15 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
             try client.createSandbox(specJson: specJson)
         }
         let obj = try parseJSONObject(replyJson)
-        let name = (obj["name"] as? String) ?? config.name
-        return SandboxCreatedRecord(sandboxId: name, name: name, agentVersion: RustCore.sdkVersion, inWorker: false)
+        let resolvedName = (obj["name"] as? String) ?? config.name
+        let sandboxId = (obj["sandboxId"] as? String) ?? resolvedName
+        rememberHandle(sandboxId, name: resolvedName)
+        return SandboxCreatedRecord(
+            sandboxId: sandboxId,
+            name: resolvedName,
+            agentVersion: RustCore.sdkVersion,
+            inWorker: false
+        )
     }
 
     public func resumeSandbox(config: SandboxConfig, snapshotId: String) async throws -> SandboxCreatedRecord {
@@ -133,17 +161,22 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
                 try client.getSandbox(name: name)
             }
             let obj = try parseJSONObject(replyJson)
-            let resolved = (obj["name"] as? String) ?? name
-            return SandboxCreatedRecord(sandboxId: resolved, name: resolved)
+            let resolvedName = (obj["name"] as? String) ?? name
+            let sandboxId = (obj["sandboxId"] as? String) ?? resolvedName
+            rememberHandle(sandboxId, name: resolvedName)
+            return SandboxCreatedRecord(sandboxId: sandboxId, name: resolvedName)
         } catch let err as MicrosandboxError where err.code == .sandboxNotFound {
             return nil
         }
     }
 
     public func findRunningSandbox(name: String) async throws -> SandboxCreatedRecord? {
-        guard let rec = try await findSandbox(name: name) else { return nil }
-        let status = try await sandboxStatus(sandboxId: rec.sandboxId)
-        return status == .running ? rec : nil
+        do {
+            return try await lookupRunningSandbox(name: name)
+        } catch let err as MicrosandboxError
+            where err.code == .sandboxNotFound || err.code == .sandboxNotRunning {
+            return nil
+        }
     }
 
     public func listSandboxes() async throws -> SandboxPage {
@@ -163,8 +196,10 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
             try client.startSandbox(name: name)
         }
         let obj = try parseJSONObject(replyJson)
-        let resolved = (obj["name"] as? String) ?? name
-        return SandboxCreatedRecord(sandboxId: resolved, name: resolved)
+        let resolvedName = (obj["name"] as? String) ?? name
+        let sandboxId = (obj["sandboxId"] as? String) ?? resolvedName
+        rememberHandle(sandboxId, name: resolvedName)
+        return SandboxCreatedRecord(sandboxId: sandboxId, name: resolvedName)
     }
 
     public func removeSandbox(name: String) async throws {
@@ -227,7 +262,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         }
         let obj = try parseJSONObject(replyJson)
         return SandboxPingResult(
-            name: sandboxId,
+            name: resolvedName(for: sandboxId),
             latencyMs: (obj["latencyMs"] as? NSNumber)?.doubleValue ?? 0
         )
     }
@@ -236,7 +271,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         try await runBlocking { [client] in
             try client.sandboxTouch(name: sandboxId)
         }
-        return SandboxTouchResult(name: sandboxId, activitySeq: 1)
+        return SandboxTouchResult(name: resolvedName(for: sandboxId), activitySeq: 1)
     }
 
     public func sandboxModify(sandboxId: String, options: ModifyOptions) async throws -> SandboxModificationPlan {
@@ -264,7 +299,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         let replyJson = try await runBlocking { [client] in
             try client.sandboxSnapshot(name: sandboxId, group: group, optionsJson: optsJson)
         }
-        return try decodeSnapshotMetadata(replyJson)
+        return try decodeSnapshotMetadata(replyJson, defaultRuntime: kind)
     }
 
     public func sandboxFork(sandboxId: String, newName: String) async throws -> SandboxForkResult {
@@ -274,6 +309,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         let obj = try parseJSONObject(replyJson)
         let resolvedName = (obj["name"] as? String) ?? newName
         let resolvedId = (obj["sandboxId"] as? String) ?? resolvedName
+        rememberHandle(resolvedId, name: resolvedName)
         return SandboxForkResult(sandboxId: resolvedId, name: resolvedName)
     }
 
@@ -281,16 +317,24 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         let replyJson = try await runBlocking { [client] in
             try client.sandboxSuspend(name: sandboxId, snapshotId: snapshotId)
         }
+        let fallbackName = resolvedName(for: sandboxId)
+        forgetHandle(sandboxId)
         let obj = try parseJSONObject(replyJson)
         return SuspendResult(
-            snapshotId: (obj["snapshotId"] as? String) ?? snapshotId ?? sandboxId,
+            snapshotId: (obj["snapshotId"] as? String) ?? snapshotId ?? fallbackName,
             bytes: (obj["bytes"] as? NSNumber)?.intValue ?? 0
         )
     }
 
     public func sandboxRestart(sandboxId: String) async throws -> SandboxCreatedRecord {
-        try await sandboxStop(sandboxId: sandboxId, timeoutMs: nil)
-        return try await startSandbox(name: sandboxId)
+        let replyJson = try await runBlocking { [client] in
+            try client.restartSandbox(name: sandboxId)
+        }
+        let obj = try parseJSONObject(replyJson)
+        let resolvedName = (obj["name"] as? String) ?? resolvedName(for: sandboxId)
+        let newSandboxId = (obj["sandboxId"] as? String) ?? resolvedName
+        rememberHandle(newSandboxId, name: resolvedName)
+        return SandboxCreatedRecord(sandboxId: newSandboxId, name: resolvedName)
     }
 
     public func sandboxStop(sandboxId: String, timeoutMs: Int?) async throws {
@@ -303,6 +347,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         try await runBlocking { [client] in
             try client.destroySandbox(name: sandboxId)
         }
+        forgetHandle(sandboxId)
     }
 
     // MARK: - Command Execution
@@ -560,22 +605,25 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         }
         let obj = try parseJSONObject(replyJson)
         let items = (obj["items"] as? [[String: Any]]) ?? []
-        return try items.map { item in
-            let itemData = try JSONSerialization.data(withJSONObject: item)
-            return try decodeSnapshotMetadata(String(decoding: itemData, as: UTF8.self))
-        }
+        return items.map { decodeSnapshotMetadata(from: $0, defaultRuntime: kind) }
     }
 
     public func getSnapshot(name: String) async throws -> SnapshotMetadata {
         let replyJson = try await runBlocking { [client] in
             try client.getSnapshot(name: name)
         }
-        return try decodeSnapshotMetadata(replyJson)
+        return try decodeSnapshotMetadata(replyJson, defaultRuntime: kind)
     }
 
     public func removeSnapshot(name: String) async throws {
         try await runBlocking { [client] in
             try client.removeSnapshot(name: name)
+        }
+    }
+
+    public func removeSnapshotById(id: String) async throws {
+        try await runBlocking { [client] in
+            try client.removeSnapshotById(id: id)
         }
     }
 
@@ -585,14 +633,113 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
             try client.restoreSnapshot(snapshot: snapshot, overridesJson: overridesJson)
         }
         let obj = try parseJSONObject(replyJson)
-        let name = (obj["name"] as? String) ?? overrides.name ?? snapshot
-        let sandboxId = (obj["sandboxId"] as? String) ?? name
+        let resolvedName = (obj["name"] as? String) ?? overrides.name ?? snapshot
+        let sandboxId = (obj["sandboxId"] as? String) ?? resolvedName
+        rememberHandle(sandboxId, name: resolvedName)
         return SandboxCreatedRecord(
             sandboxId: sandboxId,
-            name: name,
+            name: resolvedName,
             agentVersion: RustCore.sdkVersion,
             inWorker: false
         )
+    }
+
+    // MARK: - Cloud Services
+
+    public func createService(slug: String, sandbox: String, port: Int) async throws -> ServiceInfo {
+        let u16Port = try validateServicePort(port)
+        let replyJson = try await runBlocking { [client] in
+            try client.createService(slug: slug, sandbox: sandbox, port: u16Port)
+        }
+        return try decodeServiceInfo(replyJson)
+    }
+
+    public func getService(slug: String) async throws -> ServiceInfo {
+        let replyJson = try await runBlocking { [client] in
+            try client.getService(slug: slug)
+        }
+        return try decodeServiceInfo(replyJson)
+    }
+
+    public func listServices(options: ServiceListOptions) async throws -> ServiceInfoPage {
+        let optsJson: String? = (options.sandbox == nil && options.limit == nil && options.cursor == nil)
+            ? nil
+            : try encodeOptionalJSON(options)
+        let replyJson = try await runBlocking { [client] in
+            try client.listServices(optionsJson: optsJson)
+        }
+        return try JSONDecoder().decode(ServiceInfoPage.self, from: Data(replyJson.utf8))
+    }
+
+    public func updateService(slug: String, sandbox: String, port: Int) async throws -> ServiceInfo {
+        let u16Port = try validateServicePort(port)
+        let replyJson = try await runBlocking { [client] in
+            try client.updateService(slug: slug, sandbox: sandbox, port: u16Port)
+        }
+        return try decodeServiceInfo(replyJson)
+    }
+
+    public func enableService(slug: String) async throws -> ServiceInfo {
+        let replyJson = try await runBlocking { [client] in
+            try client.enableService(slug: slug)
+        }
+        return try decodeServiceInfo(replyJson)
+    }
+
+    public func disableService(slug: String) async throws -> ServiceInfo {
+        let replyJson = try await runBlocking { [client] in
+            try client.disableService(slug: slug)
+        }
+        return try decodeServiceInfo(replyJson)
+    }
+
+    public func removeService(slug: String) async throws {
+        try await runBlocking { [client] in
+            try client.removeService(slug: slug)
+        }
+    }
+}
+
+extension NativeRuntimeEngine: HandleLifecycleEngine {
+    internal func releaseSandboxHandle(_ sandboxId: String) {
+        forgetHandle(sandboxId)
+        client.releaseSandboxHandle(handleId: sandboxId)
+    }
+
+    internal func lookupRunningSandbox(name: String) async throws -> SandboxCreatedRecord {
+        let replyJson: String
+        do {
+            replyJson = try await runBlocking { [client] in
+                try client.getSandbox(name: name)
+            }
+        } catch let err as MicrosandboxError where err.code == .sandboxNotFound {
+            throw MicrosandboxError.sandboxNotFound(name)
+        }
+
+        let obj = try parseJSONObject(replyJson)
+        let resolvedName = (obj["name"] as? String) ?? name
+        let sandboxId = (obj["sandboxId"] as? String) ?? resolvedName
+
+        let isRunning: Bool
+        if let info = obj["info"] as? [String: Any],
+           let statusRaw = info["status"] as? String {
+            isRunning = (statusRaw == SandboxStatus.running.rawValue)
+        } else {
+            do {
+                isRunning = try await sandboxStatus(sandboxId: sandboxId) == .running
+            } catch {
+                releaseSandboxHandle(sandboxId)
+                throw error
+            }
+        }
+
+        guard isRunning else {
+            releaseSandboxHandle(sandboxId)
+            throw MicrosandboxError.sandboxNotRunning(name)
+        }
+
+        rememberHandle(sandboxId, name: resolvedName)
+        return SandboxCreatedRecord(sandboxId: sandboxId, name: resolvedName)
     }
 }
 
@@ -637,6 +784,16 @@ public final class RemoteContext: Sendable {
     /// Create a fluent ``SandboxBuilder`` bound to this Managed Cloud context.
     public func sandbox(_ name: String = "sandbox") -> SandboxBuilder {
         Sandbox.builder(name).engine(engine)
+    }
+
+    /// Create a fluent ``ServiceBuilder`` bound to this Managed Cloud context.
+    public func service(_ slug: String) -> ServiceBuilder {
+        Service.builder(slug).engine(engine)
+    }
+
+    /// Create a fluent ``VolumeBuilder`` bound to this Managed Cloud context.
+    public func volume(_ name: String) -> VolumeBuilder {
+        Volume.builder(name).engine(engine)
     }
 }
 
@@ -834,19 +991,43 @@ private func decodeSandboxConfig(
     )
 }
 
-private func decodeSnapshotMetadata(_ raw: String) throws -> SnapshotMetadata {
+private func decodeSnapshotMetadata(
+    _ raw: String,
+    defaultRuntime: String = "vm"
+) throws -> SnapshotMetadata {
     let obj = try parseJSONObject(raw)
-    let id = (obj["id"] as? String) ?? ""
-    let group = (obj["group"] as? String) ?? id
+    return decodeSnapshotMetadata(from: obj, defaultRuntime: defaultRuntime)
+}
+
+private func decodeSnapshotMetadata(
+    from obj: [String: Any],
+    defaultRuntime: String = "vm"
+) -> SnapshotMetadata {
+    let id = (obj["id"] as? String)
+        ?? (obj["reference"] as? String)
+        ?? (obj["checkpointId"] as? String)
+        ?? ""
     let name = (obj["name"] as? String) ?? id
+    let group = (obj["group"] as? String) ?? name
     let sourceSandbox = (obj["sourceSandbox"] as? String) ?? ""
     let sizeBytes = (obj["sizeBytes"] as? NSNumber)?.int64Value ?? 0
     let scope = SnapshotScope(rawValue: (obj["scope"] as? String) ?? "disk") ?? .disk
-    let labels = (obj["labels"] as? [String: String]) ?? [:]
+    let labels: [String: String] = {
+        if let direct = obj["labels"] as? [String: String] {
+            return direct
+        }
+        if let raw = obj["labels"] as? [String: Any] {
+            return raw.compactMapValues { $0 as? String }
+        }
+        return [:]
+    }()
     let createdAt = (obj["createdAt"] as? String) ?? ""
-    let cfgObj = (obj["config"] as? [String: Any]) ?? [:]
-    let fallbackName = sourceSandbox.isEmpty ? group : sourceSandbox
-    let config = decodeSandboxConfig(cfgObj, fallbackName: fallbackName, defaultRuntime: "vm")
+    var cfgObj = (obj["config"] as? [String: Any]) ?? [:]
+    if cfgObj["image"] == nil, let imageRef = obj["imageRef"] as? String {
+        cfgObj["image"] = imageRef
+    }
+    let fallbackName = sourceSandbox.isEmpty ? (name.isEmpty ? group : name) : sourceSandbox
+    let config = decodeSandboxConfig(cfgObj, fallbackName: fallbackName, defaultRuntime: defaultRuntime)
     return SnapshotMetadata(
         id: id,
         group: group,
@@ -858,6 +1039,19 @@ private func decodeSnapshotMetadata(_ raw: String) throws -> SnapshotMetadata {
         createdAt: createdAt,
         config: config
     )
+}
+
+private func validateServicePort(_ port: Int) throws -> UInt16 {
+    guard port >= 1 && port <= Int(UInt16.max) else {
+        throw MicrosandboxError.invalidConfig(
+            "service target port must be between 1 and 65535 (got \(port))"
+        )
+    }
+    return UInt16(port)
+}
+
+private func decodeServiceInfo(_ raw: String) throws -> ServiceInfo {
+    try JSONDecoder().decode(ServiceInfo.self, from: Data(raw.utf8))
 }
 
 private func parseJSONObject(_ raw: String) throws -> [String: Any] {
@@ -887,7 +1081,16 @@ private func mapNativeRuntimeError(_ error: any Error) -> MicrosandboxError {
         case .VolumeAlreadyExists(let detail): return MicrosandboxError(code: .volumeAlreadyExists, message: detail)
         case .SnapshotNotFound(let detail): return MicrosandboxError(code: .snapshotNotFound, message: detail)
         case .SnapshotAlreadyExists(let detail): return MicrosandboxError(code: .snapshotAlreadyExists, message: detail)
+        case .ServiceNotFound(let detail): return MicrosandboxError(code: .serviceNotFound, message: detail)
+        case .ServiceAlreadyExists(let detail): return MicrosandboxError(code: .serviceAlreadyExists, message: detail)
+        case .ServiceError(let metadataJson, let detail):
+            return MicrosandboxError(
+                code: .serviceError,
+                message: detail,
+                serviceError: ServiceErrorDetails.decode(metadataJson: metadataJson)
+            )
         case .Unsupported(let detail): return .unsupportedOperation(detail)
+        case .ConnectFailed(let detail): return .connectFailed(detail)
         case .Transport(let detail): return .runtime(detail)
         }
     }

@@ -260,13 +260,23 @@ public final class ExecSink: Sendable {
     private let state = State()
     private let writeFn: @Sendable (Data) async throws -> Void
     private let closeFn: @Sendable () async throws -> Void
+    private let handleLease: SandboxHandleLease?
 
-    public init(
+    public convenience init(
         write: @escaping @Sendable (Data) async throws -> Void,
         close: @escaping @Sendable () async throws -> Void
     ) {
+        self.init(write: write, close: close, handleLease: nil)
+    }
+
+    internal init(
+        write: @escaping @Sendable (Data) async throws -> Void,
+        close: @escaping @Sendable () async throws -> Void,
+        handleLease: SandboxHandleLease?
+    ) {
         self.writeFn = write
         self.closeFn = close
+        self.handleLease = handleLease
     }
 
     /// Write raw bytes to the process's stdin.
@@ -371,15 +381,25 @@ public final class ExecHandle: AsyncSequence, Sendable {
     private let state: State
     private let control: ExecStreamControl
     private let pumpTask: Task<Void, Never>
+    private let handleLease: SandboxHandleLease?
 
-    public init(
+    public convenience init(
         stream: AsyncThrowingStream<ExecEvent, any Error>,
         control: ExecStreamControl
+    ) {
+        self.init(stream: stream, control: control, handleLease: nil)
+    }
+
+    internal init(
+        stream: AsyncThrowingStream<ExecEvent, any Error>,
+        control: ExecStreamControl,
+        handleLease: SandboxHandleLease?
     ) {
         self.streamId = control.streamId
         let state = State()
         self.state = state
         self.control = control
+        self.handleLease = handleLease
         self.pumpTask = Task {
             do {
                 for try await event in stream {
@@ -405,7 +425,11 @@ public final class ExecHandle: AsyncSequence, Sendable {
     public func takeStdin() async -> ExecSink? {
         guard await state.takeStdinOnce() else { return nil }
         let control = self.control
-        return ExecSink(write: control.writeStdin, close: control.closeStdin)
+        return ExecSink(
+            write: control.writeStdin,
+            close: control.closeStdin,
+            handleLease: handleLease
+        )
     }
 
     /// Wait for the command to exit and return its ``ExitStatus``.
