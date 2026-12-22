@@ -722,23 +722,32 @@ fn schedule_memory_cleanup(
                 }
             }
             let mut retry = Vec::new();
+            let mut sweep_local: Option<LocalContext> = None;
             for target in deferred {
-                if let Some(local) = &target.context
-                    && let Some(source) =
+                if let Some(local) = &target.context {
+                    if scan_memory {
+                        sweep_local.get_or_insert_with(|| local.clone());
+                    }
+                    if let Some(source) =
                         target.directory.file_name().and_then(|name| name.to_str())
-                {
-                    match release_store_objects(local, source).await {
-                        Ok(StoreCleanup::Deferred) => retry.push(target),
-                        Ok(StoreCleanup::Finished) => {}
-                        Err(error) => {
-                            // Filesystem/catalog errors need operator attention, not an
-                            // endless retry loop that prevents CLI stop from returning.
-                            tracing::warn!(%error, source, "stopped sandbox checkpoint cleanup failed");
+                    {
+                        match release_store_objects(local, source).await {
+                            Ok(StoreCleanup::Deferred) => retry.push(target),
+                            Ok(StoreCleanup::Finished) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, source, "stopped sandbox checkpoint cleanup failed");
+                            }
                         }
                     }
                 }
             }
             deferred = retry;
+            if scan_memory && let Some(local) = sweep_local {
+                crate::context::local::snapshot::deletion::evict_pending_snapshot_memory_cache(
+                    &local,
+                )
+                .await;
+            }
             let scan_root = root.clone();
             let scan = Arc::clone(&sweep);
             let truncated = if scan_memory {

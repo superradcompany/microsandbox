@@ -388,6 +388,7 @@ async fn publish_snapshot_group(
         captured.head_update = Some(update);
         Ok::<_, MicrosandboxError>(captured)
     }).await.map_err(|error| MicrosandboxError::Runtime(format!("snapshot publication task: {error}")))??;
+    super::deletion::evict_pending_snapshot_memory_cache(local).await;
     Ok(captured)
     }.await;
     finish_capture(published, source_recovery, installed_artifact)

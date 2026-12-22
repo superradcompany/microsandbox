@@ -52,6 +52,9 @@ pub enum SnapshotCommands {
     /// Verify recorded snapshot content integrity.
     Verify(SnapshotVerifyArgs),
 
+    /// Prewarm the local host memory cache for a full snapshot checkpoint.
+    Prewarm(SnapshotPrewarmArgs),
+
     /// Remove an exact checkpoint or explicitly remove a whole group.
     #[command(visible_alias = "rm")]
     Remove(SnapshotRemoveArgs),
@@ -218,6 +221,17 @@ pub struct SnapshotVerifyArgs {
     /// Verify all members, including when the group has no selected head.
     #[arg(short = 'a', long)]
     pub all: bool,
+}
+
+/// Arguments for `msb snapshot prewarm`.
+#[derive(Debug, Args)]
+pub struct SnapshotPrewarmArgs {
+    /// Snapshot group whose head or selected checkpoint memory cache should be populated.
+    pub snapshot: String,
+
+    /// Prewarm this group-local checkpoint name or ID instead of head.
+    #[arg(long)]
+    pub checkpoint: Option<String>,
 }
 
 /// Arguments for `msb snapshot remove`.
@@ -395,6 +409,7 @@ pub async fn run(args: SnapshotArgs) -> anyhow::Result<()> {
         SnapshotCommands::List(args) => list(args).await,
         SnapshotCommands::Inspect(args) => inspect(args).await,
         SnapshotCommands::Verify(args) => verify(args).await,
+        SnapshotCommands::Prewarm(args) => prewarm(args).await,
         SnapshotCommands::Remove(args) => remove(args).await,
         SnapshotCommands::Reindex(args) => reindex(args).await,
         SnapshotCommands::Save(args) => save(args).await,
@@ -882,6 +897,21 @@ async fn verify(args: SnapshotVerifyArgs) -> anyhow::Result<()> {
         ui::detail_kv("Verification", &format_verify_status(&report.upper));
     }
     require_complete_verification(&report.coverage)
+}
+
+async fn prewarm(args: SnapshotPrewarmArgs) -> anyhow::Result<()> {
+    let snap = select_checkpoint(&args.snapshot, args.checkpoint.as_deref()).await?;
+    let populated = snap.prewarm_memory_cache().await?;
+    ui::detail_kv("Snapshot", snap.id());
+    ui::detail_kv(
+        "Memory cache",
+        if populated {
+            "populated"
+        } else {
+            "already warm"
+        },
+    );
+    Ok(())
 }
 
 /// Describe only logical input names and consumers. Next-start intent can reference an

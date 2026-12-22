@@ -824,6 +824,7 @@ jobs:
             checkpoint::coordinator::tests `
             checkpoint::local_memory::tests `
             checkpoint::migration::namespace::tests `
+            checkpoint::restore::tests::cached_copy_ `
             checkpoint::tls_identity::tests `
             checkpoint::tls_receipt::tests `
             checkpoint::launch_staging::tests

@@ -737,13 +737,15 @@ pub(crate) async fn validate_runtime_config(
         MicrosandboxError::InvalidConfig(format!("invalid secret configuration: {error}"))
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
+    let needs_cached_copy_memory =
+        config.restore_memory_mode == crate::sandbox::RestoreMemoryMode::CachedCopy;
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
+    let needs_preinstall =
+        config.spec.resources.nested_virt == Some(true) || needs_guard || needs_cached_copy_memory;
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
-        Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_guard =>
-        {
+        Err(MicrosandboxError::RuntimeNotInstalled(_)) if needs_preinstall => {
             // Keep first-use installation working, but discover host support
             // before replacement can remove the existing sandbox.
             crate::setup::ensure_runtime(
@@ -755,14 +757,15 @@ pub(crate) async fn validate_runtime_config(
             )
             .await?
         }
-        Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
-        {
+        Err(MicrosandboxError::RuntimeNotInstalled(_)) if !needs_preinstall => {
             return Ok(());
         }
         Err(error) => return Err(error),
     };
     require_protected_guest_state(&runtime.msb_path).await?;
+    if needs_cached_copy_memory {
+        require_cached_copy_memory(&runtime.msb_path).await?;
+    }
     if needs_guard {
         let advertisement = capabilities(&runtime.msb_path).await?;
         require_restore_guard(
@@ -1092,6 +1095,15 @@ pub(crate) async fn require_restore_backing(path: &Path) -> MicrosandboxResult<(
     .await
 }
 
+/// Probe only when a full restore asks to copy RAM from the verified memory cache.
+pub(crate) async fn require_cached_copy_memory(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| capabilities.cached_copy_memory,
+        "cached copy memory restore",
+    )
+    .await
+}
 /// Probe only when an accept queue size is requested. `machine` runtimes that predate the field decode
 /// network JSON leniently and would drop it, leaving published ports on mio's 128.
 #[cfg(feature = "net")]
@@ -1462,6 +1474,28 @@ mod tests {
         assert!(require_restore_backing(&malformed).await.is_err());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cached_copy_memory_probe_refuses_runtimes_without_the_feature() {
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let old = script(
+            dir.path(),
+            "old-capabilities",
+            "printf '%s' '{\"protocols\":[2,1],\"required_restore_backing\":true}'",
+        );
+        let error = require_cached_copy_memory(&old)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cached copy memory"), "{error}");
+        let new = script(
+            dir.path(),
+            "new-capabilities",
+            "printf '%s' '{\"protocols\":[2,1],\"cached_copy_memory\":true}'",
+        );
+        require_cached_copy_memory(&new).await.unwrap();
+    }
     #[cfg(all(unix, feature = "net"))]
     #[tokio::test]
     async fn tcp_accept_queue_size_probe_refuses_machine_runtimes_that_would_drop_it() {
@@ -2592,6 +2626,10 @@ mod tests {
         };
         let mut bound = SandboxConfig::default();
         bound.deferred_command_bindings.cmd.insert("ARGS".into());
+        let cached_copy = SandboxConfig {
+            restore_memory_mode: crate::sandbox::RestoreMemoryMode::CachedCopy,
+            ..Default::default()
+        };
 
         for (field, config, refusal) in [
             (
@@ -2603,6 +2641,11 @@ mod tests {
                 "deferred_command_bindings",
                 &bound,
                 "deferred command bindings",
+            ),
+            (
+                "cached_copy_memory",
+                &cached_copy,
+                "cached copy memory restore",
             ),
         ] {
             for advertised in [false, true] {

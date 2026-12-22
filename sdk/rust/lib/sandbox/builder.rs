@@ -28,7 +28,8 @@ use super::Sandbox;
 use super::{
     SandboxSpec,
     config::{
-        SandboxConfig, SandboxConfigPatch, SnapshotRestoreMode, sandbox_log_level_from_runtime,
+        RestoreMemoryMode, SandboxConfig, SandboxConfigPatch, SnapshotRestoreMode,
+        sandbox_log_level_from_runtime,
     },
     environment_provenance::EnvironmentOrigin,
     exec::{Rlimit, RlimitResource},
@@ -407,6 +408,12 @@ impl SandboxBuilder {
         self
     }
 
+    /// Apply an explicit restore memory mode for canonical CLI create/run launches.
+    #[doc(hidden)]
+    pub fn snapshot_memory_mode(self, mode: RestoreMemoryMode) -> Self {
+        self.restore_memory_mode(mode)
+    }
+
     /// Apply canonical create/run mode controls without extending deprecated restore.
     #[doc(hidden)]
     pub fn snapshot_launch_options(mut self, disk_only: bool, cow_memory: bool) -> Self {
@@ -415,7 +422,7 @@ impl SandboxBuilder {
             self = self.disk_only();
         }
         if cow_memory {
-            self = self.forked();
+            self = self.restore_memory_mode(RestoreMemoryMode::CopyOnWrite);
         }
         let mounts = self.config.spec.mounts.get_or_insert_default();
         self.config.spec.network.ports.get_or_insert_default();
@@ -715,12 +722,9 @@ impl SandboxBuilder {
         self
     }
 
-    /// Restore a full snapshot using private copy-on-write memory.
-    ///
-    /// Clean pages can be shared by children; writes remain private. This requires
-    /// a full snapshot and cannot be combined with a fresh boot or disk-only restore.
-    pub(crate) fn forked(mut self) -> Self {
-        self.config.forked = Some(true);
+    /// Select how captured RAM is loaded during a full snapshot restore.
+    pub(crate) fn restore_memory_mode(mut self, mode: RestoreMemoryMode) -> Self {
+        self.config.restore_memory_mode = Some(mode);
         self
     }
 
@@ -2622,15 +2626,23 @@ impl SandboxBuilder {
             ));
         }
         #[cfg(feature = "local")]
-        if sandbox.forked
-            && (sandbox.snapshot_restore_mode == SnapshotRestoreMode::DiskOnly
-                || (sandbox.checkpoint_restore.is_none()
-                    && sandbox.snapshot_archive_source.is_none()))
-        {
-            return Err(crate::MicrosandboxError::InvalidConfig(
-                "copy-on-write memory requires a full snapshot restore and cannot be combined with disk_only"
-                    .into(),
-            ));
+        match sandbox.restore_memory_mode {
+            RestoreMemoryMode::Eager => {}
+            RestoreMemoryMode::CopyOnWrite | RestoreMemoryMode::CachedCopy => {
+                if sandbox.snapshot_restore_mode == SnapshotRestoreMode::DiskOnly
+                    || (sandbox.checkpoint_restore.is_none()
+                        && sandbox.snapshot_archive_source.is_none())
+                {
+                    let label = match sandbox.restore_memory_mode {
+                        RestoreMemoryMode::CopyOnWrite => "copy-on-write",
+                        RestoreMemoryMode::CachedCopy => "cached copy",
+                        RestoreMemoryMode::Eager => unreachable!(),
+                    };
+                    return Err(crate::MicrosandboxError::InvalidConfig(format!(
+                        "{label} memory requires a full snapshot restore and cannot be combined with disk_only"
+                    )));
+                }
+            }
         }
         #[cfg(feature = "local")]
         if sandbox.checkpoint_restore.is_some()
@@ -3018,6 +3030,7 @@ pub(crate) fn prepare_local_snapshot_restore(
                     unavailable_disks: Default::default(),
                     local_branch: false,
                     forked: false,
+                    memory_mode: None,
                     closure,
                     checkpoint_root: state.checkpoint_root.clone(),
                     checkpoint_id: state.checkpoint_id.clone(),
@@ -3361,8 +3374,8 @@ impl From<SandboxConfig> for SandboxBuilder {
 #[cfg(all(test, feature = "local"))]
 mod tests {
     use super::{
-        BackendConfig, ConfigSource, Rlimit, RootfsSource, SandboxBuilder, SandboxConfig,
-        SandboxConfigPatch, SecurityProfile, checkpoint_network_override_conflicts,
+        BackendConfig, ConfigSource, RestoreMemoryMode, Rlimit, RootfsSource, SandboxBuilder,
+        SandboxConfig, SandboxConfigPatch, SecurityProfile, checkpoint_network_override_conflicts,
     };
     use crate::config::GlobalConfigPatch;
     #[cfg(feature = "local")]
@@ -7342,7 +7355,7 @@ mod tests {
     async fn forked_rejects_fresh_boot() {
         let error = SandboxBuilder::new("forked-boot")
             .image("alpine")
-            .forked()
+            .restore_memory_mode(RestoreMemoryMode::CopyOnWrite)
             .build()
             .await
             .unwrap_err();
@@ -7354,8 +7367,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_copy_memory_requires_full_restore() {
+        let restore = || microsandbox_runtime::launch::CheckpointRestoreConfig {
+            closure: "/owned/checkpoint".into(),
+            checkpoint_root: "blake3:captured-root".into(),
+            checkpoint_id: "captured".into(),
+            ..Default::default()
+        };
+        let restoring = || {
+            let mut builder = SandboxBuilder::new("cached-child")
+                .image("alpine")
+                .restore_memory_mode(RestoreMemoryMode::CachedCopy);
+            builder.config.checkpoint_restore = Some(restore());
+            builder
+        };
+        let mut builder = restoring();
+        let config = builder.config.clone().into_config();
+        builder.validate(&mut config.clone()).unwrap();
+        assert_eq!(config.restore_memory_mode, RestoreMemoryMode::CachedCopy);
+
+        let fresh = SandboxBuilder::new("cached-boot")
+            .image("alpine")
+            .restore_memory_mode(RestoreMemoryMode::CachedCopy);
+        let mut disk_only = restoring();
+        disk_only.config.snapshot_restore_mode =
+            Some(crate::sandbox::config::SnapshotRestoreMode::DiskOnly);
+        for invalid in [fresh, disk_only] {
+            let error = invalid.build().await.unwrap_err().to_string();
+            assert!(error.contains("cached copy memory"), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn forked_restore_is_transient_and_requires_execution() {
-        let mut builder = SandboxBuilder::new("forked-child").image("alpine").forked();
+        let mut builder = SandboxBuilder::new("forked-child")
+            .image("alpine")
+            .restore_memory_mode(RestoreMemoryMode::CopyOnWrite);
         builder.config.checkpoint_restore =
             Some(microsandbox_runtime::launch::CheckpointRestoreConfig {
                 memory_descriptor: false,
@@ -7365,18 +7412,22 @@ mod tests {
                 unavailable_disks: Default::default(),
                 local_branch: false,
                 forked: false,
+                memory_mode: None,
                 closure: "/owned/checkpoint".into(),
                 checkpoint_root: "blake3:captured-root".into(),
                 checkpoint_id: "captured".into(),
             });
         let config = builder.config.clone().into_config();
         builder.validate(&mut config.clone()).unwrap();
-        assert!(config.forked);
-        assert!(!config.clone_for_persistence().forked);
+        assert_eq!(config.restore_memory_mode, RestoreMemoryMode::CopyOnWrite);
+        assert_eq!(
+            config.clone_for_persistence().restore_memory_mode,
+            RestoreMemoryMode::Eager
+        );
         assert!(
             serde_json::to_value(&config)
                 .unwrap()
-                .get("forked")
+                .get("restore_memory_mode")
                 .is_none()
         );
         builder.config.snapshot_restore_mode =
