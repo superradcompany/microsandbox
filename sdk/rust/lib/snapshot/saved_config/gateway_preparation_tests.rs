@@ -208,6 +208,7 @@ fn builtin_defaults_clear_lower_gateway_resources_without_changing_policy() {
         outbound_proxy: Some(OutboundProxy::HttpConnect {
             address: "OLD_PROXY:80".into(),
             credentials: None,
+            user_agent: None,
         }),
         ..Default::default()
     };

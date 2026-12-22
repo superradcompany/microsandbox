@@ -160,11 +160,20 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     }
     if let Some(proxy) = opts.proxy.clone() {
         let credentials = super::proxy_credentials(&proxy)?;
+        if proxy.protocol != "http_connect" && proxy.user_agent.is_some() {
+            return Err(FfiError::invalid_argument(
+                "user_agent is only supported for HTTP CONNECT proxies",
+            ));
+        }
         builder = match proxy.protocol.as_str() {
             "http_connect" => builder.proxy(move |p| {
                 let proxy_builder = p.http_connect(proxy.address);
-                match credentials {
+                let proxy_builder = match credentials {
                     Some((username, password)) => proxy_builder.credentials(username, password),
+                    None => proxy_builder,
+                };
+                match proxy.user_agent {
+                    Some(user_agent) => proxy_builder.user_agent(user_agent),
                     None => proxy_builder,
                 }
             }),

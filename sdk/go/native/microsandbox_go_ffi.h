@@ -1089,6 +1089,11 @@ bool msb_supports_secret_policy_modification(void);
 bool msb_supports_sandbox_secret_passthrough(void);
 
 /**
+ * Capability marker for HTTP CONNECT proxy `User-Agent` headers in the Go bindings.
+ */
+bool msb_supports_http_connect_user_agent(void);
+
+/**
  * Capability marker for fixed stdin bytes in the Go bindings.
  */
 bool msb_supports_exec_stdin_bytes(void);

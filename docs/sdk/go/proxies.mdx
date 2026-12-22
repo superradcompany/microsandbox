@@ -78,6 +78,14 @@ HTTP CONNECT accepts an empty username for token-only authentication. A non-empt
 
 The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `ConfigJSON()` and the database contain the source reference but never the resolved password. For SOCKS5, the username and resolved password must each contain 1–255 bytes.
 
+### <span className="msb-recv">(*OutboundProxy).</span><span className="msb-hn" id="m-useragent">UserAgent()</span>
+
+```go
+func (p *OutboundProxy) UserAgent(userAgent string) *OutboundProxy
+```
+
+Return a copy configured to send the given `User-Agent` header on HTTP CONNECT requests. Call this on a value returned by [`HTTPConnectProxy`](#m-httpconnectproxy). Requires a native library that supports HTTP CONNECT `User-Agent` headers.
+
 ### <span className="msb-recv">m.</span><span className="msb-hn" id="m-secretsourceenv">SecretSourceEnv()</span>
 
 ```go

@@ -27,6 +27,12 @@ pub extern "C" fn msb_supports_sandbox_secret_passthrough() -> bool {
     true
 }
 
+/// Capability marker for HTTP CONNECT proxy `User-Agent` headers in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_http_connect_user_agent() -> bool {
+    true
+}
+
 /// Capability marker for fixed stdin bytes in the Go bindings.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_exec_stdin_bytes() -> bool {

@@ -82,6 +82,10 @@ pub enum ImageError {
     #[error("invalid PEM certificate: {0}")]
     InvalidCertificate(String),
 
+    /// Invalid registry `User-Agent` header value.
+    #[error("invalid registry user agent: {0}")]
+    InvalidUserAgent(String),
+
     /// General I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),

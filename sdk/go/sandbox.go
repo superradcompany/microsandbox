@@ -623,6 +623,10 @@ func buildFFIOutboundProxy(proxy *OutboundProxy) *ffi.OutboundProxyOptions {
 			Reference: proxy.password.reference,
 		}
 	}
+	if proxy.hasUserAgent {
+		userAgent := proxy.userAgent
+		result.UserAgent = &userAgent
+	}
 	return result
 }
 

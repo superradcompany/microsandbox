@@ -463,6 +463,7 @@ See the [performance guide](/sandboxes/optimization) for choosing and measuring 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `ca_certs` | `null` | Path to a PEM file with additional CA root certificates trusted for registry pulls |
+| `user_agent` | `null` | Optional `User-Agent` header sent on proxy `CONNECT` and registry HTTP requests (`null` uses `oci-client`'s default; managed `null` clears user and per-call overrides) |
 | `hosts` | `{}` | Per-registry settings keyed by registry hostname |
 
 ### `registries.hosts`

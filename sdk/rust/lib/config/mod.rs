@@ -1014,6 +1014,7 @@ mod tests {
             },
             "registries": {
                 "ca_certs": "/configured/ca.pem",
+                "user_agent": "curl/8.14.1",
                 "hosts": {"registry.example": {
                     "auth": {
                         "username": "employee",

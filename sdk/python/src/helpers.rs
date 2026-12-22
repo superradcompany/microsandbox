@@ -297,11 +297,16 @@ fn apply_outbound_proxy<B: ProxyDestination>(
     let protocol = extract_required::<String>(&proxy, "protocol")?;
     let address = extract_required::<String>(&proxy, "address")?;
     let credentials = parse_proxy_credentials(&proxy)?;
+    let user_agent = extract_opt::<String>(&proxy, "user_agent")?;
     builder = match protocol.as_str() {
         "http_connect" => builder.proxy(move |p| {
             let proxy = p.http_connect(address);
-            match credentials {
+            let proxy = match credentials {
                 Some((username, password)) => proxy.credentials(username, password),
+                None => proxy,
+            };
+            match user_agent {
+                Some(user_agent) => proxy.user_agent(user_agent),
                 None => proxy,
             }
         }),
@@ -309,6 +314,11 @@ fn apply_outbound_proxy<B: ProxyDestination>(
             if credentials.is_some() {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "credentials are only supported for SOCKS5 and HTTP CONNECT proxies",
+                ));
+            }
+            if user_agent.is_some() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "user_agent is only supported for HTTP CONNECT proxies",
                 ));
             }
             let user_id = extract_opt::<String>(&proxy, "user_id")?;
@@ -320,13 +330,20 @@ fn apply_outbound_proxy<B: ProxyDestination>(
                 }
             })
         }
-        "socks5" => builder.proxy(move |p| {
-            let proxy = p.socks5(address);
-            match credentials {
-                Some((username, password)) => proxy.credentials(username, password),
-                None => proxy,
+        "socks5" => {
+            if user_agent.is_some() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "user_agent is only supported for HTTP CONNECT proxies",
+                ));
             }
-        }),
+            builder.proxy(move |p| {
+                let proxy = p.socks5(address);
+                match credentials {
+                    Some((username, password)) => proxy.credentials(username, password),
+                    None => proxy,
+                }
+            })
+        }
         _ => {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "unsupported outbound proxy protocol {protocol:?}"

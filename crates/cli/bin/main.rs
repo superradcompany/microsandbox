@@ -813,6 +813,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         http_deny_json: cfg!(feature = "net"),
         http_connect_proxy: cfg!(feature = "net"),
         http_connect_proxy_auth: cfg!(feature = "net"),
+        http_connect_proxy_user_agent: cfg!(feature = "net"),
         guest_clock: true,
         fs_state_limit: true,
         configuration_retention: true,

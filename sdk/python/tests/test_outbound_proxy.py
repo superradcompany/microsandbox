@@ -86,6 +86,30 @@ def test_http_connect_proxy_allows_an_empty_username() -> None:
     assert proxy._to_dict()["credentials"]["username"] == ""
 
 
+def test_http_connect_proxy_serializes_user_agent_and_preserves_credentials() -> None:
+    proxy = (
+        OutboundProxy.http_connect("127.0.0.1:3128")
+        .with_user_agent("curl/8.14.1")
+        .credentials("sandbox", SecretSource.env("HTTP_CONNECT_PASSWORD"))
+    )
+
+    assert proxy._to_dict() == {
+        "protocol": "http_connect",
+        "address": "127.0.0.1:3128",
+        "credentials": {
+            "username": "sandbox",
+            "password": {
+                "kind": "env",
+                "var": "HTTP_CONNECT_PASSWORD",
+            },
+        },
+        "user_agent": "curl/8.14.1",
+    }
+
+    with pytest.raises(ValueError, match="only supported for HTTP CONNECT"):
+        OutboundProxy.socks5("127.0.0.1:1080").with_user_agent("curl/8.14.1")
+
+
 def test_proxy_credentials_require_username_and_password() -> None:
     with pytest.raises(ValueError, match="provided together"):
         OutboundProxy(

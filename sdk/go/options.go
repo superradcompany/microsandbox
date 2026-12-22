@@ -1210,6 +1210,8 @@ type OutboundProxy struct {
 	username       string
 	password       SecretSource
 	hasCredentials bool
+	userAgent      string
+	hasUserAgent   bool
 }
 
 // SecretSource identifies a host-side source for secret material.
@@ -1250,7 +1252,8 @@ func SOCKS5Proxy(address string) *OutboundProxy {
 }
 
 // HTTPConnectProxy configures an HTTP proxy that opens outbound TCP tunnels
-// with CONNECT at address. Add Credentials for HTTP Basic authentication.
+// with CONNECT at address. Add Credentials for HTTP Basic authentication or
+// UserAgent to send a custom User-Agent header on CONNECT requests.
 func HTTPConnectProxy(address string) *OutboundProxy {
 	return &OutboundProxy{protocol: "http_connect", address: address}
 }
@@ -1265,6 +1268,18 @@ func (p *OutboundProxy) Credentials(username string, password SecretSource) *Out
 	proxy.username = username
 	proxy.password = password
 	proxy.hasCredentials = true
+	return &proxy
+}
+
+// UserAgent returns a copy configured with the User-Agent header sent on HTTP
+// CONNECT proxy requests.
+func (p *OutboundProxy) UserAgent(userAgent string) *OutboundProxy {
+	if p == nil {
+		return nil
+	}
+	proxy := *p
+	proxy.userAgent = userAgent
+	proxy.hasUserAgent = true
 	return &proxy
 }
 

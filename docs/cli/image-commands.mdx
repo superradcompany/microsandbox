@@ -30,9 +30,10 @@ Expanded form: `msb image pull`.
 | `-q`, `--quiet` | Suppress progress output |
 | `--insecure` | Connect over plain HTTP instead of HTTPS |
 | `--ca-certs <PATH>` | Path to a PEM file with additional CA root certificates |
+| `--user-agent <VALUE>` | Override the `User-Agent` header sent on proxy `CONNECT` and registry HTTP requests |
 | `--materialize <MODE>` | Explicitly prepare `layered`, `flat`, or `all` rootfs artifacts |
 
-[Managed registry settings](/configuration#auth-resolution-order) take precedence over `--insecure`, `--ca-certs`, and supplied credentials. A managed TLS-only entry preserves normal credential lookup.
+[Managed registry settings](/configuration#auth-resolution-order) take precedence over `--insecure`, `--ca-certs`, `--user-agent`, and supplied credentials. A managed TLS-only entry preserves normal credential lookup.
 
 `layered` prepares the standard root; `flat` prepares a complete ext4 base; `all` prepares both. See [flat roots](/cli/sandbox-commands#flat-oci-rootfs).
 

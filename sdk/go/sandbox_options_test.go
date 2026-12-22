@@ -1161,6 +1161,17 @@ func TestFFIWireShape_HTTPConnectStoreCredentials(t *testing.T) {
 	}
 }
 
+func TestFFIWireShape_HTTPConnectUserAgent(t *testing.T) {
+	got := marshalCreateOptions(t,
+		WithImage("alpine"),
+		WithProxy(HTTPConnectProxy("127.0.0.1:3128").UserAgent("curl/8.14.1")),
+	)
+	proxy := mustField(t, got, "proxy").(map[string]any)
+	if proxy["protocol"] != "http_connect" || proxy["user_agent"] != "curl/8.14.1" {
+		t.Fatalf("HTTP CONNECT proxy user_agent = %#v", proxy)
+	}
+}
+
 func TestFFIWireShape_SOCKS5StoreCredentials(t *testing.T) {
 	got := marshalCreateOptions(t,
 		WithImage("alpine"),

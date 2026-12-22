@@ -989,6 +989,8 @@ struct OutboundProxyOpts {
     username: Option<String>,
     #[serde(default)]
     password_source: Option<SecretSourceOpts>,
+    #[serde(default)]
+    user_agent: Option<String>,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -1458,12 +1460,21 @@ fn apply_outbound_proxy(
     proxy: OutboundProxyOpts,
 ) -> Result<microsandbox::sandbox::SandboxBuilder, FfiError> {
     let credentials = proxy_credentials(&proxy)?;
+    if proxy.protocol != "http_connect" && proxy.user_agent.is_some() {
+        return Err(FfiError::invalid_argument(
+            "user_agent is only supported for HTTP CONNECT proxies",
+        ));
+    }
 
     Ok(match proxy.protocol.as_str() {
         "http_connect" => builder.proxy(move |p| {
             let proxy_builder = p.http_connect(proxy.address);
-            match credentials {
+            let proxy_builder = match credentials {
                 Some((username, password)) => proxy_builder.credentials(username, password),
+                None => proxy_builder,
+            };
+            match proxy.user_agent {
+                Some(user_agent) => proxy_builder.user_agent(user_agent),
                 None => proxy_builder,
             }
         }),

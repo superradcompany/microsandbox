@@ -386,6 +386,47 @@ msb run alpine \
   HTTP Basic authentication does not encrypt credentials in transit. Use a trusted local or private proxy, or encrypt the connection separately.
 </Warning>
 
+## HTTP CONNECT User-Agent
+
+Some corporate proxies reject `CONNECT` requests without an approved `User-Agent` header. Configure one when needed; omitting it sends no `User-Agent` header on the `CONNECT` request.
+
+<CodeGroup>
+```typescript TypeScript
+.proxy((proxy) =>
+  proxy.httpConnect("127.0.0.1:3128").userAgent("curl/8.14.1"),
+)
+```
+
+```rust Rust
+.proxy(|proxy| {
+    proxy.http_connect("127.0.0.1:3128").user_agent("curl/8.14.1")
+})
+```
+
+```python Python
+proxy = OutboundProxy.http_connect("127.0.0.1:3128").with_user_agent("curl/8.14.1")
+```
+
+```go Go
+proxy := m.HTTPConnectProxy("127.0.0.1:3128").UserAgent("curl/8.14.1")
+m.WithProxy(proxy)
+```
+
+```ruby Ruby
+proxy = Microsandbox::OutboundProxy.http_connect("127.0.0.1:3128")
+proxy.user_agent!("curl/8.14.1")
+sandbox = Microsandbox::Sandbox.create("proxied", image: "alpine", proxy: proxy)
+```
+
+```bash CLI
+msb run alpine \
+  --proxy http://127.0.0.1:3128 \
+  --http-connect-user-agent "curl/8.14.1"
+```
+</CodeGroup>
+
+Values must be non-empty, at most 256 bytes, contain only visible ASCII, spaces, or tabs, and must not start or end with whitespace. Setting `user_agent` requires a runtime that advertises HTTP CONNECT `User-Agent` support; older runtimes fail before launch with an upgrade-required error.
+
 ## Behavior and limits
 
 - Network policy is evaluated against the sandbox's actual destination before the proxy connection is opened.

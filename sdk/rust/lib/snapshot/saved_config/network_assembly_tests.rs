@@ -180,6 +180,7 @@ fn policy_assembly_neither_copies_inputs_nor_erases_prepared_resources() {
         outbound_proxy: Some(OutboundProxy::HttpConnect {
             address: "LOWER_SENTINEL:3128".into(),
             credentials: None,
+            user_agent: None,
         }),
         dns: Some(DnsConfig {
             nameservers: vec!["LOWER_SENTINEL".into()],
@@ -191,6 +192,7 @@ fn policy_assembly_neither_copies_inputs_nor_erases_prepared_resources() {
         .outbound_proxy(OutboundProxy::HttpConnect {
             address: "EXPLICIT_SENTINEL:3128".into(),
             credentials: None,
+            user_agent: None,
         })
         .dns(
             DnsConfigPatch::new()

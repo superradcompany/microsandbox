@@ -259,12 +259,19 @@ fn destination(ruby: &Ruby, args: &[Value], local: bool) -> Result<RestoreBuilde
         builder = match proxy.inner.borrow().clone() {
             RubyOutboundProxyConfig::HttpConnect {
                 address,
-                credentials: Some((username, password)),
-            } => builder.proxy(|proxy| proxy.http_connect(address).credentials(username, password)),
-            RubyOutboundProxyConfig::HttpConnect {
-                address,
-                credentials: None,
-            } => builder.proxy(|proxy| proxy.http_connect(address)),
+                credentials,
+                user_agent,
+            } => builder.proxy(move |proxy| {
+                let proxy = proxy.http_connect(address);
+                let proxy = match credentials {
+                    Some((username, password)) => proxy.credentials(username, password),
+                    None => proxy,
+                };
+                match user_agent {
+                    Some(user_agent) => proxy.user_agent(user_agent),
+                    None => proxy,
+                }
+            }),
             RubyOutboundProxyConfig::Socks4 {
                 address,
                 user_id: Some(user_id),

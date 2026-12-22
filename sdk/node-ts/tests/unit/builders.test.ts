@@ -519,6 +519,21 @@ describe("SandboxBuilder.build", () => {
     });
   });
 
+  it("renders HTTP CONNECT userAgent in canonical form", async () => {
+    const cfg = await Sandbox.builder("x")
+      .image("alpine")
+      .proxy((p) =>
+        p.httpConnect("127.0.0.1:3128").userAgent("curl/8.14.1"),
+      )
+      .build();
+
+    expect(cfg.network?.outboundProxy).toEqual({
+      protocol: "http_connect",
+      address: "127.0.0.1:3128",
+      userAgent: "curl/8.14.1",
+    });
+  });
+
   it("renders store-backed HTTP CONNECT credentials", async () => {
     const cfg = await Sandbox.builder("x")
       .image("alpine")

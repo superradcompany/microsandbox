@@ -1835,10 +1835,13 @@ class OutboundProxy:
     user_id: str | None = None
     username: str | None = None
     password: SecretSource | None = None
+    user_agent: str | None = None
 
     def __post_init__(self) -> None:
         if self.protocol != "socks4" and self.user_id is not None:
             raise ValueError("user_id is only supported for SOCKS4 proxies")
+        if self.protocol != "http_connect" and self.user_agent is not None:
+            raise ValueError("user_agent is only supported for HTTP CONNECT proxies")
         if self.protocol == "socks4" and (self.username is not None or self.password is not None):
             raise ValueError("credentials are only supported for SOCKS5 and HTTP CONNECT proxies")
         if (self.username is None) != (self.password is None):
@@ -1879,10 +1882,23 @@ class OutboundProxy:
             address=self.address,
             username=username,
             password=password,
+            user_agent=self.user_agent,
+        )
+
+    def with_user_agent(self, user_agent: str) -> OutboundProxy:
+        """Set the ``User-Agent`` header sent on HTTP CONNECT requests."""
+        if self.protocol != "http_connect":
+            raise ValueError("user_agent is only supported for HTTP CONNECT proxies")
+        return OutboundProxy(
+            protocol=self.protocol,
+            address=self.address,
+            username=self.username,
+            password=self.password,
+            user_agent=user_agent,
         )
 
     def _to_dict(self) -> dict:
-        value = {"protocol": self.protocol, "address": self.address}
+        value: dict = {"protocol": self.protocol, "address": self.address}
         if self.user_id is not None:
             value["user_id"] = self.user_id
         if self.username is not None and self.password is not None:
@@ -1890,6 +1906,8 @@ class OutboundProxy:
                 "username": self.username,
                 "password": self.password._to_dict(),
             }
+        if self.user_agent is not None:
+            value["user_agent"] = self.user_agent
         return value
 
 

@@ -281,6 +281,8 @@ export type JsHttpBuilder = HttpBuilder
 export declare class HttpConnectProxyBuilder {
   /** Set username authentication and a host-side password source. */
   credentials(username: string, password: SecretSourceInput): this
+  /** Set the `User-Agent` header sent on the HTTP CONNECT request. */
+  userAgent(userAgent: string): this
 }
 export type JsHttpConnectProxyBuilder = HttpConnectProxyBuilder
 

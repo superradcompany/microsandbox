@@ -191,6 +191,7 @@ pub struct ImagePruneArgs {
 struct PullOverrides {
     materialization: Option<pull::PullMaterialization>,
     explicit_auth: Option<microsandbox_image::RegistryAuth>,
+    user_agent: Option<String>,
 }
 
 /// SIGINT/SIGTERM listeners for long-running image operations.
@@ -283,6 +284,7 @@ pub async fn run_pull(args: pull::PullArgs) -> anyhow::Result<()> {
         microsandbox_image::PullPolicy::IfMissing,
         PullOverrides {
             materialization: args.materialize,
+            user_agent: args.user_agent,
             ..PullOverrides::default()
         },
     )
@@ -303,6 +305,7 @@ async fn run_pull_inner(
     let PullOverrides {
         materialization,
         explicit_auth,
+        user_agent,
     } = pull_overrides;
 
     let backend = crate::commands::common::resolve_local_backend()?;
@@ -377,13 +380,16 @@ async fn run_pull_inner(
         ..Default::default()
     };
     let config = backend
-        .registry_config(image_ref.registry(), registry_options)
+        .registry_config_with_user_agent(image_ref.registry(), registry_options, user_agent)
         .await?;
-    let registry = Registry::builder(platform, cache)
+    let mut registry_builder = Registry::builder(platform, cache)
         .auth(config.auth)
         .extra_ca_certs(config.ca_certs)
-        .add_insecure_registries(config.insecure_registries)
-        .build()?;
+        .add_insecure_registries(config.insecure_registries);
+    if let Some(user_agent) = config.user_agent {
+        registry_builder = registry_builder.user_agent(user_agent);
+    }
+    let registry = registry_builder.build()?;
 
     let pulled = registry
         .pull_with_metadata(&image_ref, &options, Some(sender))
@@ -500,6 +506,7 @@ pub(crate) async fn repair_pinned_root(
         PullOverrides {
             materialization: Some(pull::PullMaterialization::Layered),
             explicit_auth: None,
+            user_agent: None,
         },
     )
     .await?;
@@ -572,6 +579,7 @@ pub(crate) async fn pull_if_missing_with_auth(
         PullOverrides {
             materialization: Some(materialization),
             explicit_auth,
+            user_agent: None,
         },
     )
     .await

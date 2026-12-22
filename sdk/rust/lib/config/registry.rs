@@ -58,6 +58,11 @@ pub struct RegistriesConfig {
     /// Applies globally to all registry connections.
     pub ca_certs: Option<PathBuf>,
 
+    /// Override the `User-Agent` header sent on proxy `CONNECT` and registry HTTP requests.
+    ///
+    /// Applies globally to all registry connections. Managed `null` clears back to the default.
+    pub user_agent: Option<String>,
+
     /// Per-registry settings keyed by hostname.
     #[serde(default)]
     #[config_patch(nested, merge)]
@@ -124,6 +129,8 @@ pub struct RegistryConfig {
     pub ca_certs: Vec<Vec<u8>>,
     /// Registry hosts that use plain HTTP.
     pub insecure_registries: Vec<String>,
+    /// Resolved `User-Agent` override, or `None` to use `oci-client`'s default.
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +145,8 @@ pub(crate) struct RegistrySettings {
     insecure: bool,
     #[config_patch(merge)]
     ca_certs: Vec<Certificate>,
+    #[config_patch(nullable)]
+    user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,6 +353,7 @@ impl RegistrySettings {
             auth,
             ca_certs,
             insecure_registries,
+            user_agent: self.user_agent,
         })
     }
 }
@@ -374,6 +384,10 @@ impl RegistrySettingsPatch {
         if let Some(configured) = &registries.ca_certs {
             // An explicit null replaces lower certificate sources with an empty list.
             patch.replace_ca_certs_mut(configured.iter().cloned().map(Certificate::File).collect());
+        }
+        if let Some(user_agent) = &registries.user_agent {
+            // Preserve explicit null so managed configuration can clear user/per-call overrides.
+            patch.set_user_agent_mut(user_agent.clone());
         }
         if let Some(host) = registries.get_hosts().and_then(|hosts| hosts.get(hostname))
             && let Some(insecure) = host.insecure
@@ -413,6 +427,14 @@ impl RegistrySettingsPatch {
             patch.insecure_mut(true);
         }
         patch
+    }
+
+    /// Attach an optional per-pull `User-Agent` override without changing [`RegistryOptions`].
+    pub(crate) fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
+        if let Some(user_agent) = user_agent {
+            self.user_agent_mut(user_agent);
+        }
+        self
     }
 }
 
@@ -642,23 +664,32 @@ mod tests {
             let user: GlobalConfigPatch = serde_json::from_value(serde_json::json!({
                 "registries": {
                     "ca_certs": dir.path().join("missing-user.pem"),
+                    "user_agent": "user-agent/1.0",
                     "hosts": {"other.example": {"insecure": true}}
                 }
             }))
             .unwrap();
+            let managed_ua = path.as_ref().map(|_| "managed-agent/2.0");
             let managed = serde_json::from_value(serde_json::json!({
-                "registries": {"ca_certs": path, "hosts": {"registry.example": {"auth": null, "insecure": false}}}
+                "registries": {
+                    "ca_certs": path,
+                    "user_agent": managed_ua,
+                    "hosts": {"registry.example": {"auth": null, "insecure": false}}
+                }
             }))
             .unwrap();
             let layers = BackendConfig::new(user, managed);
             let config = layers
                 .registry_layers("registry.example")
-                .options(RegistrySettingsPatch::from_options(RegistryOptions {
-                    auth: Some(basic("discarded")),
-                    insecure: true,
-                    ca_certs: vec![b"discarded".to_vec()],
-                    ca_cert_files: vec![dir.path().join("missing-cli.pem")],
-                }))
+                .options(
+                    RegistrySettingsPatch::from_options(RegistryOptions {
+                        auth: Some(basic("discarded")),
+                        insecure: true,
+                        ca_certs: vec![b"discarded".to_vec()],
+                        ca_cert_files: vec![dir.path().join("missing-cli.pem")],
+                    })
+                    .with_user_agent(Some("cli-agent/3.0".to_string())),
+                )
                 .build()
                 .into_config()
                 .resolve("registry.example", layers.resolved_config())
@@ -671,6 +702,14 @@ mod tests {
                     vec![b"admin".to_vec()]
                 } else {
                     Vec::new()
+                }
+            );
+            assert_eq!(
+                config.user_agent.as_deref(),
+                if path.is_some() {
+                    Some("managed-agent/2.0")
+                } else {
+                    None
                 }
             );
             assert_eq!(config.insecure_registries, ["other.example"]);

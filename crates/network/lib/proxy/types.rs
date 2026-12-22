@@ -28,6 +28,9 @@ pub enum OutboundProxy {
         /// Optional durable username/password authentication configuration.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credentials: Option<HttpConnectCredentials>,
+        /// Optional `User-Agent` header sent on the HTTP CONNECT request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
     },
 
     /// A SOCKS4 proxy at the given address.
@@ -61,6 +64,9 @@ pub enum ResolvedOutboundProxy {
         /// Optional resolved username/password authentication credentials.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credentials: Option<super::http_connect::ResolvedHttpConnectCredentials>,
+        /// Optional `User-Agent` header sent on the HTTP CONNECT request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
     },
 
     /// A SOCKS4 proxy ready for TCP connections.
@@ -141,6 +147,13 @@ pub enum OutboundProxyBuildError {
     /// An HTTP CONNECT username or password is invalid.
     #[error("invalid HTTP CONNECT credentials: {reason}")]
     InvalidHttpConnectCredentials {
+        /// Explanation of the validation failure.
+        reason: &'static str,
+    },
+
+    /// An HTTP CONNECT `User-Agent` header value is invalid.
+    #[error("invalid HTTP CONNECT user agent: {reason}")]
+    InvalidHttpConnectUserAgent {
         /// Explanation of the validation failure.
         reason: &'static str,
     },

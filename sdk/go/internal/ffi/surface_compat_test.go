@@ -190,4 +190,12 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	if err := library.requireHostSecretStore(); err != nil {
 		t.Errorf("host secret-store marker missing: %v", err)
 	}
+	userAgent := "curl/8.14.1"
+	if err := library.CheckHTTPConnectUserAgent(&OutboundProxyOptions{
+		Protocol:  "http_connect",
+		Address:   "127.0.0.1:3128",
+		UserAgent: &userAgent,
+	}); err != nil {
+		t.Errorf("HTTP CONNECT user-agent marker missing: %v", err)
+	}
 }

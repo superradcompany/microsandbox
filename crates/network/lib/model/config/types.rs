@@ -684,6 +684,7 @@ mod tests {
                         "sandbox",
                         microsandbox_types::SecretSource::env("HTTP_CONNECT_PASSWORD"),
                     )
+                    .user_agent("curl/8.14.1")
                     .build()
                     .unwrap(),
             ),
@@ -700,6 +701,7 @@ mod tests {
                     username: "sandbox".to_string(),
                     password: microsandbox_types::SecretSource::env("HTTP_CONNECT_PASSWORD"),
                 }),
+                user_agent: Some("curl/8.14.1".to_string()),
             })
         );
 

@@ -712,6 +712,7 @@ enum RubyOutboundProxyConfig {
     HttpConnect {
         address: String,
         credentials: Option<(String, SecretSource)>,
+        user_agent: Option<String>,
     },
     Socks4 {
         address: String,
@@ -727,12 +728,19 @@ fn apply_outbound_proxy(builder: SandboxBuilder, proxy: &RubyOutboundProxy) -> S
     match proxy.inner.borrow().clone() {
         RubyOutboundProxyConfig::HttpConnect {
             address,
-            credentials: Some((username, password)),
-        } => builder.proxy(|proxy| proxy.http_connect(address).credentials(username, password)),
-        RubyOutboundProxyConfig::HttpConnect {
-            address,
-            credentials: None,
-        } => builder.proxy(|proxy| proxy.http_connect(address)),
+            credentials,
+            user_agent,
+        } => builder.proxy(move |proxy| {
+            let proxy = proxy.http_connect(address);
+            let proxy = match credentials {
+                Some((username, password)) => proxy.credentials(username, password),
+                None => proxy,
+            };
+            match user_agent {
+                Some(user_agent) => proxy.user_agent(user_agent),
+                None => proxy,
+            }
+        }),
         RubyOutboundProxyConfig::Socks4 {
             address,
             user_id: Some(user_id),
@@ -2060,6 +2068,7 @@ fn outbound_proxy_http_connect(address: String) -> RubyOutboundProxy {
         inner: std::cell::RefCell::new(RubyOutboundProxyConfig::HttpConnect {
             address,
             credentials: None,
+            user_agent: None,
         }),
     }
 }
@@ -2133,6 +2142,28 @@ impl RubyOutboundProxy {
             | RubyOutboundProxyConfig::Socks5 { credentials, .. } => {
                 *credentials = Some((username, password.inner.clone()));
                 Ok(())
+            }
+        }
+    }
+
+    fn user_agent(
+        ruby: &Ruby,
+        this: typed_data::Obj<Self>,
+        user_agent: String,
+    ) -> Result<(), Error> {
+        match &mut *this.inner.borrow_mut() {
+            RubyOutboundProxyConfig::HttpConnect {
+                user_agent: configured,
+                ..
+            } => {
+                *configured = Some(user_agent);
+                Ok(())
+            }
+            RubyOutboundProxyConfig::Socks4 { .. } | RubyOutboundProxyConfig::Socks5 { .. } => {
+                Err(argument_error(
+                    ruby,
+                    "user_agent is only supported for HTTP CONNECT proxies",
+                ))
             }
         }
     }
@@ -2770,6 +2801,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     outbound_proxy.define_singleton_method("socks5", function!(outbound_proxy_socks5, 1))?;
     outbound_proxy.define_method("user_id!", method!(RubyOutboundProxy::user_id, 1))?;
     outbound_proxy.define_method("credentials!", method!(RubyOutboundProxy::credentials, 2))?;
+    outbound_proxy.define_method("user_agent!", method!(RubyOutboundProxy::user_agent, 1))?;
 
     // -- Sandbox -------------------------------------------------------------
     let sandbox = module.define_class("Sandbox", ruby.class_object())?;

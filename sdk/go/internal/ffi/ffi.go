@@ -530,6 +530,10 @@ bool provider_has_sandbox_secret_passthrough(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_sandbox_secret_passthrough") != NULL;
 }
 
+bool provider_has_http_connect_user_agent(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_http_connect_user_agent") != NULL;
+}
+
 bool provider_has_resize_operations(msb_library *library) { return library->ptr_msb_sandbox_resize_operations != NULL; }
 bool has_resize_operations(void) { return provider_has_resize_operations(&default_library); }
 char *provider_call_msb_sandbox_resize_operations(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *name, const char *expected_id, const char *request_json, uint8_t *buf, size_t buf_len) {
@@ -2400,6 +2404,7 @@ type OutboundProxyOptions struct {
 	UserID         string               `json:"user_id,omitempty"`
 	Username       *string              `json:"username,omitempty"`
 	PasswordSource *SecretSourceOptions `json:"password_source,omitempty"`
+	UserAgent      *string              `json:"user_agent,omitempty"`
 }
 
 // SecretSourceOptions is the JSON representation of a host-side secret source.
@@ -5890,11 +5895,31 @@ func (library *Library) CheckSandboxSecretPassthrough(hosts []string) error {
 	return nil
 }
 
+// CheckHTTPConnectUserAgent checks support before creating or restoring a sandbox.
+func (library *Library) CheckHTTPConnectUserAgent(proxy *OutboundProxyOptions) error {
+	if proxy == nil || proxy.UserAgent == nil {
+		return nil
+	}
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_http_connect_user_agent(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "HTTP CONNECT proxy User-Agent headers require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
 	}
 	if err := library.CheckSandboxSecretPassthrough(opts.AllowSecretPlaceholdersFor); err != nil {
+		return nil, err
+	}
+	if err := library.CheckHTTPConnectUserAgent(opts.Proxy); err != nil {
 		return nil, err
 	}
 	if connectOrCreate && len(opts.Rlimits) > 0 {
@@ -5953,6 +5978,9 @@ func (library *Library) RestoreSandbox(ctx context.Context, name string, opts Re
 		return nil, err
 	}
 	if err := library.CheckRestoreGuestClock(ctx, opts.GuestClock); err != nil {
+		return nil, err
+	}
+	if err := library.CheckHTTPConnectUserAgent(opts.Proxy); err != nil {
 		return nil, err
 	}
 	if err := library.ensureLoaded(); err != nil {

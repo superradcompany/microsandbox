@@ -113,6 +113,7 @@ export type OutboundProxy =
         readonly username: string;
         readonly password: SecretSource;
       };
+      readonly userAgent?: string;
     }
   | {
       readonly protocol: "socks4";

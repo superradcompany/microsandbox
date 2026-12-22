@@ -727,6 +727,9 @@ pub enum OutboundProxy {
         /// Optional username/password authentication configuration.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credentials: Option<HttpConnectCredentials>,
+        /// Optional `User-Agent` header sent on the HTTP CONNECT request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
     },
 
     /// A SOCKS4 proxy at the given `IP:port` address.

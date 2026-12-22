@@ -12,6 +12,7 @@ msb_library *default_msb_library(void);
 bool provider_has_port_modification(msb_library *library);
 bool provider_has_secret_policy_modification(msb_library *library);
 bool provider_has_sandbox_secret_passthrough(msb_library *library);
+bool provider_has_http_connect_user_agent(msb_library *library);
 const char * provider_load_microsandbox(msb_library *library, const char *path);
 int provider_is_microsandbox_loaded(msb_library *library);
 void provider_call_msb_free_string(msb_library *library, char *ptr);

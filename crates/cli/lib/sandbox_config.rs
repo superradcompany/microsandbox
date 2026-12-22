@@ -451,6 +451,7 @@ struct ProxyObjectInput {
     username: Option<String>,
     password_env: Option<String>,
     password_store: Option<String>,
+    user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
@@ -1914,10 +1915,12 @@ fn materialize_network_patch(
                     options.http_connect_username = object.username.clone();
                     options.http_connect_password_env = object.password_env.clone();
                     options.http_connect_password_store = object.password_store.clone();
+                    options.http_connect_user_agent = object.user_agent.clone();
                 } else {
                     options.socks5_username = object.username.clone();
                     options.socks5_password_env = object.password_env.clone();
                     options.socks5_password_store = object.password_store.clone();
+                    options.http_connect_user_agent = object.user_agent.clone();
                 }
             }
         }

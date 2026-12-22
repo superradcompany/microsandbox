@@ -99,6 +99,14 @@ Set optional HTTP CONNECT username/password authentication. Pass `SecretSource.e
 
 The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `configJson` and the database contain the source reference but never the resolved password.
 
+### userAgent()
+
+```typescript
+userAgent(userAgent: string): this
+```
+
+Set an optional `User-Agent` header sent on the HTTP CONNECT request. Must be non-empty, at most 256 bytes, contain only visible ASCII, spaces, or tabs, and must not start or end with whitespace.
+
 ## SecretSource
 
 ### env()
@@ -130,6 +138,7 @@ type OutboundProxy =
         readonly username: string;
         readonly password: SecretSource;
       };
+      readonly userAgent?: string;
     }
   | {
       readonly protocol: "socks4";
