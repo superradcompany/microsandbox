@@ -2,9 +2,12 @@
 
 use std::collections::HashMap;
 use std::os::raw::{c_char, c_uchar};
+use std::time::Duration;
 
 use microsandbox::Sandbox;
-use microsandbox::sandbox::{ExternalMountRestorePolicy, RestoreBuilder};
+use microsandbox::sandbox::{ExternalMountRestorePolicy, GuestClockPolicy, RestoreBuilder};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 
 use super::{
     CustomNetworkPolicy, FfiError, MountSpec, PortBindingOpts, VsockRouteOpts, cstr,
@@ -16,7 +19,7 @@ use super::{
 // Types
 //--------------------------------------------------------------------------------------------------
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RestoreOptions {
     context_handle: Option<u64>,
@@ -47,7 +50,7 @@ pub(super) struct RestoreOptions {
     #[serde(default)]
     disable_network: bool,
     security_profile: Option<String>,
-    guest_clock: Option<microsandbox::sandbox::GuestClockPolicy>,
+    guest_clock: Option<GuestClockPolicy>,
     max_duration_secs: Option<u64>,
     idle_timeout_secs: Option<u64>,
     pub(super) creation_progress: Option<u64>,
@@ -84,10 +87,8 @@ fn deserialize_network_policy<'de, D>(
     deserializer: D,
 ) -> Result<Option<CustomNetworkPolicy>, D::Error>
 where
-    D: serde::Deserializer<'de>,
+    D: Deserializer<'de>,
 {
-    use serde::{Deserialize, de::Error};
-
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     value
         .map(|value| {
@@ -216,10 +217,10 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
         builder = builder.guest_clock(policy);
     }
     if let Some(seconds) = opts.max_duration_secs {
-        builder = builder.max_duration(std::time::Duration::from_secs(seconds));
+        builder = builder.max_duration(Duration::from_secs(seconds));
     }
     if let Some(seconds) = opts.idle_timeout_secs {
-        builder = builder.idle_timeout(std::time::Duration::from_secs(seconds));
+        builder = builder.idle_timeout(Duration::from_secs(seconds));
     }
     if opts.forked {
         builder = builder.cow_memory();
@@ -341,14 +342,8 @@ mod tests {
     fn restore_guest_clock_preserves_explicit_policy_and_omission() {
         for (value, expected) in [
             (serde_json::Value::Null, None),
-            (
-                serde_json::json!("sync"),
-                Some(microsandbox::sandbox::GuestClockPolicy::Sync),
-            ),
-            (
-                serde_json::json!("off"),
-                Some(microsandbox::sandbox::GuestClockPolicy::Off),
-            ),
+            (serde_json::json!("sync"), Some(GuestClockPolicy::Sync)),
+            (serde_json::json!("off"), Some(GuestClockPolicy::Off)),
         ] {
             let options: RestoreOptions = serde_json::from_value(
                 serde_json::json!({"snapshot":"saved", "guest_clock":value}),

@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +12,8 @@ use microsandbox_protocol::{codec::RawFrame, control::*, wire::Envelope};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -103,8 +107,6 @@ pub(crate) fn spawn_control_listener_with_handler(
     pipe_name: PathBuf,
     handler: Arc<dyn Handler>,
 ) -> io::Result<()> {
-    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
-
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -193,7 +195,6 @@ async fn serve_unix(
     stream: &mut tokio::net::UnixStream,
     dispatcher: Arc<Dispatcher>,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     let opening = timeout(
         DEFAULT_SETUP_TIMEOUT,
         stream.async_io(tokio::io::Interest::READABLE, || {

@@ -133,32 +133,32 @@ public final class SandboxFsOps: Sendable {
 
     /// Copy a local host file or directory into the sandbox at `guestPath`.
     public func copyFromHost(hostPath: URL, guestPath: String) async throws {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: hostPath.path, isDirectory: &isDir) else {
-            throw MicrosandboxError.io("host path does not exist: \(hostPath.path)")
+        let resolved = Self.resolveHostURL(hostPath)
+        try await copyFromResolvedHost(hostURL: resolved, guestPath: guestPath)
+    }
+
+    private func copyFromResolvedHost(hostURL: URL, guestPath: String) async throws {
+        let mode = try Self.lstatMode(at: hostURL.path)
+        let fileType = mode & S_IFMT
+        if fileType == S_IFLNK {
+            throw MicrosandboxError.io("refusing to follow symlink at host path: \(hostURL.path)")
         }
 
-        if isDir.boolValue {
+        if fileType == S_IFDIR {
             try await mkdir(guestPath)
             let children: [String]
             do {
-                children = try fm.contentsOfDirectory(atPath: hostPath.path)
+                children = try FileManager.default.contentsOfDirectory(atPath: hostURL.path)
             } catch {
-                throw MicrosandboxError.io("failed to list host directory \(hostPath.path): \(error.localizedDescription)")
+                throw MicrosandboxError.io("failed to list host directory \(hostURL.path): \(error.localizedDescription)")
             }
             for child in children.sorted() {
-                let childHost = hostPath.appendingPathComponent(child)
+                let childHost = hostURL.appendingPathComponent(child)
                 let childGuest = Self.joinGuestPath(guestPath, child)
-                try await copyFromHost(hostPath: childHost, guestPath: childGuest)
+                try await copyFromResolvedHost(hostURL: childHost, guestPath: childGuest)
             }
         } else {
-            let data: Data
-            do {
-                data = try Data(contentsOf: hostPath)
-            } catch {
-                throw MicrosandboxError.io("failed to read host file \(hostPath.path): \(error.localizedDescription)")
-            }
+            let data = try Self.readHostFileNoFollow(at: hostURL.path)
             try await write(guestPath, data: data)
         }
     }
@@ -166,36 +166,43 @@ public final class SandboxFsOps: Sendable {
     /// Copy a local host path string into the sandbox at `guestPath`.
     public func copyFromHost(hostPath: String, guestPath: String) async throws {
         let url = Self.resolveHostURL(hostPath)
-        try await copyFromHost(hostPath: url, guestPath: guestPath)
+        try await copyFromResolvedHost(hostURL: url, guestPath: guestPath)
     }
 
     /// Copy a guest file or directory out of the sandbox to `hostPath`.
     public func copyToHost(guestPath: String, hostPath: URL) async throws {
+        let resolved = Self.resolveHostURL(hostPath)
+        try await copyToResolvedHost(guestPath: guestPath, hostURL: resolved)
+    }
+
+    private func copyToResolvedHost(guestPath: String, hostURL: URL) async throws {
         let fm = FileManager.default
         let meta = try await stat(guestPath)
+        try Self.rejectExistingSymlink(at: hostURL.path)
         if meta.kind == .directory {
             do {
-                try fm.createDirectory(at: hostPath, withIntermediateDirectories: true)
+                try fm.createDirectory(at: hostURL, withIntermediateDirectories: true)
             } catch {
-                throw MicrosandboxError.io("failed to create host directory \(hostPath.path): \(error.localizedDescription)")
+                throw MicrosandboxError.io("failed to create host directory \(hostURL.path): \(error.localizedDescription)")
             }
             let entries = try await list(guestPath)
             for entry in entries {
                 let name = Self.guestBaseName(entry.path)
                 guard !name.isEmpty, name != ".", name != ".." else { continue }
-                let targetHost = hostPath.appendingPathComponent(name)
-                try await copyToHost(guestPath: entry.path, hostPath: targetHost)
+                let targetHost = hostURL.appendingPathComponent(name)
+                try await copyToResolvedHost(guestPath: entry.path, hostURL: targetHost)
             }
         } else {
-            let parent = hostPath.deletingLastPathComponent()
+            let parent = hostURL.deletingLastPathComponent()
             do {
                 try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 let data = try await read(guestPath)
-                try data.write(to: hostPath, options: .atomic)
+                try Self.rejectExistingSymlink(at: hostURL.path)
+                try data.write(to: hostURL, options: .atomic)
             } catch let error as MicrosandboxError {
                 throw error
             } catch {
-                throw MicrosandboxError.io("failed to write host file \(hostPath.path): \(error.localizedDescription)")
+                throw MicrosandboxError.io("failed to write host file \(hostURL.path): \(error.localizedDescription)")
             }
         }
     }
@@ -203,7 +210,14 @@ public final class SandboxFsOps: Sendable {
     /// Copy a guest file or directory out of the sandbox to a host path string.
     public func copyToHost(guestPath: String, hostPath: String) async throws {
         let url = Self.resolveHostURL(hostPath)
-        try await copyToHost(guestPath: guestPath, hostPath: url)
+        try await copyToResolvedHost(guestPath: guestPath, hostURL: url)
+    }
+
+    private static func resolveHostURL(_ url: URL) -> URL {
+        if url.isFileURL && url.path.hasPrefix("/") && url.baseURL == nil {
+            return url
+        }
+        return resolveHostURL(url.path)
     }
 
     private static func resolveHostURL(_ path: String) -> URL {
@@ -211,7 +225,41 @@ public final class SandboxFsOps: Sendable {
             return URL(fileURLWithPath: path)
         }
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-        return cwd.appendingPathComponent(path)
+        return URL(fileURLWithPath: path, relativeTo: cwd).absoluteURL
+    }
+
+    private static func lstatMode(at path: String) throws -> mode_t {
+        var st = Darwin.stat()
+        guard lstat(path, &st) == 0 else {
+            if errno == ENOENT {
+                throw MicrosandboxError.io("host path does not exist: \(path)")
+            }
+            throw MicrosandboxError.io("failed to stat host path \(path): \(String(cString: strerror(errno)))")
+        }
+        return st.st_mode
+    }
+
+    private static func rejectExistingSymlink(at path: String) throws {
+        var st = Darwin.stat()
+        if lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            throw MicrosandboxError.io("refusing to follow symlink at host path: \(path)")
+        }
+    }
+
+    private static func readHostFileNoFollow(at path: String) throws -> Data {
+        let fd = path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+        guard fd >= 0 else {
+            if errno == ELOOP {
+                throw MicrosandboxError.io("refusing to follow symlink at host path: \(path)")
+            }
+            throw MicrosandboxError.io("failed to read host file \(path): \(String(cString: strerror(errno)))")
+        }
+        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            return try fh.readToEnd() ?? Data()
+        } catch {
+            throw MicrosandboxError.io("failed to read host file \(path): \(error.localizedDescription)")
+        }
     }
 
     private static func joinGuestPath(_ base: String, _ component: String) -> String {

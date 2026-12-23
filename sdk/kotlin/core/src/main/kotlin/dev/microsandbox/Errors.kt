@@ -7,7 +7,7 @@ package dev.microsandbox
 enum class MicrosandboxErrorCode(val wireCode: String) {
     AGENT_CLIENT("agentClient"),
     BOOT_START("bootStart"),
-    CONNECT_FAILED("CONNECT_FAILED"),
+    CONNECT_FAILED("connectFailed"),
     EXEC_FAILED("execFailed"),
     EXEC_TIMEOUT("execTimeout"),
     INVALID_CONFIG("invalidConfig"),
@@ -320,7 +320,9 @@ class StopTimeoutException(message: String, cause: Throwable? = null) :
     MicrosandboxException(MicrosandboxErrorCode.STOP_TIMEOUT, message, cause)
 
 class UnsupportedException(message: String, cause: Throwable? = null) :
-    MicrosandboxException(MicrosandboxErrorCode.UNSUPPORTED, message, cause)
+    MicrosandboxException(MicrosandboxErrorCode.UNSUPPORTED, message, cause) {
+    override val changed: ChangeState = ChangeState.UNCHANGED
+}
 
 class UnsupportedOperationMicrosandboxException(message: String, cause: Throwable? = null) :
     MicrosandboxException(MicrosandboxErrorCode.UNSUPPORTED_OPERATION, message, cause) {

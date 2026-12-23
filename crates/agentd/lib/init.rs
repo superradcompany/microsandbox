@@ -21,6 +21,18 @@ pub struct HostShareMounts {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl HostShareMounts {
+    /// Lazily detach and remount `/.msb` plus all host directory and single-file
+    /// shares after a VM snapshot restore resets underlying `AF_VSOCK` streams.
+    pub fn remount(&self, backend: &dyn GuestBackend) -> AgentdResult<()> {
+        linux::remount_host_shares(backend, self)
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
@@ -85,15 +97,6 @@ pub fn init(
     Ok(host_shares)
 }
 
-/// Lazily detach and remount `/.msb` plus all host directory and single-file
-/// shares after a VM snapshot restore resets underlying `AF_VSOCK` streams.
-pub fn remount_host_shares(
-    backend: &dyn GuestBackend,
-    shares: &HostShareMounts,
-) -> AgentdResult<()> {
-    linux::remount_host_shares(backend, shares)
-}
-
 fn force_restricted_mount_flags(params: &mut BootParams) {
     for spec in &mut params.dir_mounts {
         spec.nosuid = true;
@@ -139,6 +142,7 @@ mod linux {
     use std::path::Path;
     use std::{fs, thread, time::Duration};
 
+    use microsandbox_protocol::{RUNTIME_FS_TAG, RUNTIME_MOUNT_POINT};
     use nix::mount::{self, MntFlags, MsFlags};
     use nix::sys::stat::Mode;
     use nix::unistd;
@@ -308,11 +312,8 @@ mod linux {
 
     /// Mounts the runtime filesystem at the canonical mount point via the active backend.
     pub fn mount_runtime(backend: &dyn GuestBackend) -> AgentdResult<()> {
-        mkdir_ignore_exists(microsandbox_protocol::RUNTIME_MOUNT_POINT)?;
-        backend.mount_runtime_fs(
-            microsandbox_protocol::RUNTIME_FS_TAG,
-            microsandbox_protocol::RUNTIME_MOUNT_POINT,
-        )
+        mkdir_ignore_exists(RUNTIME_MOUNT_POINT)?;
+        backend.mount_runtime_fs(RUNTIME_FS_TAG, RUNTIME_MOUNT_POINT)
     }
 
     /// Lazily detach and remount `/.msb`, host directory shares, and single-file shares.
@@ -339,10 +340,7 @@ mod linux {
             let _ = mount::umount2(path.as_str(), MntFlags::MNT_DETACH);
         }
 
-        let _ = mount::umount2(
-            microsandbox_protocol::RUNTIME_MOUNT_POINT,
-            MntFlags::MNT_DETACH,
-        );
+        let _ = mount::umount2(RUNTIME_MOUNT_POINT, MntFlags::MNT_DETACH);
         mount_runtime(backend)?;
 
         apply_user_mounts(backend, &shares.dir_mounts, &shares.file_mounts, &[], &[])

@@ -97,6 +97,7 @@ use std::{collections::BTreeMap, process::ExitStatus, sync::Arc};
 #[cfg(feature = "local")]
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 #[cfg(feature = "local")]
 use microsandbox_db::DbReadConnection;
 use microsandbox_protocol::{
@@ -366,7 +367,7 @@ pub struct SandboxStopResult {
     pub signal: Option<i32>,
 
     /// Time at which the stopped state was observed.
-    pub observed_at: chrono::DateTime<chrono::Utc>,
+    pub observed_at: DateTime<Utc>,
 
     /// Description of the observation source.
     pub source: Option<String>,
@@ -663,7 +664,7 @@ impl Sandbox {
         db_id: i32,
         id: String,
         config: SandboxConfig,
-        created_at: chrono::DateTime<chrono::Utc>,
+        created_at: DateTime<Utc>,
     ) -> Self {
         let identity = SandboxIdentity::Local(db_id);
         let remote = SandboxRemoteState {

@@ -66,7 +66,7 @@ public enum RustCore {
             let raw = try MicrosandboxUniFFI.ensureRuntime()
             return try JSONDecoder().decode(ResolvedRuntime.self, from: Data(raw.utf8))
         } catch {
-            throw mapNativeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 
@@ -75,7 +75,7 @@ public enum RustCore {
         do {
             try MicrosandboxUniFFI.validateSandboxName(name: name)
         } catch {
-            throw mapNativeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 
@@ -89,7 +89,7 @@ public enum RustCore {
         do {
             return try MicrosandboxUniFFI.validateNetworkPolicyJson(policyJson: json)
         } catch {
-            throw mapNativeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 
@@ -103,7 +103,7 @@ public enum RustCore {
         do {
             return try MicrosandboxUniFFI.buildSandboxConfigJson(specJson: json)
         } catch {
-            throw mapNativeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 
@@ -112,7 +112,7 @@ public enum RustCore {
         do {
             return try MicrosandboxUniFFI.buildVolumeConfigJson(specJson: specJSON)
         } catch {
-            throw mapNativeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 
@@ -162,7 +162,7 @@ public final class RustBridgeClient: @unchecked Sendable {
                 transport: ClosureNativeBridgeTransport(handler: rpcHandler)
             )
         } catch {
-            throw mapNativeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 
@@ -230,7 +230,7 @@ public final class RustBridgeClient: @unchecked Sendable {
         do {
             return try body()
         } catch {
-            throw mapNativeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 }
@@ -269,6 +269,45 @@ internal func blockingAwait<T: Sendable>(
     }
 }
 
+private actor AsyncCallGate {
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func withLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        if locked {
+            await withCheckedContinuation { cont in
+                waiters.append(cont)
+            }
+        } else {
+            locked = true
+        }
+        defer { release() }
+        return try await operation()
+    }
+
+    private func release() {
+        if let next = waiters.first {
+            waiters.removeFirst()
+            next.resume()
+        } else {
+            locked = false
+        }
+    }
+}
+
+private final class CallCaptureBox<T: Sendable>: @unchecked Sendable {
+    var value: T?
+}
+
+private enum ActiveBridgeCall: @unchecked Sendable {
+    case createSandbox(config: SandboxConfig, result: CallCaptureBox<SandboxCreatedRecord>)
+    case startSandbox(result: CallCaptureBox<SandboxCreatedRecord>)
+    case listSandboxes(result: CallCaptureBox<SandboxPage>)
+    case createVolume(request: VolumeCreateRequest, result: CallCaptureBox<VolumeInfo>)
+    case getVolume(result: CallCaptureBox<VolumeInfo>)
+    case listVolumes(result: CallCaptureBox<[VolumeInfo]>)
+}
+
 /// ``SandboxEngine`` adapter routing sandbox and volume lifecycle calls through
 /// `sdk/rust`'s `BridgeContext` (`RustBridgeClient`), which calls back into the
 /// wrapped host engine (e.g. ``WKWebViewEngine``) via `NativeBridgeTransport`.
@@ -276,14 +315,9 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
     public let underlying: any SandboxEngine
     internal let rustClient: RustBridgeClient
     private let stateLock = NSLock()
-    private var pendingCreateConfigs: [String: SandboxConfig] = [:]
-    private var lastCreatedRecords: [String: SandboxCreatedRecord] = [:]
-    private var pendingVolumeRequests: [String: VolumeCreateRequest] = [:]
-    private var lastVolumeInfos: [String: VolumeInfo] = [:]
-    private var lastSandboxPage: SandboxPage?
-    private var lastVolumeList: [VolumeInfo]?
+    private let bridgeGate = AsyncCallGate()
+    private var activeCall: ActiveBridgeCall?
     private var sandboxIdToName: [String: String] = [:]
-    private var lastMetrics: [String: SandboxMetrics] = [:]
 
     public init(wrapping engine: any SandboxEngine) throws {
         self.underlying = engine
@@ -306,6 +340,19 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         return body()
     }
 
+    private func withScopedBridgeCall<T: Sendable>(
+        _ call: ActiveBridgeCall,
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await bridgeGate.withLock { [self] in
+            self.withLock { self.activeCall = call }
+            defer { self.withLock { self.activeCall = nil } }
+            return try await Task.detached(priority: .userInitiated) {
+                try operation()
+            }.value
+        }
+    }
+
     private func handleRustTransportRPC(method: String, paramsJSON: String) throws -> String {
         let paramsData = Data(paramsJSON.utf8)
         let params = (try? JSONSerialization.jsonObject(with: paramsData)) as? [String: Any] ?? [:]
@@ -314,11 +361,19 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         case "msb.sandbox.create":
             let configObj = params["config"] as? [String: Any]
             let name = (configObj?["name"] as? String) ?? "sandbox"
-            let cfg = withLock { pendingCreateConfigs.removeValue(forKey: name) }
-                ?? Sandbox.builder(name).build()
+            let current = withLock { activeCall }
+            let cfg: SandboxConfig
+            let captureBox: CallCaptureBox<SandboxCreatedRecord>?
+            if case let .createSandbox(pendingCfg, box) = current, pendingCfg.name == name {
+                cfg = pendingCfg
+                captureBox = box
+            } else {
+                cfg = Sandbox.builder(name).build()
+                captureBox = nil
+            }
             let created = try blockingAwait { try await self.underlying.createSandbox(config: cfg) }
+            captureBox?.value = created
             withLock {
-                lastCreatedRecords[name] = created
                 sandboxIdToName[created.sandboxId] = created.name
             }
             return try encodeJSON([
@@ -345,7 +400,9 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
 
         case "msb.sandbox.list":
             let page = try blockingAwait { try await self.underlying.listSandboxes() }
-            withLock { lastSandboxPage = page }
+            if case let .listSandboxes(box) = withLock({ activeCall }) {
+                box.value = page
+            }
             let items: [[String: Any]] = page.items.map { item in
                 [
                     "id": item.id,
@@ -358,8 +415,10 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         case "msb.sandbox.start":
             let name = (params["name"] as? String) ?? ""
             let started = try blockingAwait { try await self.underlying.startSandbox(name: name) }
+            if case let .startSandbox(box) = withLock({ activeCall }) {
+                box.value = started
+            }
             withLock {
-                lastCreatedRecords[name] = started
                 sandboxIdToName[started.sandboxId] = started.name
             }
             return try encodeJSON([
@@ -393,7 +452,6 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
                 (self.underlying as? any HandleLifecycleEngine)?.releaseSandboxHandle(found.sandboxId)
             }
             let metrics = try blockingAwait { try await self.underlying.sandboxMetrics(sandboxId: found.sandboxId) }
-            withLock { lastMetrics[name] = metrics }
             return try encodeJSON([
                 "cpuPercent": metrics.cpuPercent,
                 "vcpuTimeNs": metrics.vcpuTimeNs,
@@ -409,10 +467,18 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
 
         case "msb.volume.create":
             let name = (params["name"] as? String) ?? "volume"
-            let req = withLock { pendingVolumeRequests.removeValue(forKey: name) }
-                ?? VolumeCreateRequest(name: name)
+            let current = withLock { activeCall }
+            let req: VolumeCreateRequest
+            let captureBox: CallCaptureBox<VolumeInfo>?
+            if case let .createVolume(pendingReq, box) = current, pendingReq.name == name {
+                req = pendingReq
+                captureBox = box
+            } else {
+                req = VolumeCreateRequest(name: name)
+                captureBox = nil
+            }
             let info = try blockingAwait { try await self.underlying.createVolume(req) }
-            withLock { lastVolumeInfos[name] = info }
+            captureBox?.value = info
             return try encodeJSON([
                 "id": info.id,
                 "name": info.name,
@@ -423,7 +489,9 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         case "msb.volume.get":
             let name = (params["name"] as? String) ?? ""
             let info = try blockingAwait { try await self.underlying.getVolume(name: name) }
-            withLock { lastVolumeInfos[name] = info }
+            if case let .getVolume(box) = withLock({ activeCall }) {
+                box.value = info
+            }
             return try encodeJSON([
                 "id": info.id,
                 "name": info.name,
@@ -432,7 +500,9 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
 
         case "msb.volume.list":
             let list = try blockingAwait { try await self.underlying.listVolumes() }
-            withLock { lastVolumeList = list }
+            if case let .listVolumes(box) = withLock({ activeCall }) {
+                box.value = list
+            }
             let items: [[String: Any]] = list.map { v in
                 ["id": v.id, "name": v.name, "kind": v.kind.rawValue]
             }
@@ -472,16 +542,12 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
     // MARK: - SandboxEngine Lifecycle (Driven by sdk/rust BridgeContext)
 
     public func createSandbox(config: SandboxConfig) async throws -> SandboxCreatedRecord {
-        withLock { pendingCreateConfigs[config.name] = config }
-        defer { _ = withLock { pendingCreateConfigs.removeValue(forKey: config.name) } }
-        try await Task.detached(priority: .userInitiated) { [rustClient] in
+        let box = CallCaptureBox<SandboxCreatedRecord>()
+        try await withScopedBridgeCall(.createSandbox(config: config, result: box)) { [rustClient] in
             let replyJSON = try rustClient.createSandbox(config)
             Self.releaseDiscardedOuterHandle(from: replyJSON, on: rustClient)
-        }.value
-        if let rec = withLock({ lastCreatedRecords.removeValue(forKey: config.name) }) {
-            return rec
         }
-        return SandboxCreatedRecord(sandboxId: config.name, name: config.name)
+        return box.value ?? SandboxCreatedRecord(sandboxId: config.name, name: config.name)
     }
 
     public func resumeSandbox(config: SandboxConfig, snapshotId: String) async throws -> SandboxCreatedRecord {
@@ -500,24 +566,23 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
     }
 
     public func listSandboxes() async throws -> SandboxPage {
-        _ = try await Task.detached(priority: .userInitiated) { [rustClient] in
+        let box = CallCaptureBox<SandboxPage>()
+        _ = try await withScopedBridgeCall(.listSandboxes(result: box)) { [rustClient] in
             try rustClient.listSandboxes()
-        }.value
-        if let page = withLock({ lastSandboxPage }) {
+        }
+        if let page = box.value {
             return page
         }
         return try await underlying.listSandboxes()
     }
 
     public func startSandbox(name: String) async throws -> SandboxCreatedRecord {
-        try await Task.detached(priority: .userInitiated) { [rustClient] in
+        let box = CallCaptureBox<SandboxCreatedRecord>()
+        try await withScopedBridgeCall(.startSandbox(result: box)) { [rustClient] in
             let replyJSON = try rustClient.startSandbox(name: name)
             Self.releaseDiscardedOuterHandle(from: replyJSON, on: rustClient)
-        }.value
-        if let rec = withLock({ lastCreatedRecords.removeValue(forKey: name) }) {
-            return rec
         }
-        return SandboxCreatedRecord(sandboxId: name, name: name)
+        return box.value ?? SandboxCreatedRecord(sandboxId: name, name: name)
     }
 
     public func removeSandbox(name: String) async throws {
@@ -540,11 +605,11 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
 
     public func sandboxMetrics(sandboxId: String) async throws -> SandboxMetrics {
         if let name = withLock({ sandboxIdToName[sandboxId] }) {
-            _ = try await Task.detached(priority: .userInitiated) { [rustClient] in
+            let replyJSON = try await Task.detached(priority: .userInitiated) { [rustClient] in
                 try rustClient.sandboxMetrics(name: name)
             }.value
-            if let metrics = withLock({ lastMetrics.removeValue(forKey: name) }) {
-                return metrics
+            if let decoded = try? JSONDecoder().decode(SandboxMetrics.self, from: Data(replyJSON.utf8)) {
+                return decoded
             }
         }
         return try await underlying.sandboxMetrics(sandboxId: sandboxId)
@@ -635,6 +700,18 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         try await underlying.execStreamStart(sandboxId: sandboxId, cmd: cmd, args: args, options: options)
     }
 
+    public func sshExec(
+        sandboxId: String,
+        command: String,
+        inactivityTimeoutSecs: Int?
+    ) async throws -> ExecOutput {
+        try await underlying.sshExec(
+            sandboxId: sandboxId,
+            command: command,
+            inactivityTimeoutSecs: inactivityTimeoutSecs
+        )
+    }
+
     public func startJob(
         sandboxId: String,
         cmd: String,
@@ -711,34 +788,32 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
     // MARK: - Volumes (Driven by sdk/rust BridgeContext)
 
     public func createVolume(_ request: VolumeCreateRequest) async throws -> VolumeInfo {
-        withLock { pendingVolumeRequests[request.name] = request }
-        defer { _ = withLock { pendingVolumeRequests.removeValue(forKey: request.name) } }
         let data = try JSONEncoder().encode(request)
         let json = String(decoding: data, as: UTF8.self)
-        _ = try await Task.detached(priority: .userInitiated) { [rustClient] in
+        let box = CallCaptureBox<VolumeInfo>()
+        _ = try await withScopedBridgeCall(.createVolume(request: request, result: box)) { [rustClient] in
             try rustClient.createVolume(specJSON: json)
-        }.value
-        if let info = withLock({ lastVolumeInfos.removeValue(forKey: request.name) }) {
-            return info
         }
-        return VolumeInfo(id: request.name, name: request.name, kind: request.kind)
+        return box.value ?? VolumeInfo(id: request.name, name: request.name, kind: request.kind)
     }
 
     public func listVolumes() async throws -> [VolumeInfo] {
-        _ = try await Task.detached(priority: .userInitiated) { [rustClient] in
+        let box = CallCaptureBox<[VolumeInfo]>()
+        _ = try await withScopedBridgeCall(.listVolumes(result: box)) { [rustClient] in
             try rustClient.listVolumes()
-        }.value
-        if let list = withLock({ lastVolumeList }) {
+        }
+        if let list = box.value {
             return list
         }
         return try await underlying.listVolumes()
     }
 
     public func getVolume(name: String) async throws -> VolumeInfo {
-        _ = try await Task.detached(priority: .userInitiated) { [rustClient] in
+        let box = CallCaptureBox<VolumeInfo>()
+        _ = try await withScopedBridgeCall(.getVolume(result: box)) { [rustClient] in
             try rustClient.getVolume(name: name)
-        }.value
-        if let info = withLock({ lastVolumeInfos.removeValue(forKey: name) }) {
+        }
+        if let info = box.value {
             return info
         }
         return try await underlying.getVolume(name: name)
@@ -776,6 +851,36 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         withLock { sandboxIdToName[rec.sandboxId] = rec.name }
         return rec
     }
+
+    // MARK: - Cloud Services (Delegated to Underlying Engine)
+
+    public func createService(slug: String, sandbox: String, port: Int) async throws -> ServiceInfo {
+        try await underlying.createService(slug: slug, sandbox: sandbox, port: port)
+    }
+
+    public func getService(slug: String) async throws -> ServiceInfo {
+        try await underlying.getService(slug: slug)
+    }
+
+    public func listServices(options: ServiceListOptions) async throws -> ServiceInfoPage {
+        try await underlying.listServices(options: options)
+    }
+
+    public func updateService(slug: String, sandbox: String, port: Int) async throws -> ServiceInfo {
+        try await underlying.updateService(slug: slug, sandbox: sandbox, port: port)
+    }
+
+    public func enableService(slug: String) async throws -> ServiceInfo {
+        try await underlying.enableService(slug: slug)
+    }
+
+    public func disableService(slug: String) async throws -> ServiceInfo {
+        try await underlying.disableService(slug: slug)
+    }
+
+    public func removeService(slug: String) async throws {
+        try await underlying.removeService(slug: slug)
+    }
 }
 
 extension RustBackedSandboxEngine: HandleLifecycleEngine {
@@ -798,7 +903,7 @@ extension RustBackedSandboxEngine: HandleLifecycleEngine {
     }
 }
 
-private func mapNativeError(_ error: Error) -> MicrosandboxError {
+internal func mapNativeBridgeError(_ error: any Error) -> MicrosandboxError {
     if let msb = error as? MicrosandboxError {
         return msb
     }

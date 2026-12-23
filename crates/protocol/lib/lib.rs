@@ -538,5 +538,5 @@ pub mod tcp;
 pub mod transport;
 pub mod wire;
 
-pub use backend::AgentBackend;
+pub use backend::{AgentBackend, InvalidAgentBackendError};
 pub use error::*;

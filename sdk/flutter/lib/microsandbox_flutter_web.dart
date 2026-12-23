@@ -57,10 +57,33 @@ class BrowserRpcChannel extends WebViewRpcChannel {
     return bridge;
   }
 
+  static MicrosandboxException _mapJsError(Object error) {
+    if (error.isA<JSObject>()) {
+      final jsObj = error as JSObject;
+      final rawCode = jsObj.getProperty<JSAny?>('code'.toJS);
+      final rawMessage = jsObj.getProperty<JSAny?>('message'.toJS);
+      final code = rawCode != null && rawCode.isA<JSString>()
+          ? (rawCode as JSString).toDart
+          : null;
+      final message = rawMessage != null && rawMessage.isA<JSString>()
+          ? (rawMessage as JSString).toDart
+          : error.toString();
+      return MicrosandboxException.fromWire(code, message);
+    }
+    return MicrosandboxException.fromWire(null, error.toString());
+  }
+
   @override
   Future<Map<String, dynamic>> call(String method, Map<String, dynamic> params) async {
     final bridge = _requireBridge();
-    final replyJs = await bridge.call(method.toJS, jsonEncode(params).toJS).toDart;
+    final JSString replyJs;
+    try {
+      replyJs = await bridge.call(method.toJS, jsonEncode(params).toJS).toDart;
+    } on MicrosandboxException {
+      rethrow;
+    } catch (err) {
+      throw _mapJsError(err);
+    }
     final reply = replyJs.toDart;
     if (reply.isEmpty) return const <String, dynamic>{};
     final decoded = jsonDecode(reply);

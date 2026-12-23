@@ -3,6 +3,10 @@
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
 use std::io::{self, Read, Seek};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -10,6 +14,10 @@ use microsandbox_image::checkpoint::{
     DiskGenerationManifest, DiskLayerRef, sparse_file_integrity, validate_standalone_qcow2,
 };
 use microsandbox_protocol::bootstrap::GuestBootstrap;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+};
 
 use super::disk::{RootDiskRollover, RootDiskRolloverError};
 use super::owned_disk::RuntimeOwnedDisk;
@@ -431,16 +439,11 @@ fn new_id(prefix: &str) -> String {
 
 #[cfg(unix)]
 fn file_identity(_file: &File, metadata: &Metadata) -> io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
     Ok((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(windows)]
 fn file_identity(file: &File, _metadata: &Metadata) -> io::Result<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
     let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // The live File owns the handle while Windows fills the fixed-size identity structure.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {

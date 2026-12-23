@@ -4,6 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+
 #[cfg(feature = "cloud")]
 use crate::context::{CloudCreateSandboxResponse, SandboxRemoteState};
 #[cfg(feature = "local")]
@@ -155,7 +157,7 @@ impl SandboxRecord {
         name: String,
         status: SandboxStatus,
         config_json: String,
-        created_at: Option<chrono::DateTime<chrono::Utc>>,
+        created_at: Option<DateTime<Utc>>,
     ) -> Self {
         Self {
             backend,
@@ -465,7 +467,7 @@ impl SandboxRecord {
     }
 
     /// When this sandbox was first created, if recorded.
-    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn created_at(&self) -> Option<DateTime<Utc>> {
         match &self.inner {
             SandboxRecordInner::Local(s) => s.created_at,
             SandboxRecordInner::Cloud(s) => s.created_at,
@@ -478,7 +480,7 @@ impl SandboxRecord {
     ///   persisted record).
     /// - Cloud: the most recent of `stopped_at` / `started_at` / `created_at`
     ///   from the API response. This timestamp is computed on the client.
-    pub fn updated_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn updated_at(&self) -> Option<DateTime<Utc>> {
         match &self.inner {
             SandboxRecordInner::Local(s) => s.updated_at,
             SandboxRecordInner::Cloud(s) => s.stopped_at.or(s.started_at).or(s.created_at),

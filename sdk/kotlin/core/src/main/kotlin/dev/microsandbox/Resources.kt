@@ -448,6 +448,7 @@ data class RestoreOverrides(
     val memoryMib: Int? = null,
     val maxCpus: Int? = null,
     val maxMemoryMib: Int? = null,
+    val runtime: SandboxRuntimeName? = null,
     val disableNetwork: Boolean = false,
     val networkPolicy: BuiltNetworkPolicy? = null,
     val proxy: OutboundProxy? = null,
@@ -470,6 +471,7 @@ data class RestoreOverrides(
         putIfNotNull("memoryMib", memoryMib)
         putIfNotNull("maxCpus", maxCpus)
         putIfNotNull("maxMemoryMib", maxMemoryMib)
+        putIfNotNull("runtime", runtime?.wireValue)
         if (disableNetwork) put("disableNetwork", true)
         putIfNotNull("networkPolicy", networkPolicy?.toJson())
         putIfNotNull("proxy", proxy?.toJson())
@@ -496,6 +498,7 @@ class RestoreBuilder internal constructor(
     private var _memoryMib: Int? = null
     private var _maxCpus: Int? = null
     private var _maxMemoryMib: Int? = null
+    private var _runtime: SandboxRuntimeName? = null
     private var _disableNetwork: Boolean = false
     private var _networkPolicy: BuiltNetworkPolicy? = null
     private var _proxy: OutboundProxy? = null
@@ -520,6 +523,8 @@ class RestoreBuilder internal constructor(
     fun maxCpus(count: Int): RestoreBuilder = apply { _maxCpus = count }
     fun maxMemory(mib: Int): RestoreBuilder = apply { _maxMemoryMib = mib }
     fun maxMemory(size: Mebibytes): RestoreBuilder = apply { _maxMemoryMib = size.value }
+    fun runtime(runtime: SandboxRuntimeName): RestoreBuilder = apply { _runtime = runtime }
+    fun runtime(runtime: String): RestoreBuilder = runtime(SandboxRuntimeName.fromWire(runtime))
     fun disableNetwork(): RestoreBuilder = apply { _disableNetwork = true }
     fun networkPolicy(policy: NetworkPolicy): RestoreBuilder = apply { _networkPolicy = policy.spec }
     fun networkPolicy(builder: NetworkPolicyBuilder): RestoreBuilder = apply { _networkPolicy = builder.build() }
@@ -544,6 +549,7 @@ class RestoreBuilder internal constructor(
         memoryMib = _memoryMib,
         maxCpus = _maxCpus,
         maxMemoryMib = _maxMemoryMib,
+        runtime = _runtime,
         disableNetwork = _disableNetwork,
         networkPolicy = _networkPolicy,
         proxy = _proxy,
@@ -558,6 +564,7 @@ class RestoreBuilder internal constructor(
         val created = engine.restoreSnapshot(snapshotNameOrId, overrides)
         val cfg = SandboxConfig(
             name = created.name,
+            runtime = overrides.runtime ?: SandboxRuntimeName.WASM,
             cpus = overrides.cpus ?: 1,
             memoryMib = overrides.memoryMib ?: 256,
             hostname = overrides.hostname ?: created.name,

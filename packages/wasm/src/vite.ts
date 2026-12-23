@@ -197,6 +197,8 @@ export function microsandboxVitePlugin(options: MicrosandboxVitePluginOptions = 
   const headers = buildIsolationHeaders({ coop: options.coop, coep: options.coep });
   const basePath = normalizeBasePath(options.basePath);
   const excludeDeps = options.excludeFromOptimizeDeps ?? true;
+  const resolvedAgentdPath = options.agentdPath ? resolve(options.agentdPath) : null;
+  const resolvedImagesDir = options.imagesDir ? resolve(options.imagesDir) : null;
 
   const middleware: ConnectMiddleware = (req, res, next) => {
     for (const [k, v] of Object.entries(headers)) {
@@ -205,7 +207,7 @@ export function microsandboxVitePlugin(options: MicrosandboxVitePluginOptions = 
 
     const pathname = (req.url ?? "").split("?")[0] ?? "";
     if (pathname === `${basePath}/agentd-aarch64`) {
-      const target = options.agentdPath ? resolve(options.agentdPath) : resolveDefaultAgentdPath();
+      const target = resolvedAgentdPath ?? resolveDefaultAgentdPath();
       if (target) {
         serveFileWithRange(req, res, target, "application/octet-stream");
         return;
@@ -213,9 +215,19 @@ export function microsandboxVitePlugin(options: MicrosandboxVitePluginOptions = 
     }
 
     const imagesPrefix = `${basePath}/images/`;
-    if (options.imagesDir && pathname.startsWith(imagesPrefix)) {
-      const name = decodeURIComponent(pathname.slice(imagesPrefix.length));
-      const target = resolveContainedFile(options.imagesDir, name);
+    if (resolvedImagesDir && pathname.startsWith(imagesPrefix)) {
+      let name: string;
+      try {
+        name = decodeURIComponent(pathname.slice(imagesPrefix.length));
+      } catch (err) {
+        if (err instanceof URIError) {
+          res.statusCode = 400;
+          res.end("Bad request");
+          return;
+        }
+        throw err;
+      }
+      const target = resolveContainedFile(resolvedImagesDir, name);
       if (target) {
         serveFileWithRange(req, res, target, "application/octet-stream");
         return;

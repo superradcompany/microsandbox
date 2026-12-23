@@ -3,18 +3,23 @@
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 use std::collections::HashMap;
 #[cfg(all(feature = "wasm", target_os = "linux"))]
-use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
 #[cfg(all(feature = "wasm", target_os = "linux"))]
-use std::path::Path;
+use std::process;
+#[cfg(feature = "wasm")]
+use std::str;
 use std::{
     collections::BTreeSet,
-    ffi::CString,
-    fs::File,
+    ffi::{CString, OsStr},
+    fs::{self, File},
     io,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+use microsandbox_protocol::RUNTIME_FS_TAG;
 #[cfg(feature = "wasm")]
 use microsandbox_protocol::{
     AGENT_P9_FS_TYPE, AGENT_P9_MOUNT_SOURCE_PREFIX, restore_transport::ActiveHostShareRefs,
@@ -26,6 +31,17 @@ use crate::backend::HostShareFs;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
+/// Kernel mount table read when locating host shares and syncing mountpoints.
+const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
+
+/// Procfs root scanned for active 9P share references while frozen.
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+const PROC_ROOT_PATH: &str = "/proc";
+
+/// Sysctl used to release clean pagecache and unreferenced VFS dentries/inodes on 9P freeze.
+#[cfg(feature = "wasm")]
+const DROP_CACHES_PATH: &str = "/proc/sys/vm/drop_caches";
+
 static SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 //--------------------------------------------------------------------------------------------------
@@ -34,6 +50,156 @@ static SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Pins an in-flight flush even after the async caller times out.
 pub(crate) struct ExternalSyncPermit;
+
+/// Scans procfs while frozen to detect workload references to active 9P host shares.
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+struct P9RefObserver {
+    runtime_dev: Option<u64>,
+    mount_roots: HashMap<(u64, u64), Vec<String>>,
+    runtime_share_referenced: bool,
+    active_tags: BTreeSet<String>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+impl P9RefObserver {
+    fn from_mountinfo(mounts: &[u8]) -> Self {
+        let mut runtime_dev = None;
+        let mut mount_roots: HashMap<(u64, u64), Vec<String>> = HashMap::new();
+
+        for (tag, mountpoint) in parse_p9_mounts_bytes(mounts) {
+            let Ok(meta) = fs::metadata(Path::new(OsStr::from_bytes(&mountpoint))) else {
+                continue;
+            };
+            if tag == RUNTIME_FS_TAG {
+                runtime_dev = Some(meta.dev());
+            } else {
+                mount_roots
+                    .entry((meta.dev(), meta.ino()))
+                    .or_default()
+                    .push(tag);
+            }
+        }
+
+        Self {
+            runtime_dev,
+            mount_roots,
+            runtime_share_referenced: false,
+            active_tags: BTreeSet::new(),
+        }
+    }
+
+    fn has_targets(&self) -> bool {
+        self.runtime_dev.is_some() || !self.mount_roots.is_empty()
+    }
+
+    fn observe_all(mut self) -> io::Result<ActiveHostShareRefs> {
+        if !self.has_targets() {
+            return Ok(ActiveHostShareRefs::default());
+        }
+
+        let self_pid = process::id();
+        for entry in fs::read_dir(PROC_ROOT_PATH)? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if is_transient_proc_error(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == self_pid {
+                continue;
+            }
+            self.inspect_process(&entry.path())?;
+        }
+
+        Ok(ActiveHostShareRefs {
+            observation_failed: false,
+            runtime_share_referenced: self.runtime_share_referenced,
+            active_mount_roots: self.active_tags.into_iter().collect(),
+        })
+    }
+
+    fn record(&mut self, dev: u64, ino: u64) {
+        if self.runtime_dev == Some(dev) {
+            self.runtime_share_referenced = true;
+        }
+        if let Some(tags) = self.mount_roots.get(&(dev, ino)) {
+            for tag in tags {
+                self.active_tags.insert(tag.clone());
+            }
+        }
+    }
+
+    fn inspect_process(&mut self, proc_dir: &Path) -> io::Result<()> {
+        match fs::read_dir(proc_dir.join("task")) {
+            Ok(tasks) => {
+                for task in tasks {
+                    let task = match task {
+                        Ok(task) => task,
+                        Err(err) if is_transient_proc_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    self.inspect_task(&task.path())?;
+                }
+            }
+            Err(err) if is_transient_proc_error(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+
+        match fs::read(proc_dir.join("maps")) {
+            Ok(maps) => {
+                for (major, minor, ino) in parse_maps_dev_inodes(&maps) {
+                    let dev = libc::makedev(major, minor) as u64;
+                    self.record(dev, ino);
+                }
+            }
+            Err(err) if is_transient_proc_error(&err) => {}
+            Err(err) => return Err(err),
+        }
+
+        Ok(())
+    }
+
+    fn inspect_task(&mut self, task_dir: &Path) -> io::Result<()> {
+        for link in ["cwd", "root", "exe"] {
+            match fs::metadata(task_dir.join(link)) {
+                Ok(meta) => self.record(meta.dev(), meta.ino()),
+                Err(err) if is_transient_proc_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        let fds = match fs::read_dir(task_dir.join("fd")) {
+            Ok(fds) => fds,
+            Err(err) if is_transient_proc_error(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+
+        for fd in fds {
+            let fd = match fd {
+                Ok(entry) => entry,
+                Err(err) if is_transient_proc_error(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            match fs::metadata(fd.path()) {
+                Ok(meta) => self.record(meta.dev(), meta.ino()),
+                Err(err) if is_transient_proc_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(())
+    }
+}
 
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
@@ -71,19 +237,19 @@ pub(crate) fn sync_external_mounts(
     if expected_tags.is_empty() {
         return Ok(());
     }
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+
+    let mounts = fs::read_to_string(PROC_MOUNTINFO_PATH)?;
     for mountpoint in resolve_mountpoints(expected_tags, &mounts, share_fs)? {
         let path =
             CString::new(mountpoint).map_err(|_| io::Error::other("NUL in guest mountpoint"))?;
         // O_PATH is not accepted by syncfs. Opening the mount root read-only does not
         // alter host data and also keeps the exact superblock pinned through the flush.
-        let file = File::open(std::path::Path::new(std::ffi::OsStr::from_bytes(
-            path.as_bytes(),
-        )))?;
+        let file = File::open(Path::new(OsStr::from_bytes(path.as_bytes())))?;
         if unsafe { libc::syncfs(file.as_raw_fd()) } < 0 {
             return Err(io::Error::last_os_error());
         }
     }
+
     Ok(())
 }
 
@@ -93,7 +259,7 @@ pub(crate) fn sync_external_mounts(
 /// flushed and tmpfs (`/dev/shm`) / anonymous RAM is untouched.
 #[cfg(feature = "wasm")]
 pub(crate) fn drop_unreferenced_dcache() {
-    let _ = std::fs::write("/proc/sys/vm/drop_caches", b"3\n");
+    let _ = fs::write(DROP_CACHES_PATH, b"3\n");
 }
 
 /// Scan every frozen workload thread (`/proc/<pid>/task/<tid>/{cwd,root,exe,fd/*}`
@@ -102,121 +268,8 @@ pub(crate) fn drop_unreferenced_dcache() {
 /// so callers fail closed rather than treating active mounts as idle.
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> {
-    use std::os::unix::fs::MetadataExt;
-
-    let mounts = std::fs::read("/proc/self/mountinfo")?;
-
-    let mut runtime_dev: Option<u64> = None;
-    let mut mount_roots: HashMap<(u64, u64), Vec<String>> = HashMap::new();
-
-    for (tag, mountpoint) in parse_p9_mounts_bytes(&mounts) {
-        let Ok(meta) = std::fs::metadata(Path::new(OsStr::from_bytes(&mountpoint))) else {
-            continue;
-        };
-        if tag == "msb_runtime" {
-            runtime_dev = Some(meta.dev());
-        } else {
-            mount_roots
-                .entry((meta.dev(), meta.ino()))
-                .or_default()
-                .push(tag);
-        }
-    }
-
-    if runtime_dev.is_none() && mount_roots.is_empty() {
-        return Ok(ActiveHostShareRefs::default());
-    }
-
-    let self_pid = std::process::id();
-    let mut runtime_share_referenced = false;
-    let mut active_tags = BTreeSet::new();
-
-    let mut record = |dev: u64, ino: u64| {
-        if runtime_dev == Some(dev) {
-            runtime_share_referenced = true;
-        }
-        if let Some(tags) = mount_roots.get(&(dev, ino)) {
-            for tag in tags {
-                active_tags.insert(tag.clone());
-            }
-        }
-    };
-
-    let inspect_task = |task_dir: &Path, record: &mut dyn FnMut(u64, u64)| -> io::Result<()> {
-        for link in ["cwd", "root", "exe"] {
-            match std::fs::metadata(task_dir.join(link)) {
-                Ok(meta) => record(meta.dev(), meta.ino()),
-                Err(err) if is_transient_proc_error(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        let fds = match std::fs::read_dir(task_dir.join("fd")) {
-            Ok(fds) => fds,
-            Err(err) if is_transient_proc_error(&err) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        for fd in fds {
-            let fd = match fd {
-                Ok(entry) => entry,
-                Err(err) if is_transient_proc_error(&err) => continue,
-                Err(err) => return Err(err),
-            };
-            match std::fs::metadata(fd.path()) {
-                Ok(meta) => record(meta.dev(), meta.ino()),
-                Err(err) if is_transient_proc_error(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    };
-
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(err) if is_transient_proc_error(&err) => continue,
-            Err(err) => return Err(err),
-        };
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        if pid == self_pid {
-            continue;
-        }
-        let proc_dir = entry.path();
-        match std::fs::read_dir(proc_dir.join("task")) {
-            Ok(tasks) => {
-                for task in tasks {
-                    let task = match task {
-                        Ok(task) => task,
-                        Err(err) if is_transient_proc_error(&err) => continue,
-                        Err(err) => return Err(err),
-                    };
-                    inspect_task(&task.path(), &mut record)?;
-                }
-            }
-            Err(err) if is_transient_proc_error(&err) => continue,
-            Err(err) => return Err(err),
-        }
-        match std::fs::read(proc_dir.join("maps")) {
-            Ok(maps) => {
-                for (major, minor, ino) in parse_maps_dev_inodes(&maps) {
-                    let dev = libc::makedev(major, minor) as u64;
-                    record(dev, ino);
-                }
-            }
-            Err(err) if is_transient_proc_error(&err) => {}
-            Err(err) => return Err(err),
-        }
-    }
-
-    Ok(ActiveHostShareRefs {
-        observation_failed: false,
-        runtime_share_referenced,
-        active_mount_roots: active_tags.into_iter().collect(),
-    })
+    let mounts = fs::read(PROC_MOUNTINFO_PATH)?;
+    P9RefObserver::from_mountinfo(&mounts).observe_all()
 }
 
 /// Procfs errors expected for kernel threads (`exe` -> ENOENT) or exiting tasks.
@@ -259,7 +312,7 @@ fn parse_p9_mounts_bytes(mounts: &[u8]) -> Vec<(String, Vec<u8>)> {
         else {
             continue;
         };
-        let Ok(tag) = std::str::from_utf8(tag_bytes) else {
+        let Ok(tag) = str::from_utf8(tag_bytes) else {
             continue;
         };
         let Some(encoded_mountpoint) = fields
@@ -269,7 +322,7 @@ fn parse_p9_mounts_bytes(mounts: &[u8]) -> Vec<(String, Vec<u8>)> {
         else {
             continue;
         };
-        if let Ok(encoded_str) = std::str::from_utf8(encoded_mountpoint)
+        if let Ok(encoded_str) = str::from_utf8(encoded_mountpoint)
             && let Ok(mountpoint) = decode_mountpoint(encoded_str)
         {
             results.push((tag.to_owned(), mountpoint));
@@ -294,7 +347,7 @@ fn parse_maps_dev_inodes(maps: &[u8]) -> Vec<(u32, u32, u64)> {
         let Some(ino_col) = cols.next() else {
             continue;
         };
-        let Ok(ino_str) = std::str::from_utf8(ino_col) else {
+        let Ok(ino_str) = str::from_utf8(ino_col) else {
             continue;
         };
         let Ok(ino) = ino_str.parse::<u64>() else {
@@ -303,7 +356,7 @@ fn parse_maps_dev_inodes(maps: &[u8]) -> Vec<(u32, u32, u64)> {
         if ino == 0 {
             continue;
         }
-        let Ok(dev_str) = std::str::from_utf8(dev_col) else {
+        let Ok(dev_str) = str::from_utf8(dev_col) else {
             continue;
         };
         let Some((maj, min)) = dev_str.split_once(':') else {

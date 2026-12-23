@@ -607,14 +607,30 @@ fn inject_failure(phase: &str) -> io::Result<()> {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Re-Exports
+//--------------------------------------------------------------------------------------------------
+
+pub use capture::{
+    CapturedConfiguration, FrozenAllocation, FrozenCapacity, disk_configuration_root,
+};
+#[cfg(feature = "runner")]
+pub(crate) use capture::{
+    ConfigurationCaptureContext, ConfigurationCaptureObservation, PreparedConfigurationReceipt,
+    ReceiptStagingReservation,
+};
+pub use init::read_retained_init;
+pub use live::LiveConfigurationSelection;
+pub use mounted_storage::{MountedFilesystem, MountedFilesystemKind, MountedStorageEvidence};
+pub use script_backing::{
+    CapturedScriptBacking, CapturedScriptDirectory, ScriptBackingEvidence, ScriptBackingUnknown,
+};
+pub use selection::select_stopped_configuration;
+
+//--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
-#[allow(
-    clippy::items_after_test_module,
-    reason = "The public re-exports follow the private test section."
-)]
 mod tests {
     #[cfg(unix)]
     use std::{
@@ -1020,24 +1036,3 @@ mod tests {
         );
     }
 }
-
-//--------------------------------------------------------------------------------------------------
-// Re-Exports
-//--------------------------------------------------------------------------------------------------
-
-pub use capture::{
-    CapturedConfiguration, FrozenAllocation, FrozenCapacity, disk_configuration_root,
-};
-#[cfg(feature = "runner")]
-pub(crate) use capture::{
-    ConfigurationCaptureContext, ConfigurationCaptureObservation, PreparedConfigurationReceipt,
-    ReceiptStagingReservation,
-};
-pub use init::read_retained_init;
-pub use live::LiveConfigurationSelection;
-pub use script_backing::{
-    CapturedScriptBacking, CapturedScriptDirectory, ScriptBackingEvidence, ScriptBackingUnknown,
-};
-pub use selection::select_stopped_configuration;
-
-pub use mounted_storage::{MountedFilesystem, MountedFilesystemKind, MountedStorageEvidence};

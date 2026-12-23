@@ -25,6 +25,7 @@ import {
 
 import { startKernelMachine, type Vm } from "@superradcompany/wakrun";
 import { isAsyncifyJspiActive } from "./asyncify-jspi.js";
+import { base64ToBytes } from "./base64.js";
 import { Microsandbox, type MicrosandboxConfig } from "./config.js";
 import { SandboxDisplay, type DisplaySize, type DisplayMode, type InputState } from "./display.js";
 import {
@@ -55,12 +56,15 @@ import {
   type VolumeMount,
 } from "./builders.js";
 import {
+  BootStartError,
   InvalidConfigError,
+  JobError,
   NoDefaultCommandError,
   PatchFailedError,
   SandboxAlreadyExistsError,
   SandboxNotFoundError,
   SandboxNotRunningError,
+  SnapshotNotFoundError,
   UnsupportedError,
 } from "./errors.js";
 import {
@@ -80,6 +84,15 @@ import {
 import { wrapNetBackendWithWasmNetwork } from "./wasm-net.js";
 import { buildAgentdInitrd } from "./initrd.js";
 import { MemoryShare } from "./p9-server.js";
+import {
+  MSG_CORE_BOOTSTRAP,
+  MSG_CORE_ERROR,
+  MSG_CORE_FS_REQUEST,
+  MSG_CORE_INIT_ACK,
+  MSG_CORE_INIT_RESOLVED,
+  MSG_CORE_READY,
+  MSG_CORE_SHUTDOWN,
+} from "./protocol-constants.js";
 import {
   Job,
   JobListBuilder,
@@ -209,13 +222,6 @@ class PrefixedByteTransport implements ByteTransport {
   close(): Promise<void> {
     return this.inner.close();
   }
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
 }
 
 let registeredDefaultNetFactory: (() => NetBackend) | null = null;
@@ -369,7 +375,7 @@ async function applyGuestPatches(
     try {
       if (patch.kind === "mkdir" && patch.path) {
         await client.request(
-          typedMessage("core.fs.request", {
+          typedMessage(MSG_CORE_FS_REQUEST, {
             op: { Mkdir: { path: patch.path, mode: patch.mode ?? null, user: null } },
           }),
         );
@@ -377,7 +383,7 @@ async function applyGuestPatches(
         await fsOps.write(patch.path, patch.content);
         if (patch.mode !== undefined) {
           await client.request(
-            typedMessage("core.fs.request", {
+            typedMessage(MSG_CORE_FS_REQUEST, {
               op: { SetStat: { path: patch.path, follow_symlink: true, attrs: { mode: patch.mode } } },
             }),
           );
@@ -387,7 +393,7 @@ async function applyGuestPatches(
         await fsOps.write(patch.path, bytes);
         if (patch.mode !== undefined) {
           await client.request(
-            typedMessage("core.fs.request", {
+            typedMessage(MSG_CORE_FS_REQUEST, {
               op: { SetStat: { path: patch.path, follow_symlink: true, attrs: { mode: patch.mode } } },
             }),
           );
@@ -407,7 +413,7 @@ async function applyGuestPatches(
         }
         const resp = (
           await client.request(
-            typedMessage("core.fs.request", {
+            typedMessage(MSG_CORE_FS_REQUEST, {
               op: { Symlink: { target: patch.target, link_path: patch.link, user: null } },
             }),
           )
@@ -665,7 +671,7 @@ export class SandboxBuilder {
       const { width, height, dpi } = size;
       if (![width, height].every(n => Number.isSafeInteger(n) && n > 0) ||
           (dpi !== undefined && (!Number.isFinite(dpi) || dpi <= 0))) {
-        throw new RangeError("Display dimensions must be positive integers and DPI must be positive");
+        throw new InvalidConfigError("Display dimensions must be positive integers and DPI must be positive");
       }
     }
     this.opts.display = size;
@@ -762,8 +768,8 @@ export class SandboxBuilder {
       ...(this.opts.maxMemoryMiB !== undefined ? { maxMemoryMib: this.opts.maxMemoryMiB } : {}),
       ...(this.opts.memory64 !== undefined
         ? { memory64: this.opts.memory64 }
-        : Microsandbox.config().memory64 !== undefined
-          ? { memory64: Microsandbox.config().memory64 }
+        : globalCfg.memory64 !== undefined
+          ? { memory64: globalCfg.memory64 }
           : {}),
       hostname: this.opts.hostname ?? name,
       ...(this.opts.workdir !== undefined ? { workdir: this.opts.workdir } : {}),
@@ -1065,6 +1071,7 @@ export class Sandbox implements AsyncDisposable {
       const mergedCfg: SandboxConfig = {
         ...baseCfg,
         name: overrides.name ?? `${baseCfg.name}-restored`,
+        runtime: overrides.runtime ?? baseCfg.runtime,
         hostname: overrides.hostname ?? overrides.name ?? baseCfg.hostname,
         workdir: overrides.workdir ?? baseCfg.workdir,
         shell: overrides.shell ?? baseCfg.shell,
@@ -1080,6 +1087,7 @@ export class Sandbox implements AsyncDisposable {
           ...baseCfg.network,
           enabled: overrides.disableNetwork ? false : baseCfg.network.enabled,
           ...(resolvedOverridePolicy ? { policy: resolvedOverridePolicy } : {}),
+          ...(overrides.proxy ? { proxy: overrides.proxy } : {}),
         },
         security: overrides.security ?? baseCfg.security,
         maxDurationSeconds: overrides.maxDurationSeconds ?? baseCfg.maxDurationSeconds,
@@ -1151,7 +1159,7 @@ export class Sandbox implements AsyncDisposable {
 
     const snapshot = await Sandbox.loadSnapshot(store, id);
     if (!snapshot) {
-      throw new Error(`no snapshot found in store for id "${id}"`);
+      throw new SnapshotNotFoundError(id);
     }
     return Sandbox.createFromOptions(
       { ...options, snapshotStore: store, restore: snapshot },
@@ -1497,7 +1505,7 @@ export class Sandbox implements AsyncDisposable {
     }
     try {
       const conn = (await machine.vsock.accept(CONTROL_PORT)) as VsockConnection | null;
-      if (!conn) throw new Error("control vsock listener closed before agentd connected");
+      if (!conn) throw new BootStartError("control vsock listener closed before agentd connected");
       const transport = new VsockTransport(conn);
 
       if (!isRestore) {
@@ -1573,31 +1581,31 @@ export class Sandbox implements AsyncDisposable {
           }
         }
 
-        await transport.write(encodeControlFrame("core.bootstrap", bootstrap, 0, 0));
+        await transport.write(encodeControlFrame(MSG_CORE_BOOTSTRAP, bootstrap, 0, 0));
       }
 
       let readyFrameBytes: Uint8Array | null = null;
       let readyPayload: ReadyPayload | null = null;
       for (;;) {
         const queued = await readRawFrame(transport);
-        if (!queued) throw new Error("agentd closed control vsock before sending core.ready");
+        if (!queued) throw new BootStartError("agentd closed control vsock before sending core.ready");
         const env = decode(queued.frame.body) as { v: number; t: string; p: Uint8Array };
         const payload = decode(env.p) as Record<string, unknown>;
 
-        if (env.t === "core.init.resolved") {
-          await transport.write(encodeControlFrame("core.init.ack", {}, 0, 0));
+        if (env.t === MSG_CORE_INIT_RESOLVED) {
+          await transport.write(encodeControlFrame(MSG_CORE_INIT_ACK, {}, 0, 0));
           continue;
         }
-        if (env.t === "core.error") {
-          await transport.write(encodeControlFrame("core.init.ack", { failure: true }, 0, 0));
-          throw new Error(`agentd init failed: ${String(payload.message ?? JSON.stringify(payload))}`);
+        if (env.t === MSG_CORE_ERROR) {
+          await transport.write(encodeControlFrame(MSG_CORE_INIT_ACK, { failure: true }, 0, 0));
+          throw new BootStartError(`agentd init failed: ${String(payload.message ?? JSON.stringify(payload))}`);
         }
-        if (env.t === "core.ready") {
+        if (env.t === MSG_CORE_READY) {
           readyFrameBytes = encodeFrame(queued.frame);
           readyPayload = payload as ReadyPayload;
           break;
         }
-        throw new Error(`unexpected pre-ready message from agentd: ${env.t}`);
+        throw new BootStartError(`unexpected pre-ready message from agentd: ${env.t}`);
       }
 
       const prologue = new Uint8Array(8);
@@ -1767,7 +1775,7 @@ export class Sandbox implements AsyncDisposable {
 
   async getJob(id: string): Promise<Job> {
     const found = this.jobs.get(id);
-    if (!found) throw new Error(`job "${id}" not found`);
+    if (!found) throw new JobError("job_not_found", `job "${id}" not found`, id);
     return found;
   }
 
@@ -1964,6 +1972,7 @@ export class Sandbox implements AsyncDisposable {
     const result = await this.machine.controlHandle().suspendTo(store, id);
     this._status = "suspended";
     this.clearTimers();
+    this.netCloser?.close?.();
     const rec = sandboxRegistry.get(this.name);
     if (rec && rec.sandbox === this) rec.status = "suspended";
     await this.client.close().catch(() => {});
@@ -2012,14 +2021,18 @@ export class Sandbox implements AsyncDisposable {
     const rec = sandboxRegistry.get(this.name);
     if (rec && rec.sandbox === this) rec.status = "stopped";
     for (const stream of this.logStreams) stream.close();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const stream = await this.client.openStream(typedMessage("core.shutdown", {}));
+      const stream = await this.client.openStream(typedMessage(MSG_CORE_SHUTDOWN, {}));
       stream.close();
       await Promise.race([
         this.machine.exited,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+        }),
       ]);
     } finally {
+      if (timer !== undefined) clearTimeout(timer);
       await this.machine.stop();
       this.netCloser?.close?.();
       await this.client.close().catch(() => {});

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use microsandbox_image::checkpoint::{CheckpointClosure, ObjectId, ResourceDescriptor};
+use microsandbox_protocol::AGENT_BACKEND_WASM;
 use microsandbox_protocol::bootstrap::BootstrapDirMount;
 use microsandbox_runtime::{
     checkpoint::ExternalMountAuthorization, launch::ExternalMountRestoreBinding,
@@ -68,7 +69,7 @@ pub(crate) fn external_bind_guest_paths(
 
 /// Preserve only source guest paths before the fork builder substitutes child bindings.
 pub(crate) fn wasm_source_mounts(config: &SandboxConfig) -> Vec<String> {
-    if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM {
+    if config.effective_vm_backend() != AGENT_BACKEND_WASM {
         return Vec::new();
     }
     config
@@ -299,7 +300,7 @@ pub(crate) async fn resolve_external_mounts(
             .get("unavailable")
             .is_some_and(|value| value == "true")
         {
-            if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM
+            if config.effective_vm_backend() != AGENT_BACKEND_WASM
                 || owned
                 || explicitly_mapped
                 || !config.restore_resources.allow_missing

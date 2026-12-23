@@ -137,6 +137,7 @@ class MicrosandboxFlutter {
   /// Shut down the underlying native WebView engine and release active sandboxes.
   static Future<void> shutdown() async {
     _sharedEngine = null;
+    Microsandbox.setDefaultEngine(null);
     await _rpcMethodChannel.invokeMethod<void>('shutdown');
   }
 }

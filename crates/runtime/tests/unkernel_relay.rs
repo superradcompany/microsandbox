@@ -1,4 +1,4 @@
-//! End-to-end Phase 2 integration test:
+//! End-to-end integration test:
 //!
 //! Runs the real Rust `AgentRelay` + `AgentConsoleStreamBridge` +
 //! `UnkernelBackend::translate()` against the live `unkernel` Node worker
@@ -18,6 +18,7 @@
 
 #![cfg(all(unix, feature = "runner"))]
 
+use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,11 @@ use std::time::Duration;
 
 use microsandbox_agent_client::OptimizedAgentClient as AgentClient;
 #[cfg(feature = "net")]
-use microsandbox_network::config::MultiTenantConfig;
+use microsandbox_network::config::{MultiTenantConfig, NetworkConfig, ResolvedNetworkConfig};
+#[cfg(feature = "net")]
+use microsandbox_network::network::SmoltcpNetwork;
+#[cfg(feature = "net")]
+use microsandbox_network::policy::NetworkPolicy;
 use microsandbox_protocol::bootstrap::{
     BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapDirMount, BootstrapFileMount,
     BootstrapMountFlags, GuestBootstrap,
@@ -36,19 +41,33 @@ use microsandbox_protocol::codec;
 use microsandbox_protocol::core::Ping;
 use microsandbox_protocol::exec::{ExecExited, ExecRequest, ExecStderr, ExecStdout};
 use microsandbox_protocol::message::{Message, MessageType};
-use microsandbox_runtime::backend::{UnkernelBackend, UnkernelHostEndpoints, VmBackendKind};
+use microsandbox_runtime::RuntimeError;
+use microsandbox_runtime::backend::{
+    ENV_UNKERNEL_RUNNER, UnkernelBackend, UnkernelHostEndpoints, VmBackendKind,
+};
+#[cfg(feature = "net")]
+use microsandbox_runtime::backend::{NetFrameStreamBridge, UnkernelNetSpec};
 use microsandbox_runtime::console::{AgentConsoleStreamBridge, ConsoleSharedState};
 use microsandbox_runtime::ipc::SandboxLifecycleGuard;
 use microsandbox_runtime::launch::FileMountConfig;
 use microsandbox_runtime::relay::AgentRelay;
 use microsandbox_runtime::vm::{AgentTransportProfile, Config, VmConfig};
+#[cfg(feature = "net")]
+use microsandbox_types::DeploymentProfile;
 use microsandbox_types::{CpuPlacement, GuestClockPolicy, TransparentHugePagePolicy};
+#[cfg(feature = "net")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "net")]
+use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 #[cfg(feature = "net")]
 use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task;
+use tokio::time;
 
 //--------------------------------------------------------------------------------------------------
-// Functions: Helpers
+// Functions
 //--------------------------------------------------------------------------------------------------
 
 fn repo_root() -> PathBuf {
@@ -61,7 +80,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn fetch_alpine_erofs(smoke_dir: &Path) -> PathBuf {
-    if let Ok(explicit) = std::env::var("MSB_WASM_ALPINE_EROFS")
+    if let Ok(explicit) = env::var("MSB_WASM_ALPINE_EROFS")
         && !explicit.trim().is_empty()
     {
         return PathBuf::from(explicit);
@@ -122,7 +141,7 @@ async fn run_exec(client: &AgentClient, cmd: &str, args: &[&str]) -> (String, St
                 break;
             }
             MessageType::ExecFailed => {
-                panic!("exec failed: {:?}", msg);
+                panic!("exec failed: {msg:?}");
             }
             _ => {}
         }
@@ -140,7 +159,7 @@ async fn run_exec(client: &AgentClient, cmd: &str, args: &[&str]) -> (String, St
 async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = std::env::var_os("MSB_WASM_RUNNER")
+    let runner_script = env::var_os(ENV_UNKERNEL_RUNNER)
         .map(PathBuf::from)
         .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     assert!(
@@ -260,9 +279,9 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
             exec_path: None,
             exec_args: vec![],
             #[cfg(feature = "net")]
-            network: microsandbox_network::ResolvedNetworkConfig::default(),
+            network: ResolvedNetworkConfig::default(),
             #[cfg(feature = "net")]
-            deployment_profile: microsandbox_types::DeploymentProfile::default(),
+            deployment_profile: DeploymentProfile::default(),
             #[cfg(feature = "net")]
             multi_tenant: MultiTenantConfig::default(),
             #[cfg(feature = "net")]
@@ -317,15 +336,15 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
         .expect("spawn unkernel worker");
 
     // Drive AgentRelay wait_ready + run loop in background.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let (drain_tx, _drain_rx) = tokio::sync::mpsc::channel(1);
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (drain_tx, _drain_rx) = mpsc::channel(1);
+    let (ready_tx, ready_rx) = oneshot::channel();
 
     let relay_task = tokio::spawn(async move {
-        let ready = tokio::task::spawn_blocking(move || {
+        let ready = task::spawn_blocking(move || {
             let mut relay = relay;
             relay.wait_ready()?;
-            Ok::<_, microsandbox_runtime::RuntimeError>(relay)
+            Ok::<_, RuntimeError>(relay)
         })
         .await
         .unwrap();
@@ -341,7 +360,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
         }
     });
 
-    tokio::time::timeout(Duration::from_secs(30), ready_rx)
+    time::timeout(Duration::from_secs(30), ready_rx)
         .await
         .expect("timed out waiting for AgentRelay ready")
         .unwrap()
@@ -393,7 +412,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
             heartbeat_found = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
         heartbeat_found,
@@ -404,7 +423,7 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
     let _ = client
         .stream(MessageType::Shutdown, &serde_json::json!({}))
         .await;
-    let status = tokio::task::spawn_blocking(move || worker.wait())
+    let status = task::spawn_blocking(move || worker.wait())
         .await
         .unwrap()
         .unwrap();
@@ -419,17 +438,9 @@ async fn unkernel_boots_through_agent_relay_with_9p_host_mounts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node >= 24 and scripts/smoke/unkernel dependencies"]
 async fn unkernel_routes_guest_network_through_smoltcp_network() {
-    use microsandbox_network::config::{MultiTenantConfig, NetworkConfig, ResolvedNetworkConfig};
-    use microsandbox_network::network::SmoltcpNetwork;
-    use microsandbox_network::policy::NetworkPolicy;
-    use microsandbox_runtime::backend::{NetFrameStreamBridge, UnkernelNetSpec};
-    use microsandbox_types::DeploymentProfile;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = std::env::var_os("MSB_WASM_RUNNER")
+    let runner_script = env::var_os(ENV_UNKERNEL_RUNNER)
         .map(PathBuf::from)
         .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
@@ -637,15 +648,15 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         .spawn()
         .expect("spawn unkernel worker");
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let (drain_tx, _drain_rx) = tokio::sync::mpsc::channel(1);
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (drain_tx, _drain_rx) = mpsc::channel(1);
+    let (ready_tx, ready_rx) = oneshot::channel();
 
     let relay_task = tokio::spawn(async move {
-        let ready = tokio::task::spawn_blocking(move || {
+        let ready = task::spawn_blocking(move || {
             let mut relay = relay;
             relay.wait_ready()?;
-            Ok::<_, microsandbox_runtime::RuntimeError>(relay)
+            Ok::<_, RuntimeError>(relay)
         })
         .await
         .unwrap();
@@ -661,7 +672,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
         }
     });
 
-    tokio::time::timeout(Duration::from_secs(30), ready_rx)
+    time::timeout(Duration::from_secs(30), ready_rx)
         .await
         .expect("timed out waiting for AgentRelay ready")
         .unwrap()
@@ -684,7 +695,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
     let _ = client
         .stream(MessageType::Shutdown, &serde_json::json!({}))
         .await;
-    let status = tokio::task::spawn_blocking(move || worker.wait())
+    let status = task::spawn_blocking(move || worker.wait())
         .await
         .unwrap()
         .unwrap();
@@ -723,7 +734,7 @@ async fn unkernel_routes_guest_network_through_smoltcp_network() {
 async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = std::env::var_os("MSB_WASM_RUNNER")
+    let runner_script = env::var_os(ENV_UNKERNEL_RUNNER)
         .map(PathBuf::from)
         .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
@@ -807,9 +818,9 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
             exec_path: None,
             exec_args: vec![],
             #[cfg(feature = "net")]
-            network: microsandbox_network::ResolvedNetworkConfig::default(),
+            network: ResolvedNetworkConfig::default(),
             #[cfg(feature = "net")]
-            deployment_profile: microsandbox_types::DeploymentProfile::default(),
+            deployment_profile: DeploymentProfile::default(),
             #[cfg(feature = "net")]
             multi_tenant: MultiTenantConfig::default(),
             #[cfg(feature = "net")]
@@ -869,15 +880,15 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
         .spawn()
         .expect("spawn unkernel worker");
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let (drain_tx, _drain_rx) = tokio::sync::mpsc::channel(1);
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (drain_tx, _drain_rx) = mpsc::channel(1);
+    let (ready_tx, ready_rx) = oneshot::channel();
 
     let relay_task = tokio::spawn(async move {
-        let ready = tokio::task::spawn_blocking(move || {
+        let ready = task::spawn_blocking(move || {
             let mut relay = relay;
             relay.wait_ready()?;
-            Ok::<_, microsandbox_runtime::RuntimeError>(relay)
+            Ok::<_, RuntimeError>(relay)
         })
         .await
         .unwrap();
@@ -893,7 +904,7 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
         }
     });
 
-    tokio::time::timeout(Duration::from_secs(30), ready_rx)
+    time::timeout(Duration::from_secs(30), ready_rx)
         .await
         .expect("timed out waiting for DualPort AgentRelay ready")
         .unwrap()
@@ -919,7 +930,7 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
     let _ = client
         .stream(MessageType::Shutdown, &serde_json::json!({}))
         .await;
-    let status = tokio::task::spawn_blocking(move || worker.wait())
+    let status = task::spawn_blocking(move || worker.wait())
         .await
         .unwrap()
         .unwrap();
@@ -936,7 +947,7 @@ async fn unkernel_supports_dual_port_bulk_lane_over_vsock() {
 async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() {
     let root = repo_root();
     let smoke_dir = root.join("scripts/smoke/unkernel");
-    let runner_script = std::env::var_os("MSB_WASM_RUNNER")
+    let runner_script = env::var_os(ENV_UNKERNEL_RUNNER)
         .map(PathBuf::from)
         .unwrap_or_else(|| smoke_dir.join("runner.mjs"));
     let alpine_erofs = fetch_alpine_erofs(&smoke_dir);
@@ -1091,14 +1102,14 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
         .spawn()
         .unwrap();
 
-    let (sd1_tx, sd1_rx) = tokio::sync::watch::channel(false);
-    let (dr1_tx, _dr1_rx) = tokio::sync::mpsc::channel(1);
-    let (rdy1_tx, rdy1_rx) = tokio::sync::oneshot::channel();
+    let (sd1_tx, sd1_rx) = watch::channel(false);
+    let (dr1_tx, _dr1_rx) = mpsc::channel(1);
+    let (rdy1_tx, rdy1_rx) = oneshot::channel();
     let relay1_task = tokio::spawn(async move {
-        let ready = tokio::task::spawn_blocking(move || {
+        let ready = task::spawn_blocking(move || {
             let mut relay = relay1;
             relay.wait_ready()?;
-            Ok::<_, microsandbox_runtime::RuntimeError>(relay)
+            Ok::<_, RuntimeError>(relay)
         })
         .await
         .unwrap();
@@ -1199,7 +1210,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
         "expected non-empty snapshot, got {snap_bytes}"
     );
 
-    let _ = tokio::task::spawn_blocking(move || worker1.wait())
+    let _ = task::spawn_blocking(move || worker1.wait())
         .await
         .unwrap()
         .unwrap();
@@ -1249,15 +1260,15 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
         .spawn()
         .unwrap();
 
-    let (sd2_tx, sd2_rx) = tokio::sync::watch::channel(false);
-    let (dr2_tx, _dr2_rx) = tokio::sync::mpsc::channel(1);
-    let (rdy2_tx, rdy2_rx) = tokio::sync::oneshot::channel();
+    let (sd2_tx, sd2_rx) = watch::channel(false);
+    let (dr2_tx, _dr2_rx) = mpsc::channel(1);
+    let (rdy2_tx, rdy2_rx) = oneshot::channel();
     let relay2_task = tokio::spawn(async move {
-        let ready = tokio::task::spawn_blocking(move || {
+        let ready = task::spawn_blocking(move || {
             let mut relay = relay2;
             relay.wait_ready()?;
             relay.thaw_reconnected_workload(snapshot_attempt)?;
-            Ok::<_, microsandbox_runtime::RuntimeError>(relay)
+            Ok::<_, RuntimeError>(relay)
         })
         .await
         .unwrap();
@@ -1271,7 +1282,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
             }
         }
     });
-    let ready2 = tokio::time::timeout(Duration::from_secs(6), rdy2_rx).await;
+    let ready2 = time::timeout(Duration::from_secs(6), rdy2_rx).await;
     if ready2.is_err() {
         let _ = worker2.kill();
         let _ = worker2.wait();
@@ -1305,7 +1316,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
     let _ = client2
         .stream(MessageType::Shutdown, &serde_json::json!({}))
         .await;
-    let status2 = tokio::task::spawn_blocking(move || worker2.wait())
+    let status2 = task::spawn_blocking(move || worker2.wait())
         .await
         .unwrap()
         .unwrap();

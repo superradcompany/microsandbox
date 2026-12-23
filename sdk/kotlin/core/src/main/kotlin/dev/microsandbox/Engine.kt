@@ -2,9 +2,17 @@ package dev.microsandbox
 
 import java.io.Closeable
 import java.io.File
-import java.io.RandomAccessFile
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
+import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemLoopException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.OpenOption
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -79,7 +87,7 @@ interface SandboxEngine : Closeable {
         sandboxId: String,
         command: String,
         inactivityTimeoutSecs: Long? = null,
-    ): ExecOutput = throw UnsupportedOperationException(
+    ): ExecOutput = throw UnsupportedOperationMicrosandboxException(
         "Native SSH sessions require a JVM desktop or Cloud runtime.",
     )
 
@@ -388,8 +396,9 @@ class HostFsBridge(
     private val nextHandleId = AtomicInteger(1)
 
     private data class OpenFileRecord(
-        val raf: RandomAccessFile,
+        val channel: SeekableByteChannel,
         val readonly: Boolean,
+        val append: Boolean,
     )
 
     init {
@@ -492,30 +501,46 @@ class HostFsBridge(
             "fs.open" -> {
                 val shareId = params.string("shareId")
                 val opts = params.obj("opts") ?: JsonObject.EMPTY
+                val read = opts.bool("read") ?: true
                 val write = opts.bool("write") ?: false
                 val create = opts.bool("create") ?: false
                 val truncate = opts.bool("truncate") ?: false
                 val append = opts.bool("append") ?: false
-                if ((write || create || truncate || append) && isReadonly(shareId)) {
+                val writable = write || append
+                if ((writable || create || truncate) && isReadonly(shareId)) {
                     throw HostFsErrnoException(HostFsErrnoException.EROFS, "share is read-only")
                 }
                 val target = resolveContained(shareId, params.stringList("parts"), mustExist = !create)
-                if (create && !target.exists()) {
-                    val parent = target.parentFile
-                    if (parent == null || !parent.exists() || !parent.isDirectory) {
-                        throw HostFsErrnoException(HostFsErrnoException.ENOENT, "parent directory does not exist")
-                    }
-                    target.createNewFile()
-                }
-                if (target.isDirectory) {
+                val targetPath = target.toPath()
+                if (Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)) {
                     throw HostFsErrnoException(HostFsErrnoException.EISDIR, "EISDIR")
                 }
-                val raf = RandomAccessFile(target, if (write) "rw" else "r")
-                if (truncate && write) {
-                    raf.setLength(0L)
+                val openOptions = buildList<OpenOption> {
+                    if (read || !writable) add(StandardOpenOption.READ)
+                    if (writable) add(StandardOpenOption.WRITE)
+                    if (create && writable) add(StandardOpenOption.CREATE)
+                    if (truncate && writable) add(StandardOpenOption.TRUNCATE_EXISTING)
+                    add(LinkOption.NOFOLLOW_LINKS)
+                }.toTypedArray()
+                val channel = try {
+                    Files.newByteChannel(targetPath, *openOptions)
+                } catch (_: NoSuchFileException) {
+                    throw HostFsErrnoException(HostFsErrnoException.ENOENT, "ENOENT")
+                } catch (_: FileSystemLoopException) {
+                    throw HostFsErrnoException(HostFsErrnoException.EACCES, "symlinks are not permitted in host share")
+                } catch (_: AccessDeniedException) {
+                    throw HostFsErrnoException(HostFsErrnoException.EACCES, "EACCES")
+                } catch (err: IOException) {
+                    if (Files.isSymbolicLink(targetPath)) {
+                        throw HostFsErrnoException(HostFsErrnoException.EACCES, "symlinks are not permitted in host share")
+                    }
+                    if (Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+                        throw HostFsErrnoException(HostFsErrnoException.EISDIR, "EISDIR")
+                    }
+                    throw HostFsErrnoException(HostFsErrnoException.EACCES, err.message ?: "open failed")
                 }
                 val handleId = nextHandleId.getAndIncrement()
-                openFiles[handleId] = OpenFileRecord(raf = raf, readonly = !write)
+                openFiles[handleId] = OpenFileRecord(channel = channel, readonly = !writable, append = append)
                 jsonObject { put("handleId", handleId) }
             }
 
@@ -526,13 +551,23 @@ class HostFsBridge(
                     ?: throw HostFsErrnoException(HostFsErrnoException.EBADF, "unknown handle $handleId")
                 val offset = (params.long("offset") ?: 0L).coerceAtLeast(0L)
                 val length = (params.int("length") ?: 0).coerceAtLeast(0)
-                val buf = ByteArray(length)
-                val readCount = synchronized(rec.raf) {
-                    rec.raf.seek(offset)
-                    if (length == 0) 0 else rec.raf.read(buf).coerceAtLeast(0)
+                val buf = ByteBuffer.allocate(length)
+                val readCount = synchronized(rec.channel) {
+                    rec.channel.position(offset)
+                    if (length == 0) {
+                        0
+                    } else {
+                        var total = 0
+                        while (buf.hasRemaining()) {
+                            val n = rec.channel.read(buf)
+                            if (n <= 0) break
+                            total += n
+                        }
+                        total
+                    }
                 }
                 jsonObject {
-                    put("data", Base64Codec.encode(buf, 0, readCount))
+                    put("data", Base64Codec.encode(buf.array(), 0, readCount))
                 }
             }
 
@@ -546,9 +581,12 @@ class HostFsBridge(
                 }
                 val offset = (params.long("offset") ?: 0L).coerceAtLeast(0L)
                 val data = Base64Codec.decode(params.requireString("data"))
-                synchronized(rec.raf) {
-                    rec.raf.seek(offset)
-                    rec.raf.write(data)
+                synchronized(rec.channel) {
+                    rec.channel.position(if (rec.append) rec.channel.size() else offset)
+                    val buf = ByteBuffer.wrap(data)
+                    while (buf.hasRemaining()) {
+                        rec.channel.write(buf)
+                    }
                 }
                 jsonObject { put("bytesWritten", data.size) }
             }
@@ -556,7 +594,7 @@ class HostFsBridge(
             "fs.close" -> {
                 val handleId = params.int("handleId")
                 if (handleId != null) {
-                    openFiles.remove(handleId)?.let { runCatching { it.raf.close() } }
+                    openFiles.remove(handleId)?.let { runCatching { it.channel.close() } }
                 }
                 JsonObject.EMPTY
             }
@@ -618,7 +656,7 @@ class HostFsBridge(
         val entries = openFiles.values.toList()
         openFiles.clear()
         for (rec in entries) {
-            runCatching { rec.raf.close() }
+            runCatching { rec.channel.close() }
         }
     }
 

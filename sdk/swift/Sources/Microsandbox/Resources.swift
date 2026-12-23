@@ -375,6 +375,7 @@ public struct RestoreOverrides: Sendable, Codable, Equatable {
     public var memoryMib: Int?
     public var maxCpus: Int?
     public var maxMemoryMib: Int?
+    public var runtime: SandboxRuntimeName?
     public var disableNetwork: Bool?
     public var networkPolicy: BuiltNetworkPolicy?
     public var proxy: OutboundProxy?
@@ -396,6 +397,7 @@ public struct RestoreOverrides: Sendable, Codable, Equatable {
         memoryMib: Int? = nil,
         maxCpus: Int? = nil,
         maxMemoryMib: Int? = nil,
+        runtime: SandboxRuntimeName? = nil,
         disableNetwork: Bool? = nil,
         networkPolicy: BuiltNetworkPolicy? = nil,
         proxy: OutboundProxy? = nil,
@@ -416,6 +418,7 @@ public struct RestoreOverrides: Sendable, Codable, Equatable {
         self.memoryMib = memoryMib
         self.maxCpus = maxCpus
         self.maxMemoryMib = maxMemoryMib
+        self.runtime = runtime
         self.disableNetwork = disableNetwork
         self.networkPolicy = networkPolicy
         self.proxy = proxy
@@ -463,6 +466,7 @@ public final class RestoreBuilder: @unchecked Sendable {
     @discardableResult public func memory(_ size: Mebibytes) -> Self { mutate { $0.memoryMib = size.mib } }
     @discardableResult public func maxCpus(_ count: Int) -> Self { mutate { $0.maxCpus = count } }
     @discardableResult public func maxMemory(_ size: Mebibytes) -> Self { mutate { $0.maxMemoryMib = size.mib } }
+    @discardableResult public func runtime(_ runtime: SandboxRuntimeName) -> Self { mutate { $0.runtime = runtime } }
     @discardableResult public func disableNetwork() -> Self { mutate { $0.disableNetwork = true } }
     @discardableResult public func networkPolicy(_ policy: NetworkPolicy) -> Self { mutate { $0.networkPolicy = policy.spec } }
     @discardableResult public func networkPolicy(_ builder: NetworkPolicyBuilder) -> Self { mutate { $0.networkPolicy = builder.build() } }

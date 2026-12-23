@@ -304,7 +304,7 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
           call("msb.sandbox.create", {
             config: { name: "reject-vm", image: "alpine", runtime: "vm" },
           }),
-        (err) => err?.code === "unsupportedOperation",
+        (err) => err?.code === "unsupported",
       );
 
       // Default networking enabled (no disableNetwork / no useNativeNet: false) must not hang!

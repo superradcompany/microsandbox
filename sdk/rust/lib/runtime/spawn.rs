@@ -54,6 +54,8 @@ use microsandbox_image::{Digest, GlobalCache};
 use microsandbox_metrics::{MetricsRegistry, ReserveSlot, SlotReservation};
 #[cfg(feature = "net")]
 use microsandbox_network::{ResolvedNetworkConfig, config::MultiTenantConfig};
+#[cfg(windows)]
+use microsandbox_protocol::AGENT_BACKEND_WASM;
 use microsandbox_protocol::{
     bootstrap::{
         BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapDirMount, BootstrapDiskMount,
@@ -435,7 +437,7 @@ impl LocalContext {
             ));
         }
         #[cfg(windows)]
-        if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM {
+        if config.effective_vm_backend() != AGENT_BACKEND_WASM {
             crate::setup::verify_windows_host_prerequisites()?;
         }
         tracing::debug!(

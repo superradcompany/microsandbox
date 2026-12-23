@@ -33,6 +33,18 @@ use hickory_proto::rr::Name;
 use serde::{Deserialize, Serialize};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// Maximum canonical DNS hostname length in bytes (RFC 1035).
+#[cfg(not(feature = "engine"))]
+const MAX_DNS_NAME_LEN: usize = 253;
+
+/// Maximum single DNS label length in bytes (RFC 1035).
+#[cfg(not(feature = "engine"))]
+const MAX_DNS_LABEL_LEN: usize = 63;
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -176,16 +188,18 @@ impl fmt::Display for DomainName {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Validate DNS label grammar for portable builds compiled without `hickory_proto`.
 #[cfg(not(feature = "engine"))]
 fn validate_dns_name_portable(name: &str) -> Result<(), DomainNameError> {
-    if name.len() > 253 {
+    if name.len() > MAX_DNS_NAME_LEN {
         return Err(DomainNameError::Invalid(format!(
-            "domain name exceeds 253 bytes ({} bytes)",
+            "domain name exceeds {MAX_DNS_NAME_LEN} bytes ({} bytes)",
             name.len()
         )));
     }
+
     for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 {
+        if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN {
             return Err(DomainNameError::Invalid(format!(
                 "invalid DNS label length in `{name}`"
             )));
@@ -204,6 +218,7 @@ fn validate_dns_name_portable(name: &str) -> Result<(), DomainNameError> {
             )));
         }
     }
+
     Ok(())
 }
 

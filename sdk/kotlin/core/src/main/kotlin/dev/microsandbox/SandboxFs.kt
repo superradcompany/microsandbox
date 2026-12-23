@@ -112,34 +112,39 @@ class SandboxFsOps internal constructor(
 
     /** Copy a local host [File] into the guest at [guestPath]. */
     suspend fun copyFromHost(hostFile: File, guestPath: String) {
+        val resolved = resolveHostFile(hostFile)
         val bytes = withContext(Dispatchers.IO) {
-            if (!hostFile.exists()) {
-                throw SandboxIoException("host file does not exist: ${hostFile.path}")
+            if (!resolved.exists()) {
+                throw SandboxIoException("host file does not exist: ${resolved.path}")
             }
-            if (!hostFile.isFile) {
-                throw SandboxIoException("host path is not a regular file: ${hostFile.path}")
+            if (!resolved.isFile) {
+                throw SandboxIoException("host path is not a regular file: ${resolved.path}")
             }
-            hostFile.readBytes()
+            resolved.readBytes()
         }
         write(guestPath, bytes)
     }
 
     /** Copy a local host file at [hostPath] into the guest at [guestPath]. */
     suspend fun copyFromHost(hostPath: String, guestPath: String) {
-        copyFromHost(File(hostPath), guestPath)
+        copyFromHost(resolveHostFile(File(hostPath)), guestPath)
     }
 
     /** Copy a guest file at [guestPath] to a local host [File] (creating parent directories). */
     suspend fun copyToHost(guestPath: String, hostFile: File) {
+        val resolved = resolveHostFile(hostFile)
         val bytes = read(guestPath)
         withContext(Dispatchers.IO) {
-            hostFile.parentFile?.mkdirs()
-            hostFile.writeBytes(bytes)
+            resolved.parentFile?.mkdirs()
+            resolved.writeBytes(bytes)
         }
     }
 
     /** Copy a guest file at [guestPath] to a local host path [hostPath]. */
     suspend fun copyToHost(guestPath: String, hostPath: String) {
-        copyToHost(guestPath, File(hostPath))
+        copyToHost(guestPath, resolveHostFile(File(hostPath)))
     }
+
+    private fun resolveHostFile(file: File): File =
+        if (file.isAbsolute) file else file.absoluteFile
 }

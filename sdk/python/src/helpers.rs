@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, MountBuilder, NetworkPolicy, Patch, PullPolicy,
-    SandboxBuilder, SecretSource, SecurityProfile, TransparentHugePagePolicy, VolumeMount,
+    RestoreBuilder, SandboxBuilder, SecretSource, SecurityProfile, TransparentHugePagePolicy,
+    VolumeMount,
 };
-use microsandbox::{LogLevel, MicrosandboxError, RegistryAuth, SnapshotReference};
+use microsandbox::{Context, LogLevel, MicrosandboxError, RegistryAuth, SnapshotReference};
 use microsandbox_network::dns::Nameserver;
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDelta, PyDict, PyInt, PyList, PyModule};
 
@@ -177,12 +180,12 @@ impl ProxyDestination for SandboxBuilder {
     }
 }
 
-impl ProxyDestination for microsandbox::sandbox::RestoreBuilder {
+impl ProxyDestination for RestoreBuilder {
     fn proxy<P: OutboundProxyConfig>(
         self,
         configure: impl FnOnce(OutboundProxyBuilder) -> P,
     ) -> Self {
-        microsandbox::sandbox::RestoreBuilder::proxy(self, configure)
+        RestoreBuilder::proxy(self, configure)
     }
 }
 
@@ -217,7 +220,7 @@ pub(crate) fn extract_str_enum(value: &Bound<'_, PyAny>, enum_name: &str) -> PyR
         PyModule::import(value.py(), crate::provider::public_module("types").as_str())?
             .getattr(enum_name)?;
     if !value.is_instance(&enum_class)? {
-        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        return Err(PyTypeError::new_err(format!(
             "expected {enum_name}, got {}",
             value.get_type().name()?
         )));
@@ -241,7 +244,7 @@ pub(crate) fn restore_builder_from_args(
     snapshot: &Bound<'_, PyAny>,
     name: String,
     kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<microsandbox::sandbox::RestoreBuilder> {
+) -> PyResult<RestoreBuilder> {
     restore_builder_with_context(
         microsandbox::context::configured_context(),
         snapshot,
@@ -252,11 +255,11 @@ pub(crate) fn restore_builder_from_args(
 
 /// Bind restore before parsing options so deferred progress work cannot change destination.
 pub(crate) fn restore_builder_with_context(
-    context: std::sync::Arc<dyn microsandbox::Context>,
+    context: Arc<dyn Context>,
     snapshot: &Bound<'_, PyAny>,
     name: String,
     kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<microsandbox::sandbox::RestoreBuilder> {
+) -> PyResult<RestoreBuilder> {
     let snapshot = if let Ok(value) = snapshot.extract::<PyRef<'_, PySnapshot>>() {
         value.rust_reference()
     } else if let Ok(value) = snapshot.extract::<String>() {
@@ -266,9 +269,7 @@ pub(crate) fn restore_builder_with_context(
             .call_method0("__fspath__")
             .and_then(|path| path.extract::<String>())
             .map_err(|_| {
-                pyo3::exceptions::PyTypeError::new_err(
-                    "snapshot must be Snapshot, str, or os.PathLike[str]",
-                )
+                PyTypeError::new_err("snapshot must be Snapshot, str, or os.PathLike[str]")
             })?;
         SnapshotReference::path(path)
     };
@@ -282,7 +283,7 @@ fn parse_pull_policy(value: &Bound<'_, PyAny>) -> PyResult<PullPolicy> {
         "if-missing" => PullPolicy::IfMissing,
         "never" => PullPolicy::Never,
         _ => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "invalid pull_policy: {pp}. Expected: always, if-missing, never"
             )));
         }
@@ -308,7 +309,7 @@ fn apply_outbound_proxy<B: ProxyDestination>(
         }),
         "socks4" => {
             if credentials.is_some() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(PyValueError::new_err(
                     "credentials are only supported for SOCKS5 and HTTP CONNECT proxies",
                 ));
             }
@@ -329,7 +330,7 @@ fn apply_outbound_proxy<B: ProxyDestination>(
             }
         }),
         _ => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "unsupported outbound proxy protocol {protocol:?}"
             )));
         }
@@ -339,11 +340,11 @@ fn apply_outbound_proxy<B: ProxyDestination>(
 
 /// Apply destination options without allowing them to replace a receiver-selected source.
 pub(crate) fn restore_builder_from_reference(
-    context: std::sync::Arc<dyn microsandbox::Context>,
+    context: Arc<dyn Context>,
     snapshot: SnapshotReference,
     name: String,
     kwargs: Option<&Bound<'_, PyDict>>,
-) -> PyResult<microsandbox::sandbox::RestoreBuilder> {
+) -> PyResult<RestoreBuilder> {
     let mut builder = context.sandboxes().restore_ref(snapshot).name(name);
     let Some(kwargs) = kwargs else {
         return Ok(builder);
@@ -394,7 +395,7 @@ pub(crate) fn restore_builder_from_reference(
         ]
         .contains(&key.as_str())
         {
-            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            return Err(PyTypeError::new_err(format!(
                 "unexpected restore option: {key}"
             )));
         }
@@ -465,7 +466,7 @@ pub(crate) fn restore_builder_from_reference(
         ),
     ] {
         if network_options.contains(key)? && kwargs.get_item(flat)?.is_some_and(|v| !v.is_none()) {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "{flat} and {scoped} are mutually exclusive"
             )));
         }
@@ -489,7 +490,7 @@ pub(crate) fn restore_builder_from_reference(
     let legacy = extract_opt::<usize>(kwargs, "max_connections")?;
     let tcp = extract_opt::<usize>(kwargs, "max_tcp_connections")?;
     if legacy.is_some() && tcp.is_some() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
+        return Err(PyValueError::new_err(
             "max_connections and max_tcp_connections are mutually exclusive",
         ));
     }
@@ -545,9 +546,7 @@ pub(crate) fn restore_builder_from_reference(
             "default" => SecurityProfile::Default,
             "restricted" => SecurityProfile::Restricted,
             _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "invalid security profile",
-                ));
+                return Err(PyValueError::new_err("invalid security profile"));
             }
         });
     }
@@ -562,9 +561,7 @@ pub(crate) fn restore_builder_from_reference(
             "sync" => microsandbox::sandbox::GuestClockPolicy::Sync,
             "off" => microsandbox::sandbox::GuestClockPolicy::Off,
             _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "guest_clock must be sync or off",
-                ));
+                return Err(PyValueError::new_err("guest_clock must be sync or off"));
             }
         });
     }
@@ -608,7 +605,7 @@ pub(crate) fn restore_builder_from_reference(
             "info" => LogLevel::Info,
             "warn" => LogLevel::Warn,
             "error" => LogLevel::Error,
-            _ => return Err(pyo3::exceptions::PyValueError::new_err("invalid log_level")),
+            _ => return Err(PyValueError::new_err("invalid log_level")),
         });
     }
     if let Some(policy) = extract_opt::<String>(kwargs, "external_mount_policy")? {
@@ -616,7 +613,7 @@ pub(crate) fn restore_builder_from_reference(
             "strict" => microsandbox::sandbox::ExternalMountRestorePolicy::Strict,
             "relaxed" => microsandbox::sandbox::ExternalMountRestorePolicy::Relaxed,
             _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(PyValueError::new_err(
                     "external_mount_policy must be strict or relaxed",
                 ));
             }
@@ -656,7 +653,7 @@ pub(crate) fn duration_input(
     whole_seconds: bool,
 ) -> PyResult<Duration> {
     let invalid = || {
-        pyo3::exceptions::PyValueError::new_err(format!(
+        PyValueError::new_err(format!(
             "{name} must be finite, non-negative, and fit in {}",
             if whole_seconds {
                 "seconds"
@@ -665,9 +662,7 @@ pub(crate) fn duration_input(
             }
         ))
     };
-    let fractional = || {
-        pyo3::exceptions::PyValueError::new_err(format!("{name} must be a whole number of seconds"))
-    };
+    let fractional = || PyValueError::new_err(format!("{name} must be a whole number of seconds"));
     let duration = if value.is_instance_of::<PyDelta>() {
         value.extract::<Duration>().map_err(|_| invalid())?
     } else if value.is_instance_of::<PyInt>() {
@@ -720,12 +715,12 @@ pub fn sandbox_builder_from_args(
 }
 
 pub(crate) fn sandbox_builder_with_context(
-    context: std::sync::Arc<dyn microsandbox::Context>,
+    context: Arc<dyn Context>,
     name: String,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<SandboxBuilder> {
     let Some(kwargs) = kwargs else {
-        return Err(pyo3::exceptions::PyValueError::new_err(
+        return Err(PyValueError::new_err(
             "image= is required; use Sandbox.restore() for snapshots",
         ));
     };
@@ -736,7 +731,7 @@ pub(crate) fn sandbox_builder_with_context(
         .get_item("image")?
         .is_some_and(|value| !value.is_none());
     if !image_present {
-        return Err(pyo3::exceptions::PyValueError::new_err(
+        return Err(PyValueError::new_err(
             "image= is required; use Sandbox.restore() for snapshots",
         ));
     }
@@ -758,7 +753,7 @@ pub(crate) fn sandbox_builder_with_context(
         } else if let Ok(fspath) = image_obj.call_method0("__fspath__") {
             fspath.extract()?
         } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
+            return Err(PyTypeError::new_err(
                 "image must be str, os.PathLike, or ImageSource",
             ));
         };
@@ -784,7 +779,7 @@ pub(crate) fn sandbox_builder_with_context(
                 .ok()
                 .and_then(|attr| attr.extract::<String>().ok());
             if image_type.as_deref() != Some("oci") {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(PyValueError::new_err(
                     "root_disk is only valid for Image.oci(...)",
                 ));
             }
@@ -792,7 +787,7 @@ pub(crate) fn sandbox_builder_with_context(
 
         match (fstype, root_disk) {
             (Some(_), Some(_)) => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(PyValueError::new_err(
                     "fstype and root_disk cannot be set on the same ImageSource",
                 ));
             }
@@ -823,7 +818,7 @@ pub(crate) fn sandbox_builder_with_context(
     if let Some(cpu_placement) = extract_opt::<String>(kwargs, "cpu_placement")? {
         let policy = cpu_placement
             .parse::<CpuPlacement>()
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            .map_err(PyValueError::new_err)?;
         builder = builder.cpu_placement(policy);
     }
     if let Some(placement_profile) = extract_opt::<String>(kwargs, "placement_profile")? {
@@ -838,7 +833,7 @@ pub(crate) fn sandbox_builder_with_context(
     if let Some(thp) = extract_opt::<String>(kwargs, "thp")? {
         let policy = thp
             .parse::<TransparentHugePagePolicy>()
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            .map_err(PyValueError::new_err)?;
         builder = builder.thp(policy);
     }
 
@@ -854,7 +849,7 @@ pub(crate) fn sandbox_builder_with_context(
             "default" => SecurityProfile::Default,
             "restricted" => SecurityProfile::Restricted,
             _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                return Err(PyValueError::new_err(format!(
                     "invalid security profile: {security}. Expected: default, restricted"
                 )));
             }
@@ -870,7 +865,7 @@ pub(crate) fn sandbox_builder_with_context(
             "single-tenant" => DeploymentProfile::SingleTenant,
             "multi-tenant" => DeploymentProfile::MultiTenant,
             _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                return Err(PyValueError::new_err(format!(
                     "invalid deployment profile: {deployment_profile}. Expected: single-tenant, multi-tenant"
                 )));
             }
@@ -964,9 +959,7 @@ pub(crate) fn sandbox_builder_with_context(
             "warn" => LogLevel::Warn,
             "error" => LogLevel::Error,
             _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "invalid log_level: {ll}"
-                )));
+                return Err(PyValueError::new_err(format!("invalid log_level: {ll}")));
             }
         };
         builder = builder.log_level(level);
@@ -978,9 +971,9 @@ pub(crate) fn sandbox_builder_with_context(
     {
         let auth = parse_registry_auth(kwargs)?;
         let insecure = match kwargs.get_item("registry_insecure")? {
-            Some(val) if !val.is_none() => val.extract::<bool>().map_err(|_| {
-                pyo3::exceptions::PyTypeError::new_err("registry_insecure must be a bool")
-            })?,
+            Some(val) if !val.is_none() => val
+                .extract::<bool>()
+                .map_err(|_| PyTypeError::new_err("registry_insecure must be a bool"))?,
             _ => false,
         };
         let ca_certs = parse_registry_ca_certs(kwargs)?;
@@ -1014,9 +1007,7 @@ pub(crate) fn sandbox_builder_with_context(
     // Patches.
     if let Some(patches) = kwargs.get_item("patches")?.filter(|v| !v.is_none()) {
         let patches_iter = patches.try_iter().map_err(|_| {
-            pyo3::exceptions::PyTypeError::new_err(
-                "patches must be a sequence of PatchConfig values",
-            )
+            PyTypeError::new_err("patches must be a sequence of PatchConfig values")
         })?;
         for patch_obj in patches_iter {
             let patch_obj = patch_obj?;
@@ -1053,9 +1044,7 @@ pub(crate) fn sandbox_builder_with_context(
     // Secrets.
     if let Some(secrets) = kwargs.get_item("secrets")?.filter(|v| !v.is_none()) {
         let secrets_iter = secrets.try_iter().map_err(|_| {
-            pyo3::exceptions::PyTypeError::new_err(
-                "secrets must be a sequence of SecretEntry values",
-            )
+            PyTypeError::new_err("secrets must be a sequence of SecretEntry values")
         })?;
         for secret_obj in secrets_iter {
             let secret_obj = secret_obj?;
@@ -1120,11 +1109,7 @@ fn parse_init_kwarg(obj: &Bound<'_, PyAny>) -> PyResult<ParsedInit> {
         Some(
             returned
                 .cast::<PyDict>()
-                .map_err(|_| {
-                    pyo3::exceptions::PyTypeError::new_err(
-                        "InitConfig._to_dict() must return a dict",
-                    )
-                })?
+                .map_err(|_| PyTypeError::new_err("InitConfig._to_dict() must return a dict"))?
                 .clone(),
         )
     } else {
@@ -1133,13 +1118,13 @@ fn parse_init_kwarg(obj: &Bound<'_, PyAny>) -> PyResult<ParsedInit> {
     if let Some(dict) = dict_owned {
         let cmd: String = dict
             .get_item("cmd")?
-            .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("init dict requires 'cmd'"))?
+            .ok_or_else(|| PyValueError::new_err("init dict requires 'cmd'"))?
             .extract()?;
         let (args, env) = parse_args_env(&dict)?;
         return Ok((cmd, args, env));
     }
 
-    Err(pyo3::exceptions::PyTypeError::new_err(
+    Err(PyTypeError::new_err(
         "init must be str, Mapping with 'cmd', or InitConfig",
     ))
 }
@@ -1218,7 +1203,7 @@ fn extract_root_disk(image_obj: &Bound<'_, PyAny>) -> PyResult<Option<RootDiskSp
     let format = extract_opt::<String>(&dict, "format")?
         .map(|s| {
             s.parse::<microsandbox::sandbox::DiskImageFormat>()
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+                .map_err(|e| PyValueError::new_err(e.to_string()))
         })
         .transpose()?;
     let fstype = extract_opt::<String>(&dict, "fstype")?;
@@ -1227,7 +1212,7 @@ fn extract_root_disk(image_obj: &Bound<'_, PyAny>) -> PyResult<Option<RootDiskSp
             "auto" => Ok(microsandbox::sandbox::FlatClone::Auto),
             "copy" => Ok(microsandbox::sandbox::FlatClone::Copy),
             "reflink" => Ok(microsandbox::sandbox::FlatClone::Reflink),
-            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            other => Err(PyValueError::new_err(format!(
                 "unknown flat clone strategy: {other} (expected auto, copy, reflink)"
             ))),
         })
@@ -1236,37 +1221,35 @@ fn extract_root_disk(image_obj: &Bound<'_, PyAny>) -> PyResult<Option<RootDiskSp
     match kind.as_str() {
         "managed" | "tmpfs" => {
             if path.is_some() || format.is_some() || fstype.is_some() || clone.is_some() {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                return Err(PyValueError::new_err(format!(
                     "path/format/fstype/clone are not valid for a {kind} root disk"
                 )));
             }
         }
         "disk-image" => {
             if path.as_deref().unwrap_or_default().is_empty() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "disk-image root disk requires path",
-                ));
+                return Err(PyValueError::new_err("disk-image root disk requires path"));
             }
             if clone.is_some() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(PyValueError::new_err(
                     "clone is only valid for a flat root disk",
                 ));
             }
             if size_mib.is_some() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(PyValueError::new_err(
                     "size_mib is not valid for a disk-image root disk; resize the image file itself",
                 ));
             }
         }
         "flat" => {
             if path.is_some() || format.is_some() {
-                return Err(pyo3::exceptions::PyValueError::new_err(
+                return Err(PyValueError::new_err(
                     "path/format are not valid for a flat root disk",
                 ));
             }
         }
         other => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "unknown root disk kind: {other} (expected managed, tmpfs, disk-image, flat)"
             )));
         }
@@ -1341,7 +1324,7 @@ fn reject_omitted_mount_settings(
     ] {
         if !mount.contains(field)? && !config.getattr(field)?.is_none() {
             let kind = config.getattr("kind")?.extract::<String>()?;
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "mount {guest:?}: {field} is not valid for {kind} mounts"
             )));
         }
@@ -1363,7 +1346,7 @@ fn reject_named_volume_settings(guest: &str, mount: &Bound<'_, PyDict>) -> PyRes
         || extract_opt::<u32>(mount, "size_mib")?.is_some()
         || extract_opt::<u32>(mount, "quota_mib")?.is_some();
     if configures {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+        return Err(PyValueError::new_err(format!(
             "mount {guest:?}: modify does not create or configure named volumes; create the volume first"
         )));
     }
@@ -1399,9 +1382,7 @@ fn anchor_local_host_paths(mount: &Bound<'_, PyDict>) -> PyResult<()> {
         if let Some(path) = extract_opt::<String>(mount, key)? {
             let path = std::path::absolute(path)?;
             let path = path.to_str().ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "cannot encode {key} host path as UTF-8"
-                ))
+                PyValueError::new_err(format!("cannot encode {key} host path as UTF-8"))
             })?;
             mount.set_item(key, path)?;
         }
@@ -1454,18 +1435,18 @@ fn apply_mount<B: VolumeBuilder>(
             "fstype",
         ] {
             if mount.contains(key)? {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                return Err(PyValueError::new_err(format!(
                     "owned mount cannot specify {key}"
                 )));
             }
         }
         if !matches!(kind.as_str(), "dir" | "disk") {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "invalid owned volume kind: {kind}"
             )));
         }
         if override_uid.is_some() != override_gid.is_some() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
+            return Err(PyValueError::new_err(
                 "override_uid and override_gid must be specified together",
             ));
         }
@@ -1549,12 +1530,12 @@ fn apply_mount<B: VolumeBuilder>(
         let size_mib = extract_opt::<u32>(mount, "size_mib")?;
         let quota_mib = extract_opt::<u32>(mount, "quota_mib")?;
         if !matches!(named_mode.as_str(), "existing" | "create" | "ensure-exists") {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "invalid named volume mode: {named_mode}"
             )));
         }
         if !matches!(named_kind.as_str(), "dir" | "directory" | "disk") {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "invalid named volume kind: {named_kind}"
             )));
         }
@@ -1630,7 +1611,7 @@ fn apply_mount<B: VolumeBuilder>(
             .as_deref()
             .map(|s| {
                 s.parse::<microsandbox::sandbox::DiskImageFormat>()
-                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+                    .map_err(|e| PyValueError::new_err(e.to_string()))
             })
             .transpose()?;
         Ok(builder.volume(&guest_path, |v| {
@@ -1656,7 +1637,7 @@ fn apply_mount<B: VolumeBuilder>(
             m
         }))
     } else {
-        Err(pyo3::exceptions::PyValueError::new_err(
+        Err(PyValueError::new_err(
             "mount must have one of: bind, named, owned, tmpfs, disk",
         ))
     }
@@ -1667,7 +1648,7 @@ fn parse_stat_virt(s: String) -> PyResult<microsandbox::sandbox::StatVirtualizat
         "strict" => Ok(microsandbox::sandbox::StatVirtualization::Strict),
         "relaxed" => Ok(microsandbox::sandbox::StatVirtualization::Relaxed),
         "off" => Ok(microsandbox::sandbox::StatVirtualization::Off),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        other => Err(PyValueError::new_err(format!(
             "invalid stat_virtualization {other:?} (expected strict|relaxed|off)"
         ))),
     }
@@ -1677,7 +1658,7 @@ fn parse_host_perms(s: String) -> PyResult<microsandbox::sandbox::HostPermission
     match s.as_str() {
         "private" => Ok(microsandbox::sandbox::HostPermissions::Private),
         "mirror" => Ok(microsandbox::sandbox::HostPermissions::Mirror),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        other => Err(PyValueError::new_err(format!(
             "invalid host_permissions {other:?} (expected private|mirror)"
         ))),
     }
@@ -1693,7 +1674,7 @@ fn apply_patch(
 ) -> PyResult<microsandbox::sandbox::SandboxBuilder> {
     let kind: String = patch
         .get_item("kind")?
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("patch.kind required"))?
+        .ok_or_else(|| PyValueError::new_err("patch.kind required"))?
         .extract()?;
 
     let mode = extract_opt::<u32>(patch, "mode")?;
@@ -1761,9 +1742,7 @@ fn apply_patch(
             let path: String = extract_required(patch, "path")?;
             Ok(builder.add_patch(Patch::Remove { path }))
         }
-        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown patch kind: {kind}"
-        ))),
+        _ => Err(PyValueError::new_err(format!("unknown patch kind: {kind}"))),
     }
 }
 
@@ -1778,9 +1757,9 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
 
     if let Some(domains) = extract_opt::<Vec<String>>(net, "deny_domains")? {
         for d in domains {
-            let domain = d.parse().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("deny_domains[{d:?}]: {e}"))
-            })?;
+            let domain = d
+                .parse()
+                .map_err(|e| PyValueError::new_err(format!("deny_domains[{d:?}]: {e}")))?;
             bulk_deny_rules.push(microsandbox_network::policy::Rule::deny_egress(
                 microsandbox_network::policy::Destination::Domain(domain),
             ));
@@ -1788,9 +1767,9 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
     }
     if let Some(suffixes) = extract_opt::<Vec<String>>(net, "deny_domain_suffixes")? {
         for s in suffixes {
-            let suffix = s.parse().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("deny_domain_suffixes[{s:?}]: {e}"))
-            })?;
+            let suffix = s
+                .parse()
+                .map_err(|e| PyValueError::new_err(format!("deny_domain_suffixes[{s:?}]: {e}")))?;
             bulk_deny_rules.push(microsandbox_network::policy::Rule::deny_egress(
                 microsandbox_network::policy::Destination::DomainSuffix(suffix),
             ));
@@ -1799,7 +1778,7 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
     if let Some(legacy) = net.get_item("policy")?
         && !legacy.is_none()
     {
-        return Err(pyo3::exceptions::PyValueError::new_err(
+        return Err(PyValueError::new_err(
             "string network policy presets were removed; use Network.from_profiles(...), Network.none(), or Network.allow_all()",
         ));
     }
@@ -1817,9 +1796,7 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
                 None => Ok(default),
                 Some("allow") => Ok(microsandbox_network::policy::Action::Allow),
                 Some("deny") => Ok(microsandbox_network::policy::Action::Deny),
-                Some(other) => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unknown {field}: {other}"
-                ))),
+                Some(other) => Err(PyValueError::new_err(format!("unknown {field}: {other}"))),
             }
         };
         // Asymmetric defaults match the rest of the stack: egress falls
@@ -1846,7 +1823,7 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
                     "allow" => microsandbox_network::policy::Action::Allow,
                     "deny" => microsandbox_network::policy::Action::Deny,
                     _ => {
-                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        return Err(PyValueError::new_err(format!(
                             "unknown rule action: {action_str}"
                         )));
                     }
@@ -1858,7 +1835,7 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
                     "ingress" => microsandbox_network::policy::Direction::Ingress,
                     "any" => microsandbox_network::policy::Direction::Any,
                     _ => {
-                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        return Err(PyValueError::new_err(format!(
                             "unknown direction: {direction_str}"
                         )));
                     }
@@ -1876,7 +1853,7 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
                         "icmpv4" => microsandbox_network::policy::Protocol::Icmpv4,
                         "icmpv6" => microsandbox_network::policy::Protocol::Icmpv6,
                         _ => {
-                            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                            return Err(PyValueError::new_err(format!(
                                 "unknown protocol: {proto_str}"
                             )));
                         }
@@ -1927,8 +1904,7 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
 
 /// Reject malformed filters instead of turning them into unrestricted ports.
 fn parse_policy_port(value: &str) -> PyResult<microsandbox_network::policy::PortRange> {
-    let invalid =
-        || pyo3::exceptions::PyValueError::new_err(format!("invalid port or port range: {value}"));
+    let invalid = || PyValueError::new_err(format!("invalid port or port range: {value}"));
     let (start, end) = value.split_once('-').unwrap_or((value, value));
     let start = start.trim().parse::<u16>().map_err(|_| invalid())?;
     let end = end.trim().parse::<u16>().map_err(|_| invalid())?;
@@ -1960,7 +1936,7 @@ fn apply_network(
             .iter()
             .map(|s| s.parse::<Nameserver>())
             .collect::<Result<_, _>>()
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
         builder = builder.network(move |n| {
             n.dns(move |mut d| {
@@ -1982,7 +1958,7 @@ fn apply_network(
     let legacy = extract_opt::<usize>(net, "max_connections")?;
     let tcp = extract_opt::<usize>(net, "max_tcp_connections")?;
     if legacy.is_some() && tcp.is_some() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
+        return Err(PyValueError::new_err(
             "max_connections and max_tcp_connections are mutually exclusive",
         ));
     }
@@ -2026,22 +2002,20 @@ fn apply_network(
 
     // Guest IPv4 pool.
     if let Some(raw) = extract_opt::<String>(net, "ipv4_pool")? {
-        let pool: ipnetwork::Ipv4Network = raw.parse().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("invalid ipv4_pool {raw:?}: {e}"))
-        })?;
+        let pool: ipnetwork::Ipv4Network = raw
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("invalid ipv4_pool {raw:?}: {e}")))?;
         builder = builder.network(|n| n.ipv4_pool(pool));
     }
     if let Some(raw) = extract_opt::<String>(net, "ipv6_pool")? {
-        let pool: ipnetwork::Ipv6Network = raw.parse().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("invalid ipv6_pool {raw:?}: {e}"))
-        })?;
+        let pool: ipnetwork::Ipv6Network = raw
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("invalid ipv6_pool {raw:?}: {e}")))?;
         builder = builder.network(|n| n.ipv6_pool(pool));
     }
     for raw in extract_opt::<Vec<String>>(net, "nat64_prefixes")?.unwrap_or_default() {
         let prefix: ipnetwork::Ipv6Network = raw.parse().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "invalid nat64_prefixes entry {raw:?}: {e}"
-            ))
+            PyValueError::new_err(format!("invalid nat64_prefixes entry {raw:?}: {e}"))
         })?;
         builder = builder.network(|n| n.nat64_prefix(prefix));
     }
@@ -2064,7 +2038,7 @@ fn apply_network(
                 "text" => microsandbox::sandbox::HttpDenyResponseFormat::Text,
                 "json" => microsandbox::sandbox::HttpDenyResponseFormat::Json,
                 _ => {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
+                    return Err(PyValueError::new_err(
                         "deny_response_format must be text or json",
                     ));
                 }
@@ -2171,7 +2145,7 @@ fn apply_ports<B: ResourceBuilder>(
     }
 
     let iter = ports.try_iter().map_err(|_| {
-        pyo3::exceptions::PyTypeError::new_err(
+        PyTypeError::new_err(
             "ports must be a mapping of host_port to guest_port or a sequence of PortBinding values",
         )
     })?;
@@ -2182,24 +2156,22 @@ fn apply_ports<B: ResourceBuilder>(
             PortBindingSource::PublicConfig => config_dict(&item, "PortBinding")?,
             PortBindingSource::SerializedNetwork => {
                 item.cast::<PyDict>().cloned().map_err(|_| {
-                    pyo3::exceptions::PyTypeError::new_err(
-                        "Network._to_dict() ports must contain dictionaries",
-                    )
+                    PyTypeError::new_err("Network._to_dict() ports must contain dictionaries")
                 })?
             }
         };
         let host_port: u16 = extract_required(&port, "host_port")?;
         let guest_port: u16 = extract_required(&port, "guest_port")?;
         let bind: String = extract_opt(&port, "bind")?.unwrap_or_else(|| "127.0.0.1".to_string());
-        let bind = bind.parse::<std::net::IpAddr>().map_err(|_| {
-            pyo3::exceptions::PyValueError::new_err(format!("invalid bind address: {bind}"))
-        })?;
+        let bind = bind
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| PyValueError::new_err(format!("invalid bind address: {bind}")))?;
         let protocol: Option<String> = extract_opt(&port, "protocol")?;
         builder = match protocol.as_deref().unwrap_or("tcp") {
             "tcp" => builder.port_bind(bind, host_port, guest_port),
             "udp" => builder.port_udp_bind(bind, host_port, guest_port),
             other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                return Err(PyValueError::new_err(format!(
                     "invalid port protocol: {other}"
                 )));
             }
@@ -2268,7 +2240,7 @@ fn modify_port_protocol(dict: &Bound<'_, PyDict>) -> PyResult<microsandbox::sand
     match extract_required::<String>(dict, "protocol")?.as_str() {
         "tcp" => Ok(microsandbox::sandbox::PortProtocol::Tcp),
         "udp" => Ok(microsandbox::sandbox::PortProtocol::Udp),
-        value => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        value => Err(PyValueError::new_err(format!(
             "invalid port protocol: {value}"
         ))),
     }
@@ -2357,7 +2329,7 @@ fn apply_vsock_routes<B: ResourceBuilder>(
     }
 
     let iter = routes.try_iter().map_err(|_| {
-        pyo3::exceptions::PyTypeError::new_err(
+        PyTypeError::new_err(
             "vsock must be a mapping of host_socket to port or a sequence of VsockRoute values",
         )
     })?;
@@ -2371,7 +2343,7 @@ fn apply_vsock_routes<B: ResourceBuilder>(
             "stream" => builder.vsock(host_socket, port),
             "dgram" => builder.vsock_dgram(host_socket, port),
             other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                return Err(PyValueError::new_err(format!(
                     "invalid vsock socket type: {other}"
                 )));
             }
@@ -2393,7 +2365,7 @@ fn apply_secret(
     let value: String = extract_required(secret, "value")?;
     let allow: Vec<String> = extract_opt(secret, "allow")?.unwrap_or_default();
     if allow.is_empty() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
+        return Err(PyValueError::new_err(
             "SecretEntry requires at least one allowed host or allowed host pattern",
         ));
     }
@@ -2492,7 +2464,7 @@ fn reject_unknown_kwargs(kwargs: &Bound<'_, PyDict>) -> PyResult<()> {
         .collect::<Vec<_>>()
         .join(", ");
     let plural = if unknown.len() == 1 { "" } else { "s" };
-    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+    Err(PyTypeError::new_err(format!(
         "unexpected keyword argument{plural} {listed}"
     )))
 }
@@ -2520,9 +2492,8 @@ fn require_mapping_dict<'py>(
     obj: &Bound<'py, PyAny>,
     argument: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    mapping_to_dict(obj)?.ok_or_else(|| {
-        pyo3::exceptions::PyTypeError::new_err(format!("{argument} must be a Mapping"))
-    })
+    mapping_to_dict(obj)?
+        .ok_or_else(|| PyTypeError::new_err(format!("{argument} must be a Mapping")))
 }
 
 /// Parse the optional nested `credentials` object of an outbound proxy mapping.
@@ -2539,9 +2510,9 @@ fn parse_proxy_credentials(proxy: &Bound<'_, PyDict>) -> PyResult<Option<(String
 
     let credentials = require_mapping_dict(&credentials, "proxy credentials")?;
     let username = extract_required::<String>(&credentials, "username")?;
-    let password = credentials.get_item("password")?.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("proxy credentials requires password")
-    })?;
+    let password = credentials
+        .get_item("password")?
+        .ok_or_else(|| PyValueError::new_err("proxy credentials requires password"))?;
 
     let source = require_mapping_dict(&password, "proxy password source")?;
     let kind = extract_required::<String>(&source, "kind")?;
@@ -2549,7 +2520,7 @@ fn parse_proxy_credentials(proxy: &Bound<'_, PyDict>) -> PyResult<Option<(String
         "env" => SecretSource::env(extract_required::<String>(&source, "var")?),
         "store" => SecretSource::store(extract_required::<String>(&source, "reference")?),
         _ => {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            return Err(PyValueError::new_err(format!(
                 "unsupported proxy password source {kind:?}; expected env or store"
             )));
         }
@@ -2565,15 +2536,16 @@ fn parse_proxy_credentials(proxy: &Bound<'_, PyDict>) -> PyResult<Option<(String
 /// classes from bypassing the Python SDK's validation.
 fn config_dict<'py>(obj: &Bound<'py, PyAny>, type_name: &str) -> PyResult<Bound<'py, PyDict>> {
     if !is_exact_sdk_type(obj, type_name)? {
-        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        return Err(PyTypeError::new_err(format!(
             "expected {type_name}, got {}",
             obj.get_type().name()?
         )));
     }
     let result = obj.call_method0("_to_dict")?;
-    result.cast::<PyDict>().cloned().map_err(|_| {
-        pyo3::exceptions::PyTypeError::new_err(format!("{type_name}._to_dict() must return a dict"))
-    })
+    result
+        .cast::<PyDict>()
+        .cloned()
+        .map_err(|_| PyTypeError::new_err(format!("{type_name}._to_dict() must return a dict")))
 }
 
 /// Parse the `registry_auth` kwarg into a `RegistryAuth`.
@@ -2588,11 +2560,11 @@ fn parse_registry_auth(kwargs: &Bound<'_, PyDict>) -> PyResult<Option<RegistryAu
     let auth_dict = &auth_dict;
     let username: String = auth_dict
         .get_item("username")?
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("registry_auth.username required"))?
+        .ok_or_else(|| PyValueError::new_err("registry_auth.username required"))?
         .extract()?;
     let password: String = auth_dict
         .get_item("password")?
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("registry_auth.password required"))?
+        .ok_or_else(|| PyValueError::new_err("registry_auth.password required"))?
         .extract()?;
     Ok(Some(RegistryAuth::Basic { username, password }))
 }
@@ -2627,7 +2599,7 @@ fn parse_registry_ca_certs(kwargs: &Bound<'_, PyDict>) -> PyResult<Vec<Vec<u8>>>
             })?;
             certs.push(data);
         } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            return Err(PyTypeError::new_err(format!(
                 "registry_ca_certs[{index}] must be PEM bytes or a path to a PEM file"
             )));
         }
@@ -2694,7 +2666,7 @@ fn parse_network_destination(
             parse_domain_suffix_destination(required_destination(kind, raw)?)
         }
         Some("group") => parse_group_destination(required_destination(kind, raw)?),
-        Some(other) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        Some(other) => Err(PyValueError::new_err(format!(
             "unknown destination kind: {other}"
         ))),
         None => parse_shorthand_destination(raw),
@@ -2734,7 +2706,7 @@ fn parse_shorthand_destination(
 
 fn required_destination<'a>(kind: Option<&str>, raw: Option<&'a str>) -> PyResult<&'a str> {
     raw.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!(
+        PyValueError::new_err(format!(
             "destination is required for destination kind `{}`",
             kind.unwrap_or("unknown")
         ))
@@ -2742,45 +2714,43 @@ fn required_destination<'a>(kind: Option<&str>, raw: Option<&'a str>) -> PyResul
 }
 
 fn parse_ip_destination(raw: &str) -> PyResult<microsandbox_network::policy::Destination> {
-    let ip: std::net::IpAddr = raw.parse().map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!("invalid IP address {raw:?}: {e}"))
-    })?;
+    let ip: std::net::IpAddr = raw
+        .parse()
+        .map_err(|e| PyValueError::new_err(format!("invalid IP address {raw:?}: {e}")))?;
     let prefix = if ip.is_ipv4() { 32 } else { 128 };
-    let cidr = ipnetwork::IpNetwork::new(ip, prefix).map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!("invalid IP address {raw:?}: {e}"))
-    })?;
+    let cidr = ipnetwork::IpNetwork::new(ip, prefix)
+        .map_err(|e| PyValueError::new_err(format!("invalid IP address {raw:?}: {e}")))?;
     Ok(microsandbox_network::policy::Destination::Cidr(cidr))
 }
 
 fn parse_cidr_destination(raw: &str) -> PyResult<microsandbox_network::policy::Destination> {
-    let cidr: ipnetwork::IpNetwork = raw.parse().map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!("invalid CIDR {raw:?}: {e}"))
-    })?;
+    let cidr: ipnetwork::IpNetwork = raw
+        .parse()
+        .map_err(|e| PyValueError::new_err(format!("invalid CIDR {raw:?}: {e}")))?;
     Ok(microsandbox_network::policy::Destination::Cidr(cidr))
 }
 
 fn parse_domain_destination(raw: &str) -> PyResult<microsandbox_network::policy::Destination> {
-    let name = raw.parse().map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!("invalid domain {raw:?}: {e}"))
-    })?;
+    let name = raw
+        .parse()
+        .map_err(|e| PyValueError::new_err(format!("invalid domain {raw:?}: {e}")))?;
     Ok(microsandbox_network::policy::Destination::Domain(name))
 }
 
 fn parse_domain_suffix_destination(
     raw: &str,
 ) -> PyResult<microsandbox_network::policy::Destination> {
-    let name = raw.parse().map_err(|e| {
-        pyo3::exceptions::PyValueError::new_err(format!("invalid domain suffix {raw:?}: {e}"))
-    })?;
+    let name = raw
+        .parse()
+        .map_err(|e| PyValueError::new_err(format!("invalid domain suffix {raw:?}: {e}")))?;
     Ok(microsandbox_network::policy::Destination::DomainSuffix(
         name,
     ))
 }
 
 fn parse_group_destination(raw: &str) -> PyResult<microsandbox_network::policy::Destination> {
-    maybe_group_destination(raw).ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!("unknown destination group: {raw}"))
-    })
+    maybe_group_destination(raw)
+        .ok_or_else(|| PyValueError::new_err(format!("unknown destination group: {raw}")))
 }
 
 fn maybe_group_destination(raw: &str) -> Option<microsandbox_network::policy::Destination> {
@@ -2807,7 +2777,7 @@ fn parse_violation_action(
         "block" => Ok(SecretViolationAction::Block),
         "block-and-log" => Ok(SecretViolationAction::BlockAndLog),
         "block-and-terminate" => Ok(SecretViolationAction::BlockAndTerminate),
-        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+        _ => Err(PyValueError::new_err(format!(
             "unknown violation action: {s}"
         ))),
     }
@@ -2841,14 +2811,12 @@ pub(crate) fn memory_mib(value: &Bound<'_, PyAny>) -> PyResult<u32> {
     if value.is_instance(&size)? {
         let bytes = value.getattr("bytes")?;
         if bytes.is_instance_of::<pyo3::types::PyBool>() {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "Size.bytes must be an integer",
-            ));
+            return Err(PyTypeError::new_err("Size.bytes must be an integer"));
         }
         let bytes: u64 = bytes.extract()?;
         const MIB: u64 = 1024 * 1024;
         if !bytes.is_multiple_of(MIB) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
+            return Err(PyValueError::new_err(
                 "memory Size must be a whole number of MiB",
             ));
         }
@@ -2886,7 +2854,7 @@ fn extract_required<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
     key: &str,
 ) -> PyResult<T> {
     dict.get_item(key)?
-        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err(format!("{key} is required")))?
+        .ok_or_else(|| PyValueError::new_err(format!("{key} is required")))?
         .extract()
 }
 
@@ -2927,7 +2895,7 @@ macro_rules! resource_builder {
     };
 }
 resource_builder!(SandboxBuilder);
-resource_builder!(microsandbox::sandbox::RestoreBuilder);
+resource_builder!(RestoreBuilder);
 resource_builder!(microsandbox::sandbox::ForkBuilder);
 resource_builder!(microsandbox::sandbox::ForkManyBuilder);
 

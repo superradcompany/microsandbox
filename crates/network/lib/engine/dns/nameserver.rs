@@ -31,6 +31,11 @@ const DNS_PORT: u16 = 53;
 #[cfg(not(windows))]
 pub(super) const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 
+/// Fallback public DNS resolvers used on mobile targets when `/etc/resolv.conf` is absent.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+const MOBILE_FALLBACK_DNS_SERVERS: [Ipv4Addr; 2] =
+    [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -106,10 +111,10 @@ pub(super) async fn read_host_dns_config() -> std::io::Result<HostDnsConfig> {
     let addresses = match read_resolv_conf(Path::new(RESOLV_CONF_PATH)).await {
         Ok(servers) if !servers.is_empty() => servers,
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        Ok(_) | Err(_) => vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), DNS_PORT),
-        ],
+        Ok(_) | Err(_) => MOBILE_FALLBACK_DNS_SERVERS
+            .into_iter()
+            .map(|ip| SocketAddr::new(IpAddr::V4(ip), DNS_PORT))
+            .collect(),
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         other => other?,
     };

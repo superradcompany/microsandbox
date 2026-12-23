@@ -9,13 +9,20 @@ use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
+use std::str::FromStr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use microsandbox_protocol::{AGENT_P9_FS_TYPE, AgentBackend};
+use microsandbox_protocol::{
+    AGENT_ASLR_CMDLINE_PREFIX, AGENT_P9_FS_TYPE, AGENT_P9_RESUME_CMDLINE,
+    AGENT_ROOTFS_SHARE_CMDLINE_PREFIX, AGENT_RUNTIME_FS_CMDLINE_PREFIX,
+    AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_DEFAULT,
+    AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, AGENT_VSOCK_BULK_PORT_DEFAULT,
+    AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX, AGENT_VSOCK_CONTROL_PORT_DEFAULT, AgentBackend,
+};
 use nix::mount::{self, MsFlags};
 
-use super::{GuestBackend, HostShareFs, RuntimeFsMode, UnkernelConfig};
+use super::{GuestBackend, HostShareFs};
 use crate::error::{AgentdError, AgentdResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -40,12 +47,54 @@ const P9_MOUNT_OPTIONS: &str =
 const P9_SINGLE_FILE_MOUNT_OPTIONS: &str =
     "version=9p2000.L,cache=none,noxattr,access=client,msize=131072";
 
+/// Linux tmpfs filesystem type string.
+const TMPFS_FS_TYPE: &str = "tmpfs";
+
 /// Sysctl path controlling guest address-space layout randomization.
 const ASLR_SYSCTL_PATH: &str = "/proc/sys/kernel/randomize_va_space";
+
+/// Procfs file present when the running guest kernel has IPv6 enabled.
+const PROC_NET_IF_INET6_PATH: &str = "/proc/net/if_inet6";
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Backing filesystem mode for the `/.msb` runtime share on `unkernel`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RuntimeFsMode {
+    /// Mount `/.msb` from the host over 9P2000.L on `AF_VSOCK`.
+    #[default]
+    P9Vsock,
+
+    /// Mount an in-guest `tmpfs` at `/.msb` (for hosts without a 9p server).
+    Tmpfs,
+}
+
+/// Parsed configuration for [`UnkernelBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnkernelConfig {
+    /// Host `AF_VSOCK` port for the primary agent control stream.
+    pub control_port: u32,
+
+    /// Host `AF_VSOCK` port for the optional dedicated bulk stream.
+    pub bulk_port: u32,
+
+    /// Host `AF_VSOCK` port serving 9P2000.L host shares.
+    pub p9_port: u32,
+
+    /// The worker preserves live 9P connections and fids across restore.
+    pub preserve_p9: bool,
+
+    /// Backing mode for the `/.msb` runtime mount.
+    pub runtime_fs: RuntimeFsMode,
+
+    /// Optional explicit override for `/proc/sys/kernel/randomize_va_space`.
+    pub aslr: Option<bool>,
+
+    /// Optional 9P2000.L share tag to mount as `/` (direct host-directory bind rootfs).
+    pub rootfs_share: Option<String>,
+}
 
 /// Guest VMM backend for `unkernel` WebAssembly Linux kernels.
 #[derive(Debug, Clone)]
@@ -53,9 +102,54 @@ pub struct UnkernelBackend {
     config: UnkernelConfig,
 }
 
+enum MountP9Error {
+    Mount(nix::Error),
+    Other(AgentdError),
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl UnkernelConfig {
+    /// Parse `unkernel`-specific options from a kernel command line string.
+    pub fn from_cmdline(cmdline: &str) -> AgentdResult<Self> {
+        let mut config = Self::default();
+
+        for token in cmdline.split_whitespace() {
+            if let Some(raw) = token.strip_prefix(AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX) {
+                config.control_port = parse_port(AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX, raw)?;
+            } else if let Some(raw) = token.strip_prefix(AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX) {
+                config.bulk_port = parse_port(AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, raw)?;
+            } else if let Some(raw) = token.strip_prefix(AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX) {
+                config.p9_port = parse_port(AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, raw)?;
+            } else if token == AGENT_P9_RESUME_CMDLINE {
+                config.preserve_p9 = true;
+            } else if let Some(raw) = token.strip_prefix(AGENT_RUNTIME_FS_CMDLINE_PREFIX) {
+                config.runtime_fs = raw.parse()?;
+            } else if let Some(raw) = token.strip_prefix(AGENT_ROOTFS_SHARE_CMDLINE_PREFIX) {
+                if raw.is_empty() {
+                    return Err(AgentdError::Config(format!(
+                        "{AGENT_ROOTFS_SHARE_CMDLINE_PREFIX} requires a non-empty share tag"
+                    )));
+                }
+                config.rootfs_share = Some(raw.to_owned());
+            } else if let Some(raw) = token.strip_prefix(AGENT_ASLR_CMDLINE_PREFIX) {
+                config.aslr = Some(match raw {
+                    "0" => false,
+                    "1" => true,
+                    _ => {
+                        return Err(AgentdError::Config(format!(
+                            "invalid {AGENT_ASLR_CMDLINE_PREFIX}{raw} (expected '0' or '1')"
+                        )));
+                    }
+                });
+            }
+        }
+
+        Ok(config)
+    }
+}
 
 impl UnkernelBackend {
     /// Create a new `unkernel` backend with the given configuration.
@@ -63,16 +157,22 @@ impl UnkernelBackend {
         Self { config }
     }
 
-    fn mount_p9_share(
+    /// Return the parsed `unkernel` backend configuration.
+    pub const fn config(&self) -> &UnkernelConfig {
+        &self.config
+    }
+
+    fn mount_p9_share_raw(
         &self,
         tag: &str,
         target: &str,
         flags: MsFlags,
         options: &str,
-    ) -> AgentdResult<()> {
-        validate_p9_tag(tag)?;
+    ) -> Result<(), MountP9Error> {
+        validate_p9_tag(tag).map_err(MountP9Error::Other)?;
 
-        let sock = connect_host_vsock(self.config.p9_port, P9_CONNECT_TIMEOUT)?;
+        let sock = connect_host_vsock(self.config.p9_port, P9_CONNECT_TIMEOUT)
+            .map_err(MountP9Error::Other)?;
         let raw_fd = sock.as_raw_fd();
         let source = HostShareFs::format_p9_source(tag);
         let data = format!("trans=fd,rfdno={raw_fd},wfdno={raw_fd},aname={tag},{options}");
@@ -86,25 +186,62 @@ impl UnkernelBackend {
             flags,
             Some(data.as_str()),
         )
-        .map_err(|e| {
-            AgentdError::Init(format!(
-                "failed to mount 9p share '{tag}' at {target} via vsock port {}: {e}",
-                self.config.p9_port
-            ))
-        })?;
-
-        Ok(())
+        .map_err(MountP9Error::Mount)
     }
 
-    /// Return the parsed `unkernel` backend configuration.
-    pub const fn config(&self) -> &UnkernelConfig {
-        &self.config
+    fn mount_p9_share(
+        &self,
+        tag: &str,
+        target: &str,
+        flags: MsFlags,
+        options: &str,
+    ) -> AgentdResult<()> {
+        self.mount_p9_share_raw(tag, target, flags, options)
+            .map_err(|err| self.format_mount_p9_error(tag, target, err))
+    }
+
+    fn format_mount_p9_error(&self, tag: &str, target: &str, err: MountP9Error) -> AgentdError {
+        match err {
+            MountP9Error::Mount(errno) => AgentdError::Init(format!(
+                "failed to mount 9p share '{tag}' at {target} via vsock port {}: {errno}",
+                self.config.p9_port
+            )),
+            MountP9Error::Other(err) => err,
+        }
     }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl FromStr for RuntimeFsMode {
+    type Err = AgentdError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            AGENT_P9_FS_TYPE => Ok(Self::P9Vsock),
+            TMPFS_FS_TYPE => Ok(Self::Tmpfs),
+            _ => Err(AgentdError::Config(format!(
+                "invalid {AGENT_RUNTIME_FS_CMDLINE_PREFIX}{raw} (expected '{AGENT_P9_FS_TYPE}' or '{TMPFS_FS_TYPE}')"
+            ))),
+        }
+    }
+}
+
+impl Default for UnkernelConfig {
+    fn default() -> Self {
+        Self {
+            control_port: AGENT_VSOCK_CONTROL_PORT_DEFAULT,
+            bulk_port: AGENT_VSOCK_BULK_PORT_DEFAULT,
+            p9_port: AGENT_VSOCK_9P_PORT_DEFAULT,
+            preserve_p9: false,
+            runtime_fs: RuntimeFsMode::P9Vsock,
+            aslr: None,
+            rootfs_share: None,
+        }
+    }
+}
 
 impl GuestBackend for UnkernelBackend {
     fn kind(&self) -> AgentBackend {
@@ -129,9 +266,9 @@ impl GuestBackend for UnkernelBackend {
         match self.config.runtime_fs {
             RuntimeFsMode::Tmpfs => {
                 match mount::mount(
-                    Some("tmpfs"),
+                    Some(TMPFS_FS_TYPE),
                     target,
-                    Some("tmpfs"),
+                    Some(TMPFS_FS_TYPE),
                     MsFlags::MS_RELATIME,
                     Some("mode=755"),
                 ) {
@@ -141,11 +278,12 @@ impl GuestBackend for UnkernelBackend {
                     ))),
                 }
             }
-            RuntimeFsMode::P9Vsock => match self.mount_host_share(tag, target, MsFlags::empty()) {
-                Ok(()) => Ok(()),
-                Err(AgentdError::Init(msg)) if msg.contains("EBUSY") => Ok(()),
-                Err(err) => Err(err),
-            },
+            RuntimeFsMode::P9Vsock => {
+                match self.mount_p9_share_raw(tag, target, MsFlags::empty(), P9_MOUNT_OPTIONS) {
+                    Ok(()) | Err(MountP9Error::Mount(nix::Error::EBUSY)) => Ok(()),
+                    Err(err) => Err(self.format_mount_p9_error(tag, target, err)),
+                }
+            }
         }
     }
 
@@ -177,7 +315,7 @@ impl GuestBackend for UnkernelBackend {
         // Stock `unkernel` builds omit `CONFIG_IPV6`, while custom builds may
         // enable it. Probe `/proc/net/if_inet6` dynamically rather than
         // hardcoding a capability guess.
-        Path::new("/proc/net/if_inet6").exists()
+        Path::new(PROC_NET_IF_INET6_PATH).exists()
     }
 
     fn require_mac_config(&self) -> bool {
@@ -217,8 +355,20 @@ impl GuestBackend for UnkernelBackend {
 }
 
 //--------------------------------------------------------------------------------------------------
-// Functions: Helpers
+// Functions
 //--------------------------------------------------------------------------------------------------
+
+fn parse_port(prefix: &str, raw: &str) -> AgentdResult<u32> {
+    let port = raw
+        .parse::<u32>()
+        .map_err(|_| AgentdError::Config(format!("invalid port value for {prefix}{raw}")))?;
+    if port == 0 {
+        return Err(AgentdError::Config(format!(
+            "port value for {prefix} must be non-zero"
+        )));
+    }
+    Ok(port)
+}
 
 /// Validate that a 9p `aname` tag cannot inject extra mount options.
 fn validate_p9_tag(tag: &str) -> AgentdResult<()> {

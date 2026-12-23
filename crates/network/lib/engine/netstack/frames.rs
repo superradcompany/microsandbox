@@ -18,7 +18,7 @@ use crate::engine::rate_limit::RateLimiter;
 /// Direct raw Ethernet frame channel into a running [`SmoltcpNetwork`](crate::network::SmoltcpNetwork).
 ///
 /// Carries bare L2 Ethernet frames without a `virtio_net_hdr_v1` prefix so non-libkrun
-/// VMMs (`unkernel` over UniFFI or WebAssembly) share the exact same packet, policy,
+/// VMMs (`wasm` over UniFFI or WebAssembly) share the exact same packet, policy,
 /// DNS, proxy, TLS, and secrets engine.
 #[derive(Clone)]
 pub struct FrameChannel {
@@ -42,21 +42,6 @@ impl FrameChannel {
             rate_limiter: rate_limiter.map(|cfg| Arc::new(Mutex::new(RateLimiter::new(cfg)))),
             started_at: Instant::now(),
         }
-    }
-
-    fn allow_frame(&self, direction: NetworkRateLimitDirection, byte_len: usize) -> bool {
-        let Some(limiter) = self.rate_limiter.as_ref() else {
-            return true;
-        };
-        let now_ms = self
-            .started_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        let Ok(mut guard) = limiter.lock() else {
-            return false;
-        };
-        guard.try_consume(direction, byte_len as u64, 1, now_ms)
     }
 
     /// Submit one raw Ethernet frame sent by the guest (`guest -> smoltcp`).
@@ -109,6 +94,21 @@ impl FrameChannel {
     #[cfg(unix)]
     pub fn rx_wake_fd(&self) -> RawFd {
         self.shared.rx_wake.as_raw_fd()
+    }
+
+    fn allow_frame(&self, direction: NetworkRateLimitDirection, byte_len: usize) -> bool {
+        let Some(limiter) = self.rate_limiter.as_ref() else {
+            return true;
+        };
+        let now_ms = self
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let Ok(mut guard) = limiter.lock() else {
+            return false;
+        };
+        guard.try_consume(direction, byte_len as u64, 1, now_ms)
     }
 }
 

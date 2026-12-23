@@ -169,7 +169,6 @@ class RustNativeClient {
   Map<String, dynamic> createSandbox(SandboxConfig config) {
     _ensureOpen();
     final specJson = jsonEncode(config.toJson());
-    _ensureOpen();
     final raw = _callUnary(_createSandbox, specJson);
     return jsonDecode(raw!) as Map<String, dynamic>;
   }
@@ -221,7 +220,6 @@ class RustNativeClient {
   }
 
   ExecOutput exec(String name, String cmd, [List<String> args = const [], Map<String, dynamic>? options]) {
-    _ensureOpen();
     final merged = <String, dynamic>{...?options};
     if (args.isNotEmpty) {
       merged['args'] = [...args, ...?(merged['args'] as List<dynamic>?)];
@@ -297,7 +295,6 @@ class RustNativeClient {
   void fsWrite(String name, String path, Uint8List data) {
     _ensureOpen();
     final encoded = base64Encode(data);
-    _ensureOpen();
     Pointer<Utf8> cName = nullptr;
     Pointer<Utf8> cPath = nullptr;
     Pointer<Utf8> cData = nullptr;
@@ -334,7 +331,6 @@ class RustNativeClient {
     _ensureOpen();
     final fn = _lookupOptionalUnary('msb_ffi_client_create_volume');
     final specJson = jsonEncode(spec.toJson());
-    _ensureOpen();
     final raw = _callUnary(fn, specJson);
     return jsonDecode(raw!) as Map<String, dynamic>;
   }
@@ -368,7 +364,6 @@ class RustNativeClient {
     String name, {
     Map<String, dynamic>? options,
   }) {
-    _ensureOpen();
     final fn = _lookupOptionalTernary('msb_ffi_client_sandbox_snapshot');
     final optsJson = options != null ? jsonEncode(options) : null;
     _ensureOpen();
@@ -417,7 +412,6 @@ class RustNativeClient {
   }
 
   Map<String, dynamic> restoreSnapshot(String snapshot, {Map<String, dynamic>? overrides}) {
-    _ensureOpen();
     final fn = _lookupOptionalBinary('msb_ffi_client_restore_snapshot');
     final overridesJson = overrides != null ? jsonEncode(overrides) : null;
     _ensureOpen();
@@ -461,7 +455,6 @@ class RustNativeClient {
   }
 
   ServicePage listServices({String? sandbox, int? limit, String? cursor}) {
-    _ensureOpen();
     final fn = _lookupOptionalUnary('msb_ffi_client_list_services');
     final opts = <String, dynamic>{
       if (sandbox != null) 'sandbox': sandbox,
@@ -601,7 +594,7 @@ class RustNativeClient {
   }
 }
 
-/// High-level desktop Dart context (`msb` + `vm` KVM/HVF/WHP or `--runtime wasm`).
+/// High-level desktop Dart context (`msb` + `vm` KVM/HVF/WHP or `.runtime('wasm')`).
 class LocalContext {
   final RustNativeClient client;
 

@@ -5,6 +5,13 @@
 import { typedMessage, type AgentClient } from "@microsandbox/agent-client";
 import type { InboundFrame } from "@microsandbox/protocol-client";
 
+import { MicrosandboxError } from "./errors.js";
+import {
+  MSG_CORE_FS_DATA,
+  MSG_CORE_FS_REQUEST,
+  MSG_CORE_FS_RESPONSE,
+} from "./protocol-constants.js";
+
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
@@ -98,7 +105,7 @@ export class FsReadStream implements AsyncIterable<Uint8Array>, AsyncDisposable 
     this.done = true;
     this.stream.close();
     await this.client
-      .request(typedMessage("core.fs.request", { op: { CloseHandle: { handle: this.handle } } }))
+      .request(typedMessage(MSG_CORE_FS_REQUEST, { op: { CloseHandle: { handle: this.handle } } }))
       .catch(() => {});
   }
 
@@ -110,16 +117,16 @@ export class FsReadStream implements AsyncIterable<Uint8Array>, AsyncDisposable 
         await this.cleanup();
         return null;
       }
-      if (frame.type === "core.fs.data") {
+      if (frame.type === MSG_CORE_FS_DATA) {
         const { data } = frame.decodePayload<{ data: Uint8Array }>();
         if (data.length === 0) continue;
         return data instanceof Uint8Array ? data : new Uint8Array(data);
       }
-      if (frame.type === "core.fs.response") {
+      if (frame.type === MSG_CORE_FS_RESPONSE) {
         const resp = frame.decodePayload<RawFsResponse>();
         await this.cleanup();
         if (!resp.ok) {
-          throw new Error(`fs.read(${this.path}) failed: ${resp.error ?? "unknown"}`);
+          throw new MicrosandboxError("sandboxFsOps", `fs.read(${this.path}) failed: ${resp.error ?? "unknown"}`);
         }
         return null;
       }
@@ -180,26 +187,26 @@ export class FsWriteSink implements AsyncDisposable {
 
   async write(data: Uint8Array | string): Promise<void> {
     if (this.closed) {
-      throw new Error(`fs.writeStream(${this.path}) is already closed`);
+      throw new MicrosandboxError("sandboxFsOps", `fs.writeStream(${this.path}) is already closed`);
     }
     const bytes = typeof data === "string" ? encoder.encode(data) : data;
     if (bytes.length === 0) return;
-    await this.stream.send(typedMessage("core.fs.data", { data: bytes }));
+    await this.stream.send(typedMessage(MSG_CORE_FS_DATA, { data: bytes }));
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     try {
-      await this.stream.send(typedMessage("core.fs.data", { data: new Uint8Array(0) }));
+      await this.stream.send(typedMessage(MSG_CORE_FS_DATA, { data: new Uint8Array(0) }));
       const done = (await this.stream.next())?.decodePayload<RawFsResponse>();
       if (done && !done.ok) {
-        throw new Error(`fs.write(${this.path}) failed: ${done.error ?? "unknown"}`);
+        throw new MicrosandboxError("sandboxFsOps", `fs.write(${this.path}) failed: ${done.error ?? "unknown"}`);
       }
     } finally {
       this.stream.close();
       await this.client
-        .request(typedMessage("core.fs.request", { op: { CloseHandle: { handle: this.handle } } }))
+        .request(typedMessage(MSG_CORE_FS_REQUEST, { op: { CloseHandle: { handle: this.handle } } }))
         .catch(() => {});
     }
   }
@@ -216,10 +223,10 @@ export class SandboxFsOps {
 
   private async requestOp(op: Record<string, unknown>, label: string): Promise<RawFsResponse> {
     const resp = (
-      await this.client.request(typedMessage("core.fs.request", { op }))
+      await this.client.request(typedMessage(MSG_CORE_FS_REQUEST, { op }))
     ).decodePayload<RawFsResponse>();
     if (!resp.ok) {
-      throw new Error(`${label} failed: ${resp.error ?? "unknown"}`);
+      throw new MicrosandboxError("sandboxFsOps", `${label} failed: ${resp.error ?? "unknown"}`);
     }
     return resp;
   }
@@ -244,16 +251,16 @@ export class SandboxFsOps {
     );
     const handle = openResp.data?.Handle;
     if (handle === undefined) {
-      throw new Error(`fs.read(${path}) missing file handle`);
+      throw new MicrosandboxError("sandboxFsOps", `fs.read(${path}) missing file handle`);
     }
     try {
       const stream = await this.client.openStream(
-        typedMessage("core.fs.request", { op: { Read: { handle, offset: 0, len: null } } }),
+        typedMessage(MSG_CORE_FS_REQUEST, { op: { Read: { handle, offset: 0, len: null } } }),
       );
       return new FsReadStream(this.client, handle, stream, path);
     } catch (err) {
       await this.client
-        .request(typedMessage("core.fs.request", { op: { CloseHandle: { handle } } }))
+        .request(typedMessage(MSG_CORE_FS_REQUEST, { op: { CloseHandle: { handle } } }))
         .catch(() => {});
       throw err;
     }
@@ -288,16 +295,16 @@ export class SandboxFsOps {
     );
     const handle = openResp.data?.Handle;
     if (handle === undefined) {
-      throw new Error(`fs.write(${path}) missing file handle`);
+      throw new MicrosandboxError("sandboxFsOps", `fs.write(${path}) missing file handle`);
     }
     try {
       const stream = await this.client.openStream(
-        typedMessage("core.fs.request", { op: { Write: { handle, offset: 0, len: null } } }),
+        typedMessage(MSG_CORE_FS_REQUEST, { op: { Write: { handle, offset: 0, len: null } } }),
       );
       return new FsWriteSink(this.client, handle, stream, path);
     } catch (err) {
       await this.client
-        .request(typedMessage("core.fs.request", { op: { CloseHandle: { handle } } }))
+        .request(typedMessage(MSG_CORE_FS_REQUEST, { op: { CloseHandle: { handle } } }))
         .catch(() => {});
       throw err;
     }
@@ -343,7 +350,7 @@ export class SandboxFsOps {
       `fs.stat(${path})`,
     );
     if (!resp.data?.Stat) {
-      throw new Error(`fs.stat(${path}) missing stat payload`);
+      throw new MicrosandboxError("sandboxFsOps", `fs.stat(${path}) missing stat payload`);
     }
     return toFsMetadata(resp.data.Stat);
   }
@@ -351,7 +358,7 @@ export class SandboxFsOps {
   async exists(path: string): Promise<boolean> {
     const resp = (
       await this.client.request(
-        typedMessage("core.fs.request", { op: { Stat: { path, follow_symlink: true } } }),
+        typedMessage(MSG_CORE_FS_REQUEST, { op: { Stat: { path, follow_symlink: true } } }),
       )
     ).decodePayload<RawFsResponse>();
     return resp.ok;

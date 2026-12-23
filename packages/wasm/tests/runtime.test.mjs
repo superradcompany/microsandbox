@@ -385,7 +385,7 @@ describe("@microsandbox/wasm", () => {
 
   it("validates framebuffer geometry", () => {
     for (const size of [{ width: 10.5, height: 50 }, { width: 800, height: 0 }, { width: 640, height: 480, dpi: -1 }]) {
-      assert.throws(() => Sandbox.builder().display(size), RangeError);
+      assert.throws(() => Sandbox.builder().display(size), (err) => err?.code === "invalidConfig");
     }
   });
 

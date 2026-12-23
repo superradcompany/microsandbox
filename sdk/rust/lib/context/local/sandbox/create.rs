@@ -52,6 +52,7 @@ use microsandbox_image::{
     CachedImageMetadata, Digest, GlobalCache, PullOptions, PullProgress, PullProgressSender,
     PullResult, Reference, Registry, RootfsMaterialization, ext4, tree,
 };
+use microsandbox_protocol::AGENT_BACKEND_WASM;
 use microsandbox_runtime::ipc::SandboxSocketPaths;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set, Statement,
@@ -317,15 +318,14 @@ impl LocalContext {
         super::super::host_paths::resolve_host_paths(&mut config)?;
         let resolved_runtime =
             crate::setup::resolve_sandbox_runtime(config.vm_backend.as_deref(), self.config())?;
-        if let Some(reason) = resolved_runtime.auto_fallback_reason {
+        if let Some(message) = resolved_runtime.auto_fallback_message {
             tracing::info!(
                 sandbox = %config.spec.name,
-                reason = %reason,
+                message = %message,
                 "runtime=auto: falling back to wasm"
             );
         }
-        config.vm_backend = if resolved_runtime.runtime == microsandbox_protocol::AGENT_BACKEND_WASM
-        {
+        config.vm_backend = if resolved_runtime.runtime == AGENT_BACKEND_WASM {
             Some(resolved_runtime.runtime.to_string())
         } else {
             None
@@ -3018,8 +3018,7 @@ impl LocalContext {
 /// `unkernel` always executes `aarch64` (`linux/arm64`) Linux guests in WebAssembly,
 /// even on `x86_64` Linux and Windows hosts.
 fn target_oci_platform(vm_backend: Option<&str>) -> microsandbox_image::Platform {
-    if vm_backend.is_some_and(|b| b.eq_ignore_ascii_case(microsandbox_protocol::AGENT_BACKEND_WASM))
-    {
+    if vm_backend.is_some_and(|b| b.eq_ignore_ascii_case(AGENT_BACKEND_WASM)) {
         microsandbox_image::Platform::new("linux", "arm64")
     } else {
         microsandbox_image::Platform::host_linux()
@@ -3027,8 +3026,7 @@ fn target_oci_platform(vm_backend: Option<&str>) -> microsandbox_image::Platform
 }
 
 fn expected_guest_arch(vm_backend: Option<&str>) -> &'static str {
-    if vm_backend.is_some_and(|b| b.eq_ignore_ascii_case(microsandbox_protocol::AGENT_BACKEND_WASM))
-    {
+    if vm_backend.is_some_and(|b| b.eq_ignore_ascii_case(AGENT_BACKEND_WASM)) {
         "aarch64"
     } else {
         env::consts::ARCH

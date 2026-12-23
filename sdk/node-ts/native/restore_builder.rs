@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use microsandbox::sandbox::{
     LogLevel as RustLogLevel, PullPolicy, RestoreBuilder, RestoreNetworkBuilder, SecurityProfile,
 };
@@ -149,7 +151,7 @@ impl JsRestoreBuilder {
 
     /// Add environment defaults; does not start a command.
     #[napi]
-    pub fn envs(&mut self, values: std::collections::HashMap<String, String>) -> Result<&Self> {
+    pub fn envs(&mut self, values: HashMap<String, String>) -> Result<&Self> {
         self.inner = Some(self.take_inner()?.envs(values));
         Ok(self)
     }
@@ -206,7 +208,7 @@ impl JsRestoreBuilder {
 
     /// Attach destination labels, replacing earlier values for matching keys.
     #[napi]
-    pub fn labels(&mut self, labels: std::collections::HashMap<String, String>) -> Result<&Self> {
+    pub fn labels(&mut self, labels: HashMap<String, String>) -> Result<&Self> {
         self.inner = Some(self.take_inner()?.labels(labels));
         Ok(self)
     }

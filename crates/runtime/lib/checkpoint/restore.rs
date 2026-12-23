@@ -9,6 +9,7 @@ use microsandbox_image::checkpoint::{
     CheckpointClosure, CheckpointGeometry, MemoryExtentContent, ObjectId, ResourceDescriptor,
     ResourceTreatment,
 };
+use microsandbox_protocol::AGENT_BACKEND_WASM;
 use microsandbox_protocol::core::{
     WORKLOAD_TRANSPORT_BARRIER_VERSION, WorkloadTransportCredit, WorkloadTransportPosition,
 };
@@ -133,7 +134,7 @@ impl PreparedCheckpointRestore {
             super::LocalBranchState::read_object(&root, id, limit).map_err(|e| e.to_string())
         };
         let execution_bytes = read(&state.execution_state, MAX_EXECUTION_STATE_BYTES)?;
-        ensure_not_unkernel_execution_state(&execution_bytes)?;
+        verify_not_unkernel_execution_state(&execution_bytes)?;
         let execution =
             msb_krun::ExecutionState::decode(&execution_bytes).map_err(|e| e.to_string())?;
         if execution.pause_generation() != state.pause_generation {
@@ -225,7 +226,7 @@ impl PreparedCheckpointRestore {
                 MAX_EXECUTION_STATE_BYTES,
             )
             .map_err(|error| format!("read checkpoint execution state: {error}"))?;
-        ensure_not_unkernel_execution_state(&execution_bytes)?;
+        verify_not_unkernel_execution_state(&execution_bytes)?;
         let execution = msb_krun::ExecutionState::decode(&execution_bytes)
             .map_err(|error| format!("decode checkpoint execution state: {error}"))?;
         if execution.pause_generation() != pause_generation {
@@ -363,6 +364,26 @@ impl PreparedCheckpointRestore {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Methods: Restore diagnostics
+//--------------------------------------------------------------------------------------------------
+
+impl RestoredAgentState {
+    /// Atomically publish health after backend reconstruction and before public activation.
+    pub(crate) fn publish_mount_warnings(&self, runtime_dir: &Path) -> Result<(), String> {
+        let warnings = self.external_mount_reports.iter().filter_map(|report| {
+            let stale_inodes = report.stale_inodes.lock().unwrap().clone();
+            let reason = match &report.unavailable {
+                Some(reason) => reason.clone(),
+                None if !stale_inodes.is_empty() => "captured objects are missing, replaced, or changed; backend requests for their retained handles return ESTALE (clean cached reads may still succeed)".into(),
+                None => return None,
+            };
+            Some(ExternalMountWarning { guest_path: report.guest_path.clone(), reason, stale_inodes })
+        }).collect::<Vec<_>>();
+        publish_mount_warnings(runtime_dir, &warnings)
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
@@ -471,26 +492,6 @@ impl msb_krun::VmMemoryRestoreSource for CheckpointMemoryRestore {
             "checkpoint memory restore timing"
         );
         Ok(())
-    }
-}
-
-//--------------------------------------------------------------------------------------------------
-// Methods: Restore diagnostics
-//--------------------------------------------------------------------------------------------------
-
-impl RestoredAgentState {
-    /// Atomically publish health after backend reconstruction and before public activation.
-    pub(crate) fn publish_mount_warnings(&self, runtime_dir: &Path) -> Result<(), String> {
-        let warnings = self.external_mount_reports.iter().filter_map(|report| {
-            let stale_inodes = report.stale_inodes.lock().unwrap().clone();
-            let reason = match &report.unavailable {
-                Some(reason) => reason.clone(),
-                None if !stale_inodes.is_empty() => "captured objects are missing, replaced, or changed; backend requests for their retained handles return ESTALE (clean cached reads may still succeed)".into(),
-                None => return None,
-            };
-            Some(ExternalMountWarning { guest_path: report.guest_path.clone(), reason, stale_inodes })
-        }).collect::<Vec<_>>();
-        publish_mount_warnings(runtime_dir, &warnings)
     }
 }
 
@@ -658,13 +659,15 @@ fn parse_restored_agent_resource(
     })
 }
 
-fn ensure_not_unkernel_execution_state(bytes: &[u8]) -> Result<(), String> {
+fn verify_not_unkernel_execution_state(bytes: &[u8]) -> Result<(), String> {
     if bytes.first() == Some(&b'{')
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
-        && value.get("backend").and_then(serde_json::Value::as_str)
-            == Some(microsandbox_protocol::AGENT_BACKEND_WASM)
+        && value.get("backend").and_then(serde_json::Value::as_str) == Some(AGENT_BACKEND_WASM)
     {
-        return Err("vm runtime cannot restore a wasm full checkpoint (use --runtime wasm)".into());
+        return Err(
+            "vm runtime cannot restore a wasm full checkpoint; select the wasm runtime instead"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1000,13 +1003,13 @@ mod tests {
 
     #[test]
     fn libkrun_restore_rejects_unkernel_execution_state_with_clear_error() {
-        let err = ensure_not_unkernel_execution_state(
+        let err = verify_not_unkernel_execution_state(
             br#"{"version":1,"backend":"wasm","memory_file":"sha256:abc"}"#,
         )
         .unwrap_err();
         assert!(err.contains("vm runtime cannot restore a wasm full checkpoint"));
-        assert!(err.contains("--runtime wasm"));
+        assert!(err.contains("select the wasm runtime instead"));
 
-        assert!(ensure_not_unkernel_execution_state(&[0x00, 0x01, 0x02]).is_ok());
+        assert!(verify_not_unkernel_execution_state(&[0x00, 0x01, 0x02]).is_ok());
     }
 }

@@ -24,8 +24,6 @@ pub mod proxy;
 
 #[cfg(feature = "core")]
 pub(crate) use engine::addr;
-#[cfg(feature = "core")]
-pub use engine::{http_deny, netstack};
 #[cfg(feature = "engine")]
 pub use engine::{icmp, network, ports, tcp, udp};
 pub use model::{config, dns, policy, secrets, tls};
@@ -51,12 +49,14 @@ pub use config::ResolvedNetworkConfig;
 pub use engine::dns::common::filter::{is_private_ip, is_private_ipv4, is_private_ipv6};
 #[cfg(feature = "core")]
 pub use engine::dns::wire_codec::{
-    DNS_TYPE_A, DNS_TYPE_AAAA, DnsWireResponse, build_dns_query, parse_dns_ip_answers,
+    DNS_TYPE_A, DNS_TYPE_AAAA, DnsWireError, DnsWireResponse, build_dns_query, parse_dns_ip_answers,
 };
 #[cfg(feature = "core")]
 pub use engine::rate_limit::RateLimiter;
 #[cfg(feature = "core")]
 pub use engine::tls::sni::extract_sni;
+#[cfg(feature = "core")]
+pub use engine::{http_deny, netstack};
 #[cfg(feature = "core")]
 pub use proxy::handshake::{
     ProxyHandshake, ProxyHandshakeOutcome, ProxyHandshakeTarget, decode_socks5_udp_datagram,

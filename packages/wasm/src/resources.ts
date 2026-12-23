@@ -8,11 +8,23 @@ import {
   JobError,
   SnapshotAlreadyExistsError,
   SnapshotNotFoundError,
+  UnsupportedError,
   VolumeAlreadyExistsError,
   VolumeNotFoundError,
 } from "./errors.js";
 import { MemoryShare } from "./p9-server.js";
-import type { SandboxConfig, NetworkPolicy, NetworkPolicyBuilder, OutboundProxyBuilder, HttpConnectProxyBuilder, Socks4ProxyBuilder, Socks5ProxyBuilder, SecurityProfile } from "./builders.js";
+import {
+  OutboundProxyBuilder,
+  type HttpConnectProxyBuilder,
+  type NetworkPolicy,
+  type NetworkPolicyBuilder,
+  type OutboundProxy,
+  type SandboxConfig,
+  type SandboxRuntimeName,
+  type SecurityProfile,
+  type Socks4ProxyBuilder,
+  type Socks5ProxyBuilder,
+} from "./builders.js";
 import type { ShareBackend, SnapshotStore } from "./types.js";
 import { Microsandbox } from "./config.js";
 import { getDefaultSnapshotStore } from "./snapshot.js";
@@ -351,6 +363,7 @@ export interface SandboxMetrics {
 export class MetricsStream implements AsyncIterable<SandboxMetrics>, AsyncDisposable {
   private closed = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private waiter: (() => void) | null = null;
 
   constructor(
     private readonly sample: () => Promise<SandboxMetrics>,
@@ -360,7 +373,12 @@ export class MetricsStream implements AsyncIterable<SandboxMetrics>, AsyncDispos
   async recv(): Promise<SandboxMetrics | null> {
     if (this.closed) return null;
     await new Promise<void>((resolve) => {
-      this.timer = setTimeout(resolve, this.intervalMs);
+      this.waiter = resolve;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this.waiter = null;
+        resolve();
+      }, this.intervalMs);
     });
     if (this.closed) return null;
     return this.sample();
@@ -371,6 +389,11 @@ export class MetricsStream implements AsyncIterable<SandboxMetrics>, AsyncDispos
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.waiter !== null) {
+      const resolve = this.waiter;
+      this.waiter = null;
+      resolve();
     }
   }
 
@@ -480,6 +503,7 @@ export class Job {
     private readonly handle: ExecHandle,
   ) {
     this._done = this.pump();
+    this._done.catch(() => {});
   }
 
   private async pump(): Promise<JobExit> {
@@ -724,9 +748,10 @@ export interface RestoreOverrides {
   memoryMib?: number;
   maxCpus?: number;
   maxMemoryMib?: number;
+  runtime?: SandboxRuntimeName;
   disableNetwork?: boolean;
   networkPolicy?: NetworkPolicy | NetworkPolicyBuilder;
-  proxy?: HttpConnectProxyBuilder | Socks4ProxyBuilder | Socks5ProxyBuilder;
+  proxy?: OutboundProxy;
   security?: SecurityProfile;
   maxDurationSeconds?: number;
   idleTimeoutSeconds?: number;
@@ -755,16 +780,19 @@ export class RestoreBuilder<TSandbox = unknown> {
   memory(mib: number): this { this.overrides.memoryMib = mib; return this; }
   maxCpus(count: number): this { this.overrides.maxCpus = count; return this; }
   maxMemory(mib: number): this { this.overrides.maxMemoryMib = mib; return this; }
+  runtime(runtime: "wasm" | "auto" | "vm"): this {
+    if (runtime === "vm") {
+      throw new UnsupportedError('runtime("vm") is unavailable in @microsandbox/wasm');
+    }
+    this.overrides.runtime = runtime;
+    return this;
+  }
   disableNetwork(): this { this.overrides.disableNetwork = true; return this; }
   networkPolicy(policy: NetworkPolicy | NetworkPolicyBuilder): this { this.overrides.networkPolicy = policy; return this; }
   proxy(
     configure: (b: OutboundProxyBuilder) => HttpConnectProxyBuilder | Socks4ProxyBuilder | Socks5ProxyBuilder,
   ): this {
-    this.overrides.proxy = configure({
-      httpConnect: (a: string) => ({ address: a }) as unknown as HttpConnectProxyBuilder,
-      socks4: (a: string) => ({ address: a }) as unknown as Socks4ProxyBuilder,
-      socks5: (a: string) => ({ address: a }) as unknown as Socks5ProxyBuilder,
-    } as OutboundProxyBuilder);
+    this.overrides.proxy = configure(new OutboundProxyBuilder()).build();
     return this;
   }
   security(profile: SecurityProfile): this { this.overrides.security = profile; return this; }

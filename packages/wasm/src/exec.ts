@@ -6,6 +6,17 @@ import { typedMessage, type AgentClient } from "@microsandbox/agent-client";
 import type { InboundFrame } from "@microsandbox/protocol-client";
 
 import { ExecFailedError, ExecTimeoutError } from "./errors.js";
+import {
+  MSG_CORE_EXEC_EXITED,
+  MSG_CORE_EXEC_FAILED,
+  MSG_CORE_EXEC_REQUEST,
+  MSG_CORE_EXEC_RESIZE,
+  MSG_CORE_EXEC_SIGNAL,
+  MSG_CORE_EXEC_STARTED,
+  MSG_CORE_EXEC_STDERR,
+  MSG_CORE_EXEC_STDIN,
+  MSG_CORE_EXEC_STDOUT,
+} from "./protocol-constants.js";
 import type { ExecRlimit } from "./types.js";
 
 const decoder = new TextDecoder();
@@ -96,7 +107,7 @@ export class ExecSink implements AsyncDisposable {
     if (this.closed || this.isClosed()) return;
     const bytes = typeof data === "string" ? encoder.encode(data) : data;
     if (bytes.length === 0) return;
-    await this.sender.send(typedMessage("core.exec.stdin", { data: bytes }));
+    await this.sender.send(typedMessage(MSG_CORE_EXEC_STDIN, { data: bytes }));
   }
 
   /** Close the sink. Sends EOF in non-TTY pipe mode; PTY mode stays open. */
@@ -105,7 +116,7 @@ export class ExecSink implements AsyncDisposable {
     this.closed = true;
     if (!this.isTty && !this.isClosed()) {
       await this.sender
-        .send(typedMessage("core.exec.stdin", { data: new Uint8Array(0) }))
+        .send(typedMessage(MSG_CORE_EXEC_STDIN, { data: new Uint8Array(0) }))
         .catch(() => {});
     }
   }
@@ -182,18 +193,18 @@ export class ExecHandle implements AsyncIterable<ExecEvent>, AsyncDisposable {
         return null;
       }
       const payload = frame.decodePayload<Record<string, unknown>>();
-      if (frame.type === "core.exec.started") {
+      if (frame.type === MSG_CORE_EXEC_STARTED) {
         return { kind: "started", pid: Number(payload.pid) };
       }
-      if (frame.type === "core.exec.stdout") {
+      if (frame.type === MSG_CORE_EXEC_STDOUT) {
         const raw = payload.data as Uint8Array;
         return { kind: "stdout", data: raw instanceof Uint8Array ? raw : new Uint8Array(raw) };
       }
-      if (frame.type === "core.exec.stderr") {
+      if (frame.type === MSG_CORE_EXEC_STDERR) {
         const raw = payload.data as Uint8Array;
         return { kind: "stderr", data: raw instanceof Uint8Array ? raw : new Uint8Array(raw) };
       }
-      if (frame.type === "core.exec.exited") {
+      if (frame.type === MSG_CORE_EXEC_EXITED) {
         const code = Number(payload.code);
         this.finish({ code, success: code === 0 });
         if (this.timedOut) {
@@ -201,7 +212,7 @@ export class ExecHandle implements AsyncIterable<ExecEvent>, AsyncDisposable {
         }
         return { kind: "exited", code };
       }
-      if (frame.type === "core.exec.failed") {
+      if (frame.type === MSG_CORE_EXEC_FAILED) {
         this.finish();
         throw new ExecFailedError(String(payload.message ?? JSON.stringify(payload)));
       }
@@ -243,7 +254,7 @@ export class ExecHandle implements AsyncIterable<ExecEvent>, AsyncDisposable {
   /** Send a POSIX signal number (e.g. `2` for SIGINT, `15` for SIGTERM, `9` for SIGKILL). */
   async signal(signal: number): Promise<void> {
     if (this.ended) return;
-    await this.sender.send(typedMessage("core.exec.signal", { signal: Math.floor(signal) }));
+    await this.sender.send(typedMessage(MSG_CORE_EXEC_SIGNAL, { signal: Math.floor(signal) }));
   }
 
   /** Send `SIGKILL` to terminate the guest process. */
@@ -256,7 +267,7 @@ export class ExecHandle implements AsyncIterable<ExecEvent>, AsyncDisposable {
     if (this.ended) return;
     const safeRows = Math.max(1, Math.min(65535, Math.floor(rows)));
     const safeCols = Math.max(1, Math.min(65535, Math.floor(cols)));
-    await this.sender.send(typedMessage("core.exec.resize", { rows: safeRows, cols: safeCols }));
+    await this.sender.send(typedMessage(MSG_CORE_EXEC_RESIZE, { rows: safeRows, cols: safeCols }));
   }
 
   async *[Symbol.asyncIterator](): AsyncIterator<ExecEvent> {
@@ -405,7 +416,7 @@ export async function startExecStream(
   opts: BuiltExecOptions,
 ): Promise<ExecHandle> {
   const stream = await client.openStream(
-    typedMessage("core.exec.request", {
+    typedMessage(MSG_CORE_EXEC_REQUEST, {
       cmd,
       args: opts.args,
       env: opts.env,
@@ -422,10 +433,10 @@ export async function startExecStream(
 
   if (opts.stdinMode === "bytes" && opts.stdinBytes) {
     if (opts.stdinBytes.length > 0) {
-      await sender.send(typedMessage("core.exec.stdin", { data: opts.stdinBytes }));
+      await sender.send(typedMessage(MSG_CORE_EXEC_STDIN, { data: opts.stdinBytes }));
     }
     if (!opts.tty) {
-      await sender.send(typedMessage("core.exec.stdin", { data: new Uint8Array(0) }));
+      await sender.send(typedMessage(MSG_CORE_EXEC_STDIN, { data: new Uint8Array(0) }));
     }
   }
 

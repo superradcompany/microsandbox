@@ -86,20 +86,32 @@ export class PatchFailedError extends MicrosandboxError {
 }
 
 export class SandboxAlreadyExistsError extends MicrosandboxError {
-  constructor(name: string, options?: ErrorOptions) {
-    super("sandboxAlreadyExists", `sandbox "${name}" already exists`, options);
+  constructor(name: string, options?: ErrorOptions, raw = false) {
+    super("sandboxAlreadyExists", raw ? name : `sandbox "${name}" already exists`, options);
+  }
+
+  static raw(message: string, options?: ErrorOptions): SandboxAlreadyExistsError {
+    return new SandboxAlreadyExistsError(message, options, true);
   }
 }
 
 export class SandboxNotFoundError extends MicrosandboxError {
-  constructor(name: string, options?: ErrorOptions) {
-    super("sandboxNotFound", `sandbox "${name}" not found`, options);
+  constructor(name: string, options?: ErrorOptions, raw = false) {
+    super("sandboxNotFound", raw ? name : `sandbox "${name}" not found`, options);
+  }
+
+  static raw(message: string, options?: ErrorOptions): SandboxNotFoundError {
+    return new SandboxNotFoundError(message, options, true);
   }
 }
 
 export class SandboxNotRunningError extends MicrosandboxError {
-  constructor(name: string, options?: ErrorOptions) {
-    super("sandboxNotRunning", `sandbox "${name}" is not running`, options);
+  constructor(name: string, options?: ErrorOptions, raw = false) {
+    super("sandboxNotRunning", raw ? name : `sandbox "${name}" is not running`, options);
+  }
+
+  static raw(message: string, options?: ErrorOptions): SandboxNotRunningError {
+    return new SandboxNotRunningError(message, options, true);
   }
 }
 
@@ -116,14 +128,22 @@ export class SnapshotNotFoundError extends MicrosandboxError {
 }
 
 export class VolumeAlreadyExistsError extends MicrosandboxError {
-  constructor(name: string, options?: ErrorOptions) {
-    super("volumeAlreadyExists", `volume "${name}" already exists`, options);
+  constructor(name: string, options?: ErrorOptions, raw = false) {
+    super("volumeAlreadyExists", raw ? name : `volume "${name}" already exists`, options);
+  }
+
+  static raw(message: string, options?: ErrorOptions): VolumeAlreadyExistsError {
+    return new VolumeAlreadyExistsError(message, options, true);
   }
 }
 
 export class VolumeNotFoundError extends MicrosandboxError {
-  constructor(name: string, options?: ErrorOptions) {
-    super("volumeNotFound", `volume "${name}" not found`, options);
+  constructor(name: string, options?: ErrorOptions, raw = false) {
+    super("volumeNotFound", raw ? name : `volume "${name}" not found`, options);
+  }
+
+  static raw(message: string, options?: ErrorOptions): VolumeNotFoundError {
+    return new VolumeNotFoundError(message, options, true);
   }
 }
 

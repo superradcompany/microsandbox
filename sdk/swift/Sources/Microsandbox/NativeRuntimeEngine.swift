@@ -96,7 +96,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
             let client = try NativeBridgeClient.newLocal(optionsJson: json)
             return NativeRuntimeEngine(client: client, kind: "local")
         } catch {
-            throw mapNativeRuntimeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 
@@ -107,7 +107,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
             let client = try NativeBridgeClient.newCloud(optionsJson: json)
             return NativeRuntimeEngine(client: client, kind: "cloud")
         } catch {
-            throw mapNativeRuntimeError(error)
+            throw mapNativeBridgeError(error)
         }
     }
 
@@ -117,7 +117,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
                 do {
                     cont.resume(returning: try work())
                 } catch {
-                    cont.resume(throwing: mapNativeRuntimeError(error))
+                    cont.resume(throwing: mapNativeBridgeError(error))
                 }
             }
         }
@@ -338,6 +338,11 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
     }
 
     public func sandboxStop(sandboxId: String, timeoutMs: Int?) async throws {
+        if timeoutMs != nil {
+            throw MicrosandboxError.unsupportedOperation(
+                "NativeRuntimeEngine.sandboxStop does not support a custom timeoutMs"
+            )
+        }
         try await runBlocking { [client] in
             try client.stopSandbox(name: sandboxId)
         }
@@ -358,6 +363,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         args: [String],
         options: ExecWireOptions?
     ) async throws -> ExecOutput {
+        try validateExecOptions(options, allowTty: false)
         let optsJson = try encodeExecOptions(args: args, options: options)
         let replyJson = try await runBlocking { [client] in
             try client.execSandbox(name: sandboxId, cmd: cmd, optionsJson: optsJson)
@@ -366,6 +372,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
     }
 
     public func execDefault(sandboxId: String, options: ExecWireOptions?) async throws -> ExecOutput {
+        try validateExecOptions(options, allowTty: false)
         let optsJson = try encodeExecOptions(args: [], options: options)
         let replyJson = try await runBlocking { [client] in
             try client.execDefaultSandbox(name: sandboxId, optionsJson: optsJson)
@@ -379,6 +386,7 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         args: [String],
         options: ExecWireOptions?
     ) async throws -> ExecStreamSession {
+        try validateExecOptions(options, allowTty: false)
         let output = try await execRun(sandboxId: sandboxId, cmd: cmd, args: args, options: options)
         let stream = AsyncThrowingStream<ExecEvent, any Error> { continuation in
             if !output.stdoutBytes.isEmpty {
@@ -390,13 +398,16 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
             continuation.yield(.exited(code: output.status.code))
             continuation.finish()
         }
+        let unsupportedControl = MicrosandboxError.unsupportedOperation(
+            "Interactive streaming controls (writeStdin/closeStdin/resize/signal/kill) are not supported by NativeRuntimeEngine"
+        )
         let control = ExecStreamControl(
             streamId: UUID().uuidString,
-            writeStdin: { _ in },
-            closeStdin: {},
-            resize: { _, _ in },
-            signal: { _ in },
-            kill: {}
+            writeStdin: { _ in throw unsupportedControl },
+            closeStdin: { throw unsupportedControl },
+            resize: { _, _ in throw unsupportedControl },
+            signal: { _ in throw unsupportedControl },
+            kill: { throw unsupportedControl }
         )
         return ExecStreamSession(stream: stream, control: control)
     }
@@ -416,7 +427,8 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
     // MARK: - Detached Jobs
 
     public func startJob(sandboxId: String, cmd: String, args: [String], options: ExecWireOptions?) async throws -> JobInfo {
-        let optsJson = try encodeExecOptions(args: args, options: options)
+        try validateExecOptions(options, allowTty: true)
+        let optsJson = try encodeExecOptions(args: args, options: options, includeTty: true)
         let replyJson = try await runBlocking { [client] in
             try client.startJob(sandboxName: sandboxId, cmd: cmd, optionsJson: optsJson)
         }
@@ -804,7 +816,26 @@ private func encodeOptionalJSON<T: Encodable>(_ value: T) throws -> String? {
     return String(data: data, encoding: .utf8)
 }
 
-private func encodeExecOptions(args: [String], options: ExecWireOptions?) throws -> String? {
+private func validateExecOptions(_ options: ExecWireOptions?, allowTty: Bool) throws {
+    guard let options else { return }
+    if !allowTty, (options.tty == true || options.rows != nil || options.cols != nil) {
+        throw MicrosandboxError.unsupportedOperation(
+            "Interactive TTY execution is not supported by NativeRuntimeEngine"
+        )
+    }
+    if allowTty, (options.rows != nil || options.cols != nil) {
+        throw MicrosandboxError.unsupportedOperation(
+            "Custom TTY dimensions are not supported by NativeRuntimeEngine"
+        )
+    }
+    if let rlimits = options.rlimits, !rlimits.isEmpty {
+        throw MicrosandboxError.unsupportedOperation(
+            "Per-exec rlimits are not supported by NativeRuntimeEngine"
+        )
+    }
+}
+
+private func encodeExecOptions(args: [String], options: ExecWireOptions?, includeTty: Bool = false) throws -> String? {
     var payload: [String: Any] = [:]
     var allArgs = args
     if let optArgs = options?.args {
@@ -816,6 +847,7 @@ private func encodeExecOptions(args: [String], options: ExecWireOptions?) throws
     if let env = options?.env, !env.isEmpty { payload["env"] = env }
     if let timeoutMs = options?.timeoutMs { payload["timeoutMs"] = timeoutMs }
     if let stdinB64 = options?.stdinBase64 { payload["stdinBase64"] = stdinB64 }
+    if includeTty, let tty = options?.tty { payload["tty"] = tty }
     guard !payload.isEmpty else { return nil }
     let data = try JSONSerialization.data(withJSONObject: payload)
     return String(data: data, encoding: .utf8)
@@ -1066,33 +1098,4 @@ private func parseJSONArray(_ raw: String) throws -> [[String: Any]] {
         throw MicrosandboxError.protocol("Expected JSON array from native runtime")
     }
     return arr
-}
-
-private func mapNativeRuntimeError(_ error: any Error) -> MicrosandboxError {
-    if let err = error as? MicrosandboxError { return err }
-    if let native = error as? NativeBridgeError {
-        switch native {
-        case .InvalidConfig(let detail): return .invalidConfig(detail)
-        case .NetworkBuilder(let detail): return .networkBuilder(detail)
-        case .SandboxNotFound(let detail): return MicrosandboxError(code: .sandboxNotFound, message: detail)
-        case .SandboxAlreadyExists(let detail): return MicrosandboxError(code: .sandboxAlreadyExists, message: detail)
-        case .SandboxNotRunning(let detail): return MicrosandboxError(code: .sandboxNotRunning, message: detail)
-        case .VolumeNotFound(let detail): return MicrosandboxError(code: .volumeNotFound, message: detail)
-        case .VolumeAlreadyExists(let detail): return MicrosandboxError(code: .volumeAlreadyExists, message: detail)
-        case .SnapshotNotFound(let detail): return MicrosandboxError(code: .snapshotNotFound, message: detail)
-        case .SnapshotAlreadyExists(let detail): return MicrosandboxError(code: .snapshotAlreadyExists, message: detail)
-        case .ServiceNotFound(let detail): return MicrosandboxError(code: .serviceNotFound, message: detail)
-        case .ServiceAlreadyExists(let detail): return MicrosandboxError(code: .serviceAlreadyExists, message: detail)
-        case .ServiceError(let metadataJson, let detail):
-            return MicrosandboxError(
-                code: .serviceError,
-                message: detail,
-                serviceError: ServiceErrorDetails.decode(metadataJson: metadataJson)
-            )
-        case .Unsupported(let detail): return .unsupportedOperation(detail)
-        case .ConnectFailed(let detail): return .connectFailed(detail)
-        case .Transport(let detail): return .runtime(detail)
-        }
-    }
-    return .runtime(error.localizedDescription)
 }

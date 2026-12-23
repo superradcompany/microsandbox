@@ -168,14 +168,9 @@ public final class Sandbox: Sendable {
     }
 
     /// Create a ``RestoreBuilder`` to boot a new sandbox from a ``Snapshot``.
-    public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder {
+    public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) -> RestoreBuilder {
         let resolved = engine ?? snapshot.engine
         return RestoreBuilder(snapshot: snapshot, engine: resolved)
-    }
-
-    /// Create a ``RestoreBuilder`` with an explicit engine (non-throwing overload).
-    public static func restoreFrom(_ snapshot: Snapshot, engine: any SandboxEngine) -> RestoreBuilder {
-        RestoreBuilder(snapshot: snapshot, engine: engine)
     }
 
     // MARK: - Command Execution

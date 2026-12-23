@@ -4,7 +4,9 @@
 //! exchange. Both formats dispatch through the same serialized host operations.
 
 mod dispatch;
+mod executor;
 mod handler;
+mod legacy;
 mod resize;
 mod resize_memory;
 mod resize_observer;
@@ -15,6 +17,8 @@ mod windows;
 
 #[cfg(all(test, feature = "net"))]
 mod delivery_tests;
+#[cfg(all(test, feature = "net"))]
+mod legacy_tests;
 #[cfg(test)]
 mod tests;
 
@@ -27,11 +31,6 @@ pub use handler::ControlContext;
 pub use server::spawn_control_listener;
 pub(crate) use server::spawn_control_listener_with_handler;
 pub(crate) use unkernel::{
-    UnkernelCaptureAuthority, UnkernelControlHandler, UnkernelDiskAuthority, UnkernelExternalDisk,
-    UnkernelOwnedVolume, UnkernelOwnedVolumeSource,
+    UnkernelCaptureAuthority, UnkernelControlConfig, UnkernelControlHandler, UnkernelDiskAuthority,
+    UnkernelExternalDisk, UnkernelOwnedVolume, UnkernelOwnedVolumeSource,
 };
-
-mod executor;
-mod legacy;
-#[cfg(all(test, feature = "net"))]
-mod legacy_tests;

@@ -1,7 +1,6 @@
 //! `msb status` command — show sandbox status.
 
 use clap::Args;
-use microsandbox::ContextKind;
 use microsandbox::sandbox::{SandboxConfig, SandboxRecord, SandboxStatus};
 
 use crate::ui::{self, OutputFormat};
@@ -139,7 +138,7 @@ fn status_row(handle: &SandboxRecord) -> StatusRow {
         .as_ref()
         .map(format_ports)
         .unwrap_or_else(|| "-".to_string());
-    let runtime = extract_runtime(handle, config.as_ref());
+    let runtime = common::format_sandbox_runtime(handle.context_kind(), config.as_ref());
     let status = format!("{:?}", handle.status_snapshot());
     let (cpus, mem) = active_or_desired
         .as_ref()
@@ -161,7 +160,7 @@ fn status_row(handle: &SandboxRecord) -> StatusRow {
 fn status_json(handle: &SandboxRecord) -> serde_json::Value {
     let config = serde_json::from_str::<SandboxConfig>(handle.config_json()).ok();
     let status = format!("{:?}", handle.status_snapshot());
-    let runtime = extract_runtime(handle, config.as_ref());
+    let runtime = common::format_sandbox_runtime(handle.context_kind(), config.as_ref());
     let active_or_desired = resource_config(handle, config.as_ref());
     let resources = active_or_desired.as_ref().map(|c| &c.spec.resources);
 
@@ -178,15 +177,6 @@ fn status_json(handle: &SandboxRecord) -> serde_json::Value {
         "thp": resources.map(|r| r.thp.as_str()),
         "ports": config.as_ref().map(format_ports_raw).unwrap_or_default(),
     })
-}
-
-fn extract_runtime(handle: &SandboxRecord, config: Option<&SandboxConfig>) -> String {
-    if handle.context_kind() == ContextKind::Remote {
-        return "cloud".to_string();
-    }
-    config
-        .map(|c| c.effective_vm_backend().to_string())
-        .unwrap_or_else(|| "-".to_string())
 }
 
 /// Resolve the config whose resource allocations describe the sandbox now:

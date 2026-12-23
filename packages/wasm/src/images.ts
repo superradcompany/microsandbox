@@ -4,6 +4,7 @@
 import { detectMultiCpuBlocker, readOnlyDisk } from "@superradcompany/wakrun";
 import type { BlockDevice, HttpDiskSpec } from "unkernel";
 
+import { InvalidConfigError, MicrosandboxError, UnsupportedError } from "./errors.js";
 import { assertAarch64Elf } from "./initrd.js";
 import type {
   AgentdSource,
@@ -131,7 +132,26 @@ export class OpfsImageCache implements ImageCacheStore {
   }
 
   private filename(key: string): string {
-    return `${key.replace(/[^a-zA-Z0-9._-]/g, "_")}.img`;
+    if (!key) {
+      throw new InvalidConfigError("image cache key cannot be empty");
+    }
+    let encoded = "";
+    for (let i = 0; i < key.length; i++) {
+      const cu = key.charCodeAt(i);
+      const isSafe =
+        (cu >= 0x30 && cu <= 0x39) || // 0-9
+        (cu >= 0x41 && cu <= 0x5a) || // A-Z
+        (cu >= 0x61 && cu <= 0x7a) || // a-z
+        cu === 0x2d; // -
+      if (isSafe) {
+        encoded += key[i];
+      } else if (cu <= 0xff) {
+        encoded += `%${cu.toString(16).padStart(2, "0").toUpperCase()}`;
+      } else {
+        encoded += `%u${cu.toString(16).padStart(4, "0").toUpperCase()}`;
+      }
+    }
+    return `${encoded}.img`;
   }
 
   async has(key: string): Promise<boolean> {
@@ -270,6 +290,30 @@ async function fetchBytesWithProgress(
   return out;
 }
 
+async function verifyImageSha256(
+  bytes: Uint8Array,
+  expectedHex: string,
+  url: string,
+): Promise<void> {
+  const expected = expectedHex.trim().toLowerCase();
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new UnsupportedError("crypto.subtle is unavailable; cannot verify image sha256");
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await subtle.digest("SHA-256", copy);
+  const actual = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(
+    "",
+  );
+  if (actual !== expected) {
+    throw new MicrosandboxError(
+      "io",
+      `image sha256 mismatch for ${url}: expected ${expected}, got ${actual}`,
+    );
+  }
+}
+
 export interface ResolveImageDiskOptions {
   imageBaseUrl?: string | URL;
   cache?: ImageCacheMode;
@@ -317,14 +361,25 @@ export async function resolveImageDisk(
     if (store) {
       const cached = await store.get(url);
       if (cached && cached.length > 0) {
-        opts.onProgress?.({
-          asset: "image",
-          url,
-          loaded: cached.length,
-          total: cached.length,
-          fromCache: true,
-        });
-        return memoryRoDisk(cached);
+        let valid = true;
+        if (opts.sha256 !== undefined) {
+          try {
+            await verifyImageSha256(cached, opts.sha256, url);
+          } catch {
+            valid = false;
+            await store.delete(url).catch(() => {});
+          }
+        }
+        if (valid) {
+          opts.onProgress?.({
+            asset: "image",
+            url,
+            loaded: cached.length,
+            total: cached.length,
+            fromCache: true,
+          });
+          return memoryRoDisk(cached);
+        }
       }
       const fetched = await fetchBytesWithProgress(url, {
         asset: "image",
@@ -332,6 +387,9 @@ export async function resolveImageDisk(
         onProgress: opts.onProgress,
         fetchImpl: opts.fetchImpl,
       });
+      if (opts.sha256 !== undefined) {
+        await verifyImageSha256(fetched, opts.sha256, url);
+      }
       await store.put(url, fetched).catch(() => {});
       return memoryRoDisk(fetched);
     }
@@ -343,6 +401,9 @@ export async function resolveImageDisk(
     onProgress: opts.onProgress,
     fetchImpl: opts.fetchImpl,
   });
+  if (opts.sha256 !== undefined) {
+    await verifyImageSha256(fetched, opts.sha256, url);
+  }
   return memoryRoDisk(fetched);
 }
 
@@ -406,7 +467,7 @@ export async function resolveAgentdBytes(
       } catch (err) {
         if (isDefault) {
           throw new Error(
-            `bundled agentd-aarch64 not found at ${targetUrl.pathname}; run \`npm run prepare:assets\` or pass \`agentdBytes\` / \`agentd\` explicitly`,
+            `bundled agentd-aarch64 not found at ${targetUrl.pathname}; configure bundled assets or pass \`.agentd(...)\` explicitly`,
             { cause: err },
           );
         }
@@ -433,7 +494,7 @@ export async function resolveAgentdBytes(
   } catch (err) {
     if (isDefault) {
       throw new Error(
-        `failed to load bundled agentd-aarch64 from ${urlStr}; ensure assets are staged or pass \`agentd\` / \`agentdBytes\` (or use \`microsandboxVitePlugin()\`)`,
+        `failed to load bundled agentd-aarch64 from ${urlStr}; configure bundled assets or pass \`.agentd(...)\` (or use \`microsandboxVitePlugin()\`)`,
         { cause: err },
       );
     }

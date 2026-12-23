@@ -91,7 +91,7 @@ class FsEntry {
   });
 
   factory FsEntry.fromJson(Map<String, dynamic> json) => FsEntry(
-        name: (json['name'] as String?) ?? '',
+        name: (json['path'] as String?) ?? (json['name'] as String?) ?? '',
         kind: (json['kind'] as String?) ?? 'file',
         size: (json['size'] as num?)?.toInt() ?? 0,
         mode: (json['mode'] as num?)?.toInt() ?? 0,
@@ -329,8 +329,10 @@ class Volume {
   String get name => info.name;
 
   static VolumeBuilder builder(String name) => VolumeBuilder(name);
-  static Future<List<Volume>> list(WebViewBridgeEngine engine) => engine.listVolumes();
-  static Future<void> remove(String name, WebViewBridgeEngine engine) => engine.removeVolume(name);
+  static Future<List<Volume>> list([WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).listVolumes();
+  static Future<void> remove(String name, [WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).removeVolume(name);
 
   Future<void> destroy() => engine.removeVolume(name);
 }

@@ -15,6 +15,8 @@ import type {
 
 import type { ShareBackend, SnapshotStore } from "@superradcompany/wakrun";
 
+import type { SandboxConfig } from "./builders.js";
+
 export type {
   ShareBackend,
   ShareDirEntry,
@@ -80,8 +82,6 @@ export interface ExecRlimit {
   soft: number;
   hard: number;
 }
-
-import type { SandboxConfig } from "./builders.js";
 
 /** Guest network bootstrap payload produced by native `SmoltcpNetwork`. */
 export interface NativeNetworkBootstrap {

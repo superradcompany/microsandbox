@@ -5,6 +5,14 @@
 //! shared-memory registry. The catalog database is not touched on the
 //! per-sample path; lifecycle rows still flow through `DbWriteConnection`.
 
+#[cfg(unix)]
+use std::fs;
+#[cfg(windows)]
+use std::io;
+#[cfg(windows)]
+use std::iter;
+#[cfg(target_os = "macos")]
+use std::mem;
 use std::num::NonZero;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -15,7 +23,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use microsandbox_metrics::{GuestMemoryObservation, MetricsError, MetricsSlotWriter, SampleWrite};
+#[cfg(feature = "net")]
+use microsandbox_network::network::MetricsHandle as NetworkMetricsHandle;
+use msb_krun::{MetricsHandle as KrunMetricsHandle, VmControl, VmExecutionState, VmMetrics};
+use tokio::task;
+use tokio::time;
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{GetLastError, NO_ERROR},
@@ -66,39 +80,6 @@ pub trait NetworkMetrics: Send + Sync {
     }
 }
 
-impl NetworkMetrics for () {
-    fn tx_bytes(&self) -> u64 {
-        0
-    }
-
-    fn rx_bytes(&self) -> u64 {
-        0
-    }
-}
-
-#[cfg(feature = "net")]
-impl NetworkMetrics for microsandbox_network::network::MetricsHandle {
-    fn tx_bytes(&self) -> u64 {
-        microsandbox_network::network::MetricsHandle::tx_bytes(self)
-    }
-
-    fn rx_bytes(&self) -> u64 {
-        microsandbox_network::network::MetricsHandle::rx_bytes(self)
-    }
-
-    fn inbound_tcp_rejected(&self) -> Option<u64> {
-        Some(microsandbox_network::network::MetricsHandle::inbound_tcp_rejected(self))
-    }
-
-    fn outbound_tcp_rejected(&self) -> Option<u64> {
-        Some(microsandbox_network::network::MetricsHandle::outbound_tcp_rejected(self))
-    }
-
-    fn outbound_udp_evicted(&self) -> Option<u64> {
-        Some(microsandbox_network::network::MetricsHandle::outbound_udp_evicted(self))
-    }
-}
-
 /// Inputs for [`run_metrics_sampler`].
 pub struct MetricsSamplerSpec {
     /// Slot writer owning the sandbox's registry slot.
@@ -112,15 +93,15 @@ pub struct MetricsSamplerSpec {
     /// vCPU hotplug ceiling; CPU readings are clamped to `max_cpus * 100`.
     pub max_cpus: u8,
     /// VMM metrics source.
-    pub krun_metrics: msb_krun::MetricsHandle,
+    pub krun_metrics: KrunMetricsHandle,
     /// VM control for live memory size and pause-aware residency sampling.
-    pub vm_control: msb_krun::VmControl,
+    pub vm_control: VmControl,
     /// Last guest-confirmed configured allocation, shared with the resize authority.
     pub memory_limit: ConfirmedMemoryLimit,
     /// Optional runtime network byte counters.
     pub network_metrics: Option<Box<dyn NetworkMetrics>>,
     /// Host path of the writable upper image, when one exists.
-    pub upper_host_path: Option<std::path::PathBuf>,
+    pub upper_host_path: Option<PathBuf>,
 }
 
 /// Inputs for [`run_unkernel_metrics_sampler`].
@@ -152,13 +133,79 @@ struct ProcessResourceSample {
     disk_write_bytes: u64,
 }
 
+/// A worker process resource snapshot paired with the wall-clock moment it describes.
+struct PairedProcessSnapshot {
+    sample: ProcessResourceSample,
+    alive: bool,
+    at: Instant,
+    uncertainty: Duration,
+}
+
+/// A VMM metrics snapshot paired with the wall-clock moment it describes.
+///
+/// The counter and the clock cannot be read in one atomic step, so the
+/// snapshot is bracketed by two `Instant` reads: `at` is the bracket
+/// midpoint and `uncertainty` its width. Normally the width is microseconds;
+/// when the host deschedules this thread mid-read (observed during a
+/// concurrent VM boot) it grows to whatever the scheduler stole, and the
+/// sample window it bounds must not be trusted for rate math — pairing a
+/// multi-second counter delta with a one-second wall window is exactly how
+/// a 2-vCPU sandbox once read 592% CPU.
+struct PairedSnapshot {
+    metrics: VmMetrics,
+    at: Instant,
+    uncertainty: Duration,
+}
+
 /// Device allocation and a separately timestamped guest observation. Allocation
 /// is not a substitute for guest-reported usable total.
 #[derive(Default)]
 struct MemorySample<'a> {
     confirmed: Option<&'a ConfirmedMemoryLimit>,
     observation: Option<GuestMemoryObservation>,
-    source: Option<&'a msb_krun::MetricsHandle>,
+    source: Option<&'a KrunMetricsHandle>,
+}
+
+enum SampleWriteError {
+    Generation,
+    Other(MetricsError),
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl NetworkMetrics for () {
+    fn tx_bytes(&self) -> u64 {
+        0
+    }
+
+    fn rx_bytes(&self) -> u64 {
+        0
+    }
+}
+
+#[cfg(feature = "net")]
+impl NetworkMetrics for NetworkMetricsHandle {
+    fn tx_bytes(&self) -> u64 {
+        NetworkMetricsHandle::tx_bytes(self)
+    }
+
+    fn rx_bytes(&self) -> u64 {
+        NetworkMetricsHandle::rx_bytes(self)
+    }
+
+    fn inbound_tcp_rejected(&self) -> Option<u64> {
+        Some(NetworkMetricsHandle::inbound_tcp_rejected(self))
+    }
+
+    fn outbound_tcp_rejected(&self) -> Option<u64> {
+        Some(NetworkMetricsHandle::outbound_tcp_rejected(self))
+    }
+
+    fn outbound_udp_evicted(&self) -> Option<u64> {
+        Some(NetworkMetricsHandle::outbound_udp_evicted(self))
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -211,7 +258,7 @@ pub async fn run_metrics_sampler(spec: MetricsSamplerSpec) {
     }
 
     loop {
-        tokio::time::sleep(interval).await;
+        time::sleep(interval).await;
 
         let current = paired_snapshot(&krun_metrics, &vm_control).await;
         let wall_secs = current
@@ -319,7 +366,7 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
     }
 
     loop {
-        tokio::time::sleep(interval).await;
+        time::sleep(interval).await;
 
         let current = paired_process_snapshot(worker_pid).await;
         if !current.alive {
@@ -386,15 +433,8 @@ pub async fn run_unkernel_metrics_sampler(spec: UnkernelMetricsSamplerSpec) {
     }
 }
 
-struct PairedProcessSnapshot {
-    sample: ProcessResourceSample,
-    alive: bool,
-    at: Instant,
-    uncertainty: Duration,
-}
-
 async fn paired_process_snapshot(pid: u32) -> PairedProcessSnapshot {
-    tokio::task::spawn_blocking(move || {
+    task::spawn_blocking(move || {
         let before = Instant::now();
         let sampled = sample_process_metrics(pid);
         let after = Instant::now();
@@ -423,7 +463,7 @@ fn write_unkernel_sample(
         None => (0, 0),
     };
     let sample = SampleWrite {
-        sampled_at: chrono::Utc::now(),
+        sampled_at: Utc::now(),
         cpu_percent,
         vcpu_time_ns: Some(proc_sample.cpu_time_ns),
         memory_bytes: proc_sample.resident_bytes,
@@ -459,7 +499,9 @@ fn sample_process_metrics(pid: u32) -> Option<ProcessResourceSample> {
         fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     }
 
-    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: `libc::rusage_info_v2` is a plain C struct of integer fields where all-zero is valid.
+    let mut info: libc::rusage_info_v2 = unsafe { mem::zeroed() };
+    // SAFETY: `info` points to valid writable storage matching `RUSAGE_INFO_V2`.
     let rc = unsafe {
         libc::proc_pid_rusage(
             pid as libc::c_int,
@@ -472,6 +514,7 @@ fn sample_process_metrics(pid: u32) -> Option<ProcessResourceSample> {
     }
 
     let mut timebase = MachTimebaseInfo { numer: 1, denom: 1 };
+    // SAFETY: `timebase` is a valid, properly aligned `#[repr(C)]` output struct.
     unsafe {
         mach_timebase_info(&mut timebase);
     }
@@ -500,12 +543,13 @@ fn sample_process_metrics(pid: u32) -> Option<ProcessResourceSample> {
 
 #[cfg(target_os = "linux")]
 fn sample_process_metrics(pid: u32) -> Option<ProcessResourceSample> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = stat.rsplit_once(") ")?.1;
     let fields: Vec<&str> = after_comm.split_whitespace().collect();
     // Fields after ") ": 0=state, ..., 11=utime, 12=stime.
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
+    // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe POSIX query with no pointer arguments.
     let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
     let cpu_time_ns = u128::from(utime.saturating_add(stime))
         .saturating_mul(1_000_000_000)
@@ -513,17 +557,18 @@ fn sample_process_metrics(pid: u32) -> Option<ProcessResourceSample> {
         .unwrap_or(0)
         .min(u128::from(u64::MAX)) as u64;
 
-    let resident_bytes = std::fs::read_to_string(format!("/proc/{pid}/statm"))
+    let resident_bytes = fs::read_to_string(format!("/proc/{pid}/statm"))
         .ok()
         .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
         .map(|pages| {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query with no pointer arguments.
             let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
             pages.saturating_mul(page_size)
         });
 
     let mut disk_read_bytes = 0u64;
     let mut disk_write_bytes = 0u64;
-    if let Ok(io_text) = std::fs::read_to_string(format!("/proc/{pid}/io")) {
+    if let Ok(io_text) = fs::read_to_string(format!("/proc/{pid}/io")) {
         for line in io_text.lines() {
             if let Some(val) = line.strip_prefix("read_bytes:") {
                 disk_read_bytes = val.trim().parse().unwrap_or(0);
@@ -546,49 +591,30 @@ fn sample_process_metrics(_pid: u32) -> Option<ProcessResourceSample> {
     Some(ProcessResourceSample::default())
 }
 
-/// A VMM metrics snapshot paired with the wall-clock moment it describes.
-///
-/// The counter and the clock cannot be read in one atomic step, so the
-/// snapshot is bracketed by two `Instant` reads: `at` is the bracket
-/// midpoint and `uncertainty` its width. Normally the width is microseconds;
-/// when the host deschedules this thread mid-read (observed during a
-/// concurrent VM boot) it grows to whatever the scheduler stole, and the
-/// sample window it bounds must not be trusted for rate math — pairing a
-/// multi-second counter delta with a one-second wall window is exactly how
-/// a 2-vCPU sandbox once read 592% CPU.
-struct PairedSnapshot {
-    metrics: msb_krun::VmMetrics,
-    at: Instant,
-    uncertainty: Duration,
-}
-
 async fn paired_snapshot(
-    krun_metrics: &msb_krun::MetricsHandle,
-    vm_control: &msb_krun::VmControl,
+    krun_metrics: &KrunMetricsHandle,
+    vm_control: &VmControl,
 ) -> PairedSnapshot {
     // Use the completed VMM boundary, including checkpoint pauses. A transition
     // racing this observation may permit one final scan or defer one until the
     // next tick; it never blocks pause/resume or caches unrelated counters.
     let paused = matches!(
         vm_control.execution_state(),
-        Some(msb_krun::VmExecutionState::Paused(_))
+        Some(VmExecutionState::Paused(_))
     );
     snapshot_off_worker(krun_metrics, paused).await
 }
 
 /// Takes the snapshot on the blocking pool: the residency scan can take hundreds of
 /// milliseconds on a large guest, and the runtime's few workers carry the agent relays.
-async fn snapshot_off_worker(
-    krun_metrics: &msb_krun::MetricsHandle,
-    paused: bool,
-) -> PairedSnapshot {
+async fn snapshot_off_worker(krun_metrics: &KrunMetricsHandle, paused: bool) -> PairedSnapshot {
     let krun_metrics = krun_metrics.clone();
-    tokio::task::spawn_blocking(move || snapshot(&krun_metrics, paused))
+    task::spawn_blocking(move || snapshot(&krun_metrics, paused))
         .await
         .expect("metrics snapshot task panicked")
 }
 
-fn snapshot(krun_metrics: &msb_krun::MetricsHandle, paused: bool) -> PairedSnapshot {
+fn snapshot(krun_metrics: &KrunMetricsHandle, paused: bool) -> PairedSnapshot {
     let before = Instant::now();
     let metrics = if paused {
         krun_metrics.aggregate_snapshot_without_host_residency()
@@ -610,10 +636,7 @@ fn pairing_is_reliable(pairing_skew_secs: f64, wall_secs: f64) -> bool {
     wall_secs > 0.0 && pairing_skew_secs <= wall_secs * MAX_PAIRING_SKEW_RATIO
 }
 
-fn connect_guest_memory_invalidation(
-    metrics: &msb_krun::MetricsHandle,
-    writer: &MetricsSlotWriter,
-) {
+fn connect_guest_memory_invalidation(metrics: &KrunMetricsHandle, writer: &MetricsSlotWriter) {
     let writer = writer.clone();
     metrics.register_guest_memory_invalidator(move || {
         // Native invalidation owns the same lock as publication. This callback
@@ -626,8 +649,8 @@ fn connect_guest_memory_invalidation(
 }
 
 fn memory_sample<'a>(
-    metrics: &'a msb_krun::MetricsHandle,
-    control: &msb_krun::VmControl,
+    metrics: &'a KrunMetricsHandle,
+    control: &VmControl,
     confirmed: &'a ConfirmedMemoryLimit,
 ) -> MemorySample<'a> {
     // Read device/execution state before entering the native observation lock.
@@ -635,7 +658,7 @@ fn memory_sample<'a>(
     // indeterminate VM conservatively publishes no observation.
     let running = matches!(
         control.execution_state(),
-        Some(msb_krun::VmExecutionState::Running { .. })
+        Some(VmExecutionState::Running { .. })
     );
     MemorySample {
         confirmed: Some(confirmed),
@@ -655,15 +678,10 @@ fn guest_memory_observation(report: msb_krun::GuestMemoryObservation) -> GuestMe
     }
 }
 
-enum SampleWriteError {
-    Generation,
-    Other(MetricsError),
-}
-
 fn write_sample(
     writer: &MetricsSlotWriter,
     cpu_percent: Option<f32>,
-    krun: &msb_krun::VmMetrics,
+    krun: &VmMetrics,
     memory: MemorySample<'_>,
     network_metrics: Option<&dyn NetworkMetrics>,
     upper_host_path: Option<&Path>,
@@ -674,9 +692,9 @@ fn write_sample(
         None => (0, 0),
     };
     let (upper_used_bytes, upper_free_bytes) =
-        upper_filesystem_metrics(krun, upper_stale_after, chrono::Utc::now());
+        upper_filesystem_metrics(krun, upper_stale_after, Utc::now());
     let mut sample = SampleWrite {
-        sampled_at: chrono::Utc::now(),
+        sampled_at: Utc::now(),
         cpu_percent,
         vcpu_time_ns: krun.cpu.vcpu_time_ns,
         memory_bytes: None,
@@ -727,7 +745,7 @@ fn upper_host_allocated_bytes(path: Option<&Path>) -> Option<u64> {
     let path = path?;
     #[cfg(unix)]
     {
-        let metadata = std::fs::metadata(path).ok()?;
+        let metadata = fs::metadata(path).ok()?;
         Some(metadata.blocks().saturating_mul(512))
     }
     #[cfg(windows)]
@@ -737,18 +755,20 @@ fn upper_host_allocated_bytes(path: Option<&Path>) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn windows_allocated_file_bytes(path: &Path) -> std::io::Result<u64> {
+fn windows_allocated_file_bytes(path: &Path) -> io::Result<u64> {
     let mut high = 0_u32;
     let path_wide = path
         .as_os_str()
         .encode_wide()
-        .chain(std::iter::once(0))
+        .chain(iter::once(0))
         .collect::<Vec<_>>();
+    // SAFETY: `path_wide` is NUL-terminated UTF-16 and `high` is valid writable output storage.
     let low = unsafe { GetCompressedFileSizeW(path_wide.as_ptr(), &mut high) };
     if low == u32::MAX {
+        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
         let error = unsafe { GetLastError() };
         if error != NO_ERROR {
-            return Err(std::io::Error::from_raw_os_error(error as i32));
+            return Err(io::Error::from_raw_os_error(error as i32));
         }
     }
 
@@ -756,9 +776,9 @@ fn windows_allocated_file_bytes(path: &Path) -> std::io::Result<u64> {
 }
 
 fn upper_filesystem_metrics(
-    krun: &msb_krun::VmMetrics,
+    krun: &VmMetrics,
     stale_after: Duration,
-    now: chrono::DateTime<chrono::Utc>,
+    now: DateTime<Utc>,
 ) -> (Option<u64>, Option<u64>) {
     let (Some(used), Some(free), Some(sampled_at_ms)) = (
         krun.filesystem.upper_used_bytes,
@@ -778,7 +798,7 @@ fn upper_filesystem_metrics(
 fn upper_filesystem_sample_is_fresh(
     sampled_at_ms: u64,
     stale_after: Duration,
-    now: chrono::DateTime<chrono::Utc>,
+    now: DateTime<Utc>,
 ) -> bool {
     let now_ms = now.timestamp_millis();
     if now_ms < 0 {

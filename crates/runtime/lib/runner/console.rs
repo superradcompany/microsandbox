@@ -10,6 +10,8 @@
 #[cfg(windows)]
 use std::ffi::OsString;
 use std::io;
+use std::mem;
+use std::ops::Deref;
 #[cfg(unix)]
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -30,8 +32,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
-#[cfg(unix)]
-use tokio::task::JoinHandle;
+#[cfg(windows)]
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::task::{self, JoinHandle};
+
+use super::workload_control::WorkloadControl;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -101,9 +107,9 @@ pub struct ByteQueueSnapshot {
 /// agent".
 pub struct ConsoleSharedState {
     /// Trusted lifecycle control shares no capacity with SDK input.
-    pub(crate) workload_control: Arc<super::workload_control::WorkloadControl>,
+    pub(crate) workload_control: Arc<WorkloadControl>,
     /// User pause or recovery fence for new guest operations and idle policy.
-    pub resident_paused: Arc<std::sync::atomic::AtomicBool>,
+    pub resident_paused: Arc<AtomicBool>,
     /// Guest → Host: console TX thread pushes byte chunks, relay pops them.
     pub tx_ring: ByteQueue,
 
@@ -123,7 +129,7 @@ pub struct ConsoleSharedState {
     pub rx_capacity_wake: WakePipe,
 
     /// Whether a relay write has been blocked on this input lane for 60 seconds.
-    pub(crate) input_stalled: tokio::sync::watch::Sender<bool>,
+    pub(crate) input_stalled: watch::Sender<bool>,
 
     /// Stops blocked console producers during teardown.
     closed: AtomicBool,
@@ -152,7 +158,7 @@ pub struct AgentConsoleBackend {
 
 #[cfg(windows)]
 pub(crate) struct AgentConsolePipeBridge {
-    task: tokio::task::JoinHandle<()>,
+    task: JoinHandle<()>,
 }
 
 /// Bridges an out-of-process Unix stream (such as the `unkernel` host worker's
@@ -176,15 +182,15 @@ impl ConsoleSharedState {
     /// Create shared state with a specific byte capacity in each direction.
     pub fn with_capacity(byte_capacity: usize) -> Self {
         Self {
-            workload_control: super::workload_control::WorkloadControl::new(),
-            resident_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            workload_control: WorkloadControl::new(),
+            resident_paused: Arc::new(AtomicBool::new(false)),
             tx_ring: ByteQueue::new(byte_capacity),
             rx_ring: ByteQueue::new(byte_capacity),
             tx_wake: WakePipe::new(),
             rx_wake: WakePipe::new(),
             tx_capacity_wake: WakePipe::new(),
             rx_capacity_wake: WakePipe::new(),
-            input_stalled: tokio::sync::watch::channel(false).0,
+            input_stalled: watch::channel(false).0,
             closed: AtomicBool::new(false),
         }
     }
@@ -202,6 +208,112 @@ impl ConsoleSharedState {
     /// Return whether no more console data should be admitted.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    async fn bridge_bidirectional<R, W>(self: Arc<Self>, reader: R, writer: W) -> io::Result<()>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let reader_shared = Arc::clone(&self);
+        let mut reader_task =
+            tokio::spawn(async move { reader_shared.bridge_guest_to_host(reader).await });
+        let mut writer_task = tokio::spawn(async move { self.bridge_host_to_guest(writer).await });
+
+        tokio::select! {
+            result = &mut reader_task => {
+                writer_task.abort();
+                result.map_err(io::Error::other)?
+            }
+            result = &mut writer_task => {
+                reader_task.abort();
+                result.map_err(io::Error::other)?
+            }
+        }
+    }
+
+    async fn bridge_guest_to_host<R: AsyncRead + Unpin>(
+        self: Arc<Self>,
+        mut reader: R,
+    ) -> io::Result<()> {
+        let mut buf = vec![0u8; STREAM_BRIDGE_BUFFER_SIZE];
+
+        loop {
+            if self.is_closed() {
+                return Ok(());
+            }
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+
+            Arc::clone(&self)
+                .push_tx_lossless(Bytes::copy_from_slice(&buf[..n]))
+                .await;
+            self.tx_wake.wake();
+        }
+    }
+
+    async fn bridge_host_to_guest<W: AsyncWrite + Unpin>(
+        self: Arc<Self>,
+        mut writer: W,
+    ) -> io::Result<()> {
+        loop {
+            if self.is_closed() {
+                return Ok(());
+            }
+            let mut wrote = false;
+            while let Some(chunk) = self.rx_ring.pop() {
+                writer.write_all(&chunk).await?;
+                drop(chunk);
+                self.rx_capacity_wake.wake();
+                wrote = true;
+            }
+
+            if wrote {
+                writer.flush().await?;
+                continue;
+            }
+
+            self.rx_wake.drain();
+            if self.rx_ring.queued_bytes() != 0 {
+                continue;
+            }
+            let shared_for_wait = Arc::clone(&self);
+            let _ = task::spawn_blocking(move || {
+                shared_for_wait
+                    .rx_wake
+                    .wait_timeout(STREAM_BRIDGE_WAIT_TIMEOUT)
+            })
+            .await;
+        }
+    }
+
+    async fn push_tx_lossless(self: Arc<Self>, mut chunk: Bytes) {
+        loop {
+            match self.tx_ring.push(chunk) {
+                Ok(()) => return,
+                Err(returned) => {
+                    chunk = returned;
+                    if self.is_closed() {
+                        return;
+                    }
+
+                    // Drain then re-check before sleeping so a pop racing this transition cannot be lost.
+                    self.tx_capacity_wake.drain();
+                    if self.tx_ring.can_fit(chunk.len()) {
+                        continue;
+                    }
+                    let shared_for_wait = Arc::clone(&self);
+                    let _ = task::spawn_blocking(move || {
+                        shared_for_wait
+                            .tx_capacity_wake
+                            .wait_timeout(STREAM_BRIDGE_WAIT_TIMEOUT)
+                    })
+                    .await;
+                }
+            }
+        }
     }
 }
 
@@ -320,21 +432,7 @@ impl QueuedBytes {
     fn into_unqueued(mut self) -> Bytes {
         let remaining = self.charge.remaining;
         self.charge.release(remaining);
-        std::mem::take(&mut self.bytes)
-    }
-}
-
-impl AsRef<[u8]> for QueuedBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl std::ops::Deref for QueuedBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_ref()
+        mem::take(&mut self.bytes)
     }
 }
 
@@ -346,12 +444,6 @@ impl ByteCharge {
         }
         self.remaining -= bytes;
         self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
-    }
-}
-
-impl Drop for ByteCharge {
-    fn drop(&mut self) {
-        self.release(self.remaining);
     }
 }
 
@@ -380,8 +472,8 @@ impl AgentConsolePipeBridge {
     pub(crate) fn spawn(
         pipe_name: impl Into<OsString>,
         shared: Arc<ConsoleSharedState>,
-        handle: &tokio::runtime::Handle,
-    ) -> std::io::Result<Self> {
+        handle: &Handle,
+    ) -> io::Result<Self> {
         let pipe_name = pipe_name.into();
         let server = {
             let _guard = handle.enter();
@@ -392,12 +484,47 @@ impl AgentConsolePipeBridge {
         };
 
         let task = handle.spawn(async move {
-            if let Err(error) = run_agent_console_pipe_bridge(server, shared).await {
+            if let Err(error) = Self::run(server, shared).await {
                 tracing::warn!(error = %error, "agent console named-pipe bridge stopped");
             }
         });
 
         Ok(Self { task })
+    }
+
+    async fn run(server: NamedPipeServer, shared: Arc<ConsoleSharedState>) -> io::Result<()> {
+        server.connect().await?;
+        tracing::debug!("agent console named-pipe bridge connected");
+
+        let (reader, writer) = tokio::io::split(server);
+        shared.bridge_bidirectional(reader, writer).await
+    }
+}
+
+#[cfg(unix)]
+impl AgentConsoleStreamBridge {
+    /// Spawn a background task that accepts one Unix stream connection on
+    /// `listener` and bridges bytes bidirectionally with `shared`.
+    pub fn spawn(listener: UnixListener, shared: Arc<ConsoleSharedState>) -> Self {
+        let task = tokio::spawn(async move {
+            if let Err(err) = Self::run(listener, shared).await {
+                tracing::debug!(error = %err, "agent console stream bridge ended");
+            }
+        });
+        Self { task }
+    }
+
+    /// Abort the background bridge task during teardown.
+    pub fn abort(&self) {
+        self.task.abort();
+    }
+
+    async fn run(listener: UnixListener, shared: Arc<ConsoleSharedState>) -> io::Result<()> {
+        let (stream, _) = listener.accept().await?;
+        tracing::debug!("agent console unix-stream bridge connected");
+
+        let (reader, writer) = tokio::io::split(stream);
+        shared.bridge_bidirectional(reader, writer).await
     }
 }
 
@@ -411,8 +538,35 @@ impl Default for ConsoleSharedState {
     }
 }
 
+impl AsRef<[u8]> for QueuedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Deref for QueuedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
+impl Drop for ByteCharge {
+    fn drop(&mut self) {
+        self.release(self.remaining);
+    }
+}
+
 #[cfg(windows)]
 impl Drop for AgentConsolePipeBridge {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AgentConsoleStreamBridge {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -507,164 +661,6 @@ impl ConsolePortBackend for AgentConsoleBackend {
                 .shared
                 .tx_capacity_wake
                 .wait_timeout(Duration::from_secs(60));
-        }
-    }
-}
-
-#[cfg(unix)]
-impl AgentConsoleStreamBridge {
-    /// Spawn a background task that accepts one Unix stream connection on
-    /// `listener` and bridges bytes bidirectionally with `shared`.
-    pub fn spawn(listener: UnixListener, shared: Arc<ConsoleSharedState>) -> Self {
-        let task = tokio::spawn(async move {
-            if let Err(err) = run_agent_console_stream_bridge(listener, shared).await {
-                tracing::debug!(error = %err, "agent console stream bridge ended");
-            }
-        });
-        Self { task }
-    }
-
-    /// Abort the background bridge task during teardown.
-    pub fn abort(&self) {
-        self.task.abort();
-    }
-}
-
-#[cfg(unix)]
-impl Drop for AgentConsoleStreamBridge {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-#[cfg(unix)]
-async fn run_agent_console_stream_bridge(
-    listener: UnixListener,
-    shared: Arc<ConsoleSharedState>,
-) -> io::Result<()> {
-    let (stream, _) = listener.accept().await?;
-    tracing::debug!("agent console unix-stream bridge connected");
-
-    let (reader, writer) = tokio::io::split(stream);
-    run_bidirectional_console_bridge(reader, writer, shared).await
-}
-
-#[cfg(windows)]
-async fn run_agent_console_pipe_bridge(
-    server: NamedPipeServer,
-    shared: Arc<ConsoleSharedState>,
-) -> io::Result<()> {
-    server.connect().await?;
-    tracing::debug!("agent console named-pipe bridge connected");
-
-    let (reader, writer) = tokio::io::split(server);
-    run_bidirectional_console_bridge(reader, writer, shared).await
-}
-
-async fn run_bidirectional_console_bridge<R, W>(
-    reader: R,
-    writer: W,
-    shared: Arc<ConsoleSharedState>,
-) -> io::Result<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let reader_shared = Arc::clone(&shared);
-    let mut reader_task =
-        tokio::spawn(async move { bridge_guest_to_host(reader, reader_shared).await });
-    let mut writer_task = tokio::spawn(async move { bridge_host_to_guest(writer, shared).await });
-
-    tokio::select! {
-        result = &mut reader_task => {
-            writer_task.abort();
-            result.map_err(std::io::Error::other)?
-        }
-        result = &mut writer_task => {
-            reader_task.abort();
-            result.map_err(std::io::Error::other)?
-        }
-    }
-}
-
-async fn bridge_guest_to_host<R: AsyncRead + Unpin>(
-    mut reader: R,
-    shared: Arc<ConsoleSharedState>,
-) -> std::io::Result<()> {
-    let mut buf = vec![0u8; STREAM_BRIDGE_BUFFER_SIZE];
-
-    loop {
-        if shared.is_closed() {
-            return Ok(());
-        }
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(());
-        }
-
-        push_queue_lossless(Arc::clone(&shared), Bytes::copy_from_slice(&buf[..n])).await;
-        shared.tx_wake.wake();
-    }
-}
-
-async fn bridge_host_to_guest<W: AsyncWrite + Unpin>(
-    mut writer: W,
-    shared: Arc<ConsoleSharedState>,
-) -> std::io::Result<()> {
-    loop {
-        if shared.is_closed() {
-            return Ok(());
-        }
-        let mut wrote = false;
-        while let Some(chunk) = shared.rx_ring.pop() {
-            writer.write_all(&chunk).await?;
-            drop(chunk);
-            shared.rx_capacity_wake.wake();
-            wrote = true;
-        }
-
-        if wrote {
-            writer.flush().await?;
-            continue;
-        }
-
-        shared.rx_wake.drain();
-        if shared.rx_ring.queued_bytes() != 0 {
-            continue;
-        }
-        let shared_for_wait = Arc::clone(&shared);
-        let _ = tokio::task::spawn_blocking(move || {
-            shared_for_wait
-                .rx_wake
-                .wait_timeout(STREAM_BRIDGE_WAIT_TIMEOUT)
-        })
-        .await;
-    }
-}
-
-async fn push_queue_lossless(shared: Arc<ConsoleSharedState>, mut chunk: Bytes) {
-    loop {
-        match shared.tx_ring.push(chunk) {
-            Ok(()) => return,
-            Err(returned) => {
-                chunk = returned;
-                if shared.is_closed() {
-                    return;
-                }
-
-                // Drain then re-check before sleeping so a pop racing this transition cannot be lost.
-                shared.tx_capacity_wake.drain();
-                if shared.tx_ring.can_fit(chunk.len()) {
-                    continue;
-                }
-                let shared_for_wait = Arc::clone(&shared);
-                let _ = tokio::task::spawn_blocking(move || {
-                    shared_for_wait
-                        .tx_capacity_wake
-                        .wait_timeout(STREAM_BRIDGE_WAIT_TIMEOUT)
-                })
-                .await;
-            }
         }
     }
 }

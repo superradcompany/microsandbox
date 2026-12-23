@@ -48,11 +48,13 @@ import dev.microsandbox.SandboxModificationPlan
 import dev.microsandbox.SandboxPage
 import dev.microsandbox.SandboxPingResult
 import dev.microsandbox.SandboxRuntimeException
+import dev.microsandbox.SandboxRuntimeName
 import dev.microsandbox.SandboxStatus
 import dev.microsandbox.SandboxTouchResult
 import dev.microsandbox.SnapshotCaptureOptions
 import dev.microsandbox.SnapshotMetadata
 import dev.microsandbox.SuspendResult
+import dev.microsandbox.UnsupportedException
 import dev.microsandbox.VolumeCreateSpec
 import dev.microsandbox.VolumeInfo
 import dev.microsandbox.jsonObject
@@ -227,8 +229,8 @@ class AndroidWebViewEngine(
     }
 
     override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult {
-        if (config.runtime == dev.microsandbox.SandboxRuntimeName.VM) {
-            throw dev.microsandbox.UnsupportedException(
+        if (config.runtime == SandboxRuntimeName.VM) {
+            throw UnsupportedException(
                 "runtime(\"vm\") requires desktop NativeRuntimeEngine.local(); AndroidWebViewEngine runs \"wasm\"",
             )
         }
@@ -245,8 +247,8 @@ class AndroidWebViewEngine(
     }
 
     override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult {
-        if (config.runtime == dev.microsandbox.SandboxRuntimeName.VM) {
-            throw dev.microsandbox.UnsupportedException(
+        if (config.runtime == SandboxRuntimeName.VM) {
+            throw UnsupportedException(
                 "runtime(\"vm\") requires desktop NativeRuntimeEngine.local(); AndroidWebViewEngine runs \"wasm\"",
             )
         }
@@ -606,6 +608,11 @@ class AndroidWebViewEngine(
     }
 
     override suspend fun restoreSnapshot(snapshotNameOrId: String, overrides: RestoreOverrides): SandboxCreateResult {
+        if (overrides.runtime == SandboxRuntimeName.VM) {
+            throw UnsupportedException(
+                "runtime(\"vm\") requires desktop NativeRuntimeEngine.local(); AndroidWebViewEngine runs \"wasm\"",
+            )
+        }
         val res = callRpcObject("msb.snapshot.restore", overrides.toJson(snapshotNameOrId))
         val restored = parseCreateResult(res)
         activeSandboxes[restored.sandboxId] = restored.name

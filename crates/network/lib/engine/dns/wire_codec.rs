@@ -5,6 +5,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use thiserror::Error;
+
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
@@ -17,6 +19,13 @@ pub const DNS_TYPE_AAAA: u16 = 28;
 
 const DNS_CLASS_IN: u16 = 1;
 const DNS_HEADER_LEN: usize = 12;
+const DNS_QUESTION_TAIL_LEN: usize = 4;
+const DNS_RR_HEADER_LEN: usize = 10;
+const DNS_FLAG_RECURSION_DESIRED: u16 = 0x0100;
+const DNS_FLAG_RESPONSE: u16 = 0x8000;
+const DNS_FLAG_RCODE_MASK: u16 = 0x000f;
+const DNS_LABEL_TYPE_MASK: u8 = 0xc0;
+const DNS_POINTER_OFFSET_MASK: u8 = 0x3f;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_WIRE_NAME_LEN: usize = 255;
 const MAX_POINTER_JUMPS: usize = 16;
@@ -24,6 +33,56 @@ const MAX_POINTER_JUMPS: usize = 16;
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Errors produced while encoding a DNS query or decoding an RFC 1035 DNS response.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DnsWireError {
+    /// Query name was empty or contained only dots.
+    #[error("DNS query name must not be empty")]
+    EmptyName,
+
+    /// A label was empty or exceeded the 63-byte RFC 1035 limit.
+    #[error("invalid DNS label `{label}` in `{name}`")]
+    InvalidLabel {
+        /// The offending label.
+        label: String,
+        /// Full input name.
+        name: String,
+    },
+
+    /// Encoded wire name exceeded the 255-byte RFC 1035 limit.
+    #[error("DNS query name `{0}` exceeds {MAX_WIRE_NAME_LEN} wire bytes")]
+    NameTooLong(String),
+
+    /// Response packet was truncated before the 12-byte header or within a section.
+    #[error("truncated DNS {0}")]
+    Truncated(&'static str),
+
+    /// Response transaction ID did not match the query ID.
+    #[error("DNS response ID mismatch: expected {expected}, got {actual}")]
+    IdMismatch {
+        /// Transaction ID sent in the query.
+        expected: u16,
+        /// Transaction ID observed in the response.
+        actual: u16,
+    },
+
+    /// Packet did not set the RFC 1035 QR response bit.
+    #[error("DNS packet is not a response (QR=0)")]
+    NotAResponse,
+
+    /// Name compression pointers exceeded the loop guard.
+    #[error("DNS compression pointer loop detected")]
+    PointerLoop,
+
+    /// Name compression pointer targeted an offset outside the packet.
+    #[error("DNS compression pointer out of bounds")]
+    PointerOutOfBounds,
+
+    /// Label length byte carried an unsupported RFC 1035 label type prefix.
+    #[error("unsupported DNS label type {0:#04x}")]
+    UnsupportedLabelType(u8),
+}
 
 /// Parsed IP answers extracted from an RFC 1035 DNS response packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,21 +96,120 @@ pub struct DnsWireResponse {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl DnsWireResponse {
+    /// Parse an RFC 1035 DNS response packet and return its `rcode`, `A`/`AAAA` answers, and min TTL.
+    pub fn parse(expected_id: u16, packet: &[u8]) -> Result<Self, DnsWireError> {
+        if packet.len() < DNS_HEADER_LEN {
+            return Err(DnsWireError::Truncated("12-byte header"));
+        }
+
+        let id = u16::from_be_bytes([packet[0], packet[1]]);
+        if id != expected_id {
+            return Err(DnsWireError::IdMismatch {
+                expected: expected_id,
+                actual: id,
+            });
+        }
+
+        let flags = u16::from_be_bytes([packet[2], packet[3]]);
+        if (flags & DNS_FLAG_RESPONSE) == 0 {
+            return Err(DnsWireError::NotAResponse);
+        }
+
+        let rcode = (flags & DNS_FLAG_RCODE_MASK) as u8;
+        let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+        let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+
+        let mut offset = DNS_HEADER_LEN;
+
+        // Skip question entries.
+        for _ in 0..qdcount {
+            offset = skip_dns_name(packet, offset)?;
+            if offset + DNS_QUESTION_TAIL_LEN > packet.len() {
+                return Err(DnsWireError::Truncated("question section"));
+            }
+            offset += DNS_QUESTION_TAIL_LEN;
+        }
+
+        let mut ips = Vec::new();
+        let mut min_ttl_secs: Option<u32> = None;
+
+        for _ in 0..ancount {
+            offset = skip_dns_name(packet, offset)?;
+            if offset + DNS_RR_HEADER_LEN > packet.len() {
+                return Err(DnsWireError::Truncated("answer header"));
+            }
+
+            let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+            let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+            let ttl = u32::from_be_bytes([
+                packet[offset + 4],
+                packet[offset + 5],
+                packet[offset + 6],
+                packet[offset + 7],
+            ]);
+            let rdlength = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
+            offset += DNS_RR_HEADER_LEN;
+
+            if offset + rdlength > packet.len() {
+                return Err(DnsWireError::Truncated("answer RDATA"));
+            }
+
+            let rdata = &packet[offset..offset + rdlength];
+            offset += rdlength;
+
+            if rclass != DNS_CLASS_IN {
+                continue;
+            }
+
+            let parsed = match (rtype, rdlength) {
+                (DNS_TYPE_A, 4) => Some(IpAddr::V4(Ipv4Addr::new(
+                    rdata[0], rdata[1], rdata[2], rdata[3],
+                ))),
+                (DNS_TYPE_AAAA, 16) => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(rdata);
+                    Some(IpAddr::V6(Ipv6Addr::from(octets)))
+                }
+                _ => None,
+            };
+
+            if let Some(ip) = parsed {
+                ips.push(ip);
+                min_ttl_secs = Some(min_ttl_secs.map_or(ttl, |cur| cur.min(ttl)));
+            }
+        }
+
+        Ok(Self {
+            rcode,
+            ips,
+            min_ttl_secs,
+        })
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
 /// Encode a standard recursive DNS query (`RD=1`, `QDCOUNT=1`, `QCLASS=IN`) for `name` and `qtype`.
-pub fn build_dns_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
+pub fn build_dns_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, DnsWireError> {
     let trimmed = name.trim().trim_end_matches('.');
     if trimmed.is_empty() {
-        return Err("DNS query name must not be empty".to_owned());
+        return Err(DnsWireError::EmptyName);
     }
 
     let mut wire_name = Vec::with_capacity(trimmed.len() + 2);
     for label in trimmed.split('.') {
         let bytes = label.as_bytes();
         if bytes.is_empty() || bytes.len() > MAX_LABEL_LEN {
-            return Err(format!("invalid DNS label `{label}` in `{name}`"));
+            return Err(DnsWireError::InvalidLabel {
+                label: label.to_owned(),
+                name: name.to_owned(),
+            });
         }
         wire_name.push(bytes.len() as u8);
         wire_name.extend_from_slice(bytes);
@@ -59,12 +217,12 @@ pub fn build_dns_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, Strin
     wire_name.push(0x00);
 
     if wire_name.len() > MAX_WIRE_NAME_LEN {
-        return Err(format!("DNS query name `{name}` exceeds 255 wire bytes"));
+        return Err(DnsWireError::NameTooLong(name.to_owned()));
     }
 
-    let mut packet = Vec::with_capacity(DNS_HEADER_LEN + wire_name.len() + 4);
-    packet.extend_from_slice(&id.to_be_bytes()); // ID
-    packet.extend_from_slice(&0x0100u16.to_be_bytes()); // Flags: standard query, RD=1
+    let mut packet = Vec::with_capacity(DNS_HEADER_LEN + wire_name.len() + DNS_QUESTION_TAIL_LEN);
+    packet.extend_from_slice(&id.to_be_bytes());
+    packet.extend_from_slice(&DNS_FLAG_RECURSION_DESIRED.to_be_bytes());
     packet.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
     packet.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
     packet.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
@@ -77,141 +235,56 @@ pub fn build_dns_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, Strin
 }
 
 /// Parse an RFC 1035 DNS response packet and return its `rcode`, `A`/`AAAA` answers, and min TTL.
-pub fn parse_dns_ip_answers(expected_id: u16, packet: &[u8]) -> Result<DnsWireResponse, String> {
-    if packet.len() < DNS_HEADER_LEN {
-        return Err("DNS response shorter than 12-byte header".to_owned());
-    }
-
-    let id = u16::from_be_bytes([packet[0], packet[1]]);
-    if id != expected_id {
-        return Err(format!(
-            "DNS response ID mismatch: expected {expected_id}, got {id}"
-        ));
-    }
-
-    let flags = u16::from_be_bytes([packet[2], packet[3]]);
-    if (flags & 0x8000) == 0 {
-        return Err("DNS packet is not a response (QR=0)".to_owned());
-    }
-
-    let rcode = (flags & 0x000f) as u8;
-    let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
-    let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
-
-    let mut offset = DNS_HEADER_LEN;
-
-    // Skip question entries.
-    for _ in 0..qdcount {
-        offset = skip_dns_name(packet, offset)?;
-        if offset + 4 > packet.len() {
-            return Err("truncated DNS question section".to_owned());
-        }
-        offset += 4; // QTYPE + QCLASS
-    }
-
-    let mut ips = Vec::new();
-    let mut min_ttl_secs: Option<u32> = None;
-
-    for _ in 0..ancount {
-        offset = skip_dns_name(packet, offset)?;
-        if offset + 10 > packet.len() {
-            return Err("truncated DNS answer header".to_owned());
-        }
-
-        let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
-        let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
-        let ttl = u32::from_be_bytes([
-            packet[offset + 4],
-            packet[offset + 5],
-            packet[offset + 6],
-            packet[offset + 7],
-        ]);
-        let rdlength = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
-        offset += 10;
-
-        if offset + rdlength > packet.len() {
-            return Err("truncated DNS answer RDATA".to_owned());
-        }
-
-        let rdata = &packet[offset..offset + rdlength];
-        offset += rdlength;
-
-        if rclass != DNS_CLASS_IN {
-            continue;
-        }
-
-        let parsed = match (rtype, rdlength) {
-            (DNS_TYPE_A, 4) => Some(IpAddr::V4(Ipv4Addr::new(
-                rdata[0], rdata[1], rdata[2], rdata[3],
-            ))),
-            (DNS_TYPE_AAAA, 16) => {
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(rdata);
-                Some(IpAddr::V6(Ipv6Addr::from(octets)))
-            }
-            _ => None,
-        };
-
-        if let Some(ip) = parsed {
-            ips.push(ip);
-            min_ttl_secs = Some(min_ttl_secs.map_or(ttl, |cur| cur.min(ttl)));
-        }
-    }
-
-    Ok(DnsWireResponse {
-        rcode,
-        ips,
-        min_ttl_secs,
-    })
+pub fn parse_dns_ip_answers(
+    expected_id: u16,
+    packet: &[u8],
+) -> Result<DnsWireResponse, DnsWireError> {
+    DnsWireResponse::parse(expected_id, packet)
 }
-
-//--------------------------------------------------------------------------------------------------
-// Functions: Helpers
-//--------------------------------------------------------------------------------------------------
 
 /// Advance past a DNS wire name (handling RFC 1035 compression pointers safely) and return the
 /// byte offset immediately following the name in the original stream.
-fn skip_dns_name(packet: &[u8], start: usize) -> Result<usize, String> {
+fn skip_dns_name(packet: &[u8], start: usize) -> Result<usize, DnsWireError> {
     let mut cursor = start;
     let mut jumps = 0usize;
     let mut end_offset: Option<usize> = None;
 
     loop {
         let Some(&len) = packet.get(cursor) else {
-            return Err("truncated DNS name".to_owned());
+            return Err(DnsWireError::Truncated("name"));
         };
 
         if len == 0 {
             return Ok(end_offset.unwrap_or(cursor + 1));
         }
 
-        let tag = len & 0xc0;
-        if tag == 0xc0 {
+        let tag = len & DNS_LABEL_TYPE_MASK;
+        if tag == DNS_LABEL_TYPE_MASK {
             let Some(&low) = packet.get(cursor + 1) else {
-                return Err("truncated DNS compression pointer".to_owned());
+                return Err(DnsWireError::Truncated("compression pointer"));
             };
             if end_offset.is_none() {
                 end_offset = Some(cursor + 2);
             }
             jumps += 1;
             if jumps > MAX_POINTER_JUMPS {
-                return Err("DNS compression pointer loop detected".to_owned());
+                return Err(DnsWireError::PointerLoop);
             }
-            let target = (((len & 0x3f) as usize) << 8) | (low as usize);
+            let target = (((len & DNS_POINTER_OFFSET_MASK) as usize) << 8) | (low as usize);
             if target >= packet.len() {
-                return Err("DNS compression pointer out of bounds".to_owned());
+                return Err(DnsWireError::PointerOutOfBounds);
             }
             cursor = target;
             continue;
         }
 
         if tag != 0 {
-            return Err(format!("unsupported DNS label type {tag:#04x}"));
+            return Err(DnsWireError::UnsupportedLabelType(tag));
         }
 
         let next = cursor + 1 + (len as usize);
         if next > packet.len() {
-            return Err("truncated DNS label".to_owned());
+            return Err(DnsWireError::Truncated("label"));
         }
         cursor = next;
     }

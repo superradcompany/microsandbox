@@ -113,7 +113,7 @@ enum RootDiskLayout {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum RootDiskFormat {
+pub(crate) enum RootDiskFormat {
     Raw,
     Qcow2,
 }
@@ -777,6 +777,28 @@ impl RootDiskFormat {
     }
 }
 
+impl RootDiskRolloverError {
+    pub(super) fn pre_rebind(error: impl fmt::Display) -> Self {
+        Self {
+            message: error.to_string(),
+            #[cfg(feature = "runner")]
+            keep_paused: false,
+        }
+    }
+
+    pub(crate) fn post_journal(error: impl fmt::Display) -> Self {
+        Self {
+            message: error.to_string(),
+            #[cfg(feature = "runner")]
+            keep_paused: true,
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
 #[cfg(feature = "runner")]
 impl TryFrom<msb_krun::DiskImageFormat> for RootDiskFormat {
     type Error = String;
@@ -808,24 +830,6 @@ impl From<RootDiskFormat> for msb_krun::BlockImageFormat {
         match value {
             RootDiskFormat::Raw => Self::Raw,
             RootDiskFormat::Qcow2 => Self::Qcow2,
-        }
-    }
-}
-
-impl RootDiskRolloverError {
-    pub(super) fn pre_rebind(error: impl fmt::Display) -> Self {
-        Self {
-            message: error.to_string(),
-            #[cfg(feature = "runner")]
-            keep_paused: false,
-        }
-    }
-
-    pub(crate) fn post_journal(error: impl fmt::Display) -> Self {
-        Self {
-            message: error.to_string(),
-            #[cfg(feature = "runner")]
-            keep_paused: true,
         }
     }
 }
@@ -880,7 +884,7 @@ pub(crate) fn persist_runtime_owned_root_chain(
     device_id: &str,
     launch_base: Option<PathBuf>,
     published_generation: u64,
-    layers: &[(PathBuf, String)],
+    layers: &[(PathBuf, RootDiskFormat)],
 ) -> Result<(), RootDiskRolloverError> {
     let layout = match device_id {
         MANAGED_ROOT_DEVICE_ID => RootDiskLayout::ManagedUpper,
@@ -917,19 +921,10 @@ pub(crate) fn persist_runtime_owned_root_chain(
                 .find(|l| l.path == *path)
                 .map(|l| l.layer_id.clone())
         });
-        let parsed_format = match format.as_str() {
-            "raw" => RootDiskFormat::Raw,
-            "qcow2" => RootDiskFormat::Qcow2,
-            other => {
-                return Err(RootDiskRolloverError::pre_rebind(format!(
-                    "unsupported root disk layer format '{other}' for runtime chain persistence"
-                )));
-            }
-        };
         parsed_layers.push(RootDiskLayer {
             layer_id: existing_id.unwrap_or_else(|| new_id("layer")),
             path: path.clone(),
-            format: parsed_format,
+            format: *format,
             integrity_root: None,
         });
     }

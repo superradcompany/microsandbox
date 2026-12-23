@@ -120,6 +120,15 @@ pub(crate) struct PreparedConfigurationReceipt {
     published: bool,
 }
 
+/// Pre-allocated writable staging file proving the receipt directory is writable
+/// and `checkpoint_id` is not yet published before any disk rollover mutates state.
+#[cfg(feature = "runner")]
+pub(crate) struct ReceiptStagingReservation {
+    directory: PathBuf,
+    path: PathBuf,
+    temporary: tempfile::NamedTempFile,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
@@ -215,15 +224,6 @@ impl<'a> ConfigurationCaptureContext<'a> {
             selected,
         })
     }
-}
-
-/// Pre-allocated writable staging file proving the receipt directory is writable
-/// and `checkpoint_id` is not yet published before any disk rollover mutates state.
-#[cfg(feature = "runner")]
-pub(crate) struct ReceiptStagingReservation {
-    directory: PathBuf,
-    path: PathBuf,
-    temporary: tempfile::NamedTempFile,
 }
 
 #[cfg(feature = "runner")]

@@ -12,6 +12,7 @@ mod coordinator;
 mod disk;
 mod execution;
 mod external_mounts;
+mod fs;
 #[cfg(feature = "client")]
 #[doc(hidden)]
 pub mod launch_staging;
@@ -62,13 +63,16 @@ pub use disk::{
 };
 #[cfg(feature = "runner")]
 pub(crate) use disk::{
-    RootDiskRolloverError, persist_runtime_owned_root_chain, recover_runtime_owned_root,
-    root_disk_generation,
+    RootDiskFormat, RootDiskRolloverError, persist_runtime_owned_root_chain,
+    recover_runtime_owned_root, root_disk_generation,
 };
 pub use execution::captured_nested_virt;
 pub use external_mounts::ExternalMountAuthorization;
 #[cfg(feature = "runner")]
 pub(crate) use external_mounts::bindings as external_mount_bindings;
+pub(crate) use fs::replace_file;
+#[cfg(feature = "runner")]
+pub(crate) use fs::write_private_file;
 pub use local::LocalBranchState;
 pub use local_memory::{LocalMemory, LocalMemoryPin, LocalMemoryReservation};
 pub use memory_cache::{CachedMemory, CachedMemoryRegion, MemoryCache};
@@ -82,49 +86,3 @@ pub use owned_disk::{
 pub(crate) use restore::{
     ExternalMountReport, PreparedCheckpointRestore, RestoredAgentState, publish_mount_warnings,
 };
-
-//--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
-/// Atomically replace one runtime-owned file after its temporary contents have been synced.
-pub(crate) fn replace_file(
-    temporary: &std::path::Path,
-    target: &std::path::Path,
-) -> std::io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(temporary, target)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt as _;
-
-        use windows_sys::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-
-        let temporary = temporary
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let target = target
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let moved = unsafe {
-            MoveFileExW(
-                temporary.as_ptr(),
-                target.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if moved == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-}

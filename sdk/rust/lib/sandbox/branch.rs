@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "local")]
 use microsandbox_control_client::CreateBranch;
+#[cfg(all(test, feature = "local"))]
+use microsandbox_protocol::AGENT_BACKEND_VM;
+#[cfg(feature = "local")]
+use microsandbox_protocol::AGENT_BACKEND_WASM;
 #[cfg(feature = "local")]
 use microsandbox_protocol::control::BranchCreate;
 #[cfg(feature = "local")]
@@ -461,9 +465,7 @@ pub(super) async fn prepare_branch(
         ));
     }
     #[cfg(target_os = "linux")]
-    if config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM
-        && !capabilities.branch_memfd
-    {
+    if config.effective_vm_backend() != AGENT_BACKEND_WASM && !capabilities.branch_memfd {
         return Err(MicrosandboxError::Runtime("source runtime lacks the memory-descriptor branch handoff; restart with the matching runtime".into()));
     }
     config.spec.name = name;
@@ -501,7 +503,7 @@ fn prepare_fork_mounts(config: &mut SandboxConfig, destinations: Vec<VolumeMount
 /// just as they do on subsequent generations and snapshot restores.
 #[cfg(feature = "local")]
 fn apply_wasm_fork_restore_policy(config: &mut SandboxConfig) {
-    if config.effective_vm_backend() == microsandbox_protocol::AGENT_BACKEND_WASM
+    if config.effective_vm_backend() == AGENT_BACKEND_WASM
         && !config.restore_resources.allow_missing
     {
         config.restore_resources.require_complete = true;
@@ -583,7 +585,7 @@ pub(crate) async fn capture_child(
     .map_err(|error| MicrosandboxError::Runtime(format!("branch reservation: {error}")))??;
 
     #[cfg(target_os = "linux")]
-    let use_memfd = config.effective_vm_backend() != microsandbox_protocol::AGENT_BACKEND_WASM;
+    let use_memfd = config.effective_vm_backend() != AGENT_BACKEND_WASM;
     #[cfg(not(target_os = "linux"))]
     let use_memfd = false;
 
@@ -994,7 +996,7 @@ mod tests {
             .config
             .prepare()
             .unwrap();
-        strict_relaxed.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_WASM.into());
+        strict_relaxed.vm_backend = Some(AGENT_BACKEND_WASM.into());
         apply_wasm_fork_restore_policy(&mut strict_relaxed);
         assert!(strict_relaxed.restore_resources.require_complete);
         assert!(!strict_relaxed.restore_resources.allow_missing);
@@ -1005,7 +1007,7 @@ mod tests {
             .config
             .prepare()
             .unwrap();
-        opted_out.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_WASM.into());
+        opted_out.vm_backend = Some(AGENT_BACKEND_WASM.into());
         apply_wasm_fork_restore_policy(&mut opted_out);
         assert!(!opted_out.restore_resources.require_complete);
         assert!(opted_out.restore_resources.allow_missing);
@@ -1015,7 +1017,7 @@ mod tests {
             .config
             .prepare()
             .unwrap();
-        vm_fork.vm_backend = Some(microsandbox_protocol::AGENT_BACKEND_VM.into());
+        vm_fork.vm_backend = Some(AGENT_BACKEND_VM.into());
         apply_wasm_fork_restore_policy(&mut vm_fork);
         assert!(!vm_fork.restore_resources.require_complete);
     }

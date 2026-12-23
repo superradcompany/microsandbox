@@ -48,7 +48,7 @@ pub struct GuestFreeze {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveHostShareRefs {
     /// True when a `p9_resume=1` agent attempted observation and failed or timed out.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observation_failed: bool,
     /// True when any frozen workload process references the `/.msb` runtime share.
     #[serde(default)]
@@ -130,14 +130,6 @@ impl From<Ready> for GuestReady {
             init_observation: None,
         }
     }
-}
-
-//--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 //--------------------------------------------------------------------------------------------------

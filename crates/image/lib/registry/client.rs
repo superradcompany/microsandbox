@@ -25,10 +25,11 @@ use std::{
 };
 
 use oci_client::{Client, manifest::ImageIndexEntry};
+use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, ReadBuf},
     sync::Semaphore,
-    task::JoinHandle,
+    task::{JoinHandle, spawn_blocking},
 };
 
 use crate::{
@@ -92,6 +93,12 @@ struct LayerDescriptor {
 struct CachedPullInfo {
     result: PullResult,
     metadata: CachedImageMetadata,
+}
+
+#[derive(Deserialize)]
+struct MinimalPlatformConfig {
+    os: Option<String>,
+    architecture: Option<String>,
 }
 
 struct LayerPipelineFailure {
@@ -195,7 +202,7 @@ impl Registry {
     /// Resolve a cached image for an explicit target [`Platform`] without blocking the async executor.
     ///
     /// Entries cached for a different OS or CPU architecture are treated as cache misses so
-    /// cross-architecture backends (such as `unkernel`, which always runs `linux/arm64` guests)
+    /// cross-architecture backends (such as `wasm`, which always runs `linux/arm64` guests)
     /// never reuse an incompatible host-architecture entry.
     pub async fn pull_cached_for_platform_async(
         cache: &GlobalCache,
@@ -206,7 +213,7 @@ impl Registry {
         let cache = cache.clone();
         let reference = reference.clone();
         let options = options.clone();
-        tokio::task::spawn_blocking(move || {
+        spawn_blocking(move || {
             Ok(
                 resolve_cached_pull_result_for_platform(&cache, &reference, &options, &platform)?
                     .map(|cached| (cached.result, cached.metadata)),
@@ -1827,30 +1834,40 @@ fn read_erofs_layer_metadata(path: &Path) -> io::Result<(FileTree, erofs::ErofsD
 }
 
 fn cached_metadata_matches_platform(raw_config_json: &str, platform: &Platform) -> bool {
-    #[derive(serde::Deserialize)]
-    struct MinimalConfig {
-        os: Option<String>,
-        architecture: Option<String>,
-    }
-    let Ok(cfg) = serde_json::from_str::<MinimalConfig>(raw_config_json) else {
+    let Ok(cfg) = serde_json::from_str::<MinimalPlatformConfig>(raw_config_json) else {
         return true;
     };
+
     if let Some(os) = cfg.os.as_deref()
         && !os.eq_ignore_ascii_case(&platform.os.to_string())
     {
         return false;
     }
+
     if let Some(arch) = cfg.architecture.as_deref() {
-        let norm = |value: &str| match value.to_ascii_lowercase().as_str() {
-            "x86_64" | "amd64" => "amd64".to_string(),
-            "aarch64" | "arm64" => "arm64".to_string(),
-            other => other.to_string(),
-        };
-        if norm(arch) != norm(&platform.arch.to_string()) {
+        let target_arch = platform.arch.to_string();
+        if !oci_arch_matches(arch, &target_arch) {
             return false;
         }
     }
+
     true
+}
+
+fn oci_arch_matches(lhs: &str, rhs: &str) -> bool {
+    canonical_oci_arch(lhs).eq_ignore_ascii_case(canonical_oci_arch(rhs))
+}
+
+fn canonical_oci_arch(value: &str) -> &str {
+    if value.eq_ignore_ascii_case("x86_64") || value.eq_ignore_ascii_case("amd64") {
+        return "amd64";
+    }
+
+    if value.eq_ignore_ascii_case("aarch64") || value.eq_ignore_ascii_case("arm64") {
+        return "arm64";
+    }
+
+    value
 }
 
 fn resolve_cached_pull_result(

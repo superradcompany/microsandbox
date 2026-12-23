@@ -20,8 +20,8 @@ class ExecOutput {
   });
 
   bool get success => code == 0;
-  String stdout() => utf8.decode(stdoutBytes);
-  String stderr() => utf8.decode(stderrBytes);
+  String stdout() => utf8.decode(stdoutBytes, allowMalformed: true);
+  String stderr() => utf8.decode(stderrBytes, allowMalformed: true);
 }
 
 /// Unsolicited server-to-client notification pushed over `msb.v1`
@@ -129,6 +129,7 @@ class WebViewBridgeEngine {
       id: (reply['sandboxId'] as String?) ?? config.name,
       name: (reply['name'] as String?) ?? config.name,
       engine: this,
+      defaultShell: config.shell,
     );
   }
 
@@ -142,6 +143,7 @@ class WebViewBridgeEngine {
       id: (reply['sandboxId'] as String?) ?? config.name,
       name: (reply['name'] as String?) ?? config.name,
       engine: this,
+      defaultShell: config.shell,
     );
   }
 
@@ -208,7 +210,7 @@ class WebViewBridgeEngine {
     return SnapshotMetadata.fromJson(reply);
   }
 
-  Future<Sandbox> fork(String sandboxId, String newName) async {
+  Future<Sandbox> fork(String sandboxId, String newName, {String? defaultShell}) async {
     rustCore?.validateSandboxName(newName);
     final reply = await channel.call('msb.sandbox.fork', {
       'sandboxId': sandboxId,
@@ -218,6 +220,7 @@ class WebViewBridgeEngine {
       id: (reply['sandboxId'] as String?) ?? newName,
       name: (reply['name'] as String?) ?? newName,
       engine: this,
+      defaultShell: defaultShell,
     );
   }
 
@@ -400,7 +403,8 @@ class WebViewBridgeEngine {
       'args': args,
       if (options != null) 'options': options,
     });
-    return Job(info: JobInfo.fromJson(reply), sandboxId: sandboxId, engine: this);
+    final infoJson = (reply['info'] as Map<String, dynamic>?) ?? reply;
+    return Job(info: JobInfo.fromJson(infoJson), sandboxId: sandboxId, engine: this);
   }
 
   Future<JobInfo> inspectJob(String sandboxId, String jobId) async {
@@ -505,7 +509,8 @@ class SandboxFsOps {
   const SandboxFsOps(this._sandboxId, this._engine);
 
   Future<Uint8List> read(String path) => _engine.fsRead(_sandboxId, path);
-  Future<String> readToString(String path) async => utf8.decode(await read(path));
+  Future<String> readToString(String path) async =>
+      utf8.decode(await read(path), allowMalformed: true);
   Future<void> write(String path, Uint8List data) => _engine.fsWrite(_sandboxId, path, data);
   Future<void> writeString(String path, String text) =>
       write(path, Uint8List.fromList(utf8.encode(text)));
@@ -524,11 +529,13 @@ class Sandbox {
   final String id;
   final String name;
   final WebViewBridgeEngine engine;
+  final String? defaultShell;
 
   const Sandbox({
     required this.id,
     required this.name,
     required this.engine,
+    this.defaultShell,
   });
 
   static SandboxBuilder builder([String name = 'sandbox']) => SandboxBuilder(name);
@@ -563,7 +570,11 @@ class Sandbox {
     return engine.execStream(id, cmd, args, opts);
   }
 
-  Future<ExecOutput> shell(String script) => engine.exec(id, '/bin/sh', ['-c', script]);
+  Future<ExecOutput> shell(String script) {
+    final configured = defaultShell;
+    final sh = (configured != null && configured.isNotEmpty) ? configured : '/bin/sh';
+    return engine.exec(id, sh, ['-c', script]);
+  }
 
   Future<Job> execDetached(String cmd, [List<String> args = const []]) =>
       engine.startJob(id, cmd, args);
@@ -573,7 +584,7 @@ class Sandbox {
   Future<SandboxInfo> info() => engine.sandboxInfo(id);
   Future<SandboxMetrics> metrics() => engine.sandboxMetrics(id);
   Future<SnapshotMetadata> snapshot(String group) => engine.snapshot(id, group);
-  Future<Sandbox> fork(String newName) => engine.fork(id, newName);
+  Future<Sandbox> fork(String newName) => engine.fork(id, newName, defaultShell: defaultShell);
   Future<SuspendResult> suspend({String? snapshotId}) =>
       engine.suspend(id, snapshotId: snapshotId ?? name);
   Future<void> rotateSecret(String secretName, String value) =>

@@ -2,23 +2,26 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::{env, fmt};
 
 use clap::ArgGroup;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
+use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, ValueEnum};
 #[cfg(feature = "net")]
 use microsandbox::OutboundProxy;
-use microsandbox::VolumeKind;
+use microsandbox::config::AGENT_BACKEND_AUTO;
 use microsandbox::context::{Context, LocalContext};
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, DiskImageFormat, FlatClone, GuestClockPolicy, MountBuilder,
-    Patch, RootDiskBuilder, Sandbox, SandboxBuilder, SandboxRecord, SecurityProfile,
+    Patch, RootDiskBuilder, Sandbox, SandboxBuilder, SandboxConfig, SandboxRecord, SecurityProfile,
     TransparentHugePagePolicy, VolumeMount, VsockRouteSpec, VsockSocketType,
 };
+use microsandbox::{ContextKind, VolumeKind};
 #[cfg(feature = "net")]
 use microsandbox_network::config::{PortProtocol, PublishedPort};
 #[cfg(feature = "net")]
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
+use microsandbox_protocol::{AGENT_BACKEND_VM, AGENT_BACKEND_WASM};
 #[cfg(feature = "net")]
 use microsandbox_types::NetworkRateLimitDirection;
 use microsandbox_types::SecretSubstitution;
@@ -28,6 +31,9 @@ use crate::ui;
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
+
+const ENV_MSB_RUNTIME: &str = "MSB_RUNTIME";
+const ENV_MSB_VM_BACKEND: &str = "MSB_VM_BACKEND";
 
 static CLI_CONTEXT: OnceLock<Arc<dyn Context>> = OnceLock::new();
 
@@ -85,17 +91,18 @@ pub(crate) async fn display_auto_backend_notice(
         return;
     }
     let env_auto = || {
-        std::env::var("MSB_RUNTIME")
+        env::var(ENV_MSB_RUNTIME)
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
-                std::env::var("MSB_VM_BACKEND")
+                env::var(ENV_MSB_VM_BACKEND)
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             })
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(AGENT_BACKEND_AUTO))
     };
-    let auto_requested = requested_runtime.is_some_and(|b| b.eq_ignore_ascii_case("auto"))
+    let auto_requested = requested_runtime
+        .is_some_and(|b| b.eq_ignore_ascii_case(AGENT_BACKEND_AUTO))
         || (requested_runtime.is_none() && env_auto());
     if !auto_requested {
         return;
@@ -104,15 +111,26 @@ pub(crate) async fn display_auto_backend_notice(
         .await
         .ok()
         .and_then(|record| record.config().ok())
-        .is_some_and(|config| {
-            config.effective_vm_backend() == microsandbox_protocol::AGENT_BACKEND_WASM
-        })
+        .is_some_and(|config| config.effective_vm_backend() == AGENT_BACKEND_WASM)
     {
         ui::notice(
             "runtime",
             "runtime=auto fell back to wasm (hardware virtualization or vm runtime unavailable)",
         );
     }
+}
+
+/// Format the runtime column value (`cloud`, `vm`, `wasm`, or `-`) for sandbox views.
+pub(crate) fn format_sandbox_runtime(
+    context_kind: ContextKind,
+    config: Option<&SandboxConfig>,
+) -> String {
+    if context_kind == ContextKind::Remote {
+        return "cloud".to_string();
+    }
+    config
+        .map(|c| c.effective_vm_backend().to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 /// Display relaxed-restore diagnostics even when ordinary progress is quiet.
@@ -184,6 +202,19 @@ pub struct SandboxConfigSources {
     sources: Vec<SandboxConfigSource>,
 }
 
+/// Explicit CLI execution runtime choice accepted by `--runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RuntimeSelection {
+    /// Local native hardware-virtualized microVM (`vm`).
+    Vm,
+    /// Local portable WebAssembly Linux VM (`wasm`).
+    Wasm,
+    /// Remote cloud backend (`cloud`).
+    Cloud,
+    /// Auto-select `vm` when available and fall back to `wasm` (`auto`).
+    Auto,
+}
+
 /// Runtime selection flags shared across `msb run`, `msb create`, and `msb restore`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
 #[command(group(
@@ -197,9 +228,9 @@ pub struct RuntimeSelectArgs {
         long = "runtime",
         alias = "vm-backend",
         value_name = "RUNTIME",
-        value_parser = ["vm", "wasm", "cloud", "auto"]
+        value_enum
     )]
-    pub runtime: Option<String>,
+    pub runtime: Option<RuntimeSelection>,
 
     /// Shorthand for `--runtime vm` (local native microVM).
     #[arg(long = "vm")]
@@ -212,44 +243,6 @@ pub struct RuntimeSelectArgs {
     /// Shorthand for `--runtime cloud` (remote cloud backend).
     #[arg(long = "cloud")]
     pub cloud: bool,
-}
-
-impl RuntimeSelectArgs {
-    /// Return the explicitly requested runtime string from CLI flags, if any.
-    pub fn selected(&self) -> Option<&str> {
-        if self.vm {
-            Some("vm")
-        } else if self.wasm {
-            Some("wasm")
-        } else if self.cloud {
-            Some("cloud")
-        } else {
-            self.runtime.as_deref()
-        }
-    }
-
-    /// Return true when the user explicitly selected the cloud runtime (`--cloud` / `--runtime cloud`).
-    pub fn is_cloud(&self) -> bool {
-        self.selected()
-            .is_some_and(|runtime| runtime.eq_ignore_ascii_case("cloud"))
-    }
-
-    /// Return the requested local VM runtime (`vm`, `wasm`, or `auto`),
-    /// returning `None` when unset or when `--cloud` / `--runtime cloud` was chosen.
-    pub fn local_runtime(&self) -> Option<&str> {
-        match self.selected() {
-            Some(runtime) if runtime.eq_ignore_ascii_case("cloud") => None,
-            other => other,
-        }
-    }
-
-    /// Return true when the user explicitly forced a concrete local runtime
-    /// (`--vm`, `--wasm`, or `--runtime vm|wasm`).
-    pub fn is_explicit_local(&self) -> bool {
-        self.selected().is_some_and(|runtime| {
-            runtime.eq_ignore_ascii_case("vm") || runtime.eq_ignore_ascii_case("wasm")
-        })
-    }
 }
 
 /// Common sandbox configuration flags shared between `msb run` and `msb create`.
@@ -938,6 +931,64 @@ enum CopyKind {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl RuntimeSelection {
+    /// Return the canonical lowercase runtime identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vm => AGENT_BACKEND_VM,
+            Self::Wasm => AGENT_BACKEND_WASM,
+            Self::Cloud => "cloud",
+            Self::Auto => AGENT_BACKEND_AUTO,
+        }
+    }
+}
+
+impl RuntimeSelectArgs {
+    /// Return the explicitly requested runtime choice from CLI flags, if any.
+    pub fn selected(&self) -> Option<RuntimeSelection> {
+        if self.vm {
+            Some(RuntimeSelection::Vm)
+        } else if self.wasm {
+            Some(RuntimeSelection::Wasm)
+        } else if self.cloud {
+            Some(RuntimeSelection::Cloud)
+        } else {
+            self.runtime
+        }
+    }
+
+    /// Return true when the user explicitly selected the cloud runtime (`--cloud` / `--runtime cloud`).
+    pub fn is_cloud(&self) -> bool {
+        match self.selected() {
+            Some(RuntimeSelection::Cloud) => true,
+            Some(RuntimeSelection::Vm | RuntimeSelection::Wasm | RuntimeSelection::Auto) | None => {
+                false
+            }
+        }
+    }
+
+    /// Return the requested local VM runtime (`vm`, `wasm`, or `auto`),
+    /// returning `None` when unset or when `--cloud` / `--runtime cloud` was chosen.
+    pub fn local_runtime(&self) -> Option<&'static str> {
+        match self.selected() {
+            Some(
+                selection
+                @ (RuntimeSelection::Vm | RuntimeSelection::Wasm | RuntimeSelection::Auto),
+            ) => Some(selection.as_str()),
+            Some(RuntimeSelection::Cloud) | None => None,
+        }
+    }
+
+    /// Return true when the user explicitly forced a concrete local runtime
+    /// (`--vm`, `--wasm`, or `--runtime vm|wasm`).
+    pub fn is_explicit_local(&self) -> bool {
+        match self.selected() {
+            Some(RuntimeSelection::Vm | RuntimeSelection::Wasm) => true,
+            Some(RuntimeSelection::Cloud | RuntimeSelection::Auto) | None => false,
+        }
+    }
+}
+
 impl SandboxOpts {
     /// Builds the protocol-specific proxy selected by flags or an atomic file input.
     #[cfg(feature = "net")]
@@ -1513,6 +1564,12 @@ impl SandboxConfigKind {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl fmt::Display for RuntimeSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 impl Args for SandboxConfigSources {
     fn augment_args(command: Command) -> Command {

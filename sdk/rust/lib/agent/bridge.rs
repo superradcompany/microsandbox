@@ -11,12 +11,15 @@
 //! the bridge only moves bytes.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use microsandbox_agent_client::{AgentClientError, AgentClientResult};
 use microsandbox_protocol::codec::RawFrame;
+use microsandbox_protocol::message::FLAG_TERMINAL;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::Receiver;
@@ -24,7 +27,6 @@ use tokio::sync::mpsc::Receiver;
 use super::AgentClient;
 #[cfg(feature = "local")]
 use super::{connect_sandbox, connect_sandbox_with_timeout};
-use microsandbox_agent_client::{AgentClientError, AgentClientResult};
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -224,7 +226,7 @@ impl AgentBridge {
 
         match frame {
             Some(f) => {
-                let terminal = (f.flags & microsandbox_protocol::message::FLAG_TERMINAL) != 0;
+                let terminal = (f.flags & FLAG_TERMINAL) != 0;
                 if terminal {
                     self.streams.lock().await.remove(&handle);
                 }
@@ -292,21 +294,12 @@ impl AgentBridge {
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
-impl std::fmt::Debug for AgentBridge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for AgentBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentBridge")
             .field("next_handle", &self.next_handle.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
-}
-
-// Suppress unused import lints in builds where AgentClientError is only used
-// transitively through `?`.
-#[allow(dead_code)]
-fn _assert_send_sync() {
-    fn assert<T: Send + Sync>() {}
-    assert::<AgentBridge>();
-    assert::<AgentClientError>();
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -322,6 +315,13 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn assert_send_sync() {
+        fn assert<T: Send + Sync>() {}
+        assert::<AgentBridge>();
+        assert::<AgentClientError>();
+    }
 
     #[tokio::test]
     async fn close_wakes_in_flight_stream_next() {

@@ -6,6 +6,7 @@ import {
   installAsyncifyJspiPolyfill,
   isAsyncifyJspiActive,
 } from "./asyncify-jspi.js";
+import { base64ToBytes, bytesToBase64 } from "./base64.js";
 import {
   NativeBridgeClient,
   createNativeBridgeNet,
@@ -23,8 +24,10 @@ import {
 } from "./builders.js";
 import {
   InvalidConfigError,
+  JobError,
   MicrosandboxError,
   SandboxNotFoundError,
+  UnsupportedError,
   UnsupportedOperationError,
   type MicrosandboxErrorCode,
 } from "./errors.js";
@@ -94,19 +97,6 @@ interface ExecWireOptions {
   rlimits?: Array<{ resource: string; soft: number; hard: number }>;
 }
 
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary);
-}
-
-function fromBase64(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
-
 function applyExecWireOptions(builder: ExecOptionsBuilder, opts?: ExecWireOptions): ExecOptionsBuilder {
   if (!opts) return builder;
   if (opts.args) builder.args(opts.args);
@@ -114,7 +104,7 @@ function applyExecWireOptions(builder: ExecOptionsBuilder, opts?: ExecWireOption
   if (opts.user) builder.user(opts.user);
   if (opts.env) builder.envs(opts.env);
   if (opts.timeoutMs !== undefined) builder.timeoutMilliseconds(opts.timeoutMs);
-  if (opts.stdinBase64 !== undefined) builder.stdinBytes(fromBase64(opts.stdinBase64));
+  if (opts.stdinBase64 !== undefined) builder.stdinBytes(base64ToBytes(opts.stdinBase64));
   if (opts.tty !== undefined) builder.tty(opts.tty);
   if (opts.rows !== undefined && opts.cols !== undefined) builder.ttySize(opts.rows, opts.cols);
   if (opts.rlimits) {
@@ -127,8 +117,8 @@ function serializeExecOutput(out: ExecOutput) {
   return {
     code: out.code,
     success: out.success,
-    stdoutBase64: toBase64(out.stdoutBytes()),
-    stderrBase64: toBase64(out.stderrBytes()),
+    stdoutBase64: bytesToBase64(out.stdoutBytes()),
+    stderrBase64: bytesToBase64(out.stderrBytes()),
   };
 }
 
@@ -240,7 +230,7 @@ function normalizeConfig(rawInput: Record<string, unknown>): SandboxConfig {
     rawRuntime !== "wasm" &&
     rawRuntime !== "auto"
   ) {
-    throw new UnsupportedOperationError(
+    throw new UnsupportedError(
       `runtime "${rawRuntime}" is unavailable in the Wasm/WebView runtime; use "wasm" or "auto"`,
     );
   }
@@ -340,7 +330,12 @@ export class WebViewRuntimeHost {
       const result = await this.dispatch(req.method, req.params ?? {});
       this.channel.sendToNative({ dir: "sdk-reply", id: req.id, result });
     } catch (err) {
-      const code = err instanceof MicrosandboxError ? err.code : "runtime";
+      const code =
+        err instanceof MicrosandboxError
+          ? err.code
+          : err instanceof JobError
+            ? err.code
+            : "runtime";
       const message = err instanceof Error ? err.message : String(err);
       this.channel.sendToNative({ dir: "sdk-reply", id: req.id, error: { code, message } });
     }
@@ -383,9 +378,9 @@ export class WebViewRuntimeHost {
       config,
       image: config.image,
       rootDisk: rootDiskBytesBase64
-        ? memoryRoDisk(fromBase64(rootDiskBytesBase64))
+        ? memoryRoDisk(base64ToBytes(rootDiskBytesBase64))
         : customDisk,
-      agentdBytes: agentdBytesBase64 ? fromBase64(agentdBytesBase64) : undefined,
+      agentdBytes: agentdBytesBase64 ? base64ToBytes(agentdBytesBase64) : undefined,
       agentd: typeof params.agentdUrl === "string" ? params.agentdUrl : this.opts.defaultAgentdUrl,
       kernel: selectedKernelUrl,
       imageBaseUrl:
@@ -423,7 +418,7 @@ export class WebViewRuntimeHost {
       createKernelImpl: this.opts.createKernelImpl,
       fetchImpl: this.opts.fetchImpl,
       onConsole: (chunk) => {
-        this.emit("msb.console.output", { sandboxName: config.name, dataBase64: toBase64(chunk) });
+        this.emit("msb.console.output", { sandboxName: config.name, dataBase64: bytesToBase64(chunk) });
       },
       onProgress: (p) => {
         this.emit("msb.boot.progress", { sandboxName: config.name, progress: p });
@@ -659,7 +654,7 @@ export class WebViewRuntimeHost {
                   this.emit("msb.exec.event", {
                     streamId,
                     kind: ev.kind,
-                    dataBase64: toBase64(ev.data),
+                    dataBase64: bytesToBase64(ev.data),
                   });
                 } else if (ev.kind === "exited") {
                   sawExit = true;
@@ -691,7 +686,7 @@ export class WebViewRuntimeHost {
       case "msb.exec.stdin": {
         const entry = this.streams.get(String(params.streamId));
         if (entry?.stdin && typeof params.dataBase64 === "string") {
-          await entry.stdin.write(fromBase64(params.dataBase64));
+          await entry.stdin.write(base64ToBytes(params.dataBase64));
         }
         return {};
       }
@@ -743,34 +738,39 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.job.inspect": {
-        const job = this.jobs.get(String(params.jobId));
-        if (!job) throw new Error(`job "${params.jobId}" not found`);
+        const jobId = String(params.jobId);
+        const job = this.jobs.get(jobId);
+        if (!job) throw new JobError("job_not_found", `job "${jobId}" not found`, jobId);
         return job.inspect();
       }
 
       case "msb.job.wait": {
-        const job = this.jobs.get(String(params.jobId));
-        if (!job) throw new Error(`job "${params.jobId}" not found`);
+        const jobId = String(params.jobId);
+        const job = this.jobs.get(jobId);
+        if (!job) throw new JobError("job_not_found", `job "${jobId}" not found`, jobId);
         return job.wait();
       }
 
       case "msb.job.signal": {
-        const job = this.jobs.get(String(params.jobId));
-        if (!job) throw new Error(`job "${params.jobId}" not found`);
+        const jobId = String(params.jobId);
+        const job = this.jobs.get(jobId);
+        if (!job) throw new JobError("job_not_found", `job "${jobId}" not found`, jobId);
         await job.signal(Number(params.signal));
         return {};
       }
 
       case "msb.job.kill": {
-        const job = this.jobs.get(String(params.jobId));
-        if (!job) throw new Error(`job "${params.jobId}" not found`);
+        const jobId = String(params.jobId);
+        const job = this.jobs.get(jobId);
+        if (!job) throw new JobError("job_not_found", `job "${jobId}" not found`, jobId);
         await job.kill();
         return {};
       }
 
       case "msb.job.logs": {
-        const job = this.jobs.get(String(params.jobId));
-        if (!job) throw new Error(`job "${params.jobId}" not found`);
+        const jobId = String(params.jobId);
+        const job = this.jobs.get(jobId);
+        if (!job) throw new JobError("job_not_found", `job "${jobId}" not found`, jobId);
         const entries = await job.logs({
           tail: typeof params.tail === "number" ? params.tail : undefined,
         });
@@ -779,7 +779,7 @@ export class WebViewRuntimeHost {
             timestamp: e.timestamp,
             source: e.source,
             cursor: e.cursor,
-            dataBase64: toBase64(e.data),
+            dataBase64: bytesToBase64(e.data),
           })),
         };
       }
@@ -787,12 +787,12 @@ export class WebViewRuntimeHost {
       // -- Filesystem ------------------------------------------------------
       case "msb.fs.read": {
         const bytes = await this.requireSandbox(params.sandboxId).fs().read(String(params.path));
-        return { dataBase64: toBase64(bytes) };
+        return { dataBase64: bytesToBase64(bytes) };
       }
 
       case "msb.fs.write": {
         const data = typeof params.dataBase64 === "string"
-          ? fromBase64(params.dataBase64)
+          ? base64ToBytes(params.dataBase64)
           : String(params.text ?? "");
         await this.requireSandbox(params.sandboxId).fs().write(String(params.path), data);
         return {};
@@ -900,6 +900,9 @@ export class WebViewRuntimeHost {
         if (typeof params.memoryMib === "number") rb.memory(params.memoryMib);
         if (typeof params.maxCpus === "number") rb.maxCpus(params.maxCpus);
         if (typeof params.maxMemoryMib === "number") rb.maxMemory(params.maxMemoryMib);
+        if (typeof params.runtime === "string") {
+          rb.runtime(params.runtime as "wasm" | "auto" | "vm");
+        }
         if (params.disableNetwork) rb.disableNetwork();
         if (params.networkPolicy && typeof params.networkPolicy === "object") {
           rb.networkPolicy(params.networkPolicy as never);
@@ -929,7 +932,7 @@ export class WebViewRuntimeHost {
       }
 
       default:
-        throw new Error(`unknown msb.v1 RPC method: ${method}`);
+        throw new UnsupportedOperationError(`unknown msb.v1 RPC method: ${method}`);
     }
   }
 

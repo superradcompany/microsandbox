@@ -8,14 +8,15 @@
 
 import type { NetBackend, NetConnection, NetConnectionEvents } from "unkernel";
 
-type NetDatagramEvents = Parameters<NonNullable<NetBackend["udp"]>>[1];
-type NetDatagramSocket = ReturnType<NonNullable<NetBackend["udp"]>>;
 import type {
   WasmNetworkSessionHandle,
   WasmProxyHandshakeHandle,
   WasmSecretStreamHandle,
   WasmTlsMitmStreamHandle,
 } from "./wasm-core.js";
+
+type NetDatagramEvents = Parameters<NonNullable<NetBackend["udp"]>>[1];
+type NetDatagramSocket = ReturnType<NonNullable<NetBackend["udp"]>>;
 
 /** Maximum bytes buffered while classifying a denied HTTP/1.x first flight or inspecting SNI. */
 const MAX_INSPECT_BUFFER_BYTES = 16 * 1024;

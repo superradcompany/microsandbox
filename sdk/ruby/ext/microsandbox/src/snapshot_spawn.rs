@@ -7,7 +7,7 @@ use magnus::{
     typed_data,
 };
 use microsandbox_core::{
-    CreationProgressHandle, MicrosandboxError, MicrosandboxResult,
+    CreationProgressHandle, MicrosandboxError, MicrosandboxResult, SnapshotReference,
     sandbox::{
         ExternalMountRestorePolicy, GuestClockPolicy, PullPolicy, RestoreBuilder, Sandbox,
         SecurityProfile,
@@ -238,7 +238,7 @@ fn destination(ruby: &Ruby, args: &[Value], local: bool) -> Result<RestoreBuilde
             "hostname",
         ],
     )?;
-    let mut builder = Sandbox::restore_ref(microsandbox_core::SnapshotReference::auto(""));
+    let mut builder = Sandbox::restore_ref(SnapshotReference::auto(""));
     if let Some(v) = keyword::<String>(options, "name")? {
         builder = builder.name(v);
     }

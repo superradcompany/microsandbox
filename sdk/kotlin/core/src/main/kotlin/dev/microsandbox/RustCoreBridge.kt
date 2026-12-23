@@ -2,6 +2,8 @@ package dev.microsandbox
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.microsandbox_uniffi.NativeBridgeClient
 import uniffi.microsandbox_uniffi.NativeBridgeException
@@ -75,7 +77,7 @@ object RustCore {
 
     /** Reuse an existing desktop runtime or install one if missing. */
     fun ensureRuntime(): ResolvedRuntime {
-        val raw = mapNativeErrors { nativeEnsureRuntime() }
+        val raw = mapNativeBridgeErrors { nativeEnsureRuntime() }
         val obj = JsonCodec.parseObject(raw)
         return ResolvedRuntime(
             msbPath = obj.string("msbPath"),
@@ -86,7 +88,7 @@ object RustCore {
 
     /** Validate a sandbox name using the canonical `sdk/rust` validator. */
     fun validateSandboxName(name: String) {
-        mapNativeErrors { nativeValidateSandboxName(name) }
+        mapNativeBridgeErrors { nativeValidateSandboxName(name) }
     }
 
     /**
@@ -95,7 +97,7 @@ object RustCore {
      */
     fun validateNetworkPolicy(policy: BuiltNetworkPolicy): String {
         val json = policy.toJson().toJsonString()
-        return mapNativeErrors { validateNetworkPolicyJson(json) }
+        return mapNativeBridgeErrors { validateNetworkPolicyJson(json) }
     }
 
     /**
@@ -104,12 +106,12 @@ object RustCore {
      */
     fun buildSandboxConfig(config: SandboxConfig): String {
         val json = config.toJson().toJsonString()
-        return mapNativeErrors { buildSandboxConfigJson(json) }
+        return mapNativeBridgeErrors { buildSandboxConfigJson(json) }
     }
 
     /** Validate and normalize a volume specification JSON through `sdk/rust`. */
     fun buildVolumeConfig(specJson: String): String =
-        mapNativeErrors { buildVolumeConfigJson(specJson) }
+        mapNativeBridgeErrors { buildVolumeConfigJson(specJson) }
 
     /** Validate and normalize a [VolumeCreateSpec] through `sdk/rust`. */
     fun buildVolumeConfig(spec: VolumeCreateSpec): String =
@@ -146,7 +148,7 @@ fun interface RustBridgeRpcHandler {
  * for host VM lifecycle RPCs.
  */
 class RustBridgeClient(rpcHandler: RustBridgeRpcHandler) : AutoCloseable {
-    private val client: NativeBridgeClient = mapNativeErrors {
+    private val client: NativeBridgeClient = mapNativeBridgeErrors {
         NativeBridgeClient(
             object : NativeBridgeTransport {
                 override fun call(method: String, paramsJson: String): String {
@@ -164,38 +166,64 @@ class RustBridgeClient(rpcHandler: RustBridgeRpcHandler) : AutoCloseable {
 
     fun createSandbox(config: SandboxConfig): String {
         val json = config.toJson().toJsonString()
-        return mapNativeErrors { client.createSandbox(json) }
+        return mapNativeBridgeErrors { client.createSandbox(json) }
     }
 
-    fun getSandbox(name: String): String = mapNativeErrors { client.getSandbox(name) }
+    fun getSandbox(name: String): String = mapNativeBridgeErrors { client.getSandbox(name) }
 
-    fun listSandboxes(): String = mapNativeErrors { client.listSandboxes() }
+    fun listSandboxes(): String = mapNativeBridgeErrors { client.listSandboxes() }
 
-    fun startSandbox(name: String): String = mapNativeErrors { client.startSandbox(name) }
+    fun startSandbox(name: String): String = mapNativeBridgeErrors { client.startSandbox(name) }
 
     fun releaseSandboxHandle(handleId: String) = client.releaseSandboxHandle(handleId)
 
-    fun stopSandbox(name: String) = mapNativeErrors { client.stopSandbox(name) }
+    fun stopSandbox(name: String) = mapNativeBridgeErrors { client.stopSandbox(name) }
 
-    fun killSandbox(name: String) = mapNativeErrors { client.killSandbox(name) }
+    fun killSandbox(name: String) = mapNativeBridgeErrors { client.killSandbox(name) }
 
-    fun removeSandbox(name: String) = mapNativeErrors { client.removeSandbox(name) }
+    fun removeSandbox(name: String) = mapNativeBridgeErrors { client.removeSandbox(name) }
 
-    fun sandboxMetrics(name: String): String = mapNativeErrors { client.sandboxMetrics(name) }
+    fun sandboxMetrics(name: String): String = mapNativeBridgeErrors { client.sandboxMetrics(name) }
 
     fun sandboxLogs(name: String, tail: UInt? = null, sinceMs: Long? = null): String =
-        mapNativeErrors { client.sandboxLogs(name, tail, sinceMs) }
+        mapNativeBridgeErrors { client.sandboxLogs(name, tail, sinceMs) }
 
-    fun createVolume(specJson: String): String = mapNativeErrors { client.createVolume(specJson) }
+    fun createVolume(specJson: String): String = mapNativeBridgeErrors { client.createVolume(specJson) }
 
-    fun getVolume(name: String): String = mapNativeErrors { client.getVolume(name) }
+    fun getVolume(name: String): String = mapNativeBridgeErrors { client.getVolume(name) }
 
-    fun listVolumes(): String = mapNativeErrors { client.listVolumes() }
+    fun listVolumes(): String = mapNativeBridgeErrors { client.listVolumes() }
 
-    fun removeVolume(name: String) = mapNativeErrors { client.removeVolume(name) }
+    fun removeVolume(name: String) = mapNativeBridgeErrors { client.removeVolume(name) }
 
     override fun close() {
         client.close()
+    }
+}
+
+private sealed class ActiveBridgeCall {
+    class CreateSandbox(val config: SandboxConfig) : ActiveBridgeCall() {
+        var result: SandboxCreateResult? = null
+    }
+
+    class StartSandbox : ActiveBridgeCall() {
+        var result: SandboxCreateResult? = null
+    }
+
+    class ListSandboxes : ActiveBridgeCall() {
+        var result: SandboxPage? = null
+    }
+
+    class CreateVolume(val spec: VolumeCreateSpec) : ActiveBridgeCall() {
+        var result: VolumeInfo? = null
+    }
+
+    class GetVolume : ActiveBridgeCall() {
+        var result: VolumeInfo? = null
+    }
+
+    class ListVolumes : ActiveBridgeCall() {
+        var result: List<VolumeInfo>? = null
     }
 }
 
@@ -207,14 +235,13 @@ class RustBridgeClient(rpcHandler: RustBridgeRpcHandler) : AutoCloseable {
 class RustBackedSandboxEngine(
     val underlying: SandboxEngine,
 ) : SandboxEngine, CloudServiceEngine, HandleAwareSandboxEngine {
-    private val pendingCreateConfigs = ConcurrentHashMap<String, SandboxConfig>()
-    private val lastCreatedRecords = ConcurrentHashMap<String, SandboxCreateResult>()
-    private val pendingVolumeSpecs = ConcurrentHashMap<String, VolumeCreateSpec>()
-    private val lastVolumeInfos = ConcurrentHashMap<String, VolumeInfo>()
+    private val bridgeMutex = Mutex()
     private val sandboxIdToName = ConcurrentHashMap<String, String>()
     private val trackedHandleQueue = ReferenceQueue<Any>()
     private val trackedHandles = ConcurrentHashMap<WeakReference<Any>, String>()
-    private val lastMetrics = ConcurrentHashMap<String, SandboxMetrics>()
+
+    @Volatile
+    private var activeCall: ActiveBridgeCall? = null
 
     private fun drainReleasedHandles() {
         while (true) {
@@ -224,14 +251,20 @@ class RustBackedSandboxEngine(
         }
     }
 
-    @Volatile
-    private var lastSandboxPage: SandboxPage? = null
-
-    @Volatile
-    private var lastVolumeList: List<VolumeInfo>? = null
-
     internal val rustClient = RustBridgeClient { method, paramsJson ->
         handleRustTransportRpc(method, paramsJson)
+    }
+
+    private suspend fun <C : ActiveBridgeCall, R> withScopedBridgeCall(
+        call: C,
+        block: (C) -> R,
+    ): R = bridgeMutex.withLock {
+        activeCall = call
+        try {
+            withContext(Dispatchers.IO) { block(call) }
+        } finally {
+            activeCall = null
+        }
     }
 
     private fun releaseOuterSandboxHandle(replyJson: String) {
@@ -251,9 +284,16 @@ class RustBackedSandboxEngine(
         return when (method) {
             "msb.sandbox.create" -> {
                 val name = params.obj("config")?.string("name") ?: "sandbox"
-                val cfg = pendingCreateConfigs.remove(name) ?: Sandbox.builder(name).build()
+                val current = activeCall as? ActiveBridgeCall.CreateSandbox
+                val cfg = if (current != null && current.config.name == name) {
+                    current.config
+                } else {
+                    Sandbox.builder(name).build()
+                }
                 val created = runBlocking { underlying.createSandbox(cfg) }
-                lastCreatedRecords[name] = created
+                if (current != null && current.config.name == name) {
+                    current.result = created
+                }
                 sandboxIdToName[created.sandboxId] = created.name
                 jsonObject {
                     put("sandboxId", created.sandboxId)
@@ -278,7 +318,7 @@ class RustBackedSandboxEngine(
 
             "msb.sandbox.list" -> {
                 val page = runBlocking { underlying.listSandboxes() }
-                lastSandboxPage = page
+                (activeCall as? ActiveBridgeCall.ListSandboxes)?.let { it.result = page }
                 jsonObject {
                     put(
                         "items",
@@ -298,7 +338,7 @@ class RustBackedSandboxEngine(
             "msb.sandbox.start" -> {
                 val name = params.string("name") ?: ""
                 val started = runBlocking { underlying.startSandbox(name) }
-                lastCreatedRecords[name] = started
+                (activeCall as? ActiveBridgeCall.StartSandbox)?.let { it.result = started }
                 sandboxIdToName[started.sandboxId] = started.name
                 jsonObject {
                     put("sandboxId", started.sandboxId)
@@ -329,7 +369,6 @@ class RustBackedSandboxEngine(
                 val match = page.items.firstOrNull { it.name == name }
                     ?: throw SandboxNotFoundException(name)
                 val m = runBlocking { underlying.sandboxMetrics(match.id) }
-                lastMetrics[name] = m
                 jsonObject {
                     put("cpuPercent", m.cpuPercent)
                     put("vcpuTimeNs", m.vcpuTimeNs)
@@ -346,9 +385,16 @@ class RustBackedSandboxEngine(
 
             "msb.volume.create" -> {
                 val name = params.string("name") ?: "volume"
-                val spec = pendingVolumeSpecs.remove(name) ?: VolumeCreateSpec(name = name)
+                val current = activeCall as? ActiveBridgeCall.CreateVolume
+                val spec = if (current != null && current.spec.name == name) {
+                    current.spec
+                } else {
+                    VolumeCreateSpec(name = name)
+                }
                 val info = runBlocking { underlying.createVolume(spec) }
-                lastVolumeInfos[name] = info
+                if (current != null && current.spec.name == name) {
+                    current.result = info
+                }
                 jsonObject {
                     put("id", info.id)
                     put("name", info.name)
@@ -359,7 +405,7 @@ class RustBackedSandboxEngine(
             "msb.volume.get" -> {
                 val name = params.string("name") ?: ""
                 val info = runBlocking { underlying.getVolume(name) }
-                lastVolumeInfos[name] = info
+                (activeCall as? ActiveBridgeCall.GetVolume)?.let { it.result = info }
                 jsonObject {
                     put("id", info.id)
                     put("name", info.name)
@@ -369,7 +415,7 @@ class RustBackedSandboxEngine(
 
             "msb.volume.list" -> {
                 val vols = runBlocking { underlying.listVolumes() }
-                lastVolumeList = vols
+                (activeCall as? ActiveBridgeCall.ListVolumes)?.let { it.result = vols }
                 jsonObject {
                     put(
                         "items",
@@ -402,24 +448,17 @@ class RustBackedSandboxEngine(
     override suspend fun hostCapabilities(): HostCapabilities = underlying.hostCapabilities()
 
     override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult =
-        withContext(Dispatchers.IO) {
-            pendingCreateConfigs[config.name] = config
-            try {
-                val replyJson = rustClient.createSandbox(config)
-                releaseOuterSandboxHandle(replyJson)
-                lastCreatedRecords.remove(config.name)
-                    ?: SandboxCreateResult(sandboxId = config.name, name = config.name)
-            } finally {
-                pendingCreateConfigs.remove(config.name)
-            }
+        withScopedBridgeCall(ActiveBridgeCall.CreateSandbox(config)) { call ->
+            val replyJson = rustClient.createSandbox(config)
+            releaseOuterSandboxHandle(replyJson)
+            call.result ?: SandboxCreateResult(sandboxId = config.name, name = config.name)
         }
 
     override suspend fun startSandbox(name: String): SandboxCreateResult =
-        withContext(Dispatchers.IO) {
+        withScopedBridgeCall(ActiveBridgeCall.StartSandbox()) { call ->
             val replyJson = rustClient.startSandbox(name)
             releaseOuterSandboxHandle(replyJson)
-            lastCreatedRecords.remove(name)
-                ?: SandboxCreateResult(sandboxId = name, name = name)
+            call.result ?: SandboxCreateResult(sandboxId = name, name = name)
         }
 
     override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult {
@@ -436,8 +475,8 @@ class RustBackedSandboxEngine(
     override suspend fun sandboxMetrics(sandboxId: String): SandboxMetrics {
         val name = sandboxIdToName[sandboxId]
         if (name != null) {
-            withContext(Dispatchers.IO) { rustClient.sandboxMetrics(name) }
-            lastMetrics.remove(name)?.let { return it }
+            val replyJson = withContext(Dispatchers.IO) { rustClient.sandboxMetrics(name) }
+            return SandboxMetrics.fromJson(JsonCodec.parseObject(replyJson))
         }
         return underlying.sandboxMetrics(sandboxId)
     }
@@ -484,10 +523,11 @@ class RustBackedSandboxEngine(
         sandboxIdToName.remove(sandboxId)
     }
 
-    override suspend fun listSandboxes(): SandboxPage {
-        withContext(Dispatchers.IO) { rustClient.listSandboxes() }
-        return lastSandboxPage ?: underlying.listSandboxes()
-    }
+    override suspend fun listSandboxes(): SandboxPage =
+        withScopedBridgeCall(ActiveBridgeCall.ListSandboxes()) { call ->
+            rustClient.listSandboxes()
+            call.result
+        } ?: underlying.listSandboxes()
 
     override suspend fun getSandboxHandle(name: String): Pair<String, SandboxInfo>? =
         if (underlying is HandleAwareSandboxEngine) {
@@ -528,6 +568,12 @@ class RustBackedSandboxEngine(
         args: List<String>,
         options: BuiltExecOptions?,
     ): ExecStreamSession = underlying.execStreamStart(sandboxId, cmd, args, options)
+
+    override suspend fun sshExec(
+        sandboxId: String,
+        command: String,
+        inactivityTimeoutSecs: Long?,
+    ): ExecOutput = underlying.sshExec(sandboxId, command, inactivityTimeoutSecs)
 
     override suspend fun startJob(
         sandboxId: String,
@@ -598,26 +644,22 @@ class RustBackedSandboxEngine(
     override suspend fun fsExists(sandboxId: String, path: String): Boolean = underlying.fsExists(sandboxId, path)
 
     override suspend fun createVolume(spec: VolumeCreateSpec): VolumeInfo =
-        withContext(Dispatchers.IO) {
-            pendingVolumeSpecs[spec.name] = spec
-            try {
-                rustClient.createVolume(spec.toJson().toJsonString())
-                lastVolumeInfos.remove(spec.name)
-                    ?: VolumeInfo(id = spec.name, name = spec.name, kind = spec.kind)
-            } finally {
-                pendingVolumeSpecs.remove(spec.name)
-            }
+        withScopedBridgeCall(ActiveBridgeCall.CreateVolume(spec)) { call ->
+            rustClient.createVolume(spec.toJson().toJsonString())
+            call.result ?: VolumeInfo(id = spec.name, name = spec.name, kind = spec.kind)
         }
 
-    override suspend fun listVolumes(): List<VolumeInfo> {
-        withContext(Dispatchers.IO) { rustClient.listVolumes() }
-        return lastVolumeList ?: underlying.listVolumes()
-    }
+    override suspend fun listVolumes(): List<VolumeInfo> =
+        withScopedBridgeCall(ActiveBridgeCall.ListVolumes()) { call ->
+            rustClient.listVolumes()
+            call.result
+        } ?: underlying.listVolumes()
 
-    override suspend fun getVolume(name: String): VolumeInfo {
-        withContext(Dispatchers.IO) { rustClient.getVolume(name) }
-        return lastVolumeInfos.remove(name) ?: underlying.getVolume(name)
-    }
+    override suspend fun getVolume(name: String): VolumeInfo =
+        withScopedBridgeCall(ActiveBridgeCall.GetVolume()) { call ->
+            rustClient.getVolume(name)
+            call.result
+        } ?: underlying.getVolume(name)
 
     override suspend fun removeVolume(name: String) {
         withContext(Dispatchers.IO) { rustClient.removeVolume(name) }
@@ -680,15 +722,17 @@ class RustBackedSandboxEngine(
     }
 }
 
-private inline fun <T> mapNativeErrors(block: () -> T): T {
+internal inline fun <T> mapNativeBridgeErrors(block: () -> T): T {
     return try {
         block()
+    } catch (err: MicrosandboxException) {
+        throw err
     } catch (err: NativeBridgeException) {
-        throw mapNativeError(err)
+        throw mapNativeBridgeError(err)
     }
 }
 
-private fun mapNativeError(err: NativeBridgeException): MicrosandboxException {
+internal fun mapNativeBridgeError(err: NativeBridgeException): MicrosandboxException {
     return when (err) {
         is NativeBridgeException.InvalidConfig -> InvalidConfigException(err.detail, err)
         is NativeBridgeException.NetworkBuilder -> NetworkBuilderException(err.detail, err)
@@ -702,7 +746,7 @@ private fun mapNativeError(err: NativeBridgeException): MicrosandboxException {
         is NativeBridgeException.ServiceNotFound -> ServiceNotFoundException.raw(err.detail, err)
         is NativeBridgeException.ServiceAlreadyExists -> ServiceAlreadyExistsException.raw(err.detail, err)
         is NativeBridgeException.ServiceException -> ServiceException.fromNative(err.metadataJson, err.detail, err)
-        is NativeBridgeException.Unsupported -> UnsupportedException(err.detail, err)
+        is NativeBridgeException.Unsupported -> UnsupportedOperationMicrosandboxException(err.detail, err)
         is NativeBridgeException.ConnectFailed -> ConnectionFailedException(err.detail, err)
         is NativeBridgeException.Transport -> SandboxRuntimeException(err.detail, err)
     }

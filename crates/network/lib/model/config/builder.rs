@@ -21,6 +21,7 @@ use crate::config::{
 };
 use crate::dns::Nameserver;
 use crate::policy::{BuildError, NetworkPolicy};
+use crate::proxy::OutboundProxy;
 use crate::secrets::config::{
     HostPattern, SecretEntry, SecretSource, SecretSubstitution, SecretViolationAction,
 };
@@ -569,6 +570,12 @@ impl NetworkBuilder {
             Ok(limiter) => self.config.rate_limiter = Some(limiter),
             Err(err) => self.errors.push(err),
         }
+        self
+    }
+
+    /// Set an explicit outbound proxy configuration for guest connections.
+    pub fn outbound_proxy(mut self, proxy: OutboundProxy) -> Self {
+        self.config.outbound_proxy = Some(proxy);
         self
     }
 

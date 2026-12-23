@@ -29,7 +29,8 @@ use std::{
 };
 
 use microsandbox_protocol::{
-    FS_STATE_LIMIT_DEFAULT_MIB, FS_STATE_LIMIT_MAX_MIB, FS_STATE_LIMIT_MIN_MIB,
+    AGENT_BACKEND_VM, AGENT_BACKEND_WASM, FS_STATE_LIMIT_DEFAULT_MIB, FS_STATE_LIMIT_MAX_MIB,
+    FS_STATE_LIMIT_MIN_MIB,
 };
 use microsandbox_types::SandboxLogLevel as LogLevel;
 use microsandbox_types::{
@@ -80,6 +81,9 @@ pub const DEFAULT_PATCH_MAX_DEPTH: usize = 32;
 
 /// Default maximum number of concurrent staged host-copy batches per backend.
 pub const DEFAULT_PATCH_MAX_CONCURRENT_BATCHES: usize = 2;
+
+/// Runtime selector that automatically chooses `vm` when available and falls back to `wasm`.
+pub const AGENT_BACKEND_AUTO: &str = "auto";
 
 /// Default value for `metrics_sample_interval_ms` fields.
 pub fn default_metrics_sample_interval() -> Option<NonZero<u64>> {
@@ -584,9 +588,7 @@ impl GlobalConfig {
 
         if let Some(runtime) = self.sandbox_defaults.runtime.as_deref() {
             match runtime.trim() {
-                microsandbox_protocol::AGENT_BACKEND_VM
-                | microsandbox_protocol::AGENT_BACKEND_WASM
-                | "auto" => {}
+                AGENT_BACKEND_VM | AGENT_BACKEND_WASM | AGENT_BACKEND_AUTO => {}
                 other => {
                     return Err(MicrosandboxError::InvalidConfig(format!(
                         "sandbox_defaults.runtime must be 'vm', 'wasm', or 'auto', got '{other}'"

@@ -2,6 +2,7 @@
 // compiling the real `sdk/rust` builders, defaults, `NetworkPolicy` validator,
 // and `BridgeContext` to WebAssembly — strictly zero `node:*` imports.
 
+import { base64ToBytes } from "./base64.js";
 import type { BuiltNetworkPolicy, NetworkConfig, SandboxConfig } from "./builders.js";
 import {
   InvalidConfigError,
@@ -270,15 +271,15 @@ function mapRustError(err: unknown): Error {
         case "NETWORK_BUILDER":
           return new NetworkBuilderError(parsed.message);
         case "SANDBOX_NOT_FOUND":
-          return new SandboxNotFoundError(parsed.message);
+          return SandboxNotFoundError.raw(parsed.message);
         case "SANDBOX_ALREADY_EXISTS":
-          return new SandboxAlreadyExistsError(parsed.message);
+          return SandboxAlreadyExistsError.raw(parsed.message);
         case "SANDBOX_NOT_RUNNING":
-          return new SandboxNotRunningError(parsed.message);
+          return SandboxNotRunningError.raw(parsed.message);
         case "VOLUME_NOT_FOUND":
-          return new VolumeNotFoundError(parsed.message);
+          return VolumeNotFoundError.raw(parsed.message);
         case "VOLUME_ALREADY_EXISTS":
-          return new VolumeAlreadyExistsError(parsed.message);
+          return VolumeAlreadyExistsError.raw(parsed.message);
         case "UNSUPPORTED":
           return new UnsupportedError(parsed.message);
         default:
@@ -447,13 +448,6 @@ export async function createRustBridgeClient(
   };
 }
 
-function decodeBase64(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
-}
-
 function wrapProxyHandshake(hs: RawWasmProxyHandshake): WasmProxyHandshakeHandle {
   return {
     takeInitialBytes: () => hs.takeInitialBytes(),
@@ -467,7 +461,7 @@ function wrapProxyHandshake(hs: RawWasmProxyHandshake): WasmProxyHandshakeHandle
         };
         return {
           status: parsed.status,
-          ...(parsed.bytesBase64 ? { bytes: decodeBase64(parsed.bytesBase64) } : {}),
+          ...(parsed.bytesBase64 ? { bytes: base64ToBytes(parsed.bytesBase64) } : {}),
           ...(typeof parsed.boundHost === "string" ? { boundHost: parsed.boundHost } : {}),
           ...(typeof parsed.boundPort === "number" ? { boundPort: parsed.boundPort } : {}),
         };
@@ -526,8 +520,8 @@ export async function createWasmNetworkSession(
           peerClosed?: boolean;
         };
         return {
-          toGuest: parsed.toGuestBase64 ? decodeBase64(parsed.toGuestBase64) : new Uint8Array(0),
-          toUpstream: parsed.toUpstreamBase64 ? decodeBase64(parsed.toUpstreamBase64) : new Uint8Array(0),
+          toGuest: parsed.toGuestBase64 ? base64ToBytes(parsed.toGuestBase64) : new Uint8Array(0),
+          toUpstream: parsed.toUpstreamBase64 ? base64ToBytes(parsed.toUpstreamBase64) : new Uint8Array(0),
           action: parsed.action ?? "allow",
           peerClosed: Boolean(parsed.peerClosed),
         };
@@ -617,7 +611,7 @@ export async function createWasmNetworkSession(
         return {
           host: parsed.host,
           port: parsed.port,
-          payload: decodeBase64(parsed.payloadBase64),
+          payload: base64ToBytes(parsed.payloadBase64),
         };
       } catch (err) {
         throw mapRustError(err);
@@ -662,9 +656,9 @@ export async function createWasmNetworkSession(
           };
           return {
             action: parsed.action,
-            ...(parsed.dataBase64 !== undefined ? { data: decodeBase64(parsed.dataBase64) } : {}),
+            ...(parsed.dataBase64 !== undefined ? { data: base64ToBytes(parsed.dataBase64) } : {}),
             ...(parsed.denyResponseBase64
-              ? { denyResponse: decodeBase64(parsed.denyResponseBase64) }
+              ? { denyResponse: base64ToBytes(parsed.denyResponseBase64) }
               : {}),
           };
         },

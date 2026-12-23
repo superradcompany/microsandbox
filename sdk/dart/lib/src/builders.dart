@@ -1,3 +1,4 @@
+import 'errors.dart';
 import 'sandbox.dart';
 
 /// Memory / disk size helper converting `KiB`, `MiB`, `GiB`, `TiB` to MiB.
@@ -152,6 +153,15 @@ class RuleBuilder {
   RuleBuilder denyPrivate() =>
       _push('deny', const BuiltNetworkPolicyDestination(kind: 'group', group: 'private'));
 
+  RuleBuilder denyLoopback() =>
+      _push('deny', const BuiltNetworkPolicyDestination(kind: 'group', group: 'loopback'));
+
+  RuleBuilder denyLinkLocal() =>
+      _push('deny', const BuiltNetworkPolicyDestination(kind: 'group', group: 'linkLocal'));
+
+  RuleBuilder denyMeta() =>
+      _push('deny', const BuiltNetworkPolicyDestination(kind: 'group', group: 'meta'));
+
   RuleBuilder _push(String action, BuiltNetworkPolicyDestination dest) {
     _rules.add(BuiltNetworkPolicyRule(
       direction: _direction,
@@ -168,7 +178,7 @@ class RuleBuilder {
 
 class NetworkPolicyBuilder {
   String _defaultEgress = 'deny';
-  String _defaultIngress = 'allow';
+  String _defaultIngress = 'deny';
   final List<BuiltNetworkPolicyRule> _rules = [];
 
   NetworkPolicyBuilder defaultAllow() {
@@ -206,7 +216,10 @@ class NetworkPolicy {
 
   static NetworkPolicyBuilder builder() => NetworkPolicyBuilder();
   static NetworkPolicy publicOnly() => NetworkPolicy(
-        NetworkPolicyBuilder().defaultDeny().egress((r) => r.allowPublic()).build(),
+        NetworkPolicyBuilder()
+            .defaultDeny()
+            .egress((r) => r.denyPrivate().denyLoopback().denyLinkLocal().denyMeta().allowPublic())
+            .build(),
       );
   static NetworkPolicy none() => NetworkPolicy(NetworkPolicyBuilder().defaultDeny().build());
   static NetworkPolicy allowAll() => NetworkPolicy(NetworkPolicyBuilder().defaultAllow().build());
@@ -232,6 +245,12 @@ class NetworkBuilder {
       _policy = value.build();
     } else if (value is BuiltNetworkPolicy) {
       _policy = value;
+    } else {
+      throw MicrosandboxException(
+        MicrosandboxErrorCode.invalidConfig,
+        'unsupported network policy type: ${value.runtimeType}; '
+        'expected NetworkPolicy, NetworkPolicyBuilder, or BuiltNetworkPolicy',
+      );
     }
     return this;
   }

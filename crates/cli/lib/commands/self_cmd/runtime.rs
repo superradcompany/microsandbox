@@ -4,8 +4,14 @@ use std::env;
 use std::path::Path;
 
 use clap::{Args, Subcommand, ValueEnum};
-use microsandbox::config::{GlobalConfig, GlobalConfigPatch, load_persisted_config_or_default};
+use microsandbox::config::{
+    AGENT_BACKEND_AUTO, GlobalConfig, GlobalConfigPatch, load_persisted_config_or_default,
+};
 use microsandbox::setup::{self, WasmInstallMode, WasmRuntimeStatus, WasmWorkerKind};
+use microsandbox_protocol::{AGENT_BACKEND_VM, AGENT_BACKEND_WASM};
+use microsandbox_utils::resolve_home;
+#[cfg(any(not(windows), test))]
+use microsandbox_utils::{LIB_SUBDIR, libkrunfw_filename};
 use serde::Serialize;
 
 use crate::ui::{self, OutputFormat};
@@ -15,6 +21,14 @@ use crate::ui::{self, OutputFormat};
 //--------------------------------------------------------------------------------------------------
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const ENV_MSB_HOME: &str = "MSB_HOME";
+const WASM_SUBDIR: &str = "wasm";
+const WASM_RUNNER_SCRIPT: &str = "runner.mjs";
+
+#[cfg(windows)]
+const WASM_WORKER_BIN: &str = "msb-wasm-worker.exe";
+#[cfg(not(windows))]
+const WASM_WORKER_BIN: &str = "msb-wasm-worker";
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -142,8 +156,8 @@ pub async fn run(args: SelfRuntimeArgs) -> anyhow::Result<()> {
 
 fn load_effective_local_config() -> GlobalConfig {
     let mut config = load_persisted_config_or_default().unwrap_or_default();
-    if std::env::var_os("MSB_HOME").is_some_and(|v| !v.is_empty()) || config.home.is_none() {
-        config.home = Some(microsandbox_utils::resolve_home());
+    if env::var_os(ENV_MSB_HOME).is_some_and(|v| !v.is_empty()) || config.home.is_none() {
+        config.home = Some(resolve_home());
     }
     config
 }
@@ -151,18 +165,14 @@ fn load_effective_local_config() -> GlobalConfig {
 /// Detect the packaging mode of an existing `$MSB_HOME/wasm` install so
 /// `msb self update` preserves the user's standalone vs Node-bundle choice.
 pub fn installed_wasm_mode(base_dir: &Path) -> Option<WasmInstallMode> {
-    let wasm_dir = base_dir.join("wasm");
+    let wasm_dir = base_dir.join(WASM_SUBDIR);
     if !wasm_dir.is_dir() {
         return None;
     }
-    let worker_name = if cfg!(windows) {
-        "msb-wasm-worker.exe"
-    } else {
-        "msb-wasm-worker"
-    };
-    if wasm_dir.join(worker_name).is_file() {
+
+    if wasm_dir.join(WASM_WORKER_BIN).is_file() {
         Some(WasmInstallMode::Standalone)
-    } else if wasm_dir.join("runner.mjs").is_file() {
+    } else if wasm_dir.join(WASM_RUNNER_SCRIPT).is_file() {
         Some(WasmInstallMode::NodeBundle)
     } else {
         Some(WasmInstallMode::Auto)
@@ -172,26 +182,26 @@ pub fn installed_wasm_mode(base_dir: &Path) -> Option<WasmInstallMode> {
 /// Return true if `libkrunfw` is currently installed under `base_dir/lib/`.
 #[cfg(any(not(windows), test))]
 pub fn is_libkrunfw_installed(base_dir: &Path) -> bool {
-    let lib_dir = base_dir.join(microsandbox_utils::LIB_SUBDIR);
-    lib_dir
-        .join(microsandbox_utils::libkrunfw_filename(env::consts::OS))
-        .is_file()
+    let lib_dir = base_dir.join(LIB_SUBDIR);
+    lib_dir.join(libkrunfw_filename(env::consts::OS)).is_file()
 }
 
 fn run_list(config: &GlobalConfig, base_dir: &Path, args: RuntimeListArgs) -> anyhow::Result<()> {
     let default_backend = setup::resolve_sandbox_runtime(None, config)
         .map(|resolved| resolved.runtime)
-        .unwrap_or(microsandbox_protocol::AGENT_BACKEND_VM);
+        .unwrap_or(AGENT_BACKEND_VM);
 
-    let msb_path =
-        setup::resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_WASM))
-            .ok()
-            .map(|r| r.msb_path);
+    let msb_path = setup::resolve_runtime_for_backend(config, Some(AGENT_BACKEND_WASM))
+        .ok()
+        .map(|r| r.msb_path);
 
-    let libkrun_row = inspect_libkrun_row(config, default_backend == "vm");
-    let unkernel_row =
-        inspect_unkernel_row(base_dir, msb_path.as_deref(), default_backend == "wasm");
-    let rows = vec![libkrun_row, unkernel_row];
+    let vm_row = inspect_vm_row(config, default_backend == AGENT_BACKEND_VM);
+    let wasm_row = inspect_wasm_row(
+        base_dir,
+        msb_path.as_deref(),
+        default_backend == AGENT_BACKEND_WASM,
+    );
+    let rows = vec![vm_row, wasm_row];
 
     match args.format {
         Some(OutputFormat::Json) => {
@@ -229,15 +239,17 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
         .strip_prefix('v')
         .unwrap_or(raw_version.trim());
 
-    let install_libkrun = matches!(args.target, RuntimeTarget::Vm | RuntimeTarget::All);
-    let install_unkernel = matches!(args.target, RuntimeTarget::Wasm | RuntimeTarget::All);
+    let install_vm = matches!(args.target, RuntimeTarget::Vm | RuntimeTarget::All);
+    let install_wasm = matches!(args.target, RuntimeTarget::Wasm | RuntimeTarget::All);
 
-    if install_libkrun {
-        let spinner = ui::Spinner::start("Installing", &format!("vm runtime (v{version})"));
+    if install_vm {
+        let label = format!("vm runtime (v{version})");
+        let spinner = ui::Spinner::start("Installing", &label);
         match setup::install_libkrun_runtime(config, version).await {
             Ok(path) => {
                 spinner.finish_clear();
-                ui::success("Installed", &format!("vm runtime ({})", path.display()));
+                let detail = format!("vm runtime ({})", path.display());
+                ui::success("Installed", &detail);
             }
             Err(error) => {
                 spinner.finish_clear();
@@ -246,7 +258,7 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
         }
     }
 
-    if install_unkernel {
+    if install_wasm {
         let requested_mode = if args.standalone {
             WasmInstallMode::Standalone
         } else if args.bundle {
@@ -258,23 +270,19 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
         let flavor_label = match resolved_mode {
             WasmInstallMode::NodeBundle => "lean bundle (Node.js >= 24 detected)",
             WasmInstallMode::Standalone => "standalone SEA worker",
-            WasmInstallMode::Auto => "auto",
+            WasmInstallMode::Auto => AGENT_BACKEND_AUTO,
         };
-        let spinner = ui::Spinner::start(
-            "Installing",
-            &format!("wasm runtime v{version} ({flavor_label})"),
-        );
+        let label = format!("wasm runtime v{version} ({flavor_label})");
+        let spinner = ui::Spinner::start("Installing", &label);
         match setup::install_wasm_runtime(config, version, resolved_mode).await {
             Ok(installed) => {
                 spinner.finish_clear();
-                ui::success(
-                    "Installed",
-                    &format!(
-                        "wasm runtime ({}, {})",
-                        installed.asset_name,
-                        installed.dir.display()
-                    ),
+                let detail = format!(
+                    "wasm runtime ({}, {})",
+                    installed.asset_name,
+                    installed.dir.display()
                 );
+                ui::success("Installed", &detail);
             }
             Err(error) => {
                 spinner.finish_clear();
@@ -287,10 +295,10 @@ async fn run_install(config: &GlobalConfig, args: RuntimeInstallArgs) -> anyhow:
 }
 
 fn run_remove(config: &GlobalConfig, args: RuntimeRemoveArgs) -> anyhow::Result<()> {
-    let remove_libkrun = matches!(args.target, RuntimeTarget::Vm | RuntimeTarget::All);
-    let remove_unkernel = matches!(args.target, RuntimeTarget::Wasm | RuntimeTarget::All);
+    let remove_vm = matches!(args.target, RuntimeTarget::Vm | RuntimeTarget::All);
+    let remove_wasm = matches!(args.target, RuntimeTarget::Wasm | RuntimeTarget::All);
 
-    if remove_libkrun {
+    if remove_vm {
         if setup::remove_libkrun_runtime(config)? {
             ui::success("Removed", "vm runtime (libkrunfw)");
         } else {
@@ -298,7 +306,7 @@ fn run_remove(config: &GlobalConfig, args: RuntimeRemoveArgs) -> anyhow::Result<
         }
     }
 
-    if remove_unkernel {
+    if remove_wasm {
         if setup::remove_wasm_runtime(config)? {
             ui::success("Removed", "wasm runtime");
         } else {
@@ -315,10 +323,14 @@ fn run_default(
     args: RuntimeDefaultArgs,
 ) -> anyhow::Result<()> {
     let Some(choice) = args.runtime else {
-        let configured = config.sandbox_defaults.runtime.as_deref().unwrap_or("auto");
+        let configured = config
+            .sandbox_defaults
+            .runtime
+            .as_deref()
+            .unwrap_or(AGENT_BACKEND_AUTO);
         let resolved = setup::resolve_sandbox_runtime(None, config)
             .map(|r| r.runtime)
-            .unwrap_or(microsandbox_protocol::AGENT_BACKEND_VM);
+            .unwrap_or(AGENT_BACKEND_VM);
         if configured == resolved {
             println!("{resolved}");
         } else {
@@ -330,30 +342,20 @@ fn run_default(
     let mut patch = GlobalConfigPatch::load()?;
     match choice {
         RuntimeDefaultChoice::Vm => {
-            patch.sandbox_defaults.runtime =
-                Some(Some(microsandbox_protocol::AGENT_BACKEND_VM.to_string()));
+            patch.sandbox_defaults.runtime = Some(Some(AGENT_BACKEND_VM.to_string()));
             patch.save()?;
-            ui::success("Default runtime", "vm");
-            if setup::resolve_runtime_for_backend(
-                config,
-                Some(microsandbox_protocol::AGENT_BACKEND_VM),
-            )
-            .is_err()
-            {
+            ui::success("Default runtime", AGENT_BACKEND_VM);
+            if setup::resolve_runtime_for_backend(config, Some(AGENT_BACKEND_VM)).is_err() {
                 ui::warn("vm is not currently installed; run `msb self runtime install vm`");
             }
         }
         RuntimeDefaultChoice::Wasm => {
-            patch.sandbox_defaults.runtime =
-                Some(Some(microsandbox_protocol::AGENT_BACKEND_WASM.to_string()));
+            patch.sandbox_defaults.runtime = Some(Some(AGENT_BACKEND_WASM.to_string()));
             patch.save()?;
-            ui::success("Default runtime", "wasm");
-            let msb_path = setup::resolve_runtime_for_backend(
-                config,
-                Some(microsandbox_protocol::AGENT_BACKEND_WASM),
-            )
-            .ok()
-            .map(|r| r.msb_path);
+            ui::success("Default runtime", AGENT_BACKEND_WASM);
+            let msb_path = setup::resolve_runtime_for_backend(config, Some(AGENT_BACKEND_WASM))
+                .ok()
+                .map(|r| r.msb_path);
             if !setup::probe_wasm_runtime(Some(base_dir), msb_path.as_deref(), true).is_ready() {
                 ui::warn("wasm is not currently ready; run `msb self runtime install wasm`");
             }
@@ -365,26 +367,23 @@ fn run_default(
             cleared.sandbox_defaults.runtime = None;
             let resolved = setup::resolve_sandbox_runtime(None, &cleared)
                 .map(|r| r.runtime)
-                .unwrap_or(microsandbox_protocol::AGENT_BACKEND_VM);
-            ui::success(
-                "Default runtime",
-                &format!("auto (currently resolves to {resolved})"),
-            );
+                .unwrap_or(AGENT_BACKEND_VM);
+            let detail = format!("auto (currently resolves to {resolved})");
+            ui::success("Default runtime", &detail);
         }
     }
 
     Ok(())
 }
 
-fn inspect_libkrun_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
+fn inspect_vm_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
     let hw_virt = setup::is_hardware_virt_available();
-    match setup::resolve_runtime_for_backend(config, Some(microsandbox_protocol::AGENT_BACKEND_VM))
-    {
+    match setup::resolve_runtime_for_backend(config, Some(AGENT_BACKEND_VM)) {
         Ok(resolved) => {
             let path = resolved.libkrunfw_path.display().to_string();
             if hw_virt {
                 RuntimeRow {
-                    name: "vm",
+                    name: AGENT_BACKEND_VM,
                     installed: true,
                     ready: true,
                     default: is_default,
@@ -394,7 +393,7 @@ fn inspect_libkrun_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
                 }
             } else {
                 RuntimeRow {
-                    name: "vm",
+                    name: AGENT_BACKEND_VM,
                     installed: true,
                     ready: false,
                     default: is_default,
@@ -405,7 +404,7 @@ fn inspect_libkrun_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
             }
         }
         Err(_) => RuntimeRow {
-            name: "vm",
+            name: AGENT_BACKEND_VM,
             installed: false,
             ready: false,
             default: is_default,
@@ -416,7 +415,7 @@ fn inspect_libkrun_row(config: &GlobalConfig, is_default: bool) -> RuntimeRow {
     }
 }
 
-fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: bool) -> RuntimeRow {
+fn inspect_wasm_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: bool) -> RuntimeRow {
     match setup::probe_wasm_runtime(Some(base_dir), msb_bin, true) {
         WasmRuntimeStatus::Ready {
             path,
@@ -424,7 +423,7 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
         } => {
             let path_str = path.display().to_string();
             RuntimeRow {
-                name: "wasm",
+                name: AGENT_BACKEND_WASM,
                 installed: true,
                 ready: true,
                 default: is_default,
@@ -439,7 +438,7 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
         } => {
             let path_str = path.display().to_string();
             RuntimeRow {
-                name: "wasm",
+                name: AGENT_BACKEND_WASM,
                 installed: true,
                 ready: true,
                 default: is_default,
@@ -448,20 +447,20 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
                 detail: format!("{path_str} (node {node_version})"),
             }
         }
-        WasmRuntimeStatus::Unavailable { path, reason } => {
+        WasmRuntimeStatus::Unavailable { path, message } => {
             let path_str = path.display().to_string();
             RuntimeRow {
-                name: "wasm",
+                name: AGENT_BACKEND_WASM,
                 installed: true,
                 ready: false,
                 default: is_default,
                 packaging: None,
                 path: Some(path_str.clone()),
-                detail: format!("{path_str} ({reason})"),
+                detail: format!("{path_str} ({message})"),
             }
         }
         WasmRuntimeStatus::NotInstalled => RuntimeRow {
-            name: "wasm",
+            name: AGENT_BACKEND_WASM,
             installed: false,
             ready: false,
             default: is_default,
@@ -478,6 +477,8 @@ fn inspect_unkernel_row(base_dir: &Path, msb_bin: Option<&Path>, is_default: boo
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -485,20 +486,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(installed_wasm_mode(dir.path()), None);
 
-        let wasm_dir = dir.path().join("wasm");
-        std::fs::create_dir_all(&wasm_dir).unwrap();
-        std::fs::write(wasm_dir.join("runner.mjs"), "").unwrap();
+        let wasm_dir = dir.path().join(WASM_SUBDIR);
+        fs::create_dir_all(&wasm_dir).unwrap();
+        fs::write(wasm_dir.join(WASM_RUNNER_SCRIPT), "").unwrap();
         assert_eq!(
             installed_wasm_mode(dir.path()),
             Some(WasmInstallMode::NodeBundle)
         );
 
-        let worker_name = if cfg!(windows) {
-            "msb-wasm-worker.exe"
-        } else {
-            "msb-wasm-worker"
-        };
-        std::fs::write(wasm_dir.join(worker_name), "").unwrap();
+        fs::write(wasm_dir.join(WASM_WORKER_BIN), "").unwrap();
         assert_eq!(
             installed_wasm_mode(dir.path()),
             Some(WasmInstallMode::Standalone)
@@ -512,10 +508,10 @@ mod tests {
 
         let lib_path = dir
             .path()
-            .join(microsandbox_utils::LIB_SUBDIR)
-            .join(microsandbox_utils::libkrunfw_filename(env::consts::OS));
-        std::fs::create_dir_all(lib_path.parent().unwrap()).unwrap();
-        std::fs::write(&lib_path, "lib").unwrap();
+            .join(LIB_SUBDIR)
+            .join(libkrunfw_filename(env::consts::OS));
+        fs::create_dir_all(lib_path.parent().unwrap()).unwrap();
+        fs::write(&lib_path, "lib").unwrap();
         assert!(is_libkrunfw_installed(dir.path()));
     }
 }

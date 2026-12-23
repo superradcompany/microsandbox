@@ -2,13 +2,13 @@
 
 use clap::Args;
 use console::style;
-use microsandbox::ContextKind;
 use microsandbox::sandbox::{
     DeploymentProfile, HostPermissions, MountOptions, SandboxConfig, SandboxStatus,
     SecurityProfile, StatVirtualization, VolumeMount,
 };
 use serde::Serialize;
 
+use super::common;
 use crate::ui::{self, OutputFormat};
 
 /// Render a non-default mount policy suffix for `msb inspect` output.
@@ -116,14 +116,8 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
     );
     let storage = handle.storage_usage().await;
 
-    let runtime_backend = if handle.context_kind() == ContextKind::Remote {
-        "cloud".to_string()
-    } else {
-        desired_config
-            .as_ref()
-            .map(|c| c.effective_vm_backend().to_string())
-            .unwrap_or_else(|| "-".to_string())
-    };
+    let runtime_backend =
+        common::format_sandbox_runtime(handle.context_kind(), desired_config.as_ref());
 
     if args.format == Some(OutputFormat::Json) {
         let config: serde_json::Value =

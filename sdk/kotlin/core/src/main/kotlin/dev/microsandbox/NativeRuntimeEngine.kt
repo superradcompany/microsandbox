@@ -4,7 +4,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import uniffi.microsandbox_uniffi.NativeBridgeClient
-import uniffi.microsandbox_uniffi.NativeBridgeException
 import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.util.UUID
@@ -78,20 +77,20 @@ class NativeRuntimeEngine private constructor(
         /** Create a desktop local VM engine (`vm` by default, or `.runtime(SandboxRuntimeName.WASM)`). */
         fun local(options: LocalContextOptions = LocalContextOptions()): NativeRuntimeEngine =
             NativeRuntimeEngine(
-                client = mapNativeRuntimeErrors { NativeBridgeClient.newLocal(options.toJsonString()) },
+                client = mapNativeBridgeErrors { NativeBridgeClient.newLocal(options.toJsonString()) },
                 kind = "local",
             )
 
         /** Create a Managed Cloud engine from explicit options or `MSB_API_KEY` / `MSB_API_URL`. */
         fun cloud(options: RemoteContextOptions = RemoteContextOptions()): NativeRuntimeEngine =
             NativeRuntimeEngine(
-                client = mapNativeRuntimeErrors { NativeBridgeClient.newCloud(options.toJsonString()) },
+                client = mapNativeBridgeErrors { NativeBridgeClient.newCloud(options.toJsonString()) },
                 kind = "cloud",
             )
     }
 
     private suspend fun <T> runBlockingIo(block: () -> T): T =
-        withContext(Dispatchers.IO) { mapNativeRuntimeErrors(block) }
+        withContext(Dispatchers.IO) { mapNativeBridgeErrors(block) }
 
     private fun rememberHandle(sandboxId: String, name: String) {
         drainReleasedHandles()
@@ -372,7 +371,11 @@ class NativeRuntimeEngine private constructor(
                 return sb.name
             }
         }
-        throw SandboxNotFoundException("job '$jobId' not found on any known sandbox")
+        throw JobException(
+            jobErrorCode = "job_not_found",
+            message = "job '$jobId' not found on any known sandbox",
+            jobId = jobId,
+        )
     }
 
     override suspend fun startJob(
@@ -699,42 +702,4 @@ private fun decodeExecOutput(raw: String): ExecOutput {
     val stdoutBytes = obj.string("stdoutBase64")?.let { Base64Codec.decode(it) } ?: ByteArray(0)
     val stderrBytes = obj.string("stderrBase64")?.let { Base64Codec.decode(it) } ?: ByteArray(0)
     return ExecOutput(code = code, stdout = stdoutBytes, stderr = stderrBytes)
-}
-
-private inline fun <T> mapNativeRuntimeErrors(block: () -> T): T {
-    return try {
-        block()
-    } catch (e: MicrosandboxException) {
-        throw e
-    } catch (e: NativeBridgeException.InvalidConfig) {
-        throw InvalidConfigException(e.detail)
-    } catch (e: NativeBridgeException.NetworkBuilder) {
-        throw NetworkBuilderException(e.detail)
-    } catch (e: NativeBridgeException.SandboxNotFound) {
-        throw SandboxNotFoundException.raw(e.detail)
-    } catch (e: NativeBridgeException.SandboxAlreadyExists) {
-        throw SandboxAlreadyExistsException.raw(e.detail)
-    } catch (e: NativeBridgeException.SandboxNotRunning) {
-        throw SandboxNotRunningException.raw(e.detail)
-    } catch (e: NativeBridgeException.VolumeNotFound) {
-        throw VolumeNotFoundException.raw(e.detail)
-    } catch (e: NativeBridgeException.VolumeAlreadyExists) {
-        throw VolumeAlreadyExistsException.raw(e.detail)
-    } catch (e: NativeBridgeException.SnapshotNotFound) {
-        throw SnapshotNotFoundException.raw(e.detail)
-    } catch (e: NativeBridgeException.SnapshotAlreadyExists) {
-        throw SnapshotAlreadyExistsException.raw(e.detail)
-    } catch (e: NativeBridgeException.ServiceNotFound) {
-        throw ServiceNotFoundException.raw(e.detail, e)
-    } catch (e: NativeBridgeException.ServiceAlreadyExists) {
-        throw ServiceAlreadyExistsException.raw(e.detail, e)
-    } catch (e: NativeBridgeException.ServiceException) {
-        throw ServiceException.fromNative(e.metadataJson, e.detail, e)
-    } catch (e: NativeBridgeException.Unsupported) {
-        throw UnsupportedOperationMicrosandboxException(e.detail)
-    } catch (e: NativeBridgeException.ConnectFailed) {
-        throw ConnectionFailedException(e.detail, e)
-    } catch (e: NativeBridgeException.Transport) {
-        throw SandboxRuntimeException(e.detail)
-    }
 }

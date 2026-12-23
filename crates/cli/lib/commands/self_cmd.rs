@@ -15,13 +15,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
 use console::{Key, Term, style};
-use microsandbox::config::load_persisted_config_or_default;
+use microsandbox::config::{GlobalConfig, load_persisted_config_or_default};
+use microsandbox::setup::{
+    self, Check, CheckState, Diagnosis, Fix, InstallOptions, Problem, WasmInstallMode,
+};
 use microsandbox_db::compat::config::{
     self, requires_downgrade as requires_saved_config_downgrade,
     requires_rewrite as requires_saved_config_rewrite,
 };
 use microsandbox_migration::schema_metadata;
 use microsandbox_migration::{Migrator, MigratorTrait};
+#[cfg(not(windows))]
+use microsandbox_utils::{BIN_SUBDIR, LIB_SUBDIR};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -570,19 +575,16 @@ pub async fn run_doctor(args: DoctorArgs) -> anyhow::Result<()> {
 /// The individual checks are near-instant, so they render as already-resolved
 /// completion lines; this single spinner covers the whole pass (and is visible
 /// on slower hosts, e.g. the Windows hypervisor probe).
-fn diagnose_host() -> microsandbox::setup::Diagnosis {
+fn diagnose_host() -> Diagnosis {
     let spinner = ui::Spinner::start("Checking", "host");
-    let diagnosis = microsandbox::setup::diagnose();
+    let diagnosis = setup::diagnose();
     spinner.finish_clear();
     diagnosis
 }
 
 /// Render informational facts first, followed by results, using shared CLI styling.
-fn render_diagnosis(diagnosis: &microsandbox::setup::Diagnosis) {
-    use microsandbox::setup::CheckState;
-
-    let checks: Vec<&microsandbox::setup::Check> =
-        diagnosis.sections.iter().flat_map(|s| &s.checks).collect();
+fn render_diagnosis(diagnosis: &Diagnosis) {
+    let checks: Vec<&Check> = diagnosis.sections.iter().flat_map(|s| &s.checks).collect();
     let (mut facts, rows): (Vec<_>, Vec<_>) = checks
         .into_iter()
         .partition(|check| matches!(check.state, CheckState::Info));
@@ -605,13 +607,34 @@ fn info_fact_rank(label: &str) -> u8 {
 }
 
 /// Render check results and facts with the shared action and diagnostic helpers.
-fn render_check(check: &microsandbox::setup::Check) {
-    use microsandbox::setup::CheckState;
+fn render_check(check: &Check) {
+    let detail = doctor_check_detail(check);
     match check.state {
-        CheckState::Pass => ui::success(&check.label, &check.value),
-        CheckState::Fail => ui::failure(&check.label, &check.value),
-        CheckState::Warn => ui::warn(&format!("{}: {}", check.label, check.value)),
-        CheckState::Info => ui::notice(&check.label, &check.value),
+        CheckState::Pass => ui::success(&check.label, &detail),
+        CheckState::Fail => ui::failure(&check.label, &detail),
+        CheckState::Warn => {
+            let message = format!("{}: {detail}", check.label);
+            ui::warn(&message);
+        }
+        CheckState::Info => ui::notice(&check.label, &detail),
+    }
+}
+
+/// Attach CLI install hints to interface-neutral SDK doctor check values.
+fn doctor_check_detail(check: &Check) -> String {
+    match (check.label.as_str(), check.state, check.value.as_str()) {
+        ("wasm" | "wasm runtime", CheckState::Info, "not installed (optional)") => {
+            "not installed (optional; run `msb self runtime install wasm`)".to_string()
+        }
+        ("libkrunfw", CheckState::Info, "not installed (optional while wasm is ready)") => {
+            "not installed (optional while wasm is ready; run `msb self runtime install vm`)"
+                .to_string()
+        }
+        ("vm runtime", CheckState::Warn, "unavailable (see host/runtime diagnostics)") => {
+            "unavailable (see host/runtime diagnostics; install with `msb self runtime install vm`)"
+                .to_string()
+        }
+        _ => check.value.clone(),
     }
 }
 
@@ -639,9 +662,7 @@ async fn render_legacy_secret_advisory() {
 }
 
 /// Explain non-blocking performance checks without changing doctor's healthy exit status.
-fn render_performance_advisories(diagnosis: &microsandbox::setup::Diagnosis) {
-    use microsandbox::setup::CheckState;
-
+fn render_performance_advisories(diagnosis: &Diagnosis) {
     for check in diagnosis
         .sections
         .iter()
@@ -708,7 +729,7 @@ fn render_performance_advisories(diagnosis: &microsandbox::setup::Diagnosis) {
 /// When the problem carries a [`Fix`](microsandbox::setup::Fix), its commands
 /// are listed; `offer_fix_flag` adds a pointer to `msb doctor --fix` (shown
 /// when we're not already in fix mode).
-fn render_problem(problem: &microsandbox::setup::Problem, offer_fix_flag: bool) {
+fn render_problem(problem: &Problem, offer_fix_flag: bool) {
     let mut lines: Vec<String> = problem.hints.clone();
 
     if let Some(fix) = &problem.fix {
@@ -731,7 +752,7 @@ fn render_problem(problem: &microsandbox::setup::Problem, offer_fix_flag: bool) 
 /// Returns whether the fix was attempted (i.e. the user agreed). Individual
 /// command failures are reported but don't abort the remaining commands — the
 /// re-check determines the real outcome.
-fn apply_fix(fix: &microsandbox::setup::Fix, assume_yes: bool) -> anyhow::Result<bool> {
+fn apply_fix(fix: &Fix, assume_yes: bool) -> anyhow::Result<bool> {
     if !assume_yes && !confirm(&format!("Apply fix — {}? [y/N] ", fix.description))? {
         info("Skipped.");
         return Ok(false);
@@ -858,29 +879,57 @@ pub async fn run_update(args: SelfUpdateArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn update_installed_wasm_runtime(
+    config: &GlobalConfig,
+    target_version: &str,
+    display_version: &str,
+    mode: WasmInstallMode,
+) -> anyhow::Result<()> {
+    let label = format!("wasm runtime ({display_version})");
+    let spinner = ui::Spinner::start("Updating", &label);
+    match setup::install_wasm_runtime(config, target_version, mode).await {
+        Ok(installed) => {
+            spinner.finish_clear();
+            let message = format!(
+                "Updated wasm runtime ({}) in {}",
+                installed.asset_name,
+                installed.dir.display()
+            );
+            done(&message);
+            Ok(())
+        }
+        Err(error) => {
+            spinner.finish_clear();
+            anyhow::bail!("wasm runtime update failed: {error}");
+        }
+    }
+}
+
 #[cfg(not(windows))]
 async fn install_update_release(
     base_dir: &Path,
     target_version: &str,
     display_version: &str,
 ) -> anyhow::Result<()> {
-    let bin_dir = base_dir.join(microsandbox_utils::BIN_SUBDIR);
-    let lib_dir = base_dir.join(microsandbox_utils::LIB_SUBDIR);
+    let bin_dir = base_dir.join(BIN_SUBDIR);
+    let lib_dir = base_dir.join(LIB_SUBDIR);
     let has_libkrun = runtime::is_libkrunfw_installed(base_dir);
-    let installed_unkernel = runtime::installed_wasm_mode(base_dir);
-    let unkernel_only = !has_libkrun && installed_unkernel.is_some();
+    let installed_wasm = runtime::installed_wasm_mode(base_dir);
+    let wasm_only = !has_libkrun && installed_wasm.is_some();
 
-    let spinner = ui::Spinner::start("Updating", &format!("to {display_version}"));
-    let config = microsandbox::config::GlobalConfig {
+    let label = format!("to {display_version}");
+    let spinner = ui::Spinner::start("Updating", &label);
+    let config = GlobalConfig {
         home: Some(base_dir.to_path_buf()),
         ..Default::default()
     };
 
-    if unkernel_only {
-        match microsandbox::setup::install_msb_binary(&config, target_version).await {
+    if wasm_only {
+        match setup::install_msb_binary(&config, target_version).await {
             Ok(_) => {
                 spinner.finish_clear();
-                done(&format!("Updated msb in {}", bin_dir.display()));
+                let message = format!("Updated msb in {}", bin_dir.display());
+                done(&message);
             }
             Err(error) => {
                 spinner.finish_clear();
@@ -888,9 +937,9 @@ async fn install_update_release(
             }
         }
     } else {
-        let result = microsandbox::setup::install_runtime(
+        let result = setup::install_runtime(
             &config,
-            microsandbox::setup::InstallOptions {
+            InstallOptions {
                 version: target_version.to_string(),
                 force: true,
                 ..Default::default()
@@ -901,8 +950,10 @@ async fn install_update_release(
         match result {
             Ok(_) => {
                 spinner.finish_clear();
-                done(&format!("Updated msb in {}", bin_dir.display()));
-                done(&format!("Updated libkrunfw in {}/", lib_dir.display()));
+                let msb_message = format!("Updated msb in {}", bin_dir.display());
+                let lib_message = format!("Updated libkrunfw in {}/", lib_dir.display());
+                done(&msb_message);
+                done(&lib_message);
             }
             Err(error) => {
                 spinner.finish_clear();
@@ -911,23 +962,8 @@ async fn install_update_release(
         }
     }
 
-    if let Some(mode) = installed_unkernel {
-        let rt_spinner =
-            ui::Spinner::start("Updating", &format!("wasm runtime ({display_version})"));
-        match microsandbox::setup::install_wasm_runtime(&config, target_version, mode).await {
-            Ok(installed) => {
-                rt_spinner.finish_clear();
-                done(&format!(
-                    "Updated wasm runtime ({}) in {}",
-                    installed.asset_name,
-                    installed.dir.display()
-                ));
-            }
-            Err(error) => {
-                rt_spinner.finish_clear();
-                anyhow::bail!("wasm runtime update failed: {error}");
-            }
-        }
+    if let Some(mode) = installed_wasm {
+        update_installed_wasm_runtime(&config, target_version, display_version, mode).await?;
     }
 
     link_public_commands(base_dir)?;
@@ -941,7 +977,8 @@ async fn install_update_release(
     display_version: &str,
 ) -> anyhow::Result<()> {
     let target_version = parse_version(target_version)?;
-    let spinner = ui::Spinner::start("Staging", &format!("verified release {display_version}"));
+    let label = format!("verified release {display_version}");
+    let spinner = ui::Spinner::start("Staging", &label);
     let resume = match prepare_windows_update_recovery(base_dir, &target_version).await {
         Ok(resume) => {
             spinner.finish_success("Staged");
@@ -955,40 +992,21 @@ async fn install_update_release(
 
     start_windows_self_swap_task(&resume.task_name)?;
     if let Some(mode) = runtime::installed_wasm_mode(base_dir) {
-        let config = microsandbox::config::GlobalConfig {
+        let config = GlobalConfig {
             home: Some(base_dir.to_path_buf()),
             ..Default::default()
         };
-        let rt_spinner =
-            ui::Spinner::start("Updating", &format!("wasm runtime ({display_version})"));
-        match microsandbox::setup::install_wasm_runtime(&config, &target_version.to_string(), mode)
-            .await
-        {
-            Ok(installed) => {
-                rt_spinner.finish_clear();
-                done(&format!(
-                    "Updated wasm runtime ({}) in {}",
-                    installed.asset_name,
-                    installed.dir.display()
-                ));
-            }
-            Err(error) => {
-                rt_spinner.finish_clear();
-                anyhow::bail!("wasm runtime update failed: {error}");
-            }
-        }
+        let version_str = target_version.to_string();
+        update_installed_wasm_runtime(&config, &version_str, display_version, mode).await?;
     }
-    ui::success(
-        "Scheduled",
-        &format!(
-            "Windows update after msb processes release the installed files; log: {}",
-            resume.log_path.display()
-        ),
+
+    let scheduled_detail = format!(
+        "Windows update after msb processes release the installed files; log: {}",
+        resume.log_path.display()
     );
-    done(&format!(
-        "Update to v{} will complete in the background",
-        target_version
-    ));
+    ui::success("Scheduled", &scheduled_detail);
+    let message = format!("Update to v{target_version} will complete in the background");
+    done(&message);
     link_public_commands(base_dir)?;
     Ok(())
 }

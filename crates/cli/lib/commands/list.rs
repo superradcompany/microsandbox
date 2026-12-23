@@ -78,8 +78,9 @@ pub async fn run(args: ListArgs) -> anyhow::Result<()> {
     let mut table = ui::Table::new(&["NAME", "IMAGE", "RUNTIME", "STATUS", "CREATED"]);
 
     for s in &filtered {
+        let config = serde_json::from_str::<SandboxConfig>(s.config_json()).ok();
         let image = extract_image(s.config_json(), s.context_kind());
-        let runtime = extract_runtime(s.config_json(), s.context_kind());
+        let runtime = common::format_sandbox_runtime(s.context_kind(), config.as_ref());
         let status = format!("{:?}", s.status_snapshot());
         let created = s
             .created_at()
@@ -128,25 +129,15 @@ fn extract_image(config_json: &str, backend: ContextKind) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// Extract VM runtime backend name from config JSON.
-fn extract_runtime(config_json: &str, backend: ContextKind) -> String {
-    if backend == ContextKind::Remote {
-        return "cloud".to_string();
-    }
-    serde_json::from_str::<SandboxConfig>(config_json)
-        .ok()
-        .map(|c| c.effective_vm_backend().to_string())
-        .unwrap_or_else(|| "-".to_string())
-}
-
 fn print_json(sandboxes: &[SandboxRecord]) -> anyhow::Result<()> {
     let entries: Vec<serde_json::Value> = sandboxes
         .iter()
         .map(|s| {
+            let config = serde_json::from_str::<SandboxConfig>(s.config_json()).ok();
             serde_json::json!({
                 "name": s.name(),
                 "status": format!("{:?}", s.status_snapshot()),
-                "runtime": extract_runtime(s.config_json(), s.context_kind()),
+                "runtime": common::format_sandbox_runtime(s.context_kind(), config.as_ref()),
                 "created_at": s.created_at().map(|dt| ui::format_json_datetime(&dt)),
                 "image": extract_image(s.config_json(), s.context_kind()),
             })
@@ -197,23 +188,20 @@ mod tests {
     fn runtime_extraction_distinguishes_vm_wasm_and_cloud() {
         let default_cfg = SandboxConfig::default();
         assert_eq!(
-            extract_runtime(
-                &serde_json::to_string(&default_cfg).unwrap(),
-                ContextKind::Local
-            ),
+            common::format_sandbox_runtime(ContextKind::Local, Some(&default_cfg)),
             "vm"
         );
 
         let mut wasm_cfg = SandboxConfig::default();
         wasm_cfg.vm_backend = Some("wasm".to_string());
         assert_eq!(
-            extract_runtime(
-                &serde_json::to_string(&wasm_cfg).unwrap(),
-                ContextKind::Local
-            ),
+            common::format_sandbox_runtime(ContextKind::Local, Some(&wasm_cfg)),
             "wasm"
         );
 
-        assert_eq!(extract_runtime("{}", ContextKind::Remote), "cloud");
+        assert_eq!(
+            common::format_sandbox_runtime(ContextKind::Remote, None),
+            "cloud"
+        );
     }
 }

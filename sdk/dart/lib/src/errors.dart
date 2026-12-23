@@ -143,6 +143,7 @@ class MicrosandboxException implements Exception {
       case MicrosandboxErrorCode.serviceAlreadyExists:
       case MicrosandboxErrorCode.sandboxNotFound:
       case MicrosandboxErrorCode.unsupported:
+      case MicrosandboxErrorCode.unsupportedOperation:
         return ChangeState.unchanged;
       default:
         return ChangeState.unknown;

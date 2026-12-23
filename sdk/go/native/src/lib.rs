@@ -84,7 +84,7 @@ use microsandbox::{
     SnapshotReference, UnsupportedReason, UpperVerifyStatus, configured_context,
     logs::{LogOptions, LogSource},
     sandbox::{
-        DeploymentProfile, PullPolicy, SecurityProfile,
+        CpuPlacement, DeploymentProfile, PullPolicy, SecurityProfile, TransparentHugePagePolicy,
         exec::{ExecControl, ExecEvent, ExecHandle, ExecSink, Rlimit},
         fs::{FsReadStream, FsWriteSink},
         ssh::{SftpClient, SshClient, SshServer, SshStdioStream},
@@ -2575,7 +2575,7 @@ pub unsafe extern "C" fn msb_sandbox_create(
             }
             if let Some(cpu_placement) = opts.cpu_placement {
                 let policy = cpu_placement
-                    .parse::<microsandbox::sandbox::CpuPlacement>()
+                    .parse::<CpuPlacement>()
                     .map_err(FfiError::invalid_argument)?;
                 builder = builder.cpu_placement(policy);
             }
@@ -2590,7 +2590,7 @@ pub unsafe extern "C" fn msb_sandbox_create(
             }
             if let Some(thp) = opts.thp {
                 let policy = thp
-                    .parse::<microsandbox::sandbox::TransparentHugePagePolicy>()
+                    .parse::<TransparentHugePagePolicy>()
                     .map_err(FfiError::invalid_argument)?;
                 builder = builder.thp(policy);
             }

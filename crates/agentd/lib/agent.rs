@@ -16,6 +16,7 @@ use chrono::Utc;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::task::spawn_blocking;
 use tokio::time::{self, Duration};
 
 use microsandbox_protocol::bootstrap::GuestBootstrap;
@@ -48,7 +49,7 @@ use microsandbox_protocol::message::{FRAME_HEADER_SIZE, Message, MessageType};
 #[cfg(feature = "wasm")]
 use microsandbox_protocol::restore_transport::ActiveHostShareRefs;
 use microsandbox_protocol::restore_transport::{
-    GuestReady, GuestThaw as WorkloadThaw, GuestThawMode as WorkloadThawMode,
+    GuestFrozen, GuestReady, GuestThaw as WorkloadThaw, GuestThawMode as WorkloadThawMode,
 };
 use microsandbox_protocol::tcp::{TcpClose, TcpConnect, TcpData, TcpEof, TcpFailed};
 use microsandbox_protocol::transport::{
@@ -65,6 +66,10 @@ use crate::backend::{GuestBackend, HostShareFs, LibkrunBackend};
 use crate::config::{AgentdConfig, scripts_path};
 use crate::error::{AgentdError, AgentdResult};
 use crate::fs::{FsReadSession, FsState, FsStreamSession, FsWriteSession};
+use crate::init::HostShareMounts;
+#[cfg(feature = "wasm")]
+use crate::mount_checkpoint::{drop_unreferenced_dcache, observe_active_p9_references};
+use crate::mount_checkpoint::{sync_external_mounts, try_start_sync};
 use crate::process::ProcessManager;
 use crate::serial::{InputCharge, InputLane, InputWindow};
 use crate::session::{
@@ -151,6 +156,10 @@ const BULK_ACTIVITY_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Best-effort window for publishing typed cancellation before agentd terminates a failed lane.
 const BULK_FAILURE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bound for dropping clean pagecache and scanning `/proc` for active 9P share references on freeze.
+#[cfg(feature = "wasm")]
+const P9_REFERENCE_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -309,6 +318,22 @@ enum BulkOutputCleanup {
 struct BulkOutputPosition {
     parked: bool,
     wire_bytes: u64,
+}
+
+/// Owns the active control/bulk descriptors and buffers for the main agent loop so
+/// reconnect-on-reset handling operates as methods rather than threading 13 arguments.
+struct ControlTransport<'a> {
+    backend: &'a dyn GuestBackend,
+    host_shares: &'a HostShareMounts,
+    ready_frame: Vec<u8>,
+    async_port: AsyncFd<File>,
+    bulk_input: Option<BulkInputState>,
+    pending_bulk_inputs: VecDeque<PendingBulkInput>,
+    serial_in_buf: BytesMut,
+    serial_out_buf: Vec<u8>,
+    input_refunds: InputWindow,
+    last_input_credit: WorkloadTransportCredit,
+    credit_deadline: Option<time::Instant>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -587,6 +612,94 @@ impl AgentReadBudget {
     }
 }
 
+impl<'a> ControlTransport<'a> {
+    async fn flush(
+        &mut self,
+        session_tx: &SessionOutputSender,
+        state: &mut AgentState,
+    ) -> AgentdResult<bool> {
+        let result = flush_write_buf(&self.async_port, &mut self.serial_out_buf).await;
+        self.handle_write_result(result, session_tx, state).await
+    }
+
+    async fn handle_write_result(
+        &mut self,
+        result: AgentdResult<()>,
+        session_tx: &SessionOutputSender,
+        state: &mut AgentState,
+    ) -> AgentdResult<bool> {
+        match result {
+            Ok(()) => Ok(false),
+            Err(AgentdError::Io(err))
+                if self.backend.reconnect_control_on_reset() && is_control_reset_error(&err) =>
+            {
+                self.reconnect(session_tx, state).await?;
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn reconnect(
+        &mut self,
+        session_tx: &SessionOutputSender,
+        state: &mut AgentState,
+    ) -> AgentdResult<()> {
+        let new_file = self.backend.open_control_port()?;
+        set_nonblocking(new_file.as_raw_fd())?;
+        // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
+        let new_port = unsafe { AsyncFd::register(new_file) }.map_err(io::Error::from)?;
+
+        // A worker that retained the mount connections also restored their fids.
+        // Detaching would strand open descriptions on the old superblock.
+        if !self.backend.preserves_host_shares()
+            && let Err(err) = self.host_shares.remount(self.backend)
+        {
+            eprintln!("agentd: warning: failed to remount host shares after reconnect: {err}");
+        }
+
+        // Re-establish the dedicated bulk stream alongside control so dual-port transport
+        // resumes cleanly after a snapshot restore or live branch. Re-run the bulk binding
+        // hello/ack handshake so the restored host's AgentRelay binds `bulk_connection_id`
+        // before `core.ready` arrives on control.
+        if let Some(existing_bulk) = self.bulk_input.as_ref() {
+            let connection_id = existing_bulk.connection_id;
+            let timeout = Duration::from_secs(BULK_BINDING_TIMEOUT_SECS);
+            let deadline = Instant::now() + timeout;
+            let new_bulk = self.backend.open_bulk_port(timeout)?;
+            let fd = new_bulk.as_raw_fd();
+            set_nonblocking(fd)?;
+            write_all_to_fd(fd, &encode_bulk_hello(connection_id), Some(deadline))?;
+            let mut ack = [0u8; BULK_BINDING_SIZE];
+            read_exact_from_fd(fd, &mut ack, deadline, "bulk binding acknowledgement")?;
+            decode_bulk_ack(&ack, connection_id)
+                .map_err(|error| AgentdError::ExecSession(format!("rebind agent-bulk: {error}")))?;
+            let new_bulk_input = BulkInputState::new(new_bulk.try_clone()?, connection_id)?;
+            session_tx
+                .replace_bulk_port(new_bulk)
+                .await
+                .map_err(AgentdError::ExecSession)?;
+            self.bulk_input = Some(new_bulk_input);
+            self.pending_bulk_inputs.clear();
+        }
+
+        self.serial_in_buf.clear();
+        self.serial_out_buf.clear();
+        state.input_window = InputWindow::new(initial_input_credit());
+        self.input_refunds = state.input_window.clone();
+        self.last_input_credit = state.input_window.credit()?;
+        self.credit_deadline = None;
+        state.client_incarnations.clear();
+        state.output_parked = false;
+        state.resume_output_after_flush = false;
+
+        self.serial_out_buf.extend_from_slice(&self.ready_frame);
+        flush_write_buf(&new_port, &mut self.serial_out_buf).await?;
+        self.async_port = new_port;
+        Ok(())
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -619,7 +732,7 @@ pub async fn run(
 
     // A single AsyncFd tracks both readable and writable readiness.
     // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
-    let mut async_port = unsafe { AsyncFd::register(port_file) }.map_err(io::Error::from)?;
+    let async_port = unsafe { AsyncFd::register(port_file) }.map_err(io::Error::from)?;
 
     // A combined port carries full raw records; a dual-port control stream does not. Size the
     // allocation from the selected topology so combined throughput does not pay four reads per
@@ -627,7 +740,7 @@ pub async fn run(
     let mut read_buf = vec![0u8; primary_serial_read_buf_size(bulk_port.is_some())];
     // The final bootstrap read may also contain the first ordinary frame. Preserve that tail while
     // moving into the cursor-based buffer used by the bounded main-loop decoder.
-    let mut serial_in_buf = BytesMut::from(boot_console.input.as_slice());
+    let serial_in_buf = BytesMut::from(boot_console.input.as_slice());
     let mut serial_out_buf = Vec::new();
 
     let mut state = AgentState {
@@ -715,31 +828,40 @@ pub async fn run(
     serial_out_buf.extend_from_slice(&ready_frame);
     flush_write_buf(&async_port, &mut serial_out_buf).await?;
 
-    let (mut combined_bulk_rx, mut bulk_input, mut bulk_writer, mut bulk_activity_rx) =
-        match bulk_port {
-            Some(port) => {
-                let input = BulkInputState::new(port.file.try_clone()?, port.connection_id)?;
-                let (writer, activity_rx) = spawn_bulk_writer_task(
-                    port.file,
-                    bulk_session_rx,
-                    bulk_command_rx,
-                    bulk_cleanup,
-                    backend.reconnect_control_on_reset(),
-                );
-                (None, Some(input), Some(writer), Some(activity_rx))
-            }
-            None => {
-                session_tx.disable_bulk_scheduler();
-                (Some(bulk_session_rx), None, None, None)
-            }
-        };
+    let (mut combined_bulk_rx, bulk_input, mut bulk_writer, mut bulk_activity_rx) = match bulk_port
+    {
+        Some(port) => {
+            let input = BulkInputState::new(port.file.try_clone()?, port.connection_id)?;
+            let (writer, activity_rx) = spawn_bulk_writer_task(
+                port.file,
+                bulk_session_rx,
+                bulk_command_rx,
+                bulk_cleanup,
+                backend.reconnect_control_on_reset(),
+            );
+            (None, Some(input), Some(writer), Some(activity_rx))
+        }
+        None => {
+            session_tx.disable_bulk_scheduler();
+            (Some(bulk_session_rx), None, None, None)
+        }
+    };
     let dual_port_active = bulk_input.is_some();
-    let mut pending_bulk_inputs = VecDeque::<PendingBulkInput>::new();
     let mut bulk_input_bytes_since_snapshot = 0usize;
     let mut last_bulk_input_snapshot = Instant::now();
-    let mut input_refunds = state.input_window.clone();
-    let mut credit_deadline = None;
-    let mut last_input_credit = state.input_window.credit()?;
+    let mut transport = ControlTransport {
+        backend,
+        host_shares,
+        ready_frame,
+        async_port,
+        bulk_input,
+        pending_bulk_inputs: VecDeque::new(),
+        serial_in_buf,
+        serial_out_buf,
+        input_refunds: state.input_window.clone(),
+        last_input_credit: state.input_window.credit()?,
+        credit_deadline: None,
+    };
     let mut read_budget = AgentReadBudget::default();
     let mut reconnect_probe = backend.reconnect_control_on_reset().then(|| {
         let mut interval = time::interval(Duration::from_millis(100));
@@ -755,22 +877,7 @@ pub async fn run(
         if state.resume_output_after_flush {
             // The private Thawed reply crosses the primary lane before either ordinary writer
             // becomes eligible again. A partial old record is never abandoned by this release.
-            flush_control_port(
-                backend,
-                host_shares,
-                &mut async_port,
-                &mut bulk_input,
-                &mut pending_bulk_inputs,
-                &session_tx,
-                &mut state,
-                &mut serial_in_buf,
-                &mut serial_out_buf,
-                &ready_frame,
-                &mut input_refunds,
-                &mut last_input_credit,
-                &mut credit_deadline,
-            )
-            .await?;
+            transport.flush(&session_tx, &mut state).await?;
             session_tx
                 .resume_bulk_output()
                 .await
@@ -791,63 +898,32 @@ pub async fn run(
                 &mut state,
                 &mut activity,
                 &mut session_tx,
-                &mut serial_out_buf,
+                &mut transport.serial_out_buf,
                 config,
                 &mut workload,
                 &heartbeat_control,
                 None,
             )
             .await?;
-            flush_control_port(
-                backend,
-                host_shares,
-                &mut async_port,
-                &mut bulk_input,
-                &mut pending_bulk_inputs,
-                &session_tx,
-                &mut state,
-                &mut serial_in_buf,
-                &mut serial_out_buf,
-                &ready_frame,
-                &mut input_refunds,
-                &mut last_input_credit,
-                &mut credit_deadline,
-            )
-            .await?;
+            transport.flush(&session_tx, &mut state).await?;
         }
         if !state.output_parked {
             let credit = state.input_window.credit()?;
-            if input_credit_update_due(&last_input_credit, &credit) {
-                encode_input_credit(credit, &mut serial_out_buf)?;
-                if !flush_control_port(
-                    backend,
-                    host_shares,
-                    &mut async_port,
-                    &mut bulk_input,
-                    &mut pending_bulk_inputs,
-                    &session_tx,
-                    &mut state,
-                    &mut serial_in_buf,
-                    &mut serial_out_buf,
-                    &ready_frame,
-                    &mut input_refunds,
-                    &mut last_input_credit,
-                    &mut credit_deadline,
-                )
-                .await?
-                {
-                    last_input_credit = credit;
-                    credit_deadline = None;
+            if input_credit_update_due(&transport.last_input_credit, &credit) {
+                encode_input_credit(credit, &mut transport.serial_out_buf)?;
+                if !transport.flush(&session_tx, &mut state).await? {
+                    transport.last_input_credit = credit;
+                    transport.credit_deadline = None;
                 }
             }
         }
         // A control-lane disconnect cancels the pending acquire future at the select boundary.
         // Remove its stale record before rebuilding that future against the global budget.
-        pending_bulk_inputs.retain(|pending| {
+        transport.pending_bulk_inputs.retain(|pending| {
             client_incarnation_for_id(&state, pending.frame.record.id)
                 == Some(pending.frame.incarnation)
         });
-        let pending_bulk_admission = pending_bulk_inputs.front().map(|pending| {
+        let pending_bulk_admission = transport.pending_bulk_inputs.front().map(|pending| {
             (
                 Arc::clone(&pending.budget),
                 pending.frame.record.payload.len(),
@@ -862,59 +938,28 @@ pub async fn run(
                     .tick()
                     .await
             }, if reconnect_probe.is_some() => {
-                if control_socket_disconnected(async_port.get_ref().as_raw_fd())
-                    || bulk_input
+                if control_socket_disconnected(transport.async_port.get_ref().as_raw_fd())
+                    || transport.bulk_input
                         .as_ref()
                         .is_some_and(|bulk| control_socket_disconnected(bulk.port.get_ref().as_raw_fd()))
                 {
-                    reconnect_control_port(
-                        backend,
-                        host_shares,
-                        &mut async_port,
-                        &mut bulk_input,
-                        &mut pending_bulk_inputs,
-                        &session_tx,
-                        &mut state,
-                        &mut serial_in_buf,
-                        &mut serial_out_buf,
-                        &ready_frame,
-                        &mut input_refunds,
-                        &mut last_input_credit,
-                        &mut credit_deadline,
-                    )
-                    .await?;
+                    transport.reconnect(&session_tx, &mut state).await?;
                 }
             }
 
-            _ = input_refunds.refunded(), if !state.output_parked && credit_deadline.is_none() => {
-                if state.input_window.credit()? != last_input_credit {
-                    credit_deadline = Some(time::Instant::now() + Duration::from_millis(5));
+            _ = transport.input_refunds.refunded(), if !state.output_parked && transport.credit_deadline.is_none() => {
+                if state.input_window.credit()? != transport.last_input_credit {
+                    transport.credit_deadline = Some(time::Instant::now() + Duration::from_millis(5));
                 }
             }
 
-            _ = wait_input_credit_deadline(credit_deadline), if !state.output_parked => {
-                credit_deadline = None;
+            _ = wait_input_credit_deadline(transport.credit_deadline), if !state.output_parked => {
+                transport.credit_deadline = None;
                 let credit = state.input_window.credit()?;
-                if credit != last_input_credit {
-                    encode_input_credit(credit, &mut serial_out_buf)?;
-                    if !flush_control_port(
-                        backend,
-                        host_shares,
-                        &mut async_port,
-                        &mut bulk_input,
-                        &mut pending_bulk_inputs,
-                        &session_tx,
-                        &mut state,
-                        &mut serial_in_buf,
-                        &mut serial_out_buf,
-                        &ready_frame,
-                        &mut input_refunds,
-                        &mut last_input_credit,
-                        &mut credit_deadline,
-                    )
-                    .await?
-                    {
-                        last_input_credit = credit;
+                if credit != transport.last_input_credit {
+                    encode_input_credit(credit, &mut transport.serial_out_buf)?;
+                    if !transport.flush(&session_tx, &mut state).await? {
+                        transport.last_input_credit = credit;
                     }
                 }
             }
@@ -922,46 +967,15 @@ pub async fn run(
             (id, inherited, result) = std::future::poll_fn(|cx| poll_pending_stdin(&mut state, cx)),
                 if !state.output_parked && !workload.is_frozen() => {
                 if !inherited && let Err(error) = result {
-                    encode_stdin_error(id, &AgentdError::Io(error), &mut serial_out_buf)?;
-                    if flush_control_port(
-                        backend,
-                        host_shares,
-                        &mut async_port,
-                        &mut bulk_input,
-                        &mut pending_bulk_inputs,
-                        &session_tx,
-                        &mut state,
-                        &mut serial_in_buf,
-                        &mut serial_out_buf,
-                        &ready_frame,
-                        &mut input_refunds,
-                        &mut last_input_credit,
-                        &mut credit_deadline,
-                    )
-                    .await?
-                    {
+                    encode_stdin_error(id, &AgentdError::Io(error), &mut transport.serial_out_buf)?;
+                    if transport.flush(&session_tx, &mut state).await? {
                         continue;
                     }
                 }
 
                 if !inherited && let Some(session) = state.sessions.get_mut(&id) {
-                    encode_exec_stdin_ack(id, session, &mut serial_out_buf)?;
-                    flush_control_port(
-                        backend,
-                        host_shares,
-                        &mut async_port,
-                        &mut bulk_input,
-                        &mut pending_bulk_inputs,
-                        &session_tx,
-                        &mut state,
-                        &mut serial_in_buf,
-                        &mut serial_out_buf,
-                        &ready_frame,
-                        &mut input_refunds,
-                        &mut last_input_credit,
-                        &mut credit_deadline,
-                    )
-                    .await?;
+                    encode_exec_stdin_ack(id, session, &mut transport.serial_out_buf)?;
+                    transport.flush(&session_tx, &mut state).await?;
                 }
             }
             failure = process_manager_failure.changed() => {
@@ -989,12 +1003,12 @@ pub async fn run(
                 cancel_all_bulk_correlations(
                     &mut state,
                     &session_tx,
-                    &mut serial_out_buf,
+                    &mut transport.serial_out_buf,
                     "dedicated bulk transport failed",
                 )?;
                 let _ = time::timeout(
                     BULK_FAILURE_FLUSH_TIMEOUT,
-                    flush_write_buf(&async_port, &mut serial_out_buf),
+                    flush_write_buf(&transport.async_port, &mut transport.serial_out_buf),
                 ).await;
                 return Err(AgentdError::ExecSession(format!(
                     "dedicated bulk transport failed: {error}"
@@ -1007,7 +1021,7 @@ pub async fn run(
             }
 
             permit = acquire_bulk_input_permit(pending_bulk_admission), if has_pending_bulk_admission => {
-                let pending = pending_bulk_inputs
+                let pending = transport.pending_bulk_inputs
                     .pop_front()
                     .expect("guarded pending bulk input exists");
                 let permit = match permit {
@@ -1043,7 +1057,7 @@ pub async fn run(
                     },
                     &mut state,
                     &mut activity,
-                    &mut serial_out_buf,
+                    &mut transport.serial_out_buf,
                     &bulk_session_tx,
                 ).await?;
                 bulk_input_bytes_since_snapshot =
@@ -1055,23 +1069,8 @@ pub async fn run(
                     bulk_input_bytes_since_snapshot = 0;
                     last_bulk_input_snapshot = Instant::now();
                 }
-                if !serial_out_buf.is_empty() {
-                    flush_control_port(
-                        backend,
-                        host_shares,
-                        &mut async_port,
-                        &mut bulk_input,
-                        &mut pending_bulk_inputs,
-                        &session_tx,
-                        &mut state,
-                        &mut serial_in_buf,
-                        &mut serial_out_buf,
-                        &ready_frame,
-                        &mut input_refunds,
-                        &mut last_input_credit,
-                        &mut credit_deadline,
-                    )
-                    .await?;
+                if !transport.serial_out_buf.is_empty() {
+                    transport.flush(&session_tx, &mut state).await?;
                 }
             }
 
@@ -1090,84 +1089,42 @@ pub async fn run(
                     ));
                 };
                 apply_raw_activity(output.activity, &mut activity);
-                if !serial_out_buf.is_empty()
-                    && flush_control_port(
-                        backend,
-                        host_shares,
-                        &mut async_port,
-                        &mut bulk_input,
-                        &mut pending_bulk_inputs,
-                        &session_tx,
-                        &mut state,
-                        &mut serial_in_buf,
-                        &mut serial_out_buf,
-                        &ready_frame,
-                        &mut input_refunds,
-                        &mut last_input_credit,
-                        &mut credit_deadline,
-                    )
-                    .await?
+                if !transport.serial_out_buf.is_empty()
+                    && transport.flush(&session_tx, &mut state).await?
                 {
                     continue;
                 }
-                handle_control_write_result(
-                    write_bulk_record_async_fd(&async_port, &output.record).await,
-                    backend,
-                    host_shares,
-                    &mut async_port,
-                    &mut bulk_input,
-                    &mut pending_bulk_inputs,
-                    &session_tx,
-                    &mut state,
-                    &mut serial_in_buf,
-                    &mut serial_out_buf,
-                    &ready_frame,
-                    &mut input_refunds,
-                    &mut last_input_credit,
-                    &mut credit_deadline,
-                )
-                .await?;
+                let write_result =
+                    write_bulk_record_async_fd(&transport.async_port, &output.record).await;
+                transport
+                    .handle_write_result(write_result, &session_tx, &mut state)
+                    .await?;
                 publish_heartbeat_snapshot(&heartbeat_tx, &state, &activity);
             }
 
             turn = async {
-                bulk_input
+                transport.bulk_input
                     .as_mut()
                     .expect("guarded dedicated bulk input")
                     .read_turn(&mut read_budget)
                     .await
-            }, if bulk_input.is_some() && pending_bulk_inputs.is_empty() => {
+            }, if transport.bulk_input.is_some() && transport.pending_bulk_inputs.is_empty() => {
                 let frames = match turn {
                     Ok(frames) => frames,
                     Err(error) => {
                         if backend.reconnect_control_on_reset() {
-                            reconnect_control_port(
-                                backend,
-                                host_shares,
-                                &mut async_port,
-                                &mut bulk_input,
-                                &mut pending_bulk_inputs,
-                                &session_tx,
-                                &mut state,
-                                &mut serial_in_buf,
-                                &mut serial_out_buf,
-                                &ready_frame,
-                                &mut input_refunds,
-                                &mut last_input_credit,
-                                &mut credit_deadline,
-                            )
-                            .await?;
+                            transport.reconnect(&session_tx, &mut state).await?;
                             continue;
                         }
                         cancel_all_bulk_correlations(
                             &mut state,
                             &session_tx,
-                            &mut serial_out_buf,
+                            &mut transport.serial_out_buf,
                             "dedicated bulk transport failed",
                         )?;
                         let _ = time::timeout(
                             BULK_FAILURE_FLUSH_TIMEOUT,
-                            flush_write_buf(&async_port, &mut serial_out_buf),
+                            flush_write_buf(&transport.async_port, &mut transport.serial_out_buf),
                         ).await;
                         return Err(AgentdError::ExecSession(format!(
                             "dedicated bulk transport failed: {error}"
@@ -1193,7 +1150,7 @@ pub async fn run(
                     }
                     let budget = Arc::clone(&state.bulk_input_budget);
                     if capacity_deferred {
-                        pending_bulk_inputs.push_back(PendingBulkInput { frame, budget, charge });
+                        transport.pending_bulk_inputs.push_back(PendingBulkInput { frame, budget, charge });
                         continue;
                     }
                     let payload_len = frame.record.payload.len();
@@ -1204,7 +1161,7 @@ pub async fn run(
                         Ok(permit) => permit,
                         Err(_) if !budget.is_closed() => {
                             capacity_deferred = true;
-                            pending_bulk_inputs.push_back(PendingBulkInput { frame, budget, charge });
+                            transport.pending_bulk_inputs.push_back(PendingBulkInput { frame, budget, charge });
                             continue;
                         }
                         Err(error) => {
@@ -1222,7 +1179,7 @@ pub async fn run(
                         },
                         &mut state,
                         &mut activity,
-                        &mut serial_out_buf,
+                        &mut transport.serial_out_buf,
                         &bulk_session_tx,
                     ).await?;
                     bulk_input_bytes_since_snapshot =
@@ -1235,28 +1192,13 @@ pub async fn run(
                     bulk_input_bytes_since_snapshot = 0;
                     last_bulk_input_snapshot = Instant::now();
                 }
-                if !serial_out_buf.is_empty() {
-                    flush_control_port(
-                        backend,
-                        host_shares,
-                        &mut async_port,
-                        &mut bulk_input,
-                        &mut pending_bulk_inputs,
-                        &session_tx,
-                        &mut state,
-                        &mut serial_in_buf,
-                        &mut serial_out_buf,
-                        &ready_frame,
-                        &mut input_refunds,
-                        &mut last_input_credit,
-                        &mut credit_deadline,
-                    )
-                    .await?;
+                if !transport.serial_out_buf.is_empty() {
+                    transport.flush(&session_tx, &mut state).await?;
                 }
             }
 
             // Read from serial port.
-            result = async_port.readable() => {
+            result = transport.async_port.readable() => {
                 let Ok(mut guard) = result else {
                     break;
                 };
@@ -1273,22 +1215,7 @@ pub async fn run(
                             // backends that reset host streams (e.g. unkernel kwvsock).
                             if backend.reconnect_control_on_reset() {
                                 drop(guard);
-                                reconnect_control_port(
-                                    backend,
-                                    host_shares,
-                                    &mut async_port,
-                                    &mut bulk_input,
-                                    &mut pending_bulk_inputs,
-                                    &session_tx,
-                                    &mut state,
-                                    &mut serial_in_buf,
-                                    &mut serial_out_buf,
-                                    &ready_frame,
-                                    &mut input_refunds,
-                                    &mut last_input_credit,
-                                    &mut credit_deadline,
-                                )
-                                .await?;
+                                transport.reconnect(&session_tx, &mut state).await?;
                                 break;
                             }
                             if !handoff::is_pid_1() {
@@ -1300,10 +1227,10 @@ pub async fn run(
                             break 'agent;
                         }
                         Ok(Ok(n)) => {
-                            serial_in_buf.extend_from_slice(&read_buf[..n]);
+                            transport.serial_in_buf.extend_from_slice(&read_buf[..n]);
 
                             // Guard against unbounded buffer growth.
-                            if serial_in_buf.len() > MAX_INPUT_BUF_SIZE {
+                            if transport.serial_in_buf.len() > MAX_INPUT_BUF_SIZE {
                                 return Err(AgentdError::ExecSession(
                                     "serial input buffer exceeded maximum size".into(),
                                 ));
@@ -1314,9 +1241,9 @@ pub async fn run(
                             // correlation ID with `core.error`; unrecoverable
                             // frame-level failures still close the agent loop.
                             loop {
-                                let input_before = serial_in_buf.len();
+                                let input_before = transport.serial_in_buf.len();
                                 if let Some(connected) =
-                                        try_decode_relay_client_connected_from_bytes(&mut serial_in_buf)
+                                        try_decode_relay_client_connected_from_bytes(&mut transport.serial_in_buf)
                                             .map_err(|e| AgentdError::ExecSession(format!(
                                                 "decode relay client lease: {e}"
                                             )))?
@@ -1325,17 +1252,17 @@ pub async fn run(
                                         return Err(AgentdError::ExecSession("relay lease crossed the frozen transport cut".into()));
                                     }
                                     let _charge = state.input_window.admit(
-                                        InputLane::Control, input_before - serial_in_buf.len(),
+                                        InputLane::Control, input_before - transport.serial_in_buf.len(),
                                     )?;
                                     establish_relay_client(&mut state, connected, &session_tx)?;
                                     continue;
                                 }
-                                let Some(frame) = codec::try_decode_frame_from_bytes(&mut serial_in_buf)
+                                let Some(frame) = codec::try_decode_frame_from_bytes(&mut transport.serial_in_buf)
                                     .map_err(|e| AgentdError::ExecSession(format!("decode frame: {e}")))?
                                 else {
                                     break;
                                 };
-                                let wire_bytes = input_before - serial_in_buf.len();
+                                let wire_bytes = input_before - transport.serial_in_buf.len();
                                 let DecodedFrame::Control(msg) = frame else {
                                     let DecodedFrame::Bulk(record) = frame else {
                                         unreachable!();
@@ -1367,7 +1294,7 @@ pub async fn run(
                                         },
                                         &mut state,
                                         &mut activity,
-                                        &mut serial_out_buf,
+                                        &mut transport.serial_out_buf,
                                         &bulk_session_tx,
                                     ).await?;
                                     combined_bulk_records = combined_bulk_records.saturating_add(1);
@@ -1410,21 +1337,21 @@ pub async fn run(
                                     Some(state.input_window.admit(lane, wire_bytes)?)
                                 };
                                 if msg.t.is_exec_control() && wire_bytes > MAX_EXEC_CONTROL_BYTES {
-                                    let out_before = serial_out_buf.len();
+                                    let out_before = transport.serial_out_buf.len();
                                     encode_core_error_if_supported(
                                         &msg,
                                         msg.id,
                                         CoreErrorKind::InvalidPayload,
                                         "execution control message exceeds 4 KiB".into(),
                                         Some(msg.t.as_str().to_string()),
-                                        &mut serial_out_buf,
+                                        &mut transport.serial_out_buf,
                                     )?;
-                                    record_encoded_guest_messages(&serial_out_buf, out_before, &mut activity);
+                                    record_encoded_guest_messages(&transport.serial_out_buf, out_before, &mut activity);
                                     publish_heartbeat_snapshot(&heartbeat_tx, &state, &activity);
                                     continue;
                                 }
                                 if msg.flags != msg.t.flags() {
-                                    let out_before = serial_out_buf.len();
+                                    let out_before = transport.serial_out_buf.len();
                                     encode_core_error_if_supported(
                                         &msg,
                                         msg.id,
@@ -1436,10 +1363,10 @@ pub async fn run(
                                             msg.t.flags()
                                         ),
                                         Some(msg.t.as_str().to_string()),
-                                        &mut serial_out_buf,
+                                        &mut transport.serial_out_buf,
                                     )?;
                                     record_encoded_guest_messages(
-                                        &serial_out_buf,
+                                        &transport.serial_out_buf,
                                         out_before,
                                         &mut activity,
                                     );
@@ -1452,20 +1379,20 @@ pub async fn run(
                                     publish_heartbeat_snapshot(&heartbeat_tx, &state, &activity);
                                 }
 
-                                let out_before = serial_out_buf.len();
+                                let out_before = transport.serial_out_buf.len();
                                 handle_message_with_charge(
                                     msg,
                                     &mut state,
                                     &mut activity,
                                     &mut session_tx,
-                                    &mut serial_out_buf,
+                                    &mut transport.serial_out_buf,
                                     config,
                                     &mut workload,
                                     &heartbeat_control,
                                     charge,
                                 ).await?;
                                 record_encoded_guest_messages(
-                                    &serial_out_buf,
+                                    &transport.serial_out_buf,
                                     out_before,
                                     &mut activity,
                                 );
@@ -1474,27 +1401,12 @@ pub async fn run(
 
                             // Coalesce input acknowledgements across this decoded batch.
                             for (&id, session) in &mut state.sessions {
-                                encode_exec_stdin_ack(id, session, &mut serial_out_buf)?;
+                                encode_exec_stdin_ack(id, session, &mut transport.serial_out_buf)?;
                             }
                             // Flush any outgoing messages.
-                            if !serial_out_buf.is_empty() {
+                            if !transport.serial_out_buf.is_empty() {
                                 drop(guard);
-                                flush_control_port(
-                                    backend,
-                                    host_shares,
-                                    &mut async_port,
-                                    &mut bulk_input,
-                                    &mut pending_bulk_inputs,
-                                    &session_tx,
-                                    &mut state,
-                                    &mut serial_in_buf,
-                                    &mut serial_out_buf,
-                                    &ready_frame,
-                                    &mut input_refunds,
-                                    &mut last_input_credit,
-                                    &mut credit_deadline,
-                                )
-                                .await?;
+                                transport.flush(&session_tx, &mut state).await?;
                                 break;
                             }
                             // Thawed has now crossed the wire. A host can immediately resume
@@ -1517,22 +1429,7 @@ pub async fn run(
                             && is_control_reset_error(&e) =>
                         {
                             drop(guard);
-                            reconnect_control_port(
-                                backend,
-                                host_shares,
-                                &mut async_port,
-                                &mut bulk_input,
-                                &mut pending_bulk_inputs,
-                                &session_tx,
-                                &mut state,
-                                &mut serial_in_buf,
-                                &mut serial_out_buf,
-                                &ready_frame,
-                                &mut input_refunds,
-                                &mut last_input_credit,
-                                &mut credit_deadline,
-                            )
-                            .await?;
+                            transport.reconnect(&session_tx, &mut state).await?;
                             break;
                         }
                         Ok(Err(_)) if !handoff::is_pid_1() => {
@@ -1565,7 +1462,7 @@ pub async fn run(
                         let len = data.len();
                         let msg = Message::with_payload(MessageType::ExecStdout, id, &ExecStdout { data })
                             .map_err(|e| AgentdError::ExecSession(format!("encode stdout: {e}")))?;
-                        codec::encode_to_buf(&msg, &mut serial_out_buf)
+                        codec::encode_to_buf(&msg, &mut transport.serial_out_buf)
                             .map_err(|e| AgentdError::ExecSession(format!("encode stdout frame: {e}")))?;
                         activity.record_guest_message();
                         activity.add_exec_output_bytes(len);
@@ -1574,7 +1471,7 @@ pub async fn run(
                         let len = data.len();
                         let msg = Message::with_payload(MessageType::ExecStderr, id, &ExecStderr { data })
                             .map_err(|e| AgentdError::ExecSession(format!("encode stderr: {e}")))?;
-                        codec::encode_to_buf(&msg, &mut serial_out_buf)
+                        codec::encode_to_buf(&msg, &mut transport.serial_out_buf)
                             .map_err(|e| AgentdError::ExecSession(format!("encode stderr frame: {e}")))?;
                         activity.record_guest_message();
                         activity.add_exec_output_bytes(len);
@@ -1584,7 +1481,7 @@ pub async fn run(
                         let Some(code) = code else { continue; };
                         let msg = Message::with_payload(MessageType::ExecExited, id, &ExecExited { code })
                             .map_err(|e| AgentdError::ExecSession(format!("encode exited: {e}")))?;
-                        codec::encode_to_buf(&msg, &mut serial_out_buf)
+                        codec::encode_to_buf(&msg, &mut transport.serial_out_buf)
                             .map_err(|e| AgentdError::ExecSession(format!("encode exited frame: {e}")))?;
                         state.sessions.remove(&id);
                         activity.record_guest_message();
@@ -1609,87 +1506,34 @@ pub async fn run(
                         // The producer already owns an encoded frame. Write from that allocation
                         // directly so multi-megabyte FS/TCP frames are not copied into a second
                         // serial staging buffer.
-                        if !serial_out_buf.is_empty()
-                            && flush_control_port(
-                                backend,
-                                host_shares,
-                                &mut async_port,
-                                &mut bulk_input,
-                                &mut pending_bulk_inputs,
-                                &session_tx,
-                                &mut state,
-                                &mut serial_in_buf,
-                                &mut serial_out_buf,
-                                &ready_frame,
-                                &mut input_refunds,
-                                &mut last_input_credit,
-                                &mut credit_deadline,
-                            )
-                            .await?
+                        if !transport.serial_out_buf.is_empty()
+                            && transport.flush(&session_tx, &mut state).await?
                         {
                             continue;
                         }
-                        if !output.frame.is_empty()
-                            && handle_control_write_result(
-                                write_all_async_fd(&async_port, &output.frame).await,
-                                backend,
-                                host_shares,
-                                &mut async_port,
-                                &mut bulk_input,
-                                &mut pending_bulk_inputs,
-                                &session_tx,
-                                &mut state,
-                                &mut serial_in_buf,
-                                &mut serial_out_buf,
-                                &ready_frame,
-                                &mut input_refunds,
-                                &mut last_input_credit,
-                                &mut credit_deadline,
-                            )
-                            .await?
-                        {
-                            continue;
+                        if !output.frame.is_empty() {
+                            let write_result =
+                                write_all_async_fd(&transport.async_port, &output.frame).await;
+                            if transport
+                                .handle_write_result(write_result, &session_tx, &mut state)
+                                .await?
+                            {
+                                continue;
+                            }
                         }
                     }
                     SessionOutput::Bulk(output) => {
                         apply_raw_activity(output.activity, &mut activity);
-                        if !serial_out_buf.is_empty()
-                            && flush_control_port(
-                                backend,
-                                host_shares,
-                                &mut async_port,
-                                &mut bulk_input,
-                                &mut pending_bulk_inputs,
-                                &session_tx,
-                                &mut state,
-                                &mut serial_in_buf,
-                                &mut serial_out_buf,
-                                &ready_frame,
-                                &mut input_refunds,
-                                &mut last_input_credit,
-                                &mut credit_deadline,
-                            )
-                            .await?
+                        if !transport.serial_out_buf.is_empty()
+                            && transport.flush(&session_tx, &mut state).await?
                         {
                             continue;
                         }
-                        if handle_control_write_result(
-                            write_bulk_record_async_fd(&async_port, &output.record).await,
-                            backend,
-                            host_shares,
-                            &mut async_port,
-                            &mut bulk_input,
-                            &mut pending_bulk_inputs,
-                            &session_tx,
-                            &mut state,
-                            &mut serial_in_buf,
-                            &mut serial_out_buf,
-                            &ready_frame,
-                            &mut input_refunds,
-                            &mut last_input_credit,
-                            &mut credit_deadline,
-                        )
-                        .await?
+                        let write_result =
+                            write_bulk_record_async_fd(&transport.async_port, &output.record).await;
+                        if transport
+                            .handle_write_result(write_result, &session_tx, &mut state)
+                            .await?
                         {
                             continue;
                         }
@@ -1697,23 +1541,8 @@ pub async fn run(
                 }
                 publish_heartbeat_snapshot(&heartbeat_tx, &state, &activity);
 
-                if !serial_out_buf.is_empty() {
-                    flush_control_port(
-                        backend,
-                        host_shares,
-                        &mut async_port,
-                        &mut bulk_input,
-                        &mut pending_bulk_inputs,
-                        &session_tx,
-                        &mut state,
-                        &mut serial_in_buf,
-                        &mut serial_out_buf,
-                        &ready_frame,
-                        &mut input_refunds,
-                        &mut last_input_credit,
-                        &mut credit_deadline,
-                    )
-                    .await?;
+                if !transport.serial_out_buf.is_empty() {
+                    transport.flush(&session_tx, &mut state).await?;
                 }
             }
         }
@@ -2329,156 +2158,6 @@ fn is_control_reset_error(err: &io::Error) -> bool {
         err.raw_os_error(),
         Some(libc::ECONNRESET | libc::EPIPE | libc::ENOTCONN | libc::ESHUTDOWN)
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn flush_control_port(
-    backend: &dyn GuestBackend,
-    host_shares: &init::HostShareMounts,
-    async_port: &mut AsyncFd<File>,
-    bulk_input: &mut Option<BulkInputState>,
-    pending_bulk_inputs: &mut VecDeque<PendingBulkInput>,
-    session_tx: &SessionOutputSender,
-    state: &mut AgentState,
-    serial_in_buf: &mut BytesMut,
-    serial_out_buf: &mut Vec<u8>,
-    ready_frame: &[u8],
-    input_refunds: &mut InputWindow,
-    last_input_credit: &mut WorkloadTransportCredit,
-    credit_deadline: &mut Option<time::Instant>,
-) -> AgentdResult<bool> {
-    let result = flush_write_buf(async_port, serial_out_buf).await;
-    handle_control_write_result(
-        result,
-        backend,
-        host_shares,
-        async_port,
-        bulk_input,
-        pending_bulk_inputs,
-        session_tx,
-        state,
-        serial_in_buf,
-        serial_out_buf,
-        ready_frame,
-        input_refunds,
-        last_input_credit,
-        credit_deadline,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_control_write_result(
-    result: AgentdResult<()>,
-    backend: &dyn GuestBackend,
-    host_shares: &init::HostShareMounts,
-    async_port: &mut AsyncFd<File>,
-    bulk_input: &mut Option<BulkInputState>,
-    pending_bulk_inputs: &mut VecDeque<PendingBulkInput>,
-    session_tx: &SessionOutputSender,
-    state: &mut AgentState,
-    serial_in_buf: &mut BytesMut,
-    serial_out_buf: &mut Vec<u8>,
-    ready_frame: &[u8],
-    input_refunds: &mut InputWindow,
-    last_input_credit: &mut WorkloadTransportCredit,
-    credit_deadline: &mut Option<time::Instant>,
-) -> AgentdResult<bool> {
-    match result {
-        Ok(()) => Ok(false),
-        Err(AgentdError::Io(err))
-            if backend.reconnect_control_on_reset() && is_control_reset_error(&err) =>
-        {
-            reconnect_control_port(
-                backend,
-                host_shares,
-                async_port,
-                bulk_input,
-                pending_bulk_inputs,
-                session_tx,
-                state,
-                serial_in_buf,
-                serial_out_buf,
-                ready_frame,
-                input_refunds,
-                last_input_credit,
-                credit_deadline,
-            )
-            .await?;
-            Ok(true)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn reconnect_control_port(
-    backend: &dyn GuestBackend,
-    host_shares: &init::HostShareMounts,
-    async_port: &mut AsyncFd<File>,
-    bulk_input: &mut Option<BulkInputState>,
-    pending_bulk_inputs: &mut VecDeque<PendingBulkInput>,
-    session_tx: &SessionOutputSender,
-    state: &mut AgentState,
-    serial_in_buf: &mut BytesMut,
-    serial_out_buf: &mut Vec<u8>,
-    ready_frame: &[u8],
-    input_refunds: &mut InputWindow,
-    last_input_credit: &mut WorkloadTransportCredit,
-    credit_deadline: &mut Option<time::Instant>,
-) -> AgentdResult<()> {
-    let new_file = backend.open_control_port()?;
-    set_nonblocking(new_file.as_raw_fd())?;
-    // SAFETY: File keeps the descriptor open and unchanged until AsyncFd drops it.
-    let new_port = unsafe { AsyncFd::register(new_file) }.map_err(io::Error::from)?;
-
-    // A worker that retained the mount connections also restored their fids.
-    // Detaching would strand open descriptions on the old superblock.
-    if !backend.preserves_host_shares()
-        && let Err(err) = init::remount_host_shares(backend, host_shares)
-    {
-        eprintln!("agentd: warning: failed to remount host shares after reconnect: {err}");
-    }
-
-    // Re-establish the dedicated bulk stream alongside control so dual-port transport
-    // resumes cleanly after a snapshot restore or live branch. Re-run the bulk binding
-    // hello/ack handshake so the restored host's AgentRelay binds `bulk_connection_id`
-    // before `core.ready` arrives on control.
-    if let Some(existing_bulk) = bulk_input.as_ref() {
-        let connection_id = existing_bulk.connection_id;
-        let timeout = Duration::from_secs(BULK_BINDING_TIMEOUT_SECS);
-        let deadline = Instant::now() + timeout;
-        let new_bulk = backend.open_bulk_port(timeout)?;
-        let fd = new_bulk.as_raw_fd();
-        set_nonblocking(fd)?;
-        write_all_to_fd(fd, &encode_bulk_hello(connection_id), Some(deadline))?;
-        let mut ack = [0u8; BULK_BINDING_SIZE];
-        read_exact_from_fd(fd, &mut ack, deadline, "bulk binding acknowledgement")?;
-        decode_bulk_ack(&ack, connection_id)
-            .map_err(|error| AgentdError::ExecSession(format!("rebind agent-bulk: {error}")))?;
-        let new_bulk_input = BulkInputState::new(new_bulk.try_clone()?, connection_id)?;
-        session_tx
-            .replace_bulk_port(new_bulk)
-            .await
-            .map_err(AgentdError::ExecSession)?;
-        *bulk_input = Some(new_bulk_input);
-        pending_bulk_inputs.clear();
-    }
-
-    serial_in_buf.clear();
-    serial_out_buf.clear();
-    state.input_window = InputWindow::new(initial_input_credit());
-    *input_refunds = state.input_window.clone();
-    *last_input_credit = state.input_window.credit()?;
-    *credit_deadline = None;
-    state.client_incarnations.clear();
-    state.output_parked = false;
-    state.resume_output_after_flush = false;
-
-    serial_out_buf.extend_from_slice(ready_frame);
-    flush_write_buf(&new_port, serial_out_buf).await?;
-    *async_port = new_port;
-    Ok(())
 }
 
 /// Opens the agent virtio-serial port once for early boot handshakes and the agent loop.
@@ -3500,20 +3179,17 @@ async fn handle_message_with_charge(
                         } else if state.bulk_write_workers.is_empty()
                             && !state.fs.has_active_inline_writes()
                         {
-                            let permit = crate::mount_checkpoint::try_start_sync();
+                            let permit = try_start_sync();
                             let host_share_fs = state.host_share_fs;
                             if let Some(permit) = permit {
                                 matches!(
                                     time::timeout(
-                                        std::time::Duration::from_secs(20),
-                                        tokio::task::spawn_blocking(move || {
+                                        Duration::from_secs(20),
+                                        spawn_blocking(move || {
                                             // A timed-out join does not cancel syncfs. Keep the
                                             // reservation in the worker until the actual flush ends.
                                             let _permit = permit;
-                                            crate::mount_checkpoint::sync_external_mounts(
-                                                external_mount_tags,
-                                                host_share_fs,
-                                            )
+                                            sync_external_mounts(external_mount_tags, host_share_fs)
                                         }),
                                     )
                                     .await,
@@ -3528,10 +3204,10 @@ async fn handle_message_with_charge(
                         #[cfg(feature = "wasm")]
                         let active_host_shares = if state.preserves_host_shares {
                             let observed = time::timeout(
-                                Duration::from_secs(5),
-                                tokio::task::spawn_blocking(|| {
-                                    crate::mount_checkpoint::drop_unreferenced_dcache();
-                                    crate::mount_checkpoint::observe_active_p9_references()
+                                P9_REFERENCE_OBSERVATION_TIMEOUT,
+                                spawn_blocking(|| {
+                                    drop_unreferenced_dcache();
+                                    observe_active_p9_references()
                                 }),
                             )
                             .await
@@ -3563,7 +3239,7 @@ async fn handle_message_with_charge(
                             Message::with_payload(
                                 MessageType::WorkloadFrozen,
                                 msg.id,
-                                &microsandbox_protocol::restore_transport::GuestFrozen {
+                                &GuestFrozen {
                                     frozen,
                                     frozen_resources,
                                     active_host_shares,

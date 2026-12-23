@@ -5,8 +5,10 @@ mod embedded_version;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 
+use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
 use console::style;
+use microsandbox::ContextKind;
 use microsandbox_cli::{
     commands::{
         check,
@@ -328,10 +330,10 @@ fn sandbox_command_runtime_args(command: &SandboxCommands) -> Option<&RuntimeSel
 
 /// Clap validates conflicts at one command level; inherited flags can occur on
 /// different levels, so check the final propagated values before dispatch too.
-fn selected_destination(cli: &Cli) -> Result<Option<microsandbox::ContextKind>, clap::Error> {
+fn selected_destination(cli: &Cli) -> Result<Option<ContextKind>, clap::Error> {
     if cli.local && cli.remote {
         return Err(Cli::command().error(
-            clap::error::ErrorKind::ArgumentConflict,
+            ErrorKind::ArgumentConflict,
             "--local and --remote cannot be used together",
         ));
     }
@@ -340,29 +342,29 @@ fn selected_destination(cli: &Cli) -> Result<Option<microsandbox::ContextKind>, 
         if runtime.is_cloud() {
             if cli.local {
                 return Err(Cli::command().error(
-                    clap::error::ErrorKind::ArgumentConflict,
+                    ErrorKind::ArgumentConflict,
                     "--local cannot be used with --cloud / --runtime cloud",
                 ));
             }
-            return Ok(Some(microsandbox::ContextKind::Remote));
+            return Ok(Some(ContextKind::Remote));
         }
 
         if runtime.is_explicit_local() {
             if cli.remote {
                 return Err(Cli::command().error(
-                    clap::error::ErrorKind::ArgumentConflict,
+                    ErrorKind::ArgumentConflict,
                     "--remote cannot be used with a local VM runtime (--vm / --wasm)",
                 ));
             }
-            return Ok(Some(microsandbox::ContextKind::Local));
+            return Ok(Some(ContextKind::Local));
         }
     }
 
     if cli.remote {
-        return Ok(Some(microsandbox::ContextKind::Remote));
+        return Ok(Some(ContextKind::Remote));
     }
     if cli.local {
-        return Ok(Some(microsandbox::ContextKind::Local));
+        return Ok(Some(ContextKind::Local));
     }
 
     let supports_dest = matches!(
@@ -380,7 +382,7 @@ fn selected_destination(cli: &Cli) -> Result<Option<microsandbox::ContextKind>, 
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("cloud"))
     {
-        return Ok(Some(microsandbox::ContextKind::Remote));
+        return Ok(Some(ContextKind::Remote));
     }
 
     Ok(None)
@@ -476,7 +478,7 @@ fn main() {
     let command = cli.command.into_canonical();
     // Reject selectors on maintenance/internal commands before any side effects.
     if selected.is_some() && !supports_destination_selector(&command) {
-        Cli::command().error(clap::error::ErrorKind::ArgumentConflict,
+        Cli::command().error(ErrorKind::ArgumentConflict,
             "--local/--remote apply only to sandbox, volume, snapshot and context inspection commands").exit();
     }
     let exit_code = match command {
