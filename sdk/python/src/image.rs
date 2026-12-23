@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyModule};
 use tokio::io::AsyncWriteExt;
@@ -338,6 +336,11 @@ impl PyImage {
         }
         #[cfg(feature = "local")]
         {
+            let anchored_input = if input_path == "-" {
+                None
+            } else {
+                Some(crate::helpers::anchor_host_path(&input_path)?)
+            };
             crate::runtime::future_into_py(py, async move {
                 let backend =
                     resolve_local(microsandbox::Operation::ImageLoad).map_err(to_py_err)?;
@@ -345,11 +348,11 @@ impl PyImage {
                 let tags: Vec<String> = tag.into_iter().collect();
 
                 let stdin_temp;
-                let input = if input_path == "-" {
+                let input = if let Some(path) = anchored_input {
+                    path
+                } else {
                     stdin_temp = read_stdin_to_temp_file().await.map_err(to_py_err)?;
                     stdin_temp.path().to_path_buf()
-                } else {
-                    PathBuf::from(input_path)
                 };
 
                 let handles = RustImage::load_local(local, &input, tags)
@@ -407,18 +410,14 @@ impl PyImage {
                 ));
             }
 
+            let output_path = crate::helpers::anchor_host_path(&output_path)?;
             crate::runtime::future_into_py(py, async move {
                 let backend =
                     resolve_local(microsandbox::Operation::ImageSave).map_err(to_py_err)?;
                 let local = backend.as_local().expect("checked above");
-                RustImage::save_local(
-                    local,
-                    &references,
-                    PathBuf::from(output_path).as_path(),
-                    format,
-                )
-                .await
-                .map_err(to_py_err)?;
+                RustImage::save_local(local, &references, &output_path, format)
+                    .await
+                    .map_err(to_py_err)?;
                 Ok(())
             })
         }

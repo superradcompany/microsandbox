@@ -27,6 +27,7 @@ mod network_policy_builder;
 mod numeric;
 mod outbound_proxy_builder;
 mod patch_builder;
+mod path;
 mod provider;
 mod pull_progress;
 mod rate_limiter_builder;

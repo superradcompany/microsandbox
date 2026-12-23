@@ -63,6 +63,29 @@ async def exercise(root: Path) -> None:
     )
     await groups.load("base-group", ["base.tar"])
 
+    # Archive exporters and directory walks also retain the caller's directory
+    # even when the process changes cwd before the returned awaitable runs.
+    exports = [
+        ("relative-save.tar", lambda: checkpoint.save_to("relative-save.tar", plain_tar=True)),
+        (
+            "relative-copy.tar",
+            lambda: checkpoint.copy_to("relative-copy.tar").record_integrity(True).save(),
+        ),
+    ]
+    for filename, start in exports:
+        os.chdir(first)
+        future = start()
+        os.chdir(second)
+        await future
+        assert (first / filename).is_file(), filename
+        assert not (second / filename).exists(), filename
+    os.chdir(first)
+    listing = Checkpoint.list_dir("source")
+    os.chdir(second)
+    listed = await listing
+    assert len(listed) == 1
+    assert Path(listed[0].path).is_relative_to(first / "source")
+
     # Every iteration restores the intended backend, calls an import, and immediately
     # changes both ambient inputs before awaiting it. Incremental imports must actually
     # resolve the base; testing standalone archives alone would miss reclassification.
