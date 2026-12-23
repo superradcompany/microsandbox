@@ -126,10 +126,19 @@ pub struct RegistryConfig {
     pub insecure_registries: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct KeyringRegistryCredential {
     username: String,
     password: String,
+}
+
+impl std::fmt::Debug for KeyringRegistryCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyringRegistryCredential")
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Default, ConfigPatch)]
