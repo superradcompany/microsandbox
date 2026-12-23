@@ -857,9 +857,17 @@ async fn install_update_release(
     target_version: &str,
     display_version: &str,
 ) -> anyhow::Result<()> {
+    let target_version = parse_version(target_version)?;
     let bin_dir = base_dir.join(microsandbox_utils::BIN_SUBDIR);
     let lib_dir = base_dir.join(microsandbox_utils::LIB_SUBDIR);
     let spinner = ui::Spinner::start("Updating", &format!("to {display_version}"));
+    let bundle_digest = match fetch_release_bundle_digest(&target_version).await {
+        Ok(digest) => digest,
+        Err(error) => {
+            spinner.finish_clear();
+            return Err(error);
+        }
+    };
     let config = microsandbox::config::GlobalConfig {
         home: Some(base_dir.to_path_buf()),
         ..Default::default()
@@ -869,6 +877,7 @@ async fn install_update_release(
         microsandbox::setup::InstallOptions {
             version: target_version.to_string(),
             force: true,
+            expected_archive_sha256: Some(bundle_digest),
             ..Default::default()
         },
     )
@@ -3319,6 +3328,14 @@ async fn fetch_release_bundle_digest(version: &Version) -> anyhow::Result<String
     }
 
     let resp: serde_json::Value = response.error_for_status()?.json().await?;
+    release_bundle_digest_from_release(&resp, version)
+}
+
+/// Extract the expected bundle digest from a release metadata response.
+fn release_bundle_digest_from_release(
+    resp: &serde_json::Value,
+    version: &Version,
+) -> anyhow::Result<String> {
     let _tag = resp["tag_name"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("could not parse release tag for v{version}"))?;

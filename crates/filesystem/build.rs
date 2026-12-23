@@ -7,7 +7,11 @@ use std::time::SystemTime;
 #[cfg(feature = "embed-binaries")]
 use microsandbox_utils::AGENTD_BINARY;
 #[cfg(feature = "download-binaries")]
-use microsandbox_utils::{PREBUILT_VERSION, agentd_download_url};
+use microsandbox_utils::release_checksum::{
+    parse_release_checksum, release_checksums_url, verify_release_asset,
+};
+#[cfg(feature = "download-binaries")]
+use microsandbox_utils::{PREBUILT_VERSION, agentd_download_url, agentd_filename};
 
 #[cfg(feature = "embed-binaries")]
 #[path = "lib/agentd/format.rs"]
@@ -105,7 +109,7 @@ fn stage_agentd(workspace_root: &Path, out_dir: &Path) {
              the released {AGENTD_BINARY} for v{PREBUILT_VERSION} from {url}. Guest-side \
              behaviour is that release's, not any checkout's."
         );
-        download_to(&url, &destination);
+        download_to(&url, &agentd_filename(&target_arch), &destination);
         validate_agentd_file(&destination, &target_arch);
     }
 
@@ -255,19 +259,45 @@ fn build_http_client() -> ureq::Agent {
 }
 
 #[cfg(feature = "download-binaries")]
-fn download_to(url: &str, destination: &Path) {
-    use std::io::Write as _;
+fn download_http_bytes(url: &str) -> Vec<u8> {
+    use std::io::Read as _;
 
-    println!("cargo:warning=downloading agentd from {url}");
-    let part_path = destination.with_extension("part");
     let response = build_http_client()
         .get(url)
         .call()
         .unwrap_or_else(|error| panic!("failed to download {url}: {error}"));
-    let mut reader = response.into_body().into_reader();
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .unwrap_or_else(|error| panic!("failed to read {url}: {error}"));
+    bytes
+}
+
+#[cfg(feature = "download-binaries")]
+fn download_to(asset_name: &str, url: &str, destination: &Path) {
+    use std::io::Write as _;
+
+    let checksums_url = release_checksums_url(PREBUILT_VERSION);
+    println!("cargo:warning=downloading agentd checksums from {checksums_url}");
+    let manifest = download_http_bytes(&checksums_url);
+    let manifest = String::from_utf8(manifest).unwrap_or_else(|error| {
+        panic!("release checksum manifest from {checksums_url} is not UTF-8: {error}")
+    });
+    let expected = parse_release_checksum(&manifest, asset_name).unwrap_or_else(|error| {
+        panic!("failed to read release checksum for {asset_name} from {checksums_url}: {error}")
+    });
+
+    println!("cargo:warning=downloading agentd from {url}");
+    let bytes = download_http_bytes(url);
+    verify_release_asset(&bytes, &expected)
+        .unwrap_or_else(|error| panic!("agentd checksum verification failed for {url}: {error}"));
+
+    let part_path = destination.with_extension("part");
     let mut file = std::fs::File::create(&part_path)
         .unwrap_or_else(|error| panic!("failed to create {}: {error}", part_path.display()));
-    std::io::copy(&mut reader, &mut file)
+    file.write_all(&bytes)
         .unwrap_or_else(|error| panic!("failed to write {}: {error}", part_path.display()));
     file.flush()
         .unwrap_or_else(|error| panic!("failed to flush {}: {error}", part_path.display()));

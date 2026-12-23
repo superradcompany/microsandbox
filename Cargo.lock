@@ -4594,6 +4594,7 @@ dependencies = [
  "humantime",
  "libc",
  "reflink-copy",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "ureq",

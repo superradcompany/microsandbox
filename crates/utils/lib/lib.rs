@@ -8,6 +8,7 @@ pub mod log_text;
 pub mod private_file;
 pub mod process;
 pub mod process_lock;
+pub mod release_checksum;
 pub mod secret;
 pub mod size;
 pub mod ttl_reverse_index;
@@ -212,15 +213,21 @@ pub fn libkrunfw_download_url(version: &str, arch: &str, os: &str) -> String {
     )
 }
 
+/// Returns the release asset filename for the guest agent binary.
+pub fn agentd_filename(arch: &str) -> String {
+    format!("{AGENTD_BINARY}-{arch}")
+}
+
 /// Returns the GitHub release download URL for the agentd binary.
 pub fn agentd_download_url(version: &str, arch: &str) -> String {
     format!(
-        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/{AGENTD_BINARY}-{arch}"
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/{}",
+        agentd_filename(arch)
     )
 }
 
-/// Returns the GitHub release download URL for the microsandbox bundle tarball.
-pub fn bundle_download_url(version: &str, arch: &str, os: &str) -> String {
+/// Returns the release asset filename for the microsandbox runtime bundle.
+pub fn bundle_filename(arch: &str, os: &str) -> String {
     let target_os = if os == "macos" {
         "darwin"
     } else if os == "windows" {
@@ -228,8 +235,14 @@ pub fn bundle_download_url(version: &str, arch: &str, os: &str) -> String {
     } else {
         "linux"
     };
+    format!("{MICROSANDBOX_REPO}-{target_os}-{arch}.tar.gz")
+}
+
+/// Returns the GitHub release download URL for the microsandbox bundle tarball.
+pub fn bundle_download_url(version: &str, arch: &str, os: &str) -> String {
     format!(
-        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/{MICROSANDBOX_REPO}-{target_os}-{arch}.tar.gz"
+        "https://github.com/{GITHUB_ORG}/{MICROSANDBOX_REPO}/releases/download/v{version}/{}",
+        bundle_filename(arch, os)
     )
 }
 
@@ -328,6 +341,23 @@ mod tests {
         assert_eq!(
             metrics_registry_shm_name(home, 2),
             format!("{}-{}-v2", METRICS_SHM_PREFIX, stable_hash_path(home))
+        );
+    }
+
+    #[test]
+    fn release_urls_use_checksum_manifest_asset_names() {
+        assert_eq!(agentd_filename("aarch64"), "agentd-aarch64");
+        assert_eq!(
+            bundle_filename("aarch64", "macos"),
+            "microsandbox-darwin-aarch64.tar.gz"
+        );
+        assert_eq!(
+            agentd_download_url("0.8.7", "x86_64"),
+            "https://github.com/superradcompany/microsandbox/releases/download/v0.8.7/agentd-x86_64"
+        );
+        assert_eq!(
+            bundle_download_url("0.8.7", "x86_64", "linux"),
+            "https://github.com/superradcompany/microsandbox/releases/download/v0.8.7/microsandbox-linux-x86_64.tar.gz"
         );
     }
 

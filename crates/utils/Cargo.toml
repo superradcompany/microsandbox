@@ -18,6 +18,7 @@ dirs.workspace = true
 humantime = "2"
 libc.workspace = true
 reflink-copy.workspace = true
+sha2.workspace = true
 ureq = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
