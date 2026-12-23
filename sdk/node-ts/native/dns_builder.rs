@@ -52,10 +52,7 @@ impl JsDnsBuilder {
     /// `"1.1.1.1:53"`, `"dns.google"`, `"dns.google:53"`.
     #[napi]
     pub fn nameservers(&mut self, servers: Vec<String>) -> Result<&Self> {
-        let parsed: std::result::Result<Vec<Nameserver>, _> =
-            servers.iter().map(|s| s.parse::<Nameserver>()).collect();
-        let parsed =
-            parsed.map_err(|e| napi::Error::from_reason(format!("invalid nameserver: {e}")))?;
+        let parsed = parse_nameservers(servers)?;
         let prev = self.take_inner();
         self.inner = Some(prev.nameservers(parsed));
         Ok(self)
@@ -101,4 +98,17 @@ impl JsDnsBuilder {
             .take()
             .ok_or_else(|| napi::Error::from_reason("DnsBuilder already consumed"))
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Parse upstream nameservers, shared by creation and restore.
+pub(crate) fn parse_nameservers(servers: Vec<String>) -> Result<Vec<Nameserver>> {
+    servers
+        .iter()
+        .map(|server| server.parse::<Nameserver>())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| napi::Error::from_reason(format!("invalid nameserver: {e}")))
 }

@@ -3840,6 +3840,33 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[test]
+    fn restore_dns_nameservers_survive_restore_preparation() {
+        let backend = BackendConfig::new(Default::default(), Default::default());
+        let nameserver: Nameserver = "192.0.2.53:5353".parse().unwrap();
+        for (restore, expected) in [
+            (crate::Sandbox::restore("saved").name("child"), vec![]),
+            (
+                crate::Sandbox::restore("saved")
+                    .name("child")
+                    .network(|network| network.dns_nameservers([nameserver.clone()])),
+                vec![nameserver],
+            ),
+        ] {
+            let mut prepared = SandboxBuilder::new("child")
+                .image("alpine")
+                .config
+                .into_config();
+            prepared.spec.network = restore.inner.config.clone().into_config().spec.network;
+            let restored =
+                finish_prepared_restore(prepared, restore.inner.config, &backend).unwrap();
+            let dns = restored.local_network_config().unwrap().dns;
+            assert_eq!(dns.nameservers, expected);
+            assert!(dns.rebind_protection);
+        }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
     fn secrets_builder_retains_global_passthrough_and_per_secret_policy() {
         let builder = SandboxBuilder::new("secrets")
             .secrets(|s| s.allow_placeholders_for("api.anthropic.com"))
@@ -3924,6 +3951,8 @@ mod tests {
 
     #[cfg(feature = "net")]
     use microsandbox_network::config::ConnectionLimit;
+    #[cfg(feature = "net")]
+    use microsandbox_network::dns::Nameserver;
     #[cfg(feature = "net")]
     use microsandbox_network::secrets::config::{HostPattern, SecretEntry, SecretSubstitution};
     use microsandbox_types::{

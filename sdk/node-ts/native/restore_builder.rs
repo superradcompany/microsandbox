@@ -2,10 +2,12 @@ use microsandbox::sandbox::{
     LogLevel as RustLogLevel, PullPolicy, RestoreBuilder, RestoreNetworkBuilder, SecurityProfile,
 };
 use microsandbox::size::Mebibytes;
+use microsandbox_network::dns::Nameserver;
 use microsandbox_network::policy::NetworkPolicy;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+use crate::dns_builder::parse_nameservers;
 use crate::error::to_napi_error;
 use crate::init_options_builder::JsInitOptionsBuilder;
 use crate::mount_builder::JsMountBuilder;
@@ -35,6 +37,7 @@ pub struct JsRestoreNetworkBuilder {
     max_tcp_connections: Option<usize>,
     max_udp_connections: Option<usize>,
     dns_rebind_protection: Option<bool>,
+    dns_nameservers: Option<Vec<Nameserver>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -678,6 +681,14 @@ impl JsRestoreNetworkBuilder {
         self.dns_rebind_protection = Some(enabled);
         self
     }
+
+    /// Set the upstream nameservers of the destination host's resolver. Replaces any previous
+    /// set; an empty list selects the host's own nameservers.
+    #[napi(js_name = "dnsNameservers")]
+    pub fn dns_nameservers(&mut self, servers: Vec<String>) -> Result<&Self> {
+        self.dns_nameservers = Some(parse_nameservers(servers)?);
+        Ok(self)
+    }
 }
 
 impl JsRestoreNetworkBuilder {
@@ -694,6 +705,9 @@ impl JsRestoreNetworkBuilder {
         }
         if let Some(enabled) = self.dns_rebind_protection {
             network = network.dns_rebind_protection(enabled);
+        }
+        if let Some(nameservers) = self.dns_nameservers {
+            network = network.dns_nameservers(nameservers);
         }
         network
     }

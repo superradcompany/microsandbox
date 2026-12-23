@@ -57,6 +57,9 @@ type RestoreConfig struct {
 	DisableNetwork    bool
 	// DNSRebindProtection overrides the destination resolver's rebind protection. Nil leaves it unset.
 	DNSRebindProtection *bool
+	// DNSNameservers sets the destination resolver's upstream nameservers, each an IP or host
+	// with an optional port (default 53). Empty leaves them unset.
+	DNSNameservers []string
 	// Explicit guest security requires disk scope or SnapshotDiskOnly.
 	SecurityProfile SecurityProfile
 	// Nil omits a lifetime override; explicit zero requests immediate expiry.
@@ -102,6 +105,9 @@ type RestoreNetworkOptions struct {
 	// DNSRebindProtection enables or disables rebind protection on the destination resolver.
 	// Disable it to let hostnames resolve to private addresses, with the policy deciding.
 	DNSRebindProtection *bool
+	// DNSNameservers sets the destination resolver's upstream nameservers, each an IP or host
+	// with an optional port (default 53). Empty leaves them unset.
+	DNSNameservers []string
 }
 
 // RestoreSandbox restores an installed snapshot or archive into a detached sandbox.
@@ -248,7 +254,7 @@ func WithRestoreMaxUDPConnections(count uint) RestoreOption {
 }
 
 // WithRestoreNetwork sets destination network overrides in one scope.
-// Nil fields leave the matching setting unchanged.
+// Nil and empty fields leave the matching setting unchanged.
 func WithRestoreNetwork(network RestoreNetworkOptions) RestoreOption {
 	return func(o *RestoreConfig) {
 		if network.Policy != nil {
@@ -262,6 +268,9 @@ func WithRestoreNetwork(network RestoreNetworkOptions) RestoreOption {
 		}
 		if network.DNSRebindProtection != nil {
 			o.DNSRebindProtection = network.DNSRebindProtection
+		}
+		if len(network.DNSNameservers) > 0 {
+			o.DNSNameservers = network.DNSNameservers
 		}
 	}
 }
@@ -402,6 +411,7 @@ func buildFFIRestoreOptions[T SnapshotSeed](snapshot T, config RestoreConfig) ff
 		MaxUDPConnections:   config.MaxUDPConnections,
 		DisableNetwork:      config.DisableNetwork,
 		DNSRebindProtection: config.DNSRebindProtection,
+		DNSNameservers:      config.DNSNameservers,
 		SecurityProfile:     string(config.SecurityProfile),
 		GuestClock:          string(config.GuestClock),
 		MaxDurationSecs:     seconds(config.MaxDuration), IdleTimeoutSecs: seconds(config.IdleTimeout),

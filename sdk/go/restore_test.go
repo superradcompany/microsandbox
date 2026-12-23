@@ -144,6 +144,37 @@ func TestRestoreDNSRebindProtectionReachesFFI(t *testing.T) {
 	}
 }
 
+func TestRestoreDNSNameserversReachFFI(t *testing.T) {
+	var config RestoreConfig
+	want := []string{"192.0.2.53:5353", "dns.example"}
+	WithRestoreNetwork(RestoreNetworkOptions{DNSNameservers: want})(&config)
+	WithRestoreNetwork(RestoreNetworkOptions{})(&config)
+	if err := validateRestoreConfig(config); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(buildFFIRestoreOptions("baseline", config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		DNSNameservers []string `json:"dns_nameservers"`
+	}
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.DNSNameservers, want) {
+		t.Fatalf("dns_nameservers lost: %s", encoded)
+	}
+
+	encoded, err = json.Marshal(buildFFIRestoreOptions("baseline", RestoreConfig{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "dns_nameservers") {
+		t.Fatalf("unset DNS nameservers reached the wire: %s", encoded)
+	}
+}
+
 func TestRestorePublishedTCPConfigurationReachesFFI(t *testing.T) {
 	var config RestoreConfig
 	WithRestoreTCPAcceptQueueSize(4096)(&config)
