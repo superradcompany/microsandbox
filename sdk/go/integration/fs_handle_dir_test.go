@@ -213,6 +213,71 @@ func TestFsHandleReadDirFileHandleError(t *testing.T) {
 	}
 }
 
+// TestFsHandleDirMetadataUsesOpenDescriptorAfterRename verifies Stat and
+// ReadDir stay anchored to the opened directory after a rename and replacement.
+func TestFsHandleDirMetadataUsesOpenDescriptorAfterRename(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	const dir = "/tmp/fs-handle-dir-rename"
+	const moved = "/tmp/fs-handle-dir-rename-moved"
+	if err := fs.Mkdir(ctx, dir); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := fs.WriteString(ctx, dir+"/child.txt", "child"); err != nil {
+		t.Fatalf("Write child: %v", err)
+	}
+	cleanupGuestPath(t, "old path after rename", func() error { return fs.Remove(ctx, dir) })
+	cleanupGuestPath(t, "renamed directory", func() error { return fs.RemoveDir(ctx, moved) })
+
+	handle, err := fs.OpenDir(ctx, dir)
+	if err != nil {
+		t.Fatalf("OpenDir: %v", err)
+	}
+	t.Cleanup(func() { _ = handle.Close() })
+
+	if err := fs.Rename(ctx, dir, moved); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if err := fs.WriteString(ctx, dir, "replacement"); err != nil {
+		t.Fatalf("Write replacement: %v", err)
+	}
+
+	stat, err := handle.Stat(ctx)
+	if err != nil {
+		t.Fatalf("Stat after rename: %v", err)
+	}
+	if stat.Kind != microsandbox.FsEntryKindDirectory || !stat.IsDir {
+		t.Fatalf("Stat after rename = %+v, want the original directory", stat)
+	}
+
+	var entries []microsandbox.FsEntry
+	for {
+		batch, err := handle.ReadDir(ctx, nil)
+		if err != nil {
+			t.Fatalf("ReadDir after rename: %v", err)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		entries = append(entries, batch...)
+	}
+	var child *microsandbox.FsEntry
+	for i := range entries {
+		if strings.HasSuffix(entries[i].Path, "/child.txt") {
+			child = &entries[i]
+			break
+		}
+	}
+	if child == nil {
+		t.Fatalf("original child missing from %#v", entries)
+	}
+	if child.Kind != microsandbox.FsEntryKindFile || child.Size != int64(len("child")) || child.Mode == 0 {
+		t.Fatalf("child metadata = %+v, want file metadata through the directory descriptor", child)
+	}
+}
+
 // TestFsHandleReadDirMetadata verifies every entry carries the full #2350
 // metadata and reports symlinks as symlinks.
 func TestFsHandleReadDirMetadata(t *testing.T) {

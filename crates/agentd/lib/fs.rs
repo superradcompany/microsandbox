@@ -4,14 +4,14 @@
 //! using `std::fs` and `tokio::fs`, then sending responses back to the host.
 
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsStr};
 use std::io::{IoSlice, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use bytes::Bytes;
 use microsandbox_protocol::bulk::{
@@ -102,10 +102,95 @@ enum FsHandleEntry {
     },
     Dir {
         owner_id: u32,
-        dir: Arc<Mutex<tokio::fs::ReadDir>>,
+        dir: Arc<DirHandle>,
         path: String,
     },
 }
+
+/// Metadata and cursor state anchored to one opened directory descriptor.
+struct DirHandle {
+    fd: Arc<std::fs::File>,
+    stream: Arc<StdMutex<DirStream>>,
+}
+
+/// `DIR*` cursor created from a duplicate of the handle descriptor.
+struct DirStream {
+    ptr: *mut libc::DIR,
+}
+
+impl DirHandle {
+    fn open(path: &str) -> Result<Self, String> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| format!("opendir: {e}"))?;
+        let dup = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(format!("opendir: {}", std::io::Error::last_os_error()));
+        }
+        let ptr = unsafe { libc::fdopendir(dup) };
+        if ptr.is_null() {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(dup);
+            }
+            return Err(format!("opendir: {error}"));
+        }
+        Ok(Self {
+            fd: Arc::new(file),
+            stream: Arc::new(StdMutex::new(DirStream { ptr })),
+        })
+    }
+
+    fn entries(&self, base_path: &str, limit: usize) -> Result<Vec<FsEntryInfo>, String> {
+        let mut stream = self
+            .stream
+            .lock()
+            .map_err(|_| "directory cursor lock poisoned".to_owned())?;
+        let dir_fd = self.fd.as_raw_fd();
+        let mut entries = Vec::new();
+
+        while entries.len() < limit {
+            let Some(name) = next_dir_name(&mut stream)? else {
+                break;
+            };
+            let display = Path::new(base_path)
+                .join(OsStr::from_bytes(&name))
+                .to_string_lossy()
+                .into_owned();
+            let c_name = CString::new(name).map_err(|e| format!("readdir entry name: {e}"))?;
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    c_name.as_ptr(),
+                    &mut stat,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 {
+                entries.push(stat_to_entry_info(&display, &stat));
+            } else {
+                entries.push(unknown_entry_info(&display));
+            }
+        }
+        Ok(entries)
+    }
+}
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::closedir(self.ptr);
+            }
+        }
+    }
+}
+
+// SAFETY: the cursor is only reached through its mutex, which serializes access.
+unsafe impl Send for DirStream {}
 
 //--------------------------------------------------------------------------------------------------
 // Methods
@@ -155,19 +240,14 @@ impl FsState {
         Ok(handle)
     }
 
-    fn insert_dir(
-        &mut self,
-        owner_id: u32,
-        dir: tokio::fs::ReadDir,
-        path: String,
-    ) -> Result<u64, String> {
+    fn insert_dir(&mut self, owner_id: u32, dir: DirHandle, path: String) -> Result<u64, String> {
         self.enforce_owner_limit(owner_id)?;
         let handle = self.alloc_handle();
         self.handles.insert(
             handle,
             FsHandleEntry::Dir {
                 owner_id,
-                dir: Arc::new(Mutex::new(dir)),
+                dir: Arc::new(dir),
                 path,
             },
         );
@@ -216,11 +296,7 @@ impl FsState {
         }
     }
 
-    fn dir(
-        &self,
-        caller_id: u32,
-        handle: u64,
-    ) -> Result<(Arc<Mutex<tokio::fs::ReadDir>>, String), String> {
+    fn dir(&self, caller_id: u32, handle: u64) -> Result<(Arc<DirHandle>, String), String> {
         match self.handles.get(&handle) {
             Some(FsHandleEntry::Dir { dir, path, .. }) => {
                 self.handles
@@ -960,11 +1036,13 @@ async fn handle_open_file(
 }
 
 async fn handle_open_dir(id: u32, state: &mut FsState, path: &str) -> FsResponse {
-    match tokio::fs::read_dir(path).await {
-        Ok(dir) => match state.insert_dir(id, dir, path.to_string()) {
+    let open_path = path.to_string();
+    match tokio::task::spawn_blocking(move || DirHandle::open(&open_path)).await {
+        Ok(Ok(dir)) => match state.insert_dir(id, dir, path.to_string()) {
             Ok(handle) => ok_response(Some(FsResponseData::Handle(handle))),
             Err(e) => error_response(format!("opendir: {e}")),
         },
+        Ok(Err(e)) => error_response(e),
         Err(e) => error_response(format!("opendir: {e}")),
     }
 }
@@ -989,26 +1067,13 @@ async fn handle_read_dir(id: u32, state: &FsState, handle: u64, limit: Option<u3
         Err(e) => return error_response(format!("readdir: {e}")),
     };
 
-    let limit = limit.unwrap_or(DEFAULT_READ_DIR_LIMIT).max(1);
-    let mut dir = dir.lock().await;
-    let mut entries = Vec::new();
-
-    for _ in 0..limit {
-        match dir.next_entry().await {
-            Ok(Some(entry)) => {
-                let entry_path = entry.path();
-                let path_str = entry_path.to_string_lossy().to_string();
-                match tokio::fs::symlink_metadata(&entry_path).await {
-                    Ok(meta) => entries.push(metadata_to_entry_info(&path_str, &meta)),
-                    Err(_) => entries.push(unknown_entry_info(&path_str)),
-                }
-            }
-            Ok(None) => break,
-            Err(e) => return error_response(format!("readdir {path}: {e}")),
-        }
+    let limit = limit.unwrap_or(DEFAULT_READ_DIR_LIMIT).max(1) as usize;
+    let path_for_error = path.clone();
+    match tokio::task::spawn_blocking(move || dir.entries(&path, limit)).await {
+        Ok(Ok(entries)) => ok_response(Some(FsResponseData::List(entries))),
+        Ok(Err(e)) => error_response(format!("readdir {path_for_error}: {e}")),
+        Err(e) => error_response(format!("readdir {path_for_error}: {e}")),
     }
-
-    ok_response(Some(FsResponseData::List(entries)))
 }
 
 async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
@@ -1030,7 +1095,7 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
                 Err(e) => error_response(format!("fstat: {e}")),
             }
         }
-        Some(FsHandleEntry::Dir { path, .. }) => {
+        Some(FsHandleEntry::Dir { dir, path, .. }) => {
             if let Err(e) = state
                 .handles
                 .get(&handle)
@@ -1039,10 +1104,13 @@ async fn handle_fstat(id: u32, state: &FsState, handle: u64) -> FsResponse {
             {
                 return error_response(format!("fstat: {e}"));
             }
-            match tokio::fs::metadata(path).await {
-                Ok(meta) => ok_response(Some(FsResponseData::Stat(metadata_to_entry_info(
-                    path, &meta,
+            let dir = Arc::clone(dir);
+            let path = path.clone();
+            match tokio::task::spawn_blocking(move || dir.fd.metadata()).await {
+                Ok(Ok(meta)) => ok_response(Some(FsResponseData::Stat(metadata_to_entry_info(
+                    &path, &meta,
                 )))),
+                Ok(Err(e)) => error_response(format!("fstat: {e}")),
                 Err(e) => error_response(format!("fstat: {e}")),
             }
         }
@@ -1959,6 +2027,52 @@ fn metadata_to_entry_info(path: &str, meta: &std::fs::Metadata) -> FsEntryInfo {
     }
 }
 
+fn next_dir_name(stream: &mut DirStream) -> Result<Option<Vec<u8>>, String> {
+    loop {
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        let entry = unsafe { libc::readdir(stream.ptr) };
+        if entry.is_null() {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(0) {
+                Ok(None)
+            } else {
+                Err(error.to_string())
+            };
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }
+            .to_bytes()
+            .to_vec();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        return Ok(Some(name));
+    }
+}
+
+fn stat_to_entry_info(path: &str, stat: &libc::stat) -> FsEntryInfo {
+    let kind = match stat.st_mode & libc::S_IFMT {
+        libc::S_IFREG => "file",
+        libc::S_IFDIR => "dir",
+        libc::S_IFLNK => "symlink",
+        _ => "other",
+    };
+    let mtime = Some(stat.st_mtime);
+    let atime = Some(stat.st_atime);
+    FsEntryInfo {
+        path: path.to_string(),
+        kind: kind.to_string(),
+        size: stat.st_size.max(0) as u64,
+        mode: stat.st_mode,
+        modified: mtime,
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+        atime,
+        mtime,
+    }
+}
+
 fn unknown_entry_info(path: &str) -> FsEntryInfo {
     FsEntryInfo {
         path: path.to_string(),
@@ -2406,6 +2520,56 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"");
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_handle_metadata_uses_open_descriptor_after_rename() {
+        let dir = test_path("dir-handle-rename");
+        let moved = test_path("dir-handle-rename-moved");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("child.txt"), b"child").unwrap();
+        std::os::unix::fs::symlink("child.txt", dir.join("link")).unwrap();
+        let old_path = dir.to_string_lossy().into_owned();
+
+        let mut state = FsState::default();
+        let opened = handle_open_dir(7, &mut state, &old_path).await;
+        assert!(opened.ok, "{:?}", opened.error);
+        let handle = match opened.data {
+            Some(FsResponseData::Handle(handle)) => handle,
+            other => panic!("expected handle response, got {other:?}"),
+        };
+
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::write(&dir, b"replacement").unwrap();
+
+        let stat = handle_fstat(7, &state, handle).await;
+        assert!(stat.ok, "{:?}", stat.error);
+        let Some(FsResponseData::Stat(info)) = stat.data else {
+            panic!("expected stat response");
+        };
+        assert_eq!(info.kind, "dir");
+        assert_eq!(info.path, old_path);
+
+        let listed = handle_read_dir(7, &state, handle, None).await;
+        assert!(listed.ok, "{:?}", listed.error);
+        let Some(FsResponseData::List(entries)) = listed.data else {
+            panic!("expected list response");
+        };
+        let child = entries
+            .iter()
+            .find(|entry| entry.path == format!("{old_path}/child.txt"))
+            .expect("original child entry");
+        assert_eq!(child.kind, "file");
+        assert_eq!(child.size, 5);
+        assert_ne!(child.mode, 0);
+        let link = entries
+            .iter()
+            .find(|entry| entry.path == format!("{old_path}/link"))
+            .expect("original symlink entry");
+        assert_eq!(link.kind, "symlink");
+
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
     }
 
     #[tokio::test]

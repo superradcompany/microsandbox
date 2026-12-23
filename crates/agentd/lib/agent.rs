@@ -39,8 +39,8 @@ use microsandbox_protocol::exec::{
     ExecStdinAck, ExecStdinError, ExecStdout, MAX_EXEC_CONTROL_BYTES,
 };
 use microsandbox_protocol::fs::{
-    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsData, FsReadFileRequest, FsRequest, FsResponse,
-    FsWriteFileRequest,
+    FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION, FsData,
+    FsReadFileRequest, FsRequest, FsResponse, FsWriteFileRequest,
 };
 use microsandbox_protocol::heartbeat::{ActivityCounters, Heartbeat};
 use microsandbox_protocol::init_observation::InitObservation;
@@ -668,6 +668,7 @@ pub async fn run(
                 workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
                 exec_limits: config.exec_limits,
                 fs_inline_max_bytes: Some(FS_INLINE_MAX_BYTES as u32),
+                fs_set_stat_no_follow_resize_version: Some(FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION),
             },
             applied_security_profile: Some(match config.security_profile {
                 crate::config::SecurityProfile::Default => {

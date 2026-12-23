@@ -611,7 +611,7 @@ sb.fs().set_stat("/app/run.sh", true, FsSetAttrs {
 
 </Accordion>
 
-Update metadata on a file or directory: mode, owner uid/gid, size, and access/modification times. Only the fields you set on [`FsSetAttrs`](#fssetattrs) are applied.
+Update metadata on a file or directory: mode, owner uid/gid, size, and access/modification times. Only the fields you set on [`FsSetAttrs`](#fssetattrs) are applied. Resizing with `follow_symlink = false` requires a guest with the no-follow resize capability; an older sandbox returns an unsupported-operation error before making changes, so restart it to update its runtime.
 
 <p className="msb-label">Parameters</p>
 
@@ -848,6 +848,14 @@ collect()
 ```
 
 Consume the stream and collect all remaining chunks into a single buffer.
+
+#### <span className="msb-recv">stream.</span><span className="msb-hn">close()</span>
+
+```rust
+close()
+```
+
+Cancel any in-flight guest read and release the stream's owned handle and retained run. Unlike dropping the stream, this waits for the cancellation or close request and reports a delivery failure.
 
 ## FsWriteSink
 

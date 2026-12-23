@@ -267,7 +267,7 @@ if err := fs.SetStat(ctx, "/app/config.json", true, FsSetAttrs{Mode: &mode}); er
 
 Update metadata for a path. Nil fields in `attrs` are left unchanged, and the zero `FsSetAttrs` returns `nil` without contacting the guest. Times are carried as whole Unix seconds, so sub-second precision is truncated.
 
-`followSymlink` selects the final symlink itself when `false` and its target when `true`. A symlink has no length of its own, so `Size` is rejected when `followSymlink` is `false`. Path support depends on the backend, and the guest is authoritative for values it cannot apply; a rejection (for example resizing a directory) surfaces as the backend error instead of being pre-validated locally.
+`followSymlink` selects the final symlink itself when `false` and its target when `true`. A symlink has no length of its own, so `Size` is rejected when `followSymlink` is `false`. Resizing with `followSymlink` set to `false` requires a guest runtime with the no-follow resize capability; an older sandbox returns `ErrUnsupportedOperation` before making changes, so restart it to update its runtime. Path support depends on the backend, and the guest is authoritative for values it cannot apply; a rejection (for example resizing a directory) surfaces as the backend error instead of being pre-validated locally.
 
 <p className="msb-label">Parameters</p>
 

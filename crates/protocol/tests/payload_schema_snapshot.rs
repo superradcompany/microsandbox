@@ -34,7 +34,10 @@ use microsandbox_protocol::{
         ExecLimits, ExecOutputAck, ExecRequest, ExecResize, ExecRlimit, ExecSignal, ExecStarted,
         ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
     },
-    fs::{FsData, FsReadFileRequest, FsResponse, FsResponseData, FsWriteFileRequest},
+    fs::{
+        FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION, FsData, FsReadFileRequest, FsResponse,
+        FsResponseData, FsWriteFileRequest,
+    },
     message::PROTOCOL_VERSION,
     tcp::{TcpConnect, TcpData, TcpFailed},
     transport::{BulkTransportReady, LocalTransportReady, RelayLeaseReady},
@@ -118,6 +121,7 @@ fn render_payload_shapes() -> String {
         workload_transport_barrier_version: Some(2),
         exec_limits: Some(sample_exec_limits()),
         fs_inline_max_bytes: Some(256 * 1024),
+        fs_set_stat_no_follow_resize_version: Some(FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION),
     };
 
     let bootstrap = GuestBootstrap {

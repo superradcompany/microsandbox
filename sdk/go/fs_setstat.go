@@ -58,8 +58,11 @@ func buildFFIFsSetAttrs(a FsSetAttrs) ffi.FsSetAttrs {
 //
 // followSymlink selects the final symlink itself when false and its target when
 // true. A symlink has no length of its own, so Size is rejected when
-// followSymlink is false. Path support depends on the backend, and the guest is
-// authoritative for values it cannot apply; its error is surfaced unchanged.
+// followSymlink is false. Resizing with followSymlink false requires a guest
+// with the no-follow resize capability; older guests return
+// ErrUnsupportedOperation before mutating. Path support depends on the backend,
+// and the guest is authoritative for values it cannot apply; its error is
+// surfaced unchanged.
 func (fs *SandboxFSOps) SetStat(ctx context.Context, path string, followSymlink bool, attrs FsSetAttrs) error {
 	if attrs.isZero() {
 		return nil

@@ -89,6 +89,13 @@ pub struct Ready {
     /// agents that require handle-based streaming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_inline_max_bytes: Option<u32>,
+
+    /// Guest capability version for non-following path `SetStat` resizes.
+    ///
+    /// Absent on older agents, whose path resize can follow a symlink even when
+    /// `follow_symlink` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_set_stat_no_follow_resize_version: Option<u8>,
 }
 
 /// Payload for `core.clock.sync` messages.
@@ -428,6 +435,7 @@ mod tests {
             relay_lease: None,
             local_transport: None,
             workload_transport_barrier_version: None,
+            fs_set_stat_no_follow_resize_version: None,
         };
         let mut legacy_bytes = Vec::new();
         ciborium::into_writer(&legacy, &mut legacy_bytes).unwrap();
@@ -442,6 +450,7 @@ mod tests {
         assert!(decoded.workload_transport_barrier_version.is_none());
         assert!(decoded.exec_limits.is_none());
         assert!(decoded.fs_inline_max_bytes.is_none());
+        assert!(decoded.fs_set_stat_no_follow_resize_version.is_none());
 
         let advertised = Ready {
             exec_limits: Some(ExecLimits::default()),
