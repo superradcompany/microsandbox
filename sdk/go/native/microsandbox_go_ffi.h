@@ -965,7 +965,9 @@ char *msb_fs_read_stream_recv(uint64_t cancel_id,
                               uintptr_t buf_len);
 
 /**
- * Close (drop) a read stream. Synchronous. Returns `{"ok":true}`.
+ * Close a read stream, cancelling guest work on the Tokio runtime.
+ *
+ * Synchronous. Returns `{"ok":true}`.
  */
 char *msb_fs_read_stream_close(Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 

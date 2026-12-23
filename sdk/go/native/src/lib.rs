@@ -7409,8 +7409,11 @@ fn get_fs_read(handle: Handle) -> Result<FsReadEntry, FfiError> {
         .ok_or_else(|| FfiError::invalid_handle(handle))
 }
 
-fn remove_fs_read(handle: Handle) {
-    let _ = fs_read_registry().write().map(|mut r| r.remove(&handle));
+fn remove_fs_read(handle: Handle) -> Option<FsReadEntry> {
+    fs_read_registry()
+        .write()
+        .ok()
+        .and_then(|mut r| r.remove(&handle))
 }
 
 fn register_fs_write(sink: FsWriteSink) -> Result<Handle, FfiError> {
@@ -7498,7 +7501,9 @@ pub unsafe extern "C" fn msb_fs_read_stream_recv(
     }
 }
 
-/// Close (drop) a read stream. Synchronous. Returns `{"ok":true}`.
+/// Close a read stream, cancelling guest work on the Tokio runtime.
+///
+/// Synchronous. Returns `{"ok":true}`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_fs_read_stream_close(
     stream_handle: Handle,
@@ -7506,7 +7511,15 @@ pub unsafe extern "C" fn msb_fs_read_stream_close(
     buf_len: usize,
 ) -> *mut c_char {
     run(buf, buf_len, || {
-        remove_fs_read(stream_handle);
+        let Some(entry) = remove_fs_read(stream_handle) else {
+            return Ok(r#"{"ok":true}"#.to_string());
+        };
+        rt().block_on(async {
+            let mut stream = entry
+                .try_lock()
+                .map_err(|_| FfiError::internal("fs_read stream mutex busy"))?;
+            stream.close().await.map_err(FfiError::from)
+        })?;
         Ok(r#"{"ok":true}"#.to_string())
     })
 }

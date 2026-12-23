@@ -5,7 +5,9 @@ package integration
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"testing"
+	"time"
 
 	microsandbox "github.com/superradcompany/microsandbox/sdk/go"
 )
@@ -149,6 +151,59 @@ func TestFsHandleReadStreamAtEarlyClose(t *testing.T) {
 	}
 	if _, err := handle.Stat(ctx); err != nil {
 		t.Fatalf("Stat after stream Close: %v", err)
+	}
+}
+
+// TestFsHandleReadStreamAtCloseReleasesHandle closes a large stream after one
+// chunk and verifies the guest cancels the read so the handle stays usable.
+func TestFsHandleReadStreamAtCloseReleasesHandle(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+
+	const path = "/tmp/fs-handle-stream-close-lock.bin"
+	// Keep the transfer larger than the negotiated read window after the first chunk.
+	const fileMiB = 32
+	out, err := sb.Exec(ctx, "dd", []string{"if=/dev/zero", "of=" + path, "bs=1048576", "count=" + strconv.Itoa(fileMiB)})
+	if err != nil {
+		t.Fatalf("create large file: %v", err)
+	}
+	cleanupGuestPath(t, "large file", func() error { return fs.Remove(ctx, path) })
+	if out.ExitCode() != 0 {
+		t.Fatalf("create large file: dd exited %d: %s", out.ExitCode(), out.Stderr())
+	}
+
+	handle, err := fs.OpenFile(ctx, path, microsandbox.FsOpenOptions{Read: true})
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	t.Cleanup(func() { _ = handle.Close() })
+
+	stream, err := handle.ReadStreamAt(ctx, 0, nil)
+	if err != nil {
+		t.Fatalf("ReadStreamAt: %v", err)
+	}
+	chunk, err := stream.Recv(ctx)
+	if err != nil {
+		_ = stream.Close()
+		t.Fatalf("Recv: %v", err)
+	}
+	if len(chunk) == 0 {
+		_ = stream.Close()
+		t.Fatal("Recv returned no data")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close stream: %v", err)
+	}
+
+	statCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stat, err := handle.Stat(statCtx)
+	if err != nil {
+		t.Fatalf("Stat after stream Close: %v", err)
+	}
+	if stat.Size != fileMiB<<20 {
+		t.Errorf("Size after stream Close = %d, want %d", stat.Size, fileMiB<<20)
 	}
 }
 
