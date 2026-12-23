@@ -452,6 +452,22 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
         return Ok(CleanupOutcome::ArtifactRemoveFailed);
     }
 
+    // Managed TLS identities live under the home directory rather than the
+    // sandbox tree. Remove them before releasing the catalog row so a failed
+    // removal remains retryable instead of leaking private key material.
+    let home = home_from_run_dir(run_dir);
+    if let Err(err) = crate::checkpoint::remove_sandbox_identity(&home, sandbox.id) {
+        tracing::warn!(
+            sandbox = %sandbox.name,
+            error = %err,
+            "ephemeral cleanup failed to remove sandbox TLS identity; keeping row for retry"
+        );
+        return Err(RuntimeError::Custom(format!(
+            "remove sandbox TLS identity for {:?}: {err}",
+            sandbox.name
+        )));
+    }
+
     // Remove the on-disk state before deleting the DB row. If this fails, the
     // DB row remains and the cleanup remains visible/retryable. Missing
     // directories count as success so a crash between directory removal and
@@ -993,12 +1009,21 @@ pub(crate) async fn cleanup_managed_secrets(run_dir: &Path, refs: Vec<String>) {
         return;
     };
 
-    let secrets_dir = run_dir
-        .parent()
-        .map(|home| home.join(SECRETS_SUBDIR))
-        .unwrap_or_else(|| resolve_home().join(SECRETS_SUBDIR));
+    let secrets_dir = home_from_run_dir(run_dir).join(SECRETS_SUBDIR);
 
     let _ = task::spawn_blocking(move || cleaner(&secrets_dir, refs)).await;
+}
+
+/// Derive the sandbox home from the runtime paths supplied by the launcher.
+///
+/// The run directory is always `<home>/run`; retaining the fallback keeps
+/// direct callers with unusual test layouts from touching an unrelated path.
+fn home_from_run_dir(run_dir: &Path) -> std::path::PathBuf {
+    run_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(resolve_home)
 }
 
 async fn load_sandbox_secret_jsons(
@@ -1350,6 +1375,8 @@ mod tests {
         let run_dir = dir.path().join("run");
         #[cfg(unix)]
         let socket_paths = seed_socket_artifacts(dir.path(), &run_dir, "eph");
+        #[cfg(unix)]
+        let tls_identity = seed_tls_identity(dir.path(), id);
 
         let outcome = cleanup_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id)
             .await
@@ -1360,6 +1387,32 @@ mod tests {
         assert!(!sandbox_dir.exists(), "directory should be removed");
         #[cfg(unix)]
         assert_socket_artifacts_absent(dir.path(), &socket_paths, "eph");
+        #[cfg(unix)]
+        assert!(
+            !tls_identity.exists(),
+            "managed TLS identity should be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    fn seed_tls_identity(home: &Path, id: i32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = home.join("sandbox-tls");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let identity = store.join(id.to_string());
+        std::fs::create_dir_all(&identity).unwrap();
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, bytes) in [
+            ("ca.crt", b"certificate".as_slice()),
+            ("ca.key", b"key".as_slice()),
+        ] {
+            let path = identity.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        identity
     }
 
     #[tokio::test]
@@ -1369,6 +1422,7 @@ mod tests {
         let id = insert_sandbox(&db, "successor", SandboxStatus::Stopped, true).await;
         let run_dir = dir.path().join("run");
         let paths = seed_socket_artifacts(dir.path(), &run_dir, "successor");
+        let tls_identity = seed_tls_identity(dir.path(), id);
         let _owner = crate::ipc::acquire_lifecycle_guard(&run_dir, "successor").unwrap();
 
         let outcome = cleanup_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id)
@@ -1381,6 +1435,7 @@ mod tests {
         assert!(paths.control.exists());
         assert!(std::fs::symlink_metadata(paths.legacy_agent).is_ok());
         assert!(std::fs::symlink_metadata(paths.legacy_control).is_ok());
+        assert!(tls_identity.exists());
     }
 
     #[tokio::test]
