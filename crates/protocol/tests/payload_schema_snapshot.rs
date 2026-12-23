@@ -35,7 +35,9 @@ use microsandbox_protocol::{
         ExecStderr, ExecStdin, ExecStdinAck, ExecStdinError, ExecStdout,
     },
     fs::{FsData, FsReadFileRequest, FsResponse, FsResponseData, FsWriteFileRequest},
+    init_observation::InitObservation,
     message::PROTOCOL_VERSION,
+    resources::{CpuReadiness, MemoryReadiness, ObservedResources, ResourceObservation},
     restore_transport::{ActiveHostShareRefs, GuestFrozen, GuestReady},
     tcp::{TcpConnect, TcpData, TcpFailed},
     transport::{BulkTransportReady, LocalTransportReady, RelayLeaseReady},
@@ -290,12 +292,46 @@ fn render_payload_shapes() -> String {
             "GuestBootstrap": entry(&bootstrap),
             "Ready": entry(&ready),
             "GuestReady": entry(&GuestReady {
-                public:ready.clone(),p9_resume_version:Some(1),..Default::default()
+                public: ready.clone(),
+                applied_security_profile: Some(BootstrapSecurityProfile::Restricted),
+                restore_tcp_reset_version: Some(1),
+                freeze_resources_version: Some(1),
+                p9_resume_version: Some(1),
+                private_exec_defaults: true,
+                init_observation: Some(InitObservation::Builtin),
             }),
             "GuestFrozen": entry(&GuestFrozen {
-                frozen:WorkloadFrozen{attempt_id:"cut".into(),external_mounts_synced:true,guest_bulk_bytes_target:0,input_credit:Default::default()},
-                frozen_resources:None,
-                active_host_shares:Some(ActiveHostShareRefs{observation_failed:true,runtime_share_referenced:true,active_mount_roots:vec!["data".into()]}),
+                frozen: WorkloadFrozen {
+                    attempt_id: "cut".into(),
+                    external_mounts_synced: true,
+                    guest_bulk_bytes_target: 0,
+                    input_credit: Default::default(),
+                },
+                frozen_resources: Some(ObservedResources {
+                    query_id: [1; 16],
+                    cpu: ResourceObservation::Available {
+                        value: CpuReadiness {
+                            possible: 4,
+                            requested_online: 2,
+                            actual_online: 2,
+                            exact: true,
+                        },
+                    },
+                    memory: ResourceObservation::Available {
+                        value: MemoryReadiness {
+                            address: 0x1000_0000,
+                            region_size: 256 * 1024 * 1024,
+                            requested_size: 128 * 1024 * 1024,
+                            plugged_size: 128 * 1024 * 1024,
+                            all_online: true,
+                        },
+                    },
+                }),
+                active_host_shares: Some(ActiveHostShareRefs {
+                    observation_failed: true,
+                    runtime_share_referenced: true,
+                    active_mount_roots: vec!["data".into()],
+                }),
             }),
             "TcpConnect": entry(&TcpConnect {
                 host: "127.0.0.1".into(),

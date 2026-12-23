@@ -33,7 +33,14 @@ import {
 } from "./errors.js";
 import type { ExecHandle, ExecOptionsBuilder, ExecOutput, ExecSink } from "./exec.js";
 import { detectBrowserCapabilities, memoryRoDisk } from "./images.js";
-import { Snapshot, Volume, type Job, type SnapshotCaptureOptions } from "./resources.js";
+import {
+  RestoreBuilder,
+  Snapshot,
+  Volume,
+  type Job,
+  type RedactedSandboxConfig,
+  type SnapshotCaptureOptions,
+} from "./resources.js";
 import { Sandbox } from "./sandbox.js";
 import type { SandboxOptions, SnapshotStore } from "./types.js";
 
@@ -142,12 +149,67 @@ function extractImageRef(raw: Record<string, unknown>): string | undefined {
 }
 
 // Swift decodes the wire config as SandboxConfig and requires a string for every secret.
-// Only use the public metadata here so serialization cannot reach restoration credentials.
-function snapshotWireMetadata({ metadata }: Snapshot) {
-  const { config } = metadata;
+// Only accept already-redacted public configs so wire serialization cannot reach live credentials.
+function redactWireConfig(config: RedactedSandboxConfig) {
   const { network } = config;
-  const secrets = network.secrets.map(entry => ({ ...entry, value: "" }));
-  return { ...metadata, config: { ...config, network: { ...network, secrets } } };
+  const secrets = network.secrets.map((entry) => ({ ...entry, value: "" }));
+  return { ...config, network: { ...network, secrets } };
+}
+
+function snapshotWireMetadata({ metadata }: Snapshot) {
+  return { ...metadata, config: redactWireConfig(metadata.config) };
+}
+
+function applyWireProxyOverride(rb: RestoreBuilder<Sandbox>, raw: unknown): void {
+  if (raw === undefined || raw === null) return;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new InvalidConfigError("restore proxy override must be an object");
+  }
+  const obj = raw as Record<string, unknown>;
+  const kind = obj.kind;
+  const address = typeof obj.address === "string" ? obj.address.trim() : "";
+  if (!address) {
+    throw new InvalidConfigError("restore proxy override requires a non-empty address");
+  }
+  if (obj.username !== undefined && typeof obj.username !== "string") {
+    throw new InvalidConfigError("restore proxy username must be a string");
+  }
+  if (obj.passwordEnvVar !== undefined && typeof obj.passwordEnvVar !== "string") {
+    throw new InvalidConfigError("restore proxy passwordEnvVar must be a string");
+  }
+  if (obj.userId !== undefined && typeof obj.userId !== "string") {
+    throw new InvalidConfigError("restore proxy userId must be a string");
+  }
+  const hasUser = obj.username !== undefined;
+  const hasPass = obj.passwordEnvVar !== undefined;
+  if (hasUser !== hasPass) {
+    throw new InvalidConfigError("restore proxy credentials require both username and passwordEnvVar");
+  }
+  if (kind === "httpConnect") {
+    rb.proxy((p) => {
+      const b = p.httpConnect(address);
+      if (hasUser && hasPass) {
+        b.credentials(obj.username as string, { kind: "env", var: obj.passwordEnvVar as string });
+      }
+      return b;
+    });
+  } else if (kind === "socks4") {
+    rb.proxy((p) => {
+      const b = p.socks4(address);
+      if (obj.userId !== undefined) b.userId(obj.userId as string);
+      return b;
+    });
+  } else if (kind === "socks5") {
+    rb.proxy((p) => {
+      const b = p.socks5(address);
+      if (hasUser && hasPass) {
+        b.credentials(obj.username as string, { kind: "env", var: obj.passwordEnvVar as string });
+      }
+      return b;
+    });
+  } else {
+    throw new InvalidConfigError(`unsupported restore proxy kind "${String(kind)}"`);
+  }
 }
 
 function normalizeConfig(rawInput: Record<string, unknown>): SandboxConfig {
@@ -496,7 +558,7 @@ export class WebViewRuntimeHost {
         return { status: await this.requireSandbox(params.sandboxId, params.name).status() };
 
       case "msb.sandbox.config":
-        return this.requireSandbox(params.sandboxId, params.name).config();
+        return redactWireConfig(await this.requireSandbox(params.sandboxId, params.name).config());
 
       case "msb.sandbox.metrics":
         return this.requireSandbox(params.sandboxId, params.name).metrics();
@@ -916,8 +978,13 @@ export class WebViewRuntimeHost {
         if (params.networkPolicy && typeof params.networkPolicy === "object") {
           rb.networkPolicy(params.networkPolicy as never);
         }
+        if (params.proxy !== undefined) {
+          applyWireProxyOverride(rb, params.proxy);
+        }
         if (params.security === "restricted" || params.security === "default") {
           rb.security(params.security);
+        } else if (params.security !== undefined) {
+          throw new InvalidConfigError(`unsupported restore security profile "${String(params.security)}"`);
         }
         if (typeof params.maxDurationSeconds === "number") {
           rb.maxDurationSeconds(params.maxDurationSeconds);
@@ -926,6 +993,7 @@ export class WebViewRuntimeHost {
           rb.idleTimeoutSeconds(params.idleTimeoutSeconds);
         }
         if (params.diskOnly) rb.diskOnly();
+        if (params.replace) rb.replace();
         if (params.env && typeof params.env === "object") rb.envs(params.env as Record<string, string>);
         if (params.labels && typeof params.labels === "object") {
           rb.labels(params.labels as Record<string, string>);

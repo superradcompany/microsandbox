@@ -273,4 +273,36 @@ async fn portable_fixture_matches_builders_and_indexed_errors() {
         assert_eq!(super::bridge_error_code(&err), fixture["error"]["code"]);
         assert!(err.to_string().contains(field), "{err}");
     }
+
+    let mut secret_json = fixture["snapshot"]["secret"].clone();
+    secret_json["value"] = json!("sk-test-fixture-value");
+    let net_cfg =
+        super::parse_portable_network_config(&json!({ "secrets": [secret_json] })).unwrap();
+    assert_eq!(net_cfg.secrets.secrets.len(), 1);
+    let entry = &net_cfg.secrets.secrets[0];
+    assert_eq!(entry.env_var, "API_TOKEN");
+    assert_eq!(entry.allowed_hosts.len(), 2);
+    assert_eq!(entry.passthrough_hosts.len(), 1);
+    assert!(entry.substitution.headers);
+    assert_eq!(
+        entry.substitution.header_fields,
+        vec!["authorization".to_string()]
+    );
+    assert!(entry.substitution.query);
+    assert!(!entry.substitution.body);
+
+    // Explicit `allowAnyHost: true` + `headers: false` must be preserved.
+    let restricted_net = super::parse_portable_network_config(&json!({
+        "secrets": [{
+            "envVar": "OTHER_TOKEN",
+            "value": "sk-other",
+            "allowAnyHost": true,
+            "substitution": { "headers": false, "headerFields": [], "query": false, "body": true }
+        }]
+    }))
+    .unwrap();
+    let other = &restricted_net.secrets.secrets[0];
+    assert_eq!(other.allowed_hosts.len(), 1);
+    assert!(!other.substitution.headers);
+    assert!(other.substitution.body);
 }

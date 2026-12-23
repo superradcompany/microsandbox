@@ -66,14 +66,12 @@ struct P9RefObserver {
 
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 impl P9RefObserver {
-    fn from_mountinfo(mounts: &[u8]) -> Self {
+    fn from_mountinfo(mounts: &[u8]) -> io::Result<Self> {
         let mut runtime_dev = None;
         let mut mount_roots: HashMap<(u64, u64), Vec<String>> = HashMap::new();
 
         for (tag, mountpoint) in parse_p9_mounts_bytes(mounts) {
-            let Ok(meta) = fs::metadata(Path::new(OsStr::from_bytes(&mountpoint))) else {
-                continue;
-            };
+            let meta = fs::metadata(Path::new(OsStr::from_bytes(&mountpoint)))?;
             if tag == RUNTIME_FS_TAG {
                 runtime_dev = Some(meta.dev());
             } else {
@@ -84,28 +82,35 @@ impl P9RefObserver {
             }
         }
 
-        Self {
+        Ok(Self {
             runtime_dev,
             mount_roots,
             runtime_share_referenced: false,
             active_tags: BTreeSet::new(),
-        }
+        })
     }
 
     fn has_targets(&self) -> bool {
         self.runtime_dev.is_some() || !self.mount_roots.is_empty()
     }
 
-    fn observe_all(mut self) -> io::Result<ActiveHostShareRefs> {
+    fn observe_all(self) -> io::Result<ActiveHostShareRefs> {
+        self.observe_proc_root(Path::new(PROC_ROOT_PATH), process::id())
+    }
+
+    fn observe_proc_root(
+        mut self,
+        proc_root: &Path,
+        self_pid: u32,
+    ) -> io::Result<ActiveHostShareRefs> {
         if !self.has_targets() {
             return Ok(ActiveHostShareRefs::default());
         }
 
-        let self_pid = process::id();
-        for entry in fs::read_dir(PROC_ROOT_PATH)? {
+        for entry in fs::read_dir(proc_root)? {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(err) if is_transient_proc_error(&err) => continue,
+                Err(err) if is_disappeared_proc_error(&err) => continue,
                 Err(err) => return Err(err),
             };
             let Some(pid) = entry
@@ -145,13 +150,13 @@ impl P9RefObserver {
                 for task in tasks {
                     let task = match task {
                         Ok(task) => task,
-                        Err(err) if is_transient_proc_error(&err) => continue,
+                        Err(err) if is_disappeared_proc_error(&err) => continue,
                         Err(err) => return Err(err),
                     };
                     self.inspect_task(&task.path())?;
                 }
             }
-            Err(err) if is_transient_proc_error(&err) => return Ok(()),
+            Err(err) if is_disappeared_proc_error(&err) => return Ok(()),
             Err(err) => return Err(err),
         }
 
@@ -162,7 +167,7 @@ impl P9RefObserver {
                     self.record(dev, ino);
                 }
             }
-            Err(err) if is_transient_proc_error(&err) => {}
+            Err(err) if is_disappeared_proc_error(&err) => {}
             Err(err) => return Err(err),
         }
 
@@ -173,26 +178,26 @@ impl P9RefObserver {
         for link in ["cwd", "root", "exe"] {
             match fs::metadata(task_dir.join(link)) {
                 Ok(meta) => self.record(meta.dev(), meta.ino()),
-                Err(err) if is_transient_proc_error(&err) => {}
+                Err(err) if is_disappeared_proc_error(&err) => {}
                 Err(err) => return Err(err),
             }
         }
 
         let fds = match fs::read_dir(task_dir.join("fd")) {
             Ok(fds) => fds,
-            Err(err) if is_transient_proc_error(&err) => return Ok(()),
+            Err(err) if is_disappeared_proc_error(&err) => return Ok(()),
             Err(err) => return Err(err),
         };
 
         for fd in fds {
             let fd = match fd {
                 Ok(entry) => entry,
-                Err(err) if is_transient_proc_error(&err) => continue,
+                Err(err) if is_disappeared_proc_error(&err) => continue,
                 Err(err) => return Err(err),
             };
             match fs::metadata(fd.path()) {
                 Ok(meta) => self.record(meta.dev(), meta.ino()),
-                Err(err) if is_transient_proc_error(&err) => {}
+                Err(err) if is_disappeared_proc_error(&err) => {}
                 Err(err) => return Err(err),
             }
         }
@@ -269,19 +274,17 @@ pub(crate) fn drop_unreferenced_dcache() {
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> {
     let mounts = fs::read(PROC_MOUNTINFO_PATH)?;
-    P9RefObserver::from_mountinfo(&mounts).observe_all()
+    P9RefObserver::from_mountinfo(&mounts)?.observe_all()
 }
 
-/// Procfs errors expected for kernel threads (`exe` -> ENOENT) or exiting tasks.
+/// Only genuine disappearing-process/descriptor errors (`ENOENT` / `ESRCH`,
+/// including kernel threads whose `/proc/<pid>/exe` returns `ENOENT`) are benign.
+/// Permission errors (`EACCES`), `EIO`, and `ESTALE` must fail closed so an
+/// incomplete scan never certifies active 9P shares as idle.
 #[cfg(all(feature = "wasm", target_os = "linux"))]
-fn is_transient_proc_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-    ) || matches!(
-        err.raw_os_error(),
-        Some(libc::ESRCH | libc::ENOENT | libc::EACCES | libc::ESTALE | libc::EIO)
-    )
+fn is_disappeared_proc_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+        || matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ENOENT))
 }
 
 /// Non-Linux host test stub.
@@ -478,8 +481,19 @@ fn decode_mountpoint(encoded: &str) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "wasm", target_os = "linux"))]
+    use std::fs;
+    #[cfg(all(feature = "wasm", target_os = "linux"))]
+    use std::io;
+    #[cfg(all(feature = "wasm", target_os = "linux"))]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(all(feature = "wasm", target_os = "linux"))]
+    use std::process;
+
     #[cfg(feature = "wasm")]
     use super::parse_maps_dev_inodes;
+    #[cfg(all(feature = "wasm", target_os = "linux"))]
+    use super::{P9RefObserver, is_disappeared_proc_error};
     use super::{decode_mountpoint, resolve_mountpoints, try_start_sync};
     use crate::backend::HostShareFs;
 
@@ -678,5 +692,61 @@ mod tests {
         assert!(
             resolve_mountpoints(vec!["external_data".into()], INVENTORY, HostShareFs::P9).is_err()
         );
+    }
+
+    #[cfg(all(feature = "wasm", target_os = "linux"))]
+    #[test]
+    fn p9_observer_fails_closed_on_inaccessible_mount_and_proc_errors() {
+        // 1. Inaccessible / missing mount root fails closed instead of returning empty success.
+        let missing_mountinfo = b"2 1 0:2 / /nonexistent-p9-mount-root rw - 9p kw9p:data rw\n";
+        assert!(P9RefObserver::from_mountinfo(missing_mountinfo).is_err());
+
+        // 2. Error classification rejects EACCES / EIO / ESTALE as non-benign.
+        assert!(is_disappeared_proc_error(&io::Error::from_raw_os_error(
+            libc::ENOENT
+        )));
+        assert!(is_disappeared_proc_error(&io::Error::from_raw_os_error(
+            libc::ESRCH
+        )));
+        assert!(!is_disappeared_proc_error(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(!is_disappeared_proc_error(&io::Error::from_raw_os_error(
+            libc::EIO
+        )));
+        assert!(!is_disappeared_proc_error(&io::Error::from_raw_os_error(
+            libc::ESTALE
+        )));
+
+        // 3. Unreadable /proc/<pid>/maps fails closed (skipping when running as root where chmod 000 is still readable).
+        if unsafe { libc::geteuid() } != 0 {
+            let tmp = std::env::temp_dir().join(format!(
+                "msb-p9-observer-test-{}-{}",
+                process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mount_dir = tmp.join("share");
+            let task_dir = tmp.join("proc/4242/task/4242");
+            let fd_dir = task_dir.join("fd");
+            fs::create_dir_all(&mount_dir).unwrap();
+            fs::create_dir_all(&fd_dir).unwrap();
+            let maps_path = tmp.join("proc/4242/maps");
+            fs::write(&maps_path, b"").unwrap();
+            fs::set_permissions(&maps_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let mountinfo = format!(
+                "2 1 0:2 / {} rw - 9p kw9p:data rw\n",
+                mount_dir.to_str().unwrap()
+            );
+            let observer = P9RefObserver::from_mountinfo(mountinfo.as_bytes()).unwrap();
+            let result = observer.observe_proc_root(&tmp.join("proc"), 1);
+
+            let _ = fs::set_permissions(&maps_path, fs::Permissions::from_mode(0o600));
+            let _ = fs::remove_dir_all(&tmp);
+            assert!(result.is_err());
+        }
     }
 }

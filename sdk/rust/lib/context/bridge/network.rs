@@ -19,11 +19,57 @@ use microsandbox_network::secrets::config::SecretEntry;
 use microsandbox_network::{OutboundProxy, OutboundProxyBuilder, OutboundProxyConfig as _};
 use microsandbox_types::{HttpDenyResponseFormat, SecretSource, SecretViolationAction};
 use microsandbox_utils::size::Bytes;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::policy::parse_portable_network_policy;
 use super::spec::collection;
 use crate::{MicrosandboxError, MicrosandboxResult};
+
+//--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableSecretSubstitution {
+    headers: Option<bool>,
+    #[serde(default, alias = "header_fields")]
+    header_fields: Vec<String>,
+    query: Option<bool>,
+    body: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableSecretEntry {
+    #[serde(alias = "env_var")]
+    env_var: String,
+    #[serde(default)]
+    value: String,
+    placeholder: Option<String>,
+    #[serde(default, alias = "allowed_hosts")]
+    allowed_hosts: Vec<String>,
+    #[serde(default, alias = "allowed_host_patterns")]
+    allowed_host_patterns: Vec<String>,
+    #[serde(default, alias = "allow_any_host")]
+    allow_any_host: bool,
+    #[serde(
+        default,
+        alias = "passthrough_hosts",
+        alias = "allowPlaceholderFor",
+        alias = "allow_placeholder_for"
+    )]
+    passthrough_hosts: Vec<String>,
+    #[serde(alias = "violation_action")]
+    violation_action: Option<String>,
+    #[serde(alias = "require_tls_identity")]
+    require_tls_identity: Option<bool>,
+    substitution: Option<PortableSecretSubstitution>,
+    substitute_in_headers: Option<bool>,
+    substitute_in_query: Option<bool>,
+    substitute_in_body: Option<bool>,
+}
 
 //--------------------------------------------------------------------------------------------------
 // Functions
@@ -408,99 +454,74 @@ fn apply_http(mut builder: HttpBuilder, http: &Value) -> HttpBuilder {
 }
 
 fn parse_secret(sec: &Value) -> MicrosandboxResult<SecretEntry> {
-    let env_var = sec
-        .get("envVar")
-        .or_else(|| sec.get("env_var"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let parsed: PortableSecretEntry = serde_json::from_value(sec.clone()).map_err(|err| {
+        MicrosandboxError::InvalidConfig(format!("invalid portable secret entry: {err}"))
+    })?;
 
-    if env_var.is_empty() {
+    if parsed.env_var.trim().is_empty() {
         return Err(MicrosandboxError::InvalidConfig(
             "secret envVar must be non-empty".into(),
         ));
     }
 
-    let value = sec
-        .get("value")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-
-    let placeholder = sec
-        .get("placeholder")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-
-    let hosts: Vec<String> = sec
-        .get("allowedHosts")
-        .or_else(|| sec.get("allowed_hosts"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let passthrough_hosts: Vec<String> = sec
-        .get("allowPlaceholderFor")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let violation_action = sec
-        .get("violationAction")
-        .and_then(Value::as_str)
+    let violation_action = parsed
+        .violation_action
+        .as_deref()
         .map(parse_violation_action)
         .transpose()?;
 
-    let sub_query = sec.get("substituteInQuery").and_then(Value::as_bool);
-    let sub_body = sec.get("substituteInBody").and_then(Value::as_bool);
-    let sub_headers = sec.get("substituteInHeaders").and_then(Value::as_bool);
-    let require_tls = sec
-        .get("requireTlsIdentity")
-        .or_else(|| sec.get("require_tls_identity"))
-        .and_then(Value::as_bool);
+    let mut all_allowed_hosts =
+        Vec::with_capacity(parsed.allowed_hosts.len() + parsed.allowed_host_patterns.len());
+    all_allowed_hosts.extend(parsed.allowed_hosts);
+    all_allowed_hosts.extend(parsed.allowed_host_patterns);
 
-    let mut sb = SecretBuilder::new().env(env_var).value(value);
+    let mut sb = SecretBuilder::new()
+        .env(parsed.env_var)
+        .value(parsed.value)
+        .allow_hosts(all_allowed_hosts)
+        .allow_any_host_dangerous(parsed.allow_any_host)
+        .allow_placeholders_for(parsed.passthrough_hosts);
 
-    if let Some(ph) = placeholder {
+    if let Some(ph) = parsed.placeholder {
         sb = sb.placeholder(ph);
-    }
-
-    for host in hosts {
-        sb = sb.allow(host);
-    }
-
-    for host in passthrough_hosts {
-        sb = sb.allow_placeholder_for(host);
     }
 
     if let Some(action) = violation_action {
         sb = sb.violation_action(action);
     }
 
-    if let Some(enabled) = sub_query {
-        sb = sb.substitute_in_query(enabled);
-    }
-
-    if let Some(enabled) = sub_body {
-        sb = sb.substitute_in_body(enabled);
-    }
-
-    if let Some(enabled) = sub_headers {
-        sb = sb.substitute_in_headers(enabled);
-    }
-
-    if let Some(enabled) = require_tls {
+    if let Some(enabled) = parsed.require_tls_identity {
         sb = sb.require_tls_identity(enabled);
+    }
+
+    if let Some(sub) = parsed.substitution {
+        if let Some(enabled) = sub.headers {
+            if enabled && !sub.header_fields.is_empty() {
+                sb = sb.substitute_in_header_fields(sub.header_fields);
+            } else {
+                sb = sb.substitute_in_headers(enabled);
+            }
+        } else if !sub.header_fields.is_empty() {
+            sb = sb.substitute_in_header_fields(sub.header_fields);
+        }
+
+        if let Some(enabled) = sub.query {
+            sb = sb.substitute_in_query(enabled);
+        }
+
+        if let Some(enabled) = sub.body {
+            sb = sb.substitute_in_body(enabled);
+        }
+    } else {
+        if let Some(enabled) = parsed.substitute_in_headers {
+            sb = sb.substitute_in_headers(enabled);
+        }
+        if let Some(enabled) = parsed.substitute_in_query {
+            sb = sb.substitute_in_query(enabled);
+        }
+        if let Some(enabled) = parsed.substitute_in_body {
+            sb = sb.substitute_in_body(enabled);
+        }
     }
 
     sb.build().map_err(MicrosandboxError::from)

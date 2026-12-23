@@ -256,6 +256,30 @@
       },
       "attempt_id": "string",
       "external_mounts_synced": "bool",
+      "frozen_resources": {
+        "cpu": {
+          "state": "string",
+          "value": {
+            "actual_online": "number",
+            "exact": "bool",
+            "possible": "number",
+            "requested_online": "number"
+          }
+        },
+        "memory": {
+          "state": "string",
+          "value": {
+            "address": "number",
+            "all_online": "bool",
+            "plugged_size": "number",
+            "region_size": "number",
+            "requested_size": "number"
+          }
+        },
+        "query_id": [
+          "number"
+        ]
+      },
       "guest_bulk_bytes_target": "number",
       "input_credit": {
         "bulk_bytes": "number",
@@ -266,6 +290,7 @@
     },
     "GuestReady": {
       "agent_version": "string",
+      "applied_security_profile": "string",
       "boot_time_ns": "number",
       "bulk_transport": {
         "connection_id": [
@@ -281,16 +306,22 @@
         "output_limit": "number",
         "stdin_chunk_size": "number"
       },
+      "freeze_resources_version": "number",
       "fs_inline_max_bytes": "number",
+      "init_observation": {
+        "kind": "string"
+      },
       "init_time_ns": "number",
       "local_transport": {
         "max_format": "number"
       },
       "p9_resume_version": "number",
+      "private_exec_defaults": "bool",
       "ready_time_ns": "number",
       "relay_lease": {
         "max_format": "number"
       },
+      "restore_tcp_reset_version": "number",
       "workload_transport_barrier_version": "number"
     },
     "Ready": {

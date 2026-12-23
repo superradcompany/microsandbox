@@ -612,6 +612,26 @@ export interface SnapshotCaptureOptions {
   labels?: Record<string, string>;
 }
 
+export type RedactedSandboxConfig = Omit<SandboxConfig, "network" | "registry"> & {
+  readonly registry?: Omit<NonNullable<SandboxConfig["registry"]>, "auth"> & {
+    readonly auth?: undefined;
+  };
+  readonly network: Omit<SandboxConfig["network"], "secrets"> & {
+    readonly secrets: readonly Omit<SandboxConfig["network"]["secrets"][number], "value">[];
+  };
+};
+
+/** Produce a public copy of `config` with network secret values and registry auth stripped. */
+export function redactSandboxConfig(config: SandboxConfig): RedactedSandboxConfig {
+  const { registry, ...visible } = config;
+  const secrets = config.network.secrets.map(({ value: _value, ...entry }) => entry);
+  return {
+    ...visible,
+    ...(registry ? { registry: { ...registry, auth: undefined } } : {}),
+    network: { ...config.network, secrets },
+  };
+}
+
 export interface SnapshotMetadata {
   readonly id: string;
   readonly group: string;
@@ -621,11 +641,7 @@ export interface SnapshotMetadata {
   readonly scope: "full" | "disk";
   readonly labels: Readonly<Record<string, string>>;
   readonly createdAt: string;
-  readonly config: Omit<SandboxConfig, "network"> & {
-    readonly network: Omit<SandboxConfig["network"], "secrets"> & {
-      readonly secrets: readonly Omit<SandboxConfig["network"]["secrets"][number], "value">[];
-    };
-  };
+  readonly config: RedactedSandboxConfig;
 }
 
 export interface SnapshotCreateResult {
@@ -666,18 +682,12 @@ function publishSnapshot(
   options: SnapshotCaptureOptions,
   { config, sourceOptions, sourceSandbox, sizeBytes, store, storeKey }: CaptureResult,
 ): Snapshot {
-  const { registry, ...visible } = config;
-  const secrets = config.network.secrets.map(({ value: _value, ...entry }) => entry);
   const metadata = Object.freeze({
     id: `${group}/${name}`, group, name, sourceSandbox, sizeBytes,
     scope: "full" as const,
     labels: { ...options.labels },
     createdAt: new Date().toISOString(),
-    config: {
-      ...visible,
-      ...(registry ? { registry: { ...registry, auth: undefined } } : {}),
-      network: { ...config.network, secrets },
-    },
+    config: redactSandboxConfig(config),
   });
   const stored = { metadata, store, storeKey };
   runtime.restoration.set(metadata, { config, options: sourceOptions });
@@ -794,6 +804,7 @@ export interface RestoreOverrides {
   maxDurationSeconds?: number;
   idleTimeoutSeconds?: number;
   diskOnly?: boolean;
+  replace?: boolean;
 }
 
 export class RestoreBuilder<TSandbox = unknown> {
@@ -837,6 +848,7 @@ export class RestoreBuilder<TSandbox = unknown> {
   maxDurationSeconds(secs: number): this { this.overrides.maxDurationSeconds = secs; return this; }
   idleTimeoutSeconds(secs: number): this { this.overrides.idleTimeoutSeconds = secs; return this; }
   diskOnly(): this { this.overrides.diskOnly = true; return this; }
+  replace(enabled = true): this { this.overrides.replace = enabled; return this; }
 
   restore(): Promise<TSandbox> {
     return this.executeRestore(this.snapshot, { ...this.overrides });

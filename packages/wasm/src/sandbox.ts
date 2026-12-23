@@ -101,10 +101,12 @@ import {
   RestoreBuilder,
   Snapshot,
   Volume,
+  redactSandboxConfig,
   type JobPage,
   type LogEntry,
   type LogReadOptions,
   type LogStreamOptions,
+  type RedactedSandboxConfig,
   type RestoreOverrides,
   type SandboxMetrics,
   captureSnapshot,
@@ -1071,6 +1073,16 @@ export class Sandbox implements AsyncDisposable {
       const restoration = defaultRuntime.restoration.get(snap.metadata);
       if (!restoration) throw new SnapshotNotFoundError(snap.id);
       const { config: baseCfg, options: sourceOptions } = restoration;
+      if (overrides.diskOnly) {
+        throw new UnsupportedError(
+          "diskOnly() restore is not supported on the wasm runtime (snapshots require full VM state restore)",
+        );
+      }
+      if (overrides.security !== undefined && overrides.security !== baseCfg.security) {
+        throw new UnsupportedError(
+          `changing security profile from "${baseCfg.security}" to "${overrides.security}" during snapshot restore is not supported on the wasm runtime`,
+        );
+      }
       const resolvedOverridePolicy: BuiltNetworkPolicy | undefined = overrides.networkPolicy
         ? "build" in overrides.networkPolicy && typeof overrides.networkPolicy.build === "function"
           ? overrides.networkPolicy.build()
@@ -1100,7 +1112,7 @@ export class Sandbox implements AsyncDisposable {
         security: overrides.security ?? baseCfg.security,
         maxDurationSeconds: overrides.maxDurationSeconds ?? baseCfg.maxDurationSeconds,
         idleTimeoutSeconds: overrides.idleTimeoutSeconds ?? baseCfg.idleTimeoutSeconds,
-        replace: true,
+        replace: overrides.replace ?? false,
       };
       const baseOpts: SandboxOptions = {
         ...(sourceOptions ?? {}),
@@ -1147,6 +1159,10 @@ export class Sandbox implements AsyncDisposable {
     const config = typeof idOrConfig === "object" ? idOrConfig : maybeConfig ?? options.config;
     const name = config?.name ?? options.name ?? options.hostname ?? "sandbox";
     return reserveSandbox(name, async () => {
+      const existingRec = defaultRuntime.sandboxes.get(name);
+      if (existingRec && existingRec.sandbox && existingRec.status === "running" && !config?.replace) {
+        throw new SandboxAlreadyExistsError(name);
+      }
       const store = isSnapshotStore(storeOrId)
         ? storeOrId
         : options.snapshotStore ?? (await Snapshot.defaultStore());
@@ -1245,6 +1261,10 @@ export class Sandbox implements AsyncDisposable {
         replace: false,
       };
 
+    for (const vol of config.volumes) {
+      validateWasmVolumeMount(vol, options.hostShareResolver);
+    }
+
     const existingRec = defaultRuntime.sandboxes.get(config.name);
     if (existingRec && existingRec.sandbox && existingRec.status === "running") {
       if (config.replace) {
@@ -1316,22 +1336,14 @@ export class Sandbox implements AsyncDisposable {
     let volMountIdx = 0;
     for (const vol of config.volumes) {
       const tag = `vol_${volMountIdx++}`;
+      validateWasmVolumeMount(vol, options.hostShareResolver);
       let share: ShareBackend;
       if (vol.kind === "named") {
-        if (!vol.name) throw new InvalidConfigError(`named volume mount at ${vol.guest} requires a name`);
-        share = Volume.ensureShare(vol.name, vol.namedMode ?? "ensure-exists");
+        share = Volume.ensureShare(vol.name!, vol.namedMode ?? "ensure-exists");
       } else if (vol.kind === "owned" || vol.kind === "tmpfs") {
         share = new MemoryShare();
-      } else if (vol.kind === "bind") {
-        if (!vol.host) throw new InvalidConfigError(`bind mount at ${vol.guest} requires a host path`);
-        if (!options.hostShareResolver) {
-          throw new UnsupportedError(
-            `bind mount "${vol.host}" -> "${vol.guest}" requires a hostShareResolver (provided automatically on native mobile/Node bridges, or use .volume("${vol.guest}", (v) => v.memory()) / v.opfs(...))`,
-          );
-        }
-        share = options.hostShareResolver(vol.host, vol.readonly);
       } else {
-        throw new UnsupportedError(`volume mount kind "${vol.kind}" is not supported on wasm runtime`);
+        share = options.hostShareResolver!(vol.host!, vol.readonly);
       }
       shares.set(tag, share);
       dirMounts.push({
@@ -1819,8 +1831,8 @@ export class Sandbox implements AsyncDisposable {
     return this._status;
   }
 
-  async config(): Promise<SandboxConfig> {
-    return this._config;
+  async config(): Promise<RedactedSandboxConfig> {
+    return redactSandboxConfig(this._config);
   }
 
   async logs(opts: LogReadOptions = {}): Promise<LogEntry[]> {
@@ -1892,6 +1904,7 @@ export class Sandbox implements AsyncDisposable {
     }
     const actual = await this.machine.controlHandle().setCpus(target, opts);
     this._cpus = actual;
+    this.updateConfig({ cpus: actual });
     return actual;
   }
 
@@ -1901,6 +1914,7 @@ export class Sandbox implements AsyncDisposable {
     }
     const actual = await this.machine.controlHandle().setMemory(targetMiB, opts);
     this._memoryMib = actual;
+    this.updateConfig({ memoryMib: actual });
     return actual;
   }
 
@@ -1936,6 +1950,10 @@ export class Sandbox implements AsyncDisposable {
   }
 
   async fork(newName: string): Promise<Sandbox> {
+    const existingRec = defaultRuntime.sandboxes.get(newName);
+    if (existingRec && existingRec.sandbox && existingRec.status === "running") {
+      throw new SandboxAlreadyExistsError(newName);
+    }
     const group = `fork-${this.name}-${Date.now()}`;
     const created = await this.snapshot(group);
     return Sandbox.restoreFrom(created.snapshot).name(newName).restore();
@@ -1972,10 +1990,24 @@ export class Sandbox implements AsyncDisposable {
     return result;
   }
 
-  private updateSecrets(secrets: SandboxConfig["network"]["secrets"]): void {
-    this._config = { ...this._config, network: { ...this._config.network, secrets } };
+  private updateConfig(patch: Partial<SandboxConfig>): void {
+    this._config = { ...this._config, ...patch };
     const record = defaultRuntime.sandboxes.get(this.name);
-    if (record?.sandbox === this) defaultRuntime.sandboxes.set(this.name, { ...record, config: this._config });
+    if (record?.sandbox === this) {
+      defaultRuntime.sandboxes.set(this.name, {
+        ...record,
+        config: this._config,
+        options: {
+          ...record.options,
+          cpus: this._config.cpus,
+          memoryMiB: this._config.memoryMib,
+        },
+      });
+    }
+  }
+
+  private updateSecrets(secrets: SandboxConfig["network"]["secrets"]): void {
+    this.updateConfig({ network: { ...this._config.network, secrets } });
   }
 
   /** Rotate the real value of a configured network secret for future guest connections. */
@@ -2009,7 +2041,13 @@ export class Sandbox implements AsyncDisposable {
   async restart(): Promise<Sandbox> {
     await this.stop();
     return Sandbox.createFromOptions(
-      { ...this._options, restore: undefined, config: { ...this._config, replace: true } },
+      {
+        ...this._options,
+        cpus: this._config.cpus,
+        memoryMiB: this._config.memoryMib,
+        restore: undefined,
+        config: { ...this._config, replace: true },
+      },
       false,
       { ...this._config, replace: true },
     );
@@ -2053,6 +2091,47 @@ export class Sandbox implements AsyncDisposable {
   async [Symbol.asyncDispose](): Promise<void> {
     await this.stop();
   }
+}
+
+function validateWasmVolumeMount(
+  vol: VolumeMount,
+  hostShareResolver?: SandboxOptions["hostShareResolver"],
+): void {
+  if (vol.kind === "named") {
+    if (!vol.name) throw new InvalidConfigError(`named volume mount at ${vol.guest} requires a name`);
+    return;
+  }
+  if (vol.kind === "owned") {
+    if (vol.ownedKind === "disk") {
+      throw new UnsupportedError(
+        `owned disk volume mount at "${vol.guest}" is not supported on wasm runtime`,
+      );
+    }
+    if (vol.sizeMib !== undefined || vol.quotaMib !== undefined) {
+      throw new UnsupportedError(
+        `owned volume size/quota limits at "${vol.guest}" are not enforced on wasm runtime`,
+      );
+    }
+    return;
+  }
+  if (vol.kind === "tmpfs") {
+    if (vol.sizeMib !== undefined) {
+      throw new UnsupportedError(
+        `tmpfs volume size limit (${vol.sizeMib} MiB) at "${vol.guest}" is not enforced on wasm runtime`,
+      );
+    }
+    return;
+  }
+  if (vol.kind === "bind") {
+    if (!vol.host) throw new InvalidConfigError(`bind mount at ${vol.guest} requires a host path`);
+    if (!hostShareResolver) {
+      throw new UnsupportedError(
+        `bind mount "${vol.host}" -> "${vol.guest}" requires a hostShareResolver (provided automatically on native mobile/Node bridges, or use .volume("${vol.guest}", (v) => v.memory()) / v.opfs(...))`,
+      );
+    }
+    return;
+  }
+  throw new UnsupportedError(`volume mount kind "${vol.kind}" is not supported on wasm runtime`);
 }
 
 function isSnapshotStore(value: unknown): value is SnapshotStore {

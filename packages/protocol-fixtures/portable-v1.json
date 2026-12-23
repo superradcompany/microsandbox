@@ -26,11 +26,11 @@
       "envVar": "API_TOKEN",
       "placeholder": "placeholder-token",
       "allowedHosts": ["example.com"],
-      "allowedHostPatterns": [],
+      "allowedHostPatterns": ["*.api.example.com"],
       "allowAnyHost": false,
-      "passthroughHosts": [],
+      "passthroughHosts": ["proxy.example.com"],
       "requireTlsIdentity": true,
-      "substitution": { "headers": true, "headerFields": [], "query": false, "body": false }
+      "substitution": { "headers": true, "headerFields": ["authorization"], "query": true, "body": false }
     },
     "webViewSecretValue": ""
   },

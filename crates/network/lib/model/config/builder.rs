@@ -902,6 +902,14 @@ impl SecretBuilder {
         self
     }
 
+    /// Add multiple hosts or wildcard patterns allowed to receive the substituted secret value.
+    pub fn allow_hosts(mut self, hosts: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        for host in hosts {
+            self = self.allow(host);
+        }
+        self
+    }
+
     /// Allow for any host. **Dangerous**: secret can be exfiltrated to any
     /// destination. Requires explicit acknowledgment.
     pub fn allow_any_host_dangerous(mut self, i_understand_the_risk: bool) -> Self {
@@ -918,6 +926,17 @@ impl SecretBuilder {
     pub fn allow_placeholder_for(mut self, host: impl AsRef<str>) -> Self {
         self.passthrough_hosts
             .push(HostPattern::parse(host.as_ref()));
+        self
+    }
+
+    /// Allow multiple hosts to receive the unchanged placeholder where substitution does not apply.
+    pub fn allow_placeholders_for(
+        mut self,
+        hosts: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        for host in hosts {
+            self = self.allow_placeholder_for(host);
+        }
         self
     }
 
