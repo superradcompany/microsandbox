@@ -33,11 +33,11 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
         let ready = AgentReadyPayload {
             exec_limits: None,
+            fs_inline_max_bytes: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -60,6 +60,8 @@ mod tests {
         // Both peers speak the current generation, so that is what is negotiated.
         assert_eq!(client.ready().negotiated_version, PROTOCOL_VERSION);
         assert!(client.ready().supports(MessageType::FsRequest));
+        assert!(client.ready().supports(MessageType::FsReadFile));
+        assert!(client.ready().supports(MessageType::FsWriteFile));
         // The runtime's self-reported version round-trips from the ready frame.
         assert_eq!(client.ready().agent_version(), "9.9.9");
         let decoded = client.ready().agent.clone();
@@ -86,11 +88,11 @@ mod tests {
             .unwrap();
         let ready = AgentReadyPayload {
             exec_limits: None,
+            fs_inline_max_bytes: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -134,7 +136,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 1,
             init_time_ns: 2,
             ready_time_ns: 3,
@@ -166,6 +167,8 @@ mod tests {
         // Exec is in the baseline; filesystem is not, at generation 1.
         assert!(client.ready().supports(MessageType::ExecRequest));
         assert!(!client.ready().supports(MessageType::FsRequest));
+        assert!(!client.ready().supports(MessageType::FsReadFile));
+        assert!(!client.ready().supports(MessageType::FsWriteFile));
     }
 
     #[cfg(all(feature = "uds", unix))]
@@ -187,7 +190,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -218,7 +220,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let stream = client
             .stream(TypedMessage::new(MessageType::ExecRequest, &request))
@@ -236,10 +237,11 @@ mod tests {
 
     #[test]
     fn version_compat_across_generations() {
-        use MessageType::{ExecRequest, FsRequest};
+        use MessageType::{ExecDefaultsUpdate, ExecRequest, FsReadFile, FsRequest, FsWriteFile};
         // (message type, peer generation, expected allowed). Generation 1 is the
         // pre-0.5 legacy runtime (no filesystem); generation 2 introduced the
-        // Fs* types; generation 6 is current.
+        // Fs* types; generation 12 introduced single-RPC inline file reads/writes;
+        // generation 13 introduced live exec-default updates.
         let cases = [
             (ExecRequest, 1, true),
             (ExecRequest, 2, true),
@@ -247,6 +249,12 @@ mod tests {
             (FsRequest, 1, false),
             (FsRequest, 2, true),
             (FsRequest, 3, true),
+            (FsReadFile, 11, false),
+            (FsReadFile, 12, true),
+            (FsWriteFile, 11, false),
+            (FsWriteFile, 12, true),
+            (ExecDefaultsUpdate, 12, false),
+            (ExecDefaultsUpdate, 13, true),
         ];
         for (t, generation, allowed) in cases {
             assert_eq!(
@@ -273,6 +281,17 @@ mod tests {
                 ..
             }
         ));
+
+        for inline_type in [MessageType::FsReadFile, MessageType::FsWriteFile] {
+            let err = AgentProtocol::ensure_version_compat_for(inline_type, 11).unwrap_err();
+            assert!(matches!(
+                err,
+                ClientError {
+                    kind: ErrorKind::UnsupportedOperation,
+                    ..
+                }
+            ));
+        }
     }
 
     #[cfg(all(feature = "uds", unix))]
@@ -287,7 +306,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -328,7 +346,6 @@ mod tests {
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -375,11 +392,11 @@ mod tests {
         let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
         let ready = AgentReadyPayload {
             exec_limits: None,
+            fs_inline_max_bytes: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,
             workload_transport_barrier_version: None,
-            replace_default_env_version: None,
             boot_time_ns: 11,
             init_time_ns: 22,
             ready_time_ns: 33,
@@ -431,7 +448,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let mut rx = client
             .stream(TypedMessage::new(MessageType::ExecRequest, &request))

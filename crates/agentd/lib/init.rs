@@ -249,10 +249,10 @@ mod linux {
 
         // devtmpfs defaults these nodes to 0600 without a userspace device manager.
         // Opening them must also work for non-root guest workloads.
-        for path in ["/dev/fuse", "/dev/net/tun"] {
+        for path in ["/dev/fuse", "/dev/net/tun", "/dev/kvm"] {
             match fs::set_permissions(path, fs::Permissions::from_mode(0o666)) {
                 Ok(()) => {}
-                // A guest kernel may not provide both devices.
+                // A guest kernel may not provide every device.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     return Err(AgentdError::Init(format!(

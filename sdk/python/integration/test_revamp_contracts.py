@@ -7,6 +7,7 @@ from contextlib import suppress
 
 import pytest
 
+from integration.helpers import IMAGE
 from microsandbox import (
     ExecEventType,
     ExecTimeoutError,
@@ -19,30 +20,32 @@ from microsandbox import (
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", [0, 7])
-@pytest.mark.parametrize("observation", ["wait", "collect", "recv"])
-async def test_completion_remains_observable(sandbox_factory, observation, code):
+async def test_completion_remains_observable(sandbox_factory):
     sandbox = await sandbox_factory("py-sdk-completion")
-    execution = await sandbox.shell_stream(
-        f"echo ran >> /tmp/completion-runs; printf output; exit {code}"
-    )
-    if observation == "collect":
-        output = await execution.collect()
-        assert output.stdout_bytes == b"output"
-        assert output.exit_code == code
-    elif observation == "recv":
-        events = [event async for event in execution]
-        assert [event.code for event in events if event.event_type is ExecEventType.EXITED] == [
-            code
-        ]
-    else:
-        assert await execution.wait() == (code, code == 0)
+    for observation in ("wait", "collect", "recv"):
+        for code in (0, 7):
+            marker = f"/tmp/completion-runs-{observation}-{code}"
+            execution = await sandbox.shell_stream(
+                f"echo ran >> {marker}; printf output; exit {code}"
+            )
+            if observation == "collect":
+                output = await execution.collect()
+                assert output.stdout_bytes == b"output"
+                assert output.exit_code == code
+            elif observation == "recv":
+                events = [event async for event in execution]
+                assert [
+                    event.code for event in events if event.event_type is ExecEventType.EXITED
+                ] == [code]
+            else:
+                assert await execution.wait() == (code, code == 0)
 
-    # Waiting observes the same execution; neither output retention nor rerunning is required.
-    for _ in range(2):
-        assert await execution.wait() == (code, code == 0)
-    assert await execution.recv() is None
-    assert (await sandbox.shell("wc -l < /tmp/completion-runs")).stdout_text.strip() == "1"
+            # Waiting observes the same execution; neither output retention
+            # nor rerunning is required.
+            for _ in range(2):
+                assert await execution.wait() == (code, code == 0)
+            assert await execution.recv() is None
+            assert (await sandbox.shell(f"wc -l < {marker}")).stdout_text.strip() == "1"
 
 
 @pytest.mark.asyncio
@@ -83,7 +86,7 @@ async def test_stale_receiver_does_not_destroy_replacement(sandbox_factory):
     first = await sandbox_factory("py-sdk-identity")
     stale = await Sandbox.get(first.name)
     await first.stop()
-    replacement = await Sandbox.create(first.name, image="alpine", memory=512, replace=True)
+    replacement = await Sandbox.create(first.name, image=IMAGE, memory=512, replace=True)
     try:
         assert replacement.id != stale.id
         with pytest.raises(MicrosandboxError):
@@ -174,9 +177,11 @@ async def test_local_volume_contexts_retain_distinct_destinations(tmp_path):
 @pytest.mark.asyncio
 async def test_paginated_results_are_usable_unified_resources(sandbox_factory, sandbox_name):
     owner = sandbox_name("py-sdk-page-owner")
-    sandboxes = [
-        await sandbox_factory("py-sdk-page", labels={"parity_owner": owner}) for _ in range(3)
-    ]
+    sandboxes = list(
+        await asyncio.gather(
+            *(sandbox_factory("py-sdk-page", labels={"parity_owner": owner}) for _ in range(3))
+        )
+    )
     seen = set()
     cursor = None
     # A bounded traversal fails if the provider repeats a cursor or never terminates.

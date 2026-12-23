@@ -403,24 +403,27 @@ fn materialize_regular_file(
             backend(fs, source).open(ctx, source_inode, false, libc::O_RDONLY as u32)?;
         let src_handle = src_handle.unwrap_or(0);
 
+        let mut staging_buf = Vec::new();
         let mut offset = 0u64;
         while offset < file_size {
             let chunk_size =
                 std::cmp::min(fs.cfg.copy_chunk_size as u64, file_size - offset) as u32;
 
-            // Use a pipe/staging approach: read from source, write to target.
-            // We use the init_file as a staging buffer for the transfer.
-            let staging = &fs.init_file;
-            let _read_bytes = backend(fs, source).read(
+            let read_bytes = backend(fs, source).read(
                 ctx,
                 source_inode,
                 src_handle,
-                &mut StagingWriter { file: staging },
+                &mut StagingWriter {
+                    buf: &mut staging_buf,
+                },
                 chunk_size,
                 offset,
                 None,
                 0,
             )?;
+            if read_bytes == 0 {
+                break;
+            }
 
             let write_handle = temp_handle.unwrap_or(0);
             let _write_bytes = backend(fs, target).write(
@@ -428,10 +431,9 @@ fn materialize_regular_file(
                 temp_entry.inode,
                 write_handle,
                 &mut StagingReader {
-                    file: staging,
-                    size: _read_bytes,
+                    buf: &staging_buf[..read_bytes],
                 },
-                _read_bytes as u32,
+                read_bytes as u32,
                 offset,
                 None,
                 false,
@@ -439,7 +441,7 @@ fn materialize_regular_file(
                 0,
             )?;
 
-            offset += chunk_size as u64;
+            offset += read_bytes as u64;
         }
 
         backend(fs, source).release(ctx, source_inode, 0, src_handle, false, false, None)?;
@@ -580,74 +582,51 @@ fn copy_metadata(
 // Types: Staging Adapters
 //--------------------------------------------------------------------------------------------------
 
-/// Adapter: writes data from a backend read into the staging file.
+/// Adapter: captures bytes from a backend read into an in-memory buffer.
 struct StagingWriter<'a> {
-    file: &'a std::fs::File,
+    buf: &'a mut Vec<u8>,
 }
 
 impl crate::ZeroCopyWriter for StagingWriter<'_> {
     fn write_from(&mut self, f: &std::fs::File, count: usize, off: u64) -> io::Result<usize> {
-        // Read from f at off, write to our staging file at 0.
         use std::os::fd::AsRawFd;
 
-        let mut buf = vec![0u8; count];
+        self.buf.resize(count, 0);
         let fd = f.as_raw_fd();
         let n = unsafe {
             libc::pread(
                 fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
+                self.buf.as_mut_ptr() as *mut libc::c_void,
                 count,
                 off as libc::off_t,
             )
         };
         if n < 0 {
+            self.buf.clear();
             return Err(io::Error::last_os_error());
         }
         let n = n as usize;
-
-        let staging_fd = self.file.as_raw_fd();
-        let w = unsafe { libc::pwrite(staging_fd, buf.as_ptr() as *const libc::c_void, n, 0) };
-        if w < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        Ok(w as usize)
+        self.buf.truncate(n);
+        Ok(n)
     }
 }
 
-/// Adapter: reads data from the staging file for a backend write.
+/// Adapter: writes buffered bytes to a backend write target.
 struct StagingReader<'a> {
-    file: &'a std::fs::File,
-    size: usize,
+    buf: &'a [u8],
 }
 
 impl crate::ZeroCopyReader for StagingReader<'_> {
     fn read_to(&mut self, f: &std::fs::File, count: usize, off: u64) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
 
-        let to_read = std::cmp::min(count, self.size);
-        let mut buf = vec![0u8; to_read];
-
-        let staging_fd = self.file.as_raw_fd();
-        let n = unsafe {
-            libc::pread(
-                staging_fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                to_read,
-                0,
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let n = n as usize;
-
+        let to_write = std::cmp::min(count, self.buf.len());
         let fd = f.as_raw_fd();
         let w = unsafe {
             libc::pwrite(
                 fd,
-                buf.as_ptr() as *const libc::c_void,
-                n,
+                self.buf.as_ptr() as *const libc::c_void,
+                to_write,
                 off as libc::off_t,
             )
         };

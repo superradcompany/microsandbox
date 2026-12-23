@@ -32,6 +32,8 @@ pub mod logging;
 pub mod maintenance;
 #[cfg(target_os = "linux")]
 pub mod memory_handoff;
+#[cfg(unix)]
+pub mod policy_journal;
 #[cfg(target_os = "linux")]
 pub mod prepared_launch;
 #[cfg(all(target_os = "linux", feature = "net"))]

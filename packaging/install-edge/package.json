@@ -1,0 +1,16 @@
+{
+  "name": "@microsandbox/install-edge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "build": "wrangler deploy --env production --dry-run --outdir dist"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261109.1",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.148.0"
+  },
+  "packageManager": "pnpm@11.9.0"
+}

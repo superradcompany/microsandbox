@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Sandbox } from "../dist/index.js";
 import { msbPath } from "../dist/internal/resolve-binary.js";
@@ -89,6 +90,16 @@ describe.skipIf(!msbPath())("end-to-end smoke", () => {
     expect(stderr).toBe("b\n");
     expect(code).toBe(7);
   });
+
+  it.skipIf(process.platform === "win32")("closes an idle event follower with pending reads", async () => {
+    const events = await sb.eventStream({ follow: true, since: new Date(Date.now() + 60_000) });
+    const pending = Promise.all([events.recv(), events.recv()]);
+
+    expect(await Promise.race([pending, delay(25, "waiting")])).toBe("waiting");
+    await Promise.all([events.close(), events[Symbol.asyncDispose]()]);
+    await expect(pending).resolves.toEqual([null, null]);
+    await expect(events.recv()).resolves.toBeNull();
+  }, 5_000);
 
   it("keeps stdin open across an empty write", async () => {
     const handle = await sb.execStreamWith("cat", (exec) => exec.stdinPipe());
@@ -262,16 +273,15 @@ describe.skipIf(!msbPath())("end-to-end smoke", () => {
   });
 });
 
-describe("Node.js SDK Pull Progress", () => {
+describe.skipIf(!msbPath())("Node.js SDK Pull Progress", () => {
 	const NAME_ITER = "sdk-pp-i";
 	const NAME_RECV = "sdk-pp-r";
 	const NAME_DETACHED = "sdk-pp-d";
 	const NAME_ERROR = "sdk-pp-e";
-	const NAME_DOUBLE = "sdk-pp-x";
 	const STARTUP_TEST_TIMEOUT_MS = 300_000;
 
 	afterAll(async () => {
-		for (const n of [NAME_ITER, NAME_RECV, NAME_DETACHED, NAME_ERROR, NAME_DOUBLE]) {
+		for (const n of [NAME_ITER, NAME_RECV, NAME_DETACHED, NAME_ERROR]) {
 			await Sandbox.remove(n).catch(() => {});
 		}
 	});
@@ -323,6 +333,7 @@ describe("Node.js SDK Pull Progress", () => {
 
 		const sb = await session.awaitSandbox();
 		expect(sb.name).toBe(NAME_ITER);
+		await expect(session.awaitSandbox()).rejects.toThrow(/already (called|consumed)/);
 		await sb.stop();
 	}, STARTUP_TEST_TIMEOUT_MS);
 
@@ -387,23 +398,6 @@ describe("Node.js SDK Pull Progress", () => {
 
 		await expect(session.awaitSandbox()).rejects.toThrow(/not.*cache|cached|not found/i);
 	}, 60_000);
-
-	it("awaitSandbox() rejects on the second call", async () => {
-		const session = await Sandbox.builder(NAME_DOUBLE)
-			.image("ghcr.io/superradcompany/ci/alpine")
-			.cpus(1)
-			.memory(512)
-			.replace()
-			.createWithPullProgress();
-
-		for await (const _ev of session) {}
-
-		const sb = await session.awaitSandbox();
-		expect(sb.name).toBe(NAME_DOUBLE);
-		await expect(session.awaitSandbox()).rejects.toThrow(/already (called|consumed)/);
-
-		await sb.stop();
-	}, STARTUP_TEST_TIMEOUT_MS);
 });
 
 describe.skipIf(!msbPath())("listWith by labels", () => {
@@ -421,11 +415,11 @@ describe.skipIf(!msbPath())("listWith by labels", () => {
       .replace();
 
   beforeAll(async () => {
-    created = [
-      await build(webName).label("owner", owner).label("tier", "web").create(),
-      await build(jobName).label("owner", owner).label("tier", "job").create(),
-      await build(otherName).label("owner", `${owner}-else`).create(),
-    ];
+    created = await Promise.all([
+      build(webName).label("owner", owner).label("tier", "web").create(),
+      build(jobName).label("owner", owner).label("tier", "job").create(),
+      build(otherName).label("owner", `${owner}-else`).create(),
+    ]);
   }, 300_000);
 
   afterAll(async () => {

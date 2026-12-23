@@ -1,4 +1,5 @@
 mod builder;
+mod classification;
 mod client;
 mod manifest;
 

@@ -344,7 +344,7 @@ fs(): SandboxFsOps
 <Accordion title="Example">
 
 ```typescript
-await sandbox.fs().writeFile("/tmp/hello.txt", "hi");
+await sandbox.fs().write("/tmp/hello.txt", "hi");
 ```
 
 </Accordion>
@@ -445,7 +445,7 @@ const recent = await handle.logs({
 
 </Accordion>
 
-Read captured output from the sandbox's `exec.log`. Backed by an on-disk JSON Lines file the runtime writes via the relay tap. Works on running and stopped sandboxes alike - there is no protocol traffic. Reading logs does not start the sandbox.
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without starting the sandbox or contacting the guest agent. See [Logs](/sandboxes/logs) for sources and files.
 
 The default sources are `"stdout"`, `"stderr"`, and `"output"` (PTY-merged). Pass `"system"` to also include synthetic lifecycle markers and runtime/kernel diagnostic lines, or `"all"` for every source.
 
@@ -486,7 +486,7 @@ for await (const e of stream) {
 
 </Accordion>
 
-Stream captured output as it appears, with optional follow. Backed by the same on-disk `exec.log` as [`logs()`](#sandbox-logs), but yields entries lazily. Pass `{ follow: true }` to keep the stream open past current EOF and pick up new entries as they are written; otherwise the stream drains the current contents and ends. Each yielded [`LogEntry`](#logentry) carries an opaque `cursor` that can be passed back via [`LogStreamOptions.fromCursor`](#logstreamoptions) to resume.
+Stream captured entries from the same [log sources](/sandboxes/logs#sources) as [`logs()`](#sandbox-logs). Pass `{ follow: true }` to keep the stream open past current EOF and pick up new entries as they are written; otherwise the stream drains the current contents and ends. Each yielded [`LogEntry`](#logentry) carries an opaque `cursor` that can be passed back via [`LogStreamOptions.fromCursor`](#logstreamoptions) to resume.
 
 <p className="msb-label">Parameters</p>
 
@@ -505,6 +505,20 @@ Stream captured output as it appears, with optional follow. Backed by the same o
     <div className="msb-param-desc">Async iterable of log entries.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">eventStream()</span>
+
+```typescript
+eventStream(opts?: EventStreamOptions): Promise<EventStream>
+```
+
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+
+Options include `categories`, `since` or `fromCursor`, an exclusive `until`, and `follow` (default `false`). `categories` has type `readonly EventCategory[]`, where `EventCategory` is currently `"network"`.
+
+Use `for await` or `recv()`, which returns `null` at end of stream. Each `SandboxEvent` has `version`, `sandbox`, optional `runId`, `timestampMs`, `cursor`, `category`, `kind`, `outcome`, and `details`. The `details` object contains `destination`, `direction`, `protocol`, and any fields specific to the event kind.
+
+Call `await stream.close()` to release the event reader. Pending and later `recv()` calls resolve to `null`. Breaking out of `for await` or leaving an `await using` scope also closes the stream.
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">ping()</span>
 
@@ -610,7 +624,7 @@ After a successful apply, this sandbox object uses the config the running VM now
 
 `cpus` and `memory` resize live within the [`maxCpus`](#sandboxbuilder-maxcpus) / [`maxMemory`](#sandboxbuilder-maxmemory) ceilings; raising a ceiling requires a restart.
 
-`rootDiskSize` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
+`rootDiskSize` grows owned managed and flat ext4 roots live, including checkpoint-backed roots. Tmpfs root disks can change in either direction on the next boot. User-supplied disk images are rejected.
 
 Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
@@ -744,7 +758,7 @@ for await (const snapshot of stream) {
 
 </Accordion>
 
-Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `for await...of`.
+Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `for await...of`. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metricsStream` call.
 
 <p className="msb-label">Parameters</p>
 
@@ -868,7 +882,7 @@ Wait without a built-in timeout until this exact persisted sandbox reaches `stat
 restart(options?: { force?: boolean; timeoutMs?: number; detached?: boolean }): Promise<Sandbox>
 ```
 
-Restart this exact sandbox. Defaults to graceful shutdown, a 10_000 ms timeout, and attached local start. A stopped, crashed, or created sandbox starts directly; `Starting` is observed until it settles. Set `force` to kill, `timeoutMs` to change how long shutdown can take, or `detached` for a local background start.
+Restart this exact sandbox. Defaults to graceful shutdown, a 10_000 ms timeout, and attached local start. A stopped, crashed, or created sandbox starts directly; `Starting` is observed until it settles. Set `force` to kill, `timeoutMs` to change how long shutdown can take, or `detached` for a local background start. `timeoutMs` must be an integer from 0 to 4294967295; other values reject with `RangeError` before calling native.
 
 For a running Cloud sandbox, positive restart timeouts are rounded up to whole seconds and cannot exceed 60 seconds. Larger values fail before the restart request is sent.
 
@@ -878,7 +892,7 @@ For a running Cloud sandbox, positive restart timeouts are rounded up to whole s
 destroy(options?: { force?: boolean; timeoutMs?: number }): Promise<void>
 ```
 
-Stop and remove this exact sandbox. Defaults to graceful shutdown with a 10_000 ms timeout. Identity checks throw `SandboxReplacedError` instead of deleting a replacement that reused the name.
+Stop and remove this exact sandbox. Defaults to graceful shutdown with a 10_000 ms timeout. `timeoutMs` must be an integer from 0 to 4294967295; other values reject with `RangeError` before calling native. Identity checks throw `SandboxReplacedError` instead of deleting a replacement that reused the name.
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">stopWithTimeout()</span>
 
@@ -986,7 +1000,7 @@ Permanently invalid captured node IDs; empty when the whole export is unavailabl
 
 #### <span className="msb-recv">handle.</span><span className="msb-hn">snapshot()</span>
 
-<Tooltip tip="Cloud disk snapshots require a stopped persistent source. Local snapshots also support running or paused sources."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud disk snapshots support running or stopped persistent sources. Full snapshots are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```typescript
 snapshot(name)
@@ -1038,7 +1052,7 @@ Set the number of virtual CPUs. This is a limit, not a reservation.
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">maxCpus()</span>
 
-<Tooltip tip="Not accepted on managed cloud; set the initial CPU or memory value and recreate the sandbox to resize."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Not accepted on managed cloud. Use the dashboard to change CPU or memory for the next start."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```typescript
 maxCpus(n: number): this
@@ -1463,6 +1477,25 @@ Attach many labels at once.
   </div>
 </div>
 
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">recordEvents()</span>
+
+```typescript
+recordEvents(categories: EventCategory[]): this
+```
+
+Use `["network"]` to record network policy denials. Omitting the setting inherits the local defaults. Pass an empty array to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/events#network-policy-events)
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">recordEventFilters()</span>
+
+```ts
+recordEventFilters(filters: readonly EventRecordingSelector[]): this
+```
+
+Set filters for this sandbox. Each entry is `"network"` or a typed
+`NetworkEventFilter` object. Pass `[]` to disable recording. `RestoreBuilder`
+exposes the same method. The last recording setter wins before managed
+overrides apply. [Network policy events](/sandboxes/events#network-policy-events)
+
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">logLevel()</span>
 
 ```typescript
@@ -1516,7 +1549,7 @@ Set the guest memory size in MiB. Physical pages are only allocated as the guest
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">maxMemory()</span>
 
-<Tooltip tip="Not accepted on managed cloud; set the initial CPU or memory value and recreate the sandbox to resize."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Not accepted on managed cloud. Use the dashboard to change CPU or memory for the next start."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```typescript
 maxMemory(mib: number): this
@@ -1925,6 +1958,14 @@ Set the in-guest security profile.
     <div className="msb-param-desc">Security profile.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">secrets()</span>
+
+```typescript
+secrets(configure: (s: SecretsBuilder) => SecretsBuilder): this
+```
+
+Configure [sandbox-wide secret defaults](/sdk/typescript/secrets#sandboxbuilder-secrets), including the blocking action and hosts that can receive unchanged placeholders.
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">secret()</span>
 
@@ -2353,7 +2394,7 @@ Async stream for receiving periodic metrics snapshots. Implements `AsyncDisposab
 recv()
 ```
 
-Receive the next snapshot. Returns `null` when the stream ends.
+Receive the next snapshot. Returns `null` once the sandbox stops, after any snapshots already produced.
 
 <p className="msb-label">Returns</p>
 
@@ -2680,6 +2721,18 @@ Desired secret specs keyed by stable secret name
 
 Secret names to remove explicitly
 
+#### <span className="msb-hn">mounts</span>
+
+`VolumeMount[]`
+
+Mounts to add, built with `MountBuilder`; replaces a mount at the same guest path. Named volumes must already exist, so creation settings such as a quota are rejected, as are owned mounts. Applies on restart or next start
+
+#### <span className="msb-hn">mountsRemove</span>
+
+`string[]`
+
+Guest paths whose mounts are removed; applies on restart or next start
+
 #### <span className="msb-hn">policy</span>
 
 `"no_restart" \| "next_start" \| "restart"`
@@ -2711,7 +2764,7 @@ Desired state for one secret. `env`, `value`, and `store` are mutually exclusive
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>store</code><span className="msb-type">string</span></div>
-    <div className="msb-param-desc">Reserved for a host-side secret store reference; currently unsupported.</div>
+    <div className="msb-param-desc">OS credential-store reference to resolve when applying the modification.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>placeholder</code><span className="msb-type">string</span></div>

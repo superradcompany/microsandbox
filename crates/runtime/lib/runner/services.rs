@@ -91,6 +91,7 @@ impl RunServices {
     pub(super) async fn prepare(
         bootstrap: RunBootstrap,
         execution: &mut ExecutionConfig,
+        retention_source: Option<&crate::retention::RetentionSource>,
         boot_id: &str,
         pid: u32,
         shared: Arc<ConsoleSharedState>,
@@ -98,8 +99,16 @@ impl RunServices {
     ) -> RuntimeResult<(Self, AgentRelay)> {
         match bootstrap {
             RunBootstrap::Direct(host) => {
-                let (host, relay) =
-                    HostRun::prepare(*host, execution, boot_id, pid, shared, bulk_shared).await?;
+                let (host, relay) = HostRun::prepare(
+                    *host,
+                    execution,
+                    retention_source,
+                    boot_id,
+                    pid,
+                    shared,
+                    bulk_shared,
+                )
+                .await?;
                 Ok((Self::Direct(Box::new(host)), relay))
             }
             #[cfg(target_os = "linux")]
@@ -108,6 +117,15 @@ impl RunServices {
                     PreparedRun::prepare(*resources, execution, shared, bulk_shared)?;
                 Ok((Self::Prepared(Box::new(run)), relay))
             }
+        }
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    pub(super) fn policy_recording(&self) -> Option<Arc<super::policy_recording::PolicyRecording>> {
+        match self {
+            Self::Direct(host) => host.policy_recording(),
+            #[cfg(target_os = "linux")]
+            Self::Prepared(_) => None,
         }
     }
 

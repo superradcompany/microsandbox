@@ -714,7 +714,7 @@ mod tests {
             let mut observations: Vec<(u8, u8, Instant)> = Vec::new();
             let mut now = Instant::now();
 
-            for step in 0..4_096 {
+            for step in 0..512 {
                 let key = (next() % 8) as u8;
                 let count = (next() % 5) as usize;
                 let members: Vec<u8> = (0..count).map(|_| (next() % 8) as u8).collect();

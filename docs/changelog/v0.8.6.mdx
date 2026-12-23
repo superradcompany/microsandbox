@@ -1,0 +1,27 @@
+---
+title: "v0.8.6"
+sidebarTitle: "v0.8.6"
+description: "Cloud disk snapshot groups, streaming CLI launches, host secret-store references in Sandboxfiles, and safer image cleanup."
+---
+
+## Highlights
+
+- **Cloud disk snapshot groups.** Group checkpoints from a persistent sandbox, including while it is running. Restore from the group head or select a specific checkpoint with `group:member`. Group operations and explicit restore disk sizing require a backend that supports them. [Snapshot groups](/sandboxes/snapshots#snapshot-groups)
+- **Stream commands on launch or restore.** Use `--stream` with `msb run` or `msb restore` to forward piped input and receive output as it arrives. `msb status` now shows the foreground command override for a running local sandbox. Use `msb ssh --user` to choose the guest user. [Sandbox commands](/cli/sandbox-commands#msb-run) · [SSH commands](/cli/ssh-commands#msb-ssh)
+- **Reuse host credentials in local Sandboxfiles.** Reference an entry created with `msb secret set` using `value.store`. The Go SDK can now inspect and manage the host secret store. SDKs also let you set where unchanged secret placeholders may pass through by default for a sandbox. [Sandboxfile secrets](/cli/configuration#secrets) · [Go host secret store](/sdk/go/secrets#hostsecretstore) · [Placeholder passthrough](/sandboxes/secrets#set-a-sandbox-wide-passthrough-default)
+- **Prune unreferenced image data.** Use `msb image prune --dangling-only` to remove manifests with no image reference and reclaim their exclusive cached data. Tagged and digest references are kept, even if idle. [Image prune](/cli/image-commands#msb-image-prune)
+- **Read more filesystem metadata in Go.** Directory listings include owner IDs and timestamps, and file stat results include the entry kind and read-only status. [Go filesystem reference](/sdk/go/filesystem)
+
+## Fixes
+
+- Retry transient registry and token requests. Resolve digest-pinned images from a matching local cache entry when the pull policy allows it. Interrupted `msb load` runs clean up their temporary files.
+- Preserve an application's `SIGCHLD` handler when launching sandboxes from a Unix SDK. Give live disk compaction up to 15 minutes to finish before the SDK times out.
+- Reduce latency on Cloud agent WebSocket connections and fix a stall in the guest-to-server TCP relay.
+- Report command failures when the guest cannot change to the requested working directory in a PTY. Preserve the original bulk file-write error if more input arrives afterward.
+- Update Rust dependencies to address security advisories in `curve25519-dalek` and `serde_json`.
+
+## Before upgrading
+
+- **Snapshot inspection callers.** A group's path and the source's catalog UUID and sandbox ID can now be absent. The sandbox ID is a string when present, including for local sandboxes. Check for missing values before using these fields. In Go, the three fields now use `*string`. In Rust, they use `Option`. [Go group inspection](/sdk/go/snapshots#group-inspection) · [Rust snapshot reference](/sdk/rust/snapshots)
+- **Go filesystem struct literals.** Use named fields when constructing `FsEntry` or `FsStat`. Positional literals written for the previous field list will fail to compile. [Go filesystem reference](/sdk/go/filesystem)
+- **Relative SFTP paths.** Sessions now start from the guest user's home directory when it is available. Use an absolute guest path in scripts that rely on the previous working directory. [SFTP path handling](/cli/ssh-commands#msb-ssh-serve)

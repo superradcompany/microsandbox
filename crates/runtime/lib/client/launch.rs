@@ -87,6 +87,11 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub tcp_accept_queue_size: bool,
 
+    /// Guest-facing TCP relays honor `network.tcp_nagle`. Older runtimes omit this
+    /// feature and would silently ignore the field, so the SDK refuses to send it to them.
+    #[serde(default)]
+    pub tcp_nagle: bool,
+
     /// Inbound TCP connection limits are supported. Older runtimes omit this capability.
     #[serde(default)]
     pub max_inbound_tcp_connections: bool,
@@ -161,6 +166,15 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// The runtime can record network policy events independently of log level.
+    /// Older runtimes omit this capability.
+    #[serde(default)]
+    pub network_policy_events: bool,
+
+    /// The runtime accepts an explicit set of network event recording filters.
+    #[serde(default)]
+    pub network_policy_event_filters: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.

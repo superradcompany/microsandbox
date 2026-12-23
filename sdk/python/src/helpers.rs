@@ -1,15 +1,17 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
+use microsandbox::logs::EventRecordingSelector;
 use microsandbox::sandbox::{
-    CpuPlacement, DeploymentProfile, NetworkPolicy, Patch, PullPolicy, SandboxBuilder,
-    SecretSource, SecurityProfile, TransparentHugePagePolicy,
+    CpuPlacement, DeploymentProfile, MountBuilder, NetworkPolicy, Patch, PullPolicy,
+    SandboxBuilder, SecretSource, SecurityProfile, TransparentHugePagePolicy, VolumeMount,
 };
-use microsandbox::{LogLevel, RegistryAuth, SnapshotReference};
+use microsandbox::{LogLevel, MicrosandboxError, RegistryAuth, SnapshotReference};
 use microsandbox_network::dns::Nameserver;
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDelta, PyDict, PyInt, PyList, PyModule};
-use std::time::Duration;
 
 use crate::snapshot::PySnapshot;
 
@@ -50,6 +52,8 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
     "scripts",
     "pull_policy",
     "log_level",
+    "record_events",
+    "record_event_filters",
     "registry_auth",
     "registry_insecure",
     "registry_ca_certs",
@@ -61,6 +65,7 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
     "intercept_tls",
     "proxy",
     "secrets",
+    "secret_defaults",
     "secret_violation_action",
     "detached",
 ];
@@ -69,15 +74,17 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Shared parsing vocabulary; restore applies its own resource authorization rules.
-pub(crate) trait ResourceBuilder: Sized {
+/// Anything `apply_mount` can add a volume to.
+pub(crate) trait VolumeBuilder: Sized {
     fn volume(
         self,
         guest: impl Into<String>,
-        configure: impl FnOnce(
-            microsandbox::sandbox::MountBuilder,
-        ) -> microsandbox::sandbox::MountBuilder,
+        configure: impl FnOnce(MountBuilder) -> MountBuilder,
     ) -> Self;
+}
+
+/// Shared parsing vocabulary; restore applies its own resource authorization rules.
+pub(crate) trait ResourceBuilder: VolumeBuilder {
     fn port(self, host: u16, guest: u16) -> Self;
     fn port_bind(self, bind: std::net::IpAddr, host: u16, guest: u16) -> Self;
     fn port_udp_bind(self, bind: std::net::IpAddr, host: u16, guest: u16) -> Self;
@@ -108,6 +115,13 @@ struct RootDiskSpec {
     format: Option<microsandbox::sandbox::DiskImageFormat>,
     fstype: Option<String>,
     clone: Option<microsandbox::sandbox::FlatClone>,
+}
+
+/// Collects built mounts for a modification patch.
+#[derive(Default)]
+struct MountPatchBuilder {
+    mounts: Vec<VolumeMount>,
+    error: Option<MicrosandboxError>,
 }
 
 /// Identifies whether port entries came directly from the public kwarg or
@@ -173,6 +187,23 @@ impl ProxyDestination for microsandbox::sandbox::RestoreBuilder {
         configure: impl FnOnce(OutboundProxyBuilder) -> P,
     ) -> Self {
         microsandbox::sandbox::RestoreBuilder::proxy(self, configure)
+    }
+}
+
+impl VolumeBuilder for MountPatchBuilder {
+    fn volume(
+        mut self,
+        guest: impl Into<String>,
+        configure: impl FnOnce(MountBuilder) -> MountBuilder,
+    ) -> Self {
+        match configure(MountBuilder::new(guest)).build() {
+            Ok(mount) => self.mounts.push(mount),
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
+
+        self
     }
 }
 
@@ -335,6 +366,7 @@ pub(crate) fn restore_builder_from_reference(
             "cmd",
             "env",
             "network_policy",
+            "network",
             "pull_policy",
             "proxy",
             "max_connections",
@@ -352,6 +384,8 @@ pub(crate) fn restore_builder_from_reference(
             "init",
             "hostname",
             "log_level",
+            "record_events",
+            "record_event_filters",
             "user",
             "volumes",
             "captured_volumes",
@@ -443,6 +477,38 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(hostname) = extract_opt::<String>(kwargs, "hostname")? {
         builder = builder.hostname(hostname);
     }
+
+    let network_options = match kwargs.get_item("network")?.filter(|v| !v.is_none()) {
+        Some(value) => config_dict(&value, "RestoreNetwork")?,
+        None => PyDict::new(kwargs.py()),
+    };
+
+    // A setting supplied in both places would have ambiguous precedence.
+    for (flat, scoped, key) in [
+        ("network_policy", "network.policy", "custom_policy"),
+        (
+            "max_connections",
+            "network.max_tcp_connections",
+            "max_tcp_connections",
+        ),
+        (
+            "max_tcp_connections",
+            "network.max_tcp_connections",
+            "max_tcp_connections",
+        ),
+        (
+            "max_udp_connections",
+            "network.max_udp_connections",
+            "max_udp_connections",
+        ),
+    ] {
+        if network_options.contains(key)? && kwargs.get_item(flat)?.is_some_and(|v| !v.is_none()) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{flat} and {scoped} are mutually exclusive"
+            )));
+        }
+    }
+
     if let Some(value) = kwargs.get_item("network_policy")?.filter(|v| !v.is_none()) {
         // Accept only the existing policy value, not a Network config that could alter bootstrap.
         let policy = config_dict(&value, "NetworkPolicy")?;
@@ -484,6 +550,30 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(count) = extract_opt::<usize>(kwargs, "max_udp_connections")? {
         builder = builder.max_udp_connections(count);
     }
+
+    if !network_options.is_empty() {
+        let policy = parse_network_policy(&network_options)?;
+        let max_tcp_connections = extract_opt::<usize>(&network_options, "max_tcp_connections")?;
+        let max_udp_connections = extract_opt::<usize>(&network_options, "max_udp_connections")?;
+        let dns_rebind_protection = extract_opt::<bool>(&network_options, "dns_rebind_protection")?;
+
+        builder = builder.network(|mut network| {
+            if let Some(policy) = policy {
+                network = network.policy(policy);
+            }
+            if let Some(count) = max_tcp_connections {
+                network = network.max_tcp_connections(count);
+            }
+            if let Some(count) = max_udp_connections {
+                network = network.max_udp_connections(count);
+            }
+            if let Some(enabled) = dns_rebind_protection {
+                network = network.dns_rebind_protection(enabled);
+            }
+            network
+        });
+    }
+
     if extract_opt::<bool>(kwargs, "disable_network")?.unwrap_or(false) {
         builder = builder.disable_network();
     }
@@ -548,6 +638,10 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(user) = extract_opt::<String>(kwargs, "user")? {
         builder = builder.user(user);
     }
+    if let Some(filters) = recording_selectors(kwargs)? {
+        builder = builder.record_event_filters(filters);
+    }
+
     if let Some(value) = kwargs.get_item("log_level")?.filter(|v| !v.is_none()) {
         let level = extract_str_enum(&value, "LogLevel")?;
         builder = builder.log_level(match level.as_str() {
@@ -935,6 +1029,10 @@ pub(crate) fn sandbox_builder_with_context(
         builder = builder.pull_policy(parse_pull_policy(&value)?);
     }
 
+    if let Some(filters) = recording_selectors(kwargs)? {
+        builder = builder.record_event_filters(filters);
+    }
+
     // Log level.
     if let Some(ll_obj) = kwargs.get_item("log_level")?.filter(|v| !v.is_none()) {
         let ll = extract_str_enum(&ll_obj, "LogLevel")?;
@@ -1052,6 +1150,23 @@ pub(crate) fn sandbox_builder_with_context(
     {
         let action = parse_violation_action_obj(&violation_obj)?;
         builder = builder.network(|n| n.secret_violation_action(action));
+    }
+
+    if let Some(defaults) = kwargs.get_item("secret_defaults")?.filter(|v| !v.is_none()) {
+        let defaults = config_dict(&defaults, "SecretDefaults")?;
+        let hosts: Vec<String> =
+            extract_opt(&defaults, "allow_placeholders_for")?.unwrap_or_default();
+        let action = defaults
+            .get_item("violation_action")?
+            .as_ref()
+            .map(parse_serialized_violation_action)
+            .transpose()?;
+
+        if let Some(action) = action {
+            builder = builder.secrets(|s| s.passthrough_hosts(hosts).violation_action(action));
+        } else if !hosts.is_empty() {
+            builder = builder.secrets(|s| s.passthrough_hosts(hosts));
+        }
     }
 
     Ok(builder)
@@ -1250,6 +1365,90 @@ fn extract_root_disk(image_obj: &Bound<'_, PyAny>) -> PyResult<Option<RootDiskSp
 // Functions: Mount
 //--------------------------------------------------------------------------------------------------
 
+/// Convert the `mounts=` kwarg of `modify()` into mounts, sorted by guest
+/// path for deterministic patch (and plan) ordering. A local backend anchors
+/// relative `bind` and `disk` paths here, before the modification runs in the
+/// background, so a later working-directory change does not retarget them.
+pub(crate) fn parse_mount_patches(
+    mounts: Option<&Bound<'_, PyAny>>,
+    local: bool,
+) -> PyResult<Vec<VolumeMount>> {
+    let Some(mounts) = mounts.filter(|mounts| !mounts.is_none()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut entries = Vec::new();
+    for (guest, config) in require_mapping_dict(mounts, "mounts")?.iter() {
+        let mount = config_dict(&config, "MountConfig")?;
+        let guest = guest.extract::<String>()?;
+        reject_omitted_mount_settings(&guest, &config, &mount)?;
+        if local {
+            anchor_local_host_paths(&mount)?;
+        }
+        entries.push((guest, mount));
+    }
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut builder = MountPatchBuilder::default();
+    for (guest, mount) in entries {
+        reject_named_volume_settings(&guest, &mount)?;
+        builder = apply_mount(builder, guest, &mount)?;
+    }
+
+    match builder.error {
+        Some(error) => Err(crate::error::to_py_err(error)),
+        None => Ok(builder.mounts),
+    }
+}
+
+/// Refuse source and backing settings the serializer skips for the selected mount kind.
+fn reject_omitted_mount_settings(
+    guest: &str,
+    config: &Bound<'_, PyAny>,
+    mount: &Bound<'_, PyDict>,
+) -> PyResult<()> {
+    for field in [
+        "bind",
+        "named",
+        "named_mode",
+        "named_kind",
+        "quota_mib",
+        "size_mib",
+        "disk",
+        "format",
+        "fstype",
+    ] {
+        if !mount.contains(field)? && !config.getattr(field)?.is_none() {
+            let kind = config.getattr("kind")?.extract::<String>()?;
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "mount {guest:?}: {field} is not valid for {kind} mounts"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse named-volume creation settings in `modify()`. Modify never provisions volumes,
+/// and the shared builder drops these settings for existing volumes, so they would be lost.
+fn reject_named_volume_settings(guest: &str, mount: &Bound<'_, PyDict>) -> PyResult<()> {
+    if extract_opt::<String>(mount, "named")?.is_none() {
+        return Ok(());
+    }
+
+    let mode = extract_opt::<String>(mount, "named_mode")?;
+    let kind = extract_opt::<String>(mount, "named_kind")?;
+    let configures = mode.as_deref() == Some("create")
+        || kind.as_deref() == Some("disk")
+        || extract_opt::<u32>(mount, "size_mib")?.is_some()
+        || extract_opt::<u32>(mount, "quota_mib")?.is_some();
+    if configures {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "mount {guest:?}: modify does not create or configure named volumes; create the volume first"
+        )));
+    }
+    Ok(())
+}
+
 /// Copy a fork's `Mapping[str, MountConfig]` into one owned dict per guest path.
 /// A local backend anchors relative `bind` and `disk` paths here, so later changes
 /// to the mapping or the working directory do not affect the fork.
@@ -1265,21 +1464,28 @@ pub(crate) fn prepare_fork_volumes(
         .map(|(guest, mount)| {
             let mount = config_dict(&mount, "MountConfig")?;
             if local {
-                for key in ["bind", "disk"] {
-                    if let Some(path) = extract_opt::<String>(&mount, key)? {
-                        let path = std::path::absolute(path)?;
-                        let path = path.to_str().ok_or_else(|| {
-                            pyo3::exceptions::PyValueError::new_err(format!(
-                                "cannot encode {key} host path as UTF-8"
-                            ))
-                        })?;
-                        mount.set_item(key, path)?;
-                    }
-                }
+                anchor_local_host_paths(&mount)?;
             }
             Ok((guest.extract()?, mount.unbind()))
         })
         .collect()
+}
+
+/// Make a mount config's relative `bind` and `disk` host paths absolute against
+/// the current working directory.
+fn anchor_local_host_paths(mount: &Bound<'_, PyDict>) -> PyResult<()> {
+    for key in ["bind", "disk"] {
+        if let Some(path) = extract_opt::<String>(mount, key)? {
+            let path = std::path::absolute(path)?;
+            let path = path.to_str().ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot encode {key} host path as UTF-8"
+                ))
+            })?;
+            mount.set_item(key, path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Apply the mounts from [`prepare_fork_volumes`] to a fork builder.
@@ -1295,7 +1501,7 @@ pub(crate) fn apply_fork_volumes<B: ResourceBuilder>(
     })
 }
 
-fn apply_mount<B: ResourceBuilder>(
+fn apply_mount<B: VolumeBuilder>(
     builder: B,
     guest_path: String,
     mount: &Bound<'_, PyDict>,
@@ -1955,6 +2161,10 @@ fn apply_network(
         }
     }
 
+    if let Some(hosts) = extract_opt::<Vec<String>>(net, "allow_secret_placeholders_for")? {
+        builder = builder.secrets(|s| s.passthrough_hosts(hosts));
+    }
+
     // Secret violation action (sandbox-level, not per-secret).
     if let Some(violation_obj) = net.get_item("secret_violation_action")?
         && !violation_obj.is_none()
@@ -2414,15 +2624,17 @@ fn parse_proxy_credentials(proxy: &Bound<'_, PyDict>) -> PyResult<Option<(String
 
     let source = require_mapping_dict(&password, "proxy password source")?;
     let kind = extract_required::<String>(&source, "kind")?;
-    if kind != "env" {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unsupported proxy password source {kind:?}; only env is supported"
-        )));
-    }
+    let password = match kind.as_str() {
+        "env" => SecretSource::env(extract_required::<String>(&source, "var")?),
+        "store" => SecretSource::store(extract_required::<String>(&source, "reference")?),
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported proxy password source {kind:?}; expected env or store"
+            )));
+        }
+    };
 
-    let var = extract_required::<String>(&source, "var")?;
-
-    Ok(Some((username, SecretSource::env(var))))
+    Ok(Some((username, password)))
 }
 
 /// Serialize one concrete public SDK configuration object.
@@ -2485,7 +2697,7 @@ fn parse_registry_ca_certs(kwargs: &Bound<'_, PyDict>) -> PyResult<Vec<Vec<u8>>>
             certs.push(data.as_bytes().to_vec());
         } else if let Ok(data) = entry.cast::<PyByteArray>() {
             certs.push(data.to_vec());
-        } else if let Ok(path) = entry.extract::<std::path::PathBuf>() {
+        } else if let Ok(path) = entry.extract::<PathBuf>() {
             let data = std::fs::read(&path).map_err(|e| {
                 pyo3::exceptions::PyOSError::new_err(format!(
                     "failed to read registry_ca_certs entry `{}`: {e}",
@@ -2691,7 +2903,7 @@ pub(crate) fn parse_violation_action_obj(
 fn parse_serialized_violation_action(
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<microsandbox_network::secrets::config::SecretViolationAction> {
-    let s = extract_str_enum(obj, "ViolationAction")?;
+    let s: String = obj.extract()?;
     parse_violation_action(&s)
 }
 
@@ -2763,7 +2975,7 @@ fn extract_required<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
 
 macro_rules! resource_builder {
     ($builder:ty) => {
-        impl ResourceBuilder for $builder {
+        impl VolumeBuilder for $builder {
             fn volume(
                 self,
                 guest: impl Into<String>,
@@ -2773,6 +2985,8 @@ macro_rules! resource_builder {
             ) -> Self {
                 self.volume(guest, configure)
             }
+        }
+        impl ResourceBuilder for $builder {
             fn port(self, host: u16, guest: u16) -> Self {
                 self.port(host, guest)
             }
@@ -2796,6 +3010,51 @@ resource_builder!(microsandbox::sandbox::RestoreBuilder);
 resource_builder!(microsandbox::sandbox::ForkBuilder);
 resource_builder!(microsandbox::sandbox::ForkManyBuilder);
 
+fn recording_selectors(
+    kwargs: &Bound<'_, PyDict>,
+) -> PyResult<Option<Vec<EventRecordingSelector>>> {
+    let categories = extract_opt::<Vec<String>>(kwargs, "record_events")?;
+    let filters = extract_opt::<Vec<Bound<'_, PyAny>>>(kwargs, "record_event_filters")?;
+    match (categories, filters) {
+        (Some(_), Some(_)) => Err(pyo3::exceptions::PyValueError::new_err(
+            "record_events and record_event_filters are mutually exclusive",
+        )),
+        (Some(categories), None) => parse_event_categories(categories).map(|categories| {
+            Some(
+                categories
+                    .into_iter()
+                    .map(EventRecordingSelector::Category)
+                    .collect(),
+            )
+        }),
+        (None, Some(filters)) => {
+            let json = kwargs.py().import("json")?;
+            let selectors = filters
+                .into_iter()
+                .map(|filter| {
+                    let payload: String = json.call_method1("dumps", (filter,))?.extract()?;
+                    serde_json::from_str(&payload).map_err(|error| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "invalid recording filter: {error}"
+                        ))
+                    })
+                })
+                .collect::<PyResult<_>>()?;
+            Ok(Some(selectors))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) fn parse_event_categories(
+    categories: Vec<String>,
+) -> PyResult<Vec<microsandbox::logs::EventCategory>> {
+    categories
+        .iter()
+        .map(|category| category.parse().map_err(crate::error::to_py_err))
+        .collect()
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -2811,6 +3070,15 @@ pub(crate) mod tests {
 
     /// Load `microsandbox.types` without importing the native extension.
     fn volumes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+        mount_configs(
+            py,
+            "{'/data': MountConfig(kind=MountKind.DISK, disk='./seed.img')}",
+        )
+    }
+
+    /// Evaluate `mounts`, a Python mapping of guest paths to mount configs, with
+    /// `microsandbox.types` loaded without importing the native extension.
+    fn mount_configs<'py>(py: Python<'py>, mounts: &str) -> PyResult<Bound<'py, PyDict>> {
         let package = concat!(env!("CARGO_MANIFEST_DIR"), "/microsandbox");
         let code = format!(
             "import sys, types\n\
@@ -2818,11 +3086,21 @@ pub(crate) mod tests {
              package.__path__ = [{package:?}]\n\
              sys.modules['microsandbox'] = package\n\
              from microsandbox.types import MountConfig, MountKind\n\
-             volumes = {{'/data': MountConfig(kind=MountKind.DISK, disk='./seed.img')}}\n"
+             volumes = {mounts}\n"
         );
         let globals = PyDict::new(py);
         py.run(&CString::new(code)?, Some(&globals), None)?;
         Ok(globals.get_item("volumes")?.unwrap().cast_into()?)
+    }
+
+    /// Parse `mounts`, written as for [`mount_configs`], as the `mounts=` kwarg of `modify()`.
+    fn modify_mounts(mounts: &str, local: bool) -> PyResult<Vec<VolumeMount>> {
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let mounts = mount_configs(py, mounts)?;
+            parse_mount_patches(Some(mounts.as_any()), local)
+        })
     }
 
     #[test]
@@ -2879,6 +3157,118 @@ pub(crate) mod tests {
             assert_eq!(disk_of(py, &local), anchored.to_string_lossy());
             assert_eq!(disk_of(py, &remote), "./seed.img");
         });
+    }
+
+    #[test]
+    fn mount_configs_parse_into_modify_mounts() {
+        let mounts = modify_mounts(
+            "{\n\
+             '/scratch': MountConfig(kind=MountKind.TMPFS, size_mib=64, noexec=True),\n\
+             '/code': MountConfig(kind=MountKind.BIND, bind='/srv/code', readonly=True,\n\
+             override_uid=1000, override_gid=1000),\n\
+             '/data': MountConfig(kind=MountKind.NAMED, named='shared'),\n\
+             '/disk': MountConfig(kind=MountKind.DISK, disk='/srv/data.qcow2', fstype='ext4'),\n\
+             }",
+            true,
+        )
+        .unwrap();
+
+        let json = serde_json::to_value(&mounts).unwrap();
+        let guests: Vec<_> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| &m["guest"])
+            .collect();
+
+        assert_eq!(guests, ["/code", "/data", "/disk", "/scratch"]);
+        assert_eq!(json[0]["type"], "Bind");
+        assert_eq!(json[0]["host"], "/srv/code");
+        assert_eq!(json[0]["options"]["readonly"], true);
+        assert_eq!(json[0]["options"]["override_uid"], 1000);
+        assert_eq!(json[1]["type"], "Named");
+        assert_eq!(json[1]["name"], "shared");
+        assert_eq!(json[2]["type"], "DiskImage");
+        assert_eq!(json[2]["format"], "Qcow2");
+        assert_eq!(json[2]["fstype"], "ext4");
+        assert_eq!(json[3]["type"], "Tmpfs");
+        assert_eq!(json[3]["size_mib"], 64);
+        assert_eq!(json[3]["options"]["noexec"], true);
+    }
+
+    #[test]
+    fn local_modify_mounts_anchor_relative_host_paths_when_parsed() {
+        let hosts = |local| -> Vec<PathBuf> {
+            let mounts = modify_mounts(
+                "{'/code': MountConfig(kind=MountKind.BIND, bind='code'),\n\
+                 '/disk': MountConfig(kind=MountKind.DISK, disk='data.raw')}",
+                local,
+            )
+            .unwrap();
+
+            mounts
+                .into_iter()
+                .map(|mount| match mount {
+                    VolumeMount::Bind { host, .. } | VolumeMount::DiskImage { host, .. } => host,
+                    _ => panic!("expected a bind or disk mount"),
+                })
+                .collect()
+        };
+        let cwd = std::env::current_dir().unwrap();
+
+        // The modification runs later on a background task; the paths must not depend
+        // on the working directory at that point.
+        assert_eq!(hosts(true), [cwd.join("code"), cwd.join("data.raw")]);
+        // Remote backends resolve host paths on their own side.
+        assert_eq!(
+            hosts(false),
+            [PathBuf::from("code"), PathBuf::from("data.raw")]
+        );
+    }
+
+    #[test]
+    fn modify_mounts_refuse_named_volume_settings() {
+        for setting in ["size_mib=64", "quota_mib=64"] {
+            let mounts =
+                format!("{{'/data': MountConfig(kind=MountKind.NAMED, named='data', {setting})}}");
+
+            let error = modify_mounts(&mounts, true).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("modify does not create or configure named volumes"),
+                "{setting}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn modify_mounts_refuse_options_omitted_by_the_selected_mount_kind() {
+        for (mount, field) in [
+            ("kind=MountKind.TMPFS, quota_mib=64", "quota_mib"),
+            ("kind=MountKind.BIND, bind='/host', size_mib=64", "size_mib"),
+            (
+                "kind=MountKind.DISK, disk='image.raw', bind='/host'",
+                "bind",
+            ),
+        ] {
+            let mounts = format!("{{'/data': MountConfig({mount})}}");
+
+            let error = modify_mounts(&mounts, true).unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("mount \"/data\": {field} is not valid")),
+                "{mount}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_dicts_are_not_accepted_as_modify_mounts() {
+        assert!(modify_mounts("{'/scratch': {}}", true).is_err());
     }
 
     #[test]
@@ -2999,6 +3389,47 @@ pub(crate) mod tests {
             Ok(_) => panic!("expected the sandbox configuration to be rejected"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn grouped_secret_defaults_preserve_existing_passthrough_hosts() {
+        use microsandbox::{HostPattern, SecretViolationAction};
+
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        let builder = Python::attach(|py| {
+            let _ = volumes(py)?;
+            let globals = PyDict::new(py);
+            py.run(
+                c"from microsandbox.types import Network, SecretDefaults, ViolationAction\n\
+                  kwargs = dict(\n\
+                      image='alpine',\n\
+                      network=Network(allow_secret_placeholders_for=['legacy.example'],\n\
+                          secret_violation_action=ViolationAction.BLOCK),\n\
+                      secret_violation_action=ViolationAction.BLOCK_AND_LOG,\n\
+                      secret_defaults=SecretDefaults(allow_placeholders_for=['api.anthropic.com'],\n\
+                          violation_action=ViolationAction.BLOCK_AND_TERMINATE))",
+                Some(&globals),
+                None,
+            )?;
+            let kwargs = globals.get_item("kwargs")?.unwrap().cast_into::<PyDict>()?;
+            sandbox_builder_from_args("secret-defaults".into(), Some(&kwargs))
+        })
+        .unwrap();
+
+        let config = build_created_config(builder);
+        let policy = config.spec.network.secrets.unwrap();
+        assert_eq!(
+            policy.violation_action,
+            SecretViolationAction::BlockAndTerminate
+        );
+        assert_eq!(
+            policy.passthrough_hosts,
+            Some(vec![
+                HostPattern::Exact("legacy.example".into()),
+                HostPattern::Exact("api.anthropic.com".into()),
+            ])
+        );
     }
 
     #[test]

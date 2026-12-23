@@ -80,7 +80,9 @@ func TestCustomPolicyDefaultEgressDeny(t *testing.T) {
 		_ = sb.Close()
 	})
 
-	out, err := sb.Shell(ctx, "ping -c 1 -W 3 1.1.1.1",
+	// Use TCP (wget) instead of ICMP (ping -W 3): default-deny rejects TCP
+	// immediately rather than stalling 3 seconds waiting for an ICMP reply.
+	out, err := sb.Shell(ctx, "wget -q -O - --timeout=2 http://1.1.1.1/",
 		microsandbox.WithExecTimeout(10*time.Second))
 	if err != nil {
 		t.Fatalf("Shell: %v", err)

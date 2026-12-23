@@ -72,6 +72,18 @@ Get a filesystem handle for reading and writing files inside the running sandbox
 async def create(name: str, **kwargs) -> Sandbox
 ```
 
+For local sandboxes, `record_events: Sequence[Literal["network"]] | None`
+records network policy denials when set to `["network"]`. Omit it to inherit local defaults or pass
+`[]` to opt out of user defaults. Managed settings take precedence. Snapshot
+`spawn_sandbox` accepts the same keyword. Set `sandbox_defaults.events.record`
+in `config.json` to inherit explicit recording filters.
+
+Pass `record_event_filters: Sequence[EventRecordingSelector]` to configure one
+sandbox at creation or when calling `spawn_sandbox`. Each entry is `"network"`
+or a `NetworkEventFilter` mapping. Use an empty list to disable recording.
+Supply either `record_events` or `record_event_filters` in one call.
+[Network policy events](/sandboxes/events#network-policy-events)
+
 <Accordion title="Example">
 
 ```python
@@ -589,6 +601,8 @@ async def modify(
     workdir: str | None = None,
     secrets: Mapping[str, SecretModifySpec] | None = None,
     secrets_rm: list[str] | None = None,
+    mounts: Mapping[str, MountConfig] | None = None,
+    mounts_rm: list[str] | None = None,
     ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
     ports_rm: Sequence[PortEndpoint] | None = None,
     policy: ModificationPolicy | None = None,
@@ -651,7 +665,7 @@ After a successful apply, this sandbox object uses the config the running VM now
 
 `cpus` and `memory` resize live within the `max_cpus` / `max_memory` ceilings; raising a ceiling requires a restart.
 
-`root_disk_size` grows owned managed and flat ext4 roots live, including checkpoint-backed roots, tmpfs root disks can change in either direction on the next boot, and user-supplied disk images are rejected.
+`root_disk_size` grows owned managed and flat ext4 roots live, including checkpoint-backed roots. Tmpfs root disks can change in either direction on the next boot. User-supplied disk images are rejected.
 
 Env and workdir changes on a running sandbox apply live to commands started afterwards. Running processes, PID 1 and its services, and the startup command keep their old values until a restart. Removing a variable live needs a guest agent that can drop it; on a sandbox started by an older runtime, removal needs a restart or next-start policy. Stopped roots grow before the new size is saved. Explicit restart and next-start policies remain available.
 
@@ -724,6 +738,22 @@ A live CPU or memory resize can take a moment to settle. The immediate result's 
   <div className="msb-param">
     <div className="msb-param-key"><code>secrets_rm</code><span className="msb-type">list[str] | None</span></div>
     <div className="msb-param-desc">Secret names to remove explicitly.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mounts</code><span className="msb-type">Mapping[str, MountConfig] | None</span></div>
+    <div className="msb-param-desc">Mounts to add keyed by guest path; replaces a mount at the same path. Named volumes must already exist, so creation settings such as a quota are rejected, as are owned mounts. Applies on restart or next start.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>mounts_rm</code><span className="msb-type">list[str] | None</span></div>
+    <div className="msb-param-desc">Guest paths whose mounts are removed. Applies on restart or next start.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ports</code><span className="msb-type">Mapping[int, int] | Sequence[PortBinding] | None</span></div>
+    <div className="msb-param-desc">Published mappings to add or update; other endpoints stay unchanged. Applies on restart or next start.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ports_rm</code><span className="msb-type">Sequence[PortEndpoint] | None</span></div>
+    <div className="msb-param-desc">Host endpoints to remove; loopback TCP by default. Applies on restart or next start.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>policy</code><a className="msb-type" href="#modificationpolicy">ModificationPolicy | None</a></div>
@@ -847,7 +877,7 @@ async for snapshot in stream:
 
 </Accordion>
 
-Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports both `recv()` and `async for`.
+Stream resource metrics at a regular interval. The returned [`MetricsStream`](#metricsstream) supports `async for`. The stream ends once the sandbox stops, after yielding any snapshots already produced; a restarted sandbox needs a new `metrics_stream` call.
 
 <p className="msb-label">Parameters</p>
 
@@ -910,7 +940,7 @@ recent = await handle.logs(
 
 </Accordion>
 
-Read captured output from the sandbox's `exec.log`. Backed by an on-disk JSON Lines file the runtime writes via the relay tap. Works on running and stopped sandboxes alike; there is no protocol traffic. Reading logs does not start the sandbox.
+Read captured sandbox logs. For local sandboxes, this works while running or stopped without starting the sandbox or contacting the guest agent. See [Logs](/sandboxes/logs) for sources and files.
 
 The default sources are `STDOUT`, `STDERR`, and `OUTPUT` (PTY-merged). Add `LogReadSource.SYSTEM` to include synthetic lifecycle markers and runtime/kernel diagnostic lines, or use `LogReadSource.ALL` as shorthand for all four. Timestamps are exposed as `float` ms since the Unix epoch (UTC) for parity with [`SandboxMetrics.timestamp_ms`](#sandboxmetrics).
 
@@ -1004,6 +1034,26 @@ Stream captured log entries as a [`LogStream`](#logstream). With `follow=True` t
     <div className="msb-param-desc">Async stream of log entries.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">event_stream()</span>
+
+```python
+async def event_stream(
+    self,
+    *,
+    categories: Sequence[Literal["network"]] | None = None,
+    since_ms: float | None = None,
+    from_cursor: str | None = None,
+    until_ms: float | None = None,
+    follow: bool = False,
+) -> EventStream
+```
+
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+
+Specify `since_ms` or `from_cursor` to select a start, and `until_ms` for an exclusive end. All timestamps are Unix milliseconds.
+
+Iterate with `async for`. Each `SandboxEvent` has `version`, `sandbox`, `run_id` (which may be `None`), `timestamp_ms`, `cursor`, `category`, `kind`, `outcome`, and `details`. The `details` dictionary contains `destination`, `direction`, `protocol`, and any fields specific to the event kind. Cancel any pending read and release the stream when done.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span>
 
@@ -1198,7 +1248,7 @@ Disarm automatic shutdown without consuming the sandbox. Repeated calls succeed,
 
 #### <span className="msb-recv">handle.</span><span className="msb-hn">snapshot()</span>
 
-<Tooltip tip="Cloud disk snapshots require a stopped persistent source. Local snapshots also support running or paused sources."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud disk snapshots support running or stopped persistent sources. Full snapshots are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```python
 snapshot(name)
@@ -1466,7 +1516,7 @@ Use with `async for`
 __anext__()
 ```
 
-Use with `async for`
+Use with `async for`. Raises `StopAsyncIteration` once the sandbox stops.
 
 <p className="msb-label">Returns</p>
 
@@ -1631,7 +1681,8 @@ The keyword arguments accepted by [`create()`](#sandbox-create) and [`create_wit
 | network | [`Network`](/sdk/python/networking#network) | public profile | Network policy and configuration |
 | proxy | [`OutboundProxy`](/sdk/python/proxies#outboundproxy)` \| None` | `None` | Single proxy used for outbound connections. See [Proxies](/sdk/python/proxies) |
 | secrets | `Sequence[`[`SecretEntry`](/sdk/python/secrets#secretentry)`]` | `[]` | Secret injection |
-| secret_violation_action | [`ViolationAction`](/sdk/python/secrets#violationaction) | `BLOCK_AND_LOG` | Sandbox-wide default action when a secret placeholder would leak to a non-eligible destination. Shorthand for `Network.secret_violation_action`; if both are provided, this top-level value takes precedence. |
+| secret_defaults | [`SecretDefaults`](/sdk/python/secrets#secretdefaults) | `None` | Sandbox-wide passthrough hosts and blocking action. |
+| secret_violation_action | [`ViolationAction`](/sdk/python/secrets#violationaction) | `BLOCK_AND_LOG` | Sandbox-wide blocking action. This shorthand takes precedence over `Network.secret_violation_action`. An explicit `secret_defaults.violation_action` takes precedence over both. |
 | detached | `bool` | `False` | If `True`, spawn without automatic shutdown ownership; no subsequent detach call is required |
 
 ### InitConfig
@@ -1779,7 +1830,7 @@ Desired state for one secret. `env`, `value`, and `store` are mutually exclusive
 |-----|------|-------------|
 | `env` | `str` | Host environment variable to resolve when applying the modification |
 | `value` | `str` | Raw secret value. Stored in the durable sandbox config until replaced by a source reference |
-| `store` | `str` | Reserved for a host-side secret store reference; currently unsupported |
+| `store` | `str` | OS credential-store reference to resolve when applying the modification |
 | `placeholder` | `str` | Explicit guest-visible placeholder. New secrets default to `$MSB_<NAME>` |
 | `allowed_hosts` | `list[str]` | Desired allowed host patterns. A new secret requires at least one; an empty list leaves existing hosts unchanged |
 | `substitution` | [`SecretSubstitution`](/sdk/python/secrets#secretsubstitution) | Desired substitution locations. Omission preserves the existing policy; new secrets default to headers only |

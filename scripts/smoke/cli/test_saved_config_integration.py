@@ -148,6 +148,12 @@ class SavedConfigIntegrationTests(unittest.TestCase):
             self.assertIsNone(HARNESS.extract_tests(Namespace(test_binary=Path("/tests")), Path("/fixture")))
         run.assert_not_called()
 
+    def test_pre_extracted_archive_reuses_caller_directory_without_extracting(self):
+        args = Namespace(test_binary=None, archive=None, extracted_archive=Path("/pre-extracted"))
+        with unittest.mock.patch.object(HARNESS.subprocess, "run") as run:
+            self.assertEqual(HARNESS.extract_tests(args, Path("/fixture")), Path("/pre-extracted/target"))
+        run.assert_not_called()
+
     def test_security_capability_changes_do_not_silently_change_matrix_expectations(self):
         args = Namespace(binary=Path("/candidate"))
         for label, advertised in (("candidate", False), ("0.7.12", False), ("0.7.11", True)):

@@ -174,6 +174,26 @@ pub(crate) fn recorded_owner(
     directory: &Path,
     run: &run::Model,
 ) -> MicrosandboxResult<Option<RecordedOwner>> {
+    let Some(record) = matching_record(directory, run)? else {
+        return Ok(None);
+    };
+    let process =
+        RuntimeProcess::capture(record.pid)?.filter(|process| process.birth == record.birth);
+    Ok(Some(RecordedOwner {
+        lifecycle_lock: record.lifecycle_lock,
+        process,
+    }))
+}
+
+/// Whether the matching run recorded that its runtime holds a lifecycle lock.
+pub(crate) fn recorded_lifecycle_lock(
+    directory: &Path,
+    run: &run::Model,
+) -> MicrosandboxResult<bool> {
+    Ok(matching_record(directory, run)?.is_some_and(|record| record.lifecycle_lock))
+}
+
+fn matching_record(directory: &Path, run: &run::Model) -> MicrosandboxResult<Option<Record>> {
     let bytes = match std::fs::read(directory.join("sdk-process.json")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -185,12 +205,7 @@ pub(crate) fn recorded_owner(
     {
         return Ok(None);
     }
-    let process =
-        RuntimeProcess::capture(record.pid)?.filter(|process| process.birth == record.birth);
-    Ok(Some(RecordedOwner {
-        lifecycle_lock: record.lifecycle_lock,
-        process,
-    }))
+    Ok(Some(record))
 }
 
 fn changed() -> MicrosandboxError {
@@ -274,8 +289,11 @@ mod tests {
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let mut run = run(process.pid);
-        process.publish(directory.path(), &run, false).unwrap();
+        assert!(!recorded_lifecycle_lock(directory.path(), &run).unwrap());
+        process.publish(directory.path(), &run, true).unwrap();
+        assert!(recorded_lifecycle_lock(directory.path(), &run).unwrap());
         run.id += 1;
+        assert!(!recorded_lifecycle_lock(directory.path(), &run).unwrap());
         assert!(recorded_owner(directory.path(), &run).unwrap().is_none());
         run.id -= 1;
         let path = directory.path().join("sdk-process.json");

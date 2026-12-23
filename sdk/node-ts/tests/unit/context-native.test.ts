@@ -88,8 +88,9 @@ it("retains independent destinations through collections, builders and resources
         // retention separately on the context explicitly configured as shared.
         assert.equal(requests.filter(r => r[1] === "POST")[0][3], undefined);
         await assert.rejects(shared.sandboxes.builder("task").image("python").create(), /403|denied|forbidden/i);
+        await assert.rejects(remote.toBuilder().computeType("performance").build().sandboxes.builder("task").image("python").create(), /403|denied|forbidden/i);
         await assert.rejects(remote.toBuilder().computeType("standard").build().sandboxes.builder("task").image("python").create(), /403|denied|forbidden/i);
-        assert.deepEqual(requests.filter(r => r[1] === "POST").map(r => r[3]), [undefined, "shared", "standard"]);
+        assert.deepEqual(requests.filter(r => r[1] === "POST").map(r => r[3]), [undefined, "shared", "performance", "performance"]);
         assert.throws(() => new RemoteContext({apiKey:"key",computeType:"invalid"}));
         assert.equal(new LocalContext({home:process.env.MSB_HOME}).kind, "local");
         assert.throws(() => RemoteContext.builder().requestTimeoutMs(-1).apiKey("key").build(), RangeError);

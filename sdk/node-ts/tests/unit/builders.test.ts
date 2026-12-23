@@ -410,10 +410,10 @@ describe("SandboxBuilder.build", () => {
     for (const method of ["fromSnapshot", "forked", "diskOnly", "snapshotBase", "externalMountPolicy"]) {
       expect(create).not.toHaveProperty(method);
     }
-    for (const method of ["cmd", "entrypoint", "workdir", "shell", "env", "envs"]) {
+    for (const method of ["cmd", "entrypoint", "workdir", "shell", "env", "envs", "network"]) {
       expect(typeof (restore as unknown as Record<string, unknown>)[method], method).toBe("function");
     }
-    for (const method of ["image", "network", "foregroundCommand", "backgroundCommand", "replace", "create"]) {
+    for (const method of ["image", "foregroundCommand", "backgroundCommand", "replace", "create"]) {
       expect(restore).not.toHaveProperty(method);
     }
   });
@@ -514,6 +514,49 @@ describe("SandboxBuilder.build", () => {
         password: {
           kind: "env",
           var: "HTTP_CONNECT_PASSWORD",
+        },
+      },
+    });
+  });
+
+  it("renders store-backed HTTP CONNECT credentials", async () => {
+    const cfg = await Sandbox.builder("x")
+      .image("alpine")
+      .proxy((p) =>
+        p
+          .httpConnect("127.0.0.1:3128")
+          .credentials("sandbox", SecretSource.store("proxy/http")),
+      )
+      .build();
+
+    expect(cfg.network?.outboundProxy).toMatchObject({
+      protocol: "http_connect",
+      credentials: {
+        username: "sandbox",
+        password: {
+          kind: "store",
+          reference: "proxy/http",
+        },
+      },
+    });
+  });
+
+  it("renders store-backed SOCKS5 credentials", async () => {
+    const cfg = await Sandbox.builder("x")
+      .image("alpine")
+      .proxy((p) =>
+        p
+          .socks5("127.0.0.1:1080")
+          .credentials("sandbox", SecretSource.store("proxy/production")),
+      )
+      .build();
+
+    expect(cfg.network?.outboundProxy).toMatchObject({
+      credentials: {
+        username: "sandbox",
+        password: {
+          kind: "store",
+          reference: "proxy/production",
         },
       },
     });
@@ -1036,6 +1079,48 @@ describe("Published TCP configuration", () => {
       expect(() => Sandbox.restore("saved").tcpAcceptQueueSize(invalid))
         .toThrow(/tcpAcceptQueueSize must be an integer/);
     }
+  });
+});
+
+describe("SandboxBuilder secret defaults", () => {
+  it("keeps sandbox-wide passthrough separate from individual secrets", async () => {
+    const config = await Sandbox.builder("secret-defaults")
+      .image("alpine")
+      .secrets(s => s.allowPlaceholdersFor("api.anthropic.com"))
+      .secret(s => s.env("API_TOKEN").value("test-token").allow("api.example.com"))
+      .secrets(s => s.allowPlaceholdersFor("*.models.example"))
+      .build();
+
+    expect(config.network).toMatchObject({
+      secrets: {
+        passthroughHosts: [{ exact: "api.anthropic.com" }, { wildcard: "*.models.example" }],
+        secrets: [{ envVar: "API_TOKEN", allowedHosts: [{ exact: "api.example.com" }] }],
+      },
+    });
+  });
+
+  it("keeps the existing defaults if a later callback throws", async () => {
+    const builder = Sandbox.builder("secret-defaults-error").image("alpine")
+      .secrets(s => s.allowPlaceholdersFor("api.anthropic.com"));
+    expect(() => builder.secrets(s => {
+      s.allowPlaceholdersFor("discard.example");
+      throw new Error("callback failed");
+    })).toThrow("callback failed");
+    const config = await builder.build();
+    expect(config.network).toHaveProperty("secrets.passthroughHosts", [{ exact: "api.anthropic.com" }]);
+  });
+
+  it("applies the two blocking action setters in call order", async () => {
+    const builder = () => Sandbox.builder("secret-default-action").image("alpine")
+      .network(n => n.secretViolationAction("block"))
+      .secrets(s => s.allowPlaceholdersFor("api.anthropic.com").violationAction("block-and-terminate"));
+
+    const config = await builder().build();
+    expect(config.network).toHaveProperty("secrets.violationAction", "block-and-terminate");
+
+    const updated = await builder().network(n => n.secretViolationAction("block-and-log")).build();
+    expect(updated.network).toHaveProperty("secrets.violationAction", "block-and-log");
+    expect(updated.network).toHaveProperty("secrets.passthroughHosts", [{ exact: "api.anthropic.com" }]);
   });
 });
 

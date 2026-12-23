@@ -321,7 +321,7 @@ Open a multi-rule batch closure. Direction must be set inside via [`.egress()`](
 fn build(self) -> Result<NetworkPolicy, BuildError>
 ```
 
-Consume the builder and produce a [`NetworkPolicy`](#networkpolicy). Lazy-parses every `.ip()` / `.cidr()` / `.domain()` / `.domain_suffix()` input and validates the direction-set and ICMP-egress-only invariants. It also emits a `tracing::warn!` for each shadowed rule pair, meaning a rule fully covered by an earlier one in the same direction. The shadow check covers only `Ip` / `Cidr` / `Group` destinations. Builds still succeed when a shadow is detected. Returns the first [`BuildError`](#builderror) encountered.
+Consume the builder and produce a [`NetworkPolicy`](#networkpolicy). Lazy-parses every `.ip()` / `.cidr()` / `.domain()` / `.domain_suffix()` input and validates the direction-set, ICMP-egress-only, and ICMP-without-ports invariants. It also emits a `tracing::warn!` for each shadowed rule pair, meaning a rule fully covered by an earlier one in the same direction. The shadow check covers only `Ip` / `Cidr` / `Group` destinations. Builds still succeed when a shadow is detected. Returns the first [`BuildError`](#builderror) encountered.
 
 <p className="msb-label">Returns</p>
 
@@ -388,7 +388,7 @@ Add [`Udp`](#protocol) to the protocols set.
 fn icmpv4(&mut self) -> &mut Self
 ```
 
-Add [`Icmpv4`](#protocol) to the protocols set. Egress-only: an ICMP protocol on an `Ingress` or `Any` rule fails build with [`BuildError::IngressDoesNotSupportIcmp`](#builderror).
+Add [`Icmpv4`](#protocol) to the protocols set. Egress-only: an ICMP protocol on an `Ingress` or `Any` rule fails build with [`BuildError::IngressDoesNotSupportIcmp`](#builderror). ICMP has no ports, so a rule that also sets a port filter fails build with [`BuildError::IcmpDoesNotSupportPorts`](#builderror).
 
 #### <span className="msb-recv">rule.</span><span className="msb-hn">icmpv6()</span>
 
@@ -826,6 +826,8 @@ Whether to ship the host's trusted root CAs into the guest at boot. Default: `fa
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">http()</span>
 
+<Tooltip tip="Not configurable on microsandbox cloud, which always returns the default JSON responses."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
 ```rust
 fn http(self, configure: impl FnOnce(HttpBuilder) -> HttpBuilder) -> Self
 ```
@@ -918,6 +920,8 @@ fn max_tcp_connections(self, max: usize) -> Self
 Limit the maximum number of concurrent TCP connections from the sandbox. When omitted, single-tenant mode is unlimited and multi-tenant mode defaults to 1,024. A positive value overrides the default; passing zero explicitly selects unlimited in either mode. Hosting services are responsible for restricting tenant overrides. See [deployment profiles](/networking/overview#connection-limits) for historical TCP limits and defaults.
 
 For dedicated snapshot restore, `RestoreBuilder::max_tcp_connections` and `RestoreBuilder::max_udp_connections` set the destination limits. `RestoreBuilder::max_connections` remains a deprecated TCP alias; the last TCP setter call wins.
+
+`RestoreBuilder::network(|n| n.dns_rebind_protection(enabled))` sets DNS rebind protection on a local restore. Full restores use the destination default (enabled) when you omit this setting.
 
 <p className="msb-label">Parameters</p>
 
@@ -1016,7 +1020,7 @@ Enable or disable networking. Default: `true`. To fully turn networking off, pre
 fn secret_violation_action(self, action: SecretViolationAction) -> Self
 ```
 
-Set the sandbox-wide blocking action. Passthrough hosts are configured per secret with `allow_placeholder_for()`.
+Set the sandbox-wide blocking action. For new code, use [`SandboxBuilder::secrets()`](/sdk/rust/secrets#sandbox-secrets) to set the action alongside sandbox-wide passthrough hosts.
 
 
 #### <span className="msb-recv">network.</span><span className="msb-hn">secret()</span>
@@ -1190,13 +1194,13 @@ Create HTTP settings with JSON denial responses enabled. [`network.http()`](#net
 
 #### <span className="msb-recv">http.</span><span className="msb-hn">deny_response()</span>
 
-<Tooltip tip="HTTP denial responses are not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Not configurable on microsandbox cloud, which always returns the default JSON responses."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```rust
 fn deny_response(self, enabled: bool) -> Self
 ```
 
-Enable denial responses for supported HTTP/1.x requests. Default: `true`, with JSON responses. Set `false` to close denied connections without a response. HTTPS requires TLS interception. Requires a supporting local runtime; cloud behavior is unchanged. See [HTTP denial responses](/networking/overview#http-denial-responses).
+Enable denial responses for supported HTTP/1.x requests. Default: `true`, with JSON responses. Set `false` to close denied connections without a response. HTTPS requires TLS interception. Requires a supporting local runtime. See [HTTP denial responses](/networking/overview#http-denial-responses).
 
 #### <span className="msb-recv">http.</span><span className="msb-hn">deny_response_format()</span>
 
@@ -1560,7 +1564,7 @@ Groups are disjoint with one carve-out: `Metadata` takes precedence over `LinkLo
 | `Icmpv4` | `"icmpv4"` |
 | `Icmpv6` | `"icmpv6"` |
 
-ICMP protocols are egress-only. A rule with direction `Ingress` or `Any` carrying an ICMP protocol fails build with [`BuildError::IngressDoesNotSupportIcmp`](#builderror).
+ICMP protocols are egress-only. A rule with direction `Ingress` or `Any` carrying an ICMP protocol fails build with [`BuildError::IngressDoesNotSupportIcmp`](#builderror). A rule carrying an ICMP protocol and a port filter fails build with [`BuildError::IcmpDoesNotSupportPorts`](#builderror).
 
 ### Nameserver
 
@@ -1573,7 +1577,7 @@ An upstream DNS server, either a literal address or a hostname resolved at inter
 | `Addr(SocketAddr)` | Literal socket address, ready to use |
 | `Host { host: String, port: u16 }` | Hostname + port resolved at startup |
 
-Accepted parse forms: `1.1.1.1`, `1.1.1.1:5353`, `2606:4700:4700::1111`, `[2606:4700:4700::1111]:53`, `dns.google`, `dns.google:53`. A bare IP or hostname defaults to port `53`.
+Accepted parse forms: `1.1.1.1`, `1.1.1.1:5353`, `2606:4700:4700::1111`, `[2606:4700:4700::1111]:53`, `dns.google`, `dns.google:53`. A bare IP or hostname defaults to port `53`. An explicit port must be from 1 to 65535; port `0` is rejected.
 
 ### InterfaceOverrides
 
@@ -1646,6 +1650,7 @@ Errors surfaced by the builders' `build()` methods. The same enum covers [`Netwo
 | `InvalidDomain { rule_index, raw, source }` | `.domain` / `.domain_suffix` got a value that failed `DomainName` parse |
 | `InvalidPortRange { rule_index, lo, hi }` | `.port_range(lo, hi)` had `lo > hi` |
 | `IngressDoesNotSupportIcmp { rule_index }` | ICMP protocol on a non-egress rule |
+| `IcmpDoesNotSupportPorts { rule_index }` | ICMP protocol on a rule with a port filter |
 | `InvalidSecretConfig { source }` | A secret entry failed validation |
 | `InvalidRateLimitConfig { direction, source }` | A rate limiter had no buckets, a zero bucket size, or a zero refill interval |
 | `EmptyNetworkRateLimiter` | `rate_limiter()` configured neither egress nor ingress |

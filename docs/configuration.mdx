@@ -157,14 +157,18 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `paths` | [reference](#paths) | Path overrides for binaries and directories |
 | `sandbox_defaults` | [reference](#sandbox_defaults) | Defaults applied to new sandboxes, subject to backend support |
 | `runtime` | [reference](#runtime) | Host runtime performance policy |
-| `supervisor` | `{"enabled":true}` | Availability of local supervised lifecycle ownership |
+| `supervisor` | [reference](#supervisor) | Local supervisor and Linux jailer settings |
 | `registries` | [reference](#registries) | Container registry authentication |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
+| `events` | [reference](#events) | Local sandbox event journal retention |
 | `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
+| `dns` | [reference](#dns) | Host-owned multi-tenant DNS resolvers |
+| `network` | [reference](#network) | Host-owned network settings |
+| `secrets` | [reference](#secrets) | Host-owned secret-store settings |
 | `active_profile` | `null` | Default [backend profile](#profiles) name |
 | `allowed_backends` | `null` | Permitted backends: `["local"]`, `["remote"]`, or both; `null` allows both and an empty list is invalid |
-| `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/connect#profiles) |
+| `profiles` | [reference](#profiles) | Named [backend profiles](/cloud/overview#profiles) |
 
 ## `supervisor`
 
@@ -244,9 +248,9 @@ The parser also accepts the internal wire spellings `single_tenant` and `multi_t
 | Field | Default | Description |
 |-------|---------|-------------|
 | `url` | `null` | Database URL. Uses SQLite under `home` when null |
-| `max_connections` | `5` | Maximum connection pool size |
+| `max_connections` | `5` | Maximum size of the database read pool. Must be at least `1`. |
 | `connect_timeout_secs` | `30` | Timeout when acquiring a database connection from the pool |
-| `busy_timeout_secs` | `30` | How long SQLite waits for a write lock before returning an error |
+| `busy_timeout_secs` | `5` | How long SQLite waits for a write lock before returning an error |
 
 ## `paths`
 
@@ -310,6 +314,7 @@ For workload effects, host requirements, filesystem expectations, and verificati
 | `outbound_proxy` | `null` | Default outbound HTTP CONNECT/SOCKS4/SOCKS5 proxy for local sandboxes. Uses the existing proxy object with `protocol`, `address` (`IP:port`), and optional authentication. See [managed proxy configuration](/enterprise/corporate-networking#route-sandbox-traffic). |
 | `metrics_sample_interval_ms` | `1000` | Runtime metrics sampling interval in milliseconds. Set to `0` to disable sampling. |
 | `disable_metrics_sample` | `false` | Force-disable metrics sampling regardless of `metrics_sample_interval_ms`. |
+| `events.record` | `[]` | Event recording selectors for new local Linux and macOS sandboxes. Use `["network"]` for network policy denials or [filter objects](/sandboxes/events#network-policy-events) to select a kind, outcomes, or directions. |
 
 <Accordion title="Precedence, explicit clears, and backend differences">
 
@@ -390,7 +395,7 @@ When the root-disk default is flat, both `msb pull IMAGE` and `msb load` prepare
 
 When enabled, the SDK refuses to follow a symlink anywhere in these host paths, and the paths cannot contain `..`. Existing symlinked paths keep working while it is off. Setting it on a non-Unix host fails backend construction.
 
-- Reads of a sandbox's `exec.log`, `runtime.log`, and `kernel.log`, including rotated `exec.log` files.
+- Reads of a sandbox's `exec.log`, `runtime.log`, and `kernel.log`, including rotated `exec.log` and `runtime.log` files.
 - The lock opened at launch on each disk-image root filesystem, writable OCI root disk, disk-image mount, and disk volume.
 
 <Accordion title="Coverage limits and older releases">
@@ -502,7 +507,7 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 | `username` | Yes | Registry username |
 | `store` | No | Credential store. Only `"keyring"` is supported (macOS Keychain, Windows Credential Manager, Linux Secret Service) |
 | `password_env` | No | Environment variable containing the password or token |
-| `secret_name` | No | Filename under `{home}/secrets/registries/` containing the password or token |
+| `secret_name` | No | Single owner-private filename (no path separators or symlinks, mode `0600` on Unix) under `{home}/secrets/registries/` containing the password or token |
 
 <Note>
   Exactly one of `store`, `password_env`, or `secret_name` must be set per entry. Setting none or more than one is an error.
@@ -531,6 +536,28 @@ For local pulls without managed `auth`, microsandbox resolves credentials in thi
 | Field | Default | Description |
 |-------|---------|-------------|
 | `capacity` | `0` | Number of slots reserved in the live metrics shared-memory registry. `0` uses the built-in default. Stop all sandboxes for the same home before changing this value. |
+
+## `events`
+
+These settings apply to the event journal for the whole local Microsandbox home on Linux and macOS.
+Set `sandbox_defaults.events.record` to choose which events to record.
+[Network policy events](/sandboxes/events#network-policy-events)
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `max_age` | `"7d"` | Maximum age of the newest entry in a closed file. Accepts duration strings such as `"12h"`. |
+| `max_bytes` | `1073741824` (1 GiB) | Total budget in bytes for retained files, metadata, and the space reserved for open files. Minimum `131072` (128 KiB). |
+
+```json
+{
+  "events": {
+    "max_age": "7d",
+    "max_bytes": 1073741824
+  }
+}
+```
+
+Put the same `events` object under `overrides` in [`managed.json`](/enterprise/managed-configuration#limit-event-journal-retention) to enforce either setting.
 
 ## `snapshots`
 
@@ -570,9 +597,57 @@ Single-tenant sandboxes use their existing per-sandbox DNS configuration and ove
 
 Restart multi-tenant sandboxes after changing the list.
 
+## `network`
+
+<Tooltip tip="Local runtime networking policy; microsandbox cloud applies its own host network settings."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+By default, guest-facing TCP relays send short segments without waiting for an ACK of earlier data when the TCP window permits, avoiding delayed-ACK stalls. To re-enable Nagle batching for new sandbox starts, set `network.tcp.nagle` in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+<CodeGroup>
+```json JSON
+{
+  "network": {
+    "tcp": {
+      "nagle": true
+    }
+  }
+}
+```
+</CodeGroup>
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `tcp.nagle` | `null` (`false`) | Enable Nagle batching on guest-facing TCP relays for outbound replies and locally published TCP ports. Requires a runtime that supports `tcp_nagle` when set to `true`. |
+
+Restart running sandboxes after changing this setting so new networks pick it up.
+
+## `secrets`
+
+<Tooltip tip="Applies to local host secret storage and CLI secret commands. Cloud sandbox secrets are managed by the cloud service."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+By default, microsandbox stores host secrets in the OS credential store (`keyring`). On headless Linux or CI hosts without a keyring daemon, configure the owner-private file backend in `config.json` or [managed configuration](/enterprise/managed-configuration):
+
+<CodeGroup>
+```json JSON
+{
+  "secrets": {
+    "store": "file"
+  }
+}
+```
+</CodeGroup>
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `store` | `null` (`"keyring"`) | Default host secret-store backend: `"keyring"` (OS credential store) or `"file"` (owner-private unencrypted files under `<home>/secrets/` with `0700` directories, `0600` files on Unix, owner-only ACLs on Windows, and symlink refusal) |
+
+Precedence from highest to lowest: `managed.json` overrides, `MSB_SECRET_STORE` environment variable, programmatic backend overrides, `config.json`, and the built-in `keyring` default. Unknown values fail closed.
+
+Inspect the active store and where it came from with `msb secret status` or `msb doctor`. See [Secret commands](/cli/secret-commands) for managing and migrating stored secrets.
+
 ## `profiles`
 
-Save local or remote connections by name. `active_profile` selects the CLI connection; SDK code loads profiles explicitly. See [remote connections](/cloud/connect) for examples and CLI precedence.
+Save local or remote connections by name. `active_profile` selects the CLI connection; SDK code loads profiles explicitly. See [remote connections](/cloud/overview) for examples and CLI precedence.
 
 | Field | Default | Description |
 |-------|---------|-------------|
@@ -585,4 +660,7 @@ Supported credential references for `api_key_ref`:
 | Prefix | Description |
 |--------|-------------|
 | `env:<VAR_NAME>` | Read the API key from an environment variable |
+| `keyring:<service>:<name>` | Read the API key from the OS credential store. `msb secret set <name>` uses service `dev.microsandbox.secret` |
 | `inline:<API_KEY>` | Store the API key directly in `config.json`; use only for development or CI |
+
+Credential references are resolved when a context is constructed. After rotating a stored key, construct a new SDK context; each CLI invocation resolves the current value. See [secret commands](/cli/secret-commands) for setup.

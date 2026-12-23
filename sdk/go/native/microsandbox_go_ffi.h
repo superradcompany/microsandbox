@@ -61,14 +61,10 @@ char *msb_sandbox_create(uint64_t cancel_id,
                          uintptr_t buf_len);
 
 /**
- * Capability marker for published-port modification in the Go bindings.
+ * Capability marker: this library's modify patch understands `mounts` and
+ * `mounts_remove`. Older libraries lack the symbol and would ignore the fields.
  */
-bool msb_supports_port_modification(void);
-
-/**
- * Capability marker for secret policy modification in the Go bindings.
- */
-bool msb_supports_secret_policy_modification(void);
+bool msb_sandbox_modify_mounts_supported(void);
 
 char *msb_sandbox_lookup(uint64_t cancel_id,
                          const char *name,
@@ -599,14 +595,22 @@ char *msb_sandbox_handle_log_stream(uint64_t cancel_id,
                                     uintptr_t buf_len);
 
 /**
+ * Open a local sandbox's typed event stream.
+ */
+char *msb_sandbox_event_stream(uint64_t cancel_id,
+                               Handle handle,
+                               const char *opts_json,
+                               unsigned char *buf,
+                               uintptr_t buf_len);
+
+/**
  * Block for the next log entry on this stream. Returns a single log-entry
  * JSON object, or `{"done":true}` when the stream has ended.
  */
 char *msb_log_recv(uint64_t cancel_id, Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
 /**
- * Close (drop) a log stream. The background driver task exits when the
- * channel receiver is dropped.
+ * Close a log stream, waking a pending read and stopping its driver task.
  */
 char *msb_log_close(Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
@@ -790,6 +794,20 @@ char *msb_image_remove(uint64_t cancel_id,
 char *msb_image_prune(uint64_t cancel_id, unsigned char *buf, uintptr_t buf_len);
 
 /**
+ * Prune cached image data with explicit options. `options_json` selects the
+ * prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
+ * manifests and never removes an image reference.
+ * Capability probe: whether this native library supports `cache_dir` in
+ * `msb_image_prune_with_options`.
+ */
+bool msb_image_prune_supports_cache_dir(void);
+
+char *msb_image_prune_with_options(uint64_t cancel_id,
+                                   const char *options_json,
+                                   unsigned char *buf,
+                                   uintptr_t buf_len);
+
+/**
  * Load images from a local archive (`docker save` tarball or OCI Image
  * Layout) into the cache. `tags_json` is a JSON array of extra references
  * applied to the first image in the archive. Returns a JSON array of image
@@ -900,11 +918,6 @@ char *msb_snapshot_import_with_base(uint64_t cancel_id,
                                     const char *base,
                                     unsigned char *buf,
                                     uintptr_t buf_len);
-
-/**
- * Advertise enforcement of the snapshot import byte limit.
- */
-void msb_supports_snapshot_import_budget(void);
 
 /**
  * Import an archive with group selection without changing the existing import ABI.
@@ -1069,6 +1082,61 @@ char *msb_sandbox_attach_shell(uint64_t cancel_id,
                                uintptr_t buf_len);
 
 /**
+ * Capability marker for published-port modification in the Go bindings.
+ */
+bool msb_supports_port_modification(void);
+
+/**
+ * Capability marker for secret policy modification in the Go bindings.
+ */
+bool msb_supports_secret_policy_modification(void);
+
+/**
+ * Capability marker for sandbox-wide placeholder passthrough in the Go bindings.
+ */
+bool msb_supports_sandbox_secret_passthrough(void);
+
+/**
+ * Capability marker for fixed stdin bytes in the Go bindings.
+ */
+bool msb_supports_exec_stdin_bytes(void);
+
+/**
+ * Capability marker for metrics sampling create options in the Go bindings.
+ */
+bool msb_supports_metrics_sample_options(void);
+
+/**
+ * Capability marker for attach resource limits in the Go bindings.
+ */
+bool msb_supports_attach_rlimits(void);
+
+/**
+ * Capability marker for per-exec resource limits in the Go bindings.
+ */
+bool msb_supports_exec_rlimits(void);
+
+/**
+ * Capability marker for sandbox-wide resource limits in the Go bindings.
+ */
+bool msb_supports_sandbox_rlimits(void);
+
+/**
+ * Capability marker for explicit event recording filters in the Go bindings.
+ */
+bool msb_supports_event_recording_filters(void);
+
+/**
+ * Advertise enforcement of the snapshot import byte limit.
+ */
+void msb_supports_snapshot_import_budget(void);
+
+/**
+ * Capability marker for local host secret-store administration in the Go bindings.
+ */
+bool msb_supports_host_secret_store(void);
+
+/**
  * Creation is local configuration capture, not a remote lookup or runtime launch.
  */
 char *msb_context_create(uint64_t cancel_id,
@@ -1119,6 +1187,24 @@ char *msb_execution_result(uint64_t cancel_id,
                            const char *options,
                            unsigned char **out_ptr,
                            uintptr_t *out_len);
+
+/**
+ * List a guest directory and transfer an exact-size JSON response.
+ *
+ * Older native bundles do not export this symbol. Go selects the compact
+ * fixed-buffer `msb_fs_list` path instead, so this owned response can include
+ * metadata without shrinking the legacy entry's 1 MiB reach.
+ *
+ * # Safety
+ * `path` must point to a readable NUL-terminated string. `out_ptr` and
+ * `out_len` must point to writable slots that do not alias each other or any
+ * input. Free successful output with `msb_agent_free_bytes`.
+ */
+char *msb_fs_list_owned(uint64_t cancel_id,
+                        uint64_t handle,
+                        const char *path,
+                        unsigned char **out_ptr,
+                        uintptr_t *out_len);
 
 /**
  * Run a cancellable managed-job operation. Cancellation never terminates a job.
@@ -1229,6 +1315,45 @@ char *msb_sandbox_restore(uint64_t cancel_id,
                           const char *opts_json,
                           unsigned char *buf,
                           uintptr_t buf_len);
+
+/**
+ * Return the bound context's host secret-store status as JSON.
+ */
+char *msb_secret_store_status(uint64_t cancel_id,
+                              Handle context_handle,
+                              unsigned char *buf,
+                              uintptr_t len);
+
+/**
+ * Validate a user-owned secret reference without accessing the backing store.
+ */
+char *msb_secret_store_verify(uint64_t cancel_id,
+                              Handle context_handle,
+                              const char *reference,
+                              unsigned char *buf,
+                              uintptr_t len);
+
+/**
+ * Store or replace a user-owned secret in the bound context's host store.
+ * Cancellation is honored before the mutation starts. Once started, the call returns its outcome.
+ */
+char *msb_secret_store_set(uint64_t cancel_id,
+                           Handle context_handle,
+                           const char *reference,
+                           const unsigned char *value,
+                           uintptr_t value_len,
+                           unsigned char *buf,
+                           uintptr_t len);
+
+/**
+ * Remove a user-owned secret from the bound context's host store.
+ * Cancellation is honored before the mutation starts. Once started, the call returns its outcome.
+ */
+char *msb_secret_store_remove(uint64_t cancel_id,
+                              Handle context_handle,
+                              const char *reference,
+                              unsigned char *buf,
+                              uintptr_t len);
 
 /**
  * Create a Service from `{"slug", "target"}` JSON and return it once committed.

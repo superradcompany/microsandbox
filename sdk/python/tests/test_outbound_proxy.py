@@ -50,6 +50,34 @@ def test_http_connect_proxy_serializes_environment_backed_credentials() -> None:
     }
 
 
+def test_http_connect_proxy_serializes_store_backed_credentials() -> None:
+    proxy = OutboundProxy.http_connect("127.0.0.1:3128").credentials(
+        "sandbox", SecretSource.store("proxy/http")
+    )
+
+    assert proxy._to_dict()["credentials"] == {
+        "username": "sandbox",
+        "password": {
+            "kind": "store",
+            "reference": "proxy/http",
+        },
+    }
+
+
+def test_socks5_proxy_serializes_store_backed_credentials() -> None:
+    proxy = OutboundProxy.socks5("127.0.0.1:1080").credentials(
+        "sandbox", SecretSource.store("proxy/production")
+    )
+
+    assert proxy._to_dict()["credentials"] == {
+        "username": "sandbox",
+        "password": {
+            "kind": "store",
+            "reference": "proxy/production",
+        },
+    }
+
+
 def test_http_connect_proxy_allows_an_empty_username() -> None:
     proxy = OutboundProxy.http_connect("127.0.0.1:3128").credentials(
         "", SecretSource.env("HTTP_CONNECT_PASSWORD")
@@ -101,18 +129,18 @@ def _native_create_error(**kwargs: object) -> Exception:
     raise AssertionError("expected Sandbox.create to raise outside an event loop")
 
 
-class _StorePassword:
-    """Password source shape Python does not expose yet, used to probe the parser."""
+class _UnsupportedPassword:
+    """Password source shape Python does not expose, used to probe the parser."""
 
     def _to_dict(self) -> dict:
-        return {"kind": "store", "var": "PROXY_PASSWORD"}
+        return {"kind": "file", "var": "PROXY_PASSWORD"}
 
 
 def test_native_create_parses_nested_http_connect_credentials() -> None:
     # `Sandbox.create` parses kwargs synchronously, before it needs an event loop, so
     # a source only the backend can reject proves the nested credentials arrived.
     proxy = OutboundProxy.http_connect("127.0.0.1:3128").credentials(
-        "sandbox", _StorePassword()
+        "sandbox", _UnsupportedPassword()
     )
 
     with pytest.raises(ValueError, match="unsupported proxy password source"):

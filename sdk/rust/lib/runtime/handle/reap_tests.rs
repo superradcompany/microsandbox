@@ -9,7 +9,6 @@ use nix::errno::Errno;
 use nix::sys::signal;
 use nix::sys::wait::{WaitPidFlag, waitpid};
 use nix::unistd::Pid;
-use tokio::signal::unix::{SignalKind, signal as tokio_signal};
 
 use super::*;
 
@@ -88,16 +87,13 @@ fn run_isolated(case: &str) {
 fn spawn_child(
     parent_watchdog: Option<OwnedFd>,
 ) -> (ProcessHandle, tokio::process::ChildStdin, u32) {
-    // The SDK installs Tokio's SIGCHLD handler before spawning a sandbox.
-    let sigchld = tokio_signal(SignalKind::child()).unwrap();
-    std::mem::forget(sigchld);
-
-    let mut child = tokio::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg("read value")
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = crate::runtime::child_process::spawn(
+        tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("read value")
+            .stdin(Stdio::piped()),
+    )
+    .unwrap();
     let stdin = child.stdin.take().unwrap();
     let pid = child.id().unwrap();
     let handle = ProcessHandle::new(

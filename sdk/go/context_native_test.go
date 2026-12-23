@@ -389,7 +389,7 @@ func TestRemoteComputeTypeNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	choices := make(chan string, 2)
+	choices := make(chan string, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Compute struct {
@@ -411,21 +411,27 @@ func TestRemoteComputeTypeNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retained, err := remote.WithOptions()
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name string
+		opts []RemoteContextOption
+		want string
+	}{
+		{name: "retained", want: "shared"},
+		{name: "performance", opts: []RemoteContextOption{WithRemoteComputeType(ComputePerformance)}, want: "performance"},
+		{name: "legacy-const", opts: []RemoteContextOption{WithRemoteComputeType(ComputeStandard)}, want: "performance"},
+		{name: "legacy-string", opts: []RemoteContextOption{WithRemoteComputeType("standard")}, want: "performance"},
 	}
-	standard, err := remote.WithOptions(WithRemoteComputeType(ComputeStandard))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, selected := range []*RemoteContext{retained, standard} {
-		if _, err := selected.Sandboxes().Create(context.Background(), "task", WithImage("python")); err == nil {
-			t.Fatal("fixture should deny creation")
+	for _, tc := range cases {
+		selected, err := remote.WithOptions(tc.opts...)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
 		}
-	}
-	if shared, standard := <-choices, <-choices; shared != "shared" || standard != "standard" {
-		t.Fatalf("compute choices: %q, %q", shared, standard)
+		if _, err := selected.Sandboxes().Create(context.Background(), "task", WithImage("python")); err == nil {
+			t.Fatalf("%s: fixture should deny creation", tc.name)
+		}
+		if got := <-choices; got != tc.want {
+			t.Fatalf("%s: compute choice = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 	if _, err := remote.WithOptions(WithRemoteComputeType("invalid")); err == nil {
 		t.Fatal("invalid compute type accepted")

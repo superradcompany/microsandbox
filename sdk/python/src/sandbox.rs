@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use microsandbox::sandbox::VolumeMount;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList};
@@ -11,8 +12,9 @@ use crate::error::to_py_err;
 use crate::exec::{PyExecHandle, PyExecOutput};
 use crate::fs::PySandboxFs;
 use crate::helpers::{
-    apply_fork_volumes, extract_str_enum, is_exact_sdk_type, parse_violation_action_obj,
-    prepare_fork_volumes, restore_builder_from_args, sandbox_builder_from_args, str_enum_member,
+    apply_fork_volumes, extract_str_enum, is_exact_sdk_type, parse_event_categories,
+    parse_mount_patches, parse_violation_action_obj, prepare_fork_volumes,
+    restore_builder_from_args, sandbox_builder_from_args, str_enum_member,
 };
 use crate::metrics::PyMetricsStream;
 use crate::metrics::convert_metrics;
@@ -1081,6 +1083,10 @@ impl PySandbox {
     /// `"env"` / `"value"` / `"store"`, plus optional placeholder, allowed
     /// hosts, substitution, violation action, TLS identity requirement, and
     /// `"allow_placeholder_for"` hosts. `secrets_rm` removes secrets by name.
+    ///
+    /// `mounts` maps guest paths to `MountConfig` values and replaces any
+    /// mount already at that path; `mounts_rm` removes mounts by guest path.
+    /// Mount changes take effect on the next start.
     #[pyo3(signature = (
         *,
         cpus = None,
@@ -1095,6 +1101,8 @@ impl PySandbox {
         workdir = None,
         secrets = None,
         secrets_rm = None,
+        mounts = None,
+        mounts_rm = None,
         ports = None,
         ports_rm = None,
         policy = None,
@@ -1116,6 +1124,8 @@ impl PySandbox {
         workdir: Option<String>,
         secrets: Option<HashMap<String, HashMap<String, Py<PyAny>>>>,
         secrets_rm: Option<Vec<String>>,
+        mounts: Option<Py<PyAny>>,
+        mounts_rm: Option<Vec<String>>,
         ports: Option<Py<PyAny>>,
         ports_rm: Option<Py<PyAny>>,
         policy: Option<Py<PyAny>>,
@@ -1131,6 +1141,7 @@ impl PySandbox {
             .transpose()?;
         let inner = self.inner.clone();
         let secrets = build_secret_patches(py, secrets)?;
+        let mounts = parse_mount_patches(mounts.as_ref().map(|m| m.bind(py)), self.local_backend)?;
         let mut patch = build_modify_patch(
             cpus,
             max_cpus,
@@ -1144,6 +1155,8 @@ impl PySandbox {
             workdir,
             secrets,
             secrets_rm,
+            mounts,
+            mounts_rm,
         );
         patch.ports = crate::helpers::modify_ports(ports.as_ref().map(|value| value.bind(py)))?;
         patch.ports_remove =
@@ -1176,6 +1189,8 @@ impl PySandbox {
         workdir = None,
         secrets = None,
         secrets_rm = None,
+        mounts = None,
+        mounts_rm = None,
         ports = None,
         ports_rm = None,
         policy = None,
@@ -1197,6 +1212,8 @@ impl PySandbox {
         workdir: Option<String>,
         secrets: Option<HashMap<String, HashMap<String, Py<PyAny>>>>,
         secrets_rm: Option<Vec<String>>,
+        mounts: Option<Py<PyAny>>,
+        mounts_rm: Option<Vec<String>>,
         ports: Option<Py<PyAny>>,
         ports_rm: Option<Py<PyAny>>,
         policy: Option<Py<PyAny>>,
@@ -1212,6 +1229,7 @@ impl PySandbox {
             .transpose()?;
         let inner = self.inner.clone();
         let secrets = build_secret_patches(py, secrets)?;
+        let mounts = parse_mount_patches(mounts.as_ref().map(|m| m.bind(py)), self.local_backend)?;
         let mut patch = build_modify_patch(
             cpus,
             max_cpus,
@@ -1225,6 +1243,8 @@ impl PySandbox {
             workdir,
             secrets,
             secrets_rm,
+            mounts,
+            mounts_rm,
         );
         patch.ports = crate::helpers::modify_ports(ports.as_ref().map(|value| value.bind(py)))?;
         patch.ports_remove =
@@ -1381,6 +1401,28 @@ impl PySandbox {
             let sandbox = Self::clone_sandbox(&inner).await?;
             let stream = sandbox.log_stream(&opts).await.map_err(to_py_err)?;
             Ok(crate::logs::PyLogStream::new(stream))
+        })
+    }
+
+    /// Stream structured policy events recorded by a local sandbox.
+    #[pyo3(signature = (*, categories=None, since_ms=None, from_cursor=None, until_ms=None, follow=false))]
+    fn event_stream<'py>(
+        &self,
+        py: Python<'py>,
+        categories: Option<Vec<String>>,
+        since_ms: Option<f64>,
+        from_cursor: Option<String>,
+        until_ms: Option<f64>,
+        follow: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let opts =
+            crate::logs::parse_event_stream_options(since_ms, from_cursor, until_ms, follow)?
+                .categories(parse_event_categories(categories.unwrap_or_default())?);
+        crate::runtime::future_into_py(py, async move {
+            let sandbox = Self::clone_sandbox(&inner).await?;
+            let stream = sandbox.event_stream(&opts).await.map_err(to_py_err)?;
+            Ok(crate::logs::PyEventStream::new(stream))
         })
     }
 
@@ -1926,6 +1968,8 @@ pub(crate) fn build_modify_patch(
     workdir: Option<String>,
     secrets: Vec<microsandbox::sandbox::SecretModificationPatch>,
     secrets_rm: Option<Vec<String>>,
+    mounts: Vec<VolumeMount>,
+    mounts_rm: Option<Vec<String>>,
 ) -> microsandbox::sandbox::SandboxModificationPatch {
     let mut env_pairs: Vec<_> = env.unwrap_or_default().into_iter().collect();
     env_pairs.sort();
@@ -1948,6 +1992,8 @@ pub(crate) fn build_modify_patch(
         workdir,
         secrets,
         secrets_remove: secrets_rm.unwrap_or_default(),
+        mounts,
+        mounts_remove: mounts_rm.unwrap_or_default(),
         ..Default::default()
     }
 }
@@ -3131,7 +3177,7 @@ pub fn optional_duration(value: Option<f64>) -> PyResult<Option<std::time::Durat
 
 #[cfg(test)]
 mod tests {
-    use microsandbox::sandbox::{SecretModificationPatch, SecretSource};
+    use microsandbox::sandbox::{MountBuilder, SecretModificationPatch, SecretSource};
 
     use super::*;
 
@@ -3321,9 +3367,20 @@ mod tests {
                 secret_patch("STRIPE_KEY", None, "sk_test_123"),
             ],
             Some(vec!["OLD".to_string()]),
+            vec![
+                MountBuilder::new("/data")
+                    .bind("/srv/data")
+                    .readonly()
+                    .build()
+                    .expect("build mount"),
+            ],
+            Some(vec!["/old".to_string()]),
         );
 
         let json = serde_json::to_value(&patch).expect("serialize patch");
+        assert_eq!(json["mounts"][0]["type"], "Bind");
+        assert_eq!(json["mounts"][0]["guest"], "/data");
+        assert_eq!(json["mounts_remove"][0], "/old");
         assert_eq!(json["root_disk_size_mib"], 8192);
         let secrets = json["secrets"].as_array().expect("secrets array");
         assert_eq!(secrets.len(), 3);
@@ -3556,6 +3613,8 @@ mod tests {
                 None,
                 secrets,
                 Some(vec!["OLD".to_string(), "OLD".to_string()]),
+                Vec::new(),
+                None,
             );
             assert_eq!(patch.secrets_remove, ["OLD", "OLD"]);
         });

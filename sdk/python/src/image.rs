@@ -10,7 +10,7 @@ use microsandbox::ImageArchiveFormat;
 use microsandbox::image::{
     Image as RustImage, ImageConfigDetail as RustImageConfigDetail, ImageDetail as RustImageDetail,
     ImageHandle as RustImageHandle, ImageLayerDetail as RustImageLayerDetail,
-    ImagePruneReport as RustImagePruneReport,
+    ImagePruneOptions as RustImagePruneOptions, ImagePruneReport as RustImagePruneReport,
 };
 
 use crate::error::to_py_err;
@@ -94,6 +94,8 @@ pub struct PyImagePruneReport {
     layers_removed: u32,
     fsmeta_removed: u32,
     vmdk_removed: u32,
+    flat_refs_removed: u32,
+    flat_blobs_removed: u32,
     bytes_reclaimed: Option<u64>,
     skipped_in_use: u32,
 }
@@ -264,21 +266,53 @@ impl PyImage {
     }
 
     /// Remove cached image data that is not used by any sandbox or indexed snapshot.
+    ///
+    /// With `dangling_only`, only manifests that no image reference points to and
+    /// that are not used by any sandbox or indexed snapshot are removed; every
+    /// referenced image is preserved. With `cache_dir`, prunes that isolated OCI
+    /// image cache directory instead of the default global cache.
     #[staticmethod]
-    fn prune<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (*, dangling_only = false, cache_dir = None))]
+    fn prune<'py>(
+        py: Python<'py>,
+        dangling_only: bool,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         #[cfg(not(feature = "local"))]
         {
+            let _ = (dangling_only, cache_dir);
             Err(to_py_err(microsandbox::MicrosandboxError::local_only(
                 microsandbox::Operation::ImagePrune,
             )))
         }
         #[cfg(feature = "local")]
         {
+            // Validate and anchor cache_dir synchronously on the calling thread while preserving
+            // symlink components so a concurrent chdir during async prune cannot switch caches.
+            let cache_dir = match cache_dir {
+                Some(path) if path.as_os_str().is_empty() => {
+                    return Err(to_py_err(microsandbox::MicrosandboxError::InvalidConfig(
+                        "image cache directory must not be empty".into(),
+                    )));
+                }
+                Some(path) => Some(
+                    std::path::absolute(&path)
+                        .map_err(|e| to_py_err(microsandbox::MicrosandboxError::Io(e)))?,
+                ),
+                None => None,
+            };
             crate::runtime::future_into_py(py, async move {
                 let backend =
                     resolve_local(microsandbox::Operation::ImagePrune).map_err(to_py_err)?;
                 let local = backend.as_local().expect("checked above");
-                let report = RustImage::prune_local(local).await.map_err(to_py_err)?;
+                let options = RustImagePruneOptions {
+                    dangling_only,
+                    cache_dir,
+                    ..Default::default()
+                };
+                let report = RustImage::prune_local_with_options(local, &options)
+                    .await
+                    .map_err(to_py_err)?;
                 Ok(PyImagePruneReport::from_rust(report))
             })
         }
@@ -668,6 +702,8 @@ impl PyImagePruneReport {
             layers_removed: inner.layers_removed,
             fsmeta_removed: inner.fsmeta_removed,
             vmdk_removed: inner.vmdk_removed,
+            flat_refs_removed: inner.flat_refs_removed,
+            flat_blobs_removed: inner.flat_blobs_removed,
             bytes_reclaimed: inner.bytes_reclaimed,
             skipped_in_use: inner.skipped_in_use,
         }
@@ -705,6 +741,16 @@ impl PyImagePruneReport {
     #[getter]
     fn vmdk_removed(&self) -> u32 {
         self.vmdk_removed
+    }
+
+    #[getter]
+    fn flat_refs_removed(&self) -> u32 {
+        self.flat_refs_removed
+    }
+
+    #[getter]
+    fn flat_blobs_removed(&self) -> u32 {
+        self.flat_blobs_removed
     }
 
     #[getter]

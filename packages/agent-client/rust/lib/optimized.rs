@@ -1929,7 +1929,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let (id, _rx) = client
             .stream(MessageType::ExecRequest, &request)
@@ -1965,6 +1964,12 @@ mod tests {
             (MessageType::WorkloadThaw, 8, false),
             (MessageType::WorkloadFreeze, 9, true),
             (MessageType::WorkloadThaw, 9, true),
+            (MessageType::FsReadFile, 11, false),
+            (MessageType::FsWriteFile, 11, false),
+            (MessageType::FsReadFile, 12, true),
+            (MessageType::FsWriteFile, 12, true),
+            (MessageType::ExecDefaultsUpdate, 12, false),
+            (MessageType::ExecDefaultsUpdate, 13, true),
         ];
         for (t, generation, allowed) in cases {
             assert_eq!(
@@ -2146,7 +2151,6 @@ mod tests {
             rows: 24,
             cols: 80,
             rlimits: Vec::new(),
-            replace_default_env: false,
         };
         let (_id, mut rx) = client
             .stream(MessageType::ExecRequest, &request)

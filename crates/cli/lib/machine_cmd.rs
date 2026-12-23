@@ -75,6 +75,14 @@ pub struct MachineArgs {
     #[arg(long = "log-level", value_name = "LOG_LEVEL", value_parser = parse_log_level)]
     pub log_level: Option<LogLevel>,
 
+    /// Record structured network policy events independently of the log level.
+    #[arg(long, hide = true)]
+    pub network_policy_events: bool,
+
+    /// Select the network events this process may record.
+    #[arg(long, hide = true, requires = "network_policy_events")]
+    pub network_policy_event_filters: Option<String>,
+
     /// Read end of the attached-parent watchdog pipe.
     #[cfg(unix)]
     #[arg(long = "parent-watch-fd", hide = true)]
@@ -248,6 +256,7 @@ fn parse_agent_transport_profile(s: &str) -> Result<AgentTransportProfile, Strin
 
 /// Run the sandbox process. This function **never returns**.
 pub fn run(args: MachineArgs) -> ! {
+    microsandbox::register_runtime_secret_cleaner();
     // Keep these sidecar handles on this never-returning stack until process teardown. They
     // are non-inheritable, so unrelated descendants cannot extend the sandbox's ownership.
     #[cfg(windows)]
@@ -1495,6 +1504,8 @@ mod tests {
             sandbox_name: "test".to_string(),
             sandbox_id: 1,
             log_level: None,
+            network_policy_events: false,
+            network_policy_event_filters: None,
             #[cfg(unix)]
             parent_watch_fd: None,
             #[cfg(unix)]

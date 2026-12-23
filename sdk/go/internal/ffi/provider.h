@@ -11,6 +11,7 @@ void discard_msb_provider(msb_library *library);
 msb_library *default_msb_library(void);
 bool provider_has_port_modification(msb_library *library);
 bool provider_has_secret_policy_modification(msb_library *library);
+bool provider_has_sandbox_secret_passthrough(msb_library *library);
 const char * provider_load_microsandbox(msb_library *library, const char *path);
 int provider_is_microsandbox_loaded(msb_library *library);
 void provider_call_msb_free_string(msb_library *library, char *ptr);
@@ -71,6 +72,11 @@ int provider_has_contexts(msb_library *library);
 char * provider_call_msb_context_create(msb_library *library, uint64_t cancel, const char *options, uint8_t *buf, size_t len);
 char * provider_call_msb_context_operation(msb_library *library, uint64_t cancel, uint64_t handle, const char *request, uint8_t *buf, size_t len);
 void provider_call_msb_context_release(msb_library *library, uint64_t handle);
+bool provider_has_host_secret_store(msb_library *library);
+char * provider_call_msb_secret_store_status(msb_library *library, uint64_t cancel_id, uint64_t context_handle, uint8_t *buf, size_t buf_len);
+char * provider_call_msb_secret_store_verify(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len);
+char * provider_call_msb_secret_store_set(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, const uint8_t *value, size_t value_len, uint8_t *buf, size_t buf_len);
+char * provider_call_msb_secret_store_remove(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len);
 int provider_has_sandbox_resource_wait(msb_library *library);
 char * provider_call_msb_sandbox_resource_wait_for_status(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *status, uint8_t *buf, size_t len);
 int provider_has_sandbox_resources(msb_library *library);
@@ -110,6 +116,8 @@ char * provider_call_msb_exec_resize(msb_library *library, uint64_t cancel_id, u
 char * provider_call_msb_fs_read(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_write(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, const char *data_b64, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_list(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
+bool provider_has_msb_fs_list_owned(msb_library *library);
+char * provider_call_msb_fs_list_owned(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len);
 char * provider_call_msb_fs_stat(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_copy_from_host(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *host_path, const char *guest_path, uint8_t *buf, size_t buf_len);
 char * provider_call_msb_fs_copy_to_host(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *guest_path, const char *host_path, uint8_t *buf, size_t buf_len);
@@ -203,4 +211,10 @@ char * provider_call_msb_sandbox_compact(msb_library *library, uint64_t cancel_i
 #endif
 
 bool provider_has_execution_result(msb_library *library);
+bool provider_has_exec_stdin_bytes(msb_library *library);
+bool provider_has_metrics_sample_options(msb_library *library);
+bool provider_has_attach_rlimits(msb_library *library);
+bool provider_has_exec_rlimits(msb_library *library);
+bool provider_has_sandbox_rlimits(msb_library *library);
+bool provider_has_event_recording_filters(msb_library *library);
 char *provider_call_execution_result(msb_library *library, uint64_t cancel, uint64_t handle, const char *op, const char *command, const char *options, uint8_t **output, size_t *len);

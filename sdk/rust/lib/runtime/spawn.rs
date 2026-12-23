@@ -12,11 +12,11 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::File,
     io::{Seek, SeekFrom, Write as IoWrite},
@@ -51,13 +51,7 @@ use windows_sys::Win32::System::Threading::{
 use microsandbox_image::{Digest, GlobalCache};
 use microsandbox_metrics::{MetricsRegistry, ReserveSlot, SlotReservation};
 #[cfg(feature = "net")]
-use microsandbox_network::{
-    ResolvedNetworkConfig,
-    config::{
-        EnvNetworkSecretResolver, MultiTenantConfig, NetworkSecretResolveError,
-        NetworkSecretResolver,
-    },
-};
+use microsandbox_network::{ResolvedNetworkConfig, config::MultiTenantConfig};
 use microsandbox_protocol::{
     bootstrap::{
         BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapDirMount, BootstrapDiskMount,
@@ -74,6 +68,8 @@ use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
 use microsandbox_types::{CommandResolutionError, SandboxLogLevel, resolve_default_command};
+#[cfg(unix)]
+use microsandbox_utils::event_retention::{EventRetention, MAX_AGE_ENV, MAX_BYTES_ENV};
 use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
 
 use super::lifecycle::acquire_sandbox_lifecycle_guard;
@@ -95,6 +91,8 @@ use crate::runtime::handle::WindowsJob;
 use crate::runtime::handle::{ProcessHandle, StartupProcess};
 use crate::runtime::launch_contract;
 use crate::sandbox::SecurityProfile;
+#[cfg(feature = "net")]
+use crate::secret_store::LocalSecretResolver;
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     config::{BlockWritebackConfig, RuntimeConfig},
@@ -110,9 +108,6 @@ use crate::{
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
-
-#[cfg(unix)]
-static SIGCHLD_ALT_STACK_INIT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 // Handle inheritance flags belong to the process, so overlapping SDK launches must share
 // this short critical section. It ends immediately after CreateProcess, before readiness.
@@ -184,8 +179,23 @@ struct DiskLockRequest {
     volume_name: Option<String>,
 }
 
-#[cfg(feature = "net")]
-struct SupervisorEnvNetworkSecretResolver;
+/// Disk locks taken before a start, keyed by canonical disk path.
+///
+/// `flock` belongs to the open file, so the start must hand these same files to the
+/// runtime: locking the disks again would conflict with the reservation itself.
+#[derive(Debug, Default)]
+pub(crate) struct DiskReservations {
+    locks: HashMap<PathBuf, ReservedDisk>,
+}
+
+/// One reserved disk lock and the request it was taken for.
+#[derive(Debug)]
+struct ReservedDisk {
+    /// The path the lock file was opened through.
+    path: PathBuf,
+    readonly: bool,
+    lock: File,
+}
 
 /// How the sandbox process should behave relative to the creating process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,6 +212,28 @@ pub enum SpawnMode {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
+    /// Verify the recording capability before an existing sandbox's state changes.
+    pub(crate) async fn validate_event_recording_before_start(
+        &self,
+        enabled: bool,
+    ) -> MicrosandboxResult<()> {
+        if !enabled {
+            return Ok(());
+        }
+        #[cfg(feature = "embed-binaries")]
+        let runtime = crate::setup::ensure_runtime(
+            self.config(),
+            crate::setup::InstallOptions {
+                source: crate::setup::InstallSource::EmbeddedArchive,
+                ..Default::default()
+            },
+        )
+        .await?;
+        #[cfg(not(feature = "embed-binaries"))]
+        let runtime = crate::setup::resolve_runtime(self.config())?;
+        launch_contract::validate_network_policy_events(&runtime.msb_path, enabled).await
+    }
+
     /// Complete filesystem preparation while its storage owner is still held.
     pub(crate) async fn prepare_sandbox_launch(
         &self,
@@ -304,6 +336,15 @@ impl LocalContext {
         mode: SpawnMode,
         lifecycle_guard: Option<SandboxLifecycleGuard>,
     ) -> MicrosandboxResult<(ProcessHandle, PathBuf)> {
+        let effective = self.launch_network_event_recording(config);
+        let mut overridden;
+        let config = if effective == &config.network_event_recording {
+            config
+        } else {
+            overridden = config.clone();
+            overridden.network_event_recording = effective.clone();
+            &overridden
+        };
         let lifecycle_guard = match lifecycle_guard {
             Some(guard) => Some(guard),
             None => Some(
@@ -318,17 +359,26 @@ impl LocalContext {
         let storage = CreationStorage::acquire(self, &config.spec.name)?;
         self.prepare_sandbox_launch(config, &storage, StoragePreparation::Existing)
             .await?;
-        self.launch_sandbox(config, sandbox_id, mode, lifecycle_guard)
-            .await
+        self.launch_sandbox(
+            config,
+            sandbox_id,
+            mode,
+            lifecycle_guard,
+            DiskReservations::default(),
+        )
+        .await
     }
 
-    /// Launch after the caller has completed storage preparation.
+    /// Launch after the caller has completed storage preparation. The disks in
+    /// `disk_reservations` are attached with their reserved locks; reservations the
+    /// configuration does not use are released.
     pub(crate) async fn launch_sandbox(
         &self,
         config: &SandboxConfig,
         sandbox_id: i32,
         mode: SpawnMode,
         lifecycle_guard: Option<SandboxLifecycleGuard>,
+        disk_reservations: DiskReservations,
     ) -> MicrosandboxResult<(ProcessHandle, PathBuf)> {
         // Durable configuration stores only host-side source references. Resolve
         // them into the private runtime configuration before the sandbox process
@@ -347,7 +397,6 @@ impl LocalContext {
         .await?;
         #[cfg(not(feature = "embed-binaries"))]
         let resolved_runtime = crate::setup::resolve_runtime(global)?;
-        ensure_sigchld_handler_uses_alt_stack_before_spawn().await?;
         launch_contract::require_protected_guest_state(&resolved_runtime.msb_path).await?;
         let launch_contract = launch_contract::resolve(&resolved_runtime.msb_path).await?;
         let retention_supported = launch_contract.machine
@@ -391,15 +440,19 @@ impl LocalContext {
         // the selected executable may have changed since creation. Validate its
         // effective configuration here for both initial launch and later starts.
         launch_contract.validate_launch_intent(config)?;
+        // Durable configuration stores only host-side source references. Resolve
+        // them into the private runtime configuration before the sandbox process
+        // is spawned.
         #[cfg(feature = "net")]
         let resolved_network = {
             let mut network = config.local_network_config()?;
             network.http =
                 launch_contract::select_http_deny_response(&resolved_runtime.msb_path, config)
                     .await?;
-            network
-                .resolve(&SupervisorEnvNetworkSecretResolver)
-                .map_err(|error| MicrosandboxError::InvalidConfig(error.to_string()))?
+            let store = self.secret_store()?;
+            LocalSecretResolver::new(store)
+                .resolve_network(network)
+                .await?
         };
         #[cfg(feature = "net")]
         if jailed && resolved_network.config().enabled && resolved_network.config().tls.enabled {
@@ -408,6 +461,11 @@ impl LocalContext {
                     .into(),
             ));
         }
+        launch_contract::validate_network_policy_events(
+            &resolved_runtime.msb_path,
+            config.records_network_policy_events(),
+        )
+        .await?;
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_fs_state_limit(&resolved_runtime.msb_path, global).await?;
@@ -573,6 +631,7 @@ impl LocalContext {
             config,
             &named_volumes,
             &owned_root,
+            disk_reservations,
             &self.config().host_file_policy(),
         )?;
         let metrics_reservation = if config.effective_metrics_interval().is_some() {
@@ -843,6 +902,12 @@ impl LocalContext {
             Vec::new()
         };
         cmd.args(visible);
+        #[cfg(unix)]
+        if config.records_network_policy_events() {
+            let retention = self.config_sources().event_retention();
+            cmd.env(MAX_AGE_ENV, EventRetention::format_age(retention.max_age));
+            cmd.env(MAX_BYTES_ENV, retention.max_bytes.to_string());
+        }
         if config.storage_reader.is_some() {
             // An old executable rejects this argument during CLI parsing, before opening a disk,
             // even if an installation changes after the SDK's earlier capability probe.
@@ -1052,6 +1117,21 @@ impl LocalContext {
                         dup_inherited_fd(mapping.src, mapping.dst)?;
                     }
 
+                    // Unblock SIGPIPE before exec so spawned runtimes and child
+                    // processes do not inherit a blocked mask from FFI worker
+                    // threads (e.g. the Go SDK's Tokio runtime).
+                    let mut sigpipe: libc::sigset_t = std::mem::zeroed();
+                    if libc::sigemptyset(&mut sigpipe) != 0
+                        || libc::sigaddset(&mut sigpipe, libc::SIGPIPE) != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let rc =
+                        libc::pthread_sigmask(libc::SIG_UNBLOCK, &sigpipe, std::ptr::null_mut());
+                    if rc != 0 {
+                        return Err(std::io::Error::from_raw_os_error(rc));
+                    }
+
                     Ok(())
                 });
             }
@@ -1081,8 +1161,6 @@ impl LocalContext {
             }
             cmd.stderr(Stdio::from(runtime_log));
         }
-
-        ensure_sigchld_handler_uses_alt_stack_before_spawn().await?;
 
         // Spawn and Windows lock release form one handoff, before waiting for startup JSON.
         #[cfg(target_os = "linux")]
@@ -1403,6 +1481,20 @@ impl LocalContext {
     }
 }
 
+impl DiskReservations {
+    /// Take the lock reserved for the disk at `canonical`, when it was opened through
+    /// `path` in the same mode. Any other reservation of that disk is released, so the
+    /// disk can be locked again as requested.
+    fn take(&mut self, canonical: &Path, path: &Path, readonly: bool) -> Option<File> {
+        let reserved = self.locks.remove(canonical)?;
+        if reserved.path != path || reserved.readonly != readonly {
+            return None;
+        }
+
+        Some(reserved.lock)
+    }
+}
+
 #[cfg(windows)]
 impl StdioInheritGuard {
     fn new() -> std::io::Result<Self> {
@@ -1453,21 +1545,6 @@ impl StdioInheritGuard {
         }
 
         Ok(guard)
-    }
-}
-
-#[cfg(feature = "net")]
-impl NetworkSecretResolver for SupervisorEnvNetworkSecretResolver {
-    fn resolve(
-        &self,
-        source: &microsandbox_types::SecretSource,
-    ) -> Result<zeroize::Zeroizing<String>, NetworkSecretResolveError> {
-        if let microsandbox_types::SecretSource::Env { var } = source
-            && let Some(value) = crate::supervisor::lookup_transient_env_secret(var)
-        {
-            return Ok(value);
-        }
-        EnvNetworkSecretResolver.resolve(source)
     }
 }
 
@@ -1540,7 +1617,7 @@ fn spawn_runtime_command(
     cmd: &mut Command,
     _mode: SpawnMode,
     #[cfg(not(unix))] lifecycle_guard: Option<SandboxLifecycleGuard>,
-) -> std::io::Result<tokio::process::Child> {
+) -> std::io::Result<super::child_process::Child> {
     // The caller retains its transition guard through readiness; only the runtime ownership
     // moves to the child. Keeping this handle during startup creates a parent/child deadlock.
     #[cfg(not(unix))]
@@ -1581,7 +1658,7 @@ fn spawn_runtime_command(
         };
     }
 
-    cmd.spawn()
+    super::child_process::spawn(cmd)
 }
 
 fn block_writeback_policy(
@@ -2277,46 +2354,137 @@ fn release_metrics_reservation(config: &SandboxConfig, reservation: Option<&Metr
     }
 }
 
-#[cfg(unix)]
-async fn ensure_sigchld_handler_uses_alt_stack_before_spawn() -> MicrosandboxResult<()> {
-    SIGCHLD_ALT_STACK_INIT
-        .get_or_try_init(|| async {
-            install_tokio_sigchld_handler()?;
-            patch_sigchld_handler_uses_alt_stack();
-            Ok::<(), MicrosandboxError>(())
-        })
-        .await?;
-    Ok(())
-}
+/// Check disk attachment identities and open modes without taking locks.
+pub(crate) async fn validate_disk_attachments(
+    local: &LocalContext,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<()> {
+    let named_volumes = local.resolve_named_volumes(config).await?;
+    let sandbox_dir = local.sandboxes_dir().join(&config.spec.name);
+    let requests = disk_lock_requests(config, &named_volumes, &sandbox_dir, false)?;
+    let requests = canonical_disk_lock_requests(requests)?;
 
-#[cfg(not(unix))]
-async fn ensure_sigchld_handler_uses_alt_stack_before_spawn() -> MicrosandboxResult<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn install_tokio_sigchld_handler() -> MicrosandboxResult<()> {
-    let signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
-    let _ = Box::leak(Box::new(signal));
-    Ok(())
-}
-
-#[cfg(unix)]
-fn patch_sigchld_handler_uses_alt_stack() {
-    unsafe {
-        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
-        if libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) != 0 {
-            return;
-        }
-
-        let mut action = action.assume_init();
-        if action.sa_flags & libc::SA_ONSTACK != 0 {
-            return;
-        }
-
-        action.sa_flags |= libc::SA_ONSTACK;
-        let _ = libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
+    let policy = local.config().host_file_policy();
+    for (canonical, request) in requests {
+        let path = disk_lock_open_path(&request, &canonical, &policy);
+        #[cfg(unix)]
+        open_disk_image_unix(path, request.readonly, &policy)?;
+        #[cfg(windows)]
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(!request.readonly)
+            .open(path)
+            .map_err(|error| {
+                MicrosandboxError::InvalidConfig(format!(
+                    "open disk image {}: {error}",
+                    path.display()
+                ))
+            })?;
     }
+
+    Ok(())
+}
+
+/// Probe disks one at a time and release each lock immediately. The result is a point-in-time
+/// check. Only apply reserves locks across the transition.
+pub(crate) async fn probe_added_disks(
+    local: &LocalContext,
+    running: &SandboxConfig,
+    prospective: &SandboxConfig,
+) -> MicrosandboxResult<()> {
+    let policy = local.config().host_file_policy();
+    for (canonical, request) in added_disk_requests(local, running, prospective).await? {
+        let path = disk_lock_open_path(&request, &canonical, &policy);
+        #[cfg(unix)]
+        drop(lock_disk_image(
+            path,
+            request.readonly,
+            request.volume_name.as_deref(),
+            &policy,
+        )?);
+        #[cfg(windows)]
+        drop(open_disk_lock_windows(
+            path,
+            request.volume_name.as_deref(),
+            false,
+            0,
+        )?);
+    }
+    Ok(())
+}
+
+/// Reserve the disks the running sandbox does not hold yet and hand their locks to startup.
+pub(crate) async fn reserve_added_disks(
+    local: &LocalContext,
+    running: &SandboxConfig,
+    prospective: &SandboxConfig,
+) -> MicrosandboxResult<DiskReservations> {
+    let policy = local.config().host_file_policy();
+    let mut reservations = DiskReservations::default();
+    for (canonical, request) in added_disk_requests(local, running, prospective).await? {
+        let path = disk_lock_open_path(&request, &canonical, &policy);
+        let lock = lock_disk_image(
+            path,
+            request.readonly,
+            request.volume_name.as_deref(),
+            &policy,
+        )?;
+        let reserved = ReservedDisk {
+            path: path.to_path_buf(),
+            readonly: request.readonly,
+            lock,
+        };
+        reservations.locks.insert(canonical, reserved);
+    }
+
+    Ok(reservations)
+}
+
+/// Validate the prospective disk identities, then exclude locks already owned by this guest.
+async fn added_disk_requests(
+    local: &LocalContext,
+    running: &SandboxConfig,
+    prospective: &SandboxConfig,
+) -> MicrosandboxResult<Vec<(PathBuf, DiskLockRequest)>> {
+    let sandbox_dir = local.sandboxes_dir().join(&prospective.spec.name);
+    let named_volumes = local.resolve_named_volumes(prospective).await?;
+    let requests = disk_lock_requests(prospective, &named_volumes, &sandbox_dir, false)?;
+    let requests = canonical_disk_lock_requests(requests)?;
+
+    // Match old attachments by path only. The prospective config is the one that must
+    // resolve and validate every mount, and can repair a missing or invalid old volume.
+    let running_named_disks = local.existing_named_disk_paths(running).await?;
+    let held_paths: HashSet<_> = disk_lock_requests(running, &HashMap::new(), &sandbox_dir, false)?
+        .into_iter()
+        .map(|request| request.path)
+        .chain(running_named_disks)
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+
+    let mut added = Vec::new();
+    #[cfg(unix)]
+    let policy = local.config().host_file_policy();
+    for (canonical, request) in requests {
+        if held_paths.contains(&canonical) {
+            // The running guest owns the lock, but the prospective path may spell it differently.
+            #[cfg(unix)]
+            validate_strict_disk_path(&request, &policy)?;
+        } else {
+            added.push((canonical, request));
+        }
+    }
+    Ok(added)
+}
+
+#[cfg(unix)]
+fn validate_strict_disk_path(
+    request: &DiskLockRequest,
+    policy: &HostFilePolicy,
+) -> MicrosandboxResult<()> {
+    if *policy != HostFilePolicy::Standard {
+        open_disk_image_unix(&request.path, request.readonly, policy)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2327,16 +2495,95 @@ fn lock_disk_mounts(
     strict: bool,
 ) -> MicrosandboxResult<Vec<File>> {
     let policy = HostFilePolicy::from_strict(strict);
-    lock_disk_mounts_with_policy(config, named_volumes, sandbox_dir, &policy)
+    lock_disk_mounts_with_policy(
+        config,
+        named_volumes,
+        sandbox_dir,
+        DiskReservations::default(),
+        &policy,
+    )
 }
 
 fn lock_disk_mounts_with_policy(
     config: &SandboxConfig,
     named_volumes: &HashMap<String, ResolvedNamedVolume>,
     sandbox_dir: &Path,
+    mut reservations: DiskReservations,
     policy: &HostFilePolicy,
 ) -> MicrosandboxResult<Vec<File>> {
+    let requests = disk_lock_requests(config, named_volumes, sandbox_dir, true)?;
+    let requests = canonical_disk_lock_requests(requests)?;
+
     let mut locks = Vec::new();
+    for (canonical, request) in requests {
+        let path = disk_lock_open_path(&request, &canonical, policy);
+        let lock = match reservations.take(&canonical, path, request.readonly) {
+            Some(lock) => {
+                #[cfg(unix)]
+                if *policy != HostFilePolicy::Standard {
+                    validate_reserved_disk(path, request.readonly, &lock, policy)?;
+                }
+                lock
+            }
+            None => lock_disk_image(
+                path,
+                request.readonly,
+                request.volume_name.as_deref(),
+                policy,
+            )?,
+        };
+        locks.push(lock);
+    }
+
+    Ok(locks)
+}
+
+/// Check that the strict path still resolves to the inode the reservation protects.
+#[cfg(unix)]
+fn validate_reserved_disk(
+    path: &Path,
+    readonly: bool,
+    lock: &File,
+    policy: &HostFilePolicy,
+) -> MicrosandboxResult<()> {
+    let inspect_error = |err: std::io::Error| {
+        MicrosandboxError::InvalidConfig(format!("inspect disk image {}: {err}", path.display()))
+    };
+    let current = open_disk_image_unix(path, readonly, policy)?
+        .metadata()
+        .map_err(inspect_error)?;
+    let reserved = lock.metadata().map_err(inspect_error)?;
+    if (current.dev(), current.ino()) != (reserved.dev(), reserved.ino()) {
+        return Err(MicrosandboxError::InvalidConfig(format!(
+            "disk image {} changed during restart",
+            path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Strict access must validate the original spelling, including any symlinks.
+fn disk_lock_open_path<'a>(
+    request: &'a DiskLockRequest,
+    canonical: &'a Path,
+    policy: &HostFilePolicy,
+) -> &'a Path {
+    if *policy == HostFilePolicy::Standard {
+        canonical
+    } else {
+        &request.path
+    }
+}
+
+/// Disks the configuration attaches, as given in the configuration. Only launch prepares
+/// owned-disk lock files. Modify cannot add, replace, or remove owned disks.
+fn disk_lock_requests(
+    config: &SandboxConfig,
+    named_volumes: &HashMap<String, ResolvedNamedVolume>,
+    sandbox_dir: &Path,
+    prepare_owned_locks: bool,
+) -> MicrosandboxResult<Vec<DiskLockRequest>> {
     let mut requests = Vec::new();
 
     if let RootfsSource::DiskImage { path, .. } = &config.spec.image {
@@ -2367,7 +2614,7 @@ fn lock_disk_mounts_with_policy(
                 guest,
                 storage: microsandbox_types::OwnedVolumeStorage::Disk { .. },
                 ..
-            } => {
+            } if prepare_owned_locks => {
                 requests.push(DiskLockRequest {
                     // Checkpoints rotate the head, and compaction can collect disk.raw.
                     // Retain one stable, small lock for this sandbox-owned device instead.
@@ -2404,7 +2651,15 @@ fn lock_disk_mounts_with_policy(
         }
     }
 
+    Ok(requests)
+}
+
+/// Resolve each request to its canonical disk path, refusing a disk attached twice.
+fn canonical_disk_lock_requests(
+    requests: Vec<DiskLockRequest>,
+) -> MicrosandboxResult<Vec<(PathBuf, DiskLockRequest)>> {
     let mut seen = HashMap::new();
+    let mut canonical_requests = Vec::new();
     for request in requests {
         let canonical = std::fs::canonicalize(&request.path).map_err(|err| {
             MicrosandboxError::InvalidConfig(format!(
@@ -2419,16 +2674,11 @@ fn lock_disk_mounts_with_policy(
                 request.label
             )));
         }
-        let strict = *policy != HostFilePolicy::Standard;
-        locks.push(lock_disk_image(
-            if strict { &request.path } else { &canonical },
-            request.readonly,
-            request.volume_name.as_deref(),
-            policy,
-        )?);
+
+        canonical_requests.push((canonical, request));
     }
 
-    Ok(locks)
+    Ok(canonical_requests)
 }
 
 fn lock_disk_image(
@@ -2472,15 +2722,7 @@ fn lock_disk_image_unix_with_policy(
     volume_name: Option<&str>,
     policy: &HostFilePolicy,
 ) -> MicrosandboxResult<File> {
-    let access = if readonly {
-        HostFileAccess::ReadOnly
-    } else {
-        HostFileAccess::ReadWrite
-    };
-
-    let file = host_file::open(path, HostFileKind::Disk, access, policy).map_err(|err| {
-        MicrosandboxError::InvalidConfig(format!("open disk image lock {}: {err}", path.display()))
-    })?;
+    let file = open_disk_image_unix(path, readonly, policy)?;
 
     let operation = if readonly {
         libc::LOCK_SH | libc::LOCK_NB
@@ -2511,14 +2753,53 @@ fn lock_disk_image_unix_with_policy(
     Ok(file)
 }
 
+#[cfg(unix)]
+fn open_disk_image_unix(
+    path: &Path,
+    readonly: bool,
+    policy: &HostFilePolicy,
+) -> MicrosandboxResult<File> {
+    let access = if readonly {
+        HostFileAccess::ReadOnly
+    } else {
+        HostFileAccess::ReadWrite
+    };
+
+    host_file::open(path, HostFileKind::Disk, access, policy).map_err(|err| {
+        MicrosandboxError::InvalidConfig(format!("open disk image lock {}: {err}", path.display()))
+    })
+}
+
 #[cfg(windows)]
 fn lock_disk_image_windows(
     path: &Path,
     _readonly: bool,
     volume_name: Option<&str>,
 ) -> MicrosandboxResult<File> {
+    open_disk_lock_windows(path, volume_name, true, 0)?.ok_or_else(|| {
+        MicrosandboxError::InvalidConfig(format!("missing disk lock for {}", path.display()))
+    })
+}
+
+/// Take the disk's sidecar lock while allowing the remover to unlink it.
+#[cfg(windows)]
+pub(crate) fn lock_disk_image_for_removal(path: &Path, name: &str) -> MicrosandboxResult<File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+
+    open_disk_lock_windows(path, Some(name), true, FILE_SHARE_DELETE)?.ok_or_else(|| {
+        MicrosandboxError::InvalidConfig(format!("missing disk lock for {}", path.display()))
+    })
+}
+
+#[cfg(windows)]
+fn open_disk_lock_windows(
+    path: &Path,
+    volume_name: Option<&str>,
+    create: bool,
+    share_mode: u32,
+) -> MicrosandboxResult<Option<File>> {
     let lock_path = windows_disk_lock_path(path)?;
-    if let Some(parent) = lock_path.parent() {
+    if create && let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
@@ -2527,28 +2808,35 @@ fn lock_disk_image_windows(
     // a sidecar lock file while leaving the image handle-free until launch.
     let mut options = std::fs::OpenOptions::new();
     options
-        .create(true)
+        .create(create)
         .read(true)
         .truncate(false)
         .write(true)
-        .share_mode(0);
+        .share_mode(share_mode);
 
-    options.open(&lock_path).map_err(|err| {
-        let message = if is_windows_lock_conflict(&err) {
-            match volume_name {
-                Some(name) => {
-                    format!("volume {name:?} is already attached with an incompatible disk mode")
+    match options.open(&lock_path) {
+        Ok(file) => Ok(Some(file)),
+        // Nothing has locked this disk yet, and a probe must not leave a lock file behind.
+        Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => {
+            let message = if is_windows_lock_conflict(&err) {
+                match volume_name {
+                    Some(name) => {
+                        format!(
+                            "volume {name:?} is already attached with an incompatible disk mode"
+                        )
+                    }
+                    None => format!(
+                        "disk image {:?} is already attached with an incompatible disk mode",
+                        path.display().to_string()
+                    ),
                 }
-                None => format!(
-                    "disk image {:?} is already attached with an incompatible disk mode",
-                    path.display().to_string()
-                ),
-            }
-        } else {
-            format!("lock disk image {}: {err}", path.display())
-        };
-        MicrosandboxError::InvalidConfig(message)
-    })
+            } else {
+                format!("lock disk image {}: {err}", path.display())
+            };
+            Err(MicrosandboxError::InvalidConfig(message))
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2900,6 +3188,12 @@ fn machine_cli_args(
     // An explicit argv requirement instead fails in its command parser, before any VM exists.
     if config.checkpoint_restore.is_some() {
         visible.push(OsString::from("--restore"));
+    }
+
+    if config.records_network_policy_events() {
+        visible.push(OsString::from("--network-policy-events"));
+        visible.push(OsString::from("--network-policy-event-filters"));
+        visible.push(serde_json::to_string(&config.network_event_recording)?.into());
     }
 
     if let Some(log_level) = config.spec.runtime.log_level {
@@ -3465,6 +3759,8 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     #[cfg(target_os = "linux")]
     use std::num::NonZero;
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
     use std::path::{Path, PathBuf};
     #[cfg(windows)]
     use std::{env, io, process::Stdio, ptr, time::Duration};
@@ -3496,6 +3792,8 @@ mod tests {
         AUTO_BLOCK_WRITEBACK_LIMIT_BYTES, MIN_BLOCK_WRITEBACK_LIMIT_BYTES,
         auto_block_writeback_pool_bytes, resolve_linux_block_writeback_policy,
     };
+    #[cfg(unix)]
+    use super::{DiskReservations, HostFilePolicy, ReservedDisk};
     #[cfg(windows)]
     use super::{SpawnMode, spawn_runtime_command};
     use super::{block_writeback_policy, is_owned_restored_disk, machine_cli_args};
@@ -3934,8 +4232,7 @@ mod tests {
             command
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true);
+                .stderr(std::process::Stdio::null());
             unsafe {
                 command.pre_exec(move || {
                     let source = match destination {
@@ -3958,7 +4255,8 @@ mod tests {
                     super::dup_inherited_fd(mapping.src, mapping.dst)
                 });
             }
-            let mut child = command.spawn().unwrap();
+            let mut child =
+                crate::runtime::child_process::spawn_kill_on_drop(&mut command).unwrap();
             assert!(child.try_wait().unwrap().is_none());
             assert_ne!(
                 unsafe { libc::fcntl(selected_fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
@@ -4002,7 +4300,7 @@ mod tests {
                 super::inherit_disk_lock_fds(&mut [fd], &mut next_spare_fd)
             });
         }
-        let child = command.spawn().unwrap();
+        let child = crate::runtime::child_process::spawn_kill_on_drop(&mut command).unwrap();
         assert_ne!(
             unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
             0
@@ -4019,7 +4317,9 @@ mod tests {
         let lock = super::lock_disk_image_unix(disk.path(), false, None, false).unwrap();
         // No handoff callback: a concurrently spawned ordinary process must not keep this
         // disk busy after the creator releases it, even while the unrelated child stays alive.
-        let mut child = unix_disk_lock_test_command().spawn().unwrap();
+        let mut child =
+            crate::runtime::child_process::spawn_kill_on_drop(&mut unix_disk_lock_test_command())
+                .unwrap();
         let mut reader = tokio::io::BufReader::new(child.stdout.take().unwrap());
         let mut ready = String::new();
         tokio::time::timeout(
@@ -4110,7 +4410,7 @@ mod tests {
                 Ok(())
             });
         }
-        let child = command.spawn().unwrap();
+        let child = crate::runtime::child_process::spawn_kill_on_drop(&mut command).unwrap();
         let paths = disks.each_ref().map(|disk| disk.path());
         assert_unix_disk_lock_child_handoff(child, locks, &paths).await;
     }
@@ -4121,14 +4421,13 @@ mod tests {
         command
             .args(["-c", "printf 'ready\\n'; read -r reply"])
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stdout(std::process::Stdio::piped());
         command
     }
 
     #[cfg(unix)]
     async fn assert_unix_disk_lock_child_handoff(
-        mut child: tokio::process::Child,
+        mut child: crate::runtime::child_process::Child,
         locks: Vec<std::fs::File>,
         disks: &[&Path],
     ) {
@@ -4238,27 +4537,6 @@ mod tests {
         parent_gate.write_all(&[1]).unwrap();
         assert!(spawning.join().unwrap().unwrap().wait().unwrap().success());
         let _acquired = waiting.await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_sigchld_handler_uses_alt_stack_after_prepare() {
-        super::ensure_sigchld_handler_uses_alt_stack_before_spawn()
-            .await
-            .unwrap();
-
-        unsafe {
-            let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
-            let rc = libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr());
-            assert_eq!(rc, 0, "failed to read SIGCHLD action");
-
-            let action = action.assume_init();
-            assert_ne!(
-                action.sa_flags & libc::SA_ONSTACK,
-                0,
-                "SIGCHLD handler should run on the alternate signal stack"
-            );
-        }
     }
 
     //----------------------------------------------------------------------------------------------
@@ -6182,6 +6460,107 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn reserved_disk_locks_are_the_files_handed_to_the_runtime() {
+        let dir = tempdir().unwrap();
+        let disk = dir.path().join("data.raw");
+        std::fs::write(&disk, b"disk").unwrap();
+        let canonical = disk.canonicalize().unwrap();
+        let config = disk_image_mount_config(disk, false);
+
+        let lock = super::lock_disk_image_unix(&canonical, false, None, false).unwrap();
+        let reserved_fd = lock.as_raw_fd();
+        let mut reservations = DiskReservations::default();
+        let reserved = ReservedDisk {
+            path: canonical.clone(),
+            readonly: false,
+            lock,
+        };
+        reservations.locks.insert(canonical.clone(), reserved);
+
+        let locks = super::lock_disk_mounts_with_policy(
+            &config,
+            &HashMap::new(),
+            Path::new("unused"),
+            reservations,
+            &HostFilePolicy::Standard,
+        )
+        .unwrap();
+
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].as_raw_fd(), reserved_fd);
+        let error = super::lock_disk_image_unix(&canonical, true, None, false).unwrap_err();
+        assert!(error.to_string().contains("incompatible disk mode"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reserved_disk_lock_in_another_mode_is_released_and_locked_again() {
+        let dir = tempdir().unwrap();
+        let disk = dir.path().join("data.raw");
+        std::fs::write(&disk, b"disk").unwrap();
+        let canonical = disk.canonicalize().unwrap();
+        let config = disk_image_mount_config(disk, false);
+
+        // Parallel tests can fork while the shared reservation is open; retry until
+        // their transient copies close.
+        let locks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let lock = super::lock_disk_image_unix(&canonical, true, None, false).unwrap();
+                let mut reservations = DiskReservations::default();
+                let reserved = ReservedDisk {
+                    path: canonical.clone(),
+                    readonly: true,
+                    lock,
+                };
+                reservations.locks.insert(canonical.clone(), reserved);
+
+                let result = super::lock_disk_mounts_with_policy(
+                    &config,
+                    &HashMap::new(),
+                    Path::new("unused"),
+                    reservations,
+                    &HostFilePolicy::Standard,
+                );
+
+                match result {
+                    Ok(locks) => return locks,
+                    Err(error) => {
+                        assert!(error.to_string().contains("incompatible disk mode"));
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the read-only reservation was not released");
+
+        assert_eq!(locks.len(), 1);
+        let error = super::lock_disk_image_unix(&canonical, true, None, false).unwrap_err();
+        assert!(error.to_string().contains("incompatible disk mode"));
+    }
+
+    #[cfg(unix)]
+    fn disk_image_mount_config(host: PathBuf, readonly: bool) -> SandboxConfig {
+        SandboxConfig {
+            spec: microsandbox_types::SandboxSpec {
+                mounts: vec![VolumeMount::DiskImage {
+                    host,
+                    guest: "/data".into(),
+                    format: DiskImageFormat::Raw,
+                    fstype: None,
+                    options: MountOptions {
+                        readonly,
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn oci_upper_lock_handoff_releases_while_creator_handle_is_retained() {
         use std::os::fd::AsRawFd;
@@ -6203,7 +6582,7 @@ mod tests {
                 super::inherit_disk_lock_fds(&mut [fd], &mut next_spare_fd)
             });
         }
-        let child = command.spawn().unwrap();
+        let child = crate::runtime::child_process::spawn_kill_on_drop(&mut command).unwrap();
         assert_ne!(
             unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
             0
@@ -6271,6 +6650,25 @@ mod tests {
 
         let err = super::lock_disk_image_windows(&disk, false, Some("data")).unwrap_err();
         assert!(err.to_string().contains("already attached"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disk_removal_excludes_attachments_and_can_delete_the_sidecar() {
+        let parent = tempfile::tempdir().unwrap();
+        let volume = parent.path().join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        let disk = volume.join("disk.raw");
+        std::fs::write(&disk, b"disk").unwrap();
+
+        let runtime = super::lock_disk_image_windows(&disk, false, Some("data")).unwrap();
+        assert!(super::lock_disk_image_for_removal(&disk, "data").is_err());
+        drop(runtime);
+
+        let _removal = super::lock_disk_image_for_removal(&disk, "data").unwrap();
+        assert!(super::lock_disk_image_windows(&disk, false, Some("data")).is_err());
+        std::fs::remove_dir_all(&volume).unwrap();
+        assert!(!volume.exists());
     }
 
     #[tokio::test]

@@ -7,11 +7,13 @@
 
 use std::fs;
 use std::process::Command;
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use microsandbox::{MicrosandboxError, Sandbox};
 use test_utils::msb_test;
+use tokio::runtime::Handle;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -61,7 +63,7 @@ fn host_supports_whp_execution_state_capture() -> bool {
 // Tests
 //--------------------------------------------------------------------------------------------------
 
-#[msb_test]
+#[msb_test(flavor = "multi_thread", worker_threads = 2)]
 async fn windows_whp_lifecycle_and_bind_confinement() -> Result<()> {
     let fixtures = tempfile::tempdir()?;
     // Spaces and a drive prefix exercise Windows host-path handling as well as
@@ -82,14 +84,23 @@ async fn windows_whp_lifecycle_and_bind_confinement() -> Result<()> {
 
     let name = format!("windows-whp-{}", std::process::id());
     let child_name = format!("{name}-fork");
-    let sandbox = Sandbox::builder(&name)
+    let builder = Sandbox::builder(&name)
         .image(IMAGE)
         .cpus(1)
         .memory(512)
         .volume("/work", |mount| mount.bind(&shared))
-        .volume("/readonly", |mount| mount.bind(&shared).readonly())
-        .create()
-        .await
+        .volume("/readonly", |mount| mount.bind(&shared).readonly());
+
+    // Poll create on a thread with the default MSVC main-thread stack size.
+    // Keep Tokio's workers alive for I/O during creation and guest commands afterward.
+    let runtime = Handle::current();
+    let sandbox = thread::Builder::new()
+        .name("windows-whp-create".into())
+        .stack_size(1024 * 1024)
+        .spawn(move || runtime.block_on(builder.create()))
+        .context("start Windows WHP create thread")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("Windows WHP create thread panicked"))?
         .context("boot Windows WHP guest")?;
 
     // Keep assertions fallible so shutdown and removal run even when a guest
@@ -102,6 +113,28 @@ async fn windows_whp_lifecycle_and_bind_confinement() -> Result<()> {
             "bind mount did not expose its ordinary file"
         );
         check_guest(&sandbox, "ls -1 /work", "host.txt").await?;
+        check_guest(
+            &sandbox,
+            r#"cd /work || exit 1
+export LC_ALL=C
+expect_missing() {
+    if output=$("$@" 2>&1); then
+        return 1
+    fi
+    case "$output" in
+        *'No such file or directory') return 0 ;;
+        *) return 1 ;;
+    esac
+}
+for path in 'host.txt:1-5' 'host.txt::$DATA' 'a?b' 'a|b' '**/*.{md,mdx}'; do
+    expect_missing stat "$path" || exit 1
+    expect_missing stat -L "$path" || exit 1
+    expect_missing cat "$path" || exit 1
+done"#,
+            "",
+        )
+        .await
+        .context("look up literal paths on the Windows bind mount")?;
         ensure!(
             sandbox
                 .fs()

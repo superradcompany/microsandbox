@@ -154,7 +154,7 @@ pub async fn diagnose_storage(
     options: GlobalConfigPatch,
     selection: StorageSelection,
 ) -> MicrosandboxResult<StorageDiagnosis> {
-    let sources = inspection_config(options)?;
+    let sources = inspection_config(options).await?;
     diagnose_resolved(sources.resolved_config(), selection).await
 }
 
@@ -169,8 +169,9 @@ pub async fn diagnose_storage_in(
     diagnose_resolved(sources.resolved_config(), selection).await
 }
 
-fn inspection_config(options: GlobalConfigPatch) -> MicrosandboxResult<BackendConfig> {
-    inspection_config_in(crate::context::configured_context().as_ref(), options)
+async fn inspection_config(options: GlobalConfigPatch) -> MicrosandboxResult<BackendConfig> {
+    let context = crate::context::configured_context_async().await;
+    inspection_config_in(context.as_ref(), options)
 }
 
 fn inspection_config_in(

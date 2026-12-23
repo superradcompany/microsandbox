@@ -91,10 +91,10 @@ impl JailedInterceptCa {
     pub fn verify(&self, boot: [u8; 16], fingerprint: [u8; 32]) -> io::Result<()> {
         if boot == [0; 16]
             || self.boot != boot
-            || !self
+            || self
                 .chain
                 .first()
-                .is_some_and(|cert| <[u8; 32]>::from(Sha256::digest(&cert.0)) == fingerprint)
+                .is_none_or(|cert| <[u8; 32]>::from(Sha256::digest(&cert.0)) != fingerprint)
         {
             return Err(io::Error::other(
                 "TLS interception signer identity mismatch",

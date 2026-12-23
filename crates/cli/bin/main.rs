@@ -9,9 +9,9 @@ use clap::{CommandFactory, Parser, Subcommand};
 use console::style;
 use microsandbox_cli::{
     commands::{
-        completion, context, image, install, pull, registry,
+        check, completion, context, image, install, pull, registry,
         sandbox::{self, SandboxCommands},
-        self_cmd, service,
+        secret, self_cmd, service,
         snapshot::{self, SnapshotCommands},
         storage, supervisor, uninstall, volume,
     },
@@ -27,9 +27,9 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Sandboxes",
         commands: &[
-            "run", "create", "restore", "modify", "start", "stop", "pause", "resume", "fork",
-            "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove", "exec",
-            "copy", "logs", "ssh", "inspect", "sandbox",
+            "run", "create", "check", "restore", "modify", "start", "stop", "pause", "resume",
+            "fork", "restart", "wait", "ping", "touch", "list", "status", "metrics", "remove",
+            "exec", "copy", "logs", "events", "ssh", "inspect", "sandbox",
         ],
     },
     CommandGroup {
@@ -47,6 +47,10 @@ const TOP_LEVEL_COMMAND_GROUPS: &[CommandGroup] = &[
     CommandGroup {
         heading: "Runtime",
         commands: &["supervisor"],
+    },
+    CommandGroup {
+        heading: "Security",
+        commands: &["secret"],
     },
     CommandGroup {
         heading: "Installation",
@@ -113,6 +117,12 @@ enum Commands {
     #[command(name = "__launch-protocol", hide = true)]
     LaunchProtocol,
 
+    /// Validate inputs without starting a sandbox.
+    Check {
+        #[command(subcommand)]
+        command: check::CheckCommands,
+    },
+
     /// Manage sandboxes (also available as top-level commands).
     #[command(visible_alias = "sbx")]
     Sandbox(sandbox::SandboxArgs),
@@ -148,6 +158,10 @@ enum Commands {
 
     /// Manage registry credentials.
     Registry(registry::RegistryArgs),
+
+    /// Manage host-side secrets.
+    #[command(visible_alias = "secrets")]
+    Secret(secret::SecretArgs),
 
     /// Connect to a sandbox over SSH.
     #[cfg(feature = "ssh")]
@@ -463,6 +477,24 @@ fn main() {
         Commands::Machine(args) => {
             let mut args = *args;
             args.legacy_launch = legacy_launch;
+            if let Some(filters) = args.network_policy_event_filters.take() {
+                #[cfg(all(unix, feature = "net"))]
+                match serde_json::from_str(&filters) {
+                    Ok(filters) => microsandbox_network::POLICY_EVENTS.set_filters(filters),
+                    Err(error) => {
+                        eprintln!("invalid network event recording filters: {error}");
+                        std::process::exit(2);
+                    }
+                }
+                #[cfg(not(all(unix, feature = "net")))]
+                {
+                    let _ = filters;
+                    eprintln!(
+                        "network event recording filters require a Unix runtime with networking"
+                    );
+                    std::process::exit(2);
+                }
+            }
             let sandbox_level = args
                 .log_level
                 .or(log_level)
@@ -471,7 +503,7 @@ fn main() {
             // The sandbox subprocess's stderr is redirected into
             // runtime.log via setup_log_capture(), so disable ANSI —
             // color escapes have nowhere useful to render.
-            log_args::init_tracing(sandbox_level, false);
+            log_args::init_sandbox_tracing(sandbox_level, args.network_policy_events);
             if args.require_storage_reader {
                 // The capability belongs to the compiled host/guest pair. Never consult a
                 // configured agent override for a VM receiving private recovery captures.
@@ -826,7 +858,8 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         header_fields: Some(cfg!(feature = "net")),
         protocols: vec![2, 1],
         required_restore_backing: true,
-        tcp_accept_queue_size: true,
+        tcp_accept_queue_size: cfg!(feature = "net"),
+        tcp_nagle: cfg!(feature = "net"),
         max_inbound_tcp_connections: cfg!(feature = "net"),
         http_deny_message: cfg!(feature = "net"),
         http_deny_json: cfg!(feature = "net"),
@@ -845,6 +878,8 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         bounded_runtime_state: cfg!(target_os = "linux"),
         deferred_command_bindings: true,
         restored_exec_limits: true,
+        network_policy_events: cfg!(all(unix, feature = "net")),
+        network_policy_event_filters: cfg!(all(unix, feature = "net")),
     }
 }
 
@@ -853,10 +888,10 @@ fn run_async_command_anyhow(
     log_level: Option<microsandbox::LogLevel>,
     selected: Option<microsandbox::ContextKind>,
 ) -> anyhow::Result<()> {
-    // Internal maintenance commands do not execute sandbox operations and
-    // must remain usable while diagnosing an invalid backend configuration.
+    // Checks and maintenance commands that do not need an async runtime.
     let command = match command {
         Commands::SchemaBaseline(args) => return self_cmd::run_schema_baseline(args),
+        Commands::Check { command } => return check::run(command),
         command => command,
     };
 
@@ -886,7 +921,7 @@ fn run_async_command_anyhow(
         if !is_backend_independent_command(&command) {
             // Resolve once before dispatch so an invalid selection fails before any
             // command can touch a local catalog or contact a remote provider.
-            let backend = microsandbox::context::resolve_cli_context(selected)?;
+            let backend = microsandbox::context::resolve_cli_context_async(selected).await?;
             // Reject explicit supervision before catalog migration/preparation can have effects.
             // The SDK repeats the gate at its own boundary; this preserves CLI ordering too.
             if explicitly_requires_supervisor(&command)
@@ -908,7 +943,9 @@ fn run_async_command_anyhow(
                 unreachable!("handled before Tokio starts")
             }
             Commands::SandboxShortcut(_) => unreachable!("normalized before dispatch"),
-            Commands::SchemaBaseline(_) => unreachable!("handled before backend resolution"),
+            Commands::SchemaBaseline(_) | Commands::Check { .. } => {
+                unreachable!("handled before Tokio starts")
+            }
             Commands::Context(args) => context::run(args),
             #[cfg(windows)]
             Commands::WindowsSelfSwap(args) => self_cmd::run_windows_self_swap(args).await,
@@ -919,6 +956,7 @@ fn run_async_command_anyhow(
             Commands::Load(args) => image::run_load(args).await,
             Commands::Save(args) => image::run_save(args).await,
             Commands::Registry(args) => registry::run(args).await,
+            Commands::Secret(args) => secret::run(args).await,
             #[cfg(feature = "ssh")]
             Commands::Ssh(args) => microsandbox_cli::commands::ssh::run(args).await,
             Commands::Images(args) => image::run_list(args).await,
@@ -1029,7 +1067,9 @@ fn supports_destination_selector(command: &Commands) -> bool {
 fn is_backend_independent_command(command: &Commands) -> bool {
     match command {
         Commands::Context(args) => args.command.is_some(),
+        Commands::Secret(args) => !matches!(args.command, secret::SecretCommands::Migrate(_)),
         Commands::SchemaBaseline(_)
+        | Commands::Check { .. }
         | Commands::Doctor(_)
         | Commands::Update(_)
         | Commands::Downgrade(_)
@@ -1315,6 +1355,12 @@ mod command_tests {
             Cli::try_parse_from(["msb", "completion", "bash"])
                 .unwrap()
                 .command,
+            Cli::try_parse_from(["msb", "secret", "set", "proxy/production"])
+                .unwrap()
+                .command,
+            Cli::try_parse_from(["msb", "secret", "remove", "proxy/production"])
+                .unwrap()
+                .command,
         ];
 
         for command in &maintenance_commands {
@@ -1323,8 +1369,11 @@ mod command_tests {
 
         let context = Cli::try_parse_from(["msb", "context"]).unwrap();
         let create = Cli::try_parse_from(["msb", "create", "alpine:3.19"]).unwrap();
+        let secret_migrate =
+            Cli::try_parse_from(["msb", "secret", "migrate", "--dry-run"]).unwrap();
         assert!(!is_backend_independent_command(&context.command));
         assert!(!is_backend_independent_command(&create.command));
+        assert!(!is_backend_independent_command(&secret_migrate.command));
     }
 
     #[test]

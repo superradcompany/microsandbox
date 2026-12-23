@@ -101,7 +101,8 @@ export class Client<P extends Protocol> {
       stream = new RawStream(this.core, lease);
       try {
         await this.core.writeFrame(lease, flags, body, attempt.signal);
-        const frame = await stream.next({ signal: attempt.signal });
+        // Reuse the request deadline: a nested stream attempt treats its parent abort as cancellation.
+        const frame = await lease.queue.next(attempt.signal);
         if (!frame) throw new ClientError("peer_closed");
         return frame;
       } catch (error) { throw clientError(error).withDelivery(this.core.delivery(lease)); }

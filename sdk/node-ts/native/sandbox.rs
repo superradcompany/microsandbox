@@ -3,9 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
+use microsandbox::logs::{
+    EventCursorParseError, EventStream, EventStreamOptions, EventStreamStart,
+    NetworkEventDetails as RustNetworkEventDetails, SandboxEvent, SandboxEventData,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::jobs::{JsJob, job_error, json, list_options};
 
@@ -86,6 +90,47 @@ pub struct JsMetricsStream {
 #[napi(async_iterator, js_name = "LogStream")]
 pub struct JsLogStream {
     rx: Arc<Mutex<tokio::sync::mpsc::Receiver<napi::Result<LogEntry>>>>,
+}
+
+/// Recorded sandbox event with category-specific details.
+#[napi(object, object_from_js = false, js_name = "SandboxEvent")]
+pub struct JsSandboxEvent {
+    pub version: u32,
+    pub sandbox: String,
+    pub run_id: Option<i32>,
+    pub category: String,
+    pub kind: String,
+    #[napi(
+        ts_type = "\"allowed\" | \"denied\" | \"substituted\" | \"blocked\" | \"blocked_and_logged\" | \"blocked_and_terminated\" | \"passthrough\""
+    )]
+    pub outcome: String,
+    pub details: NetworkEventDetails,
+    pub cursor: String,
+    pub timestamp_ms: f64,
+}
+
+/// Details of a network policy decision.
+#[napi(object, object_from_js = false, js_name = "NetworkEventDetails")]
+pub struct NetworkEventDetails {
+    pub destination: String,
+    pub direction: String,
+    pub protocol: String,
+    pub reason: Option<String>,
+    pub peer: Option<String>,
+    pub guest_dst: Option<String>,
+    pub secret_env_var: Option<String>,
+    pub location: Option<String>,
+    pub field: Option<String>,
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub http2_stream_id: Option<u32>,
+}
+
+/// Stream of recorded sandbox events.
+#[napi(js_name = "EventStream")]
+pub struct JsEventStream {
+    stream: Mutex<Option<EventStream>>,
+    closed: watch::Sender<bool>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -556,26 +601,42 @@ impl Sandbox {
 
     /// Plan or apply a sandbox modification. Returns the plan as a JSON
     /// string; the TS wrapper parses it into a `SandboxModificationPlan`.
-    #[napi]
-    pub async fn modify(&self, options: Option<SandboxModifyOptions>) -> Result<String> {
-        let builder = {
-            let sb = self.inner.get().await.ok_or_else(consumed_error)?;
-            configure_modify(sb.modify(), options.as_ref())?
-        };
-        run_modify(builder, modify_dry_run(options.as_ref())).await
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn modify<'env>(
+        &self,
+        env: &'env Env,
+        mut options: Option<SandboxModifyOptions>,
+    ) -> Result<PromiseRaw<'env, String>> {
+        // Capture local mount paths before the async operation starts.
+        capture_modify_host_paths(&mut options, self.backend_kind == "local")?;
+        let inner = self.inner.clone();
+
+        env.spawn_future(async move {
+            let builder = {
+                let sb = inner.get().await.ok_or_else(consumed_error)?;
+                configure_modify(sb.modify(), options.as_ref())?
+            };
+            run_modify(builder, modify_dry_run(options.as_ref())).await
+        })
     }
 
     /// Apply once and retain exact operation identities; older runtimes return no tracking.
-    #[napi]
-    pub async fn modify_with_resize_tracking(
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn modify_with_resize_tracking<'env>(
         &self,
-        options: Option<SandboxModifyOptions>,
-    ) -> Result<String> {
-        let builder = {
-            let sb = self.inner.get().await.ok_or_else(consumed_error)?;
-            configure_modify(sb.modify(), options.as_ref())?
-        };
-        crate::resize::run_modify_tracked(builder, modify_dry_run(options.as_ref())).await
+        env: &'env Env,
+        mut options: Option<SandboxModifyOptions>,
+    ) -> Result<PromiseRaw<'env, String>> {
+        capture_modify_host_paths(&mut options, self.backend_kind == "local")?;
+        let inner = self.inner.clone();
+
+        env.spawn_future(async move {
+            let builder = {
+                let sb = inner.get().await.ok_or_else(consumed_error)?;
+                configure_modify(sb.modify(), options.as_ref())?
+            };
+            crate::resize::run_modify_tracked(builder, modify_dry_run(options.as_ref())).await
+        })
     }
 
     /// Read current operation identities without changing targets.
@@ -1040,6 +1101,132 @@ impl Sandbox {
         let stream = sb.log_stream(&rust_opts).await.map_err(to_napi_error)?;
         spawn_log_stream_from_stream(stream).await
     }
+
+    /// Stream structured policy events recorded by a local sandbox.
+    #[napi]
+    pub async fn event_stream(
+        &self,
+        opts: Option<LogStreamOptions>,
+        categories: Option<Vec<String>>,
+    ) -> Result<JsEventStream> {
+        let sandbox = self.inner.get().await.ok_or_else(consumed_error)?;
+        let (start, until, follow) = match opts {
+            Some(opts) => {
+                if opts.since_ms.is_some() && opts.from_cursor.is_some() {
+                    return Err(napi::Error::from_reason(
+                        "sinceMs and fromCursor are mutually exclusive",
+                    ));
+                }
+                let start = if let Some(ms) = opts.since_ms {
+                    EventStreamStart::Since(ms_to_datetime(ms).ok_or_else(|| {
+                        napi::Error::from_reason(format!("invalid sinceMs value {ms}"))
+                    })?)
+                } else if let Some(cursor) = opts.from_cursor {
+                    EventStreamStart::From(cursor.parse().map_err(
+                        |error: EventCursorParseError| {
+                            napi::Error::from_reason(format!("invalid fromCursor: {error}"))
+                        },
+                    )?)
+                } else {
+                    EventStreamStart::Beginning
+                };
+                log_stream_sources(opts.sources).map_err(napi::Error::from_reason)?;
+                (
+                    start,
+                    opts.until_ms.and_then(ms_to_datetime),
+                    opts.follow.unwrap_or(false),
+                )
+            }
+            None => (EventStreamStart::Beginning, None, false),
+        };
+        let categories = categories
+            .unwrap_or_default()
+            .iter()
+            .map(|category| category.parse())
+            .collect::<microsandbox::MicrosandboxResult<Vec<_>>>()
+            .map_err(to_napi_error)?;
+        let opts = EventStreamOptions::new(start, until, follow).categories(categories);
+        let stream = sandbox.event_stream(&opts).await.map_err(to_napi_error)?;
+        Ok(JsEventStream {
+            stream: Mutex::new(Some(stream)),
+            closed: watch::Sender::new(false),
+        })
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl TryFrom<SandboxEvent> for JsSandboxEvent {
+    type Error = napi::Error;
+
+    fn try_from(event: SandboxEvent) -> Result<Self> {
+        let category = event.category().as_str().to_owned();
+        let kind = event.kind().to_owned();
+        let outcome = event.outcome().to_owned();
+
+        let SandboxEventData::Network { event: details, .. } = event.event else {
+            return Err(napi::Error::from_reason("unsupported event category"));
+        };
+
+        Ok(Self {
+            version: u32::from(event.version),
+            category,
+            kind,
+            outcome,
+            sandbox: event.sandbox,
+            run_id: event.run_id,
+            details: details.try_into()?,
+            cursor: event.cursor.to_string(),
+            timestamp_ms: event.timestamp_ms as f64,
+        })
+    }
+}
+
+impl TryFrom<RustNetworkEventDetails> for NetworkEventDetails {
+    type Error = napi::Error;
+
+    fn try_from(event: RustNetworkEventDetails) -> Result<Self> {
+        let (common, peer, guest_dst, secret) = match event {
+            RustNetworkEventDetails::Dns(common) => (common, None, None, None),
+            RustNetworkEventDetails::Connection {
+                common,
+                peer,
+                guest_dst,
+            } => (common, peer, guest_dst, None),
+            RustNetworkEventDetails::Secret {
+                common,
+                guest_dst,
+                secret,
+            } => (common, None, guest_dst, secret),
+            _ => return Err(napi::Error::from_reason("unsupported network event kind")),
+        };
+        let mut details = Self {
+            destination: common.destination,
+            direction: common.direction.as_str().to_owned(),
+            protocol: common.protocol,
+            reason: common.reason,
+            peer: peer.map(|addr| addr.to_string()),
+            guest_dst: guest_dst.map(|addr| addr.to_string()),
+            secret_env_var: None,
+            location: None,
+            field: None,
+            method: None,
+            path: None,
+            http2_stream_id: None,
+        };
+        if let Some(secret) = secret {
+            details.secret_env_var = Some(secret.secret_env_var);
+            details.location = Some(secret.location);
+            details.field = secret.field;
+            details.method = secret.method;
+            details.path = secret.path;
+            details.http2_stream_id = secret.http2_stream_id;
+        }
+
+        Ok(details)
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1139,6 +1326,36 @@ impl AsyncGenerator for JsLogStream {
                 None => Ok(None),
             }
         }
+    }
+}
+
+#[napi]
+impl JsEventStream {
+    /// Receive the next event, or null after the stream ends or closes.
+    #[napi]
+    pub async fn recv(&self) -> Result<Option<JsSandboxEvent>> {
+        let mut guard = self.stream.lock().await;
+        let Some(stream) = guard.as_mut() else {
+            return Ok(None);
+        };
+        let mut closed = self.closed.subscribe();
+        let event = tokio::select! {
+            biased;
+            _ = closed.wait_for(|closed| *closed) => None,
+            event = stream.next() => event,
+        };
+        if event.is_none() {
+            guard.take();
+        }
+        let event = event.transpose().map_err(to_napi_error)?;
+        event.map(JsSandboxEvent::try_from).transpose()
+    }
+
+    /// Close this stream and wake any pending reads.
+    #[napi]
+    pub async fn close(&self) {
+        self.closed.send_replace(true);
+        self.stream.lock().await.take();
     }
 }
 
@@ -1242,8 +1459,20 @@ pub fn log_stream_options_from_js(
     } else {
         microsandbox::logs::LogStreamStart::Beginning
     };
+    let sources = log_stream_sources(o.sources)?;
+    Ok(microsandbox::logs::LogStreamOptions {
+        sources,
+        start,
+        until: o.until_ms.and_then(ms_to_datetime),
+        follow: o.follow.unwrap_or(false),
+    })
+}
+
+fn log_stream_sources(
+    input: Option<Vec<String>>,
+) -> std::result::Result<Vec<microsandbox::logs::LogSource>, String> {
     let mut sources = Vec::new();
-    if let Some(srcs) = o.sources {
+    if let Some(srcs) = input {
         for s in srcs {
             match s.as_str() {
                 "stdout" => sources.push(microsandbox::logs::LogSource::Stdout),
@@ -1262,12 +1491,7 @@ pub fn log_stream_options_from_js(
             }
         }
     }
-    Ok(microsandbox::logs::LogStreamOptions {
-        sources,
-        start,
-        until: o.until_ms.and_then(ms_to_datetime),
-        follow: o.follow.unwrap_or(false),
-    })
+    Ok(sources)
 }
 
 fn ms_to_datetime(ms: f64) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -1327,6 +1551,22 @@ pub fn sandbox_touch_result_to_js(
     }
 }
 
+/// Anchor relative `bind` and `disk` mount paths for a local backend while still
+/// on the calling thread, before the modification runs on the async runtime.
+pub(crate) fn capture_modify_host_paths(
+    options: &mut Option<SandboxModifyOptions>,
+    local: bool,
+) -> Result<()> {
+    if !local {
+        return Ok(());
+    }
+    let mounts = options.as_mut().and_then(|options| options.mounts.as_mut());
+    for mount in mounts.into_iter().flatten() {
+        mount.capture_local_host_path()?;
+    }
+    Ok(())
+}
+
 /// Inject the modify options into a core modification builder.
 ///
 /// Map entries are sorted so repeated calls with the same options produce the
@@ -1370,6 +1610,14 @@ pub(crate) fn configure_modify(
         .map(|(name, spec)| secret_patch_from_spec(name, spec))
         .collect::<Result<Vec<_>>>()?;
 
+    let mounts = options
+        .mounts
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mount| mount.into_core())
+        .collect::<Result<Vec<_>>>()?;
+
     let patch = SandboxModificationPatch {
         cpus: options.cpus.map(cpu_count_u8).transpose()?,
         max_cpus: options.max_cpus.map(cpu_count_u8).transpose()?,
@@ -1386,6 +1634,8 @@ pub(crate) fn configure_modify(
         workdir: options.workdir.clone(),
         secrets,
         secrets_remove: options.secrets_remove.clone().unwrap_or_default(),
+        mounts,
+        mounts_remove: options.mounts_remove.clone().unwrap_or_default(),
         ports: options
             .ports
             .as_deref()

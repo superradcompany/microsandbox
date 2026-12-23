@@ -5,17 +5,17 @@ description: Create snapshots, fork sandboxes, and restore snapshots with the Py
 keywords: ["Python SDK", "Python snapshots", "microsandbox snapshots"]
 ---
 
-<Tooltip tip="Cloud supports disk capture from stopped persistent sandboxes, lookup, listing, removal, and restore. Live capture, full snapshots, groups, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud supports disk snapshot groups, live disk capture on persistent sandboxes, lookup, listing, removal, and restore. Full snapshots, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 See the [snapshot guide](/sandboxes/snapshots) for workflows and examples.
 
-Use snapshot objects or references on cloud. Local operations also accept a group head, `group:member`, or artifact path.
+Use snapshot objects, group names, `group:member` selectors, or managed IDs on cloud. Local operations also accept artifact paths.
 
 Export methods `save` and `save_to` accept the keyword `compatibility` (`"current"` by default, or `"0.7.8"`). The historical target writes archive extension names understood by 0.7.8 and refuses required behavior it cannot preserve. It does not convert checkpoint identity or VM state. See [archive targets](/cli/snapshot-commands#msb-snap-export).
 
 <span id="group-lifecycle-and-08-migration" />
 
-Use `await ctx.snapshots.get(name)` for a history and `await ctx.checkpoints.get(id)` for one checkpoint. Both collections retain the selected provider. Cloud supports individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID. An explicit host-volume path restore selects the contents currently at that path.
+Use `await ctx.snapshots.get(name)` for a history and `await ctx.checkpoints.get(id)` for one checkpoint. Both collections retain the selected provider. Cloud supports disk snapshot groups and individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID or a `group:member` selector. An explicit host-volume path restore selects the contents currently at that path.
 
 ## Sandbox capture
 
@@ -53,7 +53,7 @@ reopened = await Snapshot.get("history")
 
 </Accordion>
 
-Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows, where local group operations return unsupported.
+Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows.
 
 ## Snapshot group methods
 
@@ -74,7 +74,7 @@ Open an existing local history directory, including groups captured or imported 
 async def get(name: str) -> Snapshot
 ```
 
-Open a named local history, including a headless group. Group operations on cloud return unsupported.
+Open a named history, including a headless group.
 
 <span id="group-list" />
 
@@ -236,7 +236,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 async def inspect(self) -> SnapshotGroupInfo
 ```
 
-Returns the group's name, backend path, optional head, member count and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpoint_count`, `source.recorded_name`, `source.current_name`, `source.database_uuid`, `source.sandbox_id`; access them as dictionary keys, for example `info["source"]["recorded_name"]`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox` or `different_catalog`. Saved and current names distinguish renames; identity is the catalog UUID plus sandbox row ID, so deleting and recreating the same name does not rebind the group.
+Returns the group's name, optional backend path (`None` on cloud), optional head, member count, and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpoint_count`, `source.recorded_name`, `source.current_name`, optional `source.database_uuid`, and optional `source.sandbox_id`; access them as dictionary keys, for example `info["source"]["recorded_name"]`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox`, or `different_catalog`. Saved and current names distinguish renames; deleting and recreating a sandbox with the same name does not rebind the group.
 
 Source availability is observed separately from group metadata and is not a guarantee of later capture readiness. Inspection does not change the selected head or create a missing catalog identity. Invalid metadata and database failures remain errors, rather than being reported as unbound. Obtain a member with `get_checkpoint` for its immutable metadata.
 
@@ -406,7 +406,7 @@ A paused disk capture needs a matching prior flush; cloud rejects non-Auto polic
 
 <div className="msb-tags"><span className="msb-tag is-type">class</span></div>
 
-<p className="msb-backref">Returned by <a href="#handle-snapshot">snapshot()</a> · <a href="#snapshot-create">Checkpoint.create()</a> · <a href="#snapshot-open">Checkpoint.open()</a> · <a href="#snapshot-list_dir">Checkpoint.list_dir()</a></p>
+<p className="msb-backref">Returned by <a href="#handle-snapshot">snapshot()</a> · <a href="#checkpoint-create">Checkpoint.create()</a> · <a href="#checkpoint-open">Checkpoint.open()</a> · <a href="#checkpoint-list_dir">Checkpoint.list_dir()</a></p>
 
 Create, open, and manage snapshots. See [properties](#snapshot-properties) for returned metadata.
 
@@ -439,7 +439,7 @@ Create a disk snapshot, or set `full=True` to include memory and execution state
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>from_sandbox</code><span className="msb-type">str</span></div>
-    <div className="msb-param-desc">Name of the source sandbox. Local disk capture supports running, paused, stopped, and crashed sources. Cloud requires a stopped persistent source. Required.</div>
+    <div className="msb-param-desc">Name of the source sandbox. Local disk capture supports running, paused, stopped, and crashed sources. Cloud supports running or stopped persistent sources. Required.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>dest_dir</code><span className="msb-type">str | os.PathLike[str] | None</span></div>
@@ -459,7 +459,7 @@ Create a disk snapshot, or set `full=True` to include memory and execution state
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>full</code><span className="msb-type">bool</span></div>
-    <div className="msb-param-desc">Local-only when <code>True</code>: capture disk, memory, execution, and device state from a running or paused sandbox. Default <code>False</code> captures disk state; locally, the source can be running, paused, stopped, or crashed. Cloud requires <code>False</code> and a stopped persistent source.</div>
+    <div className="msb-param-desc">Local-only when <code>True</code>: capture disk, memory, execution, and device state from a running or paused sandbox. Default <code>False</code> captures disk state; locally, the source can be running, paused, stopped, or crashed, and cloud supports running or stopped persistent sources.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>guest_flush</code><span className="msb-type">GuestFlush | None</span></div>
@@ -471,7 +471,7 @@ Create a disk snapshot, or set `full=True` to include memory and execution state
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">The captured snapshot.</div>
   </div>
 </div>
@@ -552,7 +552,7 @@ Open an existing artifact by group head, `group:member`, or path. This validates
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">The opened snapshot.</div>
   </div>
 </div>
@@ -588,7 +588,7 @@ Look up a handle by group head, `group:member`, stable snapshot ID, descriptor d
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">Operational snapshot with metadata loaded on demand.</div>
   </div>
 </div>
@@ -617,7 +617,7 @@ reference.
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">list[Checkpoint]</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">list[Checkpoint]</a></div>
     <div className="msb-param-desc">Indexed snapshot resources.</div>
   </div>
 </div>
@@ -647,7 +647,7 @@ entries that don't look like snapshot artifacts. Cloud raises
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">list[Checkpoint]</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">list[Checkpoint]</a></div>
     <div className="msb-param-desc">One snapshot per valid artifact directory.</div>
   </div>
 </div>
@@ -829,7 +829,7 @@ Unpack a snapshot archive (`.msb` or `.tar`) into the selected or generated grou
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">Handle to the loaded snapshot.</div>
   </div>
 </div>
@@ -868,7 +868,7 @@ async def group_head(group: str) -> str | None
 async def set_group_head(group: str, id: str) -> dict[str, str | bool | None]
 ```
 
-Read the selected ID from a local group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
+Read the selected ID from a group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
 
 <span id="snapshot-groups" />
 
@@ -1032,10 +1032,10 @@ Cloud raises `UnsupportedError`.
 #### <span className="msb-recv">handle.</span><span className="msb-hn">checkpoint()</span>
 
 ```python
-async def snapshot(self, name: str) -> Checkpoint
+async def checkpoint(self, name: str) -> Checkpoint
 ```
 
-Checkpoint this sandbox into its default group with the given member name. Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later. Called on a [`Sandbox`](/sdk/python/sandbox#sandbox), obtained from [`Sandbox.get()`](/sdk/python/sandbox#sandbox-get).
+Checkpoint this sandbox into its default group with the given member name. Live disk captures preserve a running source's state. Cloud requires a persistent source sandbox. Use the returned reference or `group:member` to open it later. Called on a [`Sandbox`](/sdk/python/sandbox#sandbox), obtained from [`Sandbox.get()`](/sdk/python/sandbox#sandbox-get).
 
 <p className="msb-label">Parameters</p>
 
@@ -1050,7 +1050,7 @@ Checkpoint this sandbox into its default group with the given member name. Local
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">The captured snapshot.</div>
   </div>
 </div>
@@ -1291,6 +1291,40 @@ child = await Sandbox.restore(
     "api:baseline",
     name="api-restored",
     volumes={"/data": Volume.disk("./seed.img", fstype="ext4")},
+)
+```
+
+</Accordion>
+
+#### <span className="msb-recv">restore.</span><span className="msb-hn">network</span>
+
+```python
+network: RestoreNetwork | None = None
+
+RestoreNetwork(
+    policy: NetworkPolicy | None = None,
+    max_tcp_connections: int | None = None,
+    max_udp_connections: int | None = None,
+    dns_rebind_protection: bool | None = None,
+)
+```
+
+Keyword option for `Sandbox.restore()` and `restore_with_progress()`. Set destination network overrides in one scope. `RestoreNetwork` holds only the settings a restore can change; `None` leaves a setting unset. `network_policy`, `max_tcp_connections`, `max_connections` and `max_udp_connections` set the same values. Giving a setting both as one of these keywords and in `network` raises `ValueError`.
+
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot.
+
+<Accordion title="Example">
+
+```python
+from microsandbox import NetworkPolicy, NetworkProfile, RestoreNetwork, Sandbox
+
+child = await Sandbox.restore(
+    "api:baseline",
+    name="api-restored",
+    network=RestoreNetwork(
+        policy=NetworkPolicy.from_profiles([NetworkProfile.PUBLIC, NetworkProfile.PRIVATE]),
+        dns_rebind_protection=False,
+    ),
 )
 ```
 
