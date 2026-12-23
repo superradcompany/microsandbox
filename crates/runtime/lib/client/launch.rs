@@ -142,6 +142,15 @@ pub struct LaunchCapabilities {
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub restored_exec_limits: bool,
+
+    /// The runtime can record network policy events independently of log level.
+    /// Older runtimes omit this capability.
+    #[serde(default)]
+    pub network_policy_events: bool,
+
+    /// The runtime accepts an explicit set of network event recording filters.
+    #[serde(default)]
+    pub network_policy_event_filters: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.

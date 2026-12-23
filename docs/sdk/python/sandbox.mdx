@@ -72,6 +72,18 @@ Get a filesystem handle for reading and writing files inside the running sandbox
 async def create(name: str, **kwargs) -> Sandbox
 ```
 
+For local sandboxes, `record_events: Sequence[Literal["network"]] | None`
+records network policy denials when set to `["network"]`. Omit it to inherit local defaults or pass
+`[]` to opt out of user defaults. Managed settings take precedence. Snapshot
+`spawn_sandbox` accepts the same keyword. Set `sandbox_defaults.events.record`
+in `config.json` to inherit explicit recording filters.
+
+Pass `record_event_filters: Sequence[EventRecordingSelector]` to configure one
+sandbox at creation or when calling `spawn_sandbox`. Each entry is `"network"`
+or a `NetworkEventFilter` mapping. Use an empty list to disable recording.
+Supply either `record_events` or `record_event_filters` in one call.
+[Network policy events](/sandboxes/events#network-policy-events)
+
 <Accordion title="Example">
 
 ```python
@@ -1022,6 +1034,26 @@ Stream captured log entries as a [`LogStream`](#logstream). With `follow=True` t
     <div className="msb-param-desc">Async stream of log entries.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">event_stream()</span>
+
+```python
+async def event_stream(
+    self,
+    *,
+    categories: Sequence[Literal["network"]] | None = None,
+    since_ms: float | None = None,
+    from_cursor: str | None = None,
+    until_ms: float | None = None,
+    follow: bool = False,
+) -> EventStream
+```
+
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+
+Specify `since_ms` or `from_cursor` to select a start, and `until_ms` for an exclusive end. All timestamps are Unix milliseconds.
+
+Iterate with `async for`. Each `SandboxEvent` has `version`, `sandbox`, `run_id` (which may be `None`), `timestamp_ms`, `cursor`, `category`, `kind`, `outcome`, and `details`. The `details` dictionary contains `destination`, `direction`, `protocol`, and any fields specific to the event kind. Cancel any pending read and release the stream when done.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span>
 

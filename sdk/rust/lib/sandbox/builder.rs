@@ -738,6 +738,34 @@ impl SandboxBuilder {
         self
     }
 
+    /// Record the default events for these categories on a local sandbox.
+    ///
+    /// Recording is off by default and independent of runtime log verbosity.
+    /// Selecting the network category records denials.
+    pub fn record_events(
+        self,
+        categories: impl IntoIterator<Item = crate::logs::EventCategory>,
+    ) -> Self {
+        self.record_event_filters(
+            categories
+                .into_iter()
+                .map(crate::logs::EventRecordingSelector::Category),
+        )
+    }
+
+    /// Record events matching any of the selectors on a local sandbox.
+    ///
+    /// An empty list disables recording. Managed settings can override this selection.
+    pub fn record_event_filters(
+        mut self,
+        selectors: impl IntoIterator<Item = crate::logs::EventRecordingSelector>,
+    ) -> Self {
+        self.config.network_event_recording = Some(
+            crate::logs::NetworkEventRecording::from_selectors(selectors),
+        );
+        self
+    }
+
     /// Disable runtime logs for this sandbox, even if a global default exists.
     pub fn quiet_logs(mut self) -> Self {
         self.config.spec.runtime.log_level = Some(None);
@@ -1884,7 +1912,11 @@ impl SandboxBuilder {
         normalize_options(&mut options);
 
         let mut sandbox = SandboxConfig::default();
+        let requested_recording = options.network_event_recording.clone();
         sandbox.apply_layers(backend_config, options, image_defaults)?;
+        if self.context.kind() == crate::context::ContextKind::Remote {
+            sandbox.network_event_recording = requested_recording.unwrap_or_default();
+        }
 
         if let Some(captured) = captured_root
             && sandbox.spec.image.oci_root_disk().is_none_or(|effective| {

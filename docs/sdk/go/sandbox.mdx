@@ -570,6 +570,18 @@ Start a streaming log subscription against a live sandbox. Pass `LogStreamOption
   </div>
 </div>
 
+#### <span className="msb-recv">sb.</span><span className="msb-hn">EventStream()</span>
+
+```go
+func (s *Sandbox) EventStream(ctx context.Context, opts EventStreamOptions) (*EventStreamHandle, error)
+```
+
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+
+Set `Categories` to `[]EventCategory{EventCategoryNetwork}` to select network events. Specify `Since` or `FromCursor` to select a start, `Until` for an exclusive end, and `Follow` to keep reading at EOF.
+
+`Recv(ctx)` returns a `*SandboxEvent` or `nil` at end of stream. The event contains `Version`, `Sandbox`, optional `RunID`, `TimestampMs`, `Cursor`, `Category`, `Kind`, `Outcome`, and `Details`. `Details` contains `Destination`, `Direction`, `Protocol`, and fields specific to the event kind. Call `Close()` when done. It wakes a blocked `Recv(ctx)`, which returns `(nil, nil)`.
+
 #### <span className="msb-recv">sb.</span><span className="msb-hn">Ping()</span>
 
 <Tooltip tip="Not available on managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
@@ -1728,6 +1740,29 @@ Hand off PID 1 inside the guest to a custom init binary after agentd finishes bo
   </div>
 </div>
 
+#### <span className="msb-recv"></span><span className="msb-hn">WithRecordEvents()</span>
+
+```go
+func WithRecordEvents(categories ...EventCategory) SandboxOption
+func WithRestoreRecordEvents(categories ...EventCategory) RestoreOption
+```
+
+Use `EventCategoryNetwork` to record network policy denials. Omit the option to inherit the local defaults. Call either option without arguments to opt out of user defaults. Managed settings take precedence. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/events#network-policy-events)
+
+#### <span className="msb-recv"></span><span className="msb-hn">WithRecordEventFilters()</span>
+
+```go
+func WithRecordEventFilters(filters ...EventRecordingFilter) SandboxOption
+func WithRestoreRecordEventFilters(filters ...EventRecordingFilter) RestoreOption
+```
+
+Each filter selects a category, an optional kind, outcomes, and directions.
+Use `EventCategoryNetwork` with `EventKindSecret` and
+`[]EventOutcome{EventOutcomeSubstituted}` to record secret substitutions.
+Call either option without filters to disable recording. The last recording
+option wins before managed overrides apply.
+[Network policy events](/sandboxes/events#network-policy-events)
+
 #### <span className="msb-recv"></span><span className="msb-hn">WithLogLevel()</span>
 
 ```go
@@ -2564,7 +2599,7 @@ Block until the next snapshot arrives. Stopping the sandbox ends the stream: `Re
 Close()
 ```
 
-Stop the stream and release Rust-side resources
+Stop the stream and release Rust-side resources. Any blocked `Recv(ctx)` returns `(nil, nil)`.
 
 <p className="msb-label">Returns</p>
 

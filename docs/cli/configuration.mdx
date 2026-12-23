@@ -194,6 +194,20 @@ runtime:
 
 `cmd` is the default workload for `msb run`. `msb create` stores it without launching it.
 
+### Events
+
+<CodeGroup>
+```yaml YAML
+events:
+  record: [network]
+```
+</CodeGroup>
+
+Set `events.record` to `[network]` to record network policy denials. Use filter
+objects to select a kind, outcomes, or directions. Omit `record` to inherit the
+local default or use `[]` to disable recording.
+[Network policy events](/sandboxes/events#network-policy-events)
+
 ### Mounts
 
 A string mount is a config-relative bind mount using the same `SOURCE:TARGET[:OPTIONS]` option grammar as a bind passed to `-v/--volume`. Options include `ro`, `rw`, `noexec`, `nosuid`, `nodev`, `follow-root-symlinks`, `stat-virt=strict|relaxed|off`, `host-perms=private|mirror`, `quota=<size>`, and paired `uid=<N>,gid=<N>`:

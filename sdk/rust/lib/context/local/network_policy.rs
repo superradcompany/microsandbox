@@ -1,6 +1,7 @@
 //! Host-owned network policy resolution for local sandbox creation and restart.
 
 use crate::SandboxConfig;
+use crate::logs::NetworkEventRecording;
 
 use super::LocalContext;
 
@@ -9,6 +10,17 @@ use super::LocalContext;
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
+    /// Resolve event recording for a launch without changing the saved configuration.
+    pub(crate) fn launch_network_event_recording<'a>(
+        &'a self,
+        config: &'a SandboxConfig,
+    ) -> &'a NetworkEventRecording {
+        self.inner
+            .config
+            .managed_network_event_recording()
+            .unwrap_or(&config.network_event_recording)
+    }
+
     /// Resolve the effective guest-facing TCP relay settings for a sandbox launch.
     ///
     /// Preserves the caller's `spec.network.tcp_nagle` in `network_tcp_nagle_before_host_override`

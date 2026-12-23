@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use microsandbox::logs::EventRecordingSelector;
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, MountBuilder, NetworkPolicy, Patch, PullPolicy,
     SandboxBuilder, SecretSource, SecurityProfile, TransparentHugePagePolicy, VolumeMount,
@@ -49,6 +50,8 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
     "scripts",
     "pull_policy",
     "log_level",
+    "record_events",
+    "record_event_filters",
     "registry_auth",
     "registry_insecure",
     "registry_ca_certs",
@@ -379,6 +382,8 @@ pub(crate) fn restore_builder_from_reference(
             "init",
             "hostname",
             "log_level",
+            "record_events",
+            "record_event_filters",
             "user",
             "volumes",
             "captured_volumes",
@@ -595,6 +600,10 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(user) = extract_opt::<String>(kwargs, "user")? {
         builder = builder.user(user);
     }
+    if let Some(filters) = recording_selectors(kwargs)? {
+        builder = builder.record_event_filters(filters);
+    }
+
     if let Some(value) = kwargs.get_item("log_level")?.filter(|v| !v.is_none()) {
         let level = extract_str_enum(&value, "LogLevel")?;
         builder = builder.log_level(match level.as_str() {
@@ -944,6 +953,10 @@ pub(crate) fn sandbox_builder_with_context(
 
     if let Some(value) = kwargs.get_item("pull_policy")?.filter(|v| !v.is_none()) {
         builder = builder.pull_policy(parse_pull_policy(&value)?);
+    }
+
+    if let Some(filters) = recording_selectors(kwargs)? {
+        builder = builder.record_event_filters(filters);
     }
 
     // Log level.
@@ -2922,6 +2935,51 @@ resource_builder!(SandboxBuilder);
 resource_builder!(microsandbox::sandbox::RestoreBuilder);
 resource_builder!(microsandbox::sandbox::ForkBuilder);
 resource_builder!(microsandbox::sandbox::ForkManyBuilder);
+
+fn recording_selectors(
+    kwargs: &Bound<'_, PyDict>,
+) -> PyResult<Option<Vec<EventRecordingSelector>>> {
+    let categories = extract_opt::<Vec<String>>(kwargs, "record_events")?;
+    let filters = extract_opt::<Vec<Bound<'_, PyAny>>>(kwargs, "record_event_filters")?;
+    match (categories, filters) {
+        (Some(_), Some(_)) => Err(pyo3::exceptions::PyValueError::new_err(
+            "record_events and record_event_filters are mutually exclusive",
+        )),
+        (Some(categories), None) => parse_event_categories(categories).map(|categories| {
+            Some(
+                categories
+                    .into_iter()
+                    .map(EventRecordingSelector::Category)
+                    .collect(),
+            )
+        }),
+        (None, Some(filters)) => {
+            let json = kwargs.py().import("json")?;
+            let selectors = filters
+                .into_iter()
+                .map(|filter| {
+                    let payload: String = json.call_method1("dumps", (filter,))?.extract()?;
+                    serde_json::from_str(&payload).map_err(|error| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "invalid recording filter: {error}"
+                        ))
+                    })
+                })
+                .collect::<PyResult<_>>()?;
+            Ok(Some(selectors))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) fn parse_event_categories(
+    categories: Vec<String>,
+) -> PyResult<Vec<microsandbox::logs::EventCategory>> {
+    categories
+        .iter()
+        .map(|category| category.parse().map_err(crate::error::to_py_err))
+        .collect()
+}
 
 //--------------------------------------------------------------------------------------------------
 // Tests

@@ -3,6 +3,7 @@ import type {
   LogEntry as NapiLogEntry,
   LogOptions as NapiLogOptions,
   LogStreamOptions as NapiLogStreamOptions,
+  NapiEventStream,
   NapiLogStream,
 } from "./internal/napi.js";
 
@@ -176,6 +177,59 @@ export class LogStream
 
   async [Symbol.asyncDispose](): Promise<void> {
     this.done = true;
+  }
+}
+
+/** A structured policy event from the sandbox runtime. */
+export type SandboxEvent = import("../native/index.js").SandboxEvent;
+
+/** Category of sandbox events to record or read. */
+export type EventCategory = "network";
+
+/** Filter for recording network policy events. */
+export interface NetworkEventFilter {
+  category: "network";
+  kind?: "dns" | "connection" | "secret";
+  outcomes?: readonly SandboxEvent["outcome"][];
+  directions?: readonly ("ingress" | "egress" | "any")[];
+}
+
+export type EventRecordingSelector = EventCategory | NetworkEventFilter;
+
+/** Options for streaming events from a local sandbox. */
+export type EventStreamOptions = Omit<LogStreamOptions, "sources"> & {
+  /** Include these categories. An empty list includes all recorded categories. */
+  categories?: readonly EventCategory[];
+};
+
+/** An async iterable of host-generated network policy decisions. */
+export class EventStream implements AsyncIterable<SandboxEvent>, AsyncDisposable {
+  /** @internal */
+  constructor(private readonly inner: NapiEventStream) {}
+
+  async recv(): Promise<SandboxEvent | null> {
+    return withMappedErrors(() => this.inner.recv());
+  }
+
+  /** Close the stream and resolve pending reads with `null`. */
+  async close(): Promise<void> {
+    return withMappedErrors(() => this.inner.close());
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+
+  async *[Symbol.asyncIterator](): AsyncIterator<SandboxEvent> {
+    try {
+      for (;;) {
+        const event = await this.recv();
+        if (event === null) return;
+        yield event;
+      }
+    } finally {
+      await this.close();
+    }
   }
 }
 

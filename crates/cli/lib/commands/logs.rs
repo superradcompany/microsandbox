@@ -516,7 +516,7 @@ fn grep_matches(re: Option<&Regex>, body: &str) -> bool {
 // Functions: Helpers — time parsing
 //--------------------------------------------------------------------------------------------------
 
-fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> {
+pub(super) fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> {
     let Some(raw) = input else {
         return Ok(None);
     };

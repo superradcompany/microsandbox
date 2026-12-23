@@ -286,6 +286,32 @@ fn explicit_flags_override_ambient_selection_without_exposing_credentials() {
 }
 
 #[test]
+fn remote_sandbox_events_report_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    for arguments in [
+        &["--remote", "events"][..],
+        &["--remote", "events", "web"],
+        &["sandbox", "--remote", "events"],
+        &["sandbox", "--remote", "events", "web"],
+    ] {
+        let output = command(dir.path(), arguments)
+            .env("MSB_API_KEY", "fixture")
+            .env("MSB_API_URL", "http://127.0.0.1:1")
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("sandbox events are unavailable in the cloud"),
+            "{error}"
+        );
+        assert!(output.stdout.is_empty());
+        assert!(!dir.path().join("runtime").exists());
+    }
+}
+
+#[test]
 fn explicit_flags_preserve_policy_and_reject_conflicts_and_unrelated_commands() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
