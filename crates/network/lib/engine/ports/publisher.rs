@@ -26,6 +26,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::config::{ConnectionLimit, PortProtocol, PublishedPort, TcpAcceptQueueSize};
+use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::shared::SharedState;
 use crate::policy::{NetworkPolicy, Protocol};
 use crate::tcp::deferred_close::DeferredClose;
@@ -1002,6 +1003,7 @@ async fn tcp_listener_task(
 
         // Policy gate: peer source IP and the guest's listening port.
         let action = policy.evaluate_ingress(peer, guest_port, Protocol::Tcp, &shared);
+        POLICY_EVENTS.ingress(peer, bind_addr, Protocol::Tcp, action.is_deny());
         if action.is_deny() {
             tracing::debug!(
                 peer = %peer,
@@ -1054,6 +1056,7 @@ async fn udp_listener_task(
             inbound = socket.recv_from(&mut buf) => {
                 let (n, peer) = inbound?;
                 let action = policy.evaluate_ingress(peer, guest_port, Protocol::Udp, &shared);
+                POLICY_EVENTS.ingress(peer, bind_addr, Protocol::Udp, action.is_deny());
                 if action.is_deny() {
                     tracing::debug!(
                         peer = %peer,

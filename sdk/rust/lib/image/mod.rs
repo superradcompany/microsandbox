@@ -103,25 +103,6 @@ pub struct ImageLayerDetail {
     pub position: i32,
 }
 
-/// Summary of artifacts removed by an image prune operation.
-#[derive(Debug, Clone, Default)]
-pub struct ImagePruneReport {
-    /// Cached image references removed from the local image index.
-    pub image_refs_removed: u32,
-    /// OCI manifests removed from the local image index.
-    pub manifests_removed: u32,
-    /// Layer records removed from the local image index.
-    pub layers_removed: u32,
-    /// Merged fsmeta EROFS artifacts removed from disk.
-    pub fsmeta_removed: u32,
-    /// VMDK descriptor artifacts removed from disk.
-    pub vmdk_removed: u32,
-    /// Best-effort count of bytes reclaimed from deleted on-disk artifacts.
-    pub bytes_reclaimed: Option<u64>,
-    /// Independently locked image references, manifests, or layers skipped because they are busy.
-    pub skipped_in_use: u32,
-}
-
 //--------------------------------------------------------------------------------------------------
 // Methods: ImageHandle
 //--------------------------------------------------------------------------------------------------
@@ -306,18 +287,6 @@ impl Image {
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(Operation::ImageRemove))?;
         Self::remove_local(local, reference, force).await
-    }
-
-    /// Remove cached image data that is not used by any sandbox or indexed snapshot.
-    ///
-    /// If a later cleanup batch fails, the error message includes removal counts from
-    /// completed batches. The failing batch may have made additional progress.
-    pub async fn prune() -> MicrosandboxResult<ImagePruneReport> {
-        let backend = crate::context::configured_context_async().await;
-        let local = backend
-            .as_local()
-            .ok_or_else(|| MicrosandboxError::local_only(Operation::ImagePrune))?;
-        Self::prune_local(local).await
     }
 
     /// Load images from a local archive into the active local backend's cache.
@@ -819,6 +788,12 @@ async fn try_persist_fast_path(
 
     Ok(Some(image_ref_model.id))
 }
+
+//--------------------------------------------------------------------------------------------------
+// Re-Exports
+//--------------------------------------------------------------------------------------------------
+
+pub use cleanup::{ImagePruneOptions, ImagePruneReport};
 
 //--------------------------------------------------------------------------------------------------
 // Tests

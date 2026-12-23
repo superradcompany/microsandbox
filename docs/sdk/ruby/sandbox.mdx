@@ -138,6 +138,14 @@ Create and start a sandbox. An existing name is an error unless replacement is r
     <div className="msb-param-desc">Secret injection entries; see the Networking reference.</div>
   </div>
   <div className="msb-param">
+    <div className="msb-param-key"><code>secret_defaults</code><span className="msb-type">Hash</span></div>
+    <div className="msb-param-desc">Sandbox-wide placeholder passthrough hosts and blocking action.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>allow_secret_placeholders_for</code><span className="msb-type">Array&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Hosts that may receive unchanged secret placeholders by default.</div>
+  </div>
+  <div className="msb-param">
     <div className="msb-param-key"><code>quiet_logs</code><span className="msb-type">Boolean</span></div>
     <div className="msb-param-desc">Suppress sandbox log output.</div>
   </div>
@@ -591,6 +599,18 @@ Wait for termination without a built-in timeout.
     <div className="msb-param-desc">Stop result with string keys; see Stop result below.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">event_stream()</span>
+
+```ruby
+sandbox.event_stream(categories: [], since: nil, from_cursor: nil, until: nil, follow: false) # => EventStream
+```
+
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+
+Use strings or symbols such as `[:network]` for `categories`. Specify a `since` timestamp in RFC 3339 format or a `from_cursor` from a prior event. `until` is an exclusive RFC 3339 timestamp.
+
+Each `SandboxEvent` exposes `version`, `sandbox`, `run_id` (which may be `nil`), `timestamp_ms`, `cursor`, `category`, `kind`, `outcome`, and `details`. `details` is a hash with string keys, including `destination`, `direction`, and `protocol`. `each` closes the stream when iteration ends. When reading with `next`, call `close` when done. `next` returns `nil` at end of stream.
 
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">ping()</span>
 
@@ -1331,6 +1351,25 @@ SOCKS proxy configuration; see the Networking reference.
     <div className="msb-param-desc">The builder, for chaining.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">record_events()</span>
+
+```ruby
+builder.record_events([:network]) # => SandboxBuilder
+```
+
+Use `[:network]` to record network policy denials. `Sandbox.create` and snapshot `spawn_sandbox` also accept `record_events:`. Omit the setting to inherit local defaults, or pass `[]` to opt out of user defaults. Managed settings take precedence. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/events#network-policy-events)
+
+#### <span className="msb-recv">builder.</span><span className="msb-hn">record_event_filters()</span>
+
+```ruby
+builder.record_event_filters([{category: :network, kind: :secret, outcomes: [:substituted]}])
+```
+
+Set recording filters for this sandbox. `Sandbox.create` and snapshot
+`spawn_sandbox` accept the same list as `record_event_filters:`. Pass an empty
+list to disable recording. Supply one recording keyword per call.
+[Network policy events](/sandboxes/events#network-policy-events)
 
 #### <span className="msb-recv">builder.</span><span className="msb-hn">quiet_logs()</span>
 

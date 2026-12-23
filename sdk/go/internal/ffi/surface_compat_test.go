@@ -133,7 +133,34 @@ func TestSandboxRlimitsConnectOrCreateRejectedBeforeMarker(t *testing.T) {
 	}
 }
 
-// The positive side: a current native library exposes all three markers.
+func TestEventRecordingFiltersRefuseOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	filters := []EventRecordingFilter{{Category: "network", Kind: "secret"}}
+	_, err := CreateSandbox(context.Background(), "event-filter-compat", CreateOptions{RecordEventFilters: &filters})
+	expectUnsupported(t, err)
+	_, err = RestoreSandbox(context.Background(), "event-filter-compat", RestoreOptions{RecordEventFilters: &filters})
+	expectUnsupported(t, err)
+}
+
+func TestHostSecretStoreRefusesOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	ctx := context.Background()
+	contextHandle := &Context{}
+	expectUnsupported(t, contextHandle.SetSecret("team/api-key", "value"))
+	expectUnsupported(t, contextHandle.VerifySecretReference(ctx, "team/api-key"))
+	expectUnsupported(t, contextHandle.RemoveSecret("team/api-key"))
+	_, err := contextHandle.SecretStoreStatus(ctx)
+	expectUnsupported(t, err)
+}
+
+func TestSandboxSecretPassthroughRefusesOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	opts := CreateOptions{AllowSecretPlaceholdersFor: []string{"api.anthropic.com"}}
+	_, err := CreateSandbox(context.Background(), "secret-passthrough-compat", opts)
+	expectUnsupported(t, err)
+}
+
+// A current native library exposes the capability markers.
 func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	path := os.Getenv("MSB_CURRENT_SURFACE_NATIVE")
 	if path == "" {
@@ -163,7 +190,16 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	if err := library.requireSandboxRlimits(); err != nil {
 		t.Errorf("sandbox rlimit marker missing: %v", err)
 	}
+	if err := library.RequireEventRecordingFilters(); err != nil {
+		t.Errorf("event recording filters marker missing: %v", err)
+	}
+	if err := library.CheckSandboxSecretPassthrough([]string{"api.anthropic.com"}); err != nil {
+		t.Errorf("sandbox secret passthrough marker missing: %v", err)
+	}
 	if !library.hasFsListOwned() {
 		t.Error("msb_fs_list_owned symbol missing from current native library")
+	}
+	if err := library.requireHostSecretStore(); err != nil {
+		t.Errorf("host secret-store marker missing: %v", err)
 	}
 }

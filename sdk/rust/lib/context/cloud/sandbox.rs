@@ -14,7 +14,10 @@ use crate::context::{
     sandbox::{LogStream, MetricsStream, SandboxIdentity, SandboxOps, SandboxRecordPage},
 };
 use crate::error::{Operation, UnsupportedReason};
-use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
+use crate::logs::{
+    BootError, EventStream, EventStreamOptions, EventStreamScope, LogEntry, LogOptions,
+    LogStreamOptions,
+};
 use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{
     OciRootfsSource, RestartOptions, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig,
@@ -595,6 +598,21 @@ impl SandboxOps for RemoteContext {
         Box::pin(async move { RemoteContext::log_stream(self, name, opts).await })
     }
 
+    fn event_stream<'a>(
+        &'a self,
+        _scope: EventStreamScope<'a>,
+        _opts: &'a EventStreamOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<EventStream>> {
+        Box::pin(async {
+            Err(MicrosandboxError::unsupported(
+                Operation::SandboxEventStream,
+                UnsupportedReason::NotAvailable(
+                    "sandbox events are unavailable in the cloud".into(),
+                ),
+            ))
+        })
+    }
+
     fn follow_logs<'a>(
         &'a self,
         _backend: Arc<dyn Context>,
@@ -910,6 +928,9 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         )
     };
 
+    if config.records_network_policy_events() {
+        return Err(unsupported("record_events (local-only)"));
+    }
     if config.spec.resources.nested_virt == Some(true) {
         return Err(unsupported("nested_virt (local-only)"));
     }
@@ -1325,6 +1346,31 @@ mod tests {
 
         assert_eq!(backend.default_stop_timeout(), Duration::from_secs(360));
         assert!(!backend.should_force_kill_after_stop_timeout());
+    }
+
+    #[tokio::test]
+    async fn cloud_sandbox_handles_report_event_streaming_as_unsupported() {
+        let backend =
+            Arc::new(test_support::cloud_backend("http://127.0.0.1:1", "test-key").unwrap());
+        let cloud: CloudCreateSandboxResponse =
+            serde_json::from_str(CLOUD_SANDBOX_RESPONSE_FIXTURE).unwrap();
+        let config = sandbox_config_from_cloud(&cloud).unwrap();
+        let record = SandboxRecord::from_cloud(backend.clone(), cloud.clone()).unwrap();
+        let sandbox = Sandbox::from_cloud(backend, cloud, config);
+        let opts = EventStreamOptions::default();
+
+        for result in [
+            record.event_stream(&opts).await,
+            sandbox.event_stream(&opts).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(MicrosandboxError::Unsupported {
+                    op: Operation::SandboxEventStream,
+                    reason: UnsupportedReason::NotAvailable(_),
+                })
+            ));
+        }
     }
 
     type ConfigMutation = fn(&mut SandboxConfig);
@@ -2821,9 +2867,10 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[tokio::test]
-    async fn cloud_create_request_accepts_tls_enabled_by_secret_helper() {
+    async fn cloud_create_request_preserves_secret_passthrough_defaults() {
         let config = SandboxBuilder::new("agent-1")
             .image("python:3.12")
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"))
             .secret_env("API_KEY", "secret", "api.example.com")
             .build()
             .await
@@ -2831,14 +2878,12 @@ mod tests {
 
         let req = CloudCreateBody::try_from(config).unwrap();
 
+        let secrets = req.spec.sandbox_spec().network.secrets.as_ref().unwrap();
+        assert_eq!(secrets.entries.len(), 1);
+        let hosts = serde_json::to_value(&secrets.passthrough_hosts).unwrap();
         assert_eq!(
-            req.spec
-                .sandbox_spec()
-                .network
-                .secrets
-                .as_ref()
-                .map(|secrets| secrets.entries.len()),
-            Some(1),
+            hosts,
+            serde_json::json!([{ "type": "exact", "value": "api.anthropic.com" }])
         );
     }
 

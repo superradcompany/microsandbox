@@ -1,5 +1,5 @@
 import { inspect } from "node:util";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   ClientError, decodeEnvelope, encodeEnvelope, encodeFrame, encodeRecord,
   type ByteTransport, type ConnectContext, type Connector,
@@ -208,6 +208,38 @@ it.each([{ name: "json+cbor", reply: cborCaps }, { name: "cbor only", reply: cbo
   expect(dialer.transports.map(transport => transport.writes)).toEqual([1, 4]);
   await client.clone().close();
   expect(client.isClosed()).toBe(true);
+});
+
+it.each(["timeout", "cancelled"] as const)("reports %s while waiting for a framed reply", async code => {
+  let sent!: () => void;
+  const dispatched = new Promise<void>(resolve => { sent = resolve; });
+  const dialer = new Dialer(index => new Transport((data, transport) => {
+    if (index === 0) { transport.feed(bytes(cborCaps)); return; }
+    const envelope = decodeEnvelope(data.subarray(9));
+    if (envelope.t === "control.hello") {
+      transport.feed(packet(0, "control.welcome", { protocol: "msb.control", generation: 1, max_frame_size: 4096, max_in_flight: 4 }));
+    } else {
+      expect(envelope.t).toBe("control.capabilities");
+      sent();
+    }
+  }));
+  const client = await ControlConnection.connectConnector(dialer);
+  const abort = new AbortController();
+
+  vi.useFakeTimers();
+  try {
+    const request = client.requestTyped(new GetCapabilities(), { requestTimeoutMs: 20, signal: abort.signal }).catch(error => error);
+    await dispatched;
+    if (code === "cancelled") abort.abort();
+    else await vi.advanceTimersByTimeAsync(20);
+
+    expect(await request).toMatchObject({ code, delivery: "unknown" });
+    expect(dialer.transports[1]!.writes).toBe(2); // Hello and one request.
+    expect(client.isClosed()).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    await client.close();
+  }
 });
 
 it("never guesses legacy support from malformed, negative or unsupported discovery", async () => {
@@ -451,19 +483,40 @@ it("retained capture probes the actual framed peer and keeps legacy operations u
   }
 });
 
-it("retained capture probe timeout never claims the mutation was sent", async () => {
+it.each(["probe", "mutation"] as const)("retained capture reports timeout during the %s with the mutation's delivery", async phase => {
   const { CreateDiskCheckpoint } = await import("../src/index.js");
   const dialer = new Dialer(index => new Transport((data, transport) => {
     if (index === 0) { transport.feed(bytes(cborCaps)); return; }
+    const id = new DataView(data.buffer, data.byteOffset).getUint32(4);
     const envelope = decodeEnvelope(data.subarray(9));
-    if (envelope.t === "control.hello") transport.feed(packet(0, "control.welcome", { protocol: "msb.control", generation: 2, max_frame_size: 4096, max_in_flight: 4 }));
-    else expect(envelope.t).toBe("control.capabilities"); // No response: exhaust the one operation budget.
+    if (envelope.t === "control.hello") {
+      transport.feed(packet(0, "control.welcome", { protocol: "msb.control", generation: 2, max_frame_size: 4096, max_in_flight: 4 }));
+    } else if (envelope.t === "control.capabilities") {
+      if (phase === "mutation") {
+        setTimeout(() => transport.feed(encodeFrame({ id, flags: 1, body: encodeEnvelope({
+          v: 2, t: "control.capabilities.result", p: encodeRecord({ ...caps, configuration_capture: true }),
+        }) })), 10);
+      }
+    } else {
+      expect(envelope.t).toBe("control.disk.checkpoint.create");
+    }
   }));
   const client = await ControlConnection.connectConnector(dialer);
-  await expect(client.requestTyped(new CreateDiskCheckpoint({ checkpoint_id: "capture", retain_configuration: true }), { requestTimeoutMs: 20 }))
-    .rejects.toMatchObject({ code: "timeout", delivery: "not_sent" });
-  expect(dialer.transports[1]!.writes).toBe(2); // Handshake and read-only probe only.
-  await client.close();
+
+  vi.useFakeTimers();
+  try {
+    const request = new CreateDiskCheckpoint({ checkpoint_id: "capture", retain_configuration: true });
+    let result: unknown;
+    const pending = client.requestTyped(request, { requestTimeoutMs: 20 }).catch(error => { result = error; });
+    await vi.advanceTimersByTimeAsync(20);
+
+    expect(result).toMatchObject({ code: "timeout", delivery: phase === "probe" ? "not_sent" : "unknown" });
+    expect(dialer.transports[1]!.writes).toBe(phase === "probe" ? 2 : 3);
+    await pending;
+  } finally {
+    vi.useRealTimers();
+    await client.close();
+  }
 });
 
 

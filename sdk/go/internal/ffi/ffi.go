@@ -147,6 +147,10 @@ typedef char *(*msb_context_operation_fn)(uint64_t, uint64_t, const char *, uint
 typedef void (*msb_context_release_fn)(uint64_t);
 typedef msb_context_operation_fn msb_resource_operation_fn;
 typedef msb_context_release_fn msb_resource_release_fn;
+typedef char *(*msb_secret_store_status_fn)(uint64_t, uint64_t, uint8_t *, size_t);
+typedef char *(*msb_secret_store_verify_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
+typedef char *(*msb_secret_store_set_fn)(uint64_t, uint64_t, const char *, const uint8_t *, size_t, uint8_t *, size_t);
+typedef char *(*msb_secret_store_remove_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef msb_sandbox_list_fn msb_sandbox_resource_list_fn;
 typedef char *(*msb_sandbox_resource_operation_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef msb_sandbox_resource_operation_fn msb_sandbox_resource_wait_for_status_fn;
@@ -225,6 +229,7 @@ typedef char *(*msb_sandbox_handle_metrics_fn)(uint64_t cancel_id, const char *n
 typedef char *(*msb_sandbox_logs_fn)(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_handle_logs_fn)(uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_log_stream_fn)(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len);
+typedef msb_sandbox_log_stream_fn msb_sandbox_event_stream_fn;
 typedef char *(*msb_sandbox_handle_log_stream_fn)(uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_log_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_log_close_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -243,6 +248,8 @@ typedef char *(*msb_image_list_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_
 typedef char *(*msb_image_inspect_fn)(uint64_t cancel_id, const char *reference, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_image_remove_fn)(uint64_t cancel_id, const char *reference, bool force, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_image_prune_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_image_prune_with_options_fn)(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len);
+typedef bool (*msb_image_prune_supports_cache_dir_fn)(void);
 typedef char *(*msb_snapshot_object_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef char *(*msb_snapshot_object_owned_fn)(uint64_t, uint64_t, const char *, uint8_t **, size_t *);
 typedef void (*msb_snapshot_object_close_fn)(uint64_t);
@@ -368,6 +375,10 @@ struct msb_library {
     msb_context_create_fn ptr_msb_context_create;
     msb_context_operation_fn ptr_msb_context_operation;
     msb_context_release_fn ptr_msb_context_release;
+    msb_secret_store_status_fn ptr_msb_secret_store_status;
+    msb_secret_store_verify_fn ptr_msb_secret_store_verify;
+    msb_secret_store_set_fn ptr_msb_secret_store_set;
+    msb_secret_store_remove_fn ptr_msb_secret_store_remove;
     msb_sandbox_list_fn ptr_msb_sandbox_resource_list;
     msb_sandbox_resource_operation_fn ptr_msb_sandbox_resource_operation;
     msb_sandbox_resource_operation_fn ptr_msb_sandbox_resource_wait_for_status;
@@ -437,6 +448,7 @@ struct msb_library {
     msb_sandbox_logs_fn ptr_msb_sandbox_logs;
     msb_sandbox_handle_logs_fn ptr_msb_sandbox_handle_logs;
     msb_sandbox_log_stream_fn ptr_msb_sandbox_log_stream;
+    msb_sandbox_log_stream_fn ptr_msb_sandbox_event_stream;
     msb_sandbox_handle_log_stream_fn ptr_msb_sandbox_handle_log_stream;
     msb_log_recv_fn ptr_msb_log_recv;
     msb_log_close_fn ptr_msb_log_close;
@@ -469,6 +481,8 @@ struct msb_library {
     msb_image_inspect_fn ptr_msb_image_inspect;
     msb_image_remove_fn ptr_msb_image_remove;
     msb_image_prune_fn ptr_msb_image_prune;
+    msb_image_prune_with_options_fn ptr_msb_image_prune_with_options;
+    msb_image_prune_supports_cache_dir_fn ptr_msb_image_prune_supports_cache_dir;
     msb_service_create_fn ptr_msb_service_create;
     msb_service_get_fn ptr_msb_service_get;
     msb_service_list_fn ptr_msb_service_list;
@@ -513,6 +527,10 @@ bool provider_has_secret_policy_modification(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_secret_policy_modification") != NULL;
 }
 bool has_secret_policy_modification(void) { return provider_has_secret_policy_modification(&default_library); }
+
+bool provider_has_sandbox_secret_passthrough(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_sandbox_secret_passthrough") != NULL;
+}
 
 bool provider_has_resize_operations(msb_library *library) { return library->ptr_msb_sandbox_resize_operations != NULL; }
 bool has_resize_operations(void) { return provider_has_resize_operations(&default_library); }
@@ -667,6 +685,10 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE_OPTIONAL(msb_context_create);
 	RESOLVE_OPTIONAL(msb_context_operation);
 	RESOLVE_OPTIONAL(msb_context_release);
+	RESOLVE_OPTIONAL(msb_secret_store_status);
+	RESOLVE_OPTIONAL(msb_secret_store_verify);
+	RESOLVE_OPTIONAL(msb_secret_store_set);
+	RESOLVE_OPTIONAL(msb_secret_store_remove);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_list);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_operation);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_wait_for_status);
@@ -740,6 +762,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_sandbox_logs);
 	RESOLVE(msb_sandbox_handle_logs);
 	RESOLVE(msb_sandbox_log_stream);
+	RESOLVE_OPTIONAL(msb_sandbox_event_stream);
 	RESOLVE(msb_sandbox_handle_log_stream);
 	RESOLVE(msb_log_recv);
 	RESOLVE(msb_log_close);
@@ -772,6 +795,8 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_image_inspect);
 	RESOLVE(msb_image_remove);
 	RESOLVE(msb_image_prune);
+	RESOLVE_OPTIONAL(msb_image_prune_with_options);
+	RESOLVE_OPTIONAL(msb_image_prune_supports_cache_dir);
 	RESOLVE_OPTIONAL(msb_storage_usage);
 	RESOLVE_OPTIONAL(msb_snapshot_object);
 	RESOLVE_OPTIONAL(msb_snapshot_object_owned);
@@ -1023,6 +1048,26 @@ char * provider_call_msb_context_operation(msb_library *library, uint64_t cancel
 char * call_msb_context_operation(uint64_t cancel, uint64_t handle, const char *request, uint8_t *buf, size_t len) { return provider_call_msb_context_operation(&default_library, cancel, handle, request, buf, len); }
 void provider_call_msb_context_release(msb_library *library, uint64_t handle) { if (library->ptr_msb_context_release) library->ptr_msb_context_release(handle); }
 void call_msb_context_release(uint64_t handle) { provider_call_msb_context_release(&default_library, handle); }
+bool provider_has_host_secret_store(msb_library *library) {
+	return library->handle
+		&& dlsym(library->handle, "msb_supports_host_secret_store") != NULL
+		&& library->ptr_msb_secret_store_status != NULL
+		&& library->ptr_msb_secret_store_verify != NULL
+		&& library->ptr_msb_secret_store_set != NULL
+		&& library->ptr_msb_secret_store_remove != NULL;
+}
+char * provider_call_msb_secret_store_status(msb_library *library, uint64_t cancel_id, uint64_t context_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_status ? library->ptr_msb_secret_store_status(cancel_id, context_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_verify(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_verify ? library->ptr_msb_secret_store_verify(cancel_id, context_handle, reference, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_set(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, const uint8_t *value, size_t value_len, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_set ? library->ptr_msb_secret_store_set(cancel_id, context_handle, reference, value, value_len, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_remove(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_remove ? library->ptr_msb_secret_store_remove(cancel_id, context_handle, reference, buf, buf_len) : NULL;
+}
 int provider_has_sandbox_resource_wait(msb_library *library) {
     return library->ptr_msb_sandbox_resource_wait_for_status != NULL;
 }
@@ -1330,6 +1375,13 @@ char * provider_call_msb_sandbox_log_stream(msb_library *library, uint64_t cance
 	return library->ptr_msb_sandbox_log_stream ? library->ptr_msb_sandbox_log_stream(cancel_id, handle, opts_json, buf, buf_len) : NULL;
 }
 char * call_msb_sandbox_log_stream(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_sandbox_log_stream(&default_library, cancel_id, handle, opts_json, buf, buf_len); }
+bool provider_has_event_recording_filters(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_event_recording_filters") != NULL;
+}
+bool provider_has_event_stream(msb_library *library) { return library->ptr_msb_sandbox_event_stream != NULL; }
+char * provider_call_msb_sandbox_event_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_sandbox_event_stream(cancel_id, handle, opts_json, buf, buf_len);
+}
 char * provider_call_msb_sandbox_handle_log_stream(msb_library *library, uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_handle_log_stream ? library->ptr_msb_sandbox_handle_log_stream(cancel_id, name, opts_json, buf, buf_len) : NULL;
 }
@@ -1510,6 +1562,14 @@ char * provider_call_msb_storage_prune(msb_library *library, uint64_t cancel_id,
 	return library->ptr_msb_storage_prune ? library->ptr_msb_storage_prune(cancel_id, options_json, buf, buf_len) : NULL;
 }
 char * call_msb_storage_prune(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_storage_prune(&default_library, cancel_id, options_json, buf, buf_len); }
+bool provider_has_msb_image_prune_with_options(msb_library *library) { return library->ptr_msb_image_prune_with_options != NULL; }
+bool has_msb_image_prune_with_options(void) { return provider_has_msb_image_prune_with_options(&default_library); }
+bool provider_has_msb_image_prune_supports_cache_dir(msb_library *library) { return library->ptr_msb_image_prune_supports_cache_dir != NULL && library->ptr_msb_image_prune_supports_cache_dir(); }
+bool has_msb_image_prune_supports_cache_dir(void) { return provider_has_msb_image_prune_supports_cache_dir(&default_library); }
+char * provider_call_msb_image_prune_with_options(msb_library *library, uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_image_prune_with_options ? library->ptr_msb_image_prune_with_options(cancel_id, options_json, buf, buf_len) : NULL;
+}
+char * call_msb_image_prune_with_options(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_image_prune_with_options(&default_library, cancel_id, options_json, buf, buf_len); }
 char * provider_call_msb_image_load(msb_library *library, uint64_t cancel_id, const char *input_path, const char *tags_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_image_load ? library->ptr_msb_image_load(cancel_id, input_path, tags_json, buf, buf_len) : NULL;
 }
@@ -2177,6 +2237,14 @@ type SandboxPage struct {
 	NextCursor *string    `json:"next_cursor"`
 }
 
+// EventRecordingFilter is the native JSON representation of a recording selector.
+type EventRecordingFilter struct {
+	Category   string    `json:"category"`
+	Kind       string    `json:"kind,omitempty"`
+	Outcomes   *[]string `json:"outcomes,omitempty"`
+	Directions *[]string `json:"directions,omitempty"`
+}
+
 // CreateOptions matches the JSON payload shape expected by msb_sandbox_create.
 // Zero-valued scalar fields are omitted; pointer fields preserve explicit zero.
 // The Rust side applies defaults when optional fields are absent.
@@ -2211,6 +2279,7 @@ type CreateOptions struct {
 	Cmd                     *[]string            `json:"cmd,omitempty"`
 	Init                    *InitOptions         `json:"init,omitempty"`
 	LogLevel                string               `json:"log_level,omitempty"`
+	RecordEvents            *[]string            `json:"record_events,omitempty"`
 	QuietLogs               bool                 `json:"quiet_logs,omitempty"`
 	Scripts                 map[string]string    `json:"scripts,omitempty"`
 	PullPolicy              string               `json:"pull_policy,omitempty"`
@@ -2237,6 +2306,9 @@ type CreateOptions struct {
 	Secrets         []SecretOptions       `json:"secrets,omitempty"`
 	Patches         []PatchOptions        `json:"patches,omitempty"`
 	Volumes         map[string]MountSpec  `json:"volumes,omitempty"`
+
+	RecordEventFilters         *[]EventRecordingFilter `json:"record_event_filters,omitempty"`
+	AllowSecretPlaceholdersFor []string                `json:"allow_secret_placeholders_for,omitempty"`
 }
 
 // InitOptions describes a guest PID-1 init handoff.
@@ -2624,6 +2696,7 @@ type LogEntry struct {
 // LogStreamOptions configures a live log stream. `SinceMs` and
 // `FromCursor` are mutually exclusive.
 type LogStreamOptions struct {
+	Categories []string `json:"categories,omitempty"`
 	Sources    []string `json:"sources,omitempty"`
 	SinceMs    *int64   `json:"since_ms,omitempty"`
 	FromCursor *string  `json:"from_cursor,omitempty"`
@@ -4260,8 +4333,19 @@ type LogStreamHandle struct {
 // LogStream starts a log stream against a live sandbox handle. Caller must
 // Close the returned handle to release Rust-side resources.
 func (s *Sandbox) LogStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error) {
+	return s.openLogStream(ctx, opts, false)
+}
+
+func (s *Sandbox) EventStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error) {
+	return s.openLogStream(ctx, opts, true)
+}
+
+func (s *Sandbox) openLogStream(ctx context.Context, opts LogStreamOptions, events bool) (*LogStreamHandle, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if events && !bool(C.provider_has_event_stream(s.lib().table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "sandbox events require a newer native SDK library"}
 	}
 	cOpts, err := logStreamOptionsJSON(opts)
 	if err != nil {
@@ -4269,6 +4353,9 @@ func (s *Sandbox) LogStream(ctx context.Context, opts LogStreamOptions) (*LogStr
 	}
 	defer C.free(unsafe.Pointer(cOpts))
 	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		if events {
+			return C.provider_call_msb_sandbox_event_stream(s.lib().table, cancelID, s.h(), cOpts, buf, bufLen)
+		}
 		return C.provider_call_msb_sandbox_log_stream(s.lib().table, cancelID, s.h(), cOpts, buf, bufLen)
 	})
 	if err != nil {
@@ -4297,30 +4384,44 @@ func SandboxHandleLogStream(
 // nil when the stream has ended (snapshot drained, until reached, or fatal
 // stream error has already been surfaced on a prior call).
 func (h *LogStreamHandle) Recv(ctx context.Context) (*LogEntry, error) {
-	if err := h.lib().ensureLoaded(); err != nil {
+	var entry LogEntry
+	more, err := h.receive(ctx, &entry)
+	if err != nil || !more {
 		return nil, err
+	}
+	return &entry, nil
+}
+
+func (h *LogStreamHandle) RecvEvent(ctx context.Context, event any) (bool, error) {
+	return h.receive(ctx, event)
+}
+
+func (h *LogStreamHandle) receive(ctx context.Context, entry any) (bool, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return false, err
 	}
 	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_log_recv(h.lib().table, cancelID, h.handle, buf, bufLen)
 	})
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	var done struct {
 		Done bool `json:"done"`
 	}
-	if jerr := json.Unmarshal([]byte(out), &done); jerr == nil && done.Done {
-		return nil, nil
+	if err := json.Unmarshal([]byte(out), &done); err != nil {
+		return false, fmt.Errorf("parse log_recv response: %w", err)
 	}
-	var entry LogEntry
-	if err := json.Unmarshal([]byte(out), &entry); err != nil {
-		return nil, fmt.Errorf("parse log_recv response: %w", err)
+	if done.Done {
+		return false, nil
 	}
-	return &entry, nil
+	if err := json.Unmarshal([]byte(out), entry); err != nil {
+		return false, fmt.Errorf("parse log_recv response: %w", err)
+	}
+	return true, nil
 }
 
-// Close drops the stream handle. The background Rust task stops when the
-// channel is closed.
+// Close drops the stream handle, waking a pending read and stopping the driver.
 func (h *LogStreamHandle) Close() error {
 	if err := h.lib().ensureLoaded(); err != nil {
 		return err
@@ -5158,6 +5259,8 @@ type ImagePruneReportInfo struct {
 	LayersRemoved    uint32  `json:"layers_removed"`
 	FsmetaRemoved    uint32  `json:"fsmeta_removed"`
 	VMDKRemoved      uint32  `json:"vmdk_removed"`
+	FlatRefsRemoved  uint32  `json:"flat_refs_removed"`
+	FlatBlobsRemoved uint32  `json:"flat_blobs_removed"`
 	BytesReclaimed   *uint64 `json:"bytes_reclaimed"`
 }
 
@@ -5819,8 +5922,47 @@ func (library *Library) RequireSandboxRlimits() error {
 	return library.requireSandboxRlimits()
 }
 
+// RequireEventRecordingFilters refuses requested filters on an older native library.
+func (library *Library) RequireEventRecordingFilters() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_event_recording_filters(library.table)) {
+		return &Error{Kind: KindUnsupportedOperation, Message: "event recording filters require a newer native SDK library"}
+	}
+	return nil
+}
+
+// CheckSandboxSecretPassthrough checks support before opening a creation progress handle or dispatching.
+func (library *Library) CheckSandboxSecretPassthrough(hosts []string) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_sandbox_secret_passthrough(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "sandbox-wide secret placeholder passthrough requires an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if opts.RecordEventFilters != nil {
+		if err := library.RequireEventRecordingFilters(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.RecordEvents != nil && !bool(C.provider_has_event_stream(library.table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "recording events requires a newer native SDK library"}
+	}
+	if err := library.CheckSandboxSecretPassthrough(opts.AllowSecretPlaceholdersFor); err != nil {
 		return nil, err
 	}
 	if connectOrCreate && len(opts.Rlimits) > 0 {
@@ -5886,6 +6028,9 @@ func (library *Library) RestoreSandbox(ctx context.Context, name string, opts Re
 	}
 	if !bool(C.provider_has_sandbox_restore(library.table)) {
 		return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support Sandbox restore; update the native SDK"}
+	}
+	if opts.RecordEvents != nil && !bool(C.provider_has_event_stream(library.table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "recording events requires a newer native SDK library"}
 	}
 
 	optsJSON, err := json.Marshal(opts)
