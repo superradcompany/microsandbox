@@ -476,6 +476,32 @@ class LogReadSource(StrEnum):
 # --------------------------------------------------------------------------------------------------
 
 
+NetworkEventOutcome: TypeAlias = Literal[
+    "allowed",
+    "denied",
+    "substituted",
+    "blocked",
+    "blocked_and_logged",
+    "blocked_and_terminated",
+    "passthrough",
+]
+
+
+class _NetworkEventFilterRequired(TypedDict):
+    category: Literal["network"]
+
+
+class NetworkEventFilter(_NetworkEventFilterRequired, total=False):
+    """Filter for recording network policy events."""
+
+    kind: Literal["dns", "connection", "secret"]
+    outcomes: Sequence[NetworkEventOutcome]
+    directions: Sequence[Literal["egress", "ingress", "any"]]
+
+
+EventRecordingSelector: TypeAlias = Literal["network"] | NetworkEventFilter
+
+
 class _InitOptionsRequired(TypedDict):
     cmd: str
 

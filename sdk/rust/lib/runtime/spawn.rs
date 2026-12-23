@@ -66,6 +66,8 @@ use microsandbox_runtime::vm::{MetricsSlotHandoff, StartupCommand};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
 use microsandbox_types::{CommandResolutionError, SandboxLogLevel, resolve_default_command};
+#[cfg(unix)]
+use microsandbox_utils::event_retention::{EventRetention, MAX_AGE_ENV, MAX_BYTES_ENV};
 use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
 
 use super::lifecycle::acquire_sandbox_lifecycle_guard;
@@ -208,6 +210,28 @@ pub enum SpawnMode {
 //--------------------------------------------------------------------------------------------------
 
 impl LocalContext {
+    /// Verify the recording capability before an existing sandbox's state changes.
+    pub(crate) async fn validate_event_recording_before_start(
+        &self,
+        enabled: bool,
+    ) -> MicrosandboxResult<()> {
+        if !enabled {
+            return Ok(());
+        }
+        #[cfg(feature = "embed-binaries")]
+        let runtime = crate::setup::ensure_runtime(
+            self.config(),
+            crate::setup::InstallOptions {
+                source: crate::setup::InstallSource::EmbeddedArchive,
+                ..Default::default()
+            },
+        )
+        .await?;
+        #[cfg(not(feature = "embed-binaries"))]
+        let runtime = crate::setup::resolve_runtime(self.config())?;
+        launch_contract::validate_network_policy_events(&runtime.msb_path, enabled).await
+    }
+
     /// Complete filesystem preparation while its storage owner is still held.
     pub(crate) async fn prepare_sandbox_launch(
         &self,
@@ -295,6 +319,15 @@ impl LocalContext {
         mode: SpawnMode,
         lifecycle_guard: Option<SandboxLifecycleGuard>,
     ) -> MicrosandboxResult<(ProcessHandle, PathBuf)> {
+        let effective = self.launch_network_event_recording(config);
+        let mut overridden;
+        let config = if effective == &config.network_event_recording {
+            config
+        } else {
+            overridden = config.clone();
+            overridden.network_event_recording = effective.clone();
+            &overridden
+        };
         let lifecycle_guard = match lifecycle_guard {
             Some(guard) => Some(guard),
             None => Some(
@@ -369,6 +402,11 @@ impl LocalContext {
                 .resolve_network(network)
                 .await?
         };
+        launch_contract::validate_network_policy_events(
+            &resolved_runtime.msb_path,
+            config.records_network_policy_events(),
+        )
+        .await?;
         launch_contract::validate_exec_limits(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_guest_clock(&resolved_runtime.msb_path, config).await?;
         launch_contract::validate_mount_cache(&resolved_runtime.msb_path, config).await?;
@@ -706,6 +744,12 @@ impl LocalContext {
         // A detached runtime's Windows creation flags are set by `spawn_runtime_command`.
         let mut cmd = Command::new(&msb_path);
         cmd.args(visible);
+        #[cfg(unix)]
+        if config.records_network_policy_events() {
+            let retention = self.config_sources().event_retention();
+            cmd.env(MAX_AGE_ENV, EventRetention::format_age(retention.max_age));
+            cmd.env(MAX_BYTES_ENV, retention.max_bytes.to_string());
+        }
         if config.storage_reader.is_some() {
             // An old executable rejects this argument during CLI parsing, before opening a disk,
             // even if an installation changes after the SDK's earlier capability probe.
@@ -2619,6 +2663,12 @@ fn machine_cli_args(
     // An explicit argv requirement instead fails in its command parser, before any VM exists.
     if config.checkpoint_restore.is_some() {
         visible.push(OsString::from("--restore"));
+    }
+
+    if config.records_network_policy_events() {
+        visible.push(OsString::from("--network-policy-events"));
+        visible.push(OsString::from("--network-policy-event-filters"));
+        visible.push(serde_json::to_string(&config.network_event_recording)?.into());
     }
 
     if let Some(log_level) = config.spec.runtime.log_level {

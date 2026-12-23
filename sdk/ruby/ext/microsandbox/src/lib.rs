@@ -1,5 +1,6 @@
 mod context;
 mod core_error;
+mod events;
 mod jobs;
 mod services;
 mod snapshot_group;
@@ -897,6 +898,8 @@ fn apply_builder_options(
         "secret_defaults",
         "allow_secret_placeholders_for",
         "quiet_logs",
+        "record_events",
+        "record_event_filters",
         "entrypoint",
         "init",
         "pull_policy",
@@ -905,6 +908,9 @@ fn apply_builder_options(
     ];
     reject_unknown_keywords(ruby, kwargs, ALLOWED)?;
 
+    if let Some(filters) = events::recording_option(ruby, kwargs)? {
+        builder = builder.record_event_filters(filters);
+    }
     if let Some(v) = keyword::<String>(kwargs, "image")? {
         builder = builder.image(v);
     }
@@ -2960,6 +2966,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     let snapshot = module.define_class("Checkpoint", ruby.class_object())?;
     snapshot_group::register(ruby, module)?;
     snapshot_spawn::register(ruby, module)?;
+    events::register(ruby, module, sandbox, builder)?;
     snapshot.define_singleton_method("open", function!(snapshot_open, -1))?;
     snapshot.define_singleton_method("get", function!(snapshot_get, -1))?;
     snapshot.define_singleton_method("list", function!(snapshot_list, -1))?;

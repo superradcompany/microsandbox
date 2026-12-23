@@ -11,6 +11,7 @@ use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches};
 use microsandbox::OutboundProxy;
 use microsandbox::VolumeKind;
 use microsandbox::context::{Context, LocalContext};
+use microsandbox::logs::EventCategory;
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, DiskImageFormat, FlatClone, GuestClockPolicy, MountBuilder,
     Patch, RootDiskBuilder, Sandbox, SandboxBuilder, SandboxRecord, SecurityProfile,
@@ -389,6 +390,19 @@ pub struct SandboxOpts {
     /// Log verbosity for the sandbox runtime (error, warn, info, debug, trace).
     #[arg(long)]
     pub log_level: Option<String>,
+
+    /// Record default events for each category. The network category records denials.
+    #[arg(
+        long,
+        value_name = "CATEGORY",
+        value_delimiter = ',',
+        conflicts_with = "no_record_events"
+    )]
+    pub record_events: Vec<EventCategory>,
+
+    /// Disable event recording for this sandbox.
+    #[arg(long)]
+    pub no_record_events: bool,
 
     // --- Lifecycle ---
     /// Kill the sandbox after this duration (e.g. 30s, 5m, 1h).
@@ -1253,6 +1267,8 @@ impl SandboxOpts {
             || self.root_disk.is_some()
             || self.oci_upper_size.is_some()
             || self.log_level.is_some()
+            || !self.record_events.is_empty()
+            || self.no_record_events
             || self.max_duration.is_some()
             || self.idle_timeout.is_some()
             || self.security.is_some()
@@ -1668,6 +1684,10 @@ fn apply_sandbox_opts_inner(
     // --- Log level ---
     if let Some(ref level) = opts.log_level {
         builder = builder.log_level(parse_log_level(level)?);
+    }
+
+    if opts.no_record_events || !opts.record_events.is_empty() {
+        builder = builder.record_events(opts.record_events.iter().copied());
     }
 
     // --- Lifecycle ---

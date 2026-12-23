@@ -36,6 +36,8 @@ EXPECTED_KWARGS = [
     "scripts",
     "pull_policy",
     "log_level",
+    "record_events",
+    "record_event_filters",
     "registry_auth",
     "registry_insecure",
     "registry_ca_certs",
