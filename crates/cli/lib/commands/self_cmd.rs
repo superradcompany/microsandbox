@@ -177,11 +177,13 @@ pub struct SelfUninstallArgs {
 enum UninstallCategory {
     All,
     Sandboxes,
+    Snapshots,
     Volumes,
     Cache,
     Installs,
     Database,
     Logs,
+    Events,
     Secrets,
 }
 
@@ -311,11 +313,13 @@ impl UninstallCategory {
     const ITEMS: &[Self] = &[
         Self::All,
         Self::Sandboxes,
+        Self::Snapshots,
         Self::Volumes,
         Self::Cache,
         Self::Installs,
         Self::Database,
         Self::Logs,
+        Self::Events,
         Self::Secrets,
     ];
 
@@ -323,11 +327,13 @@ impl UninstallCategory {
         match self {
             Self::All => "All — remove everything and command links",
             Self::Sandboxes => "Sandboxes — sandbox state and rootfs",
+            Self::Snapshots => "Snapshots — snapshot artifacts and groups",
             Self::Volumes => "Volumes — named volumes",
             Self::Cache => "Cache — OCI image layers",
             Self::Installs => "Installs — installed command aliases",
             Self::Database => "Database — metadata store",
             Self::Logs => "Logs — log files",
+            Self::Events => "Events — retained network policy event journals",
             Self::Secrets => "Secrets — secrets, TLS certs, and SSH keys",
         }
     }
@@ -336,11 +342,13 @@ impl UninstallCategory {
         match self {
             Self::All => "all",
             Self::Sandboxes => "sandboxes",
+            Self::Snapshots => "snapshots",
             Self::Volumes => "volumes",
             Self::Cache => "cache",
             Self::Installs => "installs",
             Self::Database => "database",
             Self::Logs => "logs",
+            Self::Events => "events",
             Self::Secrets => "secrets",
         }
     }
@@ -3460,6 +3468,9 @@ fn remove_category(base_dir: &Path, category: UninstallCategory) -> anyhow::Resu
         UninstallCategory::Sandboxes => {
             remove_subdir(base_dir, microsandbox_utils::SANDBOXES_SUBDIR, "sandboxes")
         }
+        UninstallCategory::Snapshots => {
+            remove_subdir(base_dir, microsandbox_utils::SNAPSHOTS_SUBDIR, "snapshots")
+        }
         UninstallCategory::Volumes => {
             remove_subdir(base_dir, microsandbox_utils::VOLUMES_SUBDIR, "volumes")
         }
@@ -3471,6 +3482,9 @@ fn remove_category(base_dir: &Path, category: UninstallCategory) -> anyhow::Resu
             remove_subdir(base_dir, microsandbox_utils::DB_SUBDIR, "database")
         }
         UninstallCategory::Logs => remove_subdir(base_dir, microsandbox_utils::LOGS_SUBDIR, "logs"),
+        UninstallCategory::Events => {
+            remove_subdir(base_dir, microsandbox_utils::EVENTS_SUBDIR, "events")
+        }
         UninstallCategory::Secrets => {
             remove_subdir(base_dir, microsandbox_utils::SECRETS_SUBDIR, "secrets")?;
             remove_subdir(base_dir, microsandbox_utils::TLS_SUBDIR, "tls")?;

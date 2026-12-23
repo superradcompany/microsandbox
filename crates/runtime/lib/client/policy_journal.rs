@@ -10,7 +10,7 @@ use cap_primitives::fs::{self as cap_fs, DirBuilderExt, OpenOptionsExt};
 use chrono::Utc;
 use microsandbox_types::network_event::{NetworkEventOutcome, NetworkEventRecord};
 use microsandbox_utils::event_retention::EventRetention;
-use microsandbox_utils::{private_file, process_lock};
+use microsandbox_utils::{EVENTS_SUBDIR, private_file, process_lock};
 use serde::{Deserialize, Serialize};
 
 mod retention;
@@ -19,7 +19,7 @@ mod retention;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-const DIRECTORY: &str = "events";
+const DIRECTORY: &str = EVENTS_SUBDIR;
 const METADATA: &str = "metadata.json";
 const LEASE: &str = "writer.lock";
 const SCHEMA: u8 = 1;

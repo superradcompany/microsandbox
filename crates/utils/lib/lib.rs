@@ -44,6 +44,9 @@ pub const SNAPSHOTS_SUBDIR: &str = "snapshots";
 /// Subdirectory for logs.
 pub const LOGS_SUBDIR: &str = "logs";
 
+/// Subdirectory for retained network policy event journals.
+pub const EVENTS_SUBDIR: &str = "events";
+
 /// Subdirectory for secrets.
 pub const SECRETS_SUBDIR: &str = "secrets";
 
