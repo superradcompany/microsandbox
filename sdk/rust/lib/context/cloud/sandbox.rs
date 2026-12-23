@@ -95,7 +95,7 @@ enum CloudCreateSpec<'a> {
 /// Wire shape of the cloud's registry-credential selection.
 ///
 /// `auto` is expressed by omitting the field.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub(in crate::context) enum CloudRegistrySelection {
     /// Pull anonymously, even when a stored credential matches the registry.
@@ -109,6 +109,19 @@ pub(in crate::context) enum CloudRegistrySelection {
         /// Registry password or access token.
         password: String,
     },
+}
+
+impl std::fmt::Debug for CloudRegistrySelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloudRegistrySelection::Anonymous => f.write_str("Anonymous"),
+            CloudRegistrySelection::Inline { username, .. } => f
+                .debug_struct("Inline")
+                .field("username", username)
+                .field("password", &"[redacted]")
+                .finish(),
+        }
+    }
 }
 
 /// Fields used by SDK operations from the sandbox's spec as returned by the API.
@@ -2635,6 +2648,25 @@ mod tests {
         // The credentials ride only in the registry section of the body.
         let body = serde_json::to_string(&json).unwrap();
         assert_eq!(body.matches("\"p\"").count(), 1);
+    }
+
+    #[test]
+    fn cloud_registry_selection_debug_redacts_password() {
+        let selection = CloudRegistrySelection::Inline {
+            username: "builder".into(),
+            password: "sentinel-cloud-registry-password".into(),
+        };
+
+        let debug = format!("{selection:?}");
+        assert!(debug.contains("builder"));
+        assert!(
+            !debug.contains("sentinel-cloud-registry-password"),
+            "{debug}"
+        );
+
+        let json = serde_json::to_value(&selection).unwrap();
+        assert_eq!(json["mode"], "inline");
+        assert_eq!(json["password"], "sentinel-cloud-registry-password");
     }
 
     #[test]
