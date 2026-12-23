@@ -1885,6 +1885,7 @@ func (e *Error) Error() string { return e.Message }
 // Error kind strings. Keep in sync with sdk/go/native/src/lib.rs FfiError::kind.
 const (
 	KindSandboxNotFound              = "sandbox_not_found"
+	KindSandboxNotRunning            = "sandbox_not_running"
 	KindSandboxAlreadyExists         = "sandbox_already_exists"
 	KindSandboxReplaced              = "sandbox_replaced"
 	KindSandboxStopTimedOut          = "sandbox_stop_timed_out"
