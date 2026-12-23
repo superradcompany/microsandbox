@@ -22,6 +22,8 @@ pub mod metrics;
 pub(crate) mod metrics_memory;
 mod placement;
 pub mod policy;
+#[cfg(all(unix, feature = "net"))]
+mod policy_recording;
 #[cfg(target_os = "linux")]
 pub mod prepared;
 pub(crate) mod progress;

@@ -127,20 +127,9 @@ func TestSandboxPingTouch(t *testing.T) {
 // TestSandboxModifyDryRun plans a modification against a live sandbox without
 // applying it, on both the live Sandbox and the name-addressed handle.
 func TestSandboxModifyDryRun(t *testing.T) {
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
-	name := "go-sdk-modify-" + t.Name()
-
-	sb, err := createSandbox(t, ctx, name, microsandbox.WithImage(goIntegrationImage))
-	if err != nil {
-		t.Fatalf("CreateSandbox: %v", err)
-	}
-	t.Cleanup(func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = sb.Stop(stopCtx)
-		_ = sb.Close()
-		_ = microsandbox.RemoveSandbox(context.Background(), name)
-	})
+	name := sb.Name()
 
 	plan, err := sb.Modify(ctx, microsandbox.ModifyOptions{
 		CPUs:            2,
@@ -273,11 +262,20 @@ func TestSandboxRemove(t *testing.T) {
 		t.Fatalf("RemoveSandbox: %v", err)
 	}
 
-	// Sandbox should no longer be discoverable.
+	// Sandbox should no longer be discoverable via GetSandbox or ListSandboxes.
 	if _, err := microsandbox.GetSandbox(ctx, name); err == nil {
 		t.Errorf("GetSandbox still succeeds after RemoveSandbox")
 	} else if !microsandbox.IsKind(err, microsandbox.ErrSandboxNotFound) {
 		t.Errorf("expected ErrSandboxNotFound, got %v", err)
+	}
+	page, err := microsandbox.ListSandboxes(ctx)
+	if err != nil {
+		t.Fatalf("ListSandboxes: %v", err)
+	}
+	for _, h := range page.Sandboxes {
+		if h.Name() == name {
+			t.Errorf("sandbox %q still present in ListSandboxes after RemoveSandbox", name)
+		}
 	}
 }
 
@@ -285,7 +283,7 @@ func TestSandboxRemove(t *testing.T) {
 // this change set. For a sandbox created via CreateSandbox, ownership must
 // be true; the error must be nil.
 func TestOwnsLifecycleSignature(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 
 	owns, err := sb.OwnsLifecycle()
 	if err != nil {
@@ -587,24 +585,29 @@ func TestSandboxHandleStopKill(t *testing.T) {
 // TestSandboxHandleMetricsByName verifies that SandboxHandle.Metrics returns
 // a snapshot for a running sandbox without needing a live handle.
 func TestSandboxHandleMetricsByName(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
-	// Give the metrics sampler a beat to take its first sample.
 	if _, err := sb.Shell(ctx, "true"); err != nil {
 		t.Fatalf("Shell: %v", err)
 	}
-	time.Sleep(1200 * time.Millisecond)
 
 	h, err := microsandbox.GetSandbox(ctx, sb.Name())
 	if err != nil {
 		t.Fatalf("GetSandbox: %v", err)
 	}
-	m, err := h.Metrics(ctx)
-	if err != nil {
-		t.Fatalf("Metrics: %v", err)
-	}
-	if m.Uptime <= 0 {
-		t.Errorf("Uptime: got %v", m.Uptime)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		m, err := h.Metrics(ctx)
+		if err != nil {
+			t.Fatalf("Metrics: %v", err)
+		}
+		if m.Uptime > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Uptime: got %v", m.Uptime)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

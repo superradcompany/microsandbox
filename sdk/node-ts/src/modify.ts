@@ -1,4 +1,10 @@
-import { napi, type NativeBindings, type NapiSandboxModifyOptions } from "./internal/napi.js";
+import { UnsupportedOperationError } from "./errors.js";
+import {
+  napi,
+  type NativeBindings,
+  type NapiSandboxModifyOptions,
+  type NapiVolumeMount as VolumeMount,
+} from "./internal/napi.js";
 import type { SecretSubstitution } from "./network-config.js";
 import type { ViolationAction } from "./violation-action.js";
 
@@ -75,6 +81,13 @@ export interface ModifyOptions {
   secrets?: Record<string, SecretModifySpec>;
   /** Secret names to remove. */
   secretsRemove?: string[];
+  /**
+   * Mounts to add, built with `MountBuilder`. A mount at a guest path that
+   * already has one replaces it. Takes effect on the next start.
+   */
+  mounts?: VolumeMount[];
+  /** Guest paths whose mounts are removed. Takes effect on the next start. */
+  mountsRemove?: string[];
   /** Published ports to add or update; other mappings remain unchanged. */
   ports?: ModifyPort[];
   /** Published host endpoints to remove. */
@@ -155,6 +168,11 @@ const SECRET_SUBSTITUTION_KEYS: readonly string[] = [
 
 /** Reject options that an older native library would accept but not apply. */
 export function requireModifyCapabilities(opts?: ModifyOptions, native: NativeBindings = napi): void {
+  if ((opts?.mounts?.length || opts?.mountsRemove?.length) && !native.supportsModifyMounts?.()) {
+    throw new UnsupportedOperationError(
+      "Native SDK does not support modifying mounts; update the native SDK",
+    );
+  }
   if ((opts?.ports?.length || opts?.portsRemove?.length) && !native.supportsPortModification?.()) {
     throw new Error("published-port modification requires an updated native library");
   }
@@ -289,6 +307,8 @@ export function modifyOptionsToNapi(
     workdir: opts.workdir,
     secrets: opts.secrets,
     secretsRemove: opts.secretsRemove,
+    mounts: opts.mounts,
+    mountsRemove: opts.mountsRemove,
     ports: opts.ports,
     portsRemove: opts.portsRemove,
     policy: opts.policy,

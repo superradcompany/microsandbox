@@ -48,7 +48,7 @@ pub enum NetworkSecretResolveError {
     },
 
     /// The configured source type cannot be resolved by this resolver.
-    #[error("store-backed secret sources are not supported yet")]
+    #[error("store-backed secret sources are not supported by this resolver")]
     UnsupportedStoreSource,
 
     /// A resolver-specific source lookup failed.
@@ -83,6 +83,31 @@ pub enum NetworkConfigResolveError {
 //--------------------------------------------------------------------------------------------------
 
 impl NetworkConfig {
+    /// Returns whether resolving this configuration reads a host-side secret store.
+    #[doc(hidden)]
+    pub fn uses_store_secret_source(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let secret_uses_store = self
+            .secrets
+            .secrets
+            .iter()
+            .any(|secret| matches!(secret.source, Some(SecretSource::Store { .. })));
+        let proxy_uses_store = match self.outbound_proxy.as_ref() {
+            Some(OutboundProxy::Socks5 {
+                credentials: Some(credentials),
+                ..
+            }) => matches!(credentials.password_source(), SecretSource::Store { .. }),
+            Some(OutboundProxy::HttpConnect {
+                credentials: Some(credentials),
+                ..
+            }) => matches!(credentials.password_source(), SecretSource::Store { .. }),
+            _ => false,
+        };
+        secret_uses_store || proxy_uses_store
+    }
+
     /// Resolves source-backed values into a configuration ready for the network runtime.
     #[doc(hidden)]
     pub fn resolve(

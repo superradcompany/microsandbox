@@ -5850,12 +5850,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn imports_encrypted_snapshot_exported_by_released_v0_8_5() {
+        let root = tempfile::tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(root.path().join("home"))
+            .build()
+            .unwrap();
+        let archive = root.path().join("backup.msb");
+        let identity = root.path().join("identity");
+        std::fs::write(
+            &archive,
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/snapshot/age-0.11-v0.8.5.msb"
+            )),
+        )
+        .unwrap();
+        std::fs::write(
+            &identity,
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/snapshot/age-0.11-test-identity.txt"
+            )),
+        )
+        .unwrap();
+
+        let imported = load_encrypted(&local, &[archive], LoadOpts::default(), &identity)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            imported.heads[0].id(),
+            "snap_cff36b990ffae0327ed0ae84c6418d05"
+        );
+    }
+
+    #[tokio::test]
     async fn encrypted_batch_authenticates_all_inputs_before_publication() {
         use age::secrecy::ExposeSecret;
         let root = tempfile::tempdir().unwrap();
         let local = crate::test_support::local_backend_builder(root.path().join("home"))
             .build()
             .unwrap();
+        #[allow(deprecated)]
         let identity = age::x25519::Identity::generate();
         let identity_path = root.path().join("identity");
         std::fs::write(&identity_path, identity.to_string().expose_secret()).unwrap();

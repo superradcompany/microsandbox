@@ -54,7 +54,6 @@ const CREATING_SCHEMA: &str = "microsandbox.group-creation/1";
 const MEMBER_FILENAME: &str = "group-member.json";
 const MEMBER_SCHEMA: &str = "microsandbox.snapshot-group-member/1";
 const MAX_METADATA_BYTES: usize = 4096;
-const MAX_NAME_BYTES: usize = 128;
 const MAX_ANCESTRY_DEPTH: usize = 65536;
 
 //--------------------------------------------------------------------------------------------------
@@ -1073,50 +1072,18 @@ fn parse_selector(selector: &str) -> MicrosandboxResult<(&str, Option<&str>)> {
 }
 
 fn validate_name(name: &str, kind: &str) -> MicrosandboxResult<()> {
-    let first = name.as_bytes().first().copied();
-    if name.len() > MAX_NAME_BYTES
-        || !first.is_some_and(|byte| byte.is_ascii_alphanumeric())
-        || name.ends_with('.')
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-    {
-        return Err(MicrosandboxError::InvalidConfig(format!(
-            "invalid {kind} '{name}': use 1–{MAX_NAME_BYTES} ASCII letters, digits, '-', '_' or '.', start with a letter or digit, and do not end with '.'"
-        )));
-    }
-    // Reject device names even on Unix so local selectors remain portable to Windows.
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
-    {
-        return Err(MicrosandboxError::InvalidConfig(format!(
-            "invalid {kind} '{name}': reserved device name"
-        )));
-    }
-    Ok(())
+    microsandbox_types::snapshot::validate_snapshot_selector_name(name, kind)
+        .map_err(MicrosandboxError::InvalidConfig)
 }
 
 pub(super) fn validate_alias(name: &str) -> MicrosandboxResult<()> {
-    validate_name(name, "snapshot name")?;
-    if SnapshotId::new(name).is_ok() {
-        return Err(MicrosandboxError::InvalidConfig(
-            "a snapshot's friendly name must not be a stable snapshot ID".into(),
-        ));
-    }
-    Ok(())
+    microsandbox_types::snapshot::validate_snapshot_member_name(name)
+        .map_err(MicrosandboxError::InvalidConfig)
 }
 
-pub(super) fn validate_group_name(name: &str) -> MicrosandboxResult<()> {
-    validate_name(name, "group")?;
-    if matches!(name, "sha256" | "sha512") || SnapshotId::new(name).is_ok() {
-        return Err(MicrosandboxError::InvalidConfig(format!(
-            "invalid group name '{name}': reserved snapshot identifier namespace"
-        )));
-    }
-    Ok(())
+pub(crate) fn validate_group_name(name: &str) -> MicrosandboxResult<()> {
+    microsandbox_types::snapshot::validate_snapshot_group_name(name)
+        .map_err(MicrosandboxError::InvalidConfig)
 }
 
 fn is_creating(directory: &Path) -> MicrosandboxResult<bool> {

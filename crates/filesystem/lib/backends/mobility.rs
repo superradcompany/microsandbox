@@ -167,9 +167,37 @@ mod tests {
         assert!(decode::<State>(KIND, &trailing, DEFAULT_LIMIT).is_err());
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct RawBytes(Vec<u8>);
+
+    impl Serialize for RawBytes {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for RawBytes {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct BytesVisitor;
+            impl serde::de::Visitor<'_> for BytesVisitor {
+                type Value = Vec<u8>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a byte buffer")
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(v.to_vec())
+                }
+                fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                    Ok(v)
+                }
+            }
+            deserializer.deserialize_byte_buf(BytesVisitor).map(Self)
+        }
+    }
+
     #[test]
     fn state_size_follows_the_budget() {
-        let state = vec![7u8; 5 * MIB];
+        let state = RawBytes(vec![7u8; 5 * MIB]);
 
         let error = encode(KIND, &state, DEFAULT_LIMIT).unwrap_err();
         assert!(
@@ -180,22 +208,22 @@ mod tests {
 
         for limit in [8 * MIB, 4095 * MIB] {
             let encoded = encode(KIND, &state, limit).unwrap();
-            assert_eq!(decode::<Vec<u8>>(KIND, &encoded, limit).unwrap(), state);
+            assert_eq!(decode::<RawBytes>(KIND, &encoded, limit).unwrap(), state);
         }
 
         let encoded = encode(KIND, &state, 8 * MIB).unwrap();
-        assert!(decode::<Vec<u8>>(KIND, &encoded, DEFAULT_LIMIT).is_err());
-        assert!(decode::<Vec<u8>>(KIND, &encoded, encoded.len() - 1).is_err());
-        assert!(decode::<Vec<u8>>(KIND, &encoded, encoded.len()).is_ok());
+        assert!(decode::<RawBytes>(KIND, &encoded, DEFAULT_LIMIT).is_err());
+        assert!(decode::<RawBytes>(KIND, &encoded, encoded.len() - 1).is_err());
+        assert!(decode::<RawBytes>(KIND, &encoded, encoded.len()).is_ok());
     }
 
     #[test]
     fn state_below_the_default_budget_is_bounded() {
-        let state = vec![7u8; 2 * MIB];
+        let state = RawBytes(vec![7u8; 2 * MIB]);
         assert!(encode(KIND, &state, MIB).is_err());
         let encoded = encode(KIND, &state, 3 * MIB).unwrap();
-        assert!(decode::<Vec<u8>>(KIND, &encoded, MIB).is_err());
-        assert!(decode::<Vec<u8>>(KIND, &encoded, 3 * MIB).is_ok());
+        assert!(decode::<RawBytes>(KIND, &encoded, MIB).is_err());
+        assert!(decode::<RawBytes>(KIND, &encoded, 3 * MIB).is_ok());
     }
 
     #[test]

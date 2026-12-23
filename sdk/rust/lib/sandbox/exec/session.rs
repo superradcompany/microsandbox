@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -111,10 +111,13 @@ pub struct ExecHandle {
     /// Stdin sink (only if `StdinMode::Pipe` was used).
     stdin: Option<ExecSink>,
 
-    /// Bridge reference for sending signals/stdin. The session's owners hold the connection
-    /// between them: for an exclusive connection, the last to let go closes it, or hands it back
-    /// if the session finished.
-    client: Arc<AgentConnection>,
+    /// Shared connection slot for sending signals/stdin. While the session is
+    /// running, the handle, its control clones, and its stdin sink keep the
+    /// connection open together. Once the guest reports a terminal event, the
+    /// event pump clears the slot after marking the connection finished so a
+    /// pooled connection returns immediately — even in GC-managed bindings
+    /// that keep handles alive after completion.
+    client: SessionConnection,
 
     /// Client-owned deadline state, shared with the independent event pump.
     timeout: Option<Arc<StreamTimeout>>,
@@ -145,8 +148,25 @@ pub struct ExecControl {
     /// Correlation ID for this session.
     id: u32,
 
-    /// Bridge reference for sending control messages.
-    client: Arc<AgentConnection>,
+    /// Shared connection slot cleared when the session reaches a terminal state.
+    client: SessionConnection,
+}
+
+/// Shared holder for an exec session's agent connection.
+///
+/// Clearing the inner `Option` on terminal exit releases a pooled connection
+/// deterministically without waiting for every handle or FFI wrapper to drop,
+/// and prevents late control or stdin calls from writing onto a recycled socket.
+#[derive(Clone)]
+struct SessionConnection {
+    slot: Arc<Mutex<Option<Arc<AgentConnection>>>>,
+}
+
+/// Non-owning view held by the session's background event pump so abandoning
+/// every caller handle still closes the underlying connection.
+#[derive(Clone)]
+struct WeakSessionConnection {
+    slot: Weak<Mutex<Option<Arc<AgentConnection>>>>,
 }
 
 /// Events emitted by a streaming exec session.
@@ -184,7 +204,7 @@ pub enum ExecEvent {
 /// Sink for writing to a running process's stdin.
 pub struct ExecSink {
     id: u32,
-    client: Arc<AgentConnection>,
+    client: SessionConnection,
     /// Guest-advertised stdin allowance; absent for legacy buffering.
     window: Option<Arc<io::InputWindow>>,
     /// Serializes writes and EOF; true once EOF is committed to the transport queue.
@@ -300,13 +320,31 @@ impl ExecOptionsBuilder {
         self
     }
 
+    /// Append multiple resource limits. An empty iterator leaves the existing
+    /// limits unchanged. See [`rlimit`](Self::rlimit).
+    pub fn rlimits(mut self, limits: impl IntoIterator<Item = Rlimit>) -> Self {
+        self.options.rlimits.extend(limits);
+        self
+    }
+
     /// Finalize the options. Called automatically when using the closure form.
     ///
-    /// Returns an error if any rlimit entry has `soft > hard`.
+    /// Returns an error if any rlimit entry has `soft > hard`, or if any env
+    /// entry has an empty key, a key containing `=` or NUL, or a value
+    /// containing NUL. Empty values and values containing `=` are accepted.
     pub fn build(self) -> MicrosandboxResult<ExecOptions> {
         validate_rlimits(&self.options.rlimits)?;
+        validate_exec_env(&self.options.env)?;
         Ok(self.options)
     }
+}
+
+/// Validates every per-exec environment variable pair.
+pub(crate) fn validate_exec_env(env: &[EnvVar]) -> MicrosandboxResult<()> {
+    for var in env {
+        crate::sandbox::init::validate_env_pair("exec env", &var.key, &var.value)?;
+    }
+    Ok(())
 }
 
 /// Validates that every rlimit has `soft <= hard`.
@@ -322,42 +360,6 @@ pub(crate) fn validate_rlimits(rlimits: &[Rlimit]) -> MicrosandboxResult<()> {
         }
     }
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DefaultEnvPolicy {
-    Keep,
-    Replace,
-}
-
-impl DefaultEnvPolicy {
-    pub(crate) fn for_context(backend: &dyn crate::context::Context) -> Self {
-        if replaces_default_env(backend) {
-            Self::Replace
-        } else {
-            Self::Keep
-        }
-    }
-
-    pub(crate) fn replaces_default_env(self) -> bool {
-        matches!(self, Self::Replace)
-    }
-}
-
-/// Whether exec requests from a [`Sandbox`](crate::Sandbox) of this backend ask agentd to drop
-/// boot env defaults the config no longer has. Only local: its config is the one
-/// the VM runs, so its env is complete; a cloud config is the curated spec, which
-/// can leave env out.
-pub(crate) fn replaces_default_env(backend: &dyn crate::context::Context) -> bool {
-    #[cfg(feature = "local")]
-    {
-        backend.as_local().is_some()
-    }
-    #[cfg(not(feature = "local"))]
-    {
-        let _ = backend;
-        false
-    }
 }
 
 impl ExecOutput {
@@ -397,13 +399,61 @@ impl ExecCompletion {
     }
 }
 
+impl SessionConnection {
+    fn from_arc(connection: Arc<AgentConnection>) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(Some(connection))),
+        }
+    }
+
+    fn get(&self) -> Option<Arc<AgentConnection>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn downgrade(&self) -> WeakSessionConnection {
+        WeakSessionConnection {
+            slot: Arc::downgrade(&self.slot),
+        }
+    }
+}
+
+impl WeakSessionConnection {
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self { slot: Weak::new() }
+    }
+
+    fn upgrade(&self) -> Option<Arc<AgentConnection>> {
+        let slot = self.slot.upgrade()?;
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn take(&self) -> Option<Arc<AgentConnection>> {
+        let slot = self.slot.upgrade()?;
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    fn take_and_finish(&self) -> Option<Arc<AgentConnection>> {
+        let connection = self.take()?;
+        connection.finish();
+        Some(connection)
+    }
+}
+
 impl ExecHandle {
     /// Create a new exec handle.
     fn new(
         id: u32,
         events: EventReceiver,
         stdin: Option<ExecSink>,
-        client: Arc<AgentConnection>,
+        client: SessionConnection,
         timeout: Option<Arc<StreamTimeout>>,
     ) -> Self {
         Self {
@@ -429,7 +479,7 @@ impl ExecHandle {
     pub fn control(&self) -> ExecControl {
         ExecControl {
             id: self.id,
-            client: Arc::clone(&self.client),
+            client: self.client.clone(),
         }
     }
 
@@ -439,7 +489,7 @@ impl ExecHandle {
         (
             ExecControl {
                 id: self.id,
-                client: Arc::clone(&self.client),
+                client: self.client.clone(),
             },
             self.stdin,
             self.events,
@@ -590,11 +640,25 @@ impl ExecControl {
     /// Send a Unix signal (e.g., `libc::SIGTERM`, `libc::SIGINT`) to the
     /// running process inside the guest.
     pub async fn signal(&self, signal: i32) -> MicrosandboxResult<()> {
+        if !self.try_signal(signal).await? {
+            return Err(crate::MicrosandboxError::Runtime(
+                "exec session already ended".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Best-effort signal delivery that returns `Ok(false)` when the exec
+    /// session has already ended and released its connection.
+    pub(crate) async fn try_signal(&self, signal: i32) -> MicrosandboxResult<bool> {
+        let Some(client) = self.client.get() else {
+            return Ok(false);
+        };
         let payload = ExecSignal { signal };
-        self.client
+        client
             .send(self.id, MessageType::ExecSignal, &payload)
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Send SIGKILL to the running process.
@@ -604,17 +668,31 @@ impl ExecControl {
 
     /// Resize the PTY for this session.
     pub async fn resize(&self, rows: u16, cols: u16) -> MicrosandboxResult<()> {
+        if !self.try_resize(rows, cols).await? {
+            return Err(crate::MicrosandboxError::Runtime(
+                "exec session already ended".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Best-effort PTY resize that returns `Ok(false)` when the exec session
+    /// has already ended and released its connection.
+    pub(crate) async fn try_resize(&self, rows: u16, cols: u16) -> MicrosandboxResult<bool> {
+        let Some(client) = self.client.get() else {
+            return Ok(false);
+        };
         let payload = ExecResize { rows, cols };
-        self.client
+        client
             .send(self.id, MessageType::ExecResize, &payload)
             .await?;
-        Ok(())
+        Ok(true)
     }
 }
 
 impl ExecSink {
     /// Create a new stdin sink.
-    fn new(id: u32, client: Arc<AgentConnection>, window: Option<Arc<InputWindow>>) -> Self {
+    fn new(id: u32, client: SessionConnection, window: Option<Arc<InputWindow>>) -> Self {
         Self {
             id,
             client,
@@ -644,12 +722,17 @@ impl ExecSink {
             window.wait_started().await?;
         }
 
+        let client = self
+            .client
+            .get()
+            .ok_or_else(|| crate::MicrosandboxError::Runtime("execution stdin closed".into()))?;
+
         if let Some(window) = &self.window {
-            window.send(&self.client, self.id, data).await?;
+            window.send(&client, self.id, data).await?;
             return Ok(());
         }
 
-        self.client
+        client
             .send(
                 self.id,
                 MessageType::ExecStdin,
@@ -669,12 +752,20 @@ impl ExecSink {
         if *closed {
             return Ok(());
         }
+        if self.client.get().is_none() {
+            *closed = true;
+            return Ok(());
+        }
         if let Some(window) = &self.window {
             window.wait_started().await?;
         }
+        let Some(client) = self.client.get() else {
+            *closed = true;
+            return Ok(());
+        };
 
         // An empty frame is the protocol's EOF marker.
-        self.client
+        client
             .send_and_commit(
                 self.id,
                 MessageType::ExecStdin,
@@ -698,10 +789,7 @@ pub(crate) mod agent {
     //! On cloud, a remote context may give a call an idle connection kept open after an earlier
     //! call finished. The call still has that connection to itself.
 
-    use std::{
-        sync::{Arc, Weak},
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
 
     use bytes::Bytes;
     use microsandbox_protocol::{
@@ -726,8 +814,8 @@ pub(crate) mod agent {
     };
 
     use super::{
-        ExecEvent, ExecHandle, ExecOptions, ExecOutput, ExecSink, ExitStatus, StdinMode,
-        StreamTimeout,
+        ExecEvent, ExecHandle, ExecOptions, ExecOutput, ExecSink, ExitStatus, SessionConnection,
+        StdinMode, StreamTimeout, WeakSessionConnection,
         io::{self, EventReceiver},
     };
 
@@ -759,7 +847,6 @@ pub(crate) mod agent {
     ) -> MicrosandboxResult<ExecHandle> {
         let client = backend.dial_agent(name, AGENT_CONNECT_TIMEOUT).await?;
         exec_stream_on_connection(
-            backend,
             AgentConnection::fresh(client),
             name,
             config,
@@ -775,35 +862,24 @@ pub(crate) mod agent {
 
     #[cfg(feature = "ssh")]
     pub(crate) async fn exec_stream_on_client(
-        backend: &dyn crate::context::Context,
         client: Arc<AgentClient>,
         name: &str,
         config: &SandboxConfig,
         spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
-        exec_stream_on_connection(backend, AgentConnection::shared(client), name, config, spec)
-            .await
+        exec_stream_on_connection(AgentConnection::shared(client), name, config, spec).await
     }
 
     pub(crate) async fn exec_stream_on_connection(
-        backend: &dyn crate::context::Context,
         connection: AgentConnection,
         name: &str,
         config: &SandboxConfig,
         spec: ExecSessionSpec,
     ) -> MicrosandboxResult<ExecHandle> {
-        start_session(
-            super::DefaultEnvPolicy::for_context(backend),
-            connection,
-            name,
-            config,
-            spec,
-        )
-        .await
+        start_session(connection, name, config, spec).await
     }
 
     async fn start_session(
-        default_env: super::DefaultEnvPolicy,
         connection: AgentConnection,
         name: &str,
         config: &SandboxConfig,
@@ -815,6 +891,7 @@ pub(crate) mod agent {
             size,
             explicit_argv,
         } = spec;
+        super::validate_exec_env(&opts.env)?;
         let client = Arc::new(connection);
         let (rows, cols) = size;
         let policy = client.ready()?.exec_limits;
@@ -874,7 +951,6 @@ pub(crate) mod agent {
         );
 
         let req = crate::sandbox::build_exec_request_from_spec(crate::sandbox::ExecRequestSpec {
-            default_env,
             config,
             cmd,
             args,
@@ -890,9 +966,10 @@ pub(crate) mod agent {
             io::InputWindow::new(policy.input_limit, policy.stdin_chunk_size as usize)
         });
         let (id, rx) = client.stream_exec(&req, &env, explicit_argv).await?;
+        let session = SessionConnection::from_arc(client);
 
         let stdin = match &stdin_mode {
-            StdinMode::Pipe => Some(ExecSink::new(id, Arc::clone(&client), input_window.clone())),
+            StdinMode::Pipe => Some(ExecSink::new(id, session.clone(), input_window.clone())),
             _ => None,
         };
 
@@ -904,7 +981,7 @@ pub(crate) mod agent {
             _ => None,
         };
         let feeder = finite_input.map(|data| {
-            let sink = ExecSink::new(id, Arc::clone(&client), input_window.clone());
+            let sink = ExecSink::new(id, session.clone(), input_window.clone());
 
             tokio::spawn(async move {
                 if !data.is_empty() {
@@ -920,14 +997,14 @@ pub(crate) mod agent {
             rx,
             event_tx,
             deadline.zip(timeout.clone()),
-            Arc::downgrade(&client),
+            session.downgrade(),
             id,
             acknowledgements,
             input_window,
             feeder,
         ));
 
-        Ok(ExecHandle::new(id, event_rx, stdin, client, timeout))
+        Ok(ExecHandle::new(id, event_rx, stdin, session, timeout))
     }
 
     pub(crate) async fn exec(
@@ -973,7 +1050,7 @@ pub(crate) mod agent {
         mut rx: mpsc::Receiver<Message>,
         tx: mpsc::UnboundedSender<ExecEvent>,
         timeout: Option<(Instant, Arc<StreamTimeout>)>,
-        client: Weak<AgentConnection>,
+        client: WeakSessionConnection,
         id: u32,
         acknowledgements: Option<io::OutputAcknowledgements>,
         input_window: Option<Arc<io::InputWindow>>,
@@ -1031,6 +1108,7 @@ pub(crate) mod agent {
             .await
         };
         let mut monitor = Some(Box::pin(monitor));
+        let mut acknowledgement_completed = false;
         let mut reader_closed = false;
         let mut ended = None;
         loop {
@@ -1042,6 +1120,7 @@ pub(crate) mod agent {
                 },
 
                 result = &mut acknowledgement => {
+                    acknowledgement_completed = true;
                     if let Err(error) = result
                         && !tx.is_closed()
                     {
@@ -1161,21 +1240,29 @@ pub(crate) mod agent {
             }
         }
 
-        if let Some(event) = ended {
-            // Stop helper tasks and mark the connection finished before notifying the caller, so
-            // dropping the handle immediately after receiving the exit event releases a pooled
-            // connection back to its pool.
+        // Drop any pending deadline future and stop helper tasks before taking the
+        // shared connection slot so no background task holds an extra strong reference.
+        drop(monitor);
+        if !acknowledgement_completed {
             acknowledging.abort();
             let _ = acknowledgement.await;
-            if let Some(feeder) = feeder {
-                feeder.abort();
-                let _ = feeder.await;
-            }
-            if let Some(connection) = client.upgrade() {
-                connection.finish();
+        }
+        if let Some(feeder) = feeder {
+            feeder.abort();
+            let _ = feeder.await;
+        }
+
+        if let Some(event) = ended {
+            // Release the shared connection slot before notifying the caller, so a pooled
+            // connection returns immediately even when GC-managed bindings retain
+            // ExecHandle, ExecControl, or ExecSink after the command ends.
+            if let Some(connection) = client.take_and_finish() {
+                drop(connection);
             }
 
             let _ = tx.send(event);
+        } else {
+            drop(client.take());
         }
 
         if let Some(window) = input_window {
@@ -1223,6 +1310,7 @@ pub(crate) mod agent {
         use super::*;
         use crate::{
             agent::AgentClient,
+            sandbox::exec::{ExecOptionsBuilder, Rlimit, RlimitResource},
             test_support::{expect_closed, expect_silence, pooled_agent_connection},
         };
         use microsandbox_protocol::{codec, core::Ready, message::PROTOCOL_VERSION};
@@ -1264,10 +1352,52 @@ pub(crate) mod agent {
             let (sender, receiver) = mpsc::unbounded_channel();
             let (events, _) = EventReceiver::new(receiver, false);
             (
-                ExecHandle::new(77, events, None, client, timeout),
+                ExecHandle::new(
+                    77,
+                    events,
+                    None,
+                    SessionConnection::from_arc(client),
+                    timeout,
+                ),
                 sender,
                 peer,
             )
+        }
+
+        #[test]
+        fn rlimits_appends_in_order_and_build_rejects_inverted_range() {
+            let options = ExecOptionsBuilder::default()
+                .rlimits([
+                    Rlimit {
+                        resource: RlimitResource::Nofile,
+                        soft: 64,
+                        hard: 128,
+                    },
+                    Rlimit {
+                        resource: RlimitResource::Core,
+                        soft: 0,
+                        hard: 0,
+                    },
+                ])
+                .build()
+                .unwrap();
+
+            assert_eq!(options.rlimits.len(), 2);
+            assert_eq!(options.rlimits[0].resource, RlimitResource::Nofile);
+            assert_eq!(options.rlimits[0].soft, 64);
+            assert_eq!(options.rlimits[0].hard, 128);
+            assert_eq!(options.rlimits[1].resource, RlimitResource::Core);
+            assert_eq!(options.rlimits[1].soft, 0);
+            assert_eq!(options.rlimits[1].hard, 0);
+
+            let inverted = ExecOptionsBuilder::default()
+                .rlimits([Rlimit {
+                    resource: RlimitResource::Nofile,
+                    soft: 9,
+                    hard: 8,
+                }])
+                .build();
+            assert!(inverted.is_err());
         }
 
         #[tokio::test]
@@ -1432,7 +1562,11 @@ pub(crate) mod agent {
                 let (client, mut peer) = flow_test_client().await;
                 let window = super::super::io::InputWindow::new(TEST_INPUT_LIMIT, chunk_size);
                 window.mark_started();
-                let sink = ExecSink::new(77, client.clone(), Some(window.clone()));
+                let sink = ExecSink::new(
+                    77,
+                    SessionConnection::from_arc(client.clone()),
+                    Some(window.clone()),
+                );
                 let total = 2 * TEST_INPUT_LIMIT as usize + 3;
                 let writer = async {
                     sink.write(vec![7; total]).await.unwrap();
@@ -1506,7 +1640,7 @@ pub(crate) mod agent {
                     window.mark_started();
                     window
                 });
-                let sink = ExecSink::new(77, client, window);
+                let sink = ExecSink::new(77, SessionConnection::from_arc(client), window);
 
                 sink.write(b"aaaaa").await.unwrap();
                 sink.write(b"").await.unwrap();
@@ -1542,7 +1676,11 @@ pub(crate) mod agent {
                 if started {
                     window.mark_started();
                 }
-                let sink = ExecSink::new(77, client, Some(window.clone()));
+                let sink = ExecSink::new(
+                    77,
+                    SessionConnection::from_arc(client),
+                    Some(window.clone()),
+                );
                 let writer = async {
                     assert!(sink.write(vec![1; 256 * 1024]).await.is_err());
                 };
@@ -1574,7 +1712,7 @@ pub(crate) mod agent {
                     window.mark_started();
                     window
                 });
-                let sink = ExecSink::new(77, client.clone(), window);
+                let sink = ExecSink::new(77, SessionConnection::from_arc(client.clone()), window);
                 let mut close = Box::pin(sink.close());
                 // Queue EOF without yielding to the socket writer, then cancel its caller while
                 // the accepted frame still waits for physical delivery.
@@ -1726,17 +1864,18 @@ pub(crate) mod agent {
                 let (tx, events) = mpsc::unbounded_channel();
                 let (events, acknowledgements) =
                     super::super::io::EventReceiver::new(events, controlled);
+                let session = SessionConnection::from_arc(client);
                 let pump = tokio::spawn(event_mapper_task(
                     rx,
                     tx,
                     Some((Instant::now() + Duration::from_secs(10), Arc::new(state()))),
-                    Arc::downgrade(&client),
+                    session.downgrade(),
                     id,
                     acknowledgements,
                     None,
                     None,
                 ));
-                let handle = ExecHandle::new(id, events, None, client, None);
+                let handle = ExecHandle::new(id, events, None, session, None);
                 let control = handle.control();
 
                 let started =
@@ -1881,7 +2020,7 @@ pub(crate) mod agent {
                 rx,
                 events_tx,
                 Some((Instant::now() + Duration::from_secs(1), state.clone())),
-                Weak::new(),
+                WeakSessionConnection::empty(),
                 1,
                 None,
                 None,
@@ -1915,7 +2054,7 @@ pub(crate) mod agent {
                 rx,
                 events_tx,
                 Some((Instant::now(), state.clone())),
-                Weak::new(),
+                WeakSessionConnection::empty(),
                 1,
                 None,
                 None,
@@ -1947,7 +2086,6 @@ pub(crate) mod agent {
             let config = SandboxConfig::default();
 
             start_session(
-                super::super::DefaultEnvPolicy::Keep,
                 connection,
                 "sandbox",
                 &config,
@@ -1987,25 +2125,109 @@ pub(crate) mod agent {
         }
 
         #[tokio::test]
-        async fn finished_session_hands_its_connection_back_when_every_owner_lets_go() {
+        async fn finished_session_hands_its_connection_back_immediately() {
             let (connection, mut peer, pool) = pooled_agent_connection().await;
             let mut handle = start_piped(connection, "true").await;
+            let control = handle.control();
+            let stdin = handle.take_stdin().unwrap();
             let request = expect_request(&mut peer).await;
             guest_started(&mut peer, request.id).await;
             guest_exited(&mut peer, request.id).await;
 
             let output = handle.collect().await.unwrap();
+
+            assert!(output.status().success);
+            assert_eq!(
+                pool.count(),
+                1,
+                "connection must return to the pool on exit without waiting for handles to drop"
+            );
+            assert!(control.signal(9).await.is_err());
+            assert!(control.resize(24, 80).await.is_err());
+            assert!(!control.try_signal(9).await.unwrap());
+            assert!(!control.try_resize(24, 80).await.unwrap());
+            assert!(stdin.write(b"late").await.is_err());
+            assert!(stdin.close().await.is_ok());
+            drop((handle, control, stdin));
+            expect_silence(&mut peer).await;
+        }
+
+        #[tokio::test]
+        async fn acknowledgement_failure_cleans_up_connection_and_closes_stdin() {
+            let (connection, peer, pool) = pooled_agent_connection().await;
+            let session = SessionConnection::from_arc(Arc::new(connection));
+            let window = super::super::io::InputWindow::new(TEST_INPUT_LIMIT, 16 * 1024);
+            let (_tx, rx) = mpsc::channel(1);
+            let (events_tx, events_rx) = mpsc::unbounded_channel();
+            let (mut events, acknowledgements) = EventReceiver::new(events_rx, true);
+
+            let pump = tokio::spawn(event_mapper_task(
+                rx,
+                events_tx.clone(),
+                None,
+                session.downgrade(),
+                1,
+                acknowledgements,
+                Some(window.clone()),
+                None,
+            ));
+
+            // Close the guest transport so sending ExecOutputAck fails in the acknowledgement task.
+            drop(peer);
+            events_tx
+                .send(ExecEvent::Stdout(Bytes::from_static(b"output")))
+                .unwrap();
+            assert!(matches!(events.recv().await, Some(ExecEvent::Stdout(_))));
+
+            tokio::time::timeout(Duration::from_secs(2), pump)
+                .await
+                .expect("event pump must exit cleanly after acknowledgement failure")
+                .expect("event pump must not panic during cleanup");
+
+            assert!(session.get().is_none(), "failed session must release slot");
+            assert_eq!(pool.count(), 0, "failed session must not return to pool");
+            assert!(
+                window.wait_started().await.is_err(),
+                "stdin window must close on acknowledgement failure"
+            );
+            drop(session);
+        }
+
+        #[tokio::test]
+        async fn retained_control_keeps_running_session_alive_until_exit() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let handle = start_piped(connection, "sleep").await;
             let control = handle.control();
+            let request = expect_request(&mut peer).await;
+            guest_started(&mut peer, request.id).await;
+
             drop(handle);
             assert_eq!(
                 pool.count(),
                 0,
-                "a control handle still owns the connection"
+                "a running session with a retained control handle keeps its connection open"
             );
-            drop(control);
 
-            assert!(output.status().success);
-            assert_eq!(pool.count(), 1);
+            control.signal(15).await.unwrap();
+            let signal =
+                tokio::time::timeout(Duration::from_secs(2), codec::read_message(&mut peer))
+                    .await
+                    .expect("signal reaches the guest while session is running")
+                    .unwrap();
+            assert_eq!(signal.t, MessageType::ExecSignal);
+            assert_eq!(signal.payload::<ExecSignal>().unwrap().signal, 15);
+
+            guest_exited(&mut peer, request.id).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while pool.count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("pooled connection returns once the running session exits");
+
+            assert!(control.signal(9).await.is_err());
+            drop(control);
             expect_silence(&mut peer).await;
         }
 
@@ -2043,10 +2265,10 @@ pub(crate) mod agent {
             codec::write_message(&mut peer, &failed).await.unwrap();
 
             let event = handle.recv().await;
-            drop(handle);
 
             assert!(matches!(event, Some(ExecEvent::Failed(_))));
             assert_eq!(pool.count(), 1);
+            drop(handle);
         }
 
         #[tokio::test]
@@ -2058,7 +2280,6 @@ pub(crate) mod agent {
                 ..Default::default()
             };
             let mut starting = Box::pin(start_session(
-                super::super::DefaultEnvPolicy::Keep,
                 connection,
                 "sandbox",
                 &config,
@@ -2085,3 +2306,60 @@ pub(crate) mod agent {
 //--------------------------------------------------------------------------------------------------
 
 pub use microsandbox_types::{Rlimit, RlimitResource};
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecOptions, ExecOptionsBuilder, validate_exec_env};
+    use crate::sandbox::EnvVar;
+
+    #[test]
+    fn build_rejects_invalid_exec_env_pairs() {
+        assert!(ExecOptionsBuilder::default().env("", "x").build().is_err());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A=B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A\0B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "a\0b")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .envs([("OK", "1"), ("BAD=KEY", "2")])
+                .build()
+                .is_err()
+        );
+        assert!(ExecOptionsBuilder::default().env("K", "").build().is_ok());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "v=x")
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_exec_env_rejects_direct_options_bypass() {
+        let mut opts = ExecOptions::default();
+        opts.env.push(EnvVar::new("A=B", "x"));
+        assert!(validate_exec_env(&opts.env).is_err());
+
+        let mut nul_key = ExecOptions::default();
+        nul_key.env.push(EnvVar::new("A\0B", "x"));
+        assert!(validate_exec_env(&nul_key.env).is_err());
+    }
+}

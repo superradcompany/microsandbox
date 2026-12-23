@@ -233,6 +233,46 @@ Remove cached image data that is not used by any sandbox or indexed snapshot. Re
   </div>
 </div>
 
+#### <span className="msb-recv">Image.</span><span className="msb-hn">PruneWithOptions()</span>
+
+```go
+func (imageFactory) PruneWithOptions(ctx context.Context, options ImagePruneOptions) (*ImagePruneReport, error)
+```
+
+<Accordion title="Example">
+
+```go
+report, err := m.Image.PruneWithOptions(ctx, m.ImagePruneOptions{DanglingOnly: true})
+if err != nil {
+    return err
+}
+fmt.Println(report.ManifestsRemoved, "manifests removed")
+```
+
+</Accordion>
+
+Remove cached image data according to `options`. With `DanglingOnly`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive fsmeta, VMDK, and layer artifacts. Every referenced image is kept and no image reference is removed. Dangling-only requires a native SDK library that provides `msb_image_prune_with_options`; older libraries return `ErrUnsupportedOperation` with an upgrade instruction.
+
+#### <span className="msb-recv">Image.</span><span className="msb-hn">PruneDangling()</span>
+
+```go
+func (imageFactory) PruneDangling(ctx context.Context) (*ImagePruneReport, error)
+```
+
+<Accordion title="Example">
+
+```go
+report, err := m.Image.PruneDangling(ctx)
+if err != nil {
+    return err
+}
+fmt.Println(report.ManifestsRemoved, "manifests removed")
+```
+
+</Accordion>
+
+Convenience for [`Image.PruneWithOptions`](#image-prunewithoptions) with `DanglingOnly: true`. Older native SDK libraries that lack `msb_image_prune_with_options` return `ErrUnsupportedOperation` with an upgrade instruction.
+
 ---
 
 #### <span className="msb-recv">Image.</span><span className="msb-hn">Load()</span>
@@ -344,8 +384,6 @@ if err != nil {
 ---
 
 ## ImageHandle
-
-<p className="msb-backref">Returned by <a href="#image-get">Image.Get()</a> · <a href="#image-list">Image.List()</a></p>
 
 A metadata handle for a cached OCI image.
 
@@ -579,8 +617,6 @@ Return the full detail for this image. Equivalent to [`Image.Inspect(ctx, h.Refe
 
 ### ImageDetail
 
-<p className="msb-backref">Returned by <a href="#image-inspect">Image.Inspect()</a> · <a href="#h-inspect">Inspect()</a></p>
-
 Bundles an [`ImageHandle`](#imagehandle) (embedded, so all its accessors are promoted) with the parsed OCI config and layer list.
 
 ```go
@@ -591,64 +627,171 @@ type ImageDetail struct {
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `*ImageHandle` | [`*ImageHandle`](#imagehandle) | Embedded metadata handle (accessors promoted) |
-| Config | [`*ImageConfig`](#imageconfig) | Parsed OCI config block |
-| Layers | `[]`[`ImageLayer`](#imagelayer) | Layers in manifest order |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><a className="msb-type" href="#imagehandle">*ImageHandle</a></div>
+    <div className="msb-param-desc">Embedded metadata handle (accessors promoted)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Config</code><a className="msb-type" href="#imageconfig">*ImageConfig</a></div>
+    <div className="msb-param-desc">Parsed OCI config block</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Layers</code><a className="msb-type" href="#imagelayer">[]ImageLayer</a></div>
+    <div className="msb-param-desc">Layers in manifest order</div>
+  </div>
+</div>
 
 ### ImageConfig
 
-<p className="msb-backref">Used by <a href="#imagedetail">ImageDetail.Config</a></p>
-
 The parsed OCI config block.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| Digest | `string` | Config blob digest |
-| Env | `[]string` | Environment variables (`KEY=VALUE`) |
-| Cmd | `[]string` | Default command |
-| Entrypoint | `[]string` | Entrypoint |
-| WorkingDir | `string` | Working directory |
-| User | `string` | Default user |
-| Labels | `map[string]string` | OCI labels |
-| StopSignal | `string` | Stop signal |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Digest</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Config blob digest</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Env</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Environment variables (<code>KEY=VALUE</code>)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Cmd</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Default command</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Entrypoint</code><span className="msb-type">[]string</span></div>
+    <div className="msb-param-desc">Entrypoint</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>WorkingDir</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Working directory</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>User</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Default user</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Labels</code><span className="msb-type">map[string]string</span></div>
+    <div className="msb-param-desc">OCI labels</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>StopSignal</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Stop signal</div>
+  </div>
+</div>
 
 ### ImageLayer
 
-<p className="msb-backref">Used by <a href="#imagedetail">ImageDetail.Layers</a></p>
-
 One layer of an image manifest.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| DiffID | `string` | Uncompressed layer diff ID |
-| BlobDigest | `string` | Compressed blob digest |
-| MediaType | `string` | Layer media type |
-| CompressedSizeBytes | `*int64` | Compressed size in bytes, or `nil` |
-| ErofsSizeBytes | `*int64` | EROFS size in bytes, or `nil` |
-| Position | `int32` | Index in the layer stack |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DiffID</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Uncompressed layer diff ID</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>BlobDigest</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Compressed blob digest</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>MediaType</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Layer media type</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CompressedSizeBytes</code><span className="msb-type">*int64</span></div>
+    <div className="msb-param-desc">Compressed size in bytes, or <code>nil</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ErofsSizeBytes</code><span className="msb-type">*int64</span></div>
+    <div className="msb-param-desc">EROFS size in bytes, or <code>nil</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Position</code><span className="msb-type">int32</span></div>
+    <div className="msb-param-desc">Index in the layer stack</div>
+  </div>
+</div>
+
+### ImagePruneOptions
+
+<div className="msb-tags"><span className="msb-tag is-type">type</span></div>
+
+<p className="msb-backref">Used by <a href="#image-prunewithoptions">Image.PruneWithOptions()</a></p>
+
+Selects a narrower prune mode.
+
+```go
+type ImagePruneOptions struct {
+    DanglingOnly bool
+    CacheDir     string
+}
+```
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>DanglingOnly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>CacheDir</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Optional isolated OCI image cache directory to prune instead of the default global cache.</div>
+  </div>
+</div>
 
 ### ImagePruneReport
 
-<p className="msb-backref">Returned by <a href="#image-prune">Image.Prune()</a></p>
+<p className="msb-backref">Returned by <a href="#image-prune">Image.Prune()</a> · <a href="#image-prunewithoptions">Image.PruneWithOptions()</a> · <a href="#image-prunedangling">Image.PruneDangling()</a></p>
 
-Summarizes the artifacts removed by [`Image.Prune`](#image-prune).
+Summarizes the artifacts removed by [`Image.Prune`](#image-prune), [`Image.PruneWithOptions`](#image-prunewithoptions), and [`Image.PruneDangling`](#image-prunedangling).
 
-| Field | Type | Description |
-|-------|------|-------------|
-| ImageRefsRemoved | `uint32` | Image references removed |
-| ManifestsRemoved | `uint32` | Manifests removed |
-| LayersRemoved | `uint32` | Layers removed |
-| FsmetaRemoved | `uint32` | Fsmeta files removed |
-| VMDKRemoved | `uint32` | VMDK files removed |
-| BytesReclaimed | `*uint64` | Bytes reclaimed, or `nil` when unknown |
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ImageRefsRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Image references removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>ManifestsRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Manifests removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>LayersRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Layers removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>FsmetaRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Fsmeta files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>VMDKRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">VMDK files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>FlatRefsRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Manifest-keyed flat rootfs reference files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>FlatBlobsRemoved</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Content-addressed flat ext4 rootfs blobs removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>BytesReclaimed</code><span className="msb-type">*uint64</span></div>
+    <div className="msb-param-desc">Bytes reclaimed, or <code>nil</code> when unknown</div>
+  </div>
+</div>
 
 ### ImageArchiveFormat
 
 <div className="msb-tags"><span className="msb-tag is-type">type</span></div>
-
-<p className="msb-backref">Used by <a href="#image-save">Image.Save()</a></p>
 
 Selects the archive layout written by [`Image.Save`](#image-save).
 
@@ -656,7 +799,18 @@ Selects the archive layout written by [`Image.Save`](#image-save).
 type ImageArchiveFormat string
 ```
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `ImageArchiveDocker` | `"docker"` | `docker save` compatible archive, loadable with `docker load` (the default; the empty string means the same) |
-| `ImageArchiveOCI` | `"oci"` | OCI Image Layout archive |
+#### <span className="msb-hn">ImageArchiveDocker</span>
+
+```go
+const ImageArchiveDocker ImageArchiveFormat = "docker"
+```
+
+`docker save` compatible archive, loadable with `docker load` (the default; the empty string means the same)
+
+#### <span className="msb-hn">ImageArchiveOCI</span>
+
+```go
+const ImageArchiveOCI ImageArchiveFormat = "oci"
+```
+
+OCI Image Layout archive

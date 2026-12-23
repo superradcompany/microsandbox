@@ -376,6 +376,39 @@ impl LocalContext {
         Ok(())
     }
 
+    /// Find disk paths that an existing configuration might already hold open.
+    /// Old mount options and missing volumes do not make a replacement unlaunchable.
+    pub(crate) async fn existing_named_disk_paths(
+        &self,
+        config: &SandboxConfig,
+    ) -> MicrosandboxResult<Vec<PathBuf>> {
+        let names: BTreeSet<_> = config
+            .spec
+            .mounts
+            .iter()
+            .filter_map(|mount| match mount {
+                VolumeMount::Named { name, .. } if validate_volume_name(name).is_ok() => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let volumes = volume_entity::Entity::find()
+            .filter(volume_entity::Column::Name.is_in(names))
+            .all(self.db().await?.read())
+            .await?;
+
+        Ok(volumes
+            .into_iter()
+            .filter(|volume| VolumeKind::from_db_value(&volume.kind) == VolumeKind::Disk)
+            .map(|volume| self.volume_path(&volume.name).join("disk.raw"))
+            .collect())
+    }
+
     pub(crate) async fn resolve_named_volumes(
         &self,
         config: &SandboxConfig,
@@ -465,7 +498,8 @@ impl LocalContext {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-async fn lock_named_volume_mounts<Guard, Acquire>(
+/// Lock named mount sources in a stable order, once per name.
+pub(crate) async fn lock_named_volume_mounts<Guard, Acquire>(
     config: &SandboxConfig,
     mut acquire: impl FnMut(String) -> Acquire,
 ) -> MicrosandboxResult<Vec<Guard>>

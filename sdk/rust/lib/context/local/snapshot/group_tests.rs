@@ -85,6 +85,16 @@ pub(super) async fn add(group: &Path, value: u128, parent: Option<u128>) -> Head
         .unwrap()
 }
 
+pub(super) async fn add_many(group: &Path, count: u128) -> HeadUpdate {
+    let manifests: Vec<_> = (1..=count)
+        .map(|ordinal| descriptor(ordinal, None))
+        .collect();
+    let staging = stage(group.parent().unwrap(), &manifests);
+    publish(group, staging.path(), &BTreeMap::new(), &id(count), false)
+        .await
+        .unwrap()
+}
+
 #[test]
 fn cancelled_head_selection_retains_writer_until_blocking_mutation_finishes() {
     // A single poll below must reach the blocked worker queue. In the parallel
@@ -1606,8 +1616,8 @@ async fn explicit_group_open_never_selects_same_named_default_history() {
         assert_eq!(group.head().await.unwrap().unwrap().id(), id(2).as_str());
         assert_eq!(group.checkpoints().await.unwrap().len(), 1);
         assert_eq!(
-            group.inspect().await.unwrap().path,
-            directory.canonicalize().unwrap()
+            group.inspect().await.unwrap().path.as_deref(),
+            Some(directory.canonicalize().unwrap().as_path())
         );
         group.clear_head().await.unwrap();
         assert!(
@@ -1686,8 +1696,8 @@ fn explicit_group_open_anchors_before_poll_in_subprocess() {
             let group = pending.await.unwrap();
             assert_eq!(group.head().await.unwrap().unwrap().id(), id(2).as_str());
             assert_eq!(
-                group.inspect().await.unwrap().path,
-                directory.canonicalize().unwrap()
+                group.inspect().await.unwrap().path.as_deref(),
+                Some(directory.canonicalize().unwrap().as_path())
             );
             assert!(!first.join("history").exists());
             assert!(!second.join("history").exists());

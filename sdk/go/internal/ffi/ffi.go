@@ -23,8 +23,9 @@
 //     side MUST free it with call_msb_free_string immediately after reading.
 //
 // Raw agent calls (`msb_agent_*`) return scalars and allocated CBOR bodies.
-// Snapshot-object owned calls return allocated JSON. Go MUST copy both kinds
-// of allocated byte buffer and release them with call_msb_agent_free_bytes.
+// Snapshot-object and filesystem-list owned calls return allocated JSON. Go
+// MUST copy those allocated byte buffers and release them with
+// call_msb_agent_free_bytes.
 //
 // Sandboxes are identified across the boundary by opaque uint64 handles
 // allocated by the Rust side. Call (*Sandbox).Close to release.
@@ -36,8 +37,8 @@
 // Go pointers across calls. Error strings returned by Rust are heap-allocated
 // by Rust and freed by Go via call_msb_free_string. Output JSON is written
 // into a Go-owned buffer; Rust does not retain that pointer. Raw agent byte
-// outputs and snapshot-object owned responses are allocated by Rust, copied
-// by Go, then released through call_msb_agent_free_bytes.
+// outputs and snapshot-object or filesystem-list owned responses are allocated
+// by Rust, copied by Go, then released through call_msb_agent_free_bytes.
 //
 // # Thread safety
 //
@@ -130,6 +131,7 @@ typedef char *(*msb_sandbox_stop_gracefully_fn)(uint64_t cancel_id, uint64_t han
 typedef char *(*msb_sandbox_request_stop_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_restore_warnings_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_pause_fn)(uint64_t cancel_id, uint64_t handle, uint8_t *buf, size_t buf_len);
+typedef bool (*msb_sandbox_modify_mounts_supported_fn)(void);
 typedef char *(*msb_sandbox_pause_with_guest_flush_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *expected_id, const char *policy, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_branch_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *child, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_branch_with_options_fn)(uint64_t cancel_id, uint64_t handle, const char *source, const char *child, bool record_integrity, uint8_t *buf, size_t buf_len);
@@ -145,6 +147,10 @@ typedef char *(*msb_context_operation_fn)(uint64_t, uint64_t, const char *, uint
 typedef void (*msb_context_release_fn)(uint64_t);
 typedef msb_context_operation_fn msb_resource_operation_fn;
 typedef msb_context_release_fn msb_resource_release_fn;
+typedef char *(*msb_secret_store_status_fn)(uint64_t, uint64_t, uint8_t *, size_t);
+typedef char *(*msb_secret_store_verify_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
+typedef char *(*msb_secret_store_set_fn)(uint64_t, uint64_t, const char *, const uint8_t *, size_t, uint8_t *, size_t);
+typedef char *(*msb_secret_store_remove_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef msb_sandbox_list_fn msb_sandbox_resource_list_fn;
 typedef char *(*msb_sandbox_resource_operation_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef msb_sandbox_resource_operation_fn msb_sandbox_resource_wait_for_status_fn;
@@ -186,6 +192,7 @@ typedef char *(*msb_exec_id_fn)(uint64_t exec_handle, uint8_t *buf, size_t buf_l
 typedef char *(*msb_fs_read_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_write_fn)(uint64_t cancel_id, uint64_t handle, const char *path, const char *data_b64, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_list_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_fs_list_owned_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len);
 typedef char *(*msb_fs_stat_fn)(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_copy_from_host_fn)(uint64_t cancel_id, uint64_t handle, const char *host_path, const char *guest_path, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_fs_copy_to_host_fn)(uint64_t cancel_id, uint64_t handle, const char *guest_path, const char *host_path, uint8_t *buf, size_t buf_len);
@@ -222,6 +229,7 @@ typedef char *(*msb_sandbox_handle_metrics_fn)(uint64_t cancel_id, const char *n
 typedef char *(*msb_sandbox_logs_fn)(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_handle_logs_fn)(uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_log_stream_fn)(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len);
+typedef msb_sandbox_log_stream_fn msb_sandbox_event_stream_fn;
 typedef char *(*msb_sandbox_handle_log_stream_fn)(uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_log_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_log_close_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -240,6 +248,8 @@ typedef char *(*msb_image_list_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_
 typedef char *(*msb_image_inspect_fn)(uint64_t cancel_id, const char *reference, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_image_remove_fn)(uint64_t cancel_id, const char *reference, bool force, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_image_prune_fn)(uint64_t cancel_id, uint8_t *buf, size_t buf_len);
+typedef char *(*msb_image_prune_with_options_fn)(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len);
+typedef bool (*msb_image_prune_supports_cache_dir_fn)(void);
 typedef char *(*msb_snapshot_object_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
 typedef char *(*msb_snapshot_object_owned_fn)(uint64_t, uint64_t, const char *, uint8_t **, size_t *);
 typedef void (*msb_snapshot_object_close_fn)(uint64_t);
@@ -365,6 +375,10 @@ struct msb_library {
     msb_context_create_fn ptr_msb_context_create;
     msb_context_operation_fn ptr_msb_context_operation;
     msb_context_release_fn ptr_msb_context_release;
+    msb_secret_store_status_fn ptr_msb_secret_store_status;
+    msb_secret_store_verify_fn ptr_msb_secret_store_verify;
+    msb_secret_store_set_fn ptr_msb_secret_store_set;
+    msb_secret_store_remove_fn ptr_msb_secret_store_remove;
     msb_sandbox_list_fn ptr_msb_sandbox_resource_list;
     msb_sandbox_resource_operation_fn ptr_msb_sandbox_resource_operation;
     msb_sandbox_resource_operation_fn ptr_msb_sandbox_resource_wait_for_status;
@@ -399,6 +413,7 @@ struct msb_library {
     msb_fs_read_fn ptr_msb_fs_read;
     msb_fs_write_fn ptr_msb_fs_write;
     msb_fs_list_fn ptr_msb_fs_list;
+    msb_fs_list_owned_fn ptr_msb_fs_list_owned;
     msb_fs_stat_fn ptr_msb_fs_stat;
     msb_fs_copy_from_host_fn ptr_msb_fs_copy_from_host;
     msb_fs_copy_to_host_fn ptr_msb_fs_copy_to_host;
@@ -433,6 +448,7 @@ struct msb_library {
     msb_sandbox_logs_fn ptr_msb_sandbox_logs;
     msb_sandbox_handle_logs_fn ptr_msb_sandbox_handle_logs;
     msb_sandbox_log_stream_fn ptr_msb_sandbox_log_stream;
+    msb_sandbox_log_stream_fn ptr_msb_sandbox_event_stream;
     msb_sandbox_handle_log_stream_fn ptr_msb_sandbox_handle_log_stream;
     msb_log_recv_fn ptr_msb_log_recv;
     msb_log_close_fn ptr_msb_log_close;
@@ -465,6 +481,8 @@ struct msb_library {
     msb_image_inspect_fn ptr_msb_image_inspect;
     msb_image_remove_fn ptr_msb_image_remove;
     msb_image_prune_fn ptr_msb_image_prune;
+    msb_image_prune_with_options_fn ptr_msb_image_prune_with_options;
+    msb_image_prune_supports_cache_dir_fn ptr_msb_image_prune_supports_cache_dir;
     msb_service_create_fn ptr_msb_service_create;
     msb_service_get_fn ptr_msb_service_get;
     msb_service_list_fn ptr_msb_service_list;
@@ -509,6 +527,10 @@ bool provider_has_secret_policy_modification(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_secret_policy_modification") != NULL;
 }
 bool has_secret_policy_modification(void) { return provider_has_secret_policy_modification(&default_library); }
+
+bool provider_has_sandbox_secret_passthrough(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_sandbox_secret_passthrough") != NULL;
+}
 
 bool provider_has_resize_operations(msb_library *library) { return library->ptr_msb_sandbox_resize_operations != NULL; }
 bool has_resize_operations(void) { return provider_has_resize_operations(&default_library); }
@@ -571,6 +593,12 @@ void provider_call_msb_snapshot_object_close(msb_library *library, uint64_t hand
     if (library->ptr_msb_snapshot_object_close) library->ptr_msb_snapshot_object_close(handle);
 }
 void call_msb_snapshot_object_close(uint64_t handle) { provider_call_msb_snapshot_object_close(&default_library, handle); }
+
+bool provider_has_modify_mounts(msb_library *library) {
+    if (!library->handle) return false;
+    msb_sandbox_modify_mounts_supported_fn supported = (msb_sandbox_modify_mounts_supported_fn)dlsym(library->handle, "msb_sandbox_modify_mounts_supported");
+    return supported != NULL && supported();
+}
 
 // Loader errors are owned by the selected table until copied by its caller.
 
@@ -657,6 +685,10 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE_OPTIONAL(msb_context_create);
 	RESOLVE_OPTIONAL(msb_context_operation);
 	RESOLVE_OPTIONAL(msb_context_release);
+	RESOLVE_OPTIONAL(msb_secret_store_status);
+	RESOLVE_OPTIONAL(msb_secret_store_verify);
+	RESOLVE_OPTIONAL(msb_secret_store_set);
+	RESOLVE_OPTIONAL(msb_secret_store_remove);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_list);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_operation);
 	RESOLVE_OPTIONAL(msb_sandbox_resource_wait_for_status);
@@ -692,6 +724,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_fs_read);
 	RESOLVE(msb_fs_write);
 	RESOLVE(msb_fs_list);
+	RESOLVE_OPTIONAL(msb_fs_list_owned);
 	RESOLVE(msb_fs_stat);
 	RESOLVE(msb_fs_copy_from_host);
 	RESOLVE(msb_fs_copy_to_host);
@@ -729,6 +762,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_sandbox_logs);
 	RESOLVE(msb_sandbox_handle_logs);
 	RESOLVE(msb_sandbox_log_stream);
+	RESOLVE_OPTIONAL(msb_sandbox_event_stream);
 	RESOLVE(msb_sandbox_handle_log_stream);
 	RESOLVE(msb_log_recv);
 	RESOLVE(msb_log_close);
@@ -761,6 +795,8 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_image_inspect);
 	RESOLVE(msb_image_remove);
 	RESOLVE(msb_image_prune);
+	RESOLVE_OPTIONAL(msb_image_prune_with_options);
+	RESOLVE_OPTIONAL(msb_image_prune_supports_cache_dir);
 	RESOLVE_OPTIONAL(msb_storage_usage);
 	RESOLVE_OPTIONAL(msb_snapshot_object);
 	RESOLVE_OPTIONAL(msb_snapshot_object_owned);
@@ -1012,6 +1048,26 @@ char * provider_call_msb_context_operation(msb_library *library, uint64_t cancel
 char * call_msb_context_operation(uint64_t cancel, uint64_t handle, const char *request, uint8_t *buf, size_t len) { return provider_call_msb_context_operation(&default_library, cancel, handle, request, buf, len); }
 void provider_call_msb_context_release(msb_library *library, uint64_t handle) { if (library->ptr_msb_context_release) library->ptr_msb_context_release(handle); }
 void call_msb_context_release(uint64_t handle) { provider_call_msb_context_release(&default_library, handle); }
+bool provider_has_host_secret_store(msb_library *library) {
+	return library->handle
+		&& dlsym(library->handle, "msb_supports_host_secret_store") != NULL
+		&& library->ptr_msb_secret_store_status != NULL
+		&& library->ptr_msb_secret_store_verify != NULL
+		&& library->ptr_msb_secret_store_set != NULL
+		&& library->ptr_msb_secret_store_remove != NULL;
+}
+char * provider_call_msb_secret_store_status(msb_library *library, uint64_t cancel_id, uint64_t context_handle, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_status ? library->ptr_msb_secret_store_status(cancel_id, context_handle, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_verify(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_verify ? library->ptr_msb_secret_store_verify(cancel_id, context_handle, reference, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_set(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, const uint8_t *value, size_t value_len, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_set ? library->ptr_msb_secret_store_set(cancel_id, context_handle, reference, value, value_len, buf, buf_len) : NULL;
+}
+char * provider_call_msb_secret_store_remove(msb_library *library, uint64_t cancel_id, uint64_t context_handle, const char *reference, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_secret_store_remove ? library->ptr_msb_secret_store_remove(cancel_id, context_handle, reference, buf, buf_len) : NULL;
+}
 int provider_has_sandbox_resource_wait(msb_library *library) {
     return library->ptr_msb_sandbox_resource_wait_for_status != NULL;
 }
@@ -1166,6 +1222,12 @@ char * provider_call_msb_fs_list(msb_library *library, uint64_t cancel_id, uint6
 	return library->ptr_msb_fs_list ? library->ptr_msb_fs_list(cancel_id, handle, path, buf, buf_len) : NULL;
 }
 char * call_msb_fs_list(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) { return provider_call_msb_fs_list(&default_library, cancel_id, handle, path, buf, buf_len); }
+bool provider_has_msb_fs_list_owned(msb_library *library) { return library->ptr_msb_fs_list_owned != NULL; }
+bool has_msb_fs_list_owned(void) { return provider_has_msb_fs_list_owned(&default_library); }
+char * provider_call_msb_fs_list_owned(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len) {
+	return library->ptr_msb_fs_list_owned(cancel_id, handle, path, out, len);
+}
+char * call_msb_fs_list_owned(uint64_t cancel_id, uint64_t handle, const char *path, uint8_t **out, size_t *len) { return provider_call_msb_fs_list_owned(&default_library, cancel_id, handle, path, out, len); }
 char * provider_call_msb_fs_stat(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *path, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_fs_stat ? library->ptr_msb_fs_stat(cancel_id, handle, path, buf, buf_len) : NULL;
 }
@@ -1247,6 +1309,21 @@ char * provider_call_msb_sandbox_modify(msb_library *library, uint64_t cancel_id
 }
 char * call_msb_sandbox_modify(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_sandbox_modify(&default_library, cancel_id, handle, opts_json, buf, buf_len); }
 bool provider_has_execution_result(msb_library *library) { return library->ptr_msb_execution_result != NULL; }
+bool provider_has_exec_stdin_bytes(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_exec_stdin_bytes") != NULL;
+}
+bool provider_has_metrics_sample_options(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_metrics_sample_options") != NULL;
+}
+bool provider_has_attach_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_attach_rlimits") != NULL;
+}
+bool provider_has_exec_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_exec_rlimits") != NULL;
+}
+bool provider_has_sandbox_rlimits(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_sandbox_rlimits") != NULL;
+}
 char *provider_call_execution_result(msb_library *library, uint64_t cancel, uint64_t handle, const char *op, const char *command, const char *options, uint8_t **output, size_t *len) {
     return library->ptr_msb_execution_result(cancel, handle, op, command, options, output, len);
 }
@@ -1298,6 +1375,13 @@ char * provider_call_msb_sandbox_log_stream(msb_library *library, uint64_t cance
 	return library->ptr_msb_sandbox_log_stream ? library->ptr_msb_sandbox_log_stream(cancel_id, handle, opts_json, buf, buf_len) : NULL;
 }
 char * call_msb_sandbox_log_stream(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_sandbox_log_stream(&default_library, cancel_id, handle, opts_json, buf, buf_len); }
+bool provider_has_event_recording_filters(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_event_recording_filters") != NULL;
+}
+bool provider_has_event_stream(msb_library *library) { return library->ptr_msb_sandbox_event_stream != NULL; }
+char * provider_call_msb_sandbox_event_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_sandbox_event_stream(cancel_id, handle, opts_json, buf, buf_len);
+}
 char * provider_call_msb_sandbox_handle_log_stream(msb_library *library, uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_handle_log_stream ? library->ptr_msb_sandbox_handle_log_stream(cancel_id, name, opts_json, buf, buf_len) : NULL;
 }
@@ -1478,6 +1562,14 @@ char * provider_call_msb_storage_prune(msb_library *library, uint64_t cancel_id,
 	return library->ptr_msb_storage_prune ? library->ptr_msb_storage_prune(cancel_id, options_json, buf, buf_len) : NULL;
 }
 char * call_msb_storage_prune(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_storage_prune(&default_library, cancel_id, options_json, buf, buf_len); }
+bool provider_has_msb_image_prune_with_options(msb_library *library) { return library->ptr_msb_image_prune_with_options != NULL; }
+bool has_msb_image_prune_with_options(void) { return provider_has_msb_image_prune_with_options(&default_library); }
+bool provider_has_msb_image_prune_supports_cache_dir(msb_library *library) { return library->ptr_msb_image_prune_supports_cache_dir != NULL && library->ptr_msb_image_prune_supports_cache_dir(); }
+bool has_msb_image_prune_supports_cache_dir(void) { return provider_has_msb_image_prune_supports_cache_dir(&default_library); }
+char * provider_call_msb_image_prune_with_options(msb_library *library, uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) {
+	return library->ptr_msb_image_prune_with_options ? library->ptr_msb_image_prune_with_options(cancel_id, options_json, buf, buf_len) : NULL;
+}
+char * call_msb_image_prune_with_options(uint64_t cancel_id, const char *options_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_image_prune_with_options(&default_library, cancel_id, options_json, buf, buf_len); }
 char * provider_call_msb_image_load(msb_library *library, uint64_t cancel_id, const char *input_path, const char *tags_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_image_load ? library->ptr_msb_image_load(cancel_id, input_path, tags_json, buf, buf_len) : NULL;
 }
@@ -1625,6 +1717,9 @@ const KindLibraryNotLoaded = "library_not_loaded"
 var (
 	loadOnce sync.Once
 	loadErr  error
+	// loadedPath records the path a successful load opened. Reads after Load
+	// returns are safe because sync.Once publishes them with happens-before.
+	loadedPath string
 )
 
 // Load opens the shared library at path and resolves every msb_* symbol.
@@ -1639,6 +1734,8 @@ func Load(path string) error {
 		defer C.free(unsafe.Pointer(cPath))
 		if errMsg := C.load_microsandbox(cPath); errMsg != nil {
 			loadErr = fmt.Errorf("%s", C.GoString(errMsg))
+		} else {
+			loadedPath = path
 		}
 	})
 	return loadErr
@@ -2140,46 +2237,58 @@ type SandboxPage struct {
 	NextCursor *string    `json:"next_cursor"`
 }
 
+// EventRecordingFilter is the native JSON representation of a recording selector.
+type EventRecordingFilter struct {
+	Category   string    `json:"category"`
+	Kind       string    `json:"kind,omitempty"`
+	Outcomes   *[]string `json:"outcomes,omitempty"`
+	Directions *[]string `json:"directions,omitempty"`
+}
+
 // CreateOptions matches the JSON payload shape expected by msb_sandbox_create.
 // Zero-valued scalar fields are omitted; pointer fields preserve explicit zero.
 // The Rust side applies defaults when optional fields are absent.
 type CreateOptions struct {
-	ContextHandle        uint64               `json:"context_handle,omitempty"`
-	CreationProgress     uint64               `json:"creation_progress,omitempty"`
-	Image                string               `json:"image,omitempty"`
-	ImageFstype          string               `json:"image_fstype,omitempty"`
-	ImageBind            string               `json:"image_bind,omitempty"`
-	RootDisk             *RootDiskSpec        `json:"root_disk,omitempty"`
-	MemoryMiB            uint32               `json:"memory_mib,omitempty"`
-	CPUs                 uint8                `json:"cpus,omitempty"`
-	MaxMemoryMiB         uint32               `json:"max_memory_mib,omitempty"`
-	MaxCPUs              uint8                `json:"max_cpus,omitempty"`
-	CPUPlacement         string               `json:"cpu_placement,omitempty"`
-	PlacementProfile     string               `json:"placement_profile,omitempty"`
-	NestedVirt           *bool                `json:"nested_virt,omitempty"`
-	THP                  string               `json:"thp,omitempty"`
-	Workdir              string               `json:"workdir,omitempty"`
-	Shell                string               `json:"shell,omitempty"`
-	SecurityProfile      string               `json:"security_profile,omitempty"`
-	DeploymentProfile    string               `json:"deployment_profile,omitempty"`
-	Hostname             string               `json:"hostname,omitempty"`
-	User                 string               `json:"user,omitempty"`
-	Replace              bool                 `json:"replace,omitempty"`
-	ReplaceWithTimeoutMs *uint64              `json:"replace_with_timeout_ms,omitempty"`
-	Env                  map[string]string    `json:"env,omitempty"`
-	Labels               map[string]string    `json:"labels,omitempty"`
-	Detached             bool                 `json:"detached,omitempty"`
-	Ephemeral            bool                 `json:"ephemeral,omitempty"`
-	Entrypoint           *[]string            `json:"entrypoint,omitempty"`
-	Cmd                  *[]string            `json:"cmd,omitempty"`
-	Init                 *InitOptions         `json:"init,omitempty"`
-	LogLevel             string               `json:"log_level,omitempty"`
-	QuietLogs            bool                 `json:"quiet_logs,omitempty"`
-	Scripts              map[string]string    `json:"scripts,omitempty"`
-	PullPolicy           string               `json:"pull_policy,omitempty"`
-	MaxDurationSecs      uint64               `json:"max_duration_secs,omitempty"`
-	IdleTimeoutSecs      uint64               `json:"idle_timeout_secs,omitempty"`
-	RegistryAuth         *RegistryAuthOptions `json:"registry_auth,omitempty"`
+	ContextHandle           uint64               `json:"context_handle,omitempty"`
+	CreationProgress        uint64               `json:"creation_progress,omitempty"`
+	Image                   string               `json:"image,omitempty"`
+	ImageFstype             string               `json:"image_fstype,omitempty"`
+	ImageBind               string               `json:"image_bind,omitempty"`
+	RootDisk                *RootDiskSpec        `json:"root_disk,omitempty"`
+	MemoryMiB               uint32               `json:"memory_mib,omitempty"`
+	CPUs                    uint8                `json:"cpus,omitempty"`
+	MaxMemoryMiB            uint32               `json:"max_memory_mib,omitempty"`
+	MaxCPUs                 uint8                `json:"max_cpus,omitempty"`
+	CPUPlacement            string               `json:"cpu_placement,omitempty"`
+	PlacementProfile        string               `json:"placement_profile,omitempty"`
+	NestedVirt              *bool                `json:"nested_virt,omitempty"`
+	THP                     string               `json:"thp,omitempty"`
+	Workdir                 string               `json:"workdir,omitempty"`
+	Shell                   string               `json:"shell,omitempty"`
+	SecurityProfile         string               `json:"security_profile,omitempty"`
+	DeploymentProfile       string               `json:"deployment_profile,omitempty"`
+	Hostname                string               `json:"hostname,omitempty"`
+	User                    string               `json:"user,omitempty"`
+	Replace                 bool                 `json:"replace,omitempty"`
+	ReplaceWithTimeoutMs    *uint64              `json:"replace_with_timeout_ms,omitempty"`
+	Env                     map[string]string    `json:"env,omitempty"`
+	Labels                  map[string]string    `json:"labels,omitempty"`
+	Detached                bool                 `json:"detached,omitempty"`
+	Ephemeral               bool                 `json:"ephemeral,omitempty"`
+	Entrypoint              *[]string            `json:"entrypoint,omitempty"`
+	Cmd                     *[]string            `json:"cmd,omitempty"`
+	Init                    *InitOptions         `json:"init,omitempty"`
+	LogLevel                string               `json:"log_level,omitempty"`
+	RecordEvents            *[]string            `json:"record_events,omitempty"`
+	QuietLogs               bool                 `json:"quiet_logs,omitempty"`
+	Scripts                 map[string]string    `json:"scripts,omitempty"`
+	PullPolicy              string               `json:"pull_policy,omitempty"`
+	MaxDurationSecs         uint64               `json:"max_duration_secs,omitempty"`
+	IdleTimeoutSecs         uint64               `json:"idle_timeout_secs,omitempty"`
+	MetricsSampleIntervalMs *uint64              `json:"metrics_sample_interval_ms,omitempty"`
+	DisableMetricsSample    bool                 `json:"disable_metrics_sample,omitempty"`
+	Rlimits                 []Rlimit             `json:"rlimits,omitempty"`
+	RegistryAuth            *RegistryAuthOptions `json:"registry_auth,omitempty"`
 	// RegistryAnonymous pulls without credentials. Mutually exclusive with
 	// RegistryAuth; libraries that predate it reject the request.
 	RegistryAnonymous     bool   `json:"registry_anonymous,omitempty"`
@@ -2199,6 +2308,9 @@ type CreateOptions struct {
 	Secrets         []SecretOptions       `json:"secrets,omitempty"`
 	Patches         []PatchOptions        `json:"patches,omitempty"`
 	Volumes         map[string]MountSpec  `json:"volumes,omitempty"`
+
+	RecordEventFilters         *[]EventRecordingFilter `json:"record_event_filters,omitempty"`
+	AllowSecretPlaceholdersFor []string                `json:"allow_secret_placeholders_for,omitempty"`
 }
 
 // InitOptions describes a guest PID-1 init handoff.
@@ -2314,8 +2426,9 @@ type OutboundProxyOptions struct {
 
 // SecretSourceOptions is the JSON representation of a host-side secret source.
 type SecretSourceOptions struct {
-	Kind string `json:"kind"`
-	Var  string `json:"var,omitempty"`
+	Kind      string `json:"kind"`
+	Var       string `json:"var,omitempty"`
+	Reference string `json:"reference,omitempty"`
 }
 
 // PortBindingOptions publishes a host port on a specific host bind address.
@@ -2585,6 +2698,7 @@ type LogEntry struct {
 // LogStreamOptions configures a live log stream. `SinceMs` and
 // `FromCursor` are mutually exclusive.
 type LogStreamOptions struct {
+	Categories []string `json:"categories,omitempty"`
 	Sources    []string `json:"sources,omitempty"`
 	SinceMs    *int64   `json:"since_ms,omitempty"`
 	FromCursor *string  `json:"from_cursor,omitempty"`
@@ -3177,6 +3291,8 @@ type ExecOptions struct {
 	TTY         bool              `json:"tty,omitempty"`
 	User        string            `json:"user,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
+	StdinB64    *string           `json:"stdin_b64,omitempty"`
+	Rlimits     []Rlimit          `json:"rlimits,omitempty"`
 }
 
 // ExecResult is the collected output of a completed command.
@@ -3210,9 +3326,59 @@ func (s *Sandbox) ShellPath(ctx context.Context) (string, error) {
 }
 
 // Exec runs cmd in the sandbox and collects its output.
+func (library *Library) requireExecStdinBytes() error {
+	if !bool(C.provider_has_exec_stdin_bytes(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "fixed stdin bytes require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireExecStdinBytes refuses fixed stdin bytes on a native library that
+// predates the capability marker. Callers use it before other native work,
+// such as configured-shell lookup.
+func (s *Sandbox) RequireExecStdinBytes() error {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	return s.lib().requireExecStdinBytes()
+}
+
+func (library *Library) requireExecRlimits() error {
+	if !bool(C.provider_has_exec_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "per-exec resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireExecRlimits refuses per-exec limits on a native library that predates
+// the capability marker. Callers use it before other native work, such as
+// configured-shell lookup.
+func (s *Sandbox) RequireExecRlimits() error {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return err
+	}
+	return s.lib().requireExecRlimits()
+}
+
 func (s *Sandbox) Exec(ctx context.Context, cmd string, opts ExecOptions) (*ExecResult, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	if C.provider_has_execution_result(s.lib().table) {
 		return s.lib().executionResult(ctx, uint64(s.h()), "exec", cmd, opts)
@@ -3240,6 +3406,16 @@ func (s *Sandbox) Exec(ctx context.Context, cmd string, opts ExecOptions) (*Exec
 func (s *Sandbox) ExecDefault(ctx context.Context, opts ExecOptions) (*ExecResult, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	if C.provider_has_execution_result(s.lib().table) {
 		return s.lib().executionResult(ctx, uint64(s.h()), "default", "", opts)
@@ -3796,6 +3972,16 @@ func (s *Sandbox) ExecStream(ctx context.Context, cmd string, opts ExecOptions) 
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
+	}
 	optsJSON, err := json.Marshal(opts)
 	if err != nil {
 		return nil, fmt.Errorf("marshal exec opts: %w", err)
@@ -3824,6 +4010,16 @@ func (s *Sandbox) ExecStream(ctx context.Context, cmd string, opts ExecOptions) 
 func (s *Sandbox) ExecDefaultStream(ctx context.Context, opts ExecOptions) (*ExecStreamHandle, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.StdinB64 != nil {
+		if err := s.lib().requireExecStdinBytes(); err != nil {
+			return nil, err
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireExecRlimits(); err != nil {
+			return nil, err
+		}
 	}
 	optsJSON, err := json.Marshal(opts)
 	if err != nil {
@@ -3986,6 +4182,7 @@ type Metrics struct {
 	UpperFreeBytes          *uint64       `json:"upper_free_bytes"`
 	UpperHostAllocatedBytes *uint64       `json:"upper_host_allocated_bytes"`
 	UptimeSecs              uint64        `json:"uptime_secs"`
+	TimestampUnixMs         *int64        `json:"timestamp_unix_ms"`
 	Uptime                  time.Duration `json:"-"`
 }
 
@@ -4043,7 +4240,12 @@ func (s *Sandbox) MetricsStream(ctx context.Context, intervalMs uint64) (*Metric
 }
 
 // Recv blocks until the next metrics snapshot is available or the context is cancelled.
-// Returns nil when the stream has ended (the sandbox exited).
+//
+// Stopping the sandbox ends the stream: Recv returns (nil, nil) once the
+// sandbox stops, after any snapshot buffered while it was still running. A
+// restarted sandbox needs a fresh stream from Sandbox.MetricsStream.
+//
+// Calling Recv after Close reports an invalid-handle error.
 func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 	if err := h.lib().ensureLoaded(); err != nil {
 		return nil, err
@@ -4070,6 +4272,7 @@ func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 		UpperFreeBytes          *uint64 `json:"upper_free_bytes"`
 		UpperHostAllocatedBytes *uint64 `json:"upper_host_allocated_bytes"`
 		UptimeSecs              uint64  `json:"uptime_secs"`
+		TimestampUnixMs         *int64  `json:"timestamp_unix_ms"`
 	}
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		return nil, fmt.Errorf("parse metrics_recv: %w", err)
@@ -4092,6 +4295,7 @@ func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 		UpperFreeBytes:          raw.UpperFreeBytes,
 		UpperHostAllocatedBytes: raw.UpperHostAllocatedBytes,
 		UptimeSecs:              raw.UptimeSecs,
+		TimestampUnixMs:         raw.TimestampUnixMs,
 		Uptime:                  time.Duration(raw.UptimeSecs) * time.Second,
 	}
 	return m, nil
@@ -4131,8 +4335,19 @@ type LogStreamHandle struct {
 // LogStream starts a log stream against a live sandbox handle. Caller must
 // Close the returned handle to release Rust-side resources.
 func (s *Sandbox) LogStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error) {
+	return s.openLogStream(ctx, opts, false)
+}
+
+func (s *Sandbox) EventStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error) {
+	return s.openLogStream(ctx, opts, true)
+}
+
+func (s *Sandbox) openLogStream(ctx context.Context, opts LogStreamOptions, events bool) (*LogStreamHandle, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if events && !bool(C.provider_has_event_stream(s.lib().table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "sandbox events require a newer native SDK library"}
 	}
 	cOpts, err := logStreamOptionsJSON(opts)
 	if err != nil {
@@ -4140,6 +4355,9 @@ func (s *Sandbox) LogStream(ctx context.Context, opts LogStreamOptions) (*LogStr
 	}
 	defer C.free(unsafe.Pointer(cOpts))
 	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+		if events {
+			return C.provider_call_msb_sandbox_event_stream(s.lib().table, cancelID, s.h(), cOpts, buf, bufLen)
+		}
 		return C.provider_call_msb_sandbox_log_stream(s.lib().table, cancelID, s.h(), cOpts, buf, bufLen)
 	})
 	if err != nil {
@@ -4168,30 +4386,44 @@ func SandboxHandleLogStream(
 // nil when the stream has ended (snapshot drained, until reached, or fatal
 // stream error has already been surfaced on a prior call).
 func (h *LogStreamHandle) Recv(ctx context.Context) (*LogEntry, error) {
-	if err := h.lib().ensureLoaded(); err != nil {
+	var entry LogEntry
+	more, err := h.receive(ctx, &entry)
+	if err != nil || !more {
 		return nil, err
+	}
+	return &entry, nil
+}
+
+func (h *LogStreamHandle) RecvEvent(ctx context.Context, event any) (bool, error) {
+	return h.receive(ctx, event)
+}
+
+func (h *LogStreamHandle) receive(ctx context.Context, entry any) (bool, error) {
+	if err := h.lib().ensureLoaded(); err != nil {
+		return false, err
 	}
 	out, err := h.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_log_recv(h.lib().table, cancelID, h.handle, buf, bufLen)
 	})
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	var done struct {
 		Done bool `json:"done"`
 	}
-	if jerr := json.Unmarshal([]byte(out), &done); jerr == nil && done.Done {
-		return nil, nil
+	if err := json.Unmarshal([]byte(out), &done); err != nil {
+		return false, fmt.Errorf("parse log_recv response: %w", err)
 	}
-	var entry LogEntry
-	if err := json.Unmarshal([]byte(out), &entry); err != nil {
-		return nil, fmt.Errorf("parse log_recv response: %w", err)
+	if done.Done {
+		return false, nil
 	}
-	return &entry, nil
+	if err := json.Unmarshal([]byte(out), entry); err != nil {
+		return false, fmt.Errorf("parse log_recv response: %w", err)
+	}
+	return true, nil
 }
 
-// Close drops the stream handle. The background Rust task stops when the
-// channel is closed.
+// Close drops the stream handle, waking a pending read and stopping the driver.
 func (h *LogStreamHandle) Close() error {
 	if err := h.lib().ensureLoaded(); err != nil {
 		return err
@@ -4302,12 +4534,30 @@ func (h *ExecStreamHandle) Kill(ctx context.Context) error {
 // Attach
 
 // AttachOptions configures a single Attach call.
+// Rlimit is one resource limit in the internal attach wire shape.
+type Rlimit struct {
+	Resource string `json:"resource"`
+	Soft     uint64 `json:"soft"`
+	Hard     uint64 `json:"hard"`
+}
+
 type AttachOptions struct {
 	Args       []string          `json:"args,omitempty"`
 	Cwd        string            `json:"cwd,omitempty"`
 	User       string            `json:"user,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	DetachKeys string            `json:"detach_keys,omitempty"`
+	Rlimits    []Rlimit          `json:"rlimits,omitempty"`
+}
+
+func (library *Library) requireAttachRlimits() error {
+	if !bool(C.provider_has_attach_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "attach resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
 }
 
 // Attach starts an interactive PTY session running cmd with the given options.
@@ -4315,6 +4565,11 @@ type AttachOptions struct {
 func (s *Sandbox) Attach(ctx context.Context, cmd string, opts AttachOptions) (int, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return -1, err
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireAttachRlimits(); err != nil {
+			return -1, err
+		}
 	}
 	optsBytes, err := json.Marshal(opts)
 	if err != nil {
@@ -4343,6 +4598,11 @@ func (s *Sandbox) Attach(ctx context.Context, cmd string, opts AttachOptions) (i
 func (s *Sandbox) AttachDefault(ctx context.Context, opts AttachOptions) (int, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return -1, err
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := s.lib().requireAttachRlimits(); err != nil {
+			return -1, err
+		}
 	}
 	optsBytes, err := json.Marshal(opts)
 	if err != nil {
@@ -4392,10 +4652,14 @@ func (s *Sandbox) AttachShell(ctx context.Context) (int, error) {
 
 // FsEntry is a single directory listing entry.
 type FsEntry struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"` // "file" | "dir" | "symlink" | "other"
-	Size int64  `json:"size"`
-	Mode uint32 `json:"mode"`
+	Path         string `json:"path"`
+	Kind         string `json:"kind"` // "file" | "directory" | "symlink" | "other"
+	Size         int64  `json:"size"`
+	Mode         uint32 `json:"mode"`
+	UID          uint32 `json:"uid"`
+	GID          uint32 `json:"gid"`
+	AccessedUnix *int64 `json:"accessed_unix"`
+	ModifiedUnix *int64 `json:"modified_unix"`
 }
 
 // FsStat is file or directory metadata.
@@ -4403,19 +4667,36 @@ type FsStat struct {
 	Kind         string `json:"kind"`
 	Size         int64  `json:"size"`
 	Mode         uint32 `json:"mode"`
+	UID          uint32 `json:"uid"`
+	GID          uint32 `json:"gid"`
 	Readonly     bool   `json:"readonly"`
+	AccessedUnix *int64 `json:"accessed_unix"`
 	ModifiedUnix *int64 `json:"modified_unix"`
+	CreatedUnix  *int64 `json:"created_unix"`
 }
 
-// IsDir reports whether the entry is a directory.
-func (s *FsStat) IsDir() bool { return s.Kind == "directory" }
+// AccessTime returns the access timestamp, or the zero value if absent.
+func (e *FsEntry) AccessTime() time.Time { return unixOrZero(e.AccessedUnix) }
 
 // ModTime returns the modified timestamp, or the zero value if absent.
-func (s *FsStat) ModTime() time.Time {
-	if s.ModifiedUnix == nil {
+func (e *FsEntry) ModTime() time.Time { return unixOrZero(e.ModifiedUnix) }
+
+// AccessTime returns the access timestamp, or the zero value if absent.
+func (s *FsStat) AccessTime() time.Time { return unixOrZero(s.AccessedUnix) }
+
+// ModTime returns the modified timestamp, or the zero value if absent.
+func (s *FsStat) ModTime() time.Time { return unixOrZero(s.ModifiedUnix) }
+
+// CreatedTime returns the creation timestamp, or the zero value if absent.
+func (s *FsStat) CreatedTime() time.Time { return unixOrZero(s.CreatedUnix) }
+
+// unixOrZero converts optional Unix seconds to a time, returning the zero
+// value when the guest did not report the timestamp.
+func unixOrZero(seconds *int64) time.Time {
+	if seconds == nil {
 		return time.Time{}
 	}
-	return time.Unix(*s.ModifiedUnix, 0)
+	return time.Unix(*seconds, 0)
 }
 
 // FsRead reads a file from the sandbox. Files larger than ~750 KiB may
@@ -4463,20 +4744,60 @@ func (s *Sandbox) FsList(ctx context.Context, path string) ([]FsEntry, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
-		return C.provider_call_msb_fs_list(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
+	var payload []byte
+	if s.lib().hasFsListOwned() {
+		owned, err := s.lib().fsListOwned(ctx, uint64(s.h()), cPath)
+		if err != nil {
+			return nil, err
+		}
+		payload = owned
+	} else {
+		out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
+			return C.provider_call_msb_fs_list(s.lib().table, cancelID, s.h(), cPath, buf, bufLen)
+		})
+		if err != nil {
+			return nil, err
+		}
+		payload = []byte(out)
+	}
+
+	var entries []FsEntry
+	if err := json.Unmarshal(payload, &entries); err != nil {
+		return nil, fmt.Errorf("parse fs_list: %w", err)
+	}
+	return entries, nil
+}
+
+// hasFsListOwned reports whether the selected provider exports the optional
+// exact-size filesystem list entry point.
+func (library *Library) hasFsListOwned() bool {
+	return bool(C.provider_has_msb_fs_list_owned(library.table))
+}
+
+// fsListOwned retrieves an exact-size response. callRaw waits for the native
+// call to finish on cancellation before the input and output slots are freed.
+func (library *Library) fsListOwned(ctx context.Context, handle uint64, path *C.char) ([]byte, error) {
+	out, length, cleanup := library.allocRustBytesOut()
+	defer cleanup()
+	defer library.freeRustBytes(out, length)
+
+	err := library.callRaw(ctx, func(cancelID C.uint64_t) *C.char {
+		return C.provider_call_msb_fs_list_owned(library.table, cancelID, C.uint64_t(handle), path, out, length)
 	})
 	if err != nil {
 		return nil, err
 	}
-	var entries []FsEntry
-	if err := json.Unmarshal([]byte(out), &entries); err != nil {
-		return nil, fmt.Errorf("parse fs_list: %w", err)
-	}
-	return entries, nil
+
+	// Move ownership before copying, so a panicking copy cannot free the allocation twice.
+	ptr, size := *out, *length
+	*out, *length = nil, 0
+	return library.takeRustBytes(ptr, size), nil
 }
 
 // FsStat returns metadata for a file or directory.
@@ -4940,6 +5261,8 @@ type ImagePruneReportInfo struct {
 	LayersRemoved    uint32  `json:"layers_removed"`
 	FsmetaRemoved    uint32  `json:"fsmeta_removed"`
 	VMDKRemoved      uint32  `json:"vmdk_removed"`
+	FlatRefsRemoved  uint32  `json:"flat_refs_removed"`
+	FlatBlobsRemoved uint32  `json:"flat_blobs_removed"`
 	BytesReclaimed   *uint64 `json:"bytes_reclaimed"`
 }
 
@@ -5571,9 +5894,94 @@ func (library *Library) CloseCreationProgress(id uint64) error {
 	return err
 }
 
+func (library *Library) requireMetricsSampleOptions() error {
+	if !bool(C.provider_has_metrics_sample_options(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "metrics sampling options require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+func (library *Library) requireSandboxRlimits() error {
+	if !bool(C.provider_has_sandbox_rlimits(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "sandbox-wide resource limits require an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireSandboxRlimits refuses sandbox-wide limits on a native library that
+// predates the capability marker. Creation-progress helpers probe it before
+// opening a progress handle.
+func (library *Library) RequireSandboxRlimits() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	return library.requireSandboxRlimits()
+}
+
+// RequireEventRecordingFilters refuses requested filters on an older native library.
+func (library *Library) RequireEventRecordingFilters() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_event_recording_filters(library.table)) {
+		return &Error{Kind: KindUnsupportedOperation, Message: "event recording filters require a newer native SDK library"}
+	}
+	return nil
+}
+
+// CheckSandboxSecretPassthrough checks support before opening a creation progress handle or dispatching.
+func (library *Library) CheckSandboxSecretPassthrough(hosts []string) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	if !bool(C.provider_has_sandbox_secret_passthrough(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "sandbox-wide secret placeholder passthrough requires an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
 func (library *Library) createSandbox(ctx context.Context, name string, opts CreateOptions, connectOrCreate bool) (*Sandbox, error) {
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
+	}
+	if opts.RecordEventFilters != nil {
+		if err := library.RequireEventRecordingFilters(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.RecordEvents != nil && !bool(C.provider_has_event_stream(library.table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "recording events requires a newer native SDK library"}
+	}
+	if err := library.CheckSandboxSecretPassthrough(opts.AllowSecretPlaceholdersFor); err != nil {
+		return nil, err
+	}
+	if connectOrCreate && len(opts.Rlimits) > 0 {
+		return nil, &Error{
+			Kind:    KindInvalidConfig,
+			Message: "sandbox-wide rlimits cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
+		}
+	}
+	if len(opts.Rlimits) > 0 {
+		if err := library.requireSandboxRlimits(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.MetricsSampleIntervalMs != nil || opts.DisableMetricsSample {
+		if err := library.requireMetricsSampleOptions(); err != nil {
+			return nil, err
+		}
 	}
 
 	optsJSON, err := json.Marshal(opts)
@@ -5622,6 +6030,9 @@ func (library *Library) RestoreSandbox(ctx context.Context, name string, opts Re
 	}
 	if !bool(C.provider_has_sandbox_restore(library.table)) {
 		return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support Sandbox restore; update the native SDK"}
+	}
+	if opts.RecordEvents != nil && !bool(C.provider_has_event_stream(library.table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "recording events requires a newer native SDK library"}
 	}
 
 	optsJSON, err := json.Marshal(opts)
@@ -6411,6 +6822,7 @@ func (library *Library) SandboxHandleMetrics(ctx context.Context, name string) (
 		UpperFreeBytes          *uint64 `json:"upper_free_bytes"`
 		UpperHostAllocatedBytes *uint64 `json:"upper_host_allocated_bytes"`
 		UptimeSecs              uint64  `json:"uptime_secs"`
+		TimestampUnixMs         *int64  `json:"timestamp_unix_ms"`
 	}
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
 		return nil, fmt.Errorf("parse sandbox_handle_metrics: %w", err)
@@ -6430,6 +6842,7 @@ func (library *Library) SandboxHandleMetrics(ctx context.Context, name string) (
 		UpperFreeBytes:          raw.UpperFreeBytes,
 		UpperHostAllocatedBytes: raw.UpperHostAllocatedBytes,
 		UptimeSecs:              raw.UptimeSecs,
+		TimestampUnixMs:         raw.TimestampUnixMs,
 		Uptime:                  time.Duration(raw.UptimeSecs) * time.Second,
 	}, nil
 }
@@ -7543,4 +7956,12 @@ func (library *Library) RequireSecretPolicyModification() error {
 		return fmt.Errorf("secret policy modification requires an updated native library")
 	}
 	return nil
+}
+
+// ModifyMountsSupported reports whether the native library applies mount changes.
+func (library *Library) ModifyMountsSupported() (bool, error) {
+	if err := library.ensureLoaded(); err != nil {
+		return false, err
+	}
+	return bool(C.provider_has_modify_mounts(library.table)), nil
 }

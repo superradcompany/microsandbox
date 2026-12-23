@@ -28,7 +28,7 @@ use crate::pull_progress::JsPullProgressStream;
 use crate::registry_builder::JsRegistryConfigBuilder;
 use crate::root_disk_builder::JsRootDiskBuilder;
 use crate::sandbox::Sandbox;
-use crate::secret_builder::JsSecretBuilder;
+use crate::secret_builder::{JsSecretBuilder, JsSecretsBuilder};
 use crate::tls_builder::JsTlsBuilder;
 
 // Hint to the napi codegen so `dns/tls/secret` callbacks below also
@@ -39,6 +39,7 @@ type _NapiHints = (
     JsDnsBuilder,
     JsTlsBuilder,
     JsSecretBuilder,
+    JsSecretsBuilder,
     JsOutboundProxyBuilder,
     JsSocks4ProxyBuilder,
     JsSocks5ProxyBuilder,
@@ -50,7 +51,7 @@ type _NapiHints = (
 
 /// Fluent builder for a sandbox. Mirrors `microsandbox::sandbox::SandboxBuilder`
 /// 1:1; setters mutate in place and return `this`. Closure-style
-/// sub-builders (volume / patch / network / secret / registry / imageWith)
+/// sub-builders (volume / patch / network / secret / secrets / registry / imageWith)
 /// receive a fresh napi-wrapped builder, let JS chain on it, and route
 /// the result back through the core SDK's closure callback. Sandbox names are
 /// limited to 128 UTF-8 bytes.
@@ -247,6 +248,38 @@ impl JsSandboxBuilder {
         };
         let prev = self.take_inner();
         self.inner = Some(prev.thp(policy));
+        Ok(self)
+    }
+
+    /// Set the event filters for this sandbox.
+    #[napi(
+        js_name = "recordEventFilters",
+        ts_args_type = r#"filters: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]"#
+    )]
+    pub fn record_event_filters(&mut self, filters: serde_json::Value) -> Result<&Self> {
+        let filters =
+            serde_json::from_value::<Vec<microsandbox::logs::EventRecordingSelector>>(filters)
+                .map_err(|error| {
+                    Error::new(
+                        Status::InvalidArg,
+                        format!("invalid recording filters: {error}"),
+                    )
+                })?;
+        let prev = self.take_inner();
+        self.inner = Some(prev.record_event_filters(filters));
+        Ok(self)
+    }
+
+    /// Set the event categories to record.
+    #[napi(js_name = "recordEvents")]
+    pub fn record_events(&mut self, categories: Vec<String>) -> Result<&Self> {
+        let categories = categories
+            .iter()
+            .map(|category| category.parse())
+            .collect::<microsandbox::MicrosandboxResult<Vec<_>>>()
+            .map_err(to_napi_error)?;
+        let prev = self.take_inner();
+        self.inner = Some(prev.record_events(categories));
         Ok(self)
     }
 
@@ -680,6 +713,21 @@ impl JsSandboxBuilder {
         let entry = returned.take_built()?;
         let prev = self.take_inner();
         self.inner = Some(prev.secret_entry(entry));
+        Ok(self)
+    }
+
+    /// Configure sandbox-wide secret defaults via a callback.
+    #[napi]
+    pub fn secrets(
+        &mut self,
+        env: &Env,
+        configure: Function<ClassInstance<JsSecretsBuilder>, ClassInstance<JsSecretsBuilder>>,
+    ) -> Result<&Self> {
+        let initial = JsSecretsBuilder::new().into_instance(env)?;
+        let mut returned = configure.call(initial)?;
+        let defaults = returned.take_inner_builder()?;
+        let previous = self.take_inner();
+        self.inner = Some(previous.secrets(|_| defaults));
         Ok(self)
     }
 

@@ -1,0 +1,17 @@
+{
+  "name": "go-sdk-v0.6.0-persisted",
+  "image": {
+    "Oci": {
+      "reference": "alpine",
+      "root_disk": {"kind": "managed", "size_mib": 4096}
+    }
+  },
+  "resources": {
+    "cpus": 1,
+    "memory_mib": 512
+  },
+  "rlimits": [
+    {"resource": "Nofile", "soft": 4096, "hard": 4096},
+    {"resource": "FutureLimit", "soft": 1, "hard": 2}
+  ]
+}

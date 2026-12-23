@@ -105,6 +105,8 @@ def execute(args):
             missing = [test for test in TESTS if f"{test}: test" not in listing]
             if missing:
                 raise ValueError(f"candidate test binary lacks required cases: {missing}")
+        elif getattr(args, "extracted_archive", None):
+            target = args.extracted_archive / "target"
         else:
             # All reader contracts consume the same candidate workspace. Keep
             # one extraction alive for the suite, including failure cleanup.
@@ -146,14 +148,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     runner = parser.add_mutually_exclusive_group(required=True)
     runner.add_argument("--archive", type=Path)
+    runner.add_argument("--extracted-archive", type=Path)
     runner.add_argument("--test-binary", type=Path)
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--legacy-binary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.archive and not args.workspace:
-        parser.error("--archive requires --workspace")
-    for name in ("archive", "workspace", "test_binary", "legacy_binary"):
+    if (args.archive or args.extracted_archive) and not args.workspace:
+        parser.error("--archive and --extracted-archive require --workspace")
+    for name in ("archive", "extracted_archive", "workspace", "test_binary", "legacy_binary"):
         if value := getattr(args, name):
             setattr(args, name, value.resolve(strict=True))
     args.output = args.output.resolve()

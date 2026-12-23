@@ -5,9 +5,10 @@
 //! [`crate::sandbox::SandboxConfig`].
 
 mod child;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod child_exit;
-#[cfg(target_os = "linux")]
+pub(crate) mod child_process;
+#[cfg(unix)]
 mod child_reaper;
 pub(crate) mod handle;
 #[cfg(target_os = "linux")]

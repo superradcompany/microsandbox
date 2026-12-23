@@ -192,6 +192,66 @@ async fn streaming_execution_pins_its_runtime_until_completion() {
 }
 
 #[tokio::test]
+async fn existing_connection_uses_new_exec_defaults_after_an_independent_write() {
+    use microsandbox_protocol::{
+        codec,
+        exec::{ExecExited, ExecRequest},
+        message::{Message, MessageType},
+    };
+    use microsandbox_types::EnvVar;
+
+    let (sandbox, mut peer, _stdin, _home) = fixture(None).await;
+    persist_owner(&sandbox).await;
+    let local = sandbox.backend.as_local().unwrap();
+    let _runtime =
+        microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&local.config().run_dir(), "task")
+            .unwrap()
+            .unwrap();
+
+    let before = sandbox.prepared_runtime().unwrap();
+    let mut boot = before.config.clone();
+    boot.spec.env = vec![EnvVar::new("MODE", "old"), EnvVar::new("REMOVE_ME", "old")];
+    boot.spec.runtime.workdir = Some("/old".into());
+    sandbox.binding.publish(Arc::new(super::RuntimeSession::new(
+        before.inner.clone(),
+        boot.clone(),
+    )));
+    let db = local.db().await.unwrap();
+    let mut row: sandbox::ActiveModel = sandbox::Entity::find_by_id(1)
+        .one(db.read())
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.config = Set(serde_json::to_string(&boot).unwrap());
+    // A separate writer committed live defaults for this same run.
+    let mut active = boot;
+    active.spec.env = vec![EnvVar::new("MODE", "new")];
+    active.spec.runtime.workdir = Some("/new".into());
+    row.active_config = Set(Some(serde_json::to_string(&active).unwrap()));
+    row.update(db.write()).await.unwrap();
+
+    let mut execution = sandbox
+        .shell_stream_with("pwd", |options| options.env("EXPLICIT", "yes"))
+        .await
+        .unwrap();
+    let request = codec::read_message(&mut peer).await.unwrap();
+    let command: ExecRequest = request.payload().unwrap();
+    assert_eq!(command.cwd.as_deref(), Some("/new"));
+    assert_eq!(command.env, ["MODE=new", "EXPLICIT=yes"]);
+
+    codec::write_message(
+        &mut peer,
+        &Message::with_payload(MessageType::ExecExited, request.id, &ExecExited { code: 0 })
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(execution.wait().await.unwrap().code, 0);
+    finish(&sandbox).await;
+}
+
+#[tokio::test]
 async fn idle_helpers_do_not_keep_a_run_alive_or_resurrect_a_released_receiver() {
     let (sb, _peer, _stdin, _home) = fixture(None).await;
     let generation = Arc::downgrade(&sb.prepared_runtime().unwrap());

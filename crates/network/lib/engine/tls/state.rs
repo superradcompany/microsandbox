@@ -352,26 +352,47 @@ fn build_upstream_connector(
         #[cfg(not(windows))]
         let verified = {
             let mut root_store = rustls::RootCertStore::empty();
-            let certs = if let Some(resources) = prepared {
-                resources
-                    .native_roots
-                    .iter()
-                    .map(|cert| CertificateDer::from(cert.0.clone()))
-                    .collect()
-            } else {
-                let certs = rustls_native_certs::load_native_certs();
-                if !certs.errors.is_empty() {
-                    tracing::warn!(
-                        count = certs.errors.len(),
-                        "errors loading native certificates"
-                    );
-                }
-                certs.certs
-            };
             let mut added = 0usize;
-            for cert in certs {
-                if root_store.add(cert).is_ok() {
-                    added += 1;
+            if let Some(resources) = prepared {
+                for cert in &resources.native_roots {
+                    if root_store.add(CertificateDer::from(cert.0.clone())).is_ok() {
+                        added += 1;
+                    }
+                }
+            } else {
+                // Tests build many fresh `TlsState` instances in one process; cache
+                // native OS roots only under `cfg(test)` so production networks
+                // always pick up trust-store removals without a process restart.
+                #[cfg(test)]
+                let native_certs: &[CertificateDer<'static>] = {
+                    static NATIVE_ROOT_CERTS: std::sync::OnceLock<Vec<CertificateDer<'static>>> =
+                        std::sync::OnceLock::new();
+                    NATIVE_ROOT_CERTS.get_or_init(|| {
+                        let certs = rustls_native_certs::load_native_certs();
+                        if !certs.errors.is_empty() {
+                            tracing::warn!(
+                                count = certs.errors.len(),
+                                "errors loading native certificates"
+                            );
+                        }
+                        certs.certs
+                    })
+                };
+                #[cfg(not(test))]
+                let native_certs = {
+                    let certs = rustls_native_certs::load_native_certs();
+                    if !certs.errors.is_empty() {
+                        tracing::warn!(
+                            count = certs.errors.len(),
+                            "errors loading native certificates"
+                        );
+                    }
+                    certs.certs
+                };
+                for cert in native_certs {
+                    if root_store.add(cert.clone()).is_ok() {
+                        added += 1;
+                    }
                 }
             }
             if added == 0 {

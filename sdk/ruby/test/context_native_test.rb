@@ -71,7 +71,7 @@ class ContextNativeTest < Test::Unit::TestCase
           end
           a, b = provider.call("a"), provider.call("b")
           a = a.with(compute_type: "shared")
-          [a.with, a.with(compute_type: "standard")].each do |selected|
+          [a.with, a.with(compute_type: "performance"), a.with(compute_type: "standard")].each do |selected|
             begin
               selected.sandboxes.create("task", image: "python")
               raise "fixture should deny creation"
@@ -79,7 +79,7 @@ class ContextNativeTest < Test::Unit::TestCase
               raise error unless error.message.include?("403")
             end
           end
-          raise "compute options lost" unless creates == ["shared", "standard"]
+          raise "compute options lost" unless creates == ["shared", "performance", "performance"]
 
           raise "wrong concrete type" unless a.is_a?(Microsandbox::RemoteContext)
           raise "wrong local type" unless Microsandbox::LocalContext.new.is_a?(Microsandbox::LocalContext)

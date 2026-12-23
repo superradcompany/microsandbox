@@ -22,6 +22,7 @@ use super::connection::ProxyConnectStatus;
 use super::upstream::UpstreamTcpTarget;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
+use crate::engine::policy_event::POLICY_EVENTS;
 use crate::engine::secrets::config::SecretsConfigExt;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
@@ -267,6 +268,12 @@ impl TcpProxy {
                             dst = %guest_dst,
                             "TCP egress denied by strict hostname policy",
                         );
+                        POLICY_EVENTS.connection(
+                            guest_dst,
+                            Protocol::Tcp,
+                            sni.as_deref(),
+                            Some("strict_hostname_policy"),
+                        );
                         proxy_connect.mark_policy_denied();
                         shared.proxy_wake.wake();
                         return Ok(());
@@ -274,6 +281,12 @@ impl TcpProxy {
                     require_http
                 }
                 EgressEvaluation::Deny => {
+                    POLICY_EVENTS.connection(
+                        guest_dst,
+                        Protocol::Tcp,
+                        sni.as_deref(),
+                        Some("domain_policy"),
+                    );
                     tracing::debug!(
                         dst = %guest_dst,
                         source = source.label(),
@@ -299,6 +312,12 @@ impl TcpProxy {
                     .await;
                 }
                 EgressEvaluation::DeferUntilHostname => {
+                    POLICY_EVENTS.connection(
+                        guest_dst,
+                        Protocol::Tcp,
+                        sni.as_deref(),
+                        Some("domain_policy"),
+                    );
                     debug_assert!(false, "DeferUntilHostname leaked into TCP proxy task");
                     if shared.http_deny_response_enabled() {
                         initial_buf = peek_for_http_request(
@@ -347,6 +366,10 @@ impl TcpProxy {
                 dns_forwarder.clone(),
             )
             .await;
+        }
+
+        if upstream.is_none() {
+            POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, sni.as_deref(), None);
         }
 
         // Connect upstream *before* finishing the secrets-side classification. A
@@ -467,14 +490,18 @@ impl TcpProxy {
                     network_policy.clone(),
                     shared.clone(),
                 )
+                .with_guest_dst(guest_dst)
                 .with_require_http(strict_hostname_only),
             )
         } else if !secrets.secrets.is_empty() {
             Some(match http_host {
                 Some(host) => {
                     SecretsHandler::new_plain_http(&secrets, &host, guest_dst.ip(), &shared)
+                        .with_guest_dst(guest_dst)
                 }
-                None => SecretsHandler::new_plain_http_invalid_host(&secrets),
+                None => {
+                    SecretsHandler::new_plain_http_invalid_host(&secrets).with_guest_dst(guest_dst)
+                }
             })
         } else {
             None
@@ -520,8 +547,12 @@ impl TcpProxy {
         // Bidirectional relay using tokio::select!.
         //
         // guest → server: receive from channel, write to server socket.
-        // server → guest: read from server socket, send via channel + wake poll.
+        // server → guest: read from server socket, hold at most one chunk when
+        // the bounded guest channel is full, and flush it via `reserve()` so
+        // guest → server forwarding is never stalled by an unread reply.
         let mut guest_eof = false;
+        let mut pending_to_guest: Option<Bytes> = None;
+        let mut late_connect_handoff: Option<(Arc<TlsState>, Vec<u8>)> = None;
         loop {
             tokio::select! {
                 // Guest → server: substitute placeholders before forwarding.
@@ -535,25 +566,8 @@ impl TcpProxy {
                                 // windows have completed. Nothing has been written
                                 // to the proxy socket yet, so this is still a valid
                                 // point to switch into CONNECT tunnel handling.
-                                let proxy_stream = server_rx
-                                    .reunite(server_tx)
-                                    .map_err(|_| io::Error::other("failed to reunite proxy stream halves"))?;
-                                return handle_connect_tunnel(
-                                    guest_dst,
-                                    connect_target,
-                                    bytes.to_vec(),
-                                    from_smoltcp,
-                                    to_smoltcp,
-                                    shared,
-                                    network_policy,
-                                    tls_state,
-                                    strict,
-                                    proxy_connect,
-                                    outbound_proxy,
-                                    Some(proxy_stream),
-                                    dns_forwarder.clone(),
-                                )
-                                .await;
+                                late_connect_handoff = Some((tls_state, bytes.to_vec()));
+                                break;
                             }
                             // No handler (no secrets / TLS) is the common path: forward
                             // the chunk borrowed, with no per-chunk allocation or copy.
@@ -600,8 +614,25 @@ impl TcpProxy {
                     }
                 }
 
+                // Flush a held server → guest chunk once the guest channel has
+                // capacity, while keeping the guest → server arm active.
+                permit = to_smoltcp.reserve(), if pending_to_guest.is_some() => {
+                    let Ok(permit) = permit else {
+                        // Channel closed — poll loop dropped the receiver.
+                        break;
+                    };
+                    if let Some(data) = pending_to_guest.take() {
+                        permit.send(data);
+                        // Wake the poll thread so it writes data to the
+                        // smoltcp socket.
+                        shared.proxy_wake.wake();
+                    }
+                }
+
                 // Server → guest: no substitution — server never sends placeholders.
-                result = server_rx.read(&mut server_buf) => {
+                // Pause reads while a chunk is pending so backpressure propagates
+                // to the upstream TCP socket without stalling guest → server.
+                result = server_rx.read(&mut server_buf), if pending_to_guest.is_none() => {
                     match result {
                         Ok(0) => break, // Server closed connection.
                         Ok(n) => {
@@ -614,13 +645,20 @@ impl TcpProxy {
                             // tunnel to a proxy. Keep relaying normally afterward.
                             late_connect_state = None;
                             let data = Bytes::copy_from_slice(&server_buf[..n]);
-                            if to_smoltcp.send(data).await.is_err() {
-                                // Channel closed — poll loop dropped the receiver.
-                                break;
+                            match to_smoltcp.try_send(data) {
+                                Ok(()) => {
+                                    // Wake the poll thread so it writes data to the
+                                    // smoltcp socket.
+                                    shared.proxy_wake.wake();
+                                }
+                                Err(mpsc::error::TrySendError::Full(data)) => {
+                                    pending_to_guest = Some(data);
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    // Channel closed — poll loop dropped the receiver.
+                                    break;
+                                }
                             }
-                            // Wake the poll thread so it writes data to the
-                            // smoltcp socket.
-                            shared.proxy_wake.wake();
                         }
                         Err(e) => {
                             tracing::debug!(dst = %connect_dst, error = %e, "read from server failed");
@@ -629,6 +667,28 @@ impl TcpProxy {
                     }
                 }
             }
+        }
+
+        if let Some((tls_state, bytes)) = late_connect_handoff {
+            let proxy_stream = server_rx
+                .reunite(server_tx)
+                .map_err(|_| io::Error::other("failed to reunite proxy stream halves"))?;
+            return handle_connect_tunnel(
+                guest_dst,
+                connect_target,
+                bytes,
+                from_smoltcp,
+                to_smoltcp,
+                shared,
+                network_policy,
+                tls_state,
+                strict,
+                proxy_connect,
+                outbound_proxy,
+                Some(proxy_stream),
+                dns_forwarder.clone(),
+            )
+            .await;
         }
 
         Ok(())
@@ -749,6 +809,12 @@ async fn handle_connect_tunnel(
                 HostnameSource::Sni(expected_sni),
             )
         {
+            POLICY_EVENTS.connection(
+                tunnel_dst,
+                Protocol::Tcp,
+                Some(expected_sni),
+                Some("strict_hostname_policy"),
+            );
             tracing::debug!(
                 sni = %expected_sni,
                 dst = %tunnel_dst,
@@ -758,6 +824,12 @@ async fn handle_connect_tunnel(
             shared.proxy_wake.wake();
             return Ok(());
         }
+        POLICY_EVENTS.connection(
+            tunnel_dst,
+            Protocol::Tcp,
+            connect_req.target.expected_sni.as_deref(),
+            None,
+        );
         proxy_stream.write_all(&connect_headers).await?;
         proxy_stream.flush().await?;
         let (proxy_resp, header_end) = read_connect_response_headers(&mut proxy_stream).await?;
@@ -1182,13 +1254,29 @@ fn extract_http_host(buf: &[u8]) -> Option<String> {
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("host"))
         .and_then(|h| std::str::from_utf8(h.value).ok())
-        .map(|v| {
-            let host = v.trim();
-            // Strip port suffix.
-            host.rsplit_once(':')
-                .map(|(h, _)| h)
-                .unwrap_or(host)
-                .to_ascii_lowercase()
+        .and_then(|v| {
+            let host = v.trim().trim_end_matches('.');
+
+            if let Some(rest) = host.strip_prefix('[') {
+                let (ipv6, after) = rest.split_once(']')?;
+
+                if after.is_empty()
+                    || after
+                        .strip_prefix(':')
+                        .is_some_and(|port| port.parse::<u16>().is_ok())
+                {
+                    return Some(ipv6.trim_end_matches('.').to_ascii_lowercase());
+                }
+
+                return None;
+            }
+
+            let stripped = match host.rsplit_once(':') {
+                Some((h, port)) if !h.contains(':') && port.parse::<u16>().is_ok() => h,
+                _ => host,
+            };
+
+            Some(stripped.trim_end_matches('.').to_ascii_lowercase())
         })
         .filter(|h| !h.is_empty())
 }
@@ -2117,6 +2205,72 @@ mod tests {
     fn extract_http_host_strips_port() {
         let buf = b"POST /api HTTP/1.1\r\nHost: api.company.com:8080\r\n\r\n";
         assert_eq!(extract_http_host(buf), Some("api.company.com".into()));
+    }
+
+    #[test]
+    fn extract_http_host_ipv6_bracketed() {
+        let buf = b"GET / HTTP/1.1\r\nHost: [2001:db8::1]\r\n\r\n";
+        assert_eq!(extract_http_host(buf), Some("2001:db8::1".into()));
+
+        let buf_with_port = b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:80\r\n\r\n";
+        assert_eq!(extract_http_host(buf_with_port), Some("2001:db8::1".into()));
+    }
+
+    #[test]
+    fn extract_http_host_ipv6_substitutes_plain_http_secret() {
+        let mut secret = SecretEntry {
+            env_var: "KEY".into(),
+            value: zeroize::Zeroizing::new("real-secret".into()),
+            source: None,
+            placeholder: "$KEY".into(),
+            allowed_hosts: vec![HostPattern::Exact("2001:db8::1".into())],
+            substitution: SecretSubstitution::default(),
+            passthrough_hosts: Vec::new(),
+            violation_action: None,
+            require_tls_identity: false,
+        };
+        let config = SecretsConfig {
+            secrets: vec![secret.clone()],
+            passthrough_hosts: None,
+            violation_action: SecretViolationAction::Block,
+        };
+        let shared = SharedState::new(4);
+        let guest_ip: IpAddr = "2001:db8::1".parse().unwrap();
+
+        for req in [
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: [2001:db8::1]\r\n\r\n"
+                .as_slice(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: [2001:db8::1]:80\r\n\r\n"
+                .as_slice(),
+        ] {
+            let host = extract_http_host(req).unwrap();
+            let mut handler = SecretsHandler::new_plain_http(&config, &host, guest_ip, &shared);
+            let out = handler.substitute(req).unwrap();
+            assert!(
+                String::from_utf8_lossy(out.as_ref()).contains("Authorization: Bearer real-secret")
+            );
+        }
+
+        secret.allowed_hosts = vec![HostPattern::Exact("192.168.1.10".into())];
+        let ipv4_config = SecretsConfig {
+            secrets: vec![secret],
+            passthrough_hosts: None,
+            violation_action: SecretViolationAction::Block,
+        };
+        let ipv4_req =
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\nHost: 192.168.1.10:8080\r\n\r\n";
+        let ipv4_host = extract_http_host(ipv4_req).unwrap();
+        let mut ipv4_handler = SecretsHandler::new_plain_http(
+            &ipv4_config,
+            &ipv4_host,
+            "192.168.1.10".parse().unwrap(),
+            &shared,
+        );
+        let ipv4_out = ipv4_handler.substitute(ipv4_req).unwrap();
+        assert_eq!(
+            ipv4_out.as_ref(),
+            b"GET / HTTP/1.1\r\nAuthorization: Bearer real-secret\r\nHost: 192.168.1.10:8080\r\n\r\n"
+        );
     }
 
     #[test]
@@ -3777,5 +3931,115 @@ mod tests {
         let wire = String::from_utf8_lossy(&sink.await.unwrap()).into_owned();
         assert!(wire.contains(&body), "got {} bytes", wire.len());
         assert!(!wire.contains("$MSB_KEY"), "got: {wire:?}");
+    }
+
+    #[tokio::test]
+    async fn full_guest_reply_channel_does_not_stall_guest_to_server_forwarding() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let reply_payload = vec![b'R'; 400 * 1024];
+        let upload_chunks = 50usize;
+        let chunk_len = 1024usize;
+        let expected_upload_len = upload_chunks * chunk_len;
+
+        let (reply_sent_tx, reply_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (upload_done_tx, upload_done_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+
+        let server_reply = reply_payload.clone();
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut rx, mut tx) = stream.into_split();
+
+            let writer = tokio::spawn(async move {
+                tx.write_all(&server_reply).await.unwrap();
+                tx.shutdown().await.unwrap();
+                let _ = reply_sent_tx.send(());
+            });
+
+            let mut received = Vec::with_capacity(expected_upload_len);
+            let mut buf = [0u8; 4096];
+            while received.len() < expected_upload_len {
+                let n = rx.read(&mut buf).await.unwrap();
+                assert!(n > 0, "server saw early EOF after {} bytes", received.len());
+                received.extend_from_slice(&buf[..n]);
+            }
+            let _ = upload_done_tx.send(received);
+            writer.await.unwrap();
+        });
+
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(64);
+        let (to_tx, mut to_rx) = mpsc::channel::<Bytes>(1);
+        let proxy_connect = Arc::new(ProxyConnectState::new());
+
+        let proxy_task = tokio::spawn(async move {
+            TcpProxy::new(
+                None,
+                addr,
+                UpstreamTcpTarget::direct(addr),
+                from_rx,
+                to_tx,
+                Arc::new(SharedState::new(4)),
+                Arc::new(NetworkPolicy::default()),
+                Arc::new(SecretsConfig::default()),
+                None,
+                false,
+                proxy_connect,
+                None,
+                tokio::sync::watch::channel(None).1,
+            )
+            .try_run()
+            .await
+            .unwrap();
+        });
+
+        // Wait until the bounded guest reply channel is actually full.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while to_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // Give the proxy task a brief chance to read a second server chunk
+            // and block on the full guest reply channel.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        })
+        .await
+        .expect("server reply should fill the bounded guest channel");
+
+        // Send a multi-chunk guest upload while leaving `to_rx` completely unread.
+        let mut expected_upload = Vec::with_capacity(expected_upload_len);
+        for i in 0..upload_chunks {
+            let chunk = vec![(i % 251) as u8; chunk_len];
+            expected_upload.extend_from_slice(&chunk);
+            from_tx.send(Bytes::from(chunk)).await.unwrap();
+        }
+
+        // Guest-to-server forwarding must complete even though the guest has not
+        // drained the earlier server reply yet.
+        let received_upload = tokio::time::timeout(Duration::from_secs(2), upload_done_rx)
+            .await
+            .expect("guest-to-server upload stalled while guest reply channel was full")
+            .unwrap();
+        assert_eq!(received_upload, expected_upload);
+
+        // Now drain the server reply and verify all bytes arrive intact.
+        drop(from_tx);
+        let received_reply = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut received_reply = Vec::with_capacity(reply_payload.len());
+            while let Some(chunk) = to_rx.recv().await {
+                received_reply.extend_from_slice(&chunk);
+            }
+            received_reply
+        })
+        .await
+        .expect("draining server reply after upload timed out");
+        assert_eq!(received_reply, reply_payload);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = reply_sent_rx.await;
+            proxy_task.await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .expect("proxy and server tasks did not finish after reply drain");
     }
 }

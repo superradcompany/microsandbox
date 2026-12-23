@@ -116,6 +116,14 @@ fn ssh_inactivity_timeout_secs(self, secs: u64) -> Self
 
 Override the user-configured SSH inactivity timeout. Zero disables it; managed settings retain precedence. See [SSH settings](/configuration#ssh) for when the value is captured.
 
+### secret_store()
+
+```rust
+fn secret_store(self, mode: SecretStoreMode) -> Self
+```
+
+Override the user-configured host secret-store backend (`keyring` or `file`) for this backend. `MSB_SECRET_STORE` and managed settings retain precedence. Inspect the resolved store and its source with `LocalContext::secret_store_status()` or `HostSecretStore::status()`. See [Secrets settings](/configuration#secrets) for precedence details.
+
 ## Sandbox configuration patches
 
 Use [`SandboxBuilder::overlay()`](/sdk/rust/sandbox#sandbox-overlay) to override individual settings or explicitly clear an inherited working directory. These choices survive `SandboxBuilder::from(config)` and local database reloads. Without saved caller overrides, `workdir: None` still means omitted.
@@ -200,7 +208,7 @@ let sandbox = context.sandboxes().builder("worker").image("python").create().awa
 fn to_builder(&self) -> RemoteContextBuilder;
 ```
 
-Return a builder initialized from captured endpoint, credentials, compute type, transport options and configuration. Building creates an independent context without rereading profiles, environment or configuration files. Existing resources retain their original context. A supplied custom HTTP client keeps its transport settings; the context API key controls Authorization. See [derivation examples](/cloud/connect#deriving-a-remote-context).
+Return a builder initialized from captured endpoint, credentials, compute type, transport options and configuration. Building creates an independent context without rereading profiles, environment or configuration files. Existing resources retain their original context. A supplied custom HTTP client keeps its transport settings; the context API key controls Authorization. See [derivation examples](/cloud/overview#deriving-a-remote-context).
 
 <Accordion title="Example">
 ```rust
@@ -216,14 +224,14 @@ let other = remote.to_builder().api_key(other_key).build()?;
 fn compute_type(self, compute_type: ComputeType) -> Self
 ```
 
-Choose `Standard` or `Shared` for new sandboxes and snapshot restores. Omission uses the server default. Existing sandboxes keep their type. See [compute types](/cloud/pricing#choose-a-compute-type).
+Choose `Shared` or `Performance` for new sandboxes and snapshot restores. Omission uses the server default. Existing sandboxes keep their type. See [compute types](/cloud/pricing#choose-a-compute-type).
 
 <Accordion title="Example">
 ```rust
 use microsandbox::{ComputeType, RemoteContext};
 
 let remote = RemoteContext::builder()
-    .compute_type(ComputeType::Shared)
+    .compute_type(ComputeType::Performance)
     .build()?;
 ```
 </Accordion>

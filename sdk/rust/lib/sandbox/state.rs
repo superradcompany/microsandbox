@@ -84,6 +84,20 @@ impl RuntimeSession {
         }
     }
 
+    #[cfg(feature = "local")]
+    pub(super) fn with_config(&self, config: SandboxConfig) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            config,
+            #[cfg(feature = "cloud")]
+            cloud_confirmed_running: AtomicBool::new(
+                self.cloud_confirmed_running.load(Ordering::Acquire),
+            ),
+            #[cfg(feature = "cloud")]
+            agents: Arc::clone(&self.agents),
+        }
+    }
+
     pub(crate) fn shell(&self) -> String {
         self.config
             .spec
@@ -167,37 +181,17 @@ impl SandboxBinding {
         Fut: std::future::Future<Output = Option<SandboxConfig>>,
     {
         let _preparing = self.preparation.lock().await;
-        let session_run_id = {
-            let current = self.current.read().unwrap_or_else(|e| e.into_inner());
-            let Some(session) = current.as_ref() else {
-                return;
-            };
-            match &session.inner {
-                SandboxInner::Local(local) => local.run_id,
-                SandboxInner::Cloud(_) => return,
-            }
-        };
-        let Some(config) = load(session_run_id).await else {
+        let Some(session) = self.current() else {
             return;
         };
-        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = current.as_ref()
-            && matches!(
-                &session.inner,
-                SandboxInner::Local(local) if local.run_id == session_run_id
-            )
-        {
-            *current = Some(Arc::new(RuntimeSession {
-                inner: session.inner.clone(),
-                config,
-                #[cfg(feature = "cloud")]
-                cloud_confirmed_running: AtomicBool::new(
-                    session.cloud_confirmed_running.load(Ordering::Acquire),
-                ),
-                #[cfg(feature = "cloud")]
-                agents: Arc::clone(&session.agents),
-            }));
-        }
+        let SandboxInner::Local(local) = &session.inner else {
+            return;
+        };
+        // Load the config only if the catalog still refers to this run.
+        let Some(config) = load(local.run_id).await else {
+            return;
+        };
+        self.publish(Arc::new(session.with_config(config)));
     }
 }
 

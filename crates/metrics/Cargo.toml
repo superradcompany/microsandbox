@@ -10,6 +10,7 @@ edition.workspace = true
 [lib]
 name = "microsandbox_metrics"
 path = "lib/lib.rs"
+doctest = false
 
 [dependencies]
 chrono.workspace = true

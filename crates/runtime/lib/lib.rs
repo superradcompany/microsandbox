@@ -34,6 +34,9 @@ pub use client::log_collect;
 pub use client::log_spool;
 #[cfg(all(feature = "client", target_os = "linux"))]
 pub use client::memory_handoff;
+#[cfg(all(feature = "client", unix))]
+#[doc(hidden)]
+pub use client::policy_journal;
 #[cfg(all(feature = "client", target_os = "linux"))]
 pub use client::prepared_launch;
 #[cfg(all(target_os = "linux", feature = "net"))]

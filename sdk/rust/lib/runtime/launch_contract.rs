@@ -120,6 +120,10 @@ impl LaunchContract {
             require_tcp_accept_queue_size(msb_path).await?;
         }
 
+        if self.machine && network.tcp_nagle == Some(true) {
+            require_tcp_nagle(msb_path).await?;
+        }
+
         if self.machine
             && matches!(
                 network.outbound_proxy,
@@ -195,6 +199,9 @@ impl LaunchContract {
         }
         if network.tcp_accept_queue_size.is_some() {
             return unsupported("TCP accept queue size");
+        }
+        if network.tcp_nagle == Some(true) {
+            return unsupported("network.tcp_nagle");
         }
         if let Some(limit) = network.max_tcp_connections {
             let Some(cap) = limit.cap() else {
@@ -426,6 +433,7 @@ impl LaunchContract {
             if let Some(fields) = network.as_object_mut() {
                 fields.remove("max_udp_connections");
                 fields.remove("tcp_accept_queue_size");
+                fields.remove("tcp_nagle");
             }
             // Pin the previous default at the boundary; omission on the current contract
             // intentionally has a different meaning and must not broaden an old launch.
@@ -735,11 +743,12 @@ pub(crate) async fn validate_runtime_config(
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
+    let needs_feature_probe = needs_guard || config.records_network_policy_events();
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_guard =>
+            if config.spec.resources.nested_virt == Some(true) || needs_feature_probe =>
         {
             // Keep first-use installation working, but discover host support
             // before replacement can remove the existing sandbox.
@@ -753,7 +762,7 @@ pub(crate) async fn validate_runtime_config(
             .await?
         }
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
+            if config.spec.resources.nested_virt != Some(true) && !needs_feature_probe =>
         {
             return Ok(());
         }
@@ -777,6 +786,8 @@ pub(crate) async fn validate_runtime_config(
     #[cfg(feature = "net")]
     contract
         .require_network_capabilities(&runtime.msb_path, &network)
+        .await?;
+    validate_network_policy_events(&runtime.msb_path, config.records_network_policy_events())
         .await?;
     validate_exec_limits(&runtime.msb_path, config).await?;
     validate_guest_clock(&runtime.msb_path, config).await?;
@@ -985,6 +996,26 @@ pub(crate) async fn validate_exec_limits(
     require_capability(path, |capabilities| capabilities.exec_limits, "exec").await
 }
 
+/// Refuse opt-in recording when the installed runtime cannot publish records.
+pub(crate) async fn validate_network_policy_events(
+    path: &Path,
+    enabled: bool,
+) -> MicrosandboxResult<()> {
+    if !enabled {
+        return Ok(());
+    }
+
+    let supported = capabilities(path)
+        .await
+        .is_ok_and(|advertisement| advertisement.network_policy_event_filters);
+    if !supported {
+        return Err(MicrosandboxError::Runtime(upgrade_required(
+            "network policy event recording filters",
+        )));
+    }
+    Ok(())
+}
+
 /// Probe guest clock support only when the caller turns host synchronization off.
 /// Runtimes that predate the capability would otherwise reject the launch field late.
 pub(crate) async fn validate_guest_clock(
@@ -1118,6 +1149,18 @@ async fn require_tcp_accept_queue_size(path: &Path) -> MicrosandboxResult<()> {
     .await
 }
 
+/// Probe only when Nagle batching is enabled. `machine` runtimes that predate the field decode
+/// network JSON leniently and would ignore it.
+#[cfg(feature = "net")]
+async fn require_tcp_nagle(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| capabilities.tcp_nagle,
+        "network.tcp_nagle",
+    )
+    .await
+}
+
 /// This is a security prerequisite for every start, rather than an optional feature.
 /// Probe failures are refusals too: older executables may not recognize the probe command.
 pub(crate) async fn require_protected_guest_state(path: &Path) -> MicrosandboxResult<()> {
@@ -1219,13 +1262,13 @@ async fn probe(path: &Path) -> MicrosandboxResult<Version> {
 }
 
 async fn bounded_probe(path: &Path, argument: &str) -> MicrosandboxResult<Vec<u8>> {
-    let mut child = Command::new(path)
-        .arg(argument)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut child = super::child_process::spawn_kill_on_drop(
+        Command::new(path)
+            .arg(argument)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )?;
     let output = child.stdout.take().ok_or_else(|| {
         MicrosandboxError::Runtime("runtime version probe has no output pipe".into())
     })?;
@@ -2236,6 +2279,62 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn tcp_nagle_requires_an_explicit_runtime_capability() {
+        use microsandbox_network::config::NetworkConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let machine = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        let mut network = NetworkConfig::default();
+        // The default avoids probing, including on an older runtime.
+        machine
+            .require_network_capabilities(&dir.path().join("no-probe"), &network)
+            .await
+            .unwrap();
+
+        network.tcp_nagle = Some(false);
+        machine
+            .require_network_capabilities(&dir.path().join("no-probe"), &network)
+            .await
+            .unwrap();
+
+        network.tcp_nagle = Some(true);
+        let probe_fail = script(dir.path(), "probe-fail-tcp-nagle", "exit 1");
+        assert!(
+            machine
+                .require_network_capabilities(&probe_fail, &network)
+                .await
+                .is_err()
+        );
+        for response in [
+            r#"printf '%s' '{"protocols":[2,1],"multi_tenant":true}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"tcp_nagle":false}'"#,
+            r#"printf '%s' '{"protocols":[1],"tcp_nagle":true}'"#,
+        ] {
+            let path = script(dir.path(), "unsupported-tcp-nagle", response);
+            let error = machine
+                .require_network_capabilities(&path, &network)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("network.tcp_nagle"), "{error}");
+        }
+
+        let path = script(
+            dir.path(),
+            "supports-tcp-nagle",
+            r#"printf '%s' '{"protocols":[2,1],"tcp_nagle":true}'"#,
+        );
+        machine
+            .require_network_capabilities(&path, &network)
+            .await
+            .unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn fs_state_limit_requires_an_explicit_runtime_capability() {
@@ -2362,6 +2461,7 @@ mod tests {
             "storage_reader": true,
             "required_restore_backing": true,
             "tcp_accept_queue_size": true,
+            "tcp_nagle": true,
             "http_deny_message": true,
             "http_deny_json": true,
             "guest_clock": true,
@@ -2442,6 +2542,7 @@ mod tests {
                 "require_tcp_accept_queue_size",
                 require_tcp_accept_queue_size(&path).await.is_ok(),
             );
+            check("require_tcp_nagle", require_tcp_nagle(&path).await.is_ok());
 
             config.spec.network.enabled = true;
             config.spec.network.http.deny_response = true;
@@ -3847,6 +3948,49 @@ mod protocol {
                 .as_object()
                 .unwrap()
                 .contains_key("multi_tenant")
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn legacy_codec_refuses_tcp_nagle_settings() {
+        use microsandbox_network::{ResolvedNetworkConfig, config::NetworkConfig};
+
+        let config = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(
+                NetworkConfig {
+                    tcp_nagle: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )),
+            ..Default::default()
+        };
+        assert!(
+            encode_bytes(&config, LEGACY)
+                .unwrap_err()
+                .contains("requires a newer runtime launch contract")
+        );
+        let current = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encode_bytes(&config, current).unwrap()).unwrap()["network"]
+                ["config"]["tcp_nagle"],
+            json!(true)
+        );
+        let default = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(NetworkConfig::default(), None)),
+            ..Default::default()
+        };
+        let encoded_default = encode_bytes(&default, current).unwrap();
+        assert!(
+            !serde_json::from_slice::<Value>(&encoded_default).unwrap()["network"]["config"]
+                .as_object()
+                .unwrap()
+                .contains_key("tcp_nagle")
         );
     }
 

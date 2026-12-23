@@ -4,99 +4,157 @@ description: Capture, read, and diagnose sandbox output
 icon: "scroll"
 ---
 
-<Tooltip tip="Live SDK log following and msb logs -f work on our managed cloud; historical and bounded reads are not yet available. Persist followed output externally when you need retention."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
-
-Local sandboxes record captured output to disk so you can read it later, even after the sandbox stops or crashes. Use `msb logs <name>` from the CLI or `logs()` from the SDK. For a running cloud sandbox, use `msb logs -f <name>` or the SDK's live log stream; bounded cloud history is not yet available.
+Local sandboxes keep captured output on disk for you to read after they stop or crash. On managed Cloud, you can follow logs from a running sandbox. Use your own storage if you need to keep that output.
 
 ## Read logs
 
-<CodeGroup>
-```bash Shell
-msb logs devbox
-msb logs devbox --tail 100
-msb logs devbox -f
-msb logs devbox --grep ERROR
-msb logs devbox --json | jq 'select(.s == "stderr")'
-```
-</CodeGroup>
+<span id="read-from-the-sdk" />
 
-The default output includes user-program `stdout`, `stderr`, and PTY output. Add system diagnostics when you need runtime or kernel logs:
-
-<CodeGroup>
-```bash Shell
-msb logs devbox --source system
-msb logs devbox --source all
-```
-</CodeGroup>
-
-## Read from the SDK
+Read captured output from a local sandbox. Use a tail limit for recent entries and select sources to include runtime or kernel diagnostics. The default sources are stdout, stderr, and PTY output.
 
 <CodeGroup>
 ```typescript TypeScript
-const handle = await Sandbox.get("web");
-const entries = await handle.logs();
+import { Sandbox } from "microsandbox";
+
+const sandbox = await Sandbox.get("devbox");
+
+const recent = await sandbox.logs({ tail: 100 });
+const diagnostics = await sandbox.logs({ sources: ["system"] });
+console.log(recent.map(entry => entry.text()).join(""));
+console.log(diagnostics.map(entry => entry.text()).join(""));
 ```
 
 ```rust Rust
-let handle = Sandbox::get("web").await?;
-let entries = handle.logs(&LogOptions::default())?;
-```
+use microsandbox::{Sandbox, logs::{LogOptions, LogSource}};
 
-```python Python
-handle = await Sandbox.get("web")
-entries = await handle.logs()
-```
+let sandbox = Sandbox::get("devbox").await?;
 
-```go Go
-handle, err := m.GetSandbox(ctx, "web")
-entries, err := handle.Logs(ctx, m.LogOptions{})
-```
-
-```ruby Ruby
-# Ruby reads logs through a connection to a running local sandbox.
-sb = Microsandbox::Sandbox.get("web")
-entries = sb.logs
-```
-</CodeGroup>
-
-Use log options to filter at read time:
-
-<CodeGroup>
-```typescript TypeScript
-const recent = await handle.logs({
-    tail: 50,
-    sources: ["stdout", "stderr"],
-});
-```
-
-```rust Rust
-let recent = handle.logs(&LogOptions {
-    tail: Some(50),
-    sources: vec![LogSource::Stdout, LogSource::Stderr],
+let recent = sandbox.logs(&LogOptions {
+    tail: Some(100),
     ..Default::default()
-})?;
+}).await?;
+let diagnostics = sandbox.logs(&LogOptions {
+    sources: vec![LogSource::System],
+    ..Default::default()
+}).await?;
+for entry in recent.iter().chain(&diagnostics) {
+    print!("{}", String::from_utf8_lossy(&entry.data));
+}
 ```
 
 ```python Python
-from microsandbox import LogReadSource
+from microsandbox import LogReadSource, Sandbox
 
-recent = await handle.logs(
-    tail=50,
-    sources=[LogReadSource.STDOUT, LogReadSource.STDERR],
-)
+sandbox = await Sandbox.get("devbox")
+
+recent = await sandbox.logs(tail=100)
+diagnostics = await sandbox.logs(sources=[LogReadSource.SYSTEM])
+for entry in recent + diagnostics:
+    print(entry.text(), end="")
 ```
 
 ```go Go
-recent, err := handle.Logs(ctx, m.LogOptions{
-    Tail: 50,
-    Sources: []m.LogSource{m.LogSourceStdout, m.LogSourceStderr},
+sandbox, err := m.GetSandbox(ctx, "devbox")
+if err != nil {
+    return err
+}
+
+recent, err := sandbox.Logs(ctx, m.LogOptions{Tail: 100})
+if err != nil {
+    return err
+}
+diagnostics, err := sandbox.Logs(ctx, m.LogOptions{
+    Sources: []m.LogSource{m.LogSourceSystem},
 })
+if err != nil {
+    return err
+}
+for _, entry := range append(recent, diagnostics...) {
+    fmt.Print(entry.Text())
+}
 ```
 
 ```ruby Ruby
-recent = sb.logs(tail: 50, sources: [:stdout, :stderr])
+require "microsandbox"
+
+sandbox = Microsandbox::Sandbox.get("devbox")
+
+recent = sandbox.logs(tail: 100)
+diagnostics = sandbox.logs(sources: [:system])
+(recent + diagnostics).each { |entry| print entry.data }
+```
+
+```bash CLI
+msb logs devbox --tail 100
+msb logs devbox --source system
 ```
 </CodeGroup>
+
+Omit the options to read all captured program output. To include every source, request `stdout`, `stderr`, `output`, and `system` together or pass `--source all` in the CLI. The [CLI reference](/cli/sandbox-commands#msb-logs) also shows how to filter with `--grep` or pipe `--json` output to a tool like `jq`.
+
+## Follow logs
+
+Follow a running sandbox from the CLI or a streaming SDK. For Ruby, use `logs(tail: 100)` for a snapshot of recent output.
+
+<CodeGroup>
+```typescript TypeScript
+import { Sandbox } from "microsandbox";
+
+const sandbox = await Sandbox.get("devbox");
+const stream = await sandbox.logStream({ follow: true });
+for await (const entry of stream) {
+    process.stdout.write(entry.text());
+}
+```
+
+```rust Rust
+use futures::TryStreamExt;
+use microsandbox::{Sandbox, logs::LogStreamOptions};
+
+let sandbox = Sandbox::get("devbox").await?;
+let mut stream = sandbox.log_stream(&LogStreamOptions {
+    follow: true,
+    ..Default::default()
+}).await?;
+while let Some(entry) = stream.try_next().await? {
+    print!("{}", String::from_utf8_lossy(&entry.data));
+}
+```
+
+```python Python
+from microsandbox import Sandbox
+
+sandbox = await Sandbox.get("devbox")
+async for entry in await sandbox.log_stream(follow=True):
+    print(entry.text(), end="")
+```
+
+```go Go
+sandbox, err := m.GetSandbox(ctx, "devbox")
+if err != nil {
+    return err
+}
+stream, err := sandbox.LogStream(ctx, m.LogStreamOptions{Follow: true})
+if err != nil {
+    return err
+}
+defer stream.Close()
+
+for {
+    entry, err := stream.Recv(ctx)
+    if err != nil || entry == nil {
+        return err
+    }
+    fmt.Print(entry.Text())
+}
+```
+
+```bash CLI
+msb logs devbox --follow
+```
+</CodeGroup>
+
+Older SDKs reject resume cursors saved from rotated runtime logs.
 
 ## Sources
 
@@ -113,22 +171,11 @@ Interactive sessions use a PTY, so stdout and stderr are merged before microsand
 
 **Sandbox crashed**
 
-<CodeGroup>
-```bash Shell
-msb ls
-msb logs <name>
-msb logs <name> --source system
-```
-</CodeGroup>
+Find the sandbox with `msb ls` or the SDK's sandbox list. Read recent program output and system logs using the [examples above](#read-logs).
 
 **Sandbox will not start**
 
-<CodeGroup>
-```bash Shell
-msb create --name nope ...
-msb logs nope --source system
-```
-</CodeGroup>
+Read the system logs for the sandbox name you passed at creation. If startup failed before the SDK could return a sandbox handle, try `msb logs <name> --source system` and inspect the boot error file when available.
 
 **Program produced no logs**
 
@@ -140,11 +187,15 @@ Sandbox logs live under `<sandbox-dir>/logs/`:
 
 | File | Contents |
 |------|----------|
-| `exec.log` | User-program output as JSON Lines |
-| `runtime.log` | Sandbox runtime diagnostics |
+| `exec.log`, `exec.log.[1-4]` | User-program output as JSON Lines |
+| `runtime.log`, `runtime.log.[1-4]` (rotated copies on Linux and macOS) | Sandbox runtime diagnostics |
 | `kernel.log` | Guest kernel and agent console output |
 | `boot-error.json` | Structured startup failure details, when boot fails early |
 
 ## Reference
 
 For exact log APIs, see [TypeScript](/sdk/typescript/sandbox), [Rust](/sdk/rust/sandbox), [Python](/sdk/python/sandbox), [Go](/sdk/go/sandbox), or [Ruby](/sdk/ruby/sandbox). For local log retrieval and follow mode, see [`msb logs`](/cli/sandbox-commands#msb-logs).
+
+## Network policy events
+
+See [Events](/sandboxes/events) to record and follow structured network policy decisions.

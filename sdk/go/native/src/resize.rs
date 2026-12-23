@@ -214,7 +214,7 @@ pub unsafe extern "C" fn msb_sandbox_wait_until_resized(
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn exact_wait_includes_identity_lookup_in_its_deadline() {
         for timeout in [Duration::from_millis(5), Duration::ZERO] {
             let budget = if timeout.is_zero() {
@@ -235,7 +235,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn zero_and_positive_waits_bound_a_pending_identity_lookup() {
         for timeout in [Duration::from_millis(5), Duration::ZERO] {
             let budget = if timeout.is_zero() {

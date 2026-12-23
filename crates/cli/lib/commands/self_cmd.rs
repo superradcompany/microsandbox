@@ -491,10 +491,11 @@ pub fn run_schema_baseline(args: SchemaBaselineArgs) -> anyhow::Result<()> {
 /// problem. With `--fix`, applies the safe auto-runnable remediation for each
 /// problem (after a `[y/N]` prompt) and re-checks. Exits non-zero when the host
 /// still cannot run local sandboxes.
-pub fn run_doctor(args: DoctorArgs) -> anyhow::Result<()> {
+pub async fn run_doctor(args: DoctorArgs) -> anyhow::Result<()> {
     let diagnosis = diagnose_host();
     render_diagnosis(&diagnosis);
     render_performance_advisories(&diagnosis);
+    render_legacy_secret_advisory().await;
 
     if diagnosis.is_healthy() {
         done("Host setup is ready.");
@@ -605,6 +606,29 @@ fn render_check(check: &microsandbox::setup::Check) {
         CheckState::Warn => ui::warn(&format!("{}: {}", check.label, check.value)),
         CheckState::Info => ui::notice(&check.label, &check.value),
     }
+}
+
+/// Warn when the local catalog still contains legacy plaintext sandbox secrets without changing
+/// doctor's exit status or creating/modifying any catalog files.
+async fn render_legacy_secret_advisory() {
+    let Ok(inventory) = microsandbox::LegacySecretInventory::scan_configured_local().await else {
+        return;
+    };
+    if inventory.is_empty() {
+        return;
+    }
+
+    let summary = format!(
+        "{} sandbox(es) still store {} legacy plaintext secret(s) in the local catalog",
+        inventory.sandboxes, inventory.secrets
+    );
+    ui::warn_with_lines(
+        &summary,
+        &[
+            ui::ErrorLine::Hint("preview affected sandboxes: msb secret migrate --dry-run"),
+            ui::ErrorLine::Hint("migrate and compact catalog: msb secret migrate"),
+        ],
+    );
 }
 
 /// Explain non-blocking performance checks without changing doctor's healthy exit status.

@@ -2,6 +2,7 @@
 
 use clap::Args;
 use microsandbox_runtime::logging::LogLevel;
+use microsandbox_types::network_event::TARGET as NETWORK_POLICY_EVENT_TARGET;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::Directive;
 
@@ -46,11 +47,17 @@ pub struct LogArgs {
 ///
 /// If no level is selected, logging stays disabled.
 pub fn init_tracing(log_level: Option<LogLevel>, ansi: bool) {
+    init_with_policy_events(log_level, ansi, false);
+}
+
+/// Install runtime tracing with independent capture of network policy events.
+pub fn init_sandbox_tracing(log_level: Option<LogLevel>, network_policy_events: bool) {
+    init_with_policy_events(log_level, false, network_policy_events);
+}
+
+fn init_with_policy_events(log_level: Option<LogLevel>, ansi: bool, network_policy_events: bool) {
     if let Some(level) = log_level {
-        // Silence oci_client logs — the crate logs the auth token in debug mode
-        // See: https://github.com/oras-project/rust-oci-client/issues/254
-        let filter = EnvFilter::new(level.as_str())
-            .add_directive("oci_client=info".parse::<Directive>().unwrap());
+        let filter = tracing_filter(level, network_policy_events);
 
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
@@ -58,6 +65,20 @@ pub fn init_tracing(log_level: Option<LogLevel>, ansi: bool) {
             .with_ansi(ansi)
             .init();
     }
+}
+
+fn tracing_filter(level: LogLevel, network_policy_events: bool) -> EnvFilter {
+    let policy_event_level = if network_policy_events {
+        "debug"
+    } else {
+        "off"
+    };
+    let policy_events = format!("{NETWORK_POLICY_EVENT_TARGET}={policy_event_level}");
+
+    // oci_client can emit authentication material at debug level.
+    EnvFilter::new(level.as_str())
+        .add_directive("oci_client=info".parse::<Directive>().unwrap())
+        .add_directive(policy_events.parse().expect("valid policy event filter"))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -105,6 +126,26 @@ mod tests {
     enum TestCommand {
         Machine,
         Run,
+    }
+
+    #[test]
+    fn policy_event_capture_is_independent_of_diagnostics() {
+        for (level, capture, diagnostics) in [
+            (LogLevel::Info, true, false),
+            (LogLevel::Debug, false, true),
+        ] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_filter(level, capture))
+                .finish();
+
+            tracing::subscriber::with_default(subscriber, || {
+                assert_eq!(
+                    tracing::enabled!(target: NETWORK_POLICY_EVENT_TARGET, tracing::Level::DEBUG),
+                    capture,
+                );
+                assert_eq!(tracing::enabled!(tracing::Level::DEBUG), diagnostics);
+            });
+        }
     }
 
     #[test]

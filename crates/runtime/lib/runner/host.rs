@@ -59,6 +59,8 @@ pub(super) struct HostRun {
     _run_owner: Option<std::fs::File>,
     cpu: Arc<CpuPlacementGuard>,
     writeback: Arc<WritebackPressureGuard>,
+    #[cfg(all(unix, feature = "net"))]
+    policy_recording: Option<Arc<super::policy_recording::PolicyRecording>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -112,6 +114,7 @@ impl HostRun {
     pub(super) async fn prepare(
         config: HostConfig,
         execution: &mut ExecutionConfig,
+        retention_source: Option<&crate::retention::RetentionSource>,
         boot_id: &str,
         pid: u32,
         shared: Arc<ConsoleSharedState>,
@@ -140,6 +143,31 @@ impl HostRun {
         );
         let (mut relay, db) = tokio::try_join!(relay, db)?;
         let (run_id, bindings, limits) = insert_run(&db, execution.sandbox_id, pid).await?;
+        #[cfg(feature = "net")]
+        microsandbox_network::POLICY_EVENTS.set_run_id(run_id);
+        #[cfg(all(unix, feature = "net"))]
+        let policy_recording = if microsandbox_network::POLICY_EVENTS.enabled() {
+            match super::policy_recording::install_policy_recording(
+                &config,
+                execution,
+                retention_source,
+                &db,
+                run_id,
+                boot_id,
+            )
+            .await
+            {
+                Ok(recording) => Some(recording),
+                Err(error) => {
+                    tracing::error!(%error, "could not initialize the sandbox policy journal");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(unix, feature = "net")))]
+        let _ = retention_source;
         #[cfg(target_os = "linux")]
         let _run_owner = {
             let lifecycle =
@@ -230,6 +258,8 @@ impl HostRun {
             _run_owner,
             cpu,
             writeback,
+            #[cfg(all(unix, feature = "net"))]
+            policy_recording,
         };
         if owner.writeback.is_managed() {
             tokio::spawn(monitor_writeback_pressure(
@@ -289,6 +319,11 @@ impl HostRun {
         let bound = crate::ipc::remove_socket_pair(&self.agent_sock_path);
         let owned = self.socket_paths.remove_artifacts();
         bound.and(owned)
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    pub(super) fn policy_recording(&self) -> Option<Arc<super::policy_recording::PolicyRecording>> {
+        self.policy_recording.clone()
     }
 
     pub(super) fn placement(&self) -> PreparedCpuPlacement {
@@ -362,6 +397,11 @@ impl HostRun {
     }
 
     pub(super) async fn finish(&self, reason: run_entity::TerminationReason, exit_code: i32) {
+        #[cfg(all(unix, feature = "net"))]
+        if let Some(recording) = &self.policy_recording {
+            recording.finish().await;
+        }
+
         if let Err(error) = crate::retention::seal_terminal(
             &self.db,
             &self.config.sandboxes_dir.join(&self.sandbox_name),
@@ -410,9 +450,12 @@ impl HostRun {
             .await;
 
         // Preserve old catalogs while releasing current runtime-owned fields.
+        let superseded_managed_refs =
+            crate::maintenance::load_superseded_active_managed_refs(&self.db, self.sandbox_id)
+                .await;
         match crate::maintenance::terminal_sandbox_update(&self.db).await {
             Ok(update) => {
-                let _ = update
+                if let Ok(result) = update
                     .col_expr(
                         sandbox_entity::Column::Status,
                         Expr::value(sandbox_entity::SandboxStatus::Stopped),
@@ -420,7 +463,15 @@ impl HostRun {
                     .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now))
                     .filter(sandbox_entity::Column::Id.eq(self.sandbox_id))
                     .exec(&self.db)
+                    .await
+                    && result.rows_affected > 0
+                {
+                    crate::maintenance::cleanup_managed_secrets(
+                        &self.config.run_dir,
+                        superseded_managed_refs,
+                    )
                     .await;
+                }
             }
             Err(error) => tracing::warn!(%error, "terminal sandbox update failed"),
         }
@@ -552,7 +603,7 @@ async fn insert_run(
         started_at: Set(Some(now)),
         ..Default::default()
     };
-    db.transaction(|txn| {
+    db.transaction_immediate(|txn| {
         let record = record.clone();
         async move {
             let policy = crate::command_bindings::admit(&txn, sandbox_id).await?;

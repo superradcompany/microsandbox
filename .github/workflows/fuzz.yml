@@ -25,6 +25,12 @@ jobs:
         with:
           toolchain: nightly
 
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+        with:
+          key: fuzz-agentd
+          cache-bin: false
+          cache-targets: true
+
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2
         with:
           tool: cargo-fuzz

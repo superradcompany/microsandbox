@@ -128,6 +128,9 @@ func createSandboxWithMode(ctx context.Context, name string, connectOrCreate boo
 	for _, apply := range opts {
 		apply(&config)
 	}
+	if err := validateConnectOrCreateRlimits(connectOrCreate, config.Rlimits); err != nil {
+		return nil, err
+	}
 	if err := prepareSandboxCreateConfig(&config); err != nil {
 		return nil, err
 	}
@@ -143,9 +146,28 @@ func createSandboxWithMode(ctx context.Context, name string, connectOrCreate boo
 
 }
 
+// validateConnectOrCreateRlimits rejects sandbox-wide limits when the connect
+// branch could ignore builder configuration. Callers that need limits must
+// create explicitly or inspect and re-create.
+func validateConnectOrCreateRlimits(connectOrCreate bool, limits []Rlimit) error {
+	if connectOrCreate && len(limits) > 0 {
+		return &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "sandbox-wide rlimits cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
+		}
+	}
+	return nil
+}
+
 // prepareSandboxCreateConfig resolves host inputs and validates options before native creation.
 func prepareSandboxCreateConfig(config *SandboxConfig) error {
+	if err := validateRlimits(config.Rlimits); err != nil {
+		return err
+	}
 	if err := validateLifecycleLimits(&config.MaxDuration, &config.IdleTimeout); err != nil {
+		return err
+	}
+	if err := validateMetricsSampleOptions(*config); err != nil {
 		return err
 	}
 	if err := resolveRegistryCACertPaths(config); err != nil {
@@ -155,6 +177,28 @@ func prepareSandboxCreateConfig(config *SandboxConfig) error {
 		return err
 	}
 	return validateHTTPConfig(config.Network)
+}
+
+// validateMetricsSampleOptions enforces the whole-millisecond create contract.
+// Zero disables sampling; a positive interval conflicts with the disable flag.
+func validateMetricsSampleOptions(config SandboxConfig) error {
+	if config.MetricsSampleInterval == nil {
+		return nil
+	}
+	interval := *config.MetricsSampleInterval
+	if interval < 0 || interval%time.Millisecond != 0 {
+		return &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "metrics sample interval must be a non-negative whole number of milliseconds",
+		}
+	}
+	if interval > 0 && config.DisableMetricsSample {
+		return &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "metrics sample interval and disable metrics sample are mutually exclusive",
+		}
+	}
+	return nil
 }
 
 // resolveRegistryCACertPaths reads every PEM file named by
@@ -205,11 +249,20 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 		PullPolicy:            string(o.PullPolicy),
 		MaxDurationSecs:       uint64(o.MaxDuration / time.Second),
 		IdleTimeoutSecs:       uint64(o.IdleTimeout / time.Second),
+		Rlimits:               ffiRlimits(o.Rlimits),
 		Ports:                 o.Ports,
 		PortsUDP:              o.PortsUDP,
 		PortBindings:          buildFFIPortBindings(o.PortBindings),
 		Vsock:                 buildFFIVsockRoutes(o.Vsock),
 		RegistryInsecure:      o.RegistryInsecure,
+
+		AllowSecretPlaceholdersFor: o.secretDefaults.AllowPlaceholdersFor,
+	}
+	if o.recordEvents != nil {
+		ffiOpts.RecordEvents = &o.recordEvents
+	}
+	if o.recordEventFilters != nil {
+		ffiOpts.RecordEventFilters = &o.recordEventFilters
 	}
 	if o.Entrypoint != nil {
 		entrypoint := append([]string{}, o.Entrypoint...)
@@ -233,6 +286,11 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 		}
 		ffiOpts.ReplaceWithTimeoutMs = &ms
 	}
+	if o.MetricsSampleInterval != nil {
+		ms := uint64(*o.MetricsSampleInterval / time.Millisecond)
+		ffiOpts.MetricsSampleIntervalMs = &ms
+	}
+	ffiOpts.DisableMetricsSample = o.DisableMetricsSample
 	if o.Init != nil {
 		init := &ffi.InitOptions{Cmd: o.Init.Cmd, Args: append([]string(nil), o.Init.Args...)}
 		if len(o.Init.Env) > 0 {
@@ -290,6 +348,12 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 
 	if o.Network != nil {
 		ffiOpts.Network = buildFFINetwork(o.Network)
+	}
+	if o.secretDefaults.ViolationAction != ViolationActionDefault {
+		if ffiOpts.Network == nil {
+			ffiOpts.Network = &ffi.NetworkOptions{}
+		}
+		ffiOpts.Network.SecretViolationAction = string(o.secretDefaults.ViolationAction)
 	}
 	ffiOpts.Proxy = buildFFIOutboundProxy(o.Proxy)
 
@@ -562,8 +626,9 @@ func buildFFIOutboundProxy(proxy *OutboundProxy) *ffi.OutboundProxyOptions {
 	if proxy.hasCredentials {
 		result.Username = &proxy.username
 		result.PasswordSource = &ffi.SecretSourceOptions{
-			Kind: proxy.password.kind,
-			Var:  proxy.password.varName,
+			Kind:      proxy.password.kind,
+			Var:       proxy.password.varName,
+			Reference: proxy.password.reference,
 		}
 	}
 	return result
@@ -689,22 +754,7 @@ func AllSandboxMetrics(ctx context.Context) (map[string]*Metrics, error) {
 	}
 	out := make(map[string]*Metrics, len(raw))
 	for name, m := range raw {
-		out[name] = &Metrics{
-			CPUPercent:              m.CPUPercent,
-			VCPUTimeNs:              m.VCPUTimeNs,
-			MemoryBytes:             m.MemoryBytes,
-			MemoryAvailableBytes:    m.MemoryAvailableBytes,
-			MemoryHostResidentBytes: m.MemoryHostResidentBytes,
-			MemoryLimitBytes:        m.MemoryLimitBytes,
-			DiskReadBytes:           m.DiskReadBytes,
-			DiskWriteBytes:          m.DiskWriteBytes,
-			NetRxBytes:              m.NetRxBytes,
-			NetTxBytes:              m.NetTxBytes,
-			UpperUsedBytes:          m.UpperUsedBytes,
-			UpperFreeBytes:          m.UpperFreeBytes,
-			UpperHostAllocatedBytes: m.UpperHostAllocatedBytes,
-			Uptime:                  m.Uptime,
-		}
+		out[name] = metricsFromFFI(m)
 	}
 	return out, nil
 }
@@ -987,22 +1037,7 @@ func ffiForkVolumes(volumes map[string]MountConfig) (map[string]ffi.MountSpec, e
 	var cwd string
 	for guestPath, spec := range specs {
 		for _, hostPath := range []*string{&spec.Bind, &spec.Disk} {
-			if *hostPath == "" || filepath.IsAbs(*hostPath) {
-				continue
-			}
-			var abs string
-			var err error
-			if filepath.Separator == '\\' {
-				abs, err = filepath.Abs(*hostPath)
-			} else {
-				if cwd == "" {
-					cwd, err = os.Getwd()
-				}
-				if err == nil {
-					// Keep ".." components uncleaned so symlinked parents resolve as the native call resolves them.
-					abs = strings.TrimSuffix(cwd, "/") + "/" + *hostPath
-				}
-			}
+			abs, err := localHostPath(*hostPath, &cwd)
 			if err != nil {
 				return nil, fmt.Errorf("microsandbox: resolve host path %q for fork volume %q: %w", *hostPath, guestPath, err)
 			}
@@ -1011,6 +1046,26 @@ func ffiForkVolumes(volumes map[string]MountConfig) (map[string]ffi.MountSpec, e
 		specs[guestPath] = spec
 	}
 	return specs, nil
+}
+
+// localHostPath makes a relative local host path absolute against the working
+// directory, read once into cwd. Empty and absolute paths are returned unchanged.
+func localHostPath(path string, cwd *string) (string, error) {
+	if path == "" || filepath.IsAbs(path) {
+		return path, nil
+	}
+	if filepath.Separator == '\\' {
+		return filepath.Abs(path)
+	}
+	if *cwd == "" {
+		dir, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		*cwd = dir
+	}
+	// Keep ".." components uncleaned so symlinked parents resolve as the native call resolves them.
+	return strings.TrimSuffix(*cwd, "/") + "/" + path, nil
 }
 
 func wrapBranchOutcomes(rows []ffi.BranchOutcome, err error) ([]ForkOutcome, error) {
@@ -1124,6 +1179,22 @@ func (s *Sandbox) OwnsLifecycleOrFalse() bool {
 	return err == nil && owns
 }
 
+// ffiRlimits converts the public typed limits into the internal wire shape.
+func ffiRlimits(limits []Rlimit) []ffi.Rlimit {
+	if len(limits) == 0 {
+		return nil
+	}
+	out := make([]ffi.Rlimit, 0, len(limits))
+	for _, limit := range limits {
+		out = append(out, ffi.Rlimit{
+			Resource: strings.ToLower(string(limit.Resource)),
+			Soft:     limit.Soft,
+			Hard:     limit.Hard,
+		})
+	}
+	return out
+}
+
 // Attach starts an interactive PTY session running cmd with optional args.
 // It blocks until the process exits and returns the exit code.
 // The caller's terminal must be a real TTY; this is primarily useful for
@@ -1139,11 +1210,15 @@ func (s *Sandbox) AttachDefault(ctx context.Context, opts ...AttachOption) (int,
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if err := validateAttachConfig(o); err != nil {
+		return -1, err
+	}
 	code, err := s.inner.AttachDefault(ctx, ffi.AttachOptions{
 		Cwd:        o.Cwd,
 		User:       o.User,
 		Env:        o.Env,
 		DetachKeys: o.DetachKeys,
+		Rlimits:    ffiRlimits(o.Rlimits),
 	})
 	return code, wrapFFI(err)
 }
@@ -1155,6 +1230,9 @@ func (s *Sandbox) AttachWith(ctx context.Context, cmd string, args []string, opt
 	for _, opt := range opts {
 		opt(&o)
 	}
+	if err := validateAttachConfig(o); err != nil {
+		return -1, err
+	}
 
 	code, err := s.inner.Attach(ctx, cmd, ffi.AttachOptions{
 		Args:       args,
@@ -1162,6 +1240,7 @@ func (s *Sandbox) AttachWith(ctx context.Context, cmd string, args []string, opt
 		User:       o.User,
 		Env:        o.Env,
 		DetachKeys: o.DetachKeys,
+		Rlimits:    ffiRlimits(o.Rlimits),
 	})
 	return code, wrapFFI(err)
 }
@@ -1184,22 +1263,7 @@ func (s *Sandbox) Metrics(ctx context.Context) (*Metrics, error) {
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
-	return &Metrics{
-		CPUPercent:              m.CPUPercent,
-		VCPUTimeNs:              m.VCPUTimeNs,
-		MemoryBytes:             m.MemoryBytes,
-		MemoryAvailableBytes:    m.MemoryAvailableBytes,
-		MemoryHostResidentBytes: m.MemoryHostResidentBytes,
-		MemoryLimitBytes:        m.MemoryLimitBytes,
-		DiskReadBytes:           m.DiskReadBytes,
-		DiskWriteBytes:          m.DiskWriteBytes,
-		NetRxBytes:              m.NetRxBytes,
-		NetTxBytes:              m.NetTxBytes,
-		UpperUsedBytes:          m.UpperUsedBytes,
-		UpperFreeBytes:          m.UpperFreeBytes,
-		UpperHostAllocatedBytes: m.UpperHostAllocatedBytes,
-		Uptime:                  m.Uptime,
-	}, nil
+	return metricsFromFFI(m), nil
 }
 
 // Ping checks whether agentd is reachable without refreshing idle activity.
@@ -1227,7 +1291,13 @@ type MetricsStreamHandle struct {
 }
 
 // Recv blocks until the next metrics snapshot arrives or ctx is cancelled.
-// Returns nil, nil when the stream has ended (sandbox exited).
+//
+// Stopping the sandbox ends the stream: Recv returns (nil, nil) once the
+// sandbox stops, after any snapshot buffered while it was still running. A
+// restarted sandbox needs a fresh stream from Sandbox.MetricsStream.
+//
+// Close releases the handle; calling Recv after Close reports an
+// invalid-handle error.
 func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 	m, err := h.inner.Recv(ctx)
 	if err != nil {
@@ -1236,22 +1306,7 @@ func (h *MetricsStreamHandle) Recv(ctx context.Context) (*Metrics, error) {
 	if m == nil {
 		return nil, nil
 	}
-	return &Metrics{
-		CPUPercent:              m.CPUPercent,
-		VCPUTimeNs:              m.VCPUTimeNs,
-		MemoryBytes:             m.MemoryBytes,
-		MemoryAvailableBytes:    m.MemoryAvailableBytes,
-		MemoryHostResidentBytes: m.MemoryHostResidentBytes,
-		MemoryLimitBytes:        m.MemoryLimitBytes,
-		DiskReadBytes:           m.DiskReadBytes,
-		DiskWriteBytes:          m.DiskWriteBytes,
-		NetRxBytes:              m.NetRxBytes,
-		NetTxBytes:              m.NetTxBytes,
-		UpperUsedBytes:          m.UpperUsedBytes,
-		UpperFreeBytes:          m.UpperFreeBytes,
-		UpperHostAllocatedBytes: m.UpperHostAllocatedBytes,
-		Uptime:                  m.Uptime,
-	}, nil
+	return metricsFromFFI(m), nil
 }
 
 // Close stops the metrics stream and releases Rust-side resources.
@@ -1292,4 +1347,34 @@ type Metrics struct {
 	UpperFreeBytes          *uint64
 	UpperHostAllocatedBytes *uint64
 	Uptime                  time.Duration
+	// Timestamp is when the sample was taken. It is the zero value when an
+	// older native library does not report a timestamp.
+	Timestamp time.Time
+}
+
+// metricsFromFFI converts a native metrics sample into the public type.
+func metricsFromFFI(m *ffi.Metrics) *Metrics {
+	if m == nil {
+		return nil
+	}
+	out := &Metrics{
+		CPUPercent:              m.CPUPercent,
+		VCPUTimeNs:              m.VCPUTimeNs,
+		MemoryBytes:             m.MemoryBytes,
+		MemoryAvailableBytes:    m.MemoryAvailableBytes,
+		MemoryHostResidentBytes: m.MemoryHostResidentBytes,
+		MemoryLimitBytes:        m.MemoryLimitBytes,
+		DiskReadBytes:           m.DiskReadBytes,
+		DiskWriteBytes:          m.DiskWriteBytes,
+		NetRxBytes:              m.NetRxBytes,
+		NetTxBytes:              m.NetTxBytes,
+		UpperUsedBytes:          m.UpperUsedBytes,
+		UpperFreeBytes:          m.UpperFreeBytes,
+		UpperHostAllocatedBytes: m.UpperHostAllocatedBytes,
+		Uptime:                  m.Uptime,
+	}
+	if m.TimestampUnixMs != nil {
+		out.Timestamp = time.UnixMilli(*m.TimestampUnixMs).UTC()
+	}
+	return out
 }

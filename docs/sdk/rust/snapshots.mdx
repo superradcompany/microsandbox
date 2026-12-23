@@ -5,11 +5,11 @@ description: Create snapshots, fork sandboxes, and restore snapshots with the Ru
 keywords: ["Rust SDK", "Rust snapshots", "microsandbox snapshots"]
 ---
 
-<Tooltip tip="Cloud supports disk capture from stopped persistent sandboxes, lookup, listing, removal, and restore. Live capture, full snapshots, groups, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud supports disk snapshot groups, live disk capture on persistent sandboxes, lookup, listing, removal, and restore. Full snapshots, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
-Manage local snapshot groups and immutable checkpoints. See the [snapshot guide](/sandboxes/snapshots) for workflows, cloud support and migration.
+Manage snapshot groups and immutable checkpoints. See the [snapshot guide](/sandboxes/snapshots) for workflows, cloud support, and migration.
 
-Use `ctx.snapshots().get(name)` for a history and `ctx.checkpoints().get(id)` for one checkpoint. Both collections retain the selected provider. Cloud supports individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID. An explicit host-volume path restore selects the contents currently at that path.
+Use `ctx.snapshots().get(name)` for a history and `ctx.checkpoints().get(id)` for one checkpoint. Both collections retain the selected provider. Cloud supports disk snapshot groups and individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID or a `group:member` selector. An explicit host-volume path restore selects the contents currently at that path.
 
 ## Sandbox capture
 
@@ -75,7 +75,7 @@ Open an existing local history directory, including groups captured or imported 
 async fn get(name: impl AsRef<str>) -> MicrosandboxResult<Self>
 ```
 
-Open a named history, including a group with no selected head. Groups are local-only; cloud group operations return unsupported.
+Open a named history, including a group with no selected head.
 
 #### <span className="msb-recv">Snapshot::</span><span className="msb-hn">list()</span>
 
@@ -91,7 +91,7 @@ List installed groups. Standalone artifacts are not invented into groups.
 fn name(&self) -> &str
 ```
 
-Return the retained local history name.
+Return the retained group name.
 
 #### <span className="msb-recv">group.</span><span className="msb-hn">head()</span>
 
@@ -200,7 +200,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 async fn inspect(&self) -> MicrosandboxResult<SnapshotGroupInfo>
 ```
 
-Returns the group's name, backend path, optional head, member count and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpoint_count`, `source.recorded_name`, `source.current_name`, `source.database_uuid`, `source.sandbox_id`. The source is absent for an unbound history; otherwise its `SnapshotSourceStatus` is `Available`, `MissingSandbox` or `DifferentCatalog`. Saved and current names distinguish renames; identity is the catalog UUID plus sandbox row ID, so deleting and recreating the same name does not rebind the group.
+Returns the group's name, optional backend path (`None` on cloud), optional head, member count, and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpoint_count`, `source.recorded_name`, `source.current_name`, optional `source.database_uuid`, and optional `source.sandbox_id`. The source is absent for an unbound history; otherwise its `SnapshotSourceStatus` is `Available`, `MissingSandbox`, or `DifferentCatalog`. Saved and current names distinguish renames; deleting and recreating a sandbox with the same name does not rebind the group.
 
 Source availability is observed separately from group metadata and is not a guarantee of later capture readiness. Inspection does not change the selected head or create a missing catalog identity. Invalid metadata and database failures remain errors, rather than being reported as unbound. Obtain a member with `get_checkpoint` for its immutable metadata.
 
@@ -344,7 +344,7 @@ let snap = Checkpoint::builder("baseline")
 async fn create(config: SnapshotConfig) -> MicrosandboxResult<Checkpoint>
 ```
 
-Create an installed snapshot artifact atomically, then best-effort update the rebuildable local index. Locally, disk mode supports running, paused, stopped, and crashed sources; full mode includes memory and execution state from a running or paused source. Cloud supports only disk capture from a stopped persistent source. Most callers use the [builder](#snapshotbuilder)'s [`create()`](#create) instead of constructing a [`SnapshotConfig`](#snapshotconfig) by hand.
+Create an installed snapshot artifact atomically, then best-effort update the rebuildable local index. Locally, disk mode supports running, paused, stopped, and crashed sources; full mode includes memory and execution state from a running or paused source. Cloud supports disk capture from running or stopped persistent sources. Most callers use the [builder](#snapshotbuilder)'s [`create()`](#create) instead of constructing a [`SnapshotConfig`](#snapshotconfig) by hand.
 
 <p className="msb-label">Parameters</p>
 
@@ -478,7 +478,7 @@ println!("{} from {}", h.digest(), h.image_ref());
 
 </Accordion>
 
-Look up a lightweight [`Checkpoint`](#snapshot) by group head, `group:member`, stable snapshot ID, descriptor digest, or artifact path. Global IDs and digests must resolve unambiguously.
+Look up a lightweight [`Checkpoint`](#checkpoint) by group head, `group:member`, stable snapshot ID, descriptor digest, or artifact path. Global IDs and digests must resolve unambiguously.
 
 <p className="msb-label">Parameters</p>
 
@@ -493,7 +493,7 @@ Look up a lightweight [`Checkpoint`](#snapshot) by group head, `group:member`, s
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">Handle backed by the matching index row.</div>
   </div>
 </div>
@@ -522,7 +522,7 @@ included automatically.
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Vec&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Vec&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">Indexed snapshot resources, ordered by creation time descending.</div>
   </div>
 </div>
@@ -637,7 +637,7 @@ async fn reindex_default() -> MicrosandboxResult<usize>
 ```
 
 Rebuild the local snapshot index from the configured default snapshot
-directory. This is equivalent to [`reindex()`](#snapshotreindex) with the
+directory. This is equivalent to [`reindex()`](#checkpointreindex) with the
 local backend's configured store and returns `MicrosandboxError::Unsupported`
 on backends without a rebuildable artifact index.
 
@@ -725,7 +725,7 @@ Unpack a snapshot archive (`.msb` or `.tar`, detected from magic bytes) into the
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Checkpoint</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Checkpoint</a></div>
     <div className="msb-param-desc">Handle for the archive-declared head snapshot, which may differ from the receiving group's selected head.</div>
   </div>
 </div>
@@ -788,7 +788,7 @@ async fn group_head(group: &str) -> MicrosandboxResult<Option<SnapshotId>>
 async fn set_group_head(group: &str, id: &SnapshotId) -> MicrosandboxResult<HeadUpdate>
 ```
 
-Read the selected ID from a local group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
+Read the selected ID from a group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
 
 <span id="snapshot-groups" />
 
@@ -1202,7 +1202,7 @@ Set the sandbox to capture. Required; [`build()`](#build) and [`create()`](#crea
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>source_sandbox</code><span className="msb-type">impl Into&lt;String&gt;</span></div>
-    <div className="msb-param-desc">Name of the OCI-rooted source sandbox. Local disk capture also supports running and paused sources. Cloud requires a stopped persistent source.</div>
+    <div className="msb-param-desc">Name of the OCI-rooted source sandbox. Local disk capture supports running, paused, stopped, and crashed sources. Cloud supports running or stopped persistent sources.</div>
   </div>
 </div>
 
@@ -1214,7 +1214,7 @@ Set the sandbox to capture. Required; [`build()`](#build) and [`create()`](#crea
 fn group(self, group: impl Into<String>) -> Self
 ```
 
-Set the local snapshot group. Defaults to the source sandbox’s name. Direct archive capture does not accept a group.
+Local-only: set the snapshot group (defaults to the source sandbox’s name locally; direct archive capture rejects a group). On cloud, omitting `group()` creates a standalone checkpoint; use `sandbox.snapshot_with()` or `group.checkpoint_with()` for cloud groups.
 
 #### <span className="msb-recv">.</span><span className="msb-hn">dest_dir()</span>
 <div className="msb-tags"><span className="msb-tag is-builder">builder</span></div>
@@ -1313,7 +1313,7 @@ Materialize the [`SnapshotConfig`](#snapshotconfig) without creating the snapsho
 async fn create(self) -> MicrosandboxResult<Checkpoint>
 ```
 
-Build and execute the snapshot in one step. Equivalent to [`Checkpoint::create(self.build()?)`](#snapshotcreate).
+Build and execute the snapshot in one step. Equivalent to [`Checkpoint::create(self.build()?)`](#checkpointcreate).
 
 <p className="msb-label">Returns</p>
 
@@ -1726,6 +1726,48 @@ Omitted controls retain destination defaults. Durations are whole seconds. Netwo
 
 </Accordion>
 
+#### <span className="msb-recv">restore.</span><span className="msb-hn">network()</span>
+
+```rust
+fn network(
+    self,
+    configure: impl FnOnce(RestoreNetworkBuilder) -> RestoreNetworkBuilder,
+) -> Self
+```
+
+Set destination network overrides in one scope. `RestoreNetworkBuilder` exposes only the settings a restore can change:
+
+```rust
+fn policy(self, policy: NetworkPolicy) -> Self
+fn max_tcp_connections(self, limit: usize) -> Self
+fn max_udp_connections(self, limit: usize) -> Self
+fn dns_rebind_protection(self, enabled: bool) -> Self
+```
+
+`network_policy()`, `max_tcp_connections()` and `max_udp_connections()` on `RestoreBuilder` set the same values.
+
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot.
+
+<Accordion title="Example">
+
+```rust
+use microsandbox::{NetworkPolicy, NetworkProfile, Sandbox};
+
+let child = Sandbox::restore("api:baseline")
+    .name("api-restored")
+    .network(|n| {
+        n.policy(NetworkPolicy::from_profiles([
+            NetworkProfile::Public,
+            NetworkProfile::Private,
+        ]))
+        .dns_rebind_protection(false)
+    })
+    .restore()
+    .await?;
+```
+
+</Accordion>
+
 #### <span className="msb-recv">restore.</span><span className="msb-hn">volume()</span>
 
 ```rust
@@ -1913,8 +1955,8 @@ Results include aggregate counts and per-disk entries keyed by `guest_path`. `ma
     <div className="msb-param-desc">Selected group&#x27;s name.</div>
   </div>
   <div className="msb-param">
-    <div className="msb-param-key"><code>path</code><span className="msb-type">PathBuf</span></div>
-    <div className="msb-param-desc">Group location in the backend&#x27;s filesystem, not a client-relative path.</div>
+    <div className="msb-param-key"><code>path</code><span className="msb-type">Option&lt;PathBuf&gt;</span></div>
+    <div className="msb-param-desc">Group location in a local backend&#x27;s filesystem, or <code>None</code> for remote backends.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>head</code><span className="msb-type">Option&lt;SnapshotId&gt;</span></div>
@@ -1926,7 +1968,7 @@ Results include aggregate counts and per-disk entries keyed by `guest_path`. `ma
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>source</code><span className="msb-type">Option&lt;SnapshotSourceBinding&gt;</span></div>
-    <div className="msb-param-desc">Local capture association; absent for unbound/imported histories.</div>
+    <div className="msb-param-desc">Capture association; absent for unbound/imported histories.</div>
   </div>
 </div>
 
@@ -1934,12 +1976,12 @@ Results include aggregate counts and per-disk entries keyed by `guest_path`. `ma
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><code>database_uuid</code><span className="msb-type">String</span></div>
-    <div className="msb-param-desc">Catalog instance that owns the recorded sandbox row.</div>
+    <div className="msb-param-key"><code>database_uuid</code><span className="msb-type">Option&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Local catalog instance UUID that owns the recorded sandbox row, or <code>None</code> on remote backends.</div>
   </div>
   <div className="msb-param">
-    <div className="msb-param-key"><code>sandbox_id</code><span className="msb-type">i32</span></div>
-    <div className="msb-param-desc">Stable row identity within that catalog, never resolved by its display name.</div>
+    <div className="msb-param-key"><code>sandbox_id</code><span className="msb-type">Option&lt;String&gt;</span></div>
+    <div className="msb-param-desc">Stable sandbox identity within the owning backend, or <code>None</code> when a remote source sandbox was deleted.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>recorded_name</code><span className="msb-type">String</span></div>
@@ -2061,7 +2103,7 @@ Results include aggregate counts and per-disk entries keyed by `guest_path`. `ma
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>group</code><span className="msb-type">String</span></div>
-    <div className="msb-param-desc">Local group name.</div>
+    <div className="msb-param-desc">Group name.</div>
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>previous</code><span className="msb-type">Option&lt;String&gt;</span></div>

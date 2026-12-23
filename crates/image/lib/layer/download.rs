@@ -15,6 +15,7 @@ use crate::{
     cache::{GlobalCache, lock::CacheLockGuard},
     digest::Digest,
     error::{ImageError, ImageResult},
+    retry::retry_transient,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -156,9 +157,11 @@ impl Layer {
         let (mut stream, mut file, mut downloaded): (SizedStream, tokio::fs::File, u64) =
             match download_start {
                 DownloadStart::Fresh => {
-                    let stream = client
-                        .pull_blob_stream(image_ref, digest_display.as_str())
-                        .await?;
+                    let operation = format!("pull layer {digest_display}");
+                    let stream = retry_transient(&operation, || {
+                        client.pull_blob_stream(image_ref, digest_display.as_str())
+                    })
+                    .await?;
                     let file = tokio::fs::OpenOptions::new()
                         .create(true)
                         .truncate(true)
@@ -172,9 +175,16 @@ impl Layer {
                     (stream, file, 0)
                 }
                 DownloadStart::Resume(offset) => {
-                    let blob = client
-                        .pull_blob_stream_partial(image_ref, digest_display.as_str(), offset, None)
-                        .await?;
+                    let operation = format!("resume layer {digest_display}");
+                    let blob = retry_transient(&operation, || {
+                        client.pull_blob_stream_partial(
+                            image_ref,
+                            digest_display.as_str(),
+                            offset,
+                            None,
+                        )
+                    })
+                    .await?;
 
                     match blob {
                         BlobResponse::Partial(stream) => {
