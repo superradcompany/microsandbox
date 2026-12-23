@@ -1,16 +1,26 @@
 //! Guest-side writeback boundary for external and sandbox-owned filesystem checkpoints.
 
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+use std::collections::HashMap;
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+use std::ffi::OsStr;
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+use std::path::Path;
 use std::{
-    collections::{BTreeSet, HashMap},
-    ffi::{CString, OsStr},
+    collections::BTreeSet,
+    ffi::CString,
     fs::File,
     io,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use microsandbox_protocol::restore_transport::ActiveHostShareRefs;
+#[cfg(feature = "wasm")]
+use microsandbox_protocol::{
+    AGENT_P9_FS_TYPE, AGENT_P9_MOUNT_SOURCE_PREFIX, restore_transport::ActiveHostShareRefs,
+};
+
+use crate::backend::HostShareFs;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -54,12 +64,15 @@ pub(crate) fn try_start_sync() -> Option<ExternalSyncPermit> {
 /// Existing selectors are virtiofs tags; `path:/...` selects an exact guest mountpoint
 /// for root and owned disk writeback. Older guests reject those unfamiliar tags, so
 /// callers cannot mistake an old guest's acknowledgement for owned-disk sync support.
-pub(crate) fn sync_external_mounts(expected_tags: Vec<String>) -> io::Result<()> {
+pub(crate) fn sync_external_mounts(
+    expected_tags: Vec<String>,
+    share_fs: HostShareFs,
+) -> io::Result<()> {
     if expected_tags.is_empty() {
         return Ok(());
     }
     let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
-    for mountpoint in resolve_mountpoints(expected_tags, &mounts)? {
+    for mountpoint in resolve_mountpoints(expected_tags, &mounts, share_fs)? {
         let path =
             CString::new(mountpoint).map_err(|_| io::Error::other("NUL in guest mountpoint"))?;
         // O_PATH is not accepted by syncfs. Opening the mount root read-only does not
@@ -78,6 +91,7 @@ pub(crate) fn sync_external_mounts(expected_tags: Vec<String>) -> io::Result<()>
 /// workload is frozen so idle 9P host shares do not retain stale walked fids or
 /// cached file contents across capture/remapping. Dirty pages are already
 /// flushed and tmpfs (`/dev/shm`) / anonymous RAM is untouched.
+#[cfg(feature = "wasm")]
 pub(crate) fn drop_unreferenced_dcache() {
     let _ = std::fs::write("/proc/sys/vm/drop_caches", b"3\n");
 }
@@ -86,7 +100,7 @@ pub(crate) fn drop_unreferenced_dcache() {
 /// plus `/proc/<pid>/maps`) to identify active references to `/.msb` and to 9P
 /// mount roots / single-file mounts. Returns an error on unexpected procfs failures
 /// so callers fail closed rather than treating active mounts as idle.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "wasm", target_os = "linux"))]
 pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> {
     use std::os::unix::fs::MetadataExt;
 
@@ -206,7 +220,7 @@ pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> 
 }
 
 /// Procfs errors expected for kernel threads (`exe` -> ENOENT) or exiting tasks.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "wasm", target_os = "linux"))]
 fn is_transient_proc_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -218,11 +232,12 @@ fn is_transient_proc_error(err: &io::Error) -> bool {
 }
 
 /// Non-Linux host test stub.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(feature = "wasm", not(target_os = "linux")))]
 pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> {
     Ok(ActiveHostShareRefs::default())
 }
 
+#[cfg(feature = "wasm")]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_p9_mounts_bytes(mounts: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut results = Vec::new();
@@ -235,12 +250,12 @@ fn parse_p9_mounts_bytes(mounts: &[u8]) -> Vec<(String, Vec<u8>)> {
         let mut fs_cols = filesystem
             .split(|byte| byte.is_ascii_whitespace())
             .filter(|part| !part.is_empty());
-        if fs_cols.next() != Some(b"9p".as_slice()) {
+        if fs_cols.next() != Some(AGENT_P9_FS_TYPE.as_bytes()) {
             continue;
         }
         let Some(tag_bytes) = fs_cols
             .next()
-            .and_then(|source| source.strip_prefix(b"kw9p:"))
+            .and_then(|source| source.strip_prefix(AGENT_P9_MOUNT_SOURCE_PREFIX.as_bytes()))
         else {
             continue;
         };
@@ -265,6 +280,7 @@ fn parse_p9_mounts_bytes(mounts: &[u8]) -> Vec<(String, Vec<u8>)> {
 
 /// Extract `(major, minor, inode)` tuples from raw `/proc/<pid>/maps` bytes without
 /// requiring mapped filenames (column 5+) to be valid UTF-8.
+#[cfg(feature = "wasm")]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_maps_dev_inodes(maps: &[u8]) -> Vec<(u32, u32, u64)> {
     let mut results = Vec::new();
@@ -303,7 +319,12 @@ fn parse_maps_dev_inodes(maps: &[u8]) -> Vec<(u32, u32, u64)> {
 
 /// Resolve the complete request before opening anything. A path selector is never
 /// an arbitrary file to sync: it must name a decoded mountpoint in this namespace.
-fn resolve_mountpoints(expected: Vec<String>, mounts: &str) -> io::Result<Vec<Vec<u8>>> {
+/// Bare share tags only match the active backend's [`HostShareFs`].
+fn resolve_mountpoints(
+    expected: Vec<String>,
+    mounts: &str,
+    share_fs: HostShareFs,
+) -> io::Result<Vec<Vec<u8>>> {
     let mut tags = BTreeSet::new();
     let mut paths = BTreeSet::new();
     for selector in expected {
@@ -328,16 +349,11 @@ fn resolve_mountpoints(expected: Vec<String>, mounts: &str) -> io::Result<Vec<Ve
         let kind = filesystem
             .next()
             .ok_or_else(|| io::Error::other("missing guest filesystem type"))?;
-        let tag = if kind == "virtiofs" {
-            Some(
-                filesystem
-                    .next()
-                    .ok_or_else(|| io::Error::other("missing virtiofs tag"))?,
-            )
-        } else if kind == "9p" {
-            filesystem
+        let tag = if kind == share_fs.fs_type() {
+            let source = filesystem
                 .next()
-                .and_then(|source| source.strip_prefix("kw9p:"))
+                .ok_or_else(|| io::Error::other(format!("missing {} tag", share_fs.fs_type())))?;
+            share_fs.extract_mount_tag(kind, source)
         } else {
             None
         };
@@ -409,8 +425,12 @@ fn decode_mountpoint(encoded: &str) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_mountpoint, parse_maps_dev_inodes, resolve_mountpoints, try_start_sync};
+    #[cfg(feature = "wasm")]
+    use super::parse_maps_dev_inodes;
+    use super::{decode_mountpoint, resolve_mountpoints, try_start_sync};
+    use crate::backend::HostShareFs;
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn parse_maps_handles_non_utf8_mapped_filenames() {
         let mut maps = Vec::new();
@@ -434,6 +454,7 @@ mod tests {
                 "external_data".into(),
             ],
             INVENTORY,
+            HostShareFs::VirtioFs,
         )
         .unwrap();
         assert_eq!(
@@ -456,11 +477,19 @@ mod tests {
                     "path:/cache dir".into()
                 ],
                 INVENTORY,
+                HostShareFs::VirtioFs,
             )
             .unwrap(),
             vec![b"/cache dir".to_vec()]
         );
-        assert!(resolve_mountpoints(vec![r"path:/cache\040dir".into()], INVENTORY).is_err());
+        assert!(
+            resolve_mountpoints(
+                vec![r"path:/cache\040dir".into()],
+                INVENTORY,
+                HostShareFs::VirtioFs,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -474,26 +503,51 @@ mod tests {
             "/bad\0",
         ] {
             assert!(
-                resolve_mountpoints(vec![format!("path:{path}")], INVENTORY).is_err(),
+                resolve_mountpoints(
+                    vec![format!("path:{path}")],
+                    INVENTORY,
+                    HostShareFs::VirtioFs,
+                )
+                .is_err(),
                 "{path}"
             );
         }
-        // Only virtiofs tags retain the original bare selector syntax.
-        assert!(resolve_mountpoints(vec!["/var/lib/docker".into()], INVENTORY).is_err());
-        assert!(resolve_mountpoints(vec!["/dev/vdb".into()], INVENTORY).is_err());
-        assert!(resolve_mountpoints(vec!["unknown_tag".into()], INVENTORY).is_err());
+        // Only virtiofs tags retain the original bare selector syntax on libkrun.
+        assert!(
+            resolve_mountpoints(
+                vec!["/var/lib/docker".into()],
+                INVENTORY,
+                HostShareFs::VirtioFs,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_mountpoints(vec!["/dev/vdb".into()], INVENTORY, HostShareFs::VirtioFs).is_err()
+        );
+        assert!(
+            resolve_mountpoints(vec!["unknown_tag".into()], INVENTORY, HostShareFs::VirtioFs)
+                .is_err()
+        );
     }
 
     #[test]
     fn incomplete_inventory_cannot_certify_a_partial_request() {
         assert!(
-            resolve_mountpoints(vec!["path:/".into(), "path:/missing".into()], INVENTORY).is_err()
+            resolve_mountpoints(
+                vec!["path:/".into(), "path:/missing".into()],
+                INVENTORY,
+                HostShareFs::VirtioFs,
+            )
+            .is_err()
         );
-        assert!(resolve_mountpoints(vec!["path:/".into()], "malformed").is_err());
+        assert!(
+            resolve_mountpoints(vec!["path:/".into()], "malformed", HostShareFs::VirtioFs).is_err()
+        );
         assert!(
             resolve_mountpoints(
                 vec!["path:/".into()],
-                r"1 0 0:1 / /bad\x rw - ext4 /dev/vdb rw"
+                r"1 0 0:1 / /bad\x rw - ext4 /dev/vdb rw",
+                HostShareFs::VirtioFs,
             )
             .is_err()
         );
@@ -531,6 +585,23 @@ mod tests {
     }
 
     #[test]
+    fn virtiofs_backend_ignores_p9_mounts() {
+        let inventory = "\
+1 0 0:1 / / rw - ext4 /dev/vda rw
+2 1 0:2 / /data-dir rw - 9p kw9p:data-dir_9bc1f00e rw,aname=data-dir_9bc1f00e
+";
+        assert!(
+            resolve_mountpoints(
+                vec!["data-dir_9bc1f00e".into()],
+                inventory,
+                HostShareFs::VirtioFs,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
     fn resolves_kw9p_9p_mount_tags_alongside_block_paths() {
         let inventory = "\
 1 0 0:1 / / rw - ext4 /dev/wdb rw
@@ -545,9 +616,14 @@ mod tests {
                     "path:/data-disk".into(),
                 ],
                 inventory,
+                HostShareFs::P9,
             )
             .unwrap(),
             vec![b"/".to_vec(), b"/data-dir".to_vec(), b"/data-disk".to_vec()]
+        );
+        // P9 backend must not match virtiofs mounts either.
+        assert!(
+            resolve_mountpoints(vec!["external_data".into()], INVENTORY, HostShareFs::P9).is_err()
         );
     }
 }

@@ -10,19 +10,24 @@
 //!   disk discovery, IPv4-only loopback, and optional `kwnet` MAC tolerance.
 
 mod libkrun;
+#[cfg(feature = "wasm")]
 mod unkernel;
 
 use std::fs::{self, File};
 use std::io;
 use std::time::Duration;
 
+#[cfg(feature = "wasm")]
 use microsandbox_protocol::{
-    AGENT_ASLR_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_CMDLINE_WASM,
-    AGENT_BACKEND_VM, AGENT_BACKEND_WASM, AGENT_ROOTFS_SHARE_CMDLINE_PREFIX,
-    AGENT_RUNTIME_FS_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_9P_PORT_DEFAULT, AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_BULK_PORT_DEFAULT, AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX,
-    AGENT_VSOCK_CONTROL_PORT_DEFAULT,
+    AGENT_ASLR_CMDLINE_PREFIX, AGENT_P9_FS_TYPE, AGENT_P9_MOUNT_SOURCE_PREFIX,
+    AGENT_P9_RESUME_CMDLINE, AGENT_ROOTFS_SHARE_CMDLINE_PREFIX, AGENT_RUNTIME_FS_CMDLINE_PREFIX,
+    AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, AGENT_VSOCK_9P_PORT_DEFAULT,
+    AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, AGENT_VSOCK_BULK_PORT_DEFAULT,
+    AGENT_VSOCK_CONTROL_PORT_CMDLINE_PREFIX, AGENT_VSOCK_CONTROL_PORT_DEFAULT,
+};
+use microsandbox_protocol::{
+    AGENT_BACKEND_CMDLINE_PREFIX, AGENT_BACKEND_VM, AGENT_BACKEND_WASM, AGENT_VIRTIOFS_FS_TYPE,
+    AgentBackend,
 };
 use nix::mount::MsFlags;
 
@@ -39,7 +44,20 @@ const PROC_CMDLINE_PATH: &str = "/proc/cmdline";
 // Types
 //--------------------------------------------------------------------------------------------------
 
+/// Guest filesystem type used to mount host-exported shares.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HostShareFs {
+    /// Virtiofs host shares (`libkrun`).
+    #[default]
+    VirtioFs,
+
+    /// 9P2000.L over `AF_VSOCK` host shares (`unkernel` / Wasm).
+    #[cfg(feature = "wasm")]
+    P9,
+}
+
 /// Backing filesystem mode for the `/.msb` runtime share on `unkernel`.
+#[cfg(feature = "wasm")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RuntimeFsMode {
     /// Mount `/.msb` from the host over 9P2000.L on `AF_VSOCK`.
@@ -51,6 +69,7 @@ pub enum RuntimeFsMode {
 }
 
 /// Parsed configuration for [`UnkernelBackend`].
+#[cfg(feature = "wasm")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnkernelConfig {
     /// Host `AF_VSOCK` port for the primary agent control stream.
@@ -77,8 +96,16 @@ pub struct UnkernelConfig {
 
 /// VMM-specific operations required by `agentd` during boot and runtime.
 pub trait GuestBackend: Send + Sync {
+    /// Typed backend discriminant (`Vm` or `Wasm`).
+    fn kind(&self) -> AgentBackend;
+
     /// Short identifier used in diagnostics (`"vm"` or `"wasm"`).
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &'static str {
+        self.kind().as_str()
+    }
+
+    /// Guest filesystem kind used for host-exported directory and file shares.
+    fn host_share_fs(&self) -> HostShareFs;
 
     /// Open the primary host↔guest control channel for bootstrap and agent frames.
     fn open_control_port(&self) -> AgentdResult<File>;
@@ -136,9 +163,46 @@ pub trait GuestBackend: Send + Sync {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl HostShareFs {
+    /// Linux mount filesystem type string (`"virtiofs"` or `"9p"`).
+    pub const fn fs_type(self) -> &'static str {
+        match self {
+            Self::VirtioFs => AGENT_VIRTIOFS_FS_TYPE,
+            #[cfg(feature = "wasm")]
+            Self::P9 => AGENT_P9_FS_TYPE,
+        }
+    }
+
+    /// Extract a host-share tag from a `/proc/self/mountinfo` filesystem type and mount source.
+    ///
+    /// Returns `None` unless `kind` matches this backend's share filesystem and, for 9P shares,
+    /// `source` carries the `kw9p:` prefix.
+    pub fn extract_mount_tag<'a>(self, kind: &str, source: &'a str) -> Option<&'a str> {
+        if kind != self.fs_type() {
+            return None;
+        }
+        match self {
+            Self::VirtioFs => Some(source),
+            #[cfg(feature = "wasm")]
+            Self::P9 => source.strip_prefix(AGENT_P9_MOUNT_SOURCE_PREFIX),
+        }
+    }
+
+    /// Format the mount source string for a 9P host share (`kw9p:<tag>`).
+    #[cfg(feature = "wasm")]
+    pub fn format_p9_source(tag: &str) -> String {
+        format!("{AGENT_P9_MOUNT_SOURCE_PREFIX}{tag}")
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
+#[cfg(feature = "wasm")]
 impl Default for UnkernelConfig {
     fn default() -> Self {
         Self {
@@ -186,18 +250,27 @@ pub fn from_cmdline(cmdline: &str) -> AgentdResult<Box<dyn GuestBackend>> {
     }
 
     match selected {
-        None | Some(AGENT_BACKEND_VM) | Some("libkrun") => Ok(Box::new(LibkrunBackend::new())),
-        Some(AGENT_BACKEND_WASM) | Some(AGENT_BACKEND_CMDLINE_WASM) => {
-            let config = parse_unkernel_config(cmdline)?;
-            Ok(Box::new(UnkernelBackend::new(config)))
-        }
-        Some(other) => Err(AgentdError::Config(format!(
-            "unsupported guest backend '{other}' (expected '{AGENT_BACKEND_VM}' or '{AGENT_BACKEND_WASM}')"
-        ))),
+        None => Ok(Box::new(LibkrunBackend::new())),
+        Some(raw) => match AgentBackend::parse_cmdline_value(raw) {
+            Some(AgentBackend::Vm) => Ok(Box::new(LibkrunBackend::new())),
+            #[cfg(feature = "wasm")]
+            Some(AgentBackend::Wasm) => {
+                let config = parse_unkernel_config(cmdline)?;
+                Ok(Box::new(UnkernelBackend::new(config)))
+            }
+            #[cfg(not(feature = "wasm"))]
+            Some(AgentBackend::Wasm) => Err(AgentdError::Config(format!(
+                "guest backend '{AGENT_BACKEND_WASM}' is not enabled in this agentd build"
+            ))),
+            None => Err(AgentdError::Config(format!(
+                "unsupported guest backend '{raw}' (expected '{AGENT_BACKEND_VM}' or '{AGENT_BACKEND_WASM}')"
+            ))),
+        },
     }
 }
 
 /// Parse `unkernel`-specific options from a kernel command line string.
+#[cfg(feature = "wasm")]
 pub fn parse_unkernel_config(cmdline: &str) -> AgentdResult<UnkernelConfig> {
     let mut config = UnkernelConfig::default();
 
@@ -208,15 +281,15 @@ pub fn parse_unkernel_config(cmdline: &str) -> AgentdResult<UnkernelConfig> {
             config.bulk_port = parse_port(AGENT_VSOCK_BULK_PORT_CMDLINE_PREFIX, raw)?;
         } else if let Some(raw) = token.strip_prefix(AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX) {
             config.p9_port = parse_port(AGENT_VSOCK_9P_PORT_CMDLINE_PREFIX, raw)?;
-        } else if token == "microsandbox.p9_resume=1" {
+        } else if token == AGENT_P9_RESUME_CMDLINE {
             config.preserve_p9 = true;
         } else if let Some(raw) = token.strip_prefix(AGENT_RUNTIME_FS_CMDLINE_PREFIX) {
             config.runtime_fs = match raw {
-                "9p" => RuntimeFsMode::P9Vsock,
+                AGENT_P9_FS_TYPE => RuntimeFsMode::P9Vsock,
                 "tmpfs" => RuntimeFsMode::Tmpfs,
                 _ => {
                     return Err(AgentdError::Config(format!(
-                        "invalid {AGENT_RUNTIME_FS_CMDLINE_PREFIX}{raw} (expected '9p' or 'tmpfs')"
+                        "invalid {AGENT_RUNTIME_FS_CMDLINE_PREFIX}{raw} (expected '{AGENT_P9_FS_TYPE}' or 'tmpfs')"
                     )));
                 }
             };
@@ -243,6 +316,7 @@ pub fn parse_unkernel_config(cmdline: &str) -> AgentdResult<UnkernelConfig> {
     Ok(config)
 }
 
+#[cfg(feature = "wasm")]
 fn parse_port(prefix: &str, raw: &str) -> AgentdResult<u32> {
     let port = raw
         .parse::<u32>()
@@ -260,6 +334,7 @@ fn parse_port(prefix: &str, raw: &str) -> AgentdResult<u32> {
 //--------------------------------------------------------------------------------------------------
 
 pub use libkrun::LibkrunBackend;
+#[cfg(feature = "wasm")]
 pub use unkernel::UnkernelBackend;
 
 //--------------------------------------------------------------------------------------------------
@@ -268,6 +343,7 @@ pub use unkernel::UnkernelBackend;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "wasm")]
     use std::path::Path;
 
     use super::*;
@@ -275,20 +351,34 @@ mod tests {
     #[test]
     fn from_cmdline_defaults_to_libkrun() {
         let backend = from_cmdline("console=hvc0 quiet").unwrap();
+        assert_eq!(backend.kind(), AgentBackend::Vm);
         assert_eq!(backend.name(), "vm");
+        assert_eq!(backend.host_share_fs(), HostShareFs::VirtioFs);
         assert!(backend.supports_ipv6());
         assert!(backend.require_mac_config());
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn from_cmdline_selects_unkernel_with_defaults() {
         let backend = from_cmdline("console=hvc0 microsandbox.backend=unkernel").unwrap();
+        assert_eq!(backend.kind(), AgentBackend::Wasm);
         assert_eq!(backend.name(), "wasm");
+        assert_eq!(backend.host_share_fs(), HostShareFs::P9);
         assert_eq!(
             backend.supports_ipv6(),
             Path::new("/proc/net/if_inet6").exists()
         );
         assert!(!backend.require_mac_config());
+    }
+
+    #[cfg(not(feature = "wasm"))]
+    #[test]
+    fn from_cmdline_rejects_wasm_when_feature_disabled() {
+        let err = from_cmdline("console=hvc0 microsandbox.backend=wasm")
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not enabled"));
     }
 
     #[test]
@@ -297,6 +387,7 @@ mod tests {
         assert!(err.to_string().contains("unsupported guest backend 'qemu'"));
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn parse_unkernel_config_reads_overrides() {
         let cfg = parse_unkernel_config(
@@ -304,6 +395,7 @@ mod tests {
              microsandbox.vsock_control_port=6000 \
              microsandbox.vsock_bulk_port=6001 \
              microsandbox.vsock_9p_port=1564 \
+             microsandbox.p9_resume=1 \
              microsandbox.runtime_fs=tmpfs \
              microsandbox.aslr=0",
         )
@@ -312,10 +404,12 @@ mod tests {
         assert_eq!(cfg.control_port, 6000);
         assert_eq!(cfg.bulk_port, 6001);
         assert_eq!(cfg.p9_port, 1564);
+        assert!(cfg.preserve_p9);
         assert_eq!(cfg.runtime_fs, RuntimeFsMode::Tmpfs);
         assert_eq!(cfg.aslr, Some(false));
     }
 
+    #[cfg(feature = "wasm")]
     #[test]
     fn parse_unkernel_config_rejects_zero_port_and_bad_runtime_fs() {
         assert!(parse_unkernel_config("microsandbox.vsock_control_port=0").is_err());

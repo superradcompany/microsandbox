@@ -9,10 +9,12 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use microsandbox_protocol::{AGENT_BACKEND_VM, AGENT_BULK_PORT_NAME, AGENT_PORT_NAME};
+use microsandbox_protocol::{
+    AGENT_BULK_PORT_NAME, AGENT_PORT_NAME, AGENT_VIRTIOFS_FS_TYPE, AgentBackend,
+};
 use nix::mount::{self, MsFlags};
 
-use super::GuestBackend;
+use super::{GuestBackend, HostShareFs};
 use crate::error::{AgentdError, AgentdResult};
 use crate::serial;
 
@@ -53,8 +55,12 @@ impl LibkrunBackend {
 //--------------------------------------------------------------------------------------------------
 
 impl GuestBackend for LibkrunBackend {
-    fn name(&self) -> &'static str {
-        AGENT_BACKEND_VM
+    fn kind(&self) -> AgentBackend {
+        AgentBackend::Vm
+    }
+
+    fn host_share_fs(&self) -> HostShareFs {
+        HostShareFs::VirtioFs
     }
 
     fn open_control_port(&self) -> AgentdResult<File> {
@@ -84,21 +90,28 @@ impl GuestBackend for LibkrunBackend {
         match mount::mount(
             Some(tag),
             target,
-            Some("virtiofs"),
+            Some(AGENT_VIRTIOFS_FS_TYPE),
             MsFlags::empty(),
             None::<&str>,
         ) {
             Ok(()) | Err(nix::Error::EBUSY) => Ok(()),
             Err(e) => Err(AgentdError::Init(format!(
-                "failed to mount virtiofs runtime tag '{tag}' at {target}: {e}"
+                "failed to mount {AGENT_VIRTIOFS_FS_TYPE} runtime tag '{tag}' at {target}: {e}"
             ))),
         }
     }
 
     fn mount_host_share(&self, tag: &str, target: &str, flags: MsFlags) -> AgentdResult<()> {
-        mount::mount(Some(tag), target, Some("virtiofs"), flags, None::<&str>).map_err(|e| {
+        mount::mount(
+            Some(tag),
+            target,
+            Some(AGENT_VIRTIOFS_FS_TYPE),
+            flags,
+            None::<&str>,
+        )
+        .map_err(|e| {
             AgentdError::Init(format!(
-                "failed to mount virtiofs tag '{tag}' at {target}: {e}"
+                "failed to mount {AGENT_VIRTIOFS_FS_TYPE} tag '{tag}' at {target}: {e}"
             ))
         })
     }

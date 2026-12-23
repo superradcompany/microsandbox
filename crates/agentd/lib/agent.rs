@@ -45,8 +45,10 @@ use microsandbox_protocol::fs::{
 use microsandbox_protocol::heartbeat::{ActivityCounters, Heartbeat};
 use microsandbox_protocol::init_observation::InitObservation;
 use microsandbox_protocol::message::{FRAME_HEADER_SIZE, Message, MessageType};
+#[cfg(feature = "wasm")]
+use microsandbox_protocol::restore_transport::ActiveHostShareRefs;
 use microsandbox_protocol::restore_transport::{
-    ActiveHostShareRefs, GuestReady, GuestThaw as WorkloadThaw, GuestThawMode as WorkloadThawMode,
+    GuestReady, GuestThaw as WorkloadThaw, GuestThawMode as WorkloadThawMode,
 };
 use microsandbox_protocol::tcp::{TcpClose, TcpConnect, TcpData, TcpEof, TcpFailed};
 use microsandbox_protocol::transport::{
@@ -59,7 +61,7 @@ use microsandbox_protocol::transport::{
 };
 use microsandbox_protocol::{AGENT_TRANSPORT_DUAL_PORT_CMDLINE, AGENT_TRANSPORT_RECONNECT_CMDLINE};
 
-use crate::backend::{GuestBackend, LibkrunBackend};
+use crate::backend::{GuestBackend, HostShareFs, LibkrunBackend};
 use crate::config::{AgentdConfig, scripts_path};
 use crate::error::{AgentdError, AgentdResult};
 use crate::fs::{FsReadSession, FsState, FsStreamSession, FsWriteSession};
@@ -155,6 +157,8 @@ const BULK_FAILURE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 //--------------------------------------------------------------------------------------------------
 
 struct AgentState {
+    host_share_fs: HostShareFs,
+    #[cfg(feature = "wasm")]
     preserves_host_shares: bool,
     input_window: InputWindow,
     pending_freeze: Option<Message>,
@@ -314,6 +318,8 @@ struct BulkOutputPosition {
 impl Default for AgentState {
     fn default() -> Self {
         Self {
+            host_share_fs: HostShareFs::VirtioFs,
+            #[cfg(feature = "wasm")]
             preserves_host_shares: false,
             input_window: InputWindow::new(initial_input_credit()),
             pending_freeze: None,
@@ -625,6 +631,8 @@ pub async fn run(
     let mut serial_out_buf = Vec::new();
 
     let mut state = AgentState {
+        host_share_fs: backend.host_share_fs(),
+        #[cfg(feature = "wasm")]
         preserves_host_shares: backend.preserves_host_shares(),
         ..AgentState::default()
     };
@@ -3493,6 +3501,7 @@ async fn handle_message_with_charge(
                             && !state.fs.has_active_inline_writes()
                         {
                             let permit = crate::mount_checkpoint::try_start_sync();
+                            let host_share_fs = state.host_share_fs;
                             if let Some(permit) = permit {
                                 matches!(
                                     time::timeout(
@@ -3503,6 +3512,7 @@ async fn handle_message_with_charge(
                                             let _permit = permit;
                                             crate::mount_checkpoint::sync_external_mounts(
                                                 external_mount_tags,
+                                                host_share_fs,
                                             )
                                         }),
                                     )
@@ -3515,6 +3525,7 @@ async fn handle_message_with_charge(
                         } else {
                             false
                         };
+                        #[cfg(feature = "wasm")]
                         let active_host_shares = if state.preserves_host_shares {
                             let observed = time::timeout(
                                 Duration::from_secs(5),
@@ -3534,6 +3545,8 @@ async fn handle_message_with_charge(
                         } else {
                             None
                         };
+                        #[cfg(not(feature = "wasm"))]
+                        let active_host_shares = None;
                         // The workload is parked and guest writeback has reached this cut.
                         // Missing or slow optional evidence must not fail the checkpoint.
                         let frozen = WorkloadFrozen {

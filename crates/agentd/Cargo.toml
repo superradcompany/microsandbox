@@ -16,6 +16,11 @@ test = false
 path = "lib/lib.rs"
 doctest = false
 
+[features]
+default = ["wasm"]
+# Guest-side support for the WebAssembly Linux VM backend (`unkernel` vsock/9P/kwblk).
+wasm = []
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true

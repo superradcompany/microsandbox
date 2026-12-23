@@ -12,10 +12,10 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use microsandbox_protocol::AGENT_BACKEND_WASM;
+use microsandbox_protocol::{AGENT_P9_FS_TYPE, AgentBackend};
 use nix::mount::{self, MsFlags};
 
-use super::{GuestBackend, RuntimeFsMode, UnkernelConfig};
+use super::{GuestBackend, HostShareFs, RuntimeFsMode, UnkernelConfig};
 use crate::error::{AgentdError, AgentdResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -74,7 +74,7 @@ impl UnkernelBackend {
 
         let sock = connect_host_vsock(self.config.p9_port, P9_CONNECT_TIMEOUT)?;
         let raw_fd = sock.as_raw_fd();
-        let source = format!("kw9p:{tag}");
+        let source = HostShareFs::format_p9_source(tag);
         let data = format!("trans=fd,rfdno={raw_fd},wfdno={raw_fd},aname={tag},{options}");
 
         // The kernel's 9p client takes its own reference to the socket during mount(2),
@@ -82,7 +82,7 @@ impl UnkernelBackend {
         mount::mount(
             Some(source.as_str()),
             target,
-            Some("9p"),
+            Some(AGENT_P9_FS_TYPE),
             flags,
             Some(data.as_str()),
         )
@@ -107,8 +107,12 @@ impl UnkernelBackend {
 //--------------------------------------------------------------------------------------------------
 
 impl GuestBackend for UnkernelBackend {
-    fn name(&self) -> &'static str {
-        AGENT_BACKEND_WASM
+    fn kind(&self) -> AgentBackend {
+        AgentBackend::Wasm
+    }
+
+    fn host_share_fs(&self) -> HostShareFs {
+        HostShareFs::P9
     }
 
     fn open_control_port(&self) -> AgentdResult<File> {

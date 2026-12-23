@@ -103,10 +103,27 @@ pub const AGENT_BACKEND_VM: &str = "vm";
 /// Backend selector value for the portable WebAssembly Linux VM runtime (`wasm`).
 pub const AGENT_BACKEND_WASM: &str = "wasm";
 
+/// Internal kernel command-line token accepted for the default `libkrun` backend.
+#[doc(hidden)]
+pub const AGENT_BACKEND_CMDLINE_VM: &str = "libkrun";
+
 /// Internal kernel command-line token passed to prebuilt `agentd-aarch64` images
 /// for the WebAssembly Linux kernel backend.
 #[doc(hidden)]
 pub const AGENT_BACKEND_CMDLINE_WASM: &str = "unkernel";
+
+/// Kernel command-line flag indicating the host preserves live 9P host-share
+/// connections and fids across Wasm snapshot restore.
+pub const AGENT_P9_RESUME_CMDLINE: &str = "microsandbox.p9_resume=1";
+
+/// Linux mount filesystem type for virtiofs host shares.
+pub const AGENT_VIRTIOFS_FS_TYPE: &str = "virtiofs";
+
+/// Linux mount filesystem type for 9P2000.L host shares (`unkernel`).
+pub const AGENT_P9_FS_TYPE: &str = "9p";
+
+/// Mount source prefix used for `unkernel` 9P2000.L host shares (`kw9p:<tag>`).
+pub const AGENT_P9_MOUNT_SOURCE_PREFIX: &str = "kw9p:";
 
 /// Default host `AF_VSOCK` port carrying the primary agent control channel on `unkernel`.
 pub const AGENT_VSOCK_CONTROL_PORT_DEFAULT: u32 = 5000;
@@ -499,6 +516,7 @@ pub const GUEST_TLS_HOST_CAS_PATH: &str = "/.msb/tls/host-cas.pem";
 // Exports
 //--------------------------------------------------------------------------------------------------
 
+pub mod backend;
 pub mod bootstrap;
 pub mod bulk;
 pub mod codec;
@@ -520,4 +538,5 @@ pub mod tcp;
 pub mod transport;
 pub mod wire;
 
+pub use backend::AgentBackend;
 pub use error::*;
