@@ -179,6 +179,7 @@ impl LocalContext {
             }
 
             crate::runtime::remove_socket_artifacts_at(&run_dir, &sandboxes_dir, &sandbox_name)?;
+            microsandbox_utils::runtime_metrics::remove_file(&run_dir, &sandbox_name)?;
 
             microsandbox_runtime::checkpoint::remove_sandbox_identity(&home, id)
                 .map_err(MicrosandboxError::Runtime)?;

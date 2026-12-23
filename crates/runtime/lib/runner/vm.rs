@@ -3487,7 +3487,7 @@ fn open_metrics_registry(
 ) -> microsandbox_metrics::MetricsResult<MetricsRegistry> {
     #[cfg(target_os = "linux")]
     if is_private_metrics_handoff(handoff, sandbox_name) {
-        let private_path = run_dir.join("runtime-metrics").join(sandbox_name);
+        let private_path = microsandbox_utils::runtime_metrics::path(run_dir, sandbox_name);
         match MetricsRegistry::open_file(&private_path) {
             Ok(reg) => return Ok(reg),
             Err(microsandbox_metrics::MetricsError::Io(err))
@@ -5438,7 +5438,7 @@ mod tests {
         let c_seed = std::ffi::CString::new(seed_shm.as_bytes()).unwrap();
         unsafe { libc::shm_unlink(c_seed.as_ptr()) };
 
-        let metrics_dir = run_dir.join("runtime-metrics");
+        let metrics_dir = microsandbox_utils::runtime_metrics::directory(run_dir);
         std::fs::create_dir_all(&metrics_dir).unwrap();
         let private_file = metrics_dir.join(sandbox_name);
         std::fs::write(&private_file, &bytes).unwrap();

@@ -1425,6 +1425,7 @@ impl LocalContext {
         self.rollback_failed_startup_guarded(
             write_db,
             sandbox_id,
+            sandbox_name,
             created_named_volumes,
             &runtime_guard,
         )
@@ -1435,6 +1436,7 @@ impl LocalContext {
         &self,
         write_db: &DbWriteConnection,
         sandbox_id: i32,
+        sandbox_name: &str,
         created_named_volumes: &EnsuredNamedVolumes,
         _runtime_guard: &microsandbox_runtime::ipc::SandboxLifecycleGuard,
     ) -> MicrosandboxResult<()> {
@@ -1455,6 +1457,7 @@ impl LocalContext {
             .filter(run_entity::Column::Status.eq(run_entity::RunStatus::Running))
             .exec(write_db)
             .await?;
+        microsandbox_utils::runtime_metrics::remove_file(&self.config().run_dir(), sandbox_name)?;
         if creation::pending(write_db, sandbox_id).await? {
             if creation::can_retain(write_db, sandbox_id).await? {
                 creation::complete(write_db, sandbox_id, SandboxStatus::Stopped).await?;
@@ -3129,6 +3132,32 @@ mod tests {
     //--------------------------------------------------------------------------------------------------
     // Tests
     //--------------------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn incomplete_cleanup_removes_private_metrics_file() {
+        let fixture = RecoveryFixture::new().await;
+        let metrics = microsandbox_utils::runtime_metrics::path(
+            &fixture.local.config().run_dir(),
+            "recoverable",
+        );
+        std::fs::create_dir_all(metrics.parent().unwrap()).unwrap();
+        std::fs::write(&metrics, b"private metrics").unwrap();
+
+        fixture
+            .local
+            .remove_incomplete_sandbox(fixture.id, "recoverable", creation::RemovalMode::Creator)
+            .await
+            .unwrap();
+
+        assert!(!metrics.exists());
+        assert!(
+            sandbox_entity::Entity::find_by_id(fixture.id)
+                .one(fixture.local.db().await.unwrap().read())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn local_create_fits_on_one_mib_stack() {

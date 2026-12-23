@@ -1517,8 +1517,7 @@ pub(super) async fn remove_local_persisted_sandbox(
         )
         .await?;
     }
-    #[cfg(target_os = "linux")]
-    crate::runtime::private_metrics::remove(&local_backend.config().run_dir(), name)?;
+    microsandbox_utils::runtime_metrics::remove_file(&local_backend.config().run_dir(), name)?;
     microsandbox_runtime::checkpoint::remove_sandbox_identity(
         &local_backend.config().home(),
         expected_id,
@@ -1868,12 +1867,17 @@ mod tests {
         .unwrap();
         let sandbox_dir = backend.sandboxes_dir().join("never-started");
         std::fs::create_dir_all(&sandbox_dir).unwrap();
+        let metrics =
+            microsandbox_utils::runtime_metrics::path(&backend.config().run_dir(), "never-started");
+        std::fs::create_dir_all(metrics.parent().unwrap()).unwrap();
+        std::fs::write(&metrics, b"private metrics").unwrap();
 
         remove_local_persisted_sandbox(&backend, "never-started", created.id)
             .await
             .unwrap();
 
         assert!(!sandbox_dir.exists());
+        assert!(!metrics.exists());
         assert!(matches!(
             remove_local_persisted_sandbox(&backend, "never-started", created.id).await,
             Err(crate::MicrosandboxError::SandboxNotFound(_))
