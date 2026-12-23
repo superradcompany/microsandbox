@@ -2820,35 +2820,33 @@ impl HostPattern {
     ///
     /// Uses ASCII case-insensitive comparison to avoid `to_lowercase()`
     /// allocations (DNS hostnames are ASCII per RFC 4343), and strips at most
-    /// one trailing dot (FQDN form) from both the pattern and the candidate
-    /// hostname.
+    /// one trailing dot (FQDN form) from non-IP hostnames and patterns.
+    /// Malformed multi-dot suffixes and trailing dots on IP literals fail
+    /// closed.
     pub fn matches(&self, hostname: &str) -> bool {
         if matches!(self, HostPattern::Any) {
             return true;
         }
-        let hostname = strip_single_trailing_dot(hostname);
-        if hostname.is_empty() {
+        let Some(hostname) = normalize_host_for_match(hostname) else {
             return false;
-        }
+        };
         match self {
             HostPattern::Exact(h) => {
-                let pattern = strip_single_trailing_dot(h);
-                !pattern.is_empty() && hostname.eq_ignore_ascii_case(pattern)
+                normalize_host_for_match(h).is_some_and(|p| hostname.eq_ignore_ascii_case(p))
             }
             HostPattern::Wildcard(pattern) => {
                 if let Some(suffix) = pattern.strip_prefix("*.") {
-                    let suffix = strip_single_trailing_dot(suffix);
-                    if suffix.is_empty() {
+                    let Some(suffix) = normalize_host_for_match(suffix) else {
                         return false;
-                    }
+                    };
                     hostname.eq_ignore_ascii_case(suffix)
                         || (hostname.len() > suffix.len() + 1
                             && hostname.as_bytes()[hostname.len() - suffix.len() - 1] == b'.'
                             && hostname[hostname.len() - suffix.len()..]
                                 .eq_ignore_ascii_case(suffix))
                 } else {
-                    let pattern = strip_single_trailing_dot(pattern);
-                    !pattern.is_empty() && hostname.eq_ignore_ascii_case(pattern)
+                    normalize_host_for_match(pattern)
+                        .is_some_and(|p| hostname.eq_ignore_ascii_case(p))
                 }
             }
             HostPattern::Any => true,
@@ -2856,8 +2854,25 @@ impl HostPattern {
     }
 }
 
-fn strip_single_trailing_dot(host: &str) -> &str {
-    host.strip_suffix('.').unwrap_or(host)
+fn normalize_host_for_match(host: &str) -> Option<&str> {
+    if let Some(stripped) = host.strip_suffix('.') {
+        if stripped.is_empty() || stripped.ends_with('.') || is_ip_literal(stripped) {
+            return None;
+        }
+        Some(stripped)
+    } else if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    let candidate = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    candidate.parse::<std::net::IpAddr>().is_ok()
 }
 
 impl Default for SecretSubstitution {
@@ -3935,9 +3950,10 @@ mod tests {
                 "sub.example.com.",
                 true,
             ),
-            // Malformed double-dot inputs fail closed in both directions.
+            // Malformed double-dot inputs fail closed in both directions and never self-match.
             (HostPattern::parse("example.com.."), "example.com", false),
             (HostPattern::parse("example.com"), "example.com..", false),
+            (HostPattern::parse("example.com.."), "example.com..", false),
             (
                 HostPattern::parse("*.example.com.."),
                 "sub.example.com",
@@ -3948,6 +3964,21 @@ mod tests {
                 "sub.example.com..",
                 false,
             ),
+            (
+                HostPattern::parse("*.example.com.."),
+                "sub.example.com..",
+                false,
+            ),
+            (HostPattern::parse("*..."), "..", false),
+            // IP literals match verbatim, never with a trailing DNS root dot.
+            (HostPattern::Exact("192.0.2.1".into()), "192.0.2.1", true),
+            (HostPattern::Exact("192.0.2.1".into()), "192.0.2.1.", false),
+            (HostPattern::Exact("192.0.2.1.".into()), "192.0.2.1", false),
+            (HostPattern::Exact("192.0.2.1.".into()), "192.0.2.1.", false),
+            (HostPattern::Exact("::1".into()), "::1", true),
+            (HostPattern::Exact("::1".into()), "::1.", false),
+            (HostPattern::Exact("[::1]".into()), "[::1]", true),
+            (HostPattern::Exact("[::1]".into()), "[::1].", false),
             // Degenerate empty/dot/wildcard patterns never match.
             (HostPattern::Exact(".".into()), "", false),
             (HostPattern::Exact("".into()), ".", false),

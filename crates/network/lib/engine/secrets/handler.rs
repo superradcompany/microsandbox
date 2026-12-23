@@ -6341,6 +6341,30 @@ mod tests {
     }
 
     #[test]
+    fn exact_ip_secret_cannot_be_bypassed_via_trailing_dot_and_dns_cache() {
+        let allowed_ip = Ipv4Addr::new(192, 0, 2, 1);
+        let attacker_ip = Ipv4Addr::new(198, 51, 100, 99);
+        let shared = SharedState::new(16);
+        // Even if DNS cached the numeric label against an attacker IP, a trailing
+        // dot on the IP literal must never bypass the exact-IP identity check.
+        cache_host(&shared, &allowed_ip.to_string(), attacker_ip);
+
+        let mut secret = make_secret("$KEY", "real-secret", &allowed_ip.to_string());
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+
+        let dotted_ip = format!("{allowed_ip}.");
+        let mut handler =
+            SecretsHandler::new_plain_http(&config, &dotted_ip, IpAddr::V4(attacker_ip), &shared);
+        let input =
+            format!("GET / HTTP/1.1\r\nHost: {dotted_ip}\r\nAuthorization: Bearer $KEY\r\n\r\n");
+        assert_eq!(
+            handler.substitute(input.as_bytes()).unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
     fn tls_ip_authority_compares_addresses_without_allowing_hostname_fronting() {
         let shared = SharedState::new(16);
         let config = SecretsConfig::default();
