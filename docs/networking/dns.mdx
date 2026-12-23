@@ -14,7 +14,7 @@ Every DNS query must pass the sandbox's egress policy.
 
 | Rule | How it applies to DNS |
 | --- | --- |
-| Domain or domain suffix | Matches the requested name directly. Protocol and port filters do not apply. |
+| Domain or domain suffix, with or without wildcards | Matches the requested name directly. Protocol and port filters do not apply. |
 | `Any` | Matches the protocol and port used for the query |
 | `Group::Host` | Matches the gateway that handles the query |
 | IP or CIDR | Does not match because the name has not been resolved yet |

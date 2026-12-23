@@ -107,6 +107,11 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub http_connect_proxy_auth: bool,
 
+    /// Domain rules match `*` and `?` inside a label. Older runtimes omit this
+    /// capability and would refuse such a rule at boot, or never match it.
+    #[serde(default)]
+    pub domain_wildcards: bool,
+
     /// The launch field `guest_clock` is honored by the runtime.
     /// Older runtimes omit this capability.
     #[serde(default)]

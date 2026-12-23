@@ -154,6 +154,15 @@ impl LaunchContract {
             .await?;
         }
 
+        if self.machine && network.policy.has_domain_wildcards() {
+            require_capability(
+                msb_path,
+                |capabilities| capabilities.domain_wildcards,
+                "wildcards inside a domain label",
+            )
+            .await?;
+        }
+
         Ok(())
     }
 
@@ -190,6 +199,9 @@ impl LaunchContract {
             )));
         }
 
+        if network.policy.has_domain_wildcards() {
+            return unsupported("wildcards inside a domain label");
+        }
         if network.max_udp_connections.is_some() {
             return unsupported("UDP connection limits");
         }
@@ -1573,6 +1585,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An older runtime refuses `crl*` at boot and never matches a whole-label `*`, which
+    /// would silently drop a deny rule. Neither may get that far.
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn domain_wildcards_require_advertised_support() {
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        use microsandbox_network::config::NetworkConfig;
+        use microsandbox_network::policy::{Destination, NetworkPolicy, Rule};
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = script(dir.path(), "old", "printf '%s' '{\"protocols\":[2,1]}'");
+        let new = script(
+            dir.path(),
+            "new",
+            "printf '%s' '{\"protocols\":[2,1],\"domain_wildcards\":true}'",
+        );
+        // Probing this path fails, so an Ok below proves no probe ran.
+        let absent = dir.path().join("absent");
+        let machine = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        let legacy = LaunchContract {
+            patch: 18,
+            machine: false,
+            header_fields: false,
+        };
+        let denying = |destination| NetworkConfig {
+            policy: NetworkPolicy {
+                rules: vec![Rule::deny_egress(destination)],
+                ..NetworkPolicy::default()
+            },
+            ..NetworkConfig::default()
+        };
+
+        for destination in [
+            Destination::Domain("crl*.example.com".parse().unwrap()),
+            Destination::Domain("a.*.example.com".parse().unwrap()),
+            Destination::DomainSuffix("crl?.example.com".parse().unwrap()),
+        ] {
+            let network = denying(destination);
+
+            let error = machine
+                .require_network_capabilities(&old, &network)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("upgrade msb"), "{error}");
+
+            machine
+                .require_network_capabilities(&new, &network)
+                .await
+                .unwrap();
+            assert!(
+                legacy
+                    .validate_network(&network, Default::default())
+                    .is_err()
+            );
+        }
+
+        let plain = denying(Destination::DomainSuffix("example.com".parse().unwrap()));
+        machine
+            .require_network_capabilities(&absent, &plain)
+            .await
+            .unwrap();
+        legacy.validate_network(&plain, Default::default()).unwrap();
     }
 
     /// The check create runs before `replace` touches its target: refuse a v0.7.x-shaped

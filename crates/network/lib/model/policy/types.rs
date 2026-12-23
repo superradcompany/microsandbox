@@ -163,8 +163,9 @@ pub enum Destination {
     /// IP address or CIDR block.
     Cidr(IpNetwork),
 
-    /// Exact domain name. Matches only when a cached hostname for the
-    /// destination IP equals this name.
+    /// Domain name. Matches only when a cached hostname for the
+    /// destination IP is this name, or fits its wildcards
+    /// (`crl*.example.com`).
     Domain(DomainName),
 
     /// Domain suffix. Matches the apex domain itself and any subdomain
@@ -816,8 +817,8 @@ impl NetworkPolicy {
                 return false;
             }
             let matches = |name: &str| match &rule.destination {
-                Destination::Domain(domain) => name == domain.as_str(),
-                Destination::DomainSuffix(suffix) => matches_suffix(name, suffix.as_str()),
+                Destination::Domain(domain) => domain.matches(name),
+                Destination::DomainSuffix(suffix) => suffix.matches_suffix(name),
                 _ => false,
             };
             matches(hostname)
@@ -833,6 +834,15 @@ impl NetworkPolicy {
                 r.destination,
                 Destination::Domain(_) | Destination::DomainSuffix(_)
             )
+        })
+    }
+
+    /// True if any domain rule holds a `*` or `?` wildcard. Runtimes
+    /// that predate wildcards refuse such a rule or never match it.
+    pub fn has_domain_wildcards(&self) -> bool {
+        self.rules.iter().any(|rule| match &rule.destination {
+            Destination::Domain(name) | Destination::DomainSuffix(name) => name.has_wildcard(),
+            _ => false,
         })
     }
 
@@ -875,9 +885,9 @@ impl NetworkPolicy {
                 Destination::Group(DestinationGroup::Host) => {
                     rule_matches_protocol_and_port(rule, protocol, port)
                 }
-                Destination::Domain(d) => name == Some(d),
+                Destination::Domain(d) => name.is_some_and(|name| d.matches(name.as_str())),
                 Destination::DomainSuffix(s) => {
-                    name.is_some_and(|name| matches_suffix(name.as_str(), s.as_str()))
+                    name.is_some_and(|name| s.matches_suffix(name.as_str()))
                 }
                 _ => false,
             };
@@ -1224,28 +1234,26 @@ fn matches_egress_destination_with_source(
         Destination::Group(group) => matches_group(*group, addr, shared).into(),
         Destination::Domain(domain) => match source {
             HostnameSource::Sni(name) => {
-                let name_matches = name == domain.as_str();
+                let name_matches = domain.matches(name);
                 let cache_matches =
-                    || shared.any_resolved_hostname(addr, |hostname| hostname == domain.as_str());
+                    || shared.any_resolved_hostname(addr, |hostname| domain.matches(hostname));
                 (name_matches && (action.is_deny() || cache_matches())).into()
             }
             HostnameSource::CacheOnly => shared
-                .any_resolved_hostname(addr, |hostname| hostname == domain.as_str())
+                .any_resolved_hostname(addr, |hostname| domain.matches(hostname))
                 .into(),
             HostnameSource::Deferred => DestinationMatch::Defer,
         },
         Destination::DomainSuffix(suffix) => match source {
             HostnameSource::Sni(name) => {
-                let name_matches = matches_suffix(name, suffix.as_str());
+                let name_matches = suffix.matches_suffix(name);
                 let cache_matches = || {
-                    shared.any_resolved_hostname(addr, |hostname| {
-                        matches_suffix(hostname, suffix.as_str())
-                    })
+                    shared.any_resolved_hostname(addr, |hostname| suffix.matches_suffix(hostname))
                 };
                 (name_matches && (action.is_deny() || cache_matches())).into()
             }
             HostnameSource::CacheOnly => shared
-                .any_resolved_hostname(addr, |hostname| matches_suffix(hostname, suffix.as_str()))
+                .any_resolved_hostname(addr, |hostname| suffix.matches_suffix(hostname))
                 .into(),
             HostnameSource::Deferred => DestinationMatch::Defer,
         },
@@ -1267,28 +1275,6 @@ fn matches_destination(dest: &Destination, addr: IpAddr, shared: &SharedState) -
         ),
         DestinationMatch::Match,
     )
-}
-
-/// Label-aware suffix match on pre-canonicalized strings.
-///
-/// `hostname` is the lowercased-no-trailing-dot form the DNS cache
-/// stores; `suffix` is a [`DomainName`]'s inner string, which shares
-/// the same canonical form. Matches either the apex domain itself or
-/// any subdomain (label-aligned, so `evilexample.com` does not match
-/// suffix `example.com`). A plain `==` would miss the apex-vs-subdomain
-/// asymmetry, which is why this helper still exists.
-fn matches_suffix(hostname: &str, suffix: &str) -> bool {
-    if hostname == suffix {
-        return true;
-    }
-    // `strip_suffix` only splits on a char boundary. Indexing by
-    // `hostname.len() - suffix.len()` would panic on a hostname with a
-    // multi-byte char straddling that offset, and the SNI is guest input.
-    // The prefix must hold at least one label byte before its dot, so a
-    // leading-dot hostname (`.example.com`) does not match.
-    hostname
-        .strip_suffix(suffix)
-        .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1461,6 +1447,8 @@ mod tests {
 
     #[test]
     fn matches_suffix_label_alignment_and_multibyte_hostnames() {
+        let matches_suffix = |hostname: &str, suffix: &str| name(suffix).matches_suffix(hostname);
+
         // 14 bytes; the old byte-offset split landed inside the 3-byte
         // U+263A and panicked. Must simply not match.
         assert!(!matches_suffix("x\u{263A}aaaaaaaaaa", "example.com"));
@@ -2116,6 +2104,52 @@ mod tests {
             policy.evaluate_dns_query(&name("notevil.com"), Protocol::Udp, 53),
             Action::Allow
         );
+    }
+
+    #[test]
+    fn evaluate_dns_query_matches_wildcards_within_one_label() {
+        let domain = |raw| Destination::Domain(name(raw));
+        let suffix = |raw| Destination::DomainSuffix(name(raw));
+
+        for (destination, query, expected) in [
+            // `?` takes exactly one character.
+            (domain("lic0?.corp.example"), "lic01.corp.example", true),
+            (domain("lic0?.corp.example"), "LIC01.corp.example.", true),
+            (domain("lic0?.corp.example"), "lic0.corp.example", false),
+            (domain("lic0?.corp.example"), "lic011.corp.example", false),
+            (domain("lic0?.corp.example"), "lic0.1.corp.example", false),
+            // `*` takes zero or more.
+            (domain("crl*.example.com"), "crl.example.com", true),
+            (domain("crl*.example.com"), "crl1.example.com", true),
+            (domain("crl*.example.com"), "crl.a.example.com", false),
+            (domain("crl*.example.com"), "acrl1.example.com", false),
+            (domain("crl*.example.com"), "crl1.example.org", false),
+            (domain("crl*.example.com"), "a.crl1.example.com", false),
+            (domain("crl*.example.com"), "crl1.example.com.evil", false),
+            // A `*` gives characters back when the rest of the label needs them.
+            (domain("a*-b.example.com"), "a1-b.example.com", true),
+            (domain("a*-b.example.com"), "a-b-b.example.com", true),
+            (domain("a*-b.example.com"), "ab.example.com", false),
+            (domain("a*-b.example.com"), "a1-bc.example.com", false),
+            // A label of its own is one label, and never the apex.
+            (domain("*.example.com"), "a.example.com", true),
+            (domain("*.example.com"), "a.b.example.com", false),
+            (domain("*.example.com"), "example.com", false),
+            // A suffix keeps matching the name itself and everything below it.
+            (suffix("crl?.example.com"), "crl1.example.com", true),
+            (suffix("crl?.example.com"), "a.b.crl1.example.com", true),
+            (suffix("crl?.example.com"), "crl.example.com", false),
+            (suffix("crl?.example.com"), "acrl1.example.com", false),
+        ] {
+            let policy = deny_domain_policy(destination);
+            let denied = policy.evaluate_dns_query(&name(query), Protocol::Udp, 53) == Action::Deny;
+
+            assert_eq!(
+                denied, expected,
+                "{:?} {query}",
+                policy.rules[0].destination
+            );
+        }
     }
 
     #[test]
@@ -2858,6 +2892,40 @@ mod tests {
             HostnameSource::Sni("files.pythonhosted.org"),
         );
         assert_eq!(eval, EgressEvaluation::Allow);
+    }
+
+    /// Wildcards change which names a rule covers, not the evidence it needs:
+    /// an allow still wants a DNS answer that ties a covered name to the IP.
+    #[test]
+    fn wildcard_domain_needs_the_same_evidence_as_an_exact_domain() {
+        for destination in [
+            Destination::Domain(name("f?les*.pythonhosted.org")),
+            Destination::DomainSuffix(name("python*.org")),
+        ] {
+            let policy = allow_rule(destination);
+            let evaluate = |shared: &SharedState, source| {
+                policy.evaluate_egress_with_source(
+                    sock(FILES_V4, 443),
+                    Protocol::Tcp,
+                    shared,
+                    source,
+                )
+            };
+            let bound = shared_with_host("files1.pythonhosted.org", FILES_V4);
+            let unrelated = shared_with_host("files1.example.org", FILES_V4);
+            let sni = HostnameSource::Sni("files1.pythonhosted.org");
+
+            assert_eq!(evaluate(&bound, sni), EgressEvaluation::Allow);
+            assert_eq!(
+                evaluate(&bound, HostnameSource::CacheOnly),
+                EgressEvaluation::Allow
+            );
+            assert_eq!(
+                evaluate(&bound, HostnameSource::Sni("files1.example.org")),
+                EgressEvaluation::Deny
+            );
+            assert_eq!(evaluate(&unrelated, sni), EgressEvaluation::Deny);
+        }
     }
 
     #[test]

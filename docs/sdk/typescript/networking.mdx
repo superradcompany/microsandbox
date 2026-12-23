@@ -281,7 +281,7 @@ Match an IP range.
 domain(domain: string): Destination
 ```
 
-Match an exact domain.
+Match a domain. Inside a label, `?` matches exactly one character and `*` zero or more (e.g. `crl*.example.com`).
 
 <p className="msb-label">Parameters</p>
 
@@ -1516,7 +1516,7 @@ Commit with `Destination::Cidr`.
 domain(domain: string): this
 ```
 
-Commit with `Destination::Domain`.
+Commit with `Destination::Domain`. Inside a label, `?` matches exactly one character and `*` zero or more (e.g. `crl*.example.com`).
 
 <p className="msb-label">Parameters</p>
 

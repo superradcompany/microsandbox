@@ -168,14 +168,11 @@ impl<'a> NamePolicy<'a> {
                 Destination::Cidr(network) => matches_cidr(network, addr, self.shared),
                 Destination::Group(group) => matches_group(*group, addr, self.shared),
                 Destination::Domain(domain) => {
-                    self.hostname_matches(addr, |name| name == domain.as_str())
+                    self.hostname_matches(addr, |name| domain.matches(name))
                 }
-                Destination::DomainSuffix(suffix) => self.hostname_matches(addr, |name| {
-                    name == suffix.as_str()
-                        || name
-                            .strip_suffix(suffix.as_str())
-                            .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
-                }),
+                Destination::DomainSuffix(suffix) => {
+                    self.hostname_matches(addr, |name| suffix.matches_suffix(name))
+                }
             };
             if matches {
                 return rule.action.is_allow();
@@ -714,6 +711,8 @@ mod tests {
             Destination::Group(DestinationGroup::Private),
             Destination::Domain("example.com".parse().unwrap()),
             Destination::DomainSuffix("example.com".parse().unwrap()),
+            Destination::Domain("ex*.com".parse().unwrap()),
+            Destination::DomainSuffix("exampl?.com".parse().unwrap()),
         ];
         for destination in destinations {
             for action in [Action::Allow, Action::Deny] {
