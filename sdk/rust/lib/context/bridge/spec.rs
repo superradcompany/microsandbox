@@ -3,7 +3,7 @@
 //!
 //! Translates the JSON builder contract emitted by web/mobile language wrappers
 //! into real [`SandboxBuilder`], [`VolumeBuilder`](crate::volume::VolumeBuilder), and
-//! [`NetworkPolicy`] invocations so `sdk/rust` remains the single source of truth for defaults,
+//! `NetworkPolicy` invocations so `sdk/rust` remains the single source of truth for defaults,
 //! name/hostname validation, network policy validation, secret placeholders,
 //! and structured error codes across every platform.
 
@@ -13,20 +13,17 @@ use std::time::Duration;
 
 #[cfg(feature = "net")]
 use microsandbox_network::builder::NetworkBuilder;
-#[cfg(feature = "net")]
-use microsandbox_network::policy::{
-    Action, DestinationGroup, NetworkPolicy, RuleBuilder, RuleDestinationBuilder,
-};
 use microsandbox_protocol::{AGENT_BACKEND_VM, AGENT_BACKEND_WASM};
-use microsandbox_types::RlimitResource;
-use serde_json::{Value, json};
+use microsandbox_types::{RlimitResource, VolumeMount};
+use serde::Deserialize;
+use serde_json::Value;
 
 #[cfg(feature = "net")]
 use super::network::parse_portable_network_config;
 use crate::config::AGENT_BACKEND_AUTO;
 use crate::context::Context;
 use crate::sandbox::exec::Rlimit;
-use crate::sandbox::{PullPolicy, SandboxBuilder, SandboxConfig, SecurityProfile};
+use crate::sandbox::{MountBuilder, PullPolicy, SandboxBuilder, SandboxConfig, SecurityProfile};
 use crate::size::SizeExt;
 use crate::volume::{VolumeConfig, VolumeKind, validate_volume_name};
 use crate::{LogLevel, MicrosandboxError, MicrosandboxResult, validate_sandbox_name};
@@ -35,64 +32,147 @@ use crate::{LogLevel, MicrosandboxError, MicrosandboxResult, validate_sandbox_na
 // Types
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(feature = "net")]
-struct ParsedPolicyRule<'a> {
-    direction: &'static str,
-    action: &'static str,
-    protocols: Vec<&'static str>,
-    ports: Vec<(u16, u16)>,
-    destination: Value,
-    kind: &'a str,
-    group_kind: Option<&'a str>,
+#[derive(Deserialize)]
+struct PortableMount {
+    guest: String,
+    #[serde(default)]
+    readonly: bool,
+    #[serde(default)]
+    noexec: bool,
+    #[serde(default)]
+    nodev: bool,
+    #[serde(default)]
+    nosuid: bool,
+    #[serde(flatten)]
+    source: MountSource,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum MountSource {
+    Bind {
+        #[serde(rename = "host", alias = "hostPath", alias = "host_path")]
+        host_path: String,
+    },
+    Disk {
+        #[serde(rename = "host", alias = "hostPath", alias = "host_path")]
+        host_path: String,
+    },
+    Owned {
+        #[serde(default, rename = "ownedKind")]
+        storage: OwnedKind,
+        #[serde(rename = "sizeMib")]
+        size_mib: Option<u32>,
+        #[serde(rename = "quotaMib")]
+        quota_mib: Option<u32>,
+    },
+    Named {
+        name: String,
+    },
+    Tmpfs {
+        #[serde(rename = "sizeMib")]
+        size_mib: Option<u32>,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OwnedKind {
+    #[default]
+    Dir,
+    Disk,
+}
+
+#[derive(Deserialize)]
+struct PortableLimit {
+    resource: String,
+    soft: u64,
+    hard: u64,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl PortableMount {
+    fn build(self) -> MicrosandboxResult<VolumeMount> {
+        if self.guest.trim().is_empty() {
+            return Err(MicrosandboxError::InvalidConfig(
+                "guest must be non-empty".into(),
+            ));
+        }
+        let mount = MountBuilder::new(self.guest);
+        let mut mount = match self.source {
+            MountSource::Disk { host_path } => {
+                if host_path.trim().is_empty() {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "disk host must be non-empty".into(),
+                    ));
+                }
+                mount.disk(host_path)
+            }
+            MountSource::Owned {
+                storage,
+                size_mib,
+                quota_mib,
+            } => mount.owned_with(|volume| {
+                let mut volume = match storage {
+                    OwnedKind::Dir => volume.directory(),
+                    OwnedKind::Disk => volume.disk(),
+                };
+                if let Some(size) = size_mib {
+                    volume = volume.size(size.mib());
+                }
+                if let Some(quota) = quota_mib {
+                    volume = volume.quota(quota.mib());
+                }
+                volume
+            }),
+            MountSource::Bind { host_path } => {
+                if host_path.trim().is_empty() {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "bind host must be non-empty".into(),
+                    ));
+                }
+                mount.bind(host_path)
+            }
+            MountSource::Named { name } => {
+                if name.trim().is_empty() {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "volume name must be non-empty".into(),
+                    ));
+                }
+                mount.named(name)
+            }
+            MountSource::Tmpfs { size_mib } => match size_mib {
+                Some(0) => {
+                    return Err(MicrosandboxError::InvalidConfig(
+                        "sizeMib must be positive".into(),
+                    ));
+                }
+                Some(size) => mount.tmpfs().size(size.mib()),
+                None => mount.tmpfs(),
+            },
+        };
+        if self.readonly {
+            mount = mount.readonly();
+        }
+        if self.noexec {
+            mount = mount.noexec();
+        }
+        if self.nodev {
+            mount = mount.nodev();
+        }
+        if self.nosuid {
+            mount = mount.nosuid();
+        }
+        mount.build()
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
-
-/// Validate and parse a portable JSON [`NetworkPolicy`] specification using the
-/// real `microsandbox-network` policy builder (RFC 2181 DNS validation, CIDR/IP
-/// parsing, port-range ordering, ICMP direction checks).
-#[cfg(feature = "net")]
-pub fn parse_portable_network_policy(value: &Value) -> MicrosandboxResult<NetworkPolicy> {
-    if !value.is_object() {
-        return Err(MicrosandboxError::InvalidConfig(
-            "network policy must be a JSON object".to_owned(),
-        ));
-    }
-
-    let mut builder = NetworkPolicy::builder();
-
-    if let Some(raw_egress) = value.get("defaultEgress").filter(|v| !v.is_null()) {
-        let action = raw_egress.as_str().ok_or_else(|| {
-            MicrosandboxError::InvalidConfig(
-                "network policy `defaultEgress` must be a string".to_owned(),
-            )
-        })?;
-        builder = builder.default_egress(parse_policy_action(action)?);
-    }
-
-    if let Some(raw_ingress) = value.get("defaultIngress").filter(|v| !v.is_null()) {
-        let action = raw_ingress.as_str().ok_or_else(|| {
-            MicrosandboxError::InvalidConfig(
-                "network policy `defaultIngress` must be a string".to_owned(),
-            )
-        })?;
-        builder = builder.default_ingress(parse_policy_action(action)?);
-    }
-
-    if let Some(raw_rules) = value.get("rules").filter(|v| !v.is_null()) {
-        let rules = raw_rules.as_array().ok_or_else(|| {
-            MicrosandboxError::InvalidConfig("network policy `rules` must be an array".to_owned())
-        })?;
-        for rule in rules {
-            let parsed = parse_policy_rule(rule)?;
-            builder = builder.rule(|r| apply_parsed_policy_rule(r, &parsed));
-        }
-    }
-
-    builder.build().map_err(MicrosandboxError::NetworkBuilder)
-}
 
 /// Build and validate a [`SandboxConfig`] from the portable JSON builder spec
 /// used by `/web`, Swift, Kotlin, and Dart wrappers through the real
@@ -140,35 +220,25 @@ pub async fn build_portable_sandbox_config(
         builder = builder.image(reference);
     }
 
-    if let Some(cpus) = spec.get("cpus").and_then(Value::as_u64) {
+    if let Some(cpus) = positive_number(spec, "cpus")? {
         let count = u8::try_from(cpus)
             .map_err(|_| MicrosandboxError::InvalidConfig(format!("invalid cpus value: {cpus}")))?;
-        if count == 0 {
-            return Err(MicrosandboxError::InvalidConfig(
-                "cpus must be at least 1".to_owned(),
-            ));
-        }
         builder = builder.cpus(count);
     }
-    if let Some(max_cpus) = spec.get("maxCpus").and_then(Value::as_u64) {
+    if let Some(max_cpus) = positive_number(spec, "maxCpus")? {
         let count = u8::try_from(max_cpus).map_err(|_| {
             MicrosandboxError::InvalidConfig(format!("invalid maxCpus value: {max_cpus}"))
         })?;
         builder = builder.max_cpus(count);
     }
 
-    if let Some(mem) = spec.get("memoryMib").and_then(Value::as_u64) {
+    if let Some(mem) = positive_number(spec, "memoryMib")? {
         let mib = u32::try_from(mem).map_err(|_| {
             MicrosandboxError::InvalidConfig(format!("invalid memoryMib value: {mem}"))
         })?;
-        if mib == 0 {
-            return Err(MicrosandboxError::InvalidConfig(
-                "memoryMib must be at least 1".to_owned(),
-            ));
-        }
         builder = builder.memory(mib.mib());
     }
-    if let Some(max_mem) = spec.get("maxMemoryMib").and_then(Value::as_u64) {
+    if let Some(max_mem) = positive_number(spec, "maxMemoryMib")? {
         let mib = u32::try_from(max_mem).map_err(|_| {
             MicrosandboxError::InvalidConfig(format!("invalid maxMemoryMib value: {max_mem}"))
         })?;
@@ -208,22 +278,20 @@ pub async fn build_portable_sandbox_config(
         builder = builder.labels(labels);
     }
 
-    if let Some(raw_rlimits) = spec.get("rlimits").and_then(Value::as_array) {
-        let mut rlimits = Vec::with_capacity(raw_rlimits.len());
-        for item in raw_rlimits {
-            if let Some(res_name) = item.get("resource").and_then(Value::as_str)
-                && let Some(soft) = item.get("soft").and_then(Value::as_u64)
-                && let Some(hard) = item.get("hard").and_then(Value::as_u64)
-            {
-                let resource = parse_rlimit_resource(res_name)?;
-                rlimits.push(Rlimit {
-                    resource,
-                    soft,
-                    hard,
-                });
+    if spec.get("rlimits").is_some() {
+        let limits = collection(spec, "rlimits", |item| {
+            let limit = PortableLimit::deserialize(item)
+                .map_err(|err| MicrosandboxError::InvalidConfig(err.to_string()))?;
+            if limit.soft > limit.hard {
+                return Err(MicrosandboxError::InvalidConfig("soft exceeds hard".into()));
             }
-        }
-        builder = builder.rlimits(rlimits);
+            Ok(Rlimit {
+                resource: parse_rlimit_resource(&limit.resource)?,
+                soft: limit.soft,
+                hard: limit.hard,
+            })
+        })?;
+        builder = builder.rlimits(limits);
     }
 
     if let Some(entrypoint) = spec.get("entrypoint").and_then(Value::as_array) {
@@ -250,43 +318,12 @@ pub async fn build_portable_sandbox_config(
         builder = builder.scripts(scripts);
     }
 
-    if let Some(volumes) = spec.get("volumes").and_then(Value::as_array) {
-        for vol in volumes {
-            let Some(guest) = vol.get("guest").and_then(Value::as_str) else {
-                continue;
-            };
-            let kind = vol.get("kind").and_then(Value::as_str).unwrap_or("tmpfs");
-            let readonly = vol
-                .get("readonly")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let vol_name = vol.get("name").and_then(Value::as_str).map(str::to_owned);
-            let host_path = vol.get("host").and_then(Value::as_str).map(str::to_owned);
-            let size_mib = vol
-                .get("sizeMib")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok());
-
-            builder = builder.volume(guest, move |mut m| {
-                m = match kind {
-                    "named" => m.named(vol_name.unwrap_or_else(|| "volume".to_owned())),
-                    "bind" => m.bind(host_path.unwrap_or_else(|| "/".to_owned())),
-                    "tmpfs" => {
-                        let mut t = m.tmpfs();
-                        if let Some(sz) = size_mib {
-                            t = t.size(sz.mib());
-                        }
-                        t
-                    }
-                    _ => m.tmpfs(),
-                };
-                if readonly {
-                    m = m.readonly();
-                }
-                m
-            });
-        }
-    }
+    let mounts = collection(spec, "volumes", |item| {
+        PortableMount::deserialize(item)
+            .map_err(|err| MicrosandboxError::InvalidConfig(err.to_string()))?
+            .build()
+    })?;
+    builder = builder.add_volume_mounts(mounts);
 
     if let Some(security) = spec.get("security").and_then(Value::as_str) {
         builder = match security {
@@ -433,290 +470,36 @@ pub fn build_portable_volume_config(spec: &Value) -> MicrosandboxResult<VolumeCo
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(feature = "net")]
-fn parse_policy_rule(rule: &Value) -> MicrosandboxResult<ParsedPolicyRule<'_>> {
-    if !rule.is_object() {
-        return Err(MicrosandboxError::InvalidConfig(
-            "network policy rule must be a JSON object".to_owned(),
-        ));
-    }
-
-    let direction = match rule.get("direction").filter(|v| !v.is_null()) {
-        None => "egress",
-        Some(raw) => match raw.as_str() {
-            Some("egress") => "egress",
-            Some("ingress") => "ingress",
-            Some("any") => "any",
-            Some(other) => {
-                return Err(MicrosandboxError::InvalidConfig(format!(
-                    "invalid network policy direction `{other}`"
-                )));
-            }
-            None => {
-                return Err(MicrosandboxError::InvalidConfig(
-                    "network policy rule `direction` must be a string".to_owned(),
-                ));
-            }
-        },
-    };
-
-    let action = match rule.get("action").filter(|v| !v.is_null()) {
-        None => "allow",
-        Some(raw) => match raw.as_str() {
-            Some("allow") => "allow",
-            Some("deny") => "deny",
-            Some(other) => {
-                return Err(MicrosandboxError::InvalidConfig(format!(
-                    "invalid network policy action `{other}`"
-                )));
-            }
-            None => {
-                return Err(MicrosandboxError::InvalidConfig(
-                    "network policy rule `action` must be a string".to_owned(),
-                ));
-            }
-        },
-    };
-
-    let protocols = parse_policy_protocols(rule)?;
-    let ports = parse_policy_ports(rule)?;
-
-    let destination = rule
-        .get("destination")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let kind = match rule
-        .get("destination")
-        .and_then(|d| d.get("kind"))
-        .and_then(Value::as_str)
-    {
-        None => "any",
-        Some(
-            k @ ("any" | "ip" | "cidr" | "domain" | "domainSuffix" | "domain_suffix" | "group"),
-        ) => k,
-        Some(other) => {
-            return Err(MicrosandboxError::InvalidConfig(format!(
-                "invalid network policy destination kind `{other}`"
-            )));
-        }
-    };
-
-    let group_kind = if kind == "group" {
-        match rule
-            .get("destination")
-            .and_then(|d| d.get("group"))
-            .and_then(Value::as_str)
-        {
-            Some(
-                g @ ("private" | "loopback" | "linkLocal" | "link_local" | "meta" | "metadata"
-                | "multicast" | "host" | "public" | "local"),
-            ) => Some(g),
-            Some(other) => {
-                return Err(MicrosandboxError::InvalidConfig(format!(
-                    "invalid network policy destination group `{other}`"
-                )));
-            }
-            None => {
-                return Err(MicrosandboxError::InvalidConfig(
-                    "network policy group destination requires `group` field".to_owned(),
-                ));
-            }
-        }
-    } else {
-        None
-    };
-
-    Ok(ParsedPolicyRule {
-        direction,
-        action,
-        protocols,
-        ports,
-        destination,
-        kind,
-        group_kind,
-    })
+fn positive_number(spec: &Value, field: &str) -> MicrosandboxResult<Option<u64>> {
+    spec.get(field)
+        .map(|value| {
+            value.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+                MicrosandboxError::InvalidConfig(format!("{field} must be a positive integer"))
+            })
+        })
+        .transpose()
 }
 
-#[cfg(feature = "net")]
-fn parse_policy_protocols(rule: &Value) -> MicrosandboxResult<Vec<&'static str>> {
-    let Some(raw_protocols) = rule.get("protocols") else {
+pub(super) fn collection<T>(
+    spec: &Value,
+    field: &str,
+    decode: impl Fn(&Value) -> MicrosandboxResult<T>,
+) -> MicrosandboxResult<Vec<T>> {
+    let Some(raw) = spec.get(field) else {
         return Ok(Vec::new());
     };
-    let arr = raw_protocols.as_array().ok_or_else(|| {
-        MicrosandboxError::InvalidConfig(
-            "network policy rule `protocols` must be an array".to_owned(),
-        )
-    })?;
-
-    let mut protocols = Vec::with_capacity(arr.len());
-    for item in arr {
-        let proto = item.as_str().ok_or_else(|| {
-            MicrosandboxError::InvalidConfig("network policy protocol must be a string".to_owned())
-        })?;
-        match proto {
-            "tcp" => protocols.push("tcp"),
-            "udp" => protocols.push("udp"),
-            "icmpv4" => protocols.push("icmpv4"),
-            "icmpv6" => protocols.push("icmpv6"),
-            other => {
-                return Err(MicrosandboxError::InvalidConfig(format!(
-                    "invalid network policy protocol `{other}`"
-                )));
-            }
-        }
+    let items = raw
+        .as_array()
+        .ok_or_else(|| MicrosandboxError::InvalidConfig(format!("{field} must be an array")))?;
+    let mut result = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        result.push(
+            decode(item).map_err(|err| {
+                MicrosandboxError::InvalidConfig(format!("{field}[{index}]: {err}"))
+            })?,
+        );
     }
-
-    Ok(protocols)
-}
-
-#[cfg(feature = "net")]
-fn parse_policy_ports(rule: &Value) -> MicrosandboxResult<Vec<(u16, u16)>> {
-    let Some(raw_ports) = rule.get("ports") else {
-        return Ok(Vec::new());
-    };
-    let arr = raw_ports.as_array().ok_or_else(|| {
-        MicrosandboxError::InvalidConfig("network policy rule `ports` must be an array".to_owned())
-    })?;
-
-    let mut ports = Vec::with_capacity(arr.len());
-    for p in arr {
-        let start = p
-            .get("start")
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .ok_or_else(|| {
-                MicrosandboxError::InvalidConfig(
-                    "network policy port `start` must be a valid u16".to_owned(),
-                )
-            })?;
-        let end = p
-            .get("end")
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .ok_or_else(|| {
-                MicrosandboxError::InvalidConfig(
-                    "network policy port `end` must be a valid u16".to_owned(),
-                )
-            })?;
-        if start == 0 || end == 0 || start > end {
-            return Err(MicrosandboxError::InvalidConfig(format!(
-                "invalid network policy port range {start}..={end}"
-            )));
-        }
-        ports.push((start, end));
-    }
-
-    Ok(ports)
-}
-
-#[cfg(feature = "net")]
-fn apply_parsed_policy_rule<'a>(
-    r: &'a mut RuleBuilder,
-    parsed: &ParsedPolicyRule<'_>,
-) -> &'a mut RuleBuilder {
-    match parsed.direction {
-        "ingress" => {
-            r.ingress();
-        }
-        "any" => {
-            r.any();
-        }
-        _ => {
-            r.egress();
-        }
-    }
-
-    for &proto in &parsed.protocols {
-        match proto {
-            "tcp" => {
-                r.tcp();
-            }
-            "udp" => {
-                r.udp();
-            }
-            "icmpv4" => {
-                r.icmpv4();
-            }
-            "icmpv6" => {
-                r.icmpv6();
-            }
-            _ => {}
-        }
-    }
-
-    for &(start, end) in &parsed.ports {
-        if start == end {
-            r.port(start);
-        } else {
-            r.port_range(start, end);
-        }
-    }
-
-    if parsed.action == "deny" {
-        if parsed.group_kind == Some("local") {
-            r.deny_local()
-        } else {
-            apply_rule_destination(
-                r.deny(),
-                parsed.kind,
-                parsed.group_kind,
-                &parsed.destination,
-            )
-        }
-    } else if parsed.group_kind == Some("local") {
-        r.allow_local()
-    } else {
-        apply_rule_destination(
-            r.allow(),
-            parsed.kind,
-            parsed.group_kind,
-            &parsed.destination,
-        )
-    }
-}
-
-#[cfg(feature = "net")]
-fn apply_rule_destination<'a>(
-    d: RuleDestinationBuilder<'a>,
-    kind: &str,
-    group_kind: Option<&str>,
-    dest: &Value,
-) -> &'a mut RuleBuilder {
-    match kind {
-        "ip" => d.ip(dest.get("ip").and_then(Value::as_str).unwrap_or_default()),
-        "cidr" => d.cidr(dest.get("cidr").and_then(Value::as_str).unwrap_or_default()),
-        "domain" => d.domain(
-            dest.get("domain")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        ),
-        "domainSuffix" | "domain_suffix" => d.domain_suffix(
-            dest.get("suffix")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        ),
-        "group" => match group_kind.unwrap_or("public") {
-            "private" => d.group(DestinationGroup::Private),
-            "loopback" => d.group(DestinationGroup::Loopback),
-            "linkLocal" | "link_local" => d.group(DestinationGroup::LinkLocal),
-            "meta" | "metadata" => d.group(DestinationGroup::Metadata),
-            "multicast" => d.group(DestinationGroup::Multicast),
-            "host" => d.group(DestinationGroup::Host),
-            _ => d.group(DestinationGroup::Public),
-        },
-        _ => d.any(),
-    }
-}
-
-#[cfg(feature = "net")]
-fn parse_policy_action(raw: &str) -> MicrosandboxResult<Action> {
-    match raw {
-        "allow" => Ok(Action::Allow),
-        "deny" => Ok(Action::Deny),
-        other => Err(MicrosandboxError::InvalidConfig(format!(
-            "invalid network policy action `{other}`"
-        ))),
-    }
+    Ok(result)
 }
 
 fn parse_rlimit_resource(raw: &str) -> MicrosandboxResult<RlimitResource> {

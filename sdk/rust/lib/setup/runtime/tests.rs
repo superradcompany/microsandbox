@@ -893,7 +893,9 @@ fn install_wasm_archive_validates_entries_swaps_atomically_and_removes() {
 
     // Unexpected files are rejected before mutating MSB_HOME.
     let bad_archive = make_tar_gz(&[("evil.sh", b"#!/bin/sh")]);
-    assert!(install_wasm_archive_bytes(&config, &bad_archive).is_err());
+    assert!(
+        install_wasm_archive_bytes(&config, &bad_archive, WasmInstallMode::NodeBundle).is_err()
+    );
     assert!(!dir.path().join(WASM_SUBDIR).exists());
 
     // Valid lean bundle installs cleanly.
@@ -903,15 +905,23 @@ fn install_wasm_archive_validates_entries_swaps_atomically_and_removes() {
         ("unkernel-m64.wasm", b"wasm64"),
         ("agentd-aarch64", b"elf"),
     ]);
-    let installed = install_wasm_archive_bytes(&config, &bundle).unwrap();
+    let installed =
+        install_wasm_archive_bytes(&config, &bundle, WasmInstallMode::NodeBundle).unwrap();
     assert_eq!(installed, dir.path().join(WASM_SUBDIR));
     assert!(installed.join("runner.mjs").is_file());
     assert!(installed.join("unkernel-m64.wasm").is_file());
 
+    let incomplete = make_tar_gz(&[("runner.mjs", b"partial")]);
+    assert!(install_wasm_archive_bytes(&config, &incomplete, WasmInstallMode::NodeBundle).is_err());
+    assert_eq!(
+        fs::read(installed.join("runner.mjs")).unwrap(),
+        b"// runner"
+    );
+
     // Switching to standalone SEA replaces previous bundle files cleanly (no stale runner.mjs).
-    let sea = make_tar_gz(&[("msb-wasm-worker", b"sea"), ("agentd-aarch64", b"elf2")]);
-    install_wasm_archive_bytes(&config, &sea).unwrap();
-    assert!(installed.join("msb-wasm-worker").is_file());
+    let sea = make_tar_gz(&[(WASM_WORKER_BIN, b"sea"), ("agentd-aarch64", b"elf2")]);
+    install_wasm_archive_bytes(&config, &sea, WasmInstallMode::Standalone).unwrap();
+    assert!(installed.join(WASM_WORKER_BIN).is_file());
     assert!(!installed.join("runner.mjs").exists());
 
     // Removal cleans the directory and reports presence accurately.

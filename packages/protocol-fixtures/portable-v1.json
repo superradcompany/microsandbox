@@ -1,0 +1,39 @@
+{
+  "sandbox": {
+    "name": "portable-demo",
+    "image": "alpine",
+    "cpus": 2,
+    "memoryMib": 256,
+    "volumes": [
+      { "kind": "bind", "host": "/data", "guest": "/input", "readonly": true },
+      { "kind": "named", "name": "cache", "guest": "/cache" },
+      { "kind": "owned", "ownedKind": "disk", "sizeMib": 64, "guest": "/owned" },
+      { "kind": "owned", "ownedKind": "dir", "quotaMib": 16, "guest": "/dir" },
+      { "kind": "disk", "host": "/data.img", "guest": "/disk" },
+      { "kind": "tmpfs", "sizeMib": 16, "guest": "/scratch" }
+    ],
+    "rlimits": [{ "resource": "nofile", "soft": 64, "hard": 128 }]
+  },
+  "policies": [
+    { "input": {}, "defaultIngress": "allow", "defaultEgress": "deny" },
+    { "input": { "defaultIngress": "deny", "defaultEgress": "allow" }, "defaultIngress": "deny", "defaultEgress": "allow" }
+  ],
+  "snapshot": {
+    "group": "portable",
+    "name": "one",
+    "scope": "full",
+    "secret": {
+      "envVar": "API_TOKEN",
+      "placeholder": "placeholder-token",
+      "allowedHosts": ["example.com"],
+      "allowedHostPatterns": [],
+      "allowAnyHost": false,
+      "passthroughHosts": [],
+      "requireTlsIdentity": true,
+      "substitution": { "headers": true, "headerFields": [], "query": false, "body": false }
+    },
+    "webViewSecretValue": ""
+  },
+  "job": { "id": "job-1", "state": "running" },
+  "error": { "code": "INVALID_CONFIG", "message": "invalid configuration: invalid cpus" }
+}

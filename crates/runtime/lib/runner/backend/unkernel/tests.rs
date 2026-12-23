@@ -52,6 +52,45 @@ use crate::vm::{
 };
 
 #[test]
+fn worker_discovery_ignores_ambient_checkout() {
+    const CHILD: &str = "MSB_TEST_WORKER_DISCOVERY";
+    if let Some(mode) = env::var_os(CHILD) {
+        let result = UnkernelBackend::resolve_worker_launcher(None);
+        if mode == "explicit" {
+            let script = UnkernelBackend::resolve_runner_script().unwrap();
+            assert_eq!(
+                script,
+                env::current_dir()
+                    .unwrap()
+                    .join("scripts/smoke/unkernel/runner.mjs")
+            );
+        } else {
+            assert!(result.is_err());
+        }
+        return;
+    }
+
+    let checkout = tempfile::tempdir().unwrap();
+    let runner = checkout.path().join("scripts/smoke/unkernel/runner.mjs");
+    fs::create_dir_all(runner.parent().unwrap()).unwrap();
+    fs::write(&runner, "// fixture").unwrap();
+
+    for mode in ["ambient", "explicit"] {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .arg("worker_discovery_ignores_ambient_checkout")
+            .current_dir(checkout.path())
+            .env_remove(ENV_UNKERNEL_RUNNER)
+            .env_remove(ENV_UNKERNEL_BIN)
+            .env(CHILD, mode);
+        if mode == "explicit" {
+            command.env(ENV_UNKERNEL_RUNNER, "scripts/smoke/unkernel/runner.mjs");
+        }
+        assert!(command.status().unwrap().success());
+    }
+}
+
+#[test]
 fn disk_format_serializes_exact_wire_strings() {
     for (format, expected) in [
         (UnkernelDiskFormat::Raw, "raw"),

@@ -659,6 +659,14 @@ fn owned_directory_and_disk_volumes_capture_in_disk_full_and_branch_checkpoints(
     // Exercise the real freeze/thaw path with an agent that can withhold
     // writeback evidence, as older agents do for 9P.
     let workload = WorkloadControl::new();
+    workload.install_ready(
+        14,
+        GuestReady {
+            p9_resume_version: Some(1),
+            ..Default::default()
+        },
+        false,
+    );
     let guest = Arc::clone(&workload);
     let mut writes = guest.start();
     let expected_tag = owned_dir_id.clone();
@@ -1148,7 +1156,7 @@ fn failed_thaw_preserves_published_checkpoint_and_populates_recovery_error() {
 
     let workload = WorkloadControl::new();
     workload.install_ready(
-        9,
+        14,
         GuestReady {
             applied_security_profile: None,
             restore_tcp_reset_version: None,
@@ -1554,6 +1562,14 @@ fn full_checkpoint_captures_managed_external_disk_and_refuses_unmanaged_or_unava
         .build()
         .unwrap();
     let workload = WorkloadControl::new();
+    workload.install_ready(
+        14,
+        GuestReady {
+            p9_resume_version: Some(1),
+            ..Default::default()
+        },
+        false,
+    );
     let guest = Arc::clone(&workload);
     let mut writes = guest.start();
     let seen_selectors = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));

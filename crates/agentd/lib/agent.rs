@@ -655,7 +655,13 @@ impl<'a> ControlTransport<'a> {
         if !self.backend.preserves_host_shares()
             && let Err(err) = self.host_shares.remount(self.backend)
         {
-            eprintln!("agentd: warning: failed to remount host shares after reconnect: {err}");
+            // The guest may have no stderr during reconnect. Logging must not panic.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "agentd: warning: failed to remount host shares after reconnect: {err}\n"
+                ),
+            );
         }
 
         // Re-establish the dedicated bulk stream alongside control so dual-port transport
@@ -817,7 +823,9 @@ pub async fn run(
             init_observation: boot_console.init_observation,
             restore_tcp_reset_version: crate::network_reset::supported().then_some(1),
             freeze_resources_version: Some(1),
-            p9_resume_version: backend.preserves_host_shares().then_some(1),
+            p9_resume_version: backend
+                .preserves_host_shares()
+                .then_some(microsandbox_protocol::restore_transport::P9_RESUME_VERSION),
             private_exec_defaults: true,
         },
     )
@@ -3202,7 +3210,10 @@ async fn handle_message_with_charge(
                             false
                         };
                         #[cfg(feature = "wasm")]
-                        let active_host_shares = if state.preserves_host_shares {
+                        let active_host_shares = if state.preserves_host_shares
+                            && msg.v
+                                >= microsandbox_protocol::restore_transport::P9_RESUME_GENERATION
+                        {
                             let observed = time::timeout(
                                 P9_REFERENCE_OBSERVATION_TIMEOUT,
                                 spawn_blocking(|| {

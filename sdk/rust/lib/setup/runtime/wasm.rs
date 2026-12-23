@@ -20,15 +20,6 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-const ALLOWED_ENTRIES: &[&str] = &[
-    "runner.mjs",
-    "unkernel.wasm",
-    "unkernel-m64.wasm",
-    "msb-wasm-worker",
-    "msb-wasm-worker.exe",
-    "agentd-aarch64",
-];
-
 const EXECUTABLE_ENTRIES: &[&str] = &["msb-wasm-worker", "msb-wasm-worker.exe", "agentd-aarch64"];
 
 //--------------------------------------------------------------------------------------------------
@@ -98,7 +89,7 @@ pub async fn install_wasm_runtime(
         verify_archive_digest(&archive, expected)?;
     }
 
-    let dir = install_wasm_archive_bytes(config, &archive)?;
+    let dir = install_wasm_archive_bytes(config, &archive, resolved_mode)?;
     Ok(InstalledWasmRuntime {
         dir,
         mode: resolved_mode,
@@ -134,6 +125,7 @@ pub fn resolve_wasm_install_mode(mode: WasmInstallMode) -> WasmInstallMode {
 pub(super) fn install_wasm_archive_bytes(
     config: &GlobalConfig,
     archive: &[u8],
+    mode: WasmInstallMode,
 ) -> MicrosandboxResult<PathBuf> {
     with_install_lock(config, || {
         let home = config.home();
@@ -143,7 +135,23 @@ pub(super) fn install_wasm_archive_bytes(
             .tempdir_in(&home)?;
 
         let mut tar = Archive::new(GzDecoder::new(archive));
-        let mut unpacked_count = 0usize;
+        let required: &[&str] = match mode {
+            WasmInstallMode::NodeBundle => &[
+                "runner.mjs",
+                "unkernel.wasm",
+                "unkernel-m64.wasm",
+                "agentd-aarch64",
+            ],
+            WasmInstallMode::Standalone => &[
+                microsandbox_utils::wasm_assets::WASM_WORKER_BIN,
+                "agentd-aarch64",
+            ],
+            WasmInstallMode::Auto => {
+                return Err(MicrosandboxError::Custom(
+                    "wasm packaging mode must be resolved before extraction".into(),
+                ));
+            }
+        };
         for entry in tar.entries()? {
             let mut entry = entry?;
             let path = entry.path()?;
@@ -171,7 +179,10 @@ pub(super) fn install_wasm_archive_bytes(
                     "wasm runtime archive contains non-UTF-8 entry name".into(),
                 ));
             };
-            if !ALLOWED_ENTRIES.contains(&name_str) {
+            if !required.contains(&name_str)
+                || stage.path().join(name_str).exists()
+                || entry.size() == 0
+            {
                 return Err(MicrosandboxError::Custom(format!(
                     "wasm runtime archive contains unexpected entry {name_str}"
                 )));
@@ -182,13 +193,14 @@ pub(super) fn install_wasm_archive_bytes(
             if is_exec {
                 set_executable(&dest)?;
             }
-            unpacked_count += 1;
         }
 
-        if unpacked_count == 0 {
-            return Err(MicrosandboxError::Custom(
-                "wasm runtime archive was empty".into(),
-            ));
+        for name in required {
+            if !stage.path().join(name).is_file() {
+                return Err(MicrosandboxError::Custom(format!(
+                    "wasm runtime archive missing {name}"
+                )));
+            }
         }
 
         let target_dir = home.join(WASM_SUBDIR);
@@ -204,8 +216,12 @@ pub(super) fn install_wasm_archive_bytes(
         let stage_path = stage.keep();
         if let Err(error) = fs::rename(&stage_path, &target_dir) {
             let _ = fs::remove_dir_all(&stage_path);
-            if had_existing {
-                let _ = fs::rename(&backup_dir, &target_dir);
+            if had_existing && let Err(rollback) = fs::rename(&backup_dir, &target_dir) {
+                let recovery = backup_holder.keep().join(WASM_SUBDIR);
+                return Err(MicrosandboxError::Custom(format!(
+                    "wasm publication failed: {error}; rollback failed: {rollback}; previous installation preserved at {}",
+                    recovery.display()
+                )));
             }
             return Err(error.into());
         }

@@ -1113,3 +1113,12 @@ Group operations and explicit restore `disk_size_mib` require a supporting serve
 `SandboxConfig::active_foreground_command` is an optional, additive field (`#[serde(default, skip_serializing_if = "Option::is_none")]`) written only to a running sandbox's `active_config` via `clone_for_active_persistence()` so `msb status` / `msb ps` displays the one-shot foreground command launched by `msb run`.
 
 `clone_for_persistence()` strips `active_foreground_command`, so durable `config` rows, snapshot saved configs, forks/branches, and default `msb exec` command resolution remain unchanged. Older readers deserialize `SandboxConfig` without `deny_unknown_fields`, so they ignore `active_foreground_command` and fall back to `spec.runtime.cmd` (or omit it if they rewrite `active_config` during a live modify). No SQLite schema migration, wire protocol, or launch contract changes.
+
+## Generation 14 guest 9P observations
+
+A wasm guest advertises private `p9_resume_version = 1` only when its backend
+preserves host shares. It includes `active_host_shares` only on generation 14
+or newer freeze requests. Full wasm capture requires both the advertised
+capability and a successful observation at the freeze boundary. Older guests
+can still freeze for disk-only capture. Public Ready and freeze payloads are
+unchanged, and older hosts can ignore the private readiness extension.

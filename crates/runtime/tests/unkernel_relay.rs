@@ -1051,7 +1051,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
         }
     };
 
-    // --- Phase 1: Boot VM #1, mutate guest RAM, capture checkpoint via worker-control.sock ---
+    // --- Boot VM #1, mutate guest RAM, capture checkpoint via worker-control.sock ---
     let agent_sock_1 = base.join("agent1.sock");
     let control_sock_1 = base.join("control1.sock");
     let worker_ctl_sock_1 = base.join("worker-ctl1.sock");
@@ -1218,7 +1218,7 @@ async fn unkernel_checkpoints_via_worker_ipc_and_restores_through_agent_relay() 
     shared1.close();
     relay1_task.abort();
 
-    // --- Phase 2: Restore VM #2 from snapshot_bin through a brand-new AgentRelay! ---
+    // --- Restore VM #2 from snapshot_bin through a brand-new AgentRelay! ---
     let agent_sock_2 = base.join("agent2.sock");
     let control_sock_2 = base.join("control2.sock");
     let cfg2 = make_config("unkernel-chk-2", 11, agent_sock_2.clone());

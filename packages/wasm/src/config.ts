@@ -3,7 +3,9 @@
 // Applies across `Sandbox`, `Volume`, and `Snapshot`. Any option set directly
 // on a `SandboxBuilder` or method call overrides the global default.
 
-import type { NetworkBuilder } from "./builders.js";
+import type { RegistryRecord } from "./sandbox.js";
+import type { StoredVolume, StoredSnapshot } from "./resources.js";
+import type { NetworkBuilder, SandboxConfig } from "./builders.js";
 import { detectBrowserCapabilities } from "./images.js";
 import type {
   AgentdSource,
@@ -12,6 +14,7 @@ import type {
   RuntimeCapabilities,
   ShareBackend,
   SnapshotStore,
+  SandboxOptions,
 } from "./types.js";
 
 /**
@@ -43,7 +46,22 @@ export interface MicrosandboxConfig {
   onAssetProgress?: (progress: AssetDownloadProgress) => void;
 }
 
-let activeConfig: MicrosandboxConfig = {};
+/** State owned by the default SDK runtime. This module is internal to the package. */
+class RuntimeContext {
+  config: MicrosandboxConfig = {};
+  readonly volumes = new Map<string, StoredVolume>();
+  readonly sandboxes = new Map<string, RegistryRecord>();
+  readonly snapshots = new Map<string, StoredSnapshot>();
+  readonly restoration = new WeakMap<StoredSnapshot["metadata"], { config: SandboxConfig; options?: SandboxOptions }>();
+  readonly creating = new Set<string>();
+  readonly capturing = new Set<string>();
+  volumeSeq = 1;
+  snapshotSeq = 1;
+  sandboxIdSeq = 1;
+  jobIdSeq = 1;
+}
+
+export const runtime = new RuntimeContext();
 
 /**
  * Global SDK configuration and runtime introspection for `@microsandbox/wasm`.
@@ -55,7 +73,7 @@ export const Microsandbox = {
    * built-in default.
    */
   configure(config: MicrosandboxConfig): void {
-    const next: MicrosandboxConfig = { ...activeConfig };
+    const next: MicrosandboxConfig = { ...runtime.config };
     for (const [key, value] of Object.entries(config) as Array<
       [keyof MicrosandboxConfig, MicrosandboxConfig[keyof MicrosandboxConfig]]
     >) {
@@ -65,17 +83,17 @@ export const Microsandbox = {
         (next as Record<string, unknown>)[key] = value;
       }
     }
-    activeConfig = next;
+    runtime.config = next;
   },
 
   /** Return a frozen snapshot of the current global configuration. */
   config(): Readonly<MicrosandboxConfig> {
-    return Object.freeze({ ...activeConfig });
+    return Object.freeze({ ...runtime.config });
   },
 
   /** Clear all global overrides back to built-in defaults. */
   reset(): void {
-    activeConfig = {};
+    runtime.config = {};
   },
 
   /** Inspect current browser / runtime capabilities (COOP/COEP, SharedArrayBuffer, OPFS, JSPI). */

@@ -265,6 +265,18 @@ impl NetworkPolicyBuilder {
         self.with_rule_builder(None, f)
     }
 
+    /// Apply a decoded collection in order, preserving rule validation and ordering.
+    pub fn rules<T>(
+        mut self,
+        rules: impl IntoIterator<Item = T>,
+        configure: impl for<'a> Fn(&'a mut RuleBuilder, &T) -> &'a mut RuleBuilder,
+    ) -> Self {
+        for rule in rules {
+            self = self.rule(|builder| configure(builder, &rule));
+        }
+        self
+    }
+
     /// Sugar for [`Self::rule`] with direction pre-set to `Egress`.
     pub fn egress<F>(self, f: F) -> Self
     where

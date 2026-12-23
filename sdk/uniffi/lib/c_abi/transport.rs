@@ -72,6 +72,7 @@ impl NativeBridgeTransport for CallbackTransport {
             });
         }
 
+        // SAFETY: The callback guarantees a terminated reply until free_reply, after this copy.
         let text = unsafe { CStr::from_ptr(raw) }
             .to_str()
             .map(str::to_owned)
@@ -145,6 +146,7 @@ pub extern "C" fn msb_ffi_ensure_runtime() -> *mut c_char {
 pub unsafe extern "C" fn msb_ffi_client_new_local(
     options_json: *const c_char,
 ) -> *mut MsbFfiClient {
+    // SAFETY: Forward the caller’s valid optional C string and request no output slot.
     unsafe { msb_ffi_client_new_local_with_error(options_json, ptr::null_mut()) }
 }
 
@@ -160,12 +162,15 @@ pub unsafe extern "C" fn msb_ffi_client_new_local_with_error(
     out_error: *mut *mut c_char,
 ) -> *mut MsbFfiClient {
     if !out_error.is_null() {
+        // SAFETY: The checked output slot is writable and receives null or a caller-owned string.
         unsafe { *out_error = ptr::null_mut() };
     }
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let opts = match unsafe { read_optional_c_str(options_json, "options_json") } {
         Ok(opts) => opts,
         Err(msg) => {
             if !out_error.is_null() {
+                // SAFETY: The checked output slot is writable and receives null or a caller-owned string.
                 unsafe { *out_error = err_envelope(CODE_INVALID_CONFIG, &msg) };
             }
             return ptr::null_mut();
@@ -175,6 +180,7 @@ pub unsafe extern "C" fn msb_ffi_client_new_local_with_error(
         Ok(inner) => Box::into_raw(Box::new(MsbFfiClient { inner })),
         Err(err) => {
             if !out_error.is_null() {
+                // SAFETY: The checked output slot is writable and receives null or a caller-owned string.
                 unsafe { *out_error = err_envelope(err.code(), &err.to_string()) };
             }
             ptr::null_mut()
@@ -191,6 +197,7 @@ pub unsafe extern "C" fn msb_ffi_client_new_local_with_error(
 pub unsafe extern "C" fn msb_ffi_client_new_cloud(
     options_json: *const c_char,
 ) -> *mut MsbFfiClient {
+    // SAFETY: Forward the caller’s valid optional C string and request no output slot.
     unsafe { msb_ffi_client_new_cloud_with_error(options_json, ptr::null_mut()) }
 }
 
@@ -206,12 +213,15 @@ pub unsafe extern "C" fn msb_ffi_client_new_cloud_with_error(
     out_error: *mut *mut c_char,
 ) -> *mut MsbFfiClient {
     if !out_error.is_null() {
+        // SAFETY: The checked output slot is writable and receives null or a caller-owned string.
         unsafe { *out_error = ptr::null_mut() };
     }
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let opts = match unsafe { read_optional_c_str(options_json, "options_json") } {
         Ok(opts) => opts,
         Err(msg) => {
             if !out_error.is_null() {
+                // SAFETY: The checked output slot is writable and receives null or a caller-owned string.
                 unsafe { *out_error = err_envelope(CODE_INVALID_CONFIG, &msg) };
             }
             return ptr::null_mut();
@@ -221,6 +231,7 @@ pub unsafe extern "C" fn msb_ffi_client_new_cloud_with_error(
         Ok(inner) => Box::into_raw(Box::new(MsbFfiClient { inner })),
         Err(err) => {
             if !out_error.is_null() {
+                // SAFETY: The checked output slot is writable and receives null or a caller-owned string.
                 unsafe { *out_error = err_envelope(err.code(), &err.to_string()) };
             }
             ptr::null_mut()
@@ -234,6 +245,7 @@ pub unsafe extern "C" fn msb_ffi_client_new_cloud_with_error(
 /// `name` must be a valid NUL-terminated UTF-8 string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_ffi_validate_sandbox_name(name: *const c_char) -> *mut c_char {
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name_str) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -254,6 +266,7 @@ pub unsafe extern "C" fn msb_ffi_validate_sandbox_name(name: *const c_char) -> *
 pub unsafe extern "C" fn msb_ffi_validate_network_policy(
     policy_json: *const c_char,
 ) -> *mut c_char {
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(raw) = (unsafe { read_c_str(policy_json) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -269,6 +282,7 @@ pub unsafe extern "C" fn msb_ffi_validate_network_policy(
 /// `spec_json` must be a valid NUL-terminated UTF-8 string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_ffi_build_sandbox_config(spec_json: *const c_char) -> *mut c_char {
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(raw) = (unsafe { read_c_str(spec_json) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -284,6 +298,7 @@ pub unsafe extern "C" fn msb_ffi_build_sandbox_config(spec_json: *const c_char) 
 /// `spec_json` must be a valid NUL-terminated UTF-8 string pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_ffi_build_volume_config(spec_json: *const c_char) -> *mut c_char {
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(raw) = (unsafe { read_c_str(spec_json) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -329,6 +344,7 @@ pub unsafe extern "C" fn msb_ffi_client_new(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_ffi_client_free(client: *mut MsbFfiClient) {
     if !client.is_null() {
+        // SAFETY: The caller returns unique ownership of a live Box from client_new exactly once.
         let _ = unsafe { Box::from_raw(client) };
     }
 }
@@ -340,6 +356,7 @@ pub unsafe extern "C" fn msb_ffi_client_free(client: *mut MsbFfiClient) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_ffi_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
+        // SAFETY: The caller returns the unmodified CString allocation exactly once.
         let _ = unsafe { CString::from_raw(ptr) };
     }
 }

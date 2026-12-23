@@ -4,33 +4,14 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(crate) use microsandbox_utils::wasm_assets::{
+    ENV_MSB_WASM_BIN, ENV_MSB_WASM_NODE, ENV_MSB_WASM_RUNNER, WASM_RUNNER_SCRIPT, WASM_SUBDIR,
+    WASM_WORKER_BIN,
+};
+
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
-
-/// Environment variable pointing directly at a standalone `msb-wasm-worker` executable.
-pub(crate) const ENV_MSB_WASM_BIN: &str = "MSB_WASM_BIN";
-
-/// Environment variable pointing directly at a `runner.mjs` bundle entry point.
-pub(crate) const ENV_MSB_WASM_RUNNER: &str = "MSB_WASM_RUNNER";
-
-/// Environment variable overriding the `node` executable used for Node-bundle wasm workers.
-pub(crate) const ENV_MSB_WASM_NODE: &str = "MSB_WASM_NODE";
-
-/// Subdirectory under `MSB_HOME` (or beside `msb`) where `wasm` runtime assets live.
-pub(crate) const WASM_SUBDIR: &str = "wasm";
-
-/// Standalone `wasm` worker binary filename for the current target OS.
-#[cfg(windows)]
-pub(crate) const WASM_WORKER_BIN: &str = "msb-wasm-worker.exe";
-#[cfg(not(windows))]
-pub(crate) const WASM_WORKER_BIN: &str = "msb-wasm-worker";
-
-/// Entry-point script filename for the lean Node-bundle `wasm` runtime.
-pub(crate) const WASM_RUNNER_SCRIPT: &str = "runner.mjs";
-
-/// Repository-local runner path probed when dev fallback is enabled.
-const DEV_WASM_RUNNER_SCRIPT: &str = "scripts/smoke/unkernel/runner.mjs";
 
 /// Minimum Node.js major version required by the lean JS+Wasm bundle.
 pub(crate) const MIN_NODE_MAJOR: u32 = 24;
@@ -99,7 +80,15 @@ pub fn probe_wasm_runtime(
     if let Ok(explicit_bin) = env::var(ENV_MSB_WASM_BIN)
         && !explicit_bin.trim().is_empty()
     {
-        let path = PathBuf::from(explicit_bin.trim());
+        let path = match std::path::absolute(explicit_bin.trim()) {
+            Ok(path) => path,
+            Err(error) => {
+                return WasmRuntimeStatus::Unavailable {
+                    path: PathBuf::from(explicit_bin),
+                    message: format!("cannot resolve wasm worker path: {error}"),
+                };
+            }
+        };
         return if path.is_file() {
             WasmRuntimeStatus::Ready {
                 path,
@@ -116,7 +105,15 @@ pub fn probe_wasm_runtime(
     if let Ok(explicit_runner) = env::var(ENV_MSB_WASM_RUNNER)
         && !explicit_runner.trim().is_empty()
     {
-        let path = PathBuf::from(explicit_runner.trim());
+        let path = match std::path::absolute(explicit_runner.trim()) {
+            Ok(path) => path,
+            Err(error) => {
+                return WasmRuntimeStatus::Unavailable {
+                    path: PathBuf::from(explicit_runner),
+                    message: format!("cannot resolve wasm worker path: {error}"),
+                };
+            }
+        };
         return if path.is_file() {
             probe_wasm_script(&path)
         } else {
@@ -167,13 +164,6 @@ pub fn probe_wasm_runtime(
         let home_script = home.join(WASM_SUBDIR).join(WASM_RUNNER_SCRIPT);
         if home_script.is_file() {
             return probe_wasm_script(&home_script);
-        }
-    }
-
-    if include_dev_fallback {
-        let dev_script = PathBuf::from(DEV_WASM_RUNNER_SCRIPT);
-        if dev_script.is_file() {
-            return probe_wasm_script(&dev_script);
         }
     }
 

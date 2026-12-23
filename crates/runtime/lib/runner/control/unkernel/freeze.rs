@@ -298,7 +298,8 @@ impl UnkernelControlHandler {
             let active_host_shares = reply
                 .payload::<FreezeResourceEvidence>()
                 .ok()
-                .and_then(|evidence| evidence.active_host_shares);
+                .and_then(|evidence| evidence.active_host_shares)
+                .filter(|_| workload.supports_p9_resume());
             if frozen.attempt_id != attempt {
                 return Err("guest acknowledged a different freeze attempt".into());
             }

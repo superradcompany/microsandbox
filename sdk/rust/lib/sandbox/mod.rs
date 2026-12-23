@@ -116,11 +116,7 @@ use microsandbox_image::progress_channel;
 use crate::context::local::creation::{CreationStorage, RemovalMode};
 #[cfg(feature = "local")]
 use crate::secret_store::ManagedSecretRefs;
-use crate::{
-    MicrosandboxResult,
-    agent::AgentClient,
-    context::{Context, SandboxInner, SandboxRemoteState, sandbox::SandboxIdentity},
-};
+use crate::{MicrosandboxResult, agent::AgentClient, context::sandbox::SandboxIdentity};
 #[cfg(feature = "local")]
 use crate::{
     context::LocalContext,
@@ -339,7 +335,7 @@ pub struct SandboxPage {
 /// Per the SDK local-cloud parity plan (D6.4) `Sandbox` is a single type
 /// regardless of backend. It holds an [`Arc<dyn Context>`](crate::context::Context)
 /// to route lifecycle ops through, and a backend-private
-/// [`SandboxInner`] enum carrying variant-specific
+/// [`SandboxInner`](crate::context::SandboxInner) enum carrying variant-specific
 /// state. Users reach variant data via [`Sandbox::local_state`] / [`Sandbox::remote_state`].
 #[derive(Clone)]
 #[must_use = "Retain the Sandbox; discarding an owning result may trigger shutdown"]
@@ -649,31 +645,6 @@ impl Sandbox {
             crate::context::SandboxInner::Local(Arc::new(local)),
             config.clone(),
         );
-        Self {
-            backend,
-            identity,
-            binding: Arc::new(state::SandboxBinding::new(Some(Arc::new(session)))),
-            name: config.spec.name.clone(),
-            ephemeral: config.spec.lifecycle.ephemeral,
-        }
-    }
-
-    /// Build an outer `Sandbox` from bridge-backed portable state.
-    pub(crate) fn from_bridge(
-        backend: Arc<dyn Context>,
-        db_id: i32,
-        id: String,
-        config: SandboxConfig,
-        created_at: DateTime<Utc>,
-    ) -> Self {
-        let identity = SandboxIdentity::Local(db_id);
-        let remote = SandboxRemoteState {
-            id,
-            org_id: String::new(),
-            created_at,
-        };
-        let session =
-            state::RuntimeSession::new(SandboxInner::Cloud(Arc::new(remote)), config.clone());
         Self {
             backend,
             identity,

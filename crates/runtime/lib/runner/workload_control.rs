@@ -193,6 +193,15 @@ impl WorkloadControl {
             .and_then(|(_, ready)| ready.init_observation.clone())
     }
 
+    pub(crate) fn supports_p9_resume(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.closed
+            && state
+                .ready
+                .as_ref()
+                .is_some_and(|(version, ready)| ready.supports_p9_resume(*version))
+    }
+
     pub(crate) fn supports_exec_defaults(&self) -> bool {
         let state = self.state.lock().unwrap();
         state.ready.as_ref().is_some_and(|(version, ready)| {
@@ -611,6 +620,27 @@ mod tests {
             false,
         );
         control
+    }
+
+    #[test]
+    fn p9_evidence_requires_generation_and_advertisement() {
+        for (generation, capability, expected) in [
+            (13, Some(1), false),
+            (14, None, false),
+            (14, Some(2), false),
+            (14, Some(1), true),
+        ] {
+            let control = WorkloadControl::new();
+            control.install_ready(
+                generation,
+                GuestReady {
+                    p9_resume_version: capability,
+                    ..Default::default()
+                },
+                false,
+            );
+            assert_eq!(control.supports_p9_resume(), expected);
+        }
     }
 
     #[test]

@@ -81,7 +81,7 @@ pub struct LogEntry {
 }
 
 //--------------------------------------------------------------------------------------------------
-// LogOptions
+// Types
 //--------------------------------------------------------------------------------------------------
 
 /// Filters applied when reading historical log entries.
@@ -100,29 +100,6 @@ pub struct LogOptions {
     /// `Stdout` + `Stderr` + `Output`.
     pub sources: Vec<LogSource>,
 }
-
-impl LogOptions {
-    /// Apply `since`, `until`, and `tail` filters to `entries`
-    /// in place, in that order.
-    pub(crate) fn apply_to(&self, entries: &mut Vec<LogEntry>) {
-        if let Some(s) = self.since {
-            entries.retain(|e| e.timestamp >= s);
-        }
-        if let Some(u) = self.until {
-            entries.retain(|e| e.timestamp < u);
-        }
-        if let Some(n) = self.tail
-            && entries.len() > n
-        {
-            let drop = entries.len() - n;
-            entries.drain(0..drop);
-        }
-    }
-}
-
-//--------------------------------------------------------------------------------------------------
-// LogStreamStart & LogStreamOptions
-//--------------------------------------------------------------------------------------------------
 
 /// Where a log stream starts emitting from.
 #[derive(Debug, Clone, Default)]
@@ -153,6 +130,29 @@ pub struct LogStreamOptions {
 
     /// If `true`, the stream stays open past current EOF and yields new entries.
     pub follow: bool,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl LogOptions {
+    /// Apply `since`, `until`, and `tail` filters to `entries`
+    /// in place, in that order.
+    pub(crate) fn apply_to(&self, entries: &mut Vec<LogEntry>) {
+        if let Some(s) = self.since {
+            entries.retain(|e| e.timestamp >= s);
+        }
+        if let Some(u) = self.until {
+            entries.retain(|e| e.timestamp < u);
+        }
+        if let Some(n) = self.tail
+            && entries.len() > n
+        {
+            let drop = entries.len() - n;
+            entries.drain(0..drop);
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------

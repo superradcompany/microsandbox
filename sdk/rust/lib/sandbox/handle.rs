@@ -7,14 +7,14 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 
 #[cfg(feature = "cloud")]
-use crate::context::{CloudCreateSandboxResponse, SandboxRemoteState};
+use crate::context::CloudCreateSandboxResponse;
 #[cfg(feature = "local")]
 use crate::db::entity::sandbox as sandbox_entity;
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     context::{
-        Context, SandboxRecordCloudState, SandboxRecordInner, SandboxRecordLocalState,
-        sandbox::SandboxIdentity,
+        Context, SandboxInner, SandboxRecordCloudState, SandboxRecordInner,
+        SandboxRecordLocalState, SandboxRemoteState, sandbox::SandboxIdentity,
     },
     error::Operation,
 };
@@ -23,7 +23,7 @@ use crate::{
 use super::ResourceResizeStatus;
 #[cfg(any(feature = "local", feature = "cloud"))]
 use super::SandboxModificationBuilder;
-use super::{Sandbox, SandboxConfig, SandboxId, SandboxStatus, SandboxStopResult};
+use super::{Sandbox, SandboxConfig, SandboxId, SandboxStatus, SandboxStopResult, state};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -95,6 +95,33 @@ pub struct SandboxRecord {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl Sandbox {
+    /// Build an outer `Sandbox` from bridge-backed portable state.
+    pub(crate) fn from_bridge(
+        backend: Arc<dyn Context>,
+        db_id: i32,
+        id: String,
+        config: SandboxConfig,
+        created_at: DateTime<Utc>,
+    ) -> Self {
+        let identity = SandboxIdentity::Local(db_id);
+        let remote = SandboxRemoteState {
+            id,
+            org_id: String::new(),
+            created_at,
+        };
+        let session =
+            state::RuntimeSession::new(SandboxInner::Cloud(Arc::new(remote)), config.clone());
+        Self {
+            backend,
+            identity,
+            binding: Arc::new(state::SandboxBinding::new(Some(Arc::new(session)))),
+            name: config.spec.name.clone(),
+            ephemeral: config.spec.lifecycle.ephemeral,
+        }
+    }
+}
 
 impl SandboxRecord {
     /// Build a handle from a local sandbox DB row + active PID.

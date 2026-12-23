@@ -26,7 +26,7 @@ import {
 import { startKernelMachine, type Vm } from "@superradcompany/wakrun";
 import { isAsyncifyJspiActive } from "./asyncify-jspi.js";
 import { base64ToBytes } from "./base64.js";
-import { Microsandbox, type MicrosandboxConfig } from "./config.js";
+import { Microsandbox, runtime as defaultRuntime, type MicrosandboxConfig } from "./config.js";
 import { SandboxDisplay, type DisplaySize, type DisplayMode, type InputState } from "./display.js";
 import {
   ImageBuilder,
@@ -107,6 +107,7 @@ import {
   type LogStreamOptions,
   type RestoreOverrides,
   type SandboxMetrics,
+  captureSnapshot,
   type SnapshotCaptureOptions,
   type SnapshotCreateResult,
 } from "./resources.js";
@@ -172,7 +173,7 @@ export interface SandboxPage {
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
-interface RegistryRecord {
+export interface RegistryRecord {
   readonly id: string;
   readonly name: string;
   readonly options: SandboxOptions;
@@ -182,9 +183,15 @@ interface RegistryRecord {
   status: SandboxStatus;
 }
 
-const sandboxRegistry = new Map<string, RegistryRecord>();
-let sandboxIdSeq = 1;
-let jobIdSeq = 1;
+async function reserveSandbox(name: string, create: () => Promise<Sandbox>): Promise<Sandbox> {
+  if (defaultRuntime.creating.has(name)) throw new SandboxAlreadyExistsError(name);
+  defaultRuntime.creating.add(name);
+  try {
+    return await create();
+  } finally {
+    defaultRuntime.creating.delete(name);
+  }
+}
 
 function encodeControlFrame(type: string, payload: unknown, id = 0, flags = 0): Uint8Array {
   const body = Uint8Array.from(
@@ -847,7 +854,7 @@ export class SandboxBuilder {
   /** Connect to an existing sandbox with this name, or create it if absent. */
   async connectOrCreate(): Promise<Sandbox> {
     const name = this.opts.name ?? "sandbox";
-    const existing = sandboxRegistry.get(name);
+    const existing = defaultRuntime.sandboxes.get(name);
     if (existing?.sandbox && existing.status === "running") {
       return existing.sandbox;
     }
@@ -871,8 +878,7 @@ export class SandboxBuilder {
     if (isSnapshotStore(storeOrId)) {
       return Sandbox.resume(options, storeOrId, maybeId ?? config.name, config);
     }
-    const store = options.snapshotStore ?? (await Snapshot.defaultStore());
-    return Sandbox.resume(options, store, storeOrId ?? config.name, config);
+    return Sandbox.resume(options, storeOrId ?? config.name, config);
   }
 }
 
@@ -883,7 +889,7 @@ export class SandboxBuilder {
 export class Sandbox implements AsyncDisposable {
   readonly id: string;
   readonly name: string;
-  private readonly _config: SandboxConfig;
+  private _config: SandboxConfig;
   /** Available only for graphical sandboxes. */
   readonly display?: SandboxDisplay;
   private readonly _options: SandboxOptions;
@@ -999,13 +1005,13 @@ export class Sandbox implements AsyncDisposable {
   }
 
   static async get(name: string): Promise<Sandbox> {
-    const rec = sandboxRegistry.get(name);
+    const rec = defaultRuntime.sandboxes.get(name);
     if (!rec || !rec.sandbox) throw new SandboxNotFoundError(name);
     return rec.sandbox;
   }
 
   static async getRunning(name: string): Promise<Sandbox> {
-    const rec = sandboxRegistry.get(name);
+    const rec = defaultRuntime.sandboxes.get(name);
     if (!rec || !rec.sandbox) throw new SandboxNotFoundError(name);
     if (rec.status !== "running") throw new SandboxNotRunningError(name);
     return rec.sandbox;
@@ -1013,7 +1019,7 @@ export class Sandbox implements AsyncDisposable {
 
   static async list(): Promise<SandboxPage> {
     const items: SandboxInfo[] = [];
-    for (const rec of sandboxRegistry.values()) {
+    for (const rec of defaultRuntime.sandboxes.values()) {
       if (rec.sandbox) {
         items.push(await rec.sandbox.info());
       } else {
@@ -1035,7 +1041,7 @@ export class Sandbox implements AsyncDisposable {
   }
 
   static async start(name: string): Promise<Sandbox> {
-    const rec = sandboxRegistry.get(name);
+    const rec = defaultRuntime.sandboxes.get(name);
     if (!rec) throw new SandboxNotFoundError(name);
     if (rec.sandbox && rec.status === "running") return rec.sandbox;
     return Sandbox.createFromOptions(
@@ -1049,12 +1055,12 @@ export class Sandbox implements AsyncDisposable {
   }
 
   static async remove(name: string): Promise<void> {
-    const rec = sandboxRegistry.get(name);
+    const rec = defaultRuntime.sandboxes.get(name);
     if (!rec) throw new SandboxNotFoundError(name);
     if (rec.sandbox && rec.status === "running") {
       await rec.sandbox.stop();
     }
-    sandboxRegistry.delete(name);
+    if (defaultRuntime.sandboxes.get(name) === rec) defaultRuntime.sandboxes.delete(name);
   }
 
   /**
@@ -1062,7 +1068,9 @@ export class Sandbox implements AsyncDisposable {
    */
   static restoreFrom(snapshot: Snapshot): RestoreBuilder<Sandbox> {
     return new RestoreBuilder<Sandbox>(snapshot, async (snap, overrides: RestoreOverrides) => {
-      const baseCfg = snap.metadata.config;
+      const restoration = defaultRuntime.restoration.get(snap.metadata);
+      if (!restoration) throw new SnapshotNotFoundError(snap.id);
+      const { config: baseCfg, options: sourceOptions } = restoration;
       const resolvedOverridePolicy: BuiltNetworkPolicy | undefined = overrides.networkPolicy
         ? "build" in overrides.networkPolicy && typeof overrides.networkPolicy.build === "function"
           ? overrides.networkPolicy.build()
@@ -1094,16 +1102,15 @@ export class Sandbox implements AsyncDisposable {
         idleTimeoutSeconds: overrides.idleTimeoutSeconds ?? baseCfg.idleTimeoutSeconds,
         replace: true,
       };
-      const sourceRec = sandboxRegistry.get(snap.metadata.sourceSandbox);
       const baseOpts: SandboxOptions = {
-        ...(sourceRec?.options ?? {}),
+        ...(sourceOptions ?? {}),
         name: mergedCfg.name,
         hostname: mergedCfg.hostname,
         cpus: mergedCfg.cpus,
         memoryMiB: mergedCfg.memoryMib,
         maxCpus: mergedCfg.maxCpus,
         maxMemoryMiB: mergedCfg.maxMemoryMib,
-        image: sourceRec?.options.image ?? baseCfg.image,
+        image: sourceOptions?.image ?? baseCfg.image,
         config: mergedCfg,
       };
       if (overrides.disableNetwork) {
@@ -1137,35 +1144,19 @@ export class Sandbox implements AsyncDisposable {
     idOrConfig?: string | SandboxConfig,
     maybeConfig?: SandboxConfig,
   ): Promise<Sandbox> {
-    let store: SnapshotStore;
-    let id: string;
-    let explicitConfig: SandboxConfig | undefined;
-
-    if (isSnapshotStore(storeOrId)) {
-      store = storeOrId;
-      explicitConfig = maybeConfig;
-      id =
-        typeof idOrConfig === "string"
-          ? idOrConfig
-          : explicitConfig?.name ?? options.name ?? options.hostname ?? "sandbox";
-    } else {
-      store = options.snapshotStore ?? (await Snapshot.defaultStore());
-      explicitConfig = typeof idOrConfig === "object" ? idOrConfig : maybeConfig;
-      id =
-        typeof storeOrId === "string"
-          ? storeOrId
-          : explicitConfig?.name ?? options.name ?? options.hostname ?? "sandbox";
-    }
-
-    const snapshot = await Sandbox.loadSnapshot(store, id);
-    if (!snapshot) {
-      throw new SnapshotNotFoundError(id);
-    }
-    return Sandbox.createFromOptions(
-      { ...options, snapshotStore: store, restore: snapshot },
-      true,
-      explicitConfig,
-    );
+    const config = typeof idOrConfig === "object" ? idOrConfig : maybeConfig ?? options.config;
+    const name = config?.name ?? options.name ?? options.hostname ?? "sandbox";
+    return reserveSandbox(name, async () => {
+      const store = isSnapshotStore(storeOrId)
+        ? storeOrId
+        : options.snapshotStore ?? (await Snapshot.defaultStore());
+      const id = typeof storeOrId === "string"
+        ? storeOrId
+        : typeof idOrConfig === "string" ? idOrConfig : name;
+      const snapshot = await Sandbox.loadSnapshot(store, id);
+      if (!snapshot) throw new SnapshotNotFoundError(id);
+      return Sandbox.createReserved({ ...options, snapshotStore: store, restore: snapshot }, true, config);
+    });
   }
 
   /** Load a previously suspended snapshot from `store`. */
@@ -1184,6 +1175,15 @@ export class Sandbox implements AsyncDisposable {
 
   /** @internal */
   static async createFromOptions(
+    rawOptions: SandboxOptions,
+    isRestore: boolean,
+    explicitConfig?: SandboxConfig,
+  ): Promise<Sandbox> {
+    const name = explicitConfig?.name ?? rawOptions.config?.name ?? rawOptions.name ?? rawOptions.hostname ?? "sandbox";
+    return reserveSandbox(name, () => Sandbox.createReserved(rawOptions, isRestore, explicitConfig));
+  }
+
+  private static async createReserved(
     rawOptions: SandboxOptions,
     isRestore: boolean,
     explicitConfig?: SandboxConfig,
@@ -1245,8 +1245,8 @@ export class Sandbox implements AsyncDisposable {
         replace: false,
       };
 
-    const existingRec = sandboxRegistry.get(config.name);
-    if (existingRec && existingRec.sandbox && existingRec.status === "running" && !isRestore) {
+    const existingRec = defaultRuntime.sandboxes.get(config.name);
+    if (existingRec && existingRec.sandbox && existingRec.status === "running") {
       if (config.replace) {
         await existingRec.sandbox.stop(config.replaceTimeoutMs);
       } else {
@@ -1352,7 +1352,7 @@ export class Sandbox implements AsyncDisposable {
     // On Node (non-browser), enable direct host TCP/UDP networking by default
     // whenever `config.network.enabled` is true and no explicit network transport was provided.
     const factoryNet =
-      config.network.enabled && options.netFactory ? await options.netFactory() : undefined;
+      config.network.enabled && options.netFactory ? await options.netFactory(config.network) : undefined;
     const networkBootstrap = factoryNet?.networkBootstrap ?? options.networkBootstrap;
 
     if (networkBootstrap) {
@@ -1618,7 +1618,7 @@ export class Sandbox implements AsyncDisposable {
       prefix.set(readyFrameBytes!, prologue.length);
 
       const client = await AgentClient.connectTransport(new PrefixedByteTransport(prefix, transport));
-      const id = `sbx-${sandboxIdSeq++}`;
+      const id = `sbx-${defaultRuntime.sandboxIdSeq++}`;
       const createdAt = new Date();
       const secretEnv = networkBootstrap?.secretEnv ?? wasmNetSession?.guestSecretEnv();
       const sandbox = new Sandbox(
@@ -1647,7 +1647,7 @@ export class Sandbox implements AsyncDisposable {
         await applyGuestPatches(client, sandbox.fs(), config.patches);
       }
 
-      sandboxRegistry.set(config.name, {
+      defaultRuntime.sandboxes.set(config.name, {
         id,
         name: config.name,
         options,
@@ -1754,7 +1754,7 @@ export class Sandbox implements AsyncDisposable {
 
   async execDetached(cmd: string, args: CommandArgs = []): Promise<Job> {
     const handle = await this.execStream(cmd, args);
-    const id = `job-${jobIdSeq++}`;
+    const id = `job-${defaultRuntime.jobIdSeq++}`;
     const job = new Job(id, this._runtimeBootId, [cmd, ...args], false, handle);
     this.jobs.set(id, job);
     return job;
@@ -1767,7 +1767,7 @@ export class Sandbox implements AsyncDisposable {
     const builder = configure(this.applyDefaultRlimits(new ExecOptionsBuilder()));
     const built = builder.build(this.execDefaults());
     const handle = await startExecStream(this.client, cmd, built);
-    const id = `job-${jobIdSeq++}`;
+    const id = `job-${defaultRuntime.jobIdSeq++}`;
     const job = new Job(id, this._runtimeBootId, [cmd, ...built.args], built.tty, handle);
     this.jobs.set(id, job);
     return job;
@@ -1923,23 +1923,16 @@ export class Sandbox implements AsyncDisposable {
     group: string,
     configure: (options: SnapshotCaptureOptions) => SnapshotCaptureOptions,
   ): Promise<SnapshotCreateResult> {
-    const opts = configure({ full: true });
-    const storeKey = `snap-${group}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const snap = await this.machine.controlHandle().snapshot();
-    const encoded = snap.encode();
-    const sizeBytes = encoded.length;
-    const store = await this.resolveSnapshotStore();
-    await store.save(storeKey, encoded);
-    const snapshot = Snapshot.register(
-      group,
-      this.name,
-      sizeBytes,
-      this._config,
-      store,
-      storeKey,
-      opts,
-    );
-    return { group, name: snapshot.name, sizeBytes, snapshot };
+    const opts = { ...configure({ full: true }) };
+    const snapshot = await captureSnapshot(group, opts, async () => {
+      const config = this._config;
+      const storeKey = `snap-${group}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const encoded = (await this.machine.controlHandle().snapshot()).encode();
+      const store = await this.resolveSnapshotStore();
+      const { restore: _restore, config: _initial, ...sourceOptions } = this._options;
+      return { config, sourceOptions, sourceSandbox: this.name, store, storeKey, encoded };
+    });
+    return { group, name: snapshot.name, sizeBytes: snapshot.metadata.sizeBytes, snapshot };
   }
 
   async fork(newName: string): Promise<Sandbox> {
@@ -1973,10 +1966,16 @@ export class Sandbox implements AsyncDisposable {
     this._status = "suspended";
     this.clearTimers();
     this.netCloser?.close?.();
-    const rec = sandboxRegistry.get(this.name);
+    const rec = defaultRuntime.sandboxes.get(this.name);
     if (rec && rec.sandbox === this) rec.status = "suspended";
     await this.client.close().catch(() => {});
     return result;
+  }
+
+  private updateSecrets(secrets: SandboxConfig["network"]["secrets"]): void {
+    this._config = { ...this._config, network: { ...this._config.network, secrets } };
+    const record = defaultRuntime.sandboxes.get(this.name);
+    if (record?.sandbox === this) defaultRuntime.sandboxes.set(this.name, { ...record, config: this._config });
   }
 
   /** Rotate the real value of a configured network secret for future guest connections. */
@@ -1985,6 +1984,7 @@ export class Sandbox implements AsyncDisposable {
       throw new UnsupportedError("sandbox does not have an active network secrets engine");
     }
     await this.secretController.rotateSecret(name, value);
+    this.updateSecrets(this._config.network.secrets.map(s => s.envVar === name ? { ...s, value } : s));
   }
 
   /** Remove a configured network secret so future guest connections stop substituting it. */
@@ -1993,6 +1993,7 @@ export class Sandbox implements AsyncDisposable {
       throw new UnsupportedError("sandbox does not have an active network secrets engine");
     }
     await this.secretController.removeSecret(name);
+    this.updateSecrets(this._config.network.secrets.filter(s => s.envVar !== name));
   }
 
   /** Replace the allowed host patterns for an existing network secret. */
@@ -2001,6 +2002,7 @@ export class Sandbox implements AsyncDisposable {
       throw new UnsupportedError("sandbox does not have an active network secrets engine");
     }
     await this.secretController.setSecretAllowedHosts(name, hosts);
+    this.updateSecrets(this._config.network.secrets.map(s => s.envVar === name ? { ...s, allowedHosts: [...hosts] } : s));
   }
 
   /** Stop and boot a fresh sandbox with the same configuration. */
@@ -2018,7 +2020,7 @@ export class Sandbox implements AsyncDisposable {
     if (this._status !== "running") return;
     this._status = "stopped";
     this.clearTimers();
-    const rec = sandboxRegistry.get(this.name);
+    const rec = defaultRuntime.sandboxes.get(this.name);
     if (rec && rec.sandbox === this) rec.status = "stopped";
     for (const stream of this.logStreams) stream.close();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2042,9 +2044,9 @@ export class Sandbox implements AsyncDisposable {
   /** Stop and remove this sandbox from the registry. */
   async destroy(): Promise<void> {
     await this.stop();
-    const rec = sandboxRegistry.get(this.name);
+    const rec = defaultRuntime.sandboxes.get(this.name);
     if (rec && rec.sandbox === this) {
-      sandboxRegistry.delete(this.name);
+      defaultRuntime.sandboxes.delete(this.name);
     }
   }
 

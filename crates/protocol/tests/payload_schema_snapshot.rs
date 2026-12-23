@@ -28,7 +28,7 @@ use microsandbox_protocol::{
     },
     bulk::BulkOffer,
     control::{CONTROL_PROTOCOL, ControlHello, ControlWelcome},
-    core::{ClockSync, CoreError, CoreErrorKind, Ready},
+    core::{ClockSync, CoreError, CoreErrorKind, Ready, WorkloadFrozen},
     exec::{
         ExecDefaultsUpdateRequest, ExecDefaultsUpdated, ExecExited, ExecFailed, ExecFailureKind,
         ExecLimits, ExecOutputAck, ExecRequest, ExecResize, ExecRlimit, ExecSignal, ExecStarted,
@@ -36,6 +36,7 @@ use microsandbox_protocol::{
     },
     fs::{FsData, FsReadFileRequest, FsResponse, FsResponseData, FsWriteFileRequest},
     message::PROTOCOL_VERSION,
+    restore_transport::{ActiveHostShareRefs, GuestFrozen, GuestReady},
     tcp::{TcpConnect, TcpData, TcpFailed},
     transport::{BulkTransportReady, LocalTransportReady, RelayLeaseReady},
 };
@@ -288,6 +289,14 @@ fn render_payload_shapes() -> String {
             }),
             "GuestBootstrap": entry(&bootstrap),
             "Ready": entry(&ready),
+            "GuestReady": entry(&GuestReady {
+                public:ready.clone(),p9_resume_version:Some(1),..Default::default()
+            }),
+            "GuestFrozen": entry(&GuestFrozen {
+                frozen:WorkloadFrozen{attempt_id:"cut".into(),external_mounts_synced:true,guest_bulk_bytes_target:0,input_credit:Default::default()},
+                frozen_resources:None,
+                active_host_shares:Some(ActiveHostShareRefs{observation_failed:true,runtime_share_referenced:true,active_mount_roots:vec!["data".into()]}),
+            }),
             "TcpConnect": entry(&TcpConnect {
                 host: "127.0.0.1".into(),
                 port: 8080,

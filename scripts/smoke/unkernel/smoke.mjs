@@ -1,4 +1,4 @@
-// End-to-end Phase 1 smoke test:
+// End-to-end smoke test:
 // Boots Microsandbox's unmodified aarch64 `agentd` as PID 1 inside `unkernel`
 // (Linux-on-Wasm) over an Alpine EROFS root + tmpfs overlay, connects the
 // TypeScript `@microsandbox/agent-client` over `AF_VSOCK` (`VsockTransport`),

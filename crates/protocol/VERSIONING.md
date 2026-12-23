@@ -238,3 +238,12 @@ Resource observation admission requires both guest generation 11 and the host-ow
 Full-memory restores preserve the captured guest execution policy and advertise it through the captured `core.ready`. Workload thaw messages do not carry execution settings. Disk-only restores resolve settings at guest startup.
 
 Generation 12 adds `core.fs.read_file` and `core.fs.write_file` with `FLAG_SESSION_START`. Both reply with `core.fs.response` carrying `FsResponseData::Data` or `FsResponseData::TooLarge`, and generation-2 `FsOp` does not change. Guests advertise their 256 KiB byte cap in the optional `Ready.fs_inline_max_bytes` field. Clients send inline operations only when the negotiated generation is at least 12 and `fs_inline_max_bytes` is nonzero. Otherwise clients fall back to handle-based `OpenFile`, `Read` or `Write`, and `CloseHandle`, including when a relay omits the cap or an inline read returns `FsResponseData::TooLarge`. `core.fs.write_file` charges workload bulk credit instead of control credit so queued inline writes cannot block control-lane commands. Oversized inline writes return an error without touching the target file. Full-memory restores keep or omit `fs_inline_max_bytes` from the captured `core.ready`.
+
+## Generation 14 guest 9P observations
+
+A wasm guest advertises private `p9_resume_version = 1` only when its backend
+preserves host shares. It includes `active_host_shares` only on generation 14
+or newer freeze requests. Full wasm capture requires both the advertised
+capability and a successful observation at the freeze boundary. Older guests
+can still freeze for disk-only capture. Public Ready and freeze payloads are
+unchanged, and older hosts can ignore the private readiness extension.

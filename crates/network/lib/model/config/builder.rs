@@ -316,6 +316,18 @@ impl NetworkBuilder {
         self
     }
 
+    /// Add published ports in declaration order.
+    pub fn ports(mut self, ports: impl IntoIterator<Item = PublishedPort>) -> Self {
+        self.config.ports.extend(ports);
+        self
+    }
+
+    /// Add validated secrets in declaration order.
+    pub fn secret_entries(mut self, entries: impl IntoIterator<Item = SecretEntry>) -> Self {
+        self.config.secrets.secrets.extend(entries);
+        self
+    }
+
     /// Set the network policy.
     pub fn policy(mut self, policy: NetworkPolicy) -> Self {
         self.config.policy = policy;
@@ -585,6 +597,9 @@ impl NetworkBuilder {
     /// builder (currently [`DnsBuilder`]). Errors stored on the
     /// network builder itself flow through here too.
     pub fn build(mut self) -> Result<NetworkConfig, BuildError> {
+        if !self.config.secrets.secrets.is_empty() {
+            self.config.tls.enabled = true;
+        }
         if let Some(err) = self.errors.drain(..).next() {
             return Err(err);
         }
@@ -1427,6 +1442,23 @@ mod tests {
             assert!(matches!(error, BuildError::InvalidSecretDeclaration(_)));
             assert!(!error.to_string().contains("redacted"));
         }
+    }
+
+    #[test]
+    fn network_builder_enables_interception_for_secret_entries() {
+        let secret = SecretBuilder::new()
+            .env("TOKEN")
+            .value("private")
+            .allow("example.com")
+            .build()
+            .unwrap();
+        let config = NetworkBuilder::new()
+            .secret_entries([secret])
+            .build()
+            .unwrap();
+
+        assert!(config.tls.enabled);
+        assert!(!NetworkBuilder::new().build().unwrap().tls.enabled);
     }
 
     #[test]

@@ -13,15 +13,16 @@ use microsandbox_network::builder::{
     DnsBuilder, HttpBuilder, NetworkBuilder, NetworkRateLimiterBuilder, RateLimiterBuilder,
     SecretBuilder, TlsBuilder,
 };
-use microsandbox_network::config::NetworkConfig;
+use microsandbox_network::config::{NetworkConfig, PortProtocol, PublishedPort};
 use microsandbox_network::dns::Nameserver;
+use microsandbox_network::secrets::config::SecretEntry;
 use microsandbox_network::{OutboundProxy, OutboundProxyBuilder, OutboundProxyConfig as _};
 use microsandbox_types::{HttpDenyResponseFormat, SecretSource, SecretViolationAction};
 use microsandbox_utils::size::Bytes;
 use serde_json::Value;
 
-use super::spec::parse_portable_network_policy;
-use crate::sandbox::config::ensure_tls_for_secrets;
+use super::policy::parse_portable_network_policy;
+use super::spec::collection;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -138,15 +139,21 @@ pub fn parse_portable_network_config(value: &Value) -> MicrosandboxResult<Networ
         builder = builder.policy(policy);
     }
 
-    if let Some(raw_ports) = obj.get("ports").and_then(Value::as_array) {
-        for raw_port in raw_ports {
-            builder = apply_port(builder, raw_port)?;
-        }
-    }
+    builder = builder.ports(collection(net, "ports", parse_port)?);
 
-    if let Some(raw_dns) = obj.get("dns").filter(|v| v.is_object()) {
-        let dns_val = raw_dns.clone();
-        builder = builder.dns(move |db| apply_dns(db, &dns_val));
+    if let Some(dns) = obj.get("dns").filter(|v| !v.is_null()) {
+        if !dns.is_object() {
+            return Err(MicrosandboxError::InvalidConfig(
+                "dns must be an object".into(),
+            ));
+        }
+        let servers = collection(dns, "nameservers", |value| {
+            value
+                .as_str()
+                .and_then(|s| s.parse::<Nameserver>().ok())
+                .ok_or_else(|| MicrosandboxError::InvalidConfig("invalid DNS nameserver".into()))
+        })?;
+        builder = builder.dns(|db| apply_dns(db, dns, servers));
     }
 
     if let Some(raw_tls) = obj.get("tls").filter(|v| v.is_object()) {
@@ -164,11 +171,7 @@ pub fn parse_portable_network_config(value: &Value) -> MicrosandboxResult<Networ
         builder = builder.secret_violation_action(action);
     }
 
-    if let Some(raw_secrets) = obj.get("secrets").and_then(Value::as_array) {
-        for raw_secret in raw_secrets {
-            builder = apply_secret(builder, raw_secret)?;
-        }
-    }
+    builder = builder.secret_entries(collection(net, "secrets", parse_secret)?);
 
     if let Some(raw_proxy) = obj
         .get("proxy")
@@ -180,10 +183,7 @@ pub fn parse_portable_network_config(value: &Value) -> MicrosandboxResult<Networ
         builder = builder.outbound_proxy(proxy);
     }
 
-    let mut config = builder.build().map_err(MicrosandboxError::from)?;
-    ensure_tls_for_secrets(&mut config);
-
-    Ok(config)
+    builder.build().map_err(MicrosandboxError::from)
 }
 
 /// Parse and validate a portable JSON outbound proxy specification (`httpConnect`,
@@ -259,7 +259,7 @@ pub fn parse_portable_outbound_proxy(raw: &Value) -> MicrosandboxResult<Outbound
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
 
-fn apply_port(builder: NetworkBuilder, item: &Value) -> MicrosandboxResult<NetworkBuilder> {
+fn parse_port(item: &Value) -> MicrosandboxResult<PublishedPort> {
     let host = item
         .get("host")
         .or_else(|| item.get("hostPort"))
@@ -274,11 +274,16 @@ fn apply_port(builder: NetworkBuilder, item: &Value) -> MicrosandboxResult<Netwo
         .and_then(|v| u16::try_from(v).ok())
         .ok_or_else(|| MicrosandboxError::InvalidConfig("invalid guest port".to_owned()))?;
 
-    let is_udp = item
-        .get("protocol")
-        .and_then(Value::as_str)
-        .map(|p| p.eq_ignore_ascii_case("udp"))
-        .unwrap_or(false);
+    let protocol = match item.get("protocol") {
+        None => PortProtocol::Tcp,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("udp") => PortProtocol::Udp,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("tcp") => PortProtocol::Tcp,
+        _ => {
+            return Err(MicrosandboxError::InvalidConfig(
+                "protocol must be tcp or udp".into(),
+            ));
+        }
+    };
 
     let bind = match item
         .get("hostBind")
@@ -291,28 +296,21 @@ fn apply_port(builder: NetworkBuilder, item: &Value) -> MicrosandboxResult<Netwo
         None => None,
     };
 
-    Ok(match (is_udp, bind) {
-        (true, Some(ip)) => builder.port_udp_bind(ip, host, guest),
-        (true, None) => builder.port_udp(host, guest),
-        (false, Some(ip)) => builder.port_bind(ip, host, guest),
-        (false, None) => builder.port(host, guest),
+    Ok(PublishedPort {
+        host_port: host,
+        guest_port: guest,
+        protocol,
+        host_bind: bind.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
     })
 }
 
-fn apply_dns(mut builder: DnsBuilder, dns: &Value) -> DnsBuilder {
+fn apply_dns(mut builder: DnsBuilder, dns: &Value, servers: Vec<Nameserver>) -> DnsBuilder {
     if let Some(rebind) = dns.get("rebindProtection").and_then(Value::as_bool) {
         builder = builder.rebind_protection(rebind);
     }
 
-    if let Some(servers) = dns.get("nameservers").and_then(Value::as_array) {
-        let parsed: Vec<Nameserver> = servers
-            .iter()
-            .filter_map(Value::as_str)
-            .filter_map(|s| s.parse::<Nameserver>().ok())
-            .collect();
-        if !parsed.is_empty() {
-            builder = builder.nameservers(parsed);
-        }
+    if !servers.is_empty() {
+        builder = builder.nameservers(servers);
     }
 
     if let Some(timeout_ms) = dns.get("queryTimeoutMs").and_then(Value::as_u64) {
@@ -409,7 +407,7 @@ fn apply_http(mut builder: HttpBuilder, http: &Value) -> HttpBuilder {
     builder
 }
 
-fn apply_secret(builder: NetworkBuilder, sec: &Value) -> MicrosandboxResult<NetworkBuilder> {
+fn parse_secret(sec: &Value) -> MicrosandboxResult<SecretEntry> {
     let env_var = sec
         .get("envVar")
         .or_else(|| sec.get("env_var"))
@@ -418,7 +416,9 @@ fn apply_secret(builder: NetworkBuilder, sec: &Value) -> MicrosandboxResult<Netw
         .to_owned();
 
     if env_var.is_empty() {
-        return Ok(builder);
+        return Err(MicrosandboxError::InvalidConfig(
+            "secret envVar must be non-empty".into(),
+        ));
     }
 
     let value = sec
@@ -469,43 +469,41 @@ fn apply_secret(builder: NetworkBuilder, sec: &Value) -> MicrosandboxResult<Netw
         .or_else(|| sec.get("require_tls_identity"))
         .and_then(Value::as_bool);
 
-    Ok(builder.secret(move |mut sb: SecretBuilder| {
-        sb = sb.env(env_var).value(value);
+    let mut sb = SecretBuilder::new().env(env_var).value(value);
 
-        if let Some(ph) = placeholder {
-            sb = sb.placeholder(ph);
-        }
+    if let Some(ph) = placeholder {
+        sb = sb.placeholder(ph);
+    }
 
-        for host in hosts {
-            sb = sb.allow(host);
-        }
+    for host in hosts {
+        sb = sb.allow(host);
+    }
 
-        for host in passthrough_hosts {
-            sb = sb.allow_placeholder_for(host);
-        }
+    for host in passthrough_hosts {
+        sb = sb.allow_placeholder_for(host);
+    }
 
-        if let Some(action) = violation_action {
-            sb = sb.violation_action(action);
-        }
+    if let Some(action) = violation_action {
+        sb = sb.violation_action(action);
+    }
 
-        if let Some(enabled) = sub_query {
-            sb = sb.substitute_in_query(enabled);
-        }
+    if let Some(enabled) = sub_query {
+        sb = sb.substitute_in_query(enabled);
+    }
 
-        if let Some(enabled) = sub_body {
-            sb = sb.substitute_in_body(enabled);
-        }
+    if let Some(enabled) = sub_body {
+        sb = sb.substitute_in_body(enabled);
+    }
 
-        if let Some(enabled) = sub_headers {
-            sb = sb.substitute_in_headers(enabled);
-        }
+    if let Some(enabled) = sub_headers {
+        sb = sb.substitute_in_headers(enabled);
+    }
 
-        if let Some(enabled) = require_tls {
-            sb = sb.require_tls_identity(enabled);
-        }
+    if let Some(enabled) = require_tls {
+        sb = sb.require_tls_identity(enabled);
+    }
 
-        sb
-    }))
+    sb.build().map_err(MicrosandboxError::from)
 }
 
 fn apply_rate_limiter(mut rl: NetworkRateLimiterBuilder, raw: &Value) -> NetworkRateLimiterBuilder {

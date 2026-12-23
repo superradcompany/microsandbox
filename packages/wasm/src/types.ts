@@ -144,7 +144,7 @@ export interface SandboxOptions {
   net?: NetDevice | NetBackend | NetSpec;
   networkBootstrap?: NativeNetworkBootstrap;
   /** Optional per-boot network factory (used for native `SmoltcpNetwork` sessions across start/restart). */
-  netFactory?: () => Promise<
+  netFactory?: (network?: SandboxConfig["network"]) => Promise<
     | {
         net: NetDevice | NetBackend | NetSpec;
         networkBootstrap?: NativeNetworkBootstrap;

@@ -65,6 +65,18 @@ class _MockChannel extends WebViewRpcChannel {
 }
 
 void main() {
+  test('portable network policy defaults', () {
+    final file = File('../../packages/protocol-fixtures/portable-v1.json');
+    final fixture = jsonDecode(file.readAsStringSync());
+    final job = JobInfo.fromJson(fixture['job']);
+    expect(job.id, 'job-1');
+    expect(job.state, 'running');
+    final defaults = fixture['policies'][0];
+    final policy = NetworkPolicy.builder().build();
+    expect(policy.defaultIngress, defaults['defaultIngress']);
+    expect(policy.defaultEgress, defaults['defaultEgress']);
+  });
+
   test('SandboxBuilder serializes msb.v1 wire JSON and drives WebViewBridgeEngine', () async {
     final cfg = Sandbox.builder('dart-demo')
         .image('alpine')

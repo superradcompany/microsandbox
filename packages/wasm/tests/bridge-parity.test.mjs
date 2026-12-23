@@ -42,7 +42,7 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
           .symlink("/app/hello.txt", "/app/link.txt"),
       )
       .volume("/data", (m) => m.named("shared-vol").noexec())
-      .volume("/scratch", (m) => m.owned({ kind: "dir", sizeMib: 32 }))
+      .volume("/scratch", (m) => m.owned({ kind: "dir", quotaMib: 32 }))
       .network((n) =>
         n
           .port(8080, 80)

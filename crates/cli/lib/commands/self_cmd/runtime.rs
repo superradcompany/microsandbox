@@ -10,6 +10,7 @@ use microsandbox::config::{
 use microsandbox::setup::{self, WasmInstallMode, WasmRuntimeStatus, WasmWorkerKind};
 use microsandbox_protocol::{AGENT_BACKEND_VM, AGENT_BACKEND_WASM};
 use microsandbox_utils::resolve_home;
+use microsandbox_utils::wasm_assets::{WASM_RUNNER_SCRIPT, WASM_SUBDIR, WASM_WORKER_BIN};
 #[cfg(any(not(windows), test))]
 use microsandbox_utils::{LIB_SUBDIR, libkrunfw_filename};
 use serde::Serialize;
@@ -22,14 +23,6 @@ use crate::ui::{self, OutputFormat};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const ENV_MSB_HOME: &str = "MSB_HOME";
-const WASM_SUBDIR: &str = "wasm";
-const WASM_RUNNER_SCRIPT: &str = "runner.mjs";
-
-#[cfg(windows)]
-const WASM_WORKER_BIN: &str = "msb-wasm-worker.exe";
-#[cfg(not(windows))]
-const WASM_WORKER_BIN: &str = "msb-wasm-worker";
-
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -106,7 +99,7 @@ pub struct RuntimeInstallArgs {
     pub target: RuntimeTarget,
 
     /// Release version to download (defaults to this `msb` binary's version).
-    #[arg(long)]
+    #[arg(short = 'V', long)]
     pub version: Option<String>,
 
     /// For `wasm`: force the standalone SEA worker executable (no Node.js required).
@@ -143,7 +136,7 @@ struct RuntimeRow {
 
 /// Execute a `msb self runtime` subcommand.
 pub async fn run(args: SelfRuntimeArgs) -> anyhow::Result<()> {
-    let config = load_effective_local_config();
+    let config = load_effective_local_config()?;
     let base_dir = config.home();
 
     match args.command {
@@ -154,12 +147,12 @@ pub async fn run(args: SelfRuntimeArgs) -> anyhow::Result<()> {
     }
 }
 
-fn load_effective_local_config() -> GlobalConfig {
-    let mut config = load_persisted_config_or_default().unwrap_or_default();
+fn load_effective_local_config() -> anyhow::Result<GlobalConfig> {
+    let mut config = load_persisted_config_or_default()?;
     if env::var_os(ENV_MSB_HOME).is_some_and(|v| !v.is_empty()) || config.home.is_none() {
         config.home = Some(resolve_home());
     }
-    config
+    Ok(config)
 }
 
 /// Detect the packaging mode of an existing `$MSB_HOME/wasm` install so
@@ -187,9 +180,7 @@ pub fn is_libkrunfw_installed(base_dir: &Path) -> bool {
 }
 
 fn run_list(config: &GlobalConfig, base_dir: &Path, args: RuntimeListArgs) -> anyhow::Result<()> {
-    let default_backend = setup::resolve_sandbox_runtime(None, config)
-        .map(|resolved| resolved.runtime)
-        .unwrap_or(AGENT_BACKEND_VM);
+    let default_backend = setup::resolve_sandbox_runtime(None, config)?.runtime;
 
     let msb_path = setup::resolve_runtime_for_backend(config, Some(AGENT_BACKEND_WASM))
         .ok()
@@ -328,9 +319,7 @@ fn run_default(
             .runtime
             .as_deref()
             .unwrap_or(AGENT_BACKEND_AUTO);
-        let resolved = setup::resolve_sandbox_runtime(None, config)
-            .map(|r| r.runtime)
-            .unwrap_or(AGENT_BACKEND_VM);
+        let resolved = setup::resolve_sandbox_runtime(None, config)?.runtime;
         if configured == resolved {
             println!("{resolved}");
         } else {
@@ -362,12 +351,10 @@ fn run_default(
         }
         RuntimeDefaultChoice::Auto => {
             patch.sandbox_defaults.runtime = None;
-            patch.save()?;
             let mut cleared = config.clone();
             cleared.sandbox_defaults.runtime = None;
-            let resolved = setup::resolve_sandbox_runtime(None, &cleared)
-                .map(|r| r.runtime)
-                .unwrap_or(AGENT_BACKEND_VM);
+            let resolved = setup::resolve_sandbox_runtime(None, &cleared)?.runtime;
+            patch.save()?;
             let detail = format!("auto (currently resolves to {resolved})");
             ui::success("Default runtime", &detail);
         }

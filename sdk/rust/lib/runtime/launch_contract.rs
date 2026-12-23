@@ -1364,6 +1364,8 @@ fn upgrade_required(feature: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use microsandbox_protocol::AGENT_BACKEND_VM;
 
     // Fresh executable scripts can stall in macOS loader startup when many fixtures launch
     // together. Keep these wall-clock-bounded fixtures separate without changing the real
@@ -2189,8 +2191,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn wasm_runtime_requires_an_explicit_runtime_capability() {
-        use microsandbox_protocol::AGENT_BACKEND_VM;
-
         let dir = tempfile::tempdir().unwrap();
         let mut config = SandboxConfig::default();
 

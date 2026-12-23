@@ -554,10 +554,27 @@ try {
         Test-Checksum -BundlePath $wasmBundlePath -ChecksumsPath $checksumsPath
         New-Item -ItemType Directory -Force -Path $wasmStageDir | Out-Null
         Expand-Archive -LiteralPath $wasmBundlePath -DestinationPath $wasmStageDir -Force
-        if (Test-Path -LiteralPath $wasmDir) {
-            Remove-Item -LiteralPath $wasmDir -Recurse -Force
+        $backup = "$wasmStageDir-backup"
+        $hadRuntime = Test-Path -LiteralPath $wasmDir
+        if ($hadRuntime) {
+            [IO.Directory]::Move($wasmDir, $backup)
         }
-        Move-Item -LiteralPath $wasmStageDir -Destination $wasmDir
+        try {
+            [IO.Directory]::Move($wasmStageDir, $wasmDir)
+        } catch {
+            $publishError = $_
+            if ($hadRuntime) {
+                try {
+                    [IO.Directory]::Move($backup, $wasmDir)
+                } catch {
+                    throw "Publication failed ($publishError). Rollback failed ($_). Previous runtime preserved at $backup"
+                }
+            }
+            throw $publishError
+        }
+        if ($hadRuntime) {
+            Remove-Item -LiteralPath $backup -Recurse -Force
+        }
         Write-Success "Installed wasm runtime to $wasmDir"
     }
     Add-UserPath -BinDir $binDir

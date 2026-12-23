@@ -1,5 +1,7 @@
 package dev.microsandbox
 
+import java.io.File
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -10,6 +12,40 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BuildersAndJsonTest {
+    @Test
+    fun portableDefaults() {
+        val fixture = JsonCodec.parseObject(File("../../../packages/protocol-fixtures/portable-v1.json").readText())
+        val defaults = fixture.array("policies")!!.elements.first() as JsonObject
+        val job = JobInfo.fromJson(fixture.obj("job")!!)
+        assertEquals("job-1", job.id)
+        assertEquals(JobState.RUNNING, job.state)
+        val policy = NetworkPolicyBuilder().build()
+        assertEquals(defaults.string("defaultIngress"), policy.defaultIngress.wireValue)
+        assertEquals(defaults.string("defaultEgress"), policy.defaultEgress.wireValue)
+    }
+
+    @Test
+    fun nativeExecutionRejectsUnsupportedOptionsAndStreamControls() = runBlocking {
+        assertFailsWith<UnsupportedOperationMicrosandboxException> { validateStopTimeout(10) }
+        for (options in listOf(
+            BuiltExecOptions(tty = true), BuiltExecOptions(rows = 12), BuiltExecOptions(cols = 90),
+            BuiltExecOptions(rlimits = listOf(ExecRlimit("nofile", 64, 128))),
+        )) {
+            assertFailsWith<UnsupportedOperationMicrosandboxException> { encodeExecOptions(emptyList(), options) }
+        }
+        val stream = bufferedExecStream(ExecOutput(0, byteArrayOf(1), byteArrayOf(2)))
+        assertTrue(stream.channel.receive() is ExecEvent.Stdout)
+        assertTrue(stream.channel.receive() is ExecEvent.Stderr)
+        assertTrue(stream.channel.receive() is ExecEvent.Exited)
+        assertFailsWith<UnsupportedOperationMicrosandboxException> { stream.writeStdin(byteArrayOf(1)) }
+        assertFailsWith<UnsupportedOperationMicrosandboxException> { stream.closeStdin() }
+        assertFailsWith<UnsupportedOperationMicrosandboxException> { stream.resize(24, 80) }
+        assertFailsWith<UnsupportedOperationMicrosandboxException> { stream.signal(2) }
+        assertFailsWith<UnsupportedOperationMicrosandboxException> { stream.kill() }
+        stream.closeLocal()
+    }
+
+
     @Test
     fun sizeHelpersConvertAccurately() {
         assertEquals(Mebibytes(2), 2048.KiB)

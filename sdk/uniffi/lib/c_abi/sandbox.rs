@@ -13,6 +13,12 @@ use super::transport::MsbFfiClient;
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Borrow a live opaque client for the duration of an FFI call.
+unsafe fn borrow_client<'a>(client: *const MsbFfiClient) -> Option<&'a MsbFfiClient> {
+    // SAFETY: The caller guarantees the client remains allocated and shared for 'a.
+    unsafe { client.as_ref() }
+}
+
 /// Build, validate, and create a sandbox through `sdk/rust` `BridgeContext`.
 ///
 /// # Safety
@@ -22,9 +28,11 @@ pub unsafe extern "C" fn msb_ffi_client_create_sandbox(
     client: *const MsbFfiClient,
     spec_json: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(spec) = (unsafe { read_c_str(spec_json) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -43,9 +51,11 @@ pub unsafe extern "C" fn msb_ffi_client_get_sandbox(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -64,9 +74,11 @@ pub unsafe extern "C" fn msb_ffi_client_release_sandbox_handle(
     client: *const MsbFfiClient,
     handle_id: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(handle_id) = (unsafe { read_c_str(handle_id) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -83,7 +95,8 @@ pub unsafe extern "C" fn msb_ffi_client_release_sandbox_handle(
 /// `client` must be a valid non-null pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_ffi_client_list_sandboxes(client: *const MsbFfiClient) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
     result_envelope(client.inner.list_sandboxes())
@@ -98,9 +111,11 @@ pub unsafe extern "C" fn msb_ffi_client_start_sandbox(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -119,9 +134,11 @@ pub unsafe extern "C" fn msb_ffi_client_stop_sandbox(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -140,9 +157,11 @@ pub unsafe extern "C" fn msb_ffi_client_kill_sandbox(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -161,9 +180,11 @@ pub unsafe extern "C" fn msb_ffi_client_remove_sandbox(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -182,9 +203,11 @@ pub unsafe extern "C" fn msb_ffi_client_sandbox_metrics(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -206,9 +229,11 @@ pub unsafe extern "C" fn msb_ffi_client_sandbox_logs(
     tail: i32,
     since_ms: i64,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -229,9 +254,11 @@ pub unsafe extern "C" fn msb_ffi_client_create_volume(
     client: *const MsbFfiClient,
     spec_json: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(spec) = (unsafe { read_c_str(spec_json) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -250,9 +277,11 @@ pub unsafe extern "C" fn msb_ffi_client_get_volume(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -268,7 +297,8 @@ pub unsafe extern "C" fn msb_ffi_client_get_volume(
 /// `client` must be a valid non-null pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_ffi_client_list_volumes(client: *const MsbFfiClient) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
     result_envelope(client.inner.list_volumes())
@@ -283,9 +313,11 @@ pub unsafe extern "C" fn msb_ffi_client_remove_volume(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -304,9 +336,11 @@ pub unsafe extern "C" fn msb_ffi_client_destroy_sandbox(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -327,18 +361,22 @@ pub unsafe extern "C" fn msb_ffi_client_exec_sandbox(
     cmd: *const c_char,
     options_json: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
             "name pointer was null or invalid UTF-8",
         );
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(cmd) = (unsafe { read_c_str(cmd) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "cmd pointer was null or invalid UTF-8");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let opts = match unsafe { read_optional_c_str(options_json, "options_json") } {
         Ok(opts) => opts,
         Err(msg) => return err_envelope(CODE_INVALID_CONFIG, &msg),
@@ -356,15 +394,18 @@ pub unsafe extern "C" fn msb_ffi_client_shell_sandbox(
     name: *const c_char,
     script: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
             "name pointer was null or invalid UTF-8",
         );
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(script) = (unsafe { read_c_str(script) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -384,15 +425,18 @@ pub unsafe extern "C" fn msb_ffi_client_fs_read(
     name: *const c_char,
     path: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
             "name pointer was null or invalid UTF-8",
         );
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(path) = (unsafe { read_c_str(path) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -413,21 +457,25 @@ pub unsafe extern "C" fn msb_ffi_client_fs_write(
     path: *const c_char,
     data_base64: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
             "name pointer was null or invalid UTF-8",
         );
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(path) = (unsafe { read_c_str(path) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
             "path pointer was null or invalid UTF-8",
         );
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(data_b64) = (unsafe { read_c_str(data_base64) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -447,15 +495,18 @@ pub unsafe extern "C" fn msb_ffi_client_fs_list(
     name: *const c_char,
     path: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
             "name pointer was null or invalid UTF-8",
         );
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(path) = (unsafe { read_c_str(path) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -474,9 +525,11 @@ pub unsafe extern "C" fn msb_ffi_client_sandbox_status(
     client: *const MsbFfiClient,
     name: *const c_char,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
@@ -497,15 +550,18 @@ pub unsafe extern "C" fn msb_ffi_client_ssh_exec(
     command: *const c_char,
     inactivity_timeout_secs: i64,
 ) -> *mut c_char {
-    let Some(client) = (unsafe { client.as_ref() }) else {
+    // SAFETY: The caller keeps this nullable client live until the call returns.
+    let Some(client) = (unsafe { borrow_client(client) }) else {
         return err_envelope(CODE_INVALID_CONFIG, "client pointer was null");
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(name) = (unsafe { read_c_str(name) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,
             "name pointer was null or invalid UTF-8",
         );
     };
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     let Some(command) = (unsafe { read_c_str(command) }) else {
         return err_envelope(
             CODE_INVALID_CONFIG,

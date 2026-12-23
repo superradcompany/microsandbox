@@ -1,6 +1,7 @@
 //! Unit tests for host and runtime readiness diagnosis.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::{env, fs};
 
 use microsandbox_utils::copy::FastCopyStrategy;
@@ -212,6 +213,32 @@ fn diagnose_wasm_backend_detects_standalone_and_home_layouts() {
     assert_eq!(check.state, CheckState::Pass);
     assert_eq!(check.label, "wasm runtime");
     assert_eq!(check.value, "ready (standalone)");
+}
+
+#[test]
+fn probe_ignores_working_directory_even_with_development_enabled() {
+    const CHILD: &str = "MSB_TEST_PROBE_CWD";
+    if env::var_os(CHILD).is_some() {
+        assert_eq!(
+            probe_wasm_runtime(None, None, true),
+            WasmRuntimeStatus::NotInstalled
+        );
+        return;
+    }
+
+    let checkout = tempfile::tempdir().unwrap();
+    let runner = checkout.path().join("scripts/smoke/unkernel/runner.mjs");
+    fs::create_dir_all(runner.parent().unwrap()).unwrap();
+    fs::write(runner, "// fixture").unwrap();
+    let status = Command::new(env::current_exe().unwrap())
+        .arg("probe_ignores_working_directory_even_with_development_enabled")
+        .env(CHILD, "1")
+        .env_remove(ENV_MSB_WASM_BIN)
+        .env_remove(ENV_MSB_WASM_RUNNER)
+        .current_dir(checkout.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[test]

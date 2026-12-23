@@ -20,6 +20,15 @@ use std::time::{Duration, Instant};
 
 use microsandbox_utils::private_file;
 
+pub use microsandbox_utils::wasm_assets::{
+    ENV_MSB_WASM_BIN as ENV_UNKERNEL_BIN, ENV_MSB_WASM_NODE as ENV_UNKERNEL_NODE,
+    ENV_MSB_WASM_RUNNER as ENV_UNKERNEL_RUNNER,
+};
+use microsandbox_utils::{
+    BASE_DIR_NAME,
+    wasm_assets::{WASM_AGENTD, WASM_RUNNER_SCRIPT, WASM_SUBDIR, WASM_WORKER_BIN},
+};
+
 use super::spec::UnkernelLaunchSpec;
 use crate::{RuntimeError, RuntimeResult};
 
@@ -33,17 +42,11 @@ const WORKER_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum stdout bytes accepted from `msb-wasm-worker --capabilities`.
 const WORKER_CAPABILITY_PROBE_MAX_BYTES: u64 = 16 * 1024;
 
-/// Environment override pointing to a standalone bundled wasm worker executable
-/// (for example a Node SEA or Bun single-file executable requiring no external Node).
-pub const ENV_UNKERNEL_BIN: &str = "MSB_WASM_BIN";
+const ENV_HOME: &str = "HOME";
+const ENV_USER_PROFILE: &str = "USERPROFILE";
+const ENV_MSB_HOME: &str = "MSB_HOME";
 
-/// Environment override pointing to the wasm Node runner script (`runner.mjs`).
-pub const ENV_UNKERNEL_RUNNER: &str = "MSB_WASM_RUNNER";
-
-/// Environment override selecting the Node.js executable (>= 24) for the wasm worker.
-pub const ENV_UNKERNEL_NODE: &str = "MSB_WASM_NODE";
-
-/// Environment override pointing to a static `aarch64-unknown-linux-musl` `agentd` binary.
+/// Explicit guest executable override.
 pub const ENV_UNKERNEL_AGENTD: &str = "MSB_AGENTD_BIN";
 
 /// ELF `e_machine` constant for AArch64 (`EM_AARCH64`).
@@ -58,7 +61,7 @@ const ELF_MACHINE_AARCH64: u16 = 183;
 /// Gives operators full control over execution: a standalone bundled executable
 /// (`MSB_WASM_BIN` or adjacent `msb-wasm-worker`) with zero Node dependency,
 /// or a Node.js (>= 24) script (`MSB_WASM_RUNNER`, bundled `wasm/runner.mjs`,
-/// or the repo development runner).
+/// or an explicitly configured development runner).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnkernelWorkerLauncher {
     /// Standalone executable invoked directly as `<bin> <spec_path>`.
@@ -125,7 +128,7 @@ impl UnkernelWorkerLauncher {
             .run_capabilities_probe(timeout)
             .map_err(|reason| incompatible(&reason))?;
         let capabilities: serde_json::Value = serde_json::from_slice(&stdout)
-            .map_err(|_| incompatible("invalid --capabilities response"))?;
+            .map_err(|_| incompatible("invalid worker capability response"))?;
         for (name, needed) in required {
             if needed && capabilities.get(name).and_then(serde_json::Value::as_bool) != Some(true) {
                 return Err(incompatible(&format!("missing {name}")));
@@ -272,7 +275,6 @@ impl fmt::Display for UnkernelWorkerLauncher {
 /// 2. `MSB_WASM_RUNNER` (explicit Node.js `runner.mjs` script)
 /// 3. Bundled alongside the current `msb` executable (`msb-wasm-worker` or `wasm/runner.mjs`)
 /// 4. Installed under `msb_home` (`wasm/msb-wasm-worker` or `wasm/runner.mjs`)
-/// 5. Repo development fallback (`scripts/smoke/unkernel/runner.mjs`)
 pub(crate) fn resolve_worker_launcher(
     msb_home: Option<&Path>,
 ) -> RuntimeResult<UnkernelWorkerLauncher> {
@@ -281,7 +283,7 @@ pub(crate) fn resolve_worker_launcher(
     if let Ok(explicit_bin) = env::var(ENV_UNKERNEL_BIN)
         && !explicit_bin.trim().is_empty()
     {
-        let path = PathBuf::from(explicit_bin);
+        let path = std::path::absolute(explicit_bin.trim())?;
         if path.is_file() {
             return Ok(UnkernelWorkerLauncher::StandaloneBinary(path));
         }
@@ -294,7 +296,7 @@ pub(crate) fn resolve_worker_launcher(
     if let Ok(explicit_runner) = env::var(ENV_UNKERNEL_RUNNER)
         && !explicit_runner.trim().is_empty()
     {
-        let path = PathBuf::from(explicit_runner);
+        let path = std::path::absolute(explicit_runner.trim())?;
         if path.is_file() {
             return Ok(UnkernelWorkerLauncher::NodeScript { node, script: path });
         }
@@ -304,20 +306,14 @@ pub(crate) fn resolve_worker_launcher(
         )));
     }
 
-    let worker_bin_name = if cfg!(windows) {
-        "msb-wasm-worker.exe"
-    } else {
-        "msb-wasm-worker"
-    };
-
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        let adjacent_bin = exe_dir.join(worker_bin_name);
+        let adjacent_bin = exe_dir.join(WASM_WORKER_BIN);
         if adjacent_bin.is_file() {
             return Ok(UnkernelWorkerLauncher::StandaloneBinary(adjacent_bin));
         }
-        let adjacent_script = exe_dir.join("wasm").join("runner.mjs");
+        let adjacent_script = exe_dir.join(WASM_SUBDIR).join(WASM_RUNNER_SCRIPT);
         if adjacent_script.is_file() {
             return Ok(UnkernelWorkerLauncher::NodeScript {
                 node,
@@ -327,25 +323,17 @@ pub(crate) fn resolve_worker_launcher(
     }
 
     if let Some(home) = msb_home {
-        let home_bin = home.join("wasm").join(worker_bin_name);
+        let home_bin = home.join(WASM_SUBDIR).join(WASM_WORKER_BIN);
         if home_bin.is_file() {
             return Ok(UnkernelWorkerLauncher::StandaloneBinary(home_bin));
         }
-        let home_script = home.join("wasm").join("runner.mjs");
+        let home_script = home.join(WASM_SUBDIR).join(WASM_RUNNER_SCRIPT);
         if home_script.is_file() {
             return Ok(UnkernelWorkerLauncher::NodeScript {
                 node,
                 script: home_script,
             });
         }
-    }
-
-    let dev_fallback = PathBuf::from("scripts/smoke/unkernel/runner.mjs");
-    if dev_fallback.is_file() {
-        return Ok(UnkernelWorkerLauncher::NodeScript {
-            node,
-            script: dev_fallback,
-        });
     }
 
     Err(RuntimeError::Custom(format!(
@@ -388,12 +376,11 @@ pub(crate) fn run_worker(runner_script: &Path, spec_path: &Path) -> RuntimeResul
 /// 2. Embedded `agentd` when compiled for an `aarch64` host
 /// 3. `agentd-aarch64` sibling next to the resolved worker (`MSB_WASM_BIN` / `MSB_WASM_RUNNER`)
 /// 4. `<msb-exe-dir>/wasm/agentd-aarch64` and `$MSB_HOME/wasm/agentd-aarch64`
-/// 5. Repo development fallback (`build/agentd` if `aarch64`)
 pub(crate) fn resolve_agentd_bin(staging_dir: &Path) -> RuntimeResult<PathBuf> {
     if let Ok(explicit) = env::var(ENV_UNKERNEL_AGENTD)
         && !explicit.trim().is_empty()
     {
-        let path = PathBuf::from(explicit);
+        let path = std::path::absolute(explicit.trim())?;
         verify_aarch64_elf(&path)?;
         return Ok(path);
     }
@@ -401,7 +388,7 @@ pub(crate) fn resolve_agentd_bin(staging_dir: &Path) -> RuntimeResult<PathBuf> {
     if let Some(payload) = microsandbox_filesystem::agentd::embedded_agentd_payload() {
         let embedded = payload.as_bytes();
         if !embedded.is_empty() && is_aarch64_elf(embedded) {
-            let path = staging_dir.join("agentd-aarch64");
+            let path = staging_dir.join(WASM_AGENTD);
             stage_private_executable(&path, embedded).map_err(|err| {
                 RuntimeError::Custom(format!(
                     "failed to stage embedded aarch64 agentd at {}: {err}",
@@ -416,30 +403,32 @@ pub(crate) fn resolve_agentd_bin(staging_dir: &Path) -> RuntimeResult<PathBuf> {
     for env_key in [ENV_UNKERNEL_BIN, ENV_UNKERNEL_RUNNER] {
         if let Ok(val) = env::var(env_key)
             && !val.trim().is_empty()
-            && let Some(parent) = PathBuf::from(val).parent()
+            && let Some(parent) = std::path::absolute(val.trim())?.parent()
         {
-            candidates.push(parent.join("agentd-aarch64"));
+            candidates.push(parent.join(WASM_AGENTD));
         }
     }
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        candidates.push(exe_dir.join("wasm").join("agentd-aarch64"));
+        candidates.push(exe_dir.join(WASM_SUBDIR).join(WASM_AGENTD));
     }
-    if let Ok(home) = env::var("MSB_HOME")
+    if let Ok(home) = env::var(ENV_MSB_HOME)
         && !home.trim().is_empty()
     {
-        candidates.push(PathBuf::from(home).join("wasm").join("agentd-aarch64"));
+        candidates.push(PathBuf::from(home).join(WASM_SUBDIR).join(WASM_AGENTD));
     }
-    if let Some(user_home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+    if let Some(user_home) = env::var_os(ENV_HOME)
+        .or_else(|| env::var_os(ENV_USER_PROFILE))
+        .filter(|home| !home.is_empty())
+    {
         candidates.push(
             PathBuf::from(user_home)
-                .join(".microsandbox")
-                .join("wasm")
-                .join("agentd-aarch64"),
+                .join(BASE_DIR_NAME)
+                .join(WASM_SUBDIR)
+                .join(WASM_AGENTD),
         );
     }
-    candidates.push(PathBuf::from("build/agentd"));
 
     for candidate in candidates {
         if candidate.is_file() && verify_aarch64_elf(&candidate).is_ok() {

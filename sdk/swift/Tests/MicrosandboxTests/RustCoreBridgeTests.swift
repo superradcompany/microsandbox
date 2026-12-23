@@ -4,6 +4,35 @@ import Testing
 
 @Suite("RustCore UniFFI Bridge")
 struct RustCoreBridgeTests {
+    private func portableFixture() throws -> [String: Any] {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let data = try Data(contentsOf: root.appendingPathComponent("packages/protocol-fixtures/portable-v1.json"))
+        return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    @Test("WebView snapshot secrets decode with a redacted value")
+    func portableSnapshotSecret() throws {
+        let fixture = try portableFixture()
+        let snapshot = try #require(fixture["snapshot"] as? [String: Any])
+        var secret = try #require(snapshot["secret"] as? [String: Any])
+        #expect(secret["value"] == nil)
+        secret["value"] = snapshot["webViewSecretValue"]
+        let data = try JSONSerialization.data(withJSONObject: secret)
+        let entry = try JSONDecoder().decode(SecretEntry.self, from: data)
+        #expect(entry.value.isEmpty)
+        #expect(entry.placeholder == "placeholder-token")
+    }
+
+    @Test("Network policy matches portable defaults")
+    func portableDefaults() throws {
+        let fixture = try portableFixture()
+        let cases = try #require(fixture["policies"] as? [[String: Any]])
+        let policy = NetworkPolicy.builder().build()
+        #expect(policy.defaultIngress.rawValue == cases[0]["defaultIngress"] as? String)
+        #expect(policy.defaultEgress.rawValue == cases[0]["defaultEgress"] as? String)
+    }
+
     @Test("Links sdk/uniffi and validates sandbox names, RFC 2181 network policies, and full SandboxConfig")
     func validatesNamesPoliciesAndConfigViaRust() throws {
         #expect(!RustCore.sdkVersion.isEmpty)

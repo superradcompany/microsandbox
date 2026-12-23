@@ -760,7 +760,7 @@ data class BuiltNetworkPolicy(
             }
             return BuiltNetworkPolicy(
                 defaultEgress = PolicyAction.fromWire(obj.string("defaultEgress") ?: "deny"),
-                defaultIngress = PolicyAction.fromWire(obj.string("defaultIngress") ?: "deny"),
+                defaultIngress = PolicyAction.fromWire(obj.string("defaultIngress") ?: "allow"),
                 rules = rules,
             )
         }
@@ -889,7 +889,7 @@ class RuleBuilder(initialDirection: RuleDirection = RuleDirection.EGRESS) {
 
 class NetworkPolicyBuilder {
     private var _defaultEgress: PolicyAction = PolicyAction.DENY
-    private var _defaultIngress: PolicyAction = PolicyAction.DENY
+    private var _defaultIngress: PolicyAction = PolicyAction.ALLOW
     private val _rules = mutableListOf<BuiltNetworkPolicyRule>()
 
     fun defaultAllow(): NetworkPolicyBuilder = apply {

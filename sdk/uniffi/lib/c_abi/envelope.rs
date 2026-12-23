@@ -13,13 +13,8 @@ use crate::error::NativeBridgeError;
 
 /// Read a required NUL-terminated UTF-8 C string, returning `None` for null or invalid UTF-8.
 pub(super) unsafe fn read_c_str(ptr: *const c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .ok()
-        .map(str::to_owned)
+    // SAFETY: The caller supplies a null pointer or a C string valid through this copy.
+    unsafe { read_optional_c_str(ptr, "input") }.ok().flatten()
 }
 
 /// Read an optional NUL-terminated UTF-8 C string, returning `Err` only for non-null invalid UTF-8.
@@ -30,6 +25,7 @@ pub(super) unsafe fn read_optional_c_str(
     if ptr.is_null() {
         return Ok(None);
     }
+    // SAFETY: The caller keeps non-null input NUL-terminated and readable until copied.
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
         .map(|s| Some(s.to_owned()))

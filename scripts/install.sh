@@ -749,12 +749,19 @@ main() {
         info "Verifying wasm runtime checksum..."
         verify_checksum "$_wasm_bundle" "$_checksums"
         _wasm_dir="$INSTALL_DIR/wasm"
-        _wasm_stage="$INSTALL_DIR/.wasm-stage-$$"
-        rm -rf "$_wasm_stage"
-        (umask 022; mkdir -p -m 755 "$_wasm_stage")
+        _wasm_stage=$(mktemp -d "$INSTALL_DIR/.wasm-stage-XXXXXXXX")
         tar -xzf "$_wasm_bundle" -C "$_wasm_stage"
-        rm -rf "$_wasm_dir"
-        mv "$_wasm_stage" "$_wasm_dir"
+        _wasm_backup=$(mktemp -d "$INSTALL_DIR/.wasm-backup-XXXXXXXX")
+        if [ -e "$_wasm_dir" ]; then
+            mv "$_wasm_dir" "$_wasm_backup/wasm"
+        fi
+        if ! mv "$_wasm_stage" "$_wasm_dir"; then
+            if [ -e "$_wasm_backup/wasm" ] && ! mv "$_wasm_backup/wasm" "$_wasm_dir"; then
+                printf 'Rollback failed. Previous runtime preserved at %s/wasm\n' "$_wasm_backup" >&2
+            fi
+            return 1
+        fi
+        rm -rf "$_wasm_backup"
         success "Installed wasm runtime to $_wasm_dir/"
     fi
 

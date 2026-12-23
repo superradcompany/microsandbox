@@ -141,6 +141,15 @@ function extractImageRef(raw: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+// Swift decodes the wire config as SandboxConfig and requires a string for every secret.
+// Only use the public metadata here so serialization cannot reach restoration credentials.
+function snapshotWireMetadata({ metadata }: Snapshot) {
+  const { config } = metadata;
+  const { network } = config;
+  const secrets = network.secrets.map(entry => ({ ...entry, value: "" }));
+  return { ...metadata, config: { ...config, network: { ...network, secrets } } };
+}
+
 function normalizeConfig(rawInput: Record<string, unknown>): SandboxConfig {
   // Accept both mobile camelCase SandboxConfig and canonical sdk/rust SandboxConfig (`{ spec: { ... } }`).
   const spec =
@@ -393,8 +402,8 @@ export class WebViewRuntimeHost {
           : "range",
       worker: typeof params.worker === "boolean" ? params.worker : false,
       netFactory: useNativeNet
-        ? async () => {
-            const session = await openNativeNetworkSession(this.nativeBridge, config.network);
+        ? async (network = config.network) => {
+            const session = await openNativeNetworkSession(this.nativeBridge, network);
             if (session) {
               return {
                 net: session.device,
@@ -521,7 +530,7 @@ export class WebViewRuntimeHost {
           group: created.group,
           name: created.name,
           sizeBytes: created.sizeBytes,
-          metadata: created.snapshot.metadata,
+          metadata: snapshotWireMetadata(created.snapshot),
         };
       }
 
@@ -875,12 +884,12 @@ export class WebViewRuntimeHost {
       // -- Snapshots -------------------------------------------------------
       case "msb.snapshot.list": {
         const snaps = await Snapshot.list();
-        return { items: snaps.map((s) => s.metadata) };
+        return { items: snaps.map(snapshotWireMetadata) };
       }
 
       case "msb.snapshot.get": {
         const snap = await Snapshot.get(String(params.name));
-        return snap.metadata;
+        return snapshotWireMetadata(snap);
       }
 
       case "msb.snapshot.remove":

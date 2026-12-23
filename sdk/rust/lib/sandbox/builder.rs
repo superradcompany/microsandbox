@@ -1675,6 +1675,14 @@ impl SandboxBuilder {
         self
     }
 
+    /// Append validated mounts in declaration order.
+    pub(crate) fn add_volume_mounts(mut self, mounts: Vec<VolumeMount>) -> Self {
+        for mount in mounts {
+            self = self.add_volume_mount(mount);
+        }
+        self
+    }
+
     /// Add one already-materialized volume mount.
     #[doc(hidden)]
     pub fn add_volume_mount(mut self, mount: VolumeMount) -> Self {

@@ -1,5 +1,7 @@
 //! Unit tests for [`BridgeContext`] and portable spec translation.
 
+#[cfg(feature = "net")]
+use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -182,4 +184,93 @@ async fn bridge_context_rejects_malformed_host_replies() {
             .is_err()
     );
     assert!(ctx.sandboxes().get("bad").await.is_err());
+}
+
+#[tokio::test]
+async fn portable_spec_rejects_invalid_supplied_values_before_creation() {
+    let transport = RecordingBridge::new();
+    let ctx = BridgeContext::new(transport.clone());
+
+    for (field, invalid) in [
+        ("volumes", json!([{"kind":"bind","guest":"/data"}])),
+        (
+            "volumes",
+            json!([{"kind":"bind","host":" ","guest":"/data"}]),
+        ),
+        ("volumes", json!([{"kind":"named","guest":"/data"}])),
+        (
+            "volumes",
+            json!([{"kind":"named","name":"","guest":"/data"}]),
+        ),
+        ("volumes", json!([{"kind":"other","guest":"/data"}])),
+        (
+            "volumes",
+            json!([{"kind":"tmpfs","guest":"/data","readonly":"false"}]),
+        ),
+        (
+            "volumes",
+            json!([{"kind":"tmpfs","guest":"/data","sizeMib":-1}]),
+        ),
+        ("rlimits", json!([{"resource":"nofile","soft":1}])),
+        ("rlimits", json!([{"resource":"nofile","soft":2,"hard":1}])),
+        ("cpus", json!(-1)),
+        ("cpus", json!(256)),
+        ("maxCpus", json!(0)),
+        ("memoryMib", json!(1.2)),
+        ("maxMemoryMib", json!(4294967296_u64)),
+    ] {
+        let input = json!({"name":"demo","image":"alpine", (field):invalid});
+        let err = super::build_portable_sandbox_config(ctx.clone(), &input)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(super::bridge_error_code(&err), "INVALID_CONFIG");
+        assert!(err.to_string().contains(field), "{err}");
+    }
+    assert!(transport.calls.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "net")]
+#[tokio::test]
+async fn portable_fixture_matches_builders_and_indexed_errors() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../packages/protocol-fixtures/portable-v1.json"
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("data.img");
+    File::create(&disk).unwrap().set_len(1024 * 1024).unwrap();
+    let mut spec = fixture["sandbox"].clone();
+    for mount in spec["volumes"].as_array_mut().unwrap() {
+        match mount["kind"].as_str() {
+            Some("disk") => mount["host"] = json!(disk),
+            Some("bind") => mount["host"] = json!(dir.path()),
+            _ => {}
+        }
+    }
+
+    let config =
+        super::build_portable_sandbox_config(BridgeContext::new(RecordingBridge::new()), &spec)
+            .await
+            .unwrap();
+    assert_eq!(config.spec.mounts.len(), 6);
+    for case in fixture["policies"].as_array().unwrap() {
+        let policy = super::parse_portable_network_policy(&case["input"]).unwrap();
+        assert_eq!(json!(policy.default_ingress), case["defaultIngress"]);
+        assert_eq!(json!(policy.default_egress), case["defaultEgress"]);
+    }
+    for (field, input) in [
+        (
+            "nameservers[1]",
+            json!({"dns":{"nameservers":["1.1.1.1","invalid address"]}}),
+        ),
+        (
+            "ports[0]",
+            json!({"ports":[{"host":80,"guest":8080,"protocol":"sctp"}]}),
+        ),
+    ] {
+        let err = super::parse_portable_network_config(&input).unwrap_err();
+        assert_eq!(super::bridge_error_code(&err), fixture["error"]["code"]);
+        assert!(err.to_string().contains(field), "{err}");
+    }
 }

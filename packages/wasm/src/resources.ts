@@ -25,8 +25,8 @@ import {
   type Socks4ProxyBuilder,
   type Socks5ProxyBuilder,
 } from "./builders.js";
-import type { ShareBackend, SnapshotStore } from "./types.js";
-import { Microsandbox } from "./config.js";
+import type { SandboxOptions, ShareBackend, SnapshotStore } from "./types.js";
+import { Microsandbox, runtime } from "./config.js";
 import { getDefaultSnapshotStore } from "./snapshot.js";
 
 // ---------------------------------------------------------------------------
@@ -49,7 +49,7 @@ export interface VolumeInfo {
   readonly createdAt: Date | null;
 }
 
-interface StoredVolume {
+export interface StoredVolume {
   readonly id: string;
   readonly name: string;
   readonly kind: VolumeKind;
@@ -61,9 +61,6 @@ interface StoredVolume {
   readonly createdAt: Date;
   readonly share: ShareBackend;
 }
-
-const volumeRegistry = new Map<string, StoredVolume>();
-let volumeSeq = 1;
 
 export class VolumeFs {
   constructor(private readonly share: ShareBackend) {}
@@ -167,11 +164,11 @@ export class VolumeBuilder {
   shareBackend(share: ShareBackend): this { this._share = share; return this; }
 
   async create(): Promise<Volume> {
-    if (volumeRegistry.has(this.name)) {
+    if (runtime.volumes.has(this.name)) {
       throw new VolumeAlreadyExistsError(this.name);
     }
     const stored: StoredVolume = {
-      id: `vol-${volumeSeq++}`,
+      id: `vol-${runtime.volumeSeq++}`,
       name: this.name,
       kind: this._kind,
       quotaMib: this._quotaMib,
@@ -182,45 +179,50 @@ export class VolumeBuilder {
       createdAt: new Date(),
       share: this._share ?? new MemoryShare(),
     };
-    volumeRegistry.set(this.name, stored);
+    runtime.volumes.set(this.name, stored);
     return new Volume(stored);
   }
 }
 
+/** A handle to one registered volume instance. */
 export class Volume {
   constructor(private readonly stored: StoredVolume) {}
 
+  /** Configure a volume with the given name. */
   static builder(name: string): VolumeBuilder {
     return new VolumeBuilder(name);
   }
 
+  /** Look up a volume by name. */
   static async get(name: string): Promise<Volume> {
-    const found = volumeRegistry.get(name);
+    const found = runtime.volumes.get(name);
     if (!found) throw new VolumeNotFoundError(name);
     return new Volume(found);
   }
 
+  /** List the volumes registered in this runtime. */
   static async list(): Promise<Volume[]> {
-    return Array.from(volumeRegistry.values(), (s) => new Volume(s));
+    return Array.from(runtime.volumes.values(), (s) => new Volume(s));
   }
 
+  /** Remove the current volume with this name. */
   static async remove(name: string): Promise<void> {
-    if (!volumeRegistry.delete(name)) {
+    if (!runtime.volumes.delete(name)) {
       throw new VolumeNotFoundError(name);
     }
   }
 
   /** @internal */
   static ensureShare(name: string, mode: "existing" | "create" | "ensure-exists" = "ensure-exists"): ShareBackend {
-    const existing = volumeRegistry.get(name);
+    const existing = runtime.volumes.get(name);
     if (existing) {
       if (mode === "create") throw new VolumeAlreadyExistsError(name);
       return existing.share;
     }
     if (mode === "existing") throw new VolumeNotFoundError(name);
     const share = new MemoryShare();
-    volumeRegistry.set(name, {
-      id: `vol-${volumeSeq++}`,
+    runtime.volumes.set(name, {
+      id: `vol-${runtime.volumeSeq++}`,
       name,
       kind: "dir",
       quotaMib: null,
@@ -264,7 +266,7 @@ export class Volume {
   }
 
   async destroy(): Promise<void> {
-    volumeRegistry.delete(this.stored.name);
+    if (runtime.volumes.get(this.name) === this.stored) runtime.volumes.delete(this.name);
   }
 }
 
@@ -619,7 +621,11 @@ export interface SnapshotMetadata {
   readonly scope: "full" | "disk";
   readonly labels: Readonly<Record<string, string>>;
   readonly createdAt: string;
-  readonly config: SandboxConfig;
+  readonly config: Omit<SandboxConfig, "network"> & {
+    readonly network: Omit<SandboxConfig["network"], "secrets"> & {
+      readonly secrets: readonly Omit<SandboxConfig["network"]["secrets"][number], "value">[];
+    };
+  };
 }
 
 export interface SnapshotCreateResult {
@@ -629,14 +635,92 @@ export interface SnapshotCreateResult {
   readonly snapshot: Snapshot;
 }
 
-interface StoredSnapshot {
+export interface StoredSnapshot {
   readonly metadata: SnapshotMetadata;
   readonly store: SnapshotStore;
   readonly storeKey: string;
 }
 
-const snapshotRegistry = new Map<string, StoredSnapshot>();
-let snapshotSeq = 1;
+interface CaptureResult {
+  config: SandboxConfig;
+  sourceOptions?: SandboxOptions;
+  sourceSandbox: string;
+  store: SnapshotStore;
+  storeKey: string;
+  sizeBytes: number;
+}
+
+function snapshotName(group: string, options: SnapshotCaptureOptions): string {
+  if (options.full === false) throw new UnsupportedError("Wasm snapshots require full capture");
+  if (options.guestFlush !== undefined) throw new UnsupportedError("Wasm snapshots do not support guestFlush");
+  if (options.recordIntegrity !== undefined) throw new UnsupportedError("Wasm snapshots do not support recordIntegrity");
+  const name = options.name ?? `ckpt-${runtime.snapshotSeq++}`;
+  const key = `${group}/${name}`;
+  if (runtime.snapshots.has(key) || runtime.capturing.has(key)) throw new SnapshotAlreadyExistsError(key);
+  return name;
+}
+
+function publishSnapshot(
+  group: string,
+  name: string,
+  options: SnapshotCaptureOptions,
+  { config, sourceOptions, sourceSandbox, sizeBytes, store, storeKey }: CaptureResult,
+): Snapshot {
+  const { registry, ...visible } = config;
+  const secrets = config.network.secrets.map(({ value: _value, ...entry }) => entry);
+  const metadata = Object.freeze({
+    id: `${group}/${name}`, group, name, sourceSandbox, sizeBytes,
+    scope: "full" as const,
+    labels: { ...options.labels },
+    createdAt: new Date().toISOString(),
+    config: {
+      ...visible,
+      ...(registry ? { registry: { ...registry, auth: undefined } } : {}),
+      network: { ...config.network, secrets },
+    },
+  });
+  const stored = { metadata, store, storeKey };
+  runtime.restoration.set(metadata, { config, options: sourceOptions });
+  runtime.snapshots.set(metadata.id, stored);
+  return new Snapshot(stored);
+}
+
+/** Reserve the public identity before capturing or writing any bytes. */
+export async function captureSnapshot(
+  group: string,
+  options: SnapshotCaptureOptions,
+  capture: () => Promise<Omit<CaptureResult, "sizeBytes"> & { encoded: Uint8Array }>,
+): Promise<Snapshot> {
+  const name = snapshotName(group, options);
+  const key = `${group}/${name}`;
+  runtime.capturing.add(key);
+  try {
+    const result = await capture();
+    const { store, storeKey, encoded } = result;
+    try {
+      await store.save(storeKey, encoded);
+      return publishSnapshot(group, name, options, { ...result, sizeBytes: encoded.length });
+    } catch (error) {
+      try {
+        await store.remove(storeKey);
+      } catch (cleanup) {
+        throw new AggregateError([error, cleanup], "Snapshot publication and cleanup failed");
+      }
+      throw error;
+    }
+  } finally {
+    runtime.capturing.delete(key);
+  }
+}
+
+function lookupSnapshot(key: string): StoredSnapshot {
+  const all = Array.from(runtime.snapshots.values());
+  const found = runtime.snapshots.get(key)
+    ?? all.findLast(s => s.metadata.group === key)
+    ?? all.find(s => s.metadata.name === key);
+  if (!found) throw new SnapshotNotFoundError(key);
+  return found;
+}
 
 export class Snapshot {
   constructor(private readonly stored: StoredSnapshot) {}
@@ -646,6 +730,7 @@ export class Snapshot {
     return configured ? Promise.resolve(configured) : getDefaultSnapshotStore();
   }
 
+  /** Register a full machine snapshot already persisted by a caller. */
   static register(
     group: string,
     sourceSandbox: string,
@@ -655,76 +740,29 @@ export class Snapshot {
     storeKey: string,
     opts: SnapshotCaptureOptions = {},
   ): Snapshot {
-    const name = opts.name ?? `ckpt-${snapshotSeq++}`;
-    const fullKey = `${group}/${name}`;
-    if (snapshotRegistry.has(fullKey)) {
-      throw new SnapshotAlreadyExistsError(fullKey);
-    }
-    const snap = new Snapshot({
-      metadata: {
-        id: fullKey,
-        group,
-        name,
-        sourceSandbox,
-        sizeBytes,
-        scope: opts.full === false ? "disk" : "full",
-        labels: { ...(opts.labels ?? {}) },
-        createdAt: new Date().toISOString(),
-        config,
-      },
-      store,
-      storeKey,
-    });
-    snapshotRegistry.set(fullKey, snap.stored);
-    snapshotRegistry.set(group, snap.stored);
-    return snap;
+    const name = snapshotName(group, opts);
+    return publishSnapshot(group, name, opts, { config, sourceSandbox, sizeBytes, store, storeKey });
   }
 
+  /** Serialize only public metadata, never the backing store or private restoration inputs. */
+  toJSON(): SnapshotMetadata { return this.metadata; }
+
   static async get(nameOrGroup: string): Promise<Snapshot> {
-    let found = snapshotRegistry.get(nameOrGroup);
-    if (!found) {
-      for (const s of snapshotRegistry.values()) {
-        if (s.metadata.name === nameOrGroup) {
-          found = s;
-          break;
-        }
-      }
-    }
-    if (!found) throw new SnapshotNotFoundError(nameOrGroup);
-    return new Snapshot(found);
+    return new Snapshot(lookupSnapshot(nameOrGroup));
   }
 
   static async list(): Promise<Snapshot[]> {
-    const seen = new Set<string>();
-    const out: Snapshot[] = [];
-    for (const s of snapshotRegistry.values()) {
-      if (!seen.has(s.metadata.id)) {
-        seen.add(s.metadata.id);
-        out.push(new Snapshot(s));
-      }
-    }
-    return out;
+    return Array.from(runtime.snapshots.values(), stored => new Snapshot(stored));
   }
 
   static async remove(nameOrGroup: string): Promise<void> {
-    let found = snapshotRegistry.get(nameOrGroup);
-    if (!found) {
-      for (const s of snapshotRegistry.values()) {
-        if (s.metadata.name === nameOrGroup) {
-          found = s;
-          break;
-        }
-      }
-    }
-    if (!found) throw new SnapshotNotFoundError(nameOrGroup);
-    await found.store.remove(found.storeKey);
-    for (const [k, v] of snapshotRegistry) {
-      if (v.metadata.id === found.metadata.id) snapshotRegistry.delete(k);
-    }
+    return new Snapshot(lookupSnapshot(nameOrGroup)).destroy();
   }
 
   async destroy(): Promise<void> {
-    return Snapshot.remove(this.id);
+    if (runtime.snapshots.get(this.id) !== this.stored) throw new SnapshotNotFoundError(this.id);
+    await this.store.remove(this.storeKey);
+    if (runtime.snapshots.get(this.id) === this.stored) runtime.snapshots.delete(this.id);
   }
 
   get id(): string { return this.stored.metadata.id; }

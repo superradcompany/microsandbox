@@ -271,6 +271,7 @@ class NativeRuntimeEngine private constructor(
     }
 
     override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) {
+        validateStopTimeout(timeoutMs)
         runBlockingIo { client.stopSandbox(sandboxId) }
     }
 
@@ -333,25 +334,7 @@ class NativeRuntimeEngine private constructor(
         options: BuiltExecOptions?,
     ): ExecStreamSession {
         val output = execRun(sandboxId, cmd, args, options)
-        val ch = Channel<ExecEvent>(Channel.UNLIMITED)
-        val outBytes = output.stdoutBytes()
-        val errBytes = output.stderrBytes()
-        if (outBytes.isNotEmpty()) ch.trySend(ExecEvent.Stdout(outBytes))
-        if (errBytes.isNotEmpty()) ch.trySend(ExecEvent.Stderr(errBytes))
-        ch.trySend(ExecEvent.Exited(output.code))
-        ch.close()
-        return object : ExecStreamSession {
-            override val streamId: String = UUID.randomUUID().toString()
-            override val channel: Channel<ExecEvent> = ch
-            override suspend fun writeStdin(data: ByteArray) {}
-            override suspend fun closeStdin() {}
-            override suspend fun resize(rows: Int, cols: Int) {}
-            override suspend fun signal(signal: Int) {}
-            override suspend fun kill() {}
-            override fun closeLocal() {
-                ch.close()
-            }
-        }
+        return bufferedExecStream(output)
     }
 
     private suspend fun resolveSandboxForJob(jobId: String): String {
@@ -676,7 +659,46 @@ private fun validateServicePort(port: Int): UShort {
     return port.toUShort()
 }
 
-private fun encodeExecOptions(args: List<String>, options: BuiltExecOptions?): String? {
+internal fun validateStopTimeout(timeoutMs: Long?) {
+    if (timeoutMs != null) {
+        throw UnsupportedOperationMicrosandboxException("Native stop does not support timeoutMs")
+    }
+}
+
+internal fun bufferedExecStream(output: ExecOutput): ExecStreamSession {
+    val ch = Channel<ExecEvent>(Channel.UNLIMITED)
+    val outBytes = output.stdoutBytes()
+    val errBytes = output.stderrBytes()
+    if (outBytes.isNotEmpty()) ch.trySend(ExecEvent.Stdout(outBytes))
+    if (errBytes.isNotEmpty()) ch.trySend(ExecEvent.Stderr(errBytes))
+    ch.trySend(ExecEvent.Exited(output.code))
+    ch.close()
+    return object : ExecStreamSession {
+        private fun unsupported(operation: String): Nothing =
+            throw UnsupportedOperationMicrosandboxException("Buffered native streams do not support $operation")
+
+        override val streamId: String = UUID.randomUUID().toString()
+        override val channel: Channel<ExecEvent> = ch
+        override suspend fun writeStdin(data: ByteArray) = unsupported("writeStdin")
+        override suspend fun closeStdin() = unsupported("closeStdin")
+        override suspend fun resize(rows: Int, cols: Int) = unsupported("resize")
+        override suspend fun signal(signal: Int) = unsupported("signal")
+        override suspend fun kill() = unsupported("kill")
+        override fun closeLocal() {
+            ch.close()
+        }
+    }
+}
+
+internal fun encodeExecOptions(args: List<String>, options: BuiltExecOptions?): String? {
+    if (options != null) {
+        if (options.tty || options.rows != 24 || options.cols != 80) {
+            throw UnsupportedOperationMicrosandboxException("Native exec does not support tty or terminal dimensions")
+        }
+        if (options.rlimits.isNotEmpty()) {
+            throw UnsupportedOperationMicrosandboxException("Native exec does not support rlimits")
+        }
+    }
     val allArgs = buildList {
         addAll(args)
         options?.args?.let { addAll(it) }

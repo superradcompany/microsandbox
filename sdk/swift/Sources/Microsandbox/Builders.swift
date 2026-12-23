@@ -1070,7 +1070,7 @@ public final class RuleBuilder {
 /// Fluent builder for a ``BuiltNetworkPolicy``.
 public final class NetworkPolicyBuilder {
     private var _defaultEgress: PolicyAction = .deny
-    private var _defaultIngress: PolicyAction = .deny
+    private var _defaultIngress: PolicyAction = .allow
     private var _rules: [BuiltNetworkPolicyRule] = []
 
     public init() {}

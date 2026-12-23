@@ -5,6 +5,16 @@ use crate::core::Ready;
 use crate::init_observation::{InitObservation, ObservedReady};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+/// First guest generation supporting frozen 9P reference evidence.
+pub const P9_RESUME_GENERATION: u8 = 14;
+
+/// Version of the active host-share observation contract.
+pub const P9_RESUME_VERSION: u8 = 1;
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -105,6 +115,11 @@ pub enum GuestThawMode {
 //--------------------------------------------------------------------------------------------------
 
 impl GuestReady {
+    /// Both the guest generation and the negotiated backend must support observation.
+    pub fn supports_p9_resume(&self, generation: u8) -> bool {
+        generation >= P9_RESUME_GENERATION && self.p9_resume_version == Some(P9_RESUME_VERSION)
+    }
+
     /// Forward init evidence to clients while keeping guest-only reset capability in the relay.
     pub fn client_ready(&self) -> ObservedReady {
         ObservedReady {
@@ -152,13 +167,16 @@ mod tests {
         let decoded: GuestReady = ciborium::from_reader(wire.as_slice()).unwrap();
         assert_eq!(decoded.restore_tcp_reset_version, None);
         assert!(!decoded.private_exec_defaults);
+        assert!(!decoded.supports_p9_resume(14));
+        let evidence: FreezeResourceEvidence = serde_json::from_str("{}").unwrap();
+        assert!(evidence.active_host_shares.is_none());
         assert_eq!(decoded.applied_security_profile, None);
         let capable = GuestReady {
             applied_security_profile: Some(crate::bootstrap::BootstrapSecurityProfile::Restricted),
             public: legacy,
             restore_tcp_reset_version: Some(1),
             freeze_resources_version: Some(1),
-            p9_resume_version: None,
+            p9_resume_version: Some(1),
             private_exec_defaults: true,
             init_observation: Some(InitObservation::Builtin),
         };
@@ -167,6 +185,14 @@ mod tests {
         let decoded: Ready = ciborium::from_reader(wire.as_slice()).unwrap();
         assert_eq!(decoded.boot_time_ns, 27);
         let observed: GuestReady = ciborium::from_reader(wire.as_slice()).unwrap();
+        assert!(!observed.supports_p9_resume(13));
+        assert!(observed.supports_p9_resume(14));
+        let evidence: FreezeResourceEvidence =
+            serde_json::from_str(r#"{"active_host_shares":{}}"#).unwrap();
+        assert_eq!(
+            evidence.active_host_shares,
+            Some(ActiveHostShareRefs::default())
+        );
         assert_eq!(
             observed.applied_security_profile,
             capable.applied_security_profile

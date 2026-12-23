@@ -802,7 +802,7 @@ export class RuleBuilder {
 
 export class NetworkPolicyBuilder {
   private _defaultEgress: PolicyAction = "deny";
-  private _defaultIngress: PolicyAction = "deny";
+  private _defaultIngress: PolicyAction = "allow";
   private readonly _rules: BuiltNetworkPolicyRule[] = [];
 
   defaultAllow(): this {

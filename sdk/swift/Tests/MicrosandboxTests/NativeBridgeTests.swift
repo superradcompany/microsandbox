@@ -8,7 +8,7 @@ struct NativeBridgeTests {
     private func makeTempDir(_ prefix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return dir
     }
 
@@ -178,6 +178,21 @@ struct NativeBridgeTests {
         }
     }
 
+    @Test("DiskSnapshotStore refuses unprotected directories and directory links")
+    func diskStoreProtection() throws {
+        let root = try makeTempDir("store-protection")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dir = root.appendingPathComponent("private")
+        try DiskSnapshotStore(directory: dir).save(id: "new", data: Data())
+        let attrs = try FileManager.default.attributesOfItem(atPath: dir.path)
+        #expect(attrs[.posixPermissions] as? Int == 0o700)
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: dir)
+        #expect(throws: (any Error).self) { try DiskSnapshotStore(directory: link).listIds() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        #expect(throws: MicrosandboxError.self) { try DiskSnapshotStore(directory: dir).listIds() }
+    }
+
     @Test("DiskSnapshotStore round-trips binary payloads and rejects traversal IDs")
     func diskSnapshotStoreRoundTripAndValidation() throws {
         let dir = try makeTempDir("msb-snapshots")
@@ -190,6 +205,8 @@ struct NativeBridgeTests {
         try store.save(id: "snap-1", data: payload)
         try store.save(id: "snap-2", data: Data("second".utf8))
 
+        let attrs = try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent("snap-1.msbsnap").path)
+        #expect(attrs[.posixPermissions] as? Int == 0o600)
         #expect(try store.load(id: "snap-1") == payload)
         #expect(try store.listIds() == ["snap-1", "snap-2"])
 

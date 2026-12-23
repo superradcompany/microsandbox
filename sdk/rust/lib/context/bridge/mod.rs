@@ -10,6 +10,8 @@ mod context;
 mod errors;
 #[cfg(feature = "net")]
 mod network;
+#[cfg(feature = "net")]
+mod policy;
 mod sandbox;
 mod snapshot;
 mod spec;
@@ -25,7 +27,7 @@ pub use errors::{bridge_error_code, bridge_error_json};
 #[cfg(feature = "net")]
 pub use network::{parse_portable_network_config, parse_portable_outbound_proxy};
 #[cfg(feature = "net")]
-pub use spec::parse_portable_network_policy;
+pub use policy::parse_portable_network_policy;
 pub use spec::{build_portable_sandbox_config, build_portable_volume_config};
 pub use transport::{BridgeByteStream, BridgeTransport};
 

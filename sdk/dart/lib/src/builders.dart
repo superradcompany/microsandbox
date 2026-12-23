@@ -178,7 +178,7 @@ class RuleBuilder {
 
 class NetworkPolicyBuilder {
   String _defaultEgress = 'deny';
-  String _defaultIngress = 'deny';
+  String _defaultIngress = 'allow';
   final List<BuiltNetworkPolicyRule> _rules = [];
 
   NetworkPolicyBuilder defaultAllow() {
