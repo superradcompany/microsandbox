@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
 
 // SandboxConfig holds configuration for creating a sandbox.
@@ -54,6 +56,8 @@ type SandboxConfig struct {
 	Cmd                []string
 	Init               *InitConfig
 	LogLevel           LogLevel
+	recordEvents       []string
+	recordEventFilters []ffi.EventRecordingFilter
 	QuietLogs          bool
 	Scripts            map[string]string
 	PullPolicy         PullPolicy
@@ -86,6 +90,8 @@ type SandboxConfig struct {
 	Secrets             []SecretEntry
 	Patches             []PatchConfig
 	Volumes             map[string]MountConfig // guest path → mount config
+
+	secretDefaults SecretDefaults
 }
 
 // SnapshotSeed is accepted by RestoreSandbox. Passing a Snapshot or
@@ -915,6 +921,24 @@ func WithLogLevel(level LogLevel) SandboxOption {
 	return func(o *SandboxConfig) { o.LogLevel = level }
 }
 
+// WithRecordEventFilters sets the event recording filters. Pass none to disable recording.
+func WithRecordEventFilters(filters ...EventRecordingFilter) SandboxOption {
+	requested := eventFiltersToFFI(filters)
+	return func(config *SandboxConfig) {
+		config.recordEvents = nil
+		config.recordEventFilters = requested
+	}
+}
+
+// WithRecordEvents sets the categories to record. Pass none to disable recording.
+func WithRecordEvents(categories ...EventCategory) SandboxOption {
+	names := eventCategoryNames(categories)
+	return func(config *SandboxConfig) {
+		config.recordEvents = names
+		config.recordEventFilters = nil
+	}
+}
+
 // WithQuietLogs suppresses sandbox-level log output.
 func WithQuietLogs() SandboxOption {
 	return func(o *SandboxConfig) { o.QuietLogs = true }
@@ -1124,6 +1148,24 @@ func WithProxy(proxy *OutboundProxy) SandboxOption {
 // the VM; the network proxy substitutes them at the transport layer.
 func WithSecrets(secrets ...SecretEntry) SandboxOption {
 	return func(o *SandboxConfig) { o.Secrets = append(o.Secrets, secrets...) }
+}
+
+// WithSecretDefaults configures sandbox-wide placeholder passthrough and blocking.
+// Calls add hosts, and the last explicit action overrides NetworkConfig.SecretViolationAction.
+func WithSecretDefaults(defaults SecretDefaults) SandboxOption {
+	return func(o *SandboxConfig) {
+		o.secretDefaults.AllowPlaceholdersFor = append(o.secretDefaults.AllowPlaceholdersFor, defaults.AllowPlaceholdersFor...)
+		if defaults.ViolationAction != ViolationActionDefault {
+			o.secretDefaults.ViolationAction = defaults.ViolationAction
+		}
+	}
+}
+
+// WithAllowSecretPlaceholdersFor lets the given hosts receive unchanged secret
+// placeholders by default. Repeated calls add hosts. A per-secret blocking action
+// overrides this default. Credential destinations are still set per secret.
+func WithAllowSecretPlaceholdersFor(hosts ...string) SandboxOption {
+	return WithSecretDefaults(SecretDefaults{AllowPlaceholdersFor: hosts})
 }
 
 // WithPatches appends rootfs patches applied before the VM boots.
@@ -1567,6 +1609,17 @@ func (networkPolicyFactory) FromProfilesChecked(profiles ...NetworkProfile) (*Ne
 // ---------------------------------------------------------------------------
 // Secrets
 // ---------------------------------------------------------------------------
+
+// SecretDefaults configures how a sandbox handles secret placeholders by default.
+type SecretDefaults struct {
+	// AllowPlaceholdersFor lists hosts that may receive unchanged placeholders.
+	// An explicit per-secret blocking action overrides this permission.
+	AllowPlaceholdersFor []string
+
+	// ViolationAction sets what happens when a placeholder is blocked.
+	// The zero value inherits the existing action, which defaults to block-and-log.
+	ViolationAction ViolationAction
+}
 
 // SecretEntry configures a single credential that the network proxy
 // substitutes at the transport layer. The value never reaches the guest VM.

@@ -151,6 +151,11 @@ mod tests {
         BootError::from_runtime_error(&error)
             .write_atomic(log_dir.path())
             .unwrap();
+        // A final writer can close after teardown, so wait for EOF with a deadline.
+        reader.set_nonblocking(false).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         channel.release();
         assert_eq!(reader.read(&mut bytes).unwrap(), 0);
         let saved = BootError::read(log_dir.path()).unwrap().unwrap();

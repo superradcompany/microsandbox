@@ -11,7 +11,7 @@ use std::time::Duration;
 #[cfg(feature = "local")]
 use microsandbox_image::{PullProgressSender, snapshot::SnapshotRootDisk};
 #[cfg(feature = "net")]
-use microsandbox_network::builder::{NetworkBuilder, SecretBuilder};
+use microsandbox_network::builder::{NetworkBuilder, SecretBuilder, SecretsBuilder};
 #[cfg(feature = "net")]
 use microsandbox_network::policy::Rule;
 #[cfg(feature = "net")]
@@ -55,6 +55,12 @@ use crate::{LogLevel, MicrosandboxError, MicrosandboxResult, Operation, size::Me
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Starting allocations available for checking the ceilings.
+pub(super) struct StartingResources {
+    pub cpus: Option<u8>,
+    pub memory_mib: Option<u32>,
+}
 
 /// Builder for constructing a [`SandboxConfig`] with a fluent API.
 pub struct SandboxBuilder {
@@ -732,6 +738,34 @@ impl SandboxBuilder {
         self
     }
 
+    /// Record the default events for these categories on a local sandbox.
+    ///
+    /// Recording is off by default and independent of runtime log verbosity.
+    /// Selecting the network category records denials.
+    pub fn record_events(
+        self,
+        categories: impl IntoIterator<Item = crate::logs::EventCategory>,
+    ) -> Self {
+        self.record_event_filters(
+            categories
+                .into_iter()
+                .map(crate::logs::EventRecordingSelector::Category),
+        )
+    }
+
+    /// Record events matching any of the selectors on a local sandbox.
+    ///
+    /// An empty list disables recording. Managed settings can override this selection.
+    pub fn record_event_filters(
+        mut self,
+        selectors: impl IntoIterator<Item = crate::logs::EventRecordingSelector>,
+    ) -> Self {
+        self.config.network_event_recording = Some(
+            crate::logs::NetworkEventRecording::from_selectors(selectors),
+        );
+        self
+    }
+
     /// Disable runtime logs for this sandbox, even if a global default exists.
     pub fn quiet_logs(mut self) -> Self {
         self.config.spec.runtime.log_level = Some(None);
@@ -1309,6 +1343,18 @@ impl SandboxBuilder {
         }
     }
 
+    /// Configure sandbox-wide secret defaults.
+    ///
+    /// ```ignore
+    /// .secrets(|s| s
+    ///     .allow_placeholders_for("api.anthropic.com")
+    ///     .violation_action(SecretViolationAction::BlockAndLog))
+    /// ```
+    #[cfg(feature = "net")]
+    pub fn secrets(self, f: impl FnOnce(SecretsBuilder) -> SecretsBuilder) -> Self {
+        self.network(|network| network.secrets(f))
+    }
+
     /// Add a materialized secret entry.
     #[cfg(feature = "net")]
     pub fn secret_entry(
@@ -1866,7 +1912,11 @@ impl SandboxBuilder {
         normalize_options(&mut options);
 
         let mut sandbox = SandboxConfig::default();
+        let requested_recording = options.network_event_recording.clone();
         sandbox.apply_layers(backend_config, options, image_defaults)?;
+        if self.context.kind() == crate::context::ContextKind::Remote {
+            sandbox.network_event_recording = requested_recording.unwrap_or_default();
+        }
 
         if let Some(captured) = captured_root
             && sandbox.spec.image.oci_root_disk().is_none_or(|effective| {
@@ -2495,7 +2545,11 @@ impl SandboxBuilder {
             return Err(err);
         }
 
-        Self::validate_contents(sandbox)?;
+        let starting = StartingResources {
+            cpus: Some(sandbox.spec.resources.cpus),
+            memory_mib: Some(sandbox.spec.resources.memory_mib),
+        };
+        Self::validate_contents(sandbox, starting)?;
 
         // Reject any two DiskImage mounts pointing at the same host file.
         // Each virtio-blk device caches independently on the host, so any
@@ -2522,7 +2576,10 @@ impl SandboxBuilder {
     }
 
     /// Validate configuration values without inspecting host resources.
-    pub(super) fn validate_contents(sandbox: &mut SandboxConfig) -> MicrosandboxResult<()> {
+    pub(super) fn validate_contents(
+        sandbox: &mut SandboxConfig,
+        starting: StartingResources,
+    ) -> MicrosandboxResult<()> {
         if sandbox.resumed_from_full_snapshot {
             let mut boot = sandbox.restore_boot_overrides;
             boot.new_command |= !matches!(sandbox.launch_intent, super::config::LaunchIntent::None);
@@ -2568,16 +2625,20 @@ impl SandboxBuilder {
                 "max_memory must be greater than 0".into(),
             ));
         }
-        if sandbox.spec.resources.max_cpus < sandbox.spec.resources.cpus {
+        if let Some(cpus) = starting.cpus
+            && sandbox.spec.resources.max_cpus < cpus
+        {
             return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                "max_cpus {} must be greater than or equal to cpus {}",
-                sandbox.spec.resources.max_cpus, sandbox.spec.resources.cpus
+                "max_cpus {} must be greater than or equal to cpus {cpus}",
+                sandbox.spec.resources.max_cpus
             )));
         }
-        if sandbox.spec.resources.max_memory_mib < sandbox.spec.resources.memory_mib {
+        if let Some(memory_mib) = starting.memory_mib
+            && sandbox.spec.resources.max_memory_mib < memory_mib
+        {
             return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                "max_memory {} MiB must be greater than or equal to memory {} MiB",
-                sandbox.spec.resources.max_memory_mib, sandbox.spec.resources.memory_mib
+                "max_memory {} MiB must be greater than or equal to memory {memory_mib} MiB",
+                sandbox.spec.resources.max_memory_mib
             )));
         }
 
@@ -3775,6 +3836,63 @@ mod tests {
             let dns = restored.local_network_config().unwrap().dns;
             assert_eq!(dns.rebind_protection, expected);
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secrets_builder_retains_global_passthrough_and_per_secret_policy() {
+        let builder = SandboxBuilder::new("secrets")
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"))
+            .secret(|s| {
+                s.env("GITHUB_TOKEN")
+                    .value("test-token")
+                    .allow("api.github.com")
+                    .allow_placeholder_for("logs.example")
+            })
+            .secrets(|s| s.passthrough_hosts(["*.models.example"]));
+
+        assert!(builder.build_error.is_none());
+        let network = builder.local_network_config().unwrap();
+        assert!(network.tls.enabled);
+        assert_eq!(
+            network.secrets.passthrough_hosts,
+            Some(vec![
+                HostPattern::Exact("api.anthropic.com".into()),
+                HostPattern::Wildcard("*.models.example".into()),
+            ])
+        );
+        assert_eq!(network.secrets.violation_action, Default::default());
+        let secret = &network.secrets.secrets[0];
+        assert_eq!(
+            secret.allowed_hosts,
+            [HostPattern::Exact("api.github.com".into())]
+        );
+        assert_eq!(
+            secret.passthrough_hosts,
+            [HostPattern::Exact("logs.example".into())]
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn secrets_builder_and_existing_violation_setters_apply_in_order() {
+        use microsandbox_types::SecretViolationAction::{Block, BlockAndLog, BlockAndTerminate};
+
+        let builder = SandboxBuilder::new("secrets")
+            .secret_violation_action(Block)
+            .secrets(|s| s.violation_action(BlockAndTerminate))
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"));
+
+        let network = builder.local_network_config().unwrap();
+        assert_eq!(network.secrets.violation_action, BlockAndTerminate);
+
+        let builder = builder.network(|n| n.secret_violation_action(BlockAndLog));
+        let network = builder.local_network_config().unwrap();
+        assert_eq!(network.secrets.violation_action, BlockAndLog);
+        assert_eq!(
+            network.secrets.passthrough_hosts,
+            Some(vec![HostPattern::Exact("api.anthropic.com".into())]),
+        );
     }
 
     #[cfg(feature = "net")]

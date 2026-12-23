@@ -506,6 +506,20 @@ Stream captured entries from the same [log sources](/sandboxes/logs#sources) as 
   </div>
 </div>
 
+#### <span className="msb-recv">sandbox.</span><span className="msb-hn">eventStream()</span>
+
+```typescript
+eventStream(opts?: EventStreamOptions): Promise<EventStream>
+```
+
+Read [recorded sandbox events](/sandboxes/events#network-policy-events) on a local Linux or macOS host. Omit the category filter or pass an empty list to read all recorded categories.
+
+Options include `categories`, `since` or `fromCursor`, an exclusive `until`, and `follow` (default `false`). `categories` has type `readonly EventCategory[]`, where `EventCategory` is currently `"network"`.
+
+Use `for await` or `recv()`, which returns `null` at end of stream. Each `SandboxEvent` has `version`, `sandbox`, optional `runId`, `timestampMs`, `cursor`, `category`, `kind`, `outcome`, and `details`. The `details` object contains `destination`, `direction`, `protocol`, and any fields specific to the event kind.
+
+Call `await stream.close()` to release the event reader. Pending and later `recv()` calls resolve to `null`. Breaking out of `for await` or leaving an `await using` scope also closes the stream.
+
 #### <span className="msb-recv">sandbox.</span><span className="msb-hn">ping()</span>
 
 <Tooltip tip="Not available on managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
@@ -1463,6 +1477,25 @@ Attach many labels at once.
   </div>
 </div>
 
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">recordEvents()</span>
+
+```typescript
+recordEvents(categories: EventCategory[]): this
+```
+
+Use `["network"]` to record network policy denials. Omitting the setting inherits the local defaults. Pass an empty array to opt out of user defaults. Managed settings take precedence. `RestoreBuilder` exposes the same method. Set `sandbox_defaults.events.record` in `config.json` to inherit explicit recording filters. [Network policy events](/sandboxes/events#network-policy-events)
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">recordEventFilters()</span>
+
+```ts
+recordEventFilters(filters: readonly EventRecordingSelector[]): this
+```
+
+Set filters for this sandbox. Each entry is `"network"` or a typed
+`NetworkEventFilter` object. Pass `[]` to disable recording. `RestoreBuilder`
+exposes the same method. The last recording setter wins before managed
+overrides apply. [Network policy events](/sandboxes/events#network-policy-events)
+
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">logLevel()</span>
 
 ```typescript
@@ -1925,6 +1958,14 @@ Set the in-guest security profile.
     <div className="msb-param-desc">Security profile.</div>
   </div>
 </div>
+
+#### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">secrets()</span>
+
+```typescript
+secrets(configure: (s: SecretsBuilder) => SecretsBuilder): this
+```
+
+Configure [sandbox-wide secret defaults](/sdk/typescript/secrets#sandboxbuilder-secrets), including the blocking action and hosts that can receive unchanged placeholders.
 
 #### <span className="msb-recv">sandboxBuilder.</span><span className="msb-hn">secret()</span>
 

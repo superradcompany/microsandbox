@@ -35,6 +35,8 @@ export interface NativeBindings {
   readonly configuredProviderKind: () => "local" | "remote";
   readonly providerInfo: () => string;
   readonly Context: new (optionsJson: string) => NapiContext;
+  readonly supportsCacheDirImagePrune?: () => boolean;
+  readonly supportsDanglingOnlyImagePrune?: () => boolean;
   readonly supportsPortModification?: () => boolean;
   readonly supportsSecretPolicyModification?: () => boolean;
   readonly supportsModifyMounts?: () => boolean;
@@ -81,7 +83,7 @@ export interface NativeBindings {
   readonly imageList: () => Promise<NapiImageInfo[]>;
   readonly imageInspect: (reference: string) => Promise<NapiImageDetail>;
   readonly imageRemove: (reference: string, force?: boolean) => Promise<void>;
-  readonly imagePrune: () => Promise<NapiImagePruneReport>;
+  readonly imagePrune: (danglingOnly?: boolean, cacheDir?: string) => Promise<NapiImagePruneReport>;
   readonly storageUsage?: () => Promise<NapiStorageUsage>;
   readonly storagePrune?: (dryRun?: boolean, olderThanSeconds?: number) => Promise<NapiMemoryCacheReport>;
   readonly imageLoad: (
@@ -193,6 +195,8 @@ export interface NapiSandboxBuilderSetters {
   nestedVirt(enabled: boolean): this;
   thp(policy: "always" | "madvise" | "never"): this;
   logLevel(level: LogLevel): this;
+  recordEvents(categories: import("../logs.js").EventCategory[]): this;
+  recordEventFilters(filters: readonly import("../logs.js").EventRecordingSelector[]): this;
   quietLogs(): this;
   detached(enabled: boolean): this;
   ephemeral(enabled: boolean): this;
@@ -230,6 +234,7 @@ export interface NapiSandboxBuilderSetters {
   vsock(hostPath: string, port: number): this;
   vsockDgram(hostPath: string, port: number): this;
   secret(configure: (b: NapiSecretBuilder) => NapiSecretBuilder): this;
+  secrets(configure: (b: NapiSecretsBuilder) => NapiSecretsBuilder): this;
   secretEnv(envVar: string, value: string, allowedHost: string): this;
   env(key: string, value: string): this;
   envs(vars: Record<string, string>): this;
@@ -305,6 +310,8 @@ export interface NapiRestoreBuilderSetters {
   diskOnly(): this;
   snapshotBase(base: string): this;
   logLevel(level: LogLevel): this;
+  recordEvents(categories: import("../logs.js").EventCategory[]): this;
+  recordEventFilters(filters: readonly import("../logs.js").EventRecordingSelector[]): this;
   user(user: string): this;
   externalMountPolicy(policy: "strict" | "relaxed"): this;
   dangerouslyInheritResources(): this;
@@ -425,6 +432,7 @@ export interface NapiSandbox {
   detach(): Promise<void>;
   logs(opts?: LogOptions): Promise<LogEntry[]>;
   logStream(opts?: LogStreamOptions): Promise<NapiLogStream>;
+  eventStream?(opts?: LogStreamOptions, categories?: readonly string[]): Promise<NapiEventStream>;
 }
 
 export interface NapiSandboxStopResult {
@@ -505,6 +513,12 @@ export interface LogStreamOptions {
   fromCursor?: string;
   untilMs?: number;
   follow?: boolean;
+}
+
+/** Native stream returned by `eventStream()`. */
+export interface NapiEventStream {
+  recv(): Promise<import("../../native/index.js").SandboxEvent | null>;
+  close(): Promise<void>;
 }
 
 /** Native stream returned by `logStream()`. */
@@ -896,6 +910,8 @@ export interface NapiImagePruneReport {
   readonly layersRemoved: number;
   readonly fsmetaRemoved: number;
   readonly vmdkRemoved: number;
+  readonly flatRefsRemoved?: number;
+  readonly flatBlobsRemoved?: number;
   readonly bytesReclaimed: number | null | undefined;
 }
 
@@ -1120,6 +1136,11 @@ export interface NapiSecretBuilder {
   substituteInBody(enabled: boolean): this;
   violationAction(action: string): this;
   build(): NapiSecretEntry;
+}
+
+export interface NapiSecretsBuilder {
+  allowPlaceholdersFor(host: string): this;
+  violationAction(action: string): this;
 }
 
 export interface NapiSecretEntry {

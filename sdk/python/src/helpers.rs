@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use microsandbox::logs::EventRecordingSelector;
 use microsandbox::sandbox::{
     CpuPlacement, DeploymentProfile, MountBuilder, NetworkPolicy, Patch, PullPolicy,
     SandboxBuilder, SecretSource, SecurityProfile, TransparentHugePagePolicy, VolumeMount,
@@ -49,6 +50,8 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
     "scripts",
     "pull_policy",
     "log_level",
+    "record_events",
+    "record_event_filters",
     "registry_auth",
     "registry_insecure",
     "registry_ca_certs",
@@ -60,6 +63,7 @@ const KNOWN_CREATE_KWARGS: &[&str] = &[
     "intercept_tls",
     "proxy",
     "secrets",
+    "secret_defaults",
     "secret_violation_action",
     "detached",
 ];
@@ -378,6 +382,8 @@ pub(crate) fn restore_builder_from_reference(
             "init",
             "hostname",
             "log_level",
+            "record_events",
+            "record_event_filters",
             "user",
             "volumes",
             "captured_volumes",
@@ -594,6 +600,10 @@ pub(crate) fn restore_builder_from_reference(
     if let Some(user) = extract_opt::<String>(kwargs, "user")? {
         builder = builder.user(user);
     }
+    if let Some(filters) = recording_selectors(kwargs)? {
+        builder = builder.record_event_filters(filters);
+    }
+
     if let Some(value) = kwargs.get_item("log_level")?.filter(|v| !v.is_none()) {
         let level = extract_str_enum(&value, "LogLevel")?;
         builder = builder.log_level(match level.as_str() {
@@ -945,6 +955,10 @@ pub(crate) fn sandbox_builder_with_context(
         builder = builder.pull_policy(parse_pull_policy(&value)?);
     }
 
+    if let Some(filters) = recording_selectors(kwargs)? {
+        builder = builder.record_event_filters(filters);
+    }
+
     // Log level.
     if let Some(ll_obj) = kwargs.get_item("log_level")?.filter(|v| !v.is_none()) {
         let ll = extract_str_enum(&ll_obj, "LogLevel")?;
@@ -1062,6 +1076,23 @@ pub(crate) fn sandbox_builder_with_context(
     {
         let action = parse_violation_action_obj(&violation_obj)?;
         builder = builder.network(|n| n.secret_violation_action(action));
+    }
+
+    if let Some(defaults) = kwargs.get_item("secret_defaults")?.filter(|v| !v.is_none()) {
+        let defaults = config_dict(&defaults, "SecretDefaults")?;
+        let hosts: Vec<String> =
+            extract_opt(&defaults, "allow_placeholders_for")?.unwrap_or_default();
+        let action = defaults
+            .get_item("violation_action")?
+            .as_ref()
+            .map(parse_serialized_violation_action)
+            .transpose()?;
+
+        if let Some(action) = action {
+            builder = builder.secrets(|s| s.passthrough_hosts(hosts).violation_action(action));
+        } else if !hosts.is_empty() {
+            builder = builder.secrets(|s| s.passthrough_hosts(hosts));
+        }
     }
 
     Ok(builder)
@@ -2056,6 +2087,10 @@ fn apply_network(
         }
     }
 
+    if let Some(hosts) = extract_opt::<Vec<String>>(net, "allow_secret_placeholders_for")? {
+        builder = builder.secrets(|s| s.passthrough_hosts(hosts));
+    }
+
     // Secret violation action (sandbox-level, not per-secret).
     if let Some(violation_obj) = net.get_item("secret_violation_action")?
         && !violation_obj.is_none()
@@ -2794,7 +2829,7 @@ pub(crate) fn parse_violation_action_obj(
 fn parse_serialized_violation_action(
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<microsandbox_network::secrets::config::SecretViolationAction> {
-    let s = extract_str_enum(obj, "ViolationAction")?;
+    let s: String = obj.extract()?;
     parse_violation_action(&s)
 }
 
@@ -2900,6 +2935,51 @@ resource_builder!(SandboxBuilder);
 resource_builder!(microsandbox::sandbox::RestoreBuilder);
 resource_builder!(microsandbox::sandbox::ForkBuilder);
 resource_builder!(microsandbox::sandbox::ForkManyBuilder);
+
+fn recording_selectors(
+    kwargs: &Bound<'_, PyDict>,
+) -> PyResult<Option<Vec<EventRecordingSelector>>> {
+    let categories = extract_opt::<Vec<String>>(kwargs, "record_events")?;
+    let filters = extract_opt::<Vec<Bound<'_, PyAny>>>(kwargs, "record_event_filters")?;
+    match (categories, filters) {
+        (Some(_), Some(_)) => Err(pyo3::exceptions::PyValueError::new_err(
+            "record_events and record_event_filters are mutually exclusive",
+        )),
+        (Some(categories), None) => parse_event_categories(categories).map(|categories| {
+            Some(
+                categories
+                    .into_iter()
+                    .map(EventRecordingSelector::Category)
+                    .collect(),
+            )
+        }),
+        (None, Some(filters)) => {
+            let json = kwargs.py().import("json")?;
+            let selectors = filters
+                .into_iter()
+                .map(|filter| {
+                    let payload: String = json.call_method1("dumps", (filter,))?.extract()?;
+                    serde_json::from_str(&payload).map_err(|error| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "invalid recording filter: {error}"
+                        ))
+                    })
+                })
+                .collect::<PyResult<_>>()?;
+            Ok(Some(selectors))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+pub(crate) fn parse_event_categories(
+    categories: Vec<String>,
+) -> PyResult<Vec<microsandbox::logs::EventCategory>> {
+    categories
+        .iter()
+        .map(|category| category.parse().map_err(crate::error::to_py_err))
+        .collect()
+}
 
 //--------------------------------------------------------------------------------------------------
 // Tests
@@ -3235,6 +3315,47 @@ pub(crate) mod tests {
             Ok(_) => panic!("expected the sandbox configuration to be rejected"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn grouped_secret_defaults_preserve_existing_passthrough_hosts() {
+        use microsandbox::{HostPattern, SecretViolationAction};
+
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        let builder = Python::attach(|py| {
+            let _ = volumes(py)?;
+            let globals = PyDict::new(py);
+            py.run(
+                c"from microsandbox.types import Network, SecretDefaults, ViolationAction\n\
+                  kwargs = dict(\n\
+                      image='alpine',\n\
+                      network=Network(allow_secret_placeholders_for=['legacy.example'],\n\
+                          secret_violation_action=ViolationAction.BLOCK),\n\
+                      secret_violation_action=ViolationAction.BLOCK_AND_LOG,\n\
+                      secret_defaults=SecretDefaults(allow_placeholders_for=['api.anthropic.com'],\n\
+                          violation_action=ViolationAction.BLOCK_AND_TERMINATE))",
+                Some(&globals),
+                None,
+            )?;
+            let kwargs = globals.get_item("kwargs")?.unwrap().cast_into::<PyDict>()?;
+            sandbox_builder_from_args("secret-defaults".into(), Some(&kwargs))
+        })
+        .unwrap();
+
+        let config = build_created_config(builder);
+        let policy = config.spec.network.secrets.unwrap();
+        assert_eq!(
+            policy.violation_action,
+            SecretViolationAction::BlockAndTerminate
+        );
+        assert_eq!(
+            policy.passthrough_hosts,
+            Some(vec![
+                HostPattern::Exact("legacy.example".into()),
+                HostPattern::Exact("api.anthropic.com".into()),
+            ])
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ func requireOlderSandboxLibrary(t *testing.T) {
 	t.Helper()
 	path := os.Getenv("MSB_OLD_SURFACE_NATIVE")
 	if path == "" {
-		t.Skip("requires a native library predating the sandbox rlimit marker")
+		t.Skip("requires an older native library via MSB_OLD_SURFACE_NATIVE")
 	}
 	if err := ffi.Load(path); err != nil {
 		t.Fatal(err)
@@ -26,6 +26,18 @@ func TestSandboxRlimitsRefuseOlderLibraryBeforeProgress(t *testing.T) {
 	events, results := CreateSandboxWithProgress(context.Background(), "rlimit-compat",
 		WithImage("alpine"),
 		WithSandboxRlimits(Rlimit{Resource: RlimitNofile, Soft: 4096, Hard: 4096}))
+	for range events {
+		t.Fatal("progress event arrived before the capability check")
+	}
+	if result := <-results; !IsKind(result.Err, ErrUnsupportedOperation) {
+		t.Fatalf("result = %v, want ErrUnsupportedOperation", result.Err)
+	}
+}
+
+func TestSandboxSecretPassthroughRefusesOlderLibraryBeforeProgress(t *testing.T) {
+	requireOlderSandboxLibrary(t)
+	events, results := CreateSandboxWithProgress(context.Background(), "secret-passthrough-compat",
+		WithImage("alpine"), WithSecretDefaults(SecretDefaults{AllowPlaceholdersFor: []string{"api.anthropic.com"}}))
 	for range events {
 		t.Fatal("progress event arrived before the capability check")
 	}

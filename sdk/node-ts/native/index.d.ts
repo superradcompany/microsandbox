@@ -437,6 +437,44 @@ export declare class JobLogStream {
 }
 export type JsJobLogStream = JobLogStream
 
+/** Stream of recorded sandbox events. */
+export declare class EventStream {
+  /** Receive the next event, or null after the stream ends or closes. */
+  recv(): Promise<SandboxEvent | null>
+  /** Close this stream and wake any pending reads. */
+  close(): Promise<void>
+}
+export type JsEventStream = EventStream
+
+/** Recorded sandbox event with category-specific details. */
+export interface SandboxEvent {
+  version: number
+  sandbox: string
+  runId?: number
+  category: string
+  kind: string
+  outcome: "allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough"
+  details: NetworkEventDetails
+  cursor: string
+  timestampMs: number
+}
+
+/** Details of a network policy decision. */
+export interface NetworkEventDetails {
+  destination: string
+  direction: string
+  protocol: string
+  reason?: string
+  peer?: string
+  guestDst?: string
+  secretEnvVar?: string
+  location?: string
+  field?: string
+  method?: string
+  path?: string
+  http2StreamId?: number
+}
+
 /**
  * A streaming subscription for sandbox log entries.
  *
@@ -930,6 +968,10 @@ export declare class RestoreBuilder {
   externalMountPolicy(policy: 'strict' | 'relaxed'): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */
   logLevel(level: string): this
+  /** Set the event filters for this sandbox. */
+  recordEventFilters(filters: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]): this
+  /** Set the event categories to record. */
+  recordEvents(categories: Array<string>): this
   /** Default running user. */
   user(user: string): this
   /**
@@ -1365,12 +1407,14 @@ export declare class Sandbox {
    * entry.
    */
   logStream(opts?: LogStreamOptions | undefined | null): Promise<LogStream>
+  /** Stream structured policy events recorded by a local sandbox. */
+  eventStream(opts?: LogStreamOptions | undefined | null, categories?: Array<string> | undefined | null): Promise<EventStream>
 }
 
 /**
  * Fluent builder for a sandbox. Mirrors `microsandbox::sandbox::SandboxBuilder`
  * 1:1; setters mutate in place and return `this`. Closure-style
- * sub-builders (volume / patch / network / secret / registry / imageWith)
+ * sub-builders (volume / patch / network / secret / secrets / registry / imageWith)
  * receive a fresh napi-wrapped builder, let JS chain on it, and route
  * the result back through the core SDK's closure callback. Sandbox names are
  * limited to 128 UTF-8 bytes.
@@ -1418,8 +1462,12 @@ export declare class SandboxBuilder {
   nestedVirt(enabled: boolean): this
   /** Guest transparent huge-page policy selected at boot. */
   thp(policy: 'always' | 'madvise' | 'never'): this
+  /** Set the event filters for this sandbox. */
+  recordEventFilters(filters: readonly ("network" | { category: "network"; kind?: "dns" | "connection" | "secret"; outcomes?: readonly ("allowed" | "denied" | "substituted" | "blocked" | "blocked_and_logged" | "blocked_and_terminated" | "passthrough")[]; directions?: readonly ("ingress" | "egress" | "any")[] })[]): this
   /** Override log verbosity: `"trace" | "debug" | "info" | "warn" | "error"`. */
   logLevel(level: string): this
+  /** Set the event categories to record. */
+  recordEvents(categories: Array<string>): this
   /** Suppress sandbox logs. */
   quietLogs(): this
   /** Create the sandbox in detached/background mode when enabled. */
@@ -1529,6 +1577,8 @@ export declare class SandboxBuilder {
   vsockDgram(hostPath: string, port: number): this
   /** Add a secret via a callback. */
   secret(configure: (arg: JsSecretBuilder) => JsSecretBuilder): this
+  /** Configure sandbox-wide secret defaults via a callback. */
+  secrets(configure: (arg: JsSecretsBuilder) => JsSecretsBuilder): this
   /**
    * Shorthand: add a secret. Auto-generates the placeholder as
    * `$MSB_<env_var>` and allows substitution only on `allowed_host`.
@@ -1696,6 +1746,15 @@ export declare class SecretBuilder {
   build(): SecretEntry
 }
 export type JsSecretBuilder = SecretBuilder
+
+/** Fluent builder for sandbox-wide secret defaults. */
+export declare class SecretsBuilder {
+  /** Allow a host to receive unchanged secret placeholders by default. Repeated calls add hosts. */
+  allowPlaceholdersFor(host: string): this
+  /** Set the default action for placeholders that cannot be substituted or passed through. */
+  violationAction(action: string): this
+}
+export type JsSecretsBuilder = SecretsBuilder
 
 /** A public URL for one sandbox port. */
 export declare class Service {
@@ -2286,8 +2345,12 @@ export declare function imageList(): Promise<Array<ImageInfo>>
  */
 export declare function imageLoad(inputPath: string, tag?: string | undefined | null): Promise<Array<ImageInfo>>
 
-/** Remove cached image data that is not used by any sandbox or indexed snapshot. */
-export declare function imagePrune(): Promise<ImagePruneReportJs>
+/**
+ * Remove cached image data that is not used by any sandbox or indexed snapshot.
+ * `danglingOnly` removes only manifests with no image reference or pin, and
+ * never removes an image reference.
+ */
+export declare function imagePrune(danglingOnly?: boolean | undefined | null, cacheDir?: string | undefined | null): Promise<ImagePruneReportJs>
 
 /** Summary of artifacts removed by `imagePrune`. */
 export interface ImagePruneReportJs {
@@ -2296,6 +2359,8 @@ export interface ImagePruneReportJs {
   layersRemoved: number
   fsmetaRemoved: number
   vmdkRemoved: number
+  flatRefsRemoved: number
+  flatBlobsRemoved: number
   skippedInUse: number
   bytesReclaimed?: number
 }
@@ -3023,6 +3088,10 @@ export interface StreamOpenResult {
   /** Opaque stream handle. Pass to `streamNext()` and `streamClose()`. */
   handle: bigint
 }
+
+/** Whether this native library supports dangling-only image prune. */
+export declare function supportsCacheDirImagePrune(): boolean
+export declare function supportsDanglingOnlyImagePrune(): boolean
 
 /** Whether this native library understands published-port modification. */
 export declare function supportsPortModification(): boolean

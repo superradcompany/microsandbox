@@ -55,6 +55,8 @@ import { SandboxFsOps } from "./fs.js";
 import {
   LogEntry,
   LogStream,
+  EventStream,
+  type EventStreamOptions,
   type LogReadOptions,
   type LogStreamOptions,
   logEntryFromNapi,
@@ -392,6 +394,9 @@ export class Sandbox implements AsyncDisposable {
 
   /** @internal Wrap native terminals without changing the builder's destination. */
   static fromNativeBuilder(name: string, nb: InstanceType<typeof napi.SandboxBuilder>): SandboxBuilder {
+    if (typeof nb.secrets !== "function") {
+      nb.secrets = () => { throw new UnsupportedError("sandbox-wide secret defaults require an updated native SDK"); };
+    }
     const origCreate = nb.create.bind(nb);
     const origConnectOrCreate = nb.connectOrCreate.bind(nb);
     const origCreateWithPP = nb.createWithPullProgress.bind(nb);
@@ -688,6 +693,18 @@ export class Sandbox implements AsyncDisposable {
     const napiOpts = logStreamOptionsToNapi(opts);
     const raw = await withMappedErrors(() => this.inner.logStream(napiOpts));
     return new LogStream(raw);
+  }
+
+  /** Stream structured policy events recorded by a local sandbox. */
+  async eventStream(opts?: EventStreamOptions): Promise<EventStream> {
+    const open = this.inner.eventStream;
+    if (!open) {
+      throw new Error("Sandbox event streams require a newer Microsandbox native SDK.");
+    }
+    const raw = await withMappedErrors(() =>
+      open.call(this.inner, logStreamOptionsToNapi(opts), opts?.categories),
+    );
+    return new EventStream(raw);
   }
 
   // -- metrics ------------------------------------------------------------

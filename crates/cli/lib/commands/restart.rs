@@ -87,6 +87,7 @@ async fn restart_one(
 
     match restart_action(handle.status_snapshot()) {
         RestartAction::StopThenStart => {
+            handle.validate_restart_event_recording().await?;
             let budget = graceful_stop_budget(context.as_ref(), timeout_secs);
             stop_for_restart(&handle, force, budget, quiet).await?;
             start_for_restart(&handle, name, quiet).await

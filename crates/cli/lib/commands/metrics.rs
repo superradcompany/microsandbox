@@ -467,11 +467,17 @@ fn parse_interval(raw: &str) -> anyhow::Result<Duration> {
         m.trim()
             .parse::<u64>()
             .ok()
-            .map(|mins| Duration::from_secs(mins * 60))
+            .and_then(|mins| mins.checked_mul(60))
+            .map(Duration::from_secs)
     } else if let Some(s) = raw.strip_suffix('s') {
-        s.trim().parse::<f64>().ok().map(Duration::from_secs_f64)
+        s.trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
     } else {
-        raw.parse::<f64>().ok().map(Duration::from_secs_f64)
+        raw.parse::<f64>()
+            .ok()
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
     };
     let interval = parsed
         .filter(|duration| !duration.is_zero())
@@ -554,6 +560,13 @@ mod tests {
         assert!(parse_interval("fast").is_err());
         assert!(parse_interval("0").is_err());
         assert!(parse_interval("").is_err());
+    }
+
+    #[test]
+    fn parse_interval_rejects_values_that_cannot_be_durations() {
+        for raw in ["-1", "-1s", "NaN", "inf", "1e300s", "307445734561825861m"] {
+            assert!(parse_interval(raw).is_err(), "{raw:?} should be rejected");
+        }
     }
 
     #[test]

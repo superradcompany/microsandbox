@@ -12,9 +12,9 @@ use crate::error::to_py_err;
 use crate::exec::{PyExecHandle, PyExecOutput};
 use crate::fs::PySandboxFs;
 use crate::helpers::{
-    apply_fork_volumes, extract_str_enum, is_exact_sdk_type, parse_mount_patches,
-    parse_violation_action_obj, prepare_fork_volumes, restore_builder_from_args,
-    sandbox_builder_from_args, str_enum_member,
+    apply_fork_volumes, extract_str_enum, is_exact_sdk_type, parse_event_categories,
+    parse_mount_patches, parse_violation_action_obj, prepare_fork_volumes,
+    restore_builder_from_args, sandbox_builder_from_args, str_enum_member,
 };
 use crate::metrics::PyMetricsStream;
 use crate::metrics::convert_metrics;
@@ -1401,6 +1401,28 @@ impl PySandbox {
             let sandbox = Self::clone_sandbox(&inner).await?;
             let stream = sandbox.log_stream(&opts).await.map_err(to_py_err)?;
             Ok(crate::logs::PyLogStream::new(stream))
+        })
+    }
+
+    /// Stream structured policy events recorded by a local sandbox.
+    #[pyo3(signature = (*, categories=None, since_ms=None, from_cursor=None, until_ms=None, follow=false))]
+    fn event_stream<'py>(
+        &self,
+        py: Python<'py>,
+        categories: Option<Vec<String>>,
+        since_ms: Option<f64>,
+        from_cursor: Option<String>,
+        until_ms: Option<f64>,
+        follow: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        let opts =
+            crate::logs::parse_event_stream_options(since_ms, from_cursor, until_ms, follow)?
+                .categories(parse_event_categories(categories.unwrap_or_default())?);
+        crate::runtime::future_into_py(py, async move {
+            let sandbox = Self::clone_sandbox(&inner).await?;
+            let stream = sandbox.event_stream(&opts).await.map_err(to_py_err)?;
+            Ok(crate::logs::PyEventStream::new(stream))
         })
     }
 

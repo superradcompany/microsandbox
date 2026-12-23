@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 #[cfg(feature = "net")]
 use microsandbox::HostSecretStore;
+use microsandbox::logs::EventRecordingSelector;
 use microsandbox::sandbox::{
     DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
     IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
     SandboxBuilder, SandboxPolicyPatch, SandboxResourcesPatch, SandboxRuntimeOptionsPatch,
-    SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount,
+    SandboxSpecPatch, SecurityProfile, StatVirtualization, VolumeMount, VsockSpecPatch,
 };
 #[cfg(feature = "net")]
 use microsandbox::sandbox::{
@@ -29,13 +30,11 @@ use serde_json::Value;
 use serde_saphyr::granit_parser::{Event, Parser};
 use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, Options};
 
-#[cfg(any(test, feature = "net"))]
-use crate::commands::common::SandboxOpts;
 use crate::commands::common::{
-    SandboxConfigKind, SandboxConfigSources, materialize_bind_mount, parse_duration_secs,
-    validate_shell,
+    SandboxConfigKind, SandboxConfigSources, SandboxOpts, materialize_bind_mount,
+    parse_duration_secs, parse_vsock_route, validate_shell,
 };
-use crate::ui;
+use crate::{commands::common, ui};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -55,6 +54,9 @@ pub struct ResolvedSandboxConfig {
     #[cfg(test)]
     input: SandboxConfigInput,
     config_patch: SandboxSpecPatch,
+    record_events: Option<Vec<EventRecordingSelector>>,
+    explicit_max_cpus: Option<u8>,
+    explicit_max_memory_mib: Option<u32>,
     config_scripts: BTreeMap<String, String>,
     image: Option<ResolvedImage>,
     registry_auth: Option<RegistryAuth>,
@@ -100,6 +102,12 @@ pub enum ResolvedImage {
     Snapshot(String),
 }
 
+enum ConfigResolution {
+    Launch { replace_file_vsock: bool },
+    Reuse,
+    Check,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Types: Sparse Schema
 //--------------------------------------------------------------------------------------------------
@@ -111,7 +119,9 @@ struct SandboxConfigInput {
     pull_policy: Option<PullPolicyInput>,
     registry: Option<RegistryInput>,
     cpus: Option<u8>,
+    max_cpus: Option<u8>,
     memory: Option<String>,
+    max_memory: Option<String>,
     max_duration: Option<String>,
     idle_timeout: Option<String>,
     rlimits: Option<Vec<RlimitInput>>,
@@ -120,6 +130,8 @@ struct SandboxConfigInput {
     user: Option<String>,
     hostname: Option<String>,
     guest_clock: Option<GuestClockPolicy>,
+    #[config_patch(nested)]
+    events: Option<SandboxEventInput>,
     security: Option<SecurityInput>,
     entrypoint: Option<Vec<String>>,
     cmd: Option<Vec<String>>,
@@ -140,13 +152,24 @@ struct SandboxConfigInput {
     #[config_patch(merge)]
     scripts: Option<BTreeMap<String, String>>,
     ports: Option<Vec<String>>,
+    vsock: Option<VsockInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+struct VsockInput {
+    routes: Vec<String>,
+    #[serde(skip)]
+    base: PathBuf,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ResourceConfigInput {
     cpus: Option<u8>,
+    max_cpus: Option<u8>,
     memory: Option<String>,
+    max_memory: Option<String>,
     max_duration: Option<String>,
     idle_timeout: Option<String>,
     rlimits: Option<Vec<RlimitInput>>,
@@ -160,6 +183,7 @@ struct RuntimeConfigInput {
     user: Option<String>,
     hostname: Option<String>,
     guest_clock: Option<GuestClockPolicy>,
+    events: Option<SandboxEventInput>,
     security: Option<SecurityInput>,
     entrypoint: Option<Vec<String>>,
     cmd: Option<Vec<String>>,
@@ -232,6 +256,12 @@ struct InitInput {
     args: Option<Vec<String>>,
     #[config_patch(merge)]
     env: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
+#[serde(default, deny_unknown_fields)]
+struct SandboxEventInput {
+    record: Option<Vec<EventRecordingSelector>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -610,9 +640,35 @@ impl ResolvedSandboxConfig {
         let mut builder = builder
             .overlay(SandboxConfigPatch::new().spec(self.config_patch.clone()))
             .config_scripts(self.config_scripts.clone());
+        if let Some(selectors) = &self.record_events {
+            builder = builder.record_event_filters(selectors.iter().cloned());
+        }
         if let Some(auth) = self.registry_auth.clone() {
             builder = builder.registry(|registry| registry.auth(auth));
         }
+        Ok(builder)
+    }
+
+    /// Apply flags over this file configuration, keeping separately specified ceilings.
+    pub(crate) fn apply_cli_options(
+        &self,
+        builder: SandboxBuilder,
+        opts: &common::SandboxOpts,
+    ) -> anyhow::Result<SandboxBuilder> {
+        let mut builder = common::apply_sandbox_opts_after_config(builder, opts)?;
+
+        // Changing the starting size through the builder can raise a ceiling.
+        // An explicit ceiling is changed by its corresponding flag.
+        if let Some(max_cpus) = self.explicit_max_cpus.filter(|_| opts.max_cpus.is_none()) {
+            builder = builder.max_cpus(max_cpus);
+        }
+        if let Some(max_memory) = self
+            .explicit_max_memory_mib
+            .filter(|_| opts.max_memory.is_none())
+        {
+            builder = builder.max_memory(max_memory);
+        }
+
         Ok(builder)
     }
 }
@@ -788,12 +844,32 @@ impl<'de> Deserialize<'de> for SecretValueInput {
 
 /// Load and merge the root and scoped sparse configuration inputs.
 pub fn resolve(sources: &SandboxConfigSources) -> anyhow::Result<ResolvedSandboxConfig> {
-    resolve_with_host_sources(sources, true)
+    let mode = ConfigResolution::Launch {
+        replace_file_vsock: false,
+    };
+    resolve_config(sources, mode)
+}
+
+/// Resolve files for a launch that will apply explicit CLI options afterward.
+pub(crate) fn resolve_for_launch(opts: &SandboxOpts) -> anyhow::Result<ResolvedSandboxConfig> {
+    let mode = ConfigResolution::Launch {
+        replace_file_vsock: !opts.vsock.is_empty(),
+    };
+    resolve_config(&opts.config, mode)
+}
+
+/// Find the configured snapshot when deciding whether to reuse a named sandbox.
+pub(crate) fn snapshot_source_for_reuse(sources: &SandboxConfigSources) -> Option<String> {
+    let resolved = resolve_config(sources, ConfigResolution::Reuse).ok()?;
+    match resolved.image {
+        Some(ResolvedImage::Snapshot(source)) => Some(source),
+        _ => None,
+    }
 }
 
 /// Check a complete Sandboxfile without a backend, network, or runtime state.
 pub fn check(sources: &SandboxConfigSources) -> anyhow::Result<()> {
-    let resolved = resolve_with_host_sources(sources, false)?;
+    let resolved = resolve_config(sources, ConfigResolution::Check)?;
     let image = resolved.image.ok_or_else(|| {
         anyhow::anyhow!("missing required sandbox field `image`; set `image` in the checked file")
     })?;
@@ -822,9 +898,9 @@ pub fn check(sources: &SandboxConfigSources) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve_with_host_sources(
+fn resolve_config(
     sources: &SandboxConfigSources,
-    inspect_host_sources: bool,
+    mode: ConfigResolution,
 ) -> anyhow::Result<ResolvedSandboxConfig> {
     let mut input = SandboxConfigInput::default();
     let mut image = None;
@@ -869,7 +945,9 @@ fn resolve_with_host_sources(
                 let scoped = load_typed::<ResourceConfigInput>(&source.path, "resource config")?;
                 SandboxConfigInput {
                     cpus: scoped.cpus,
+                    max_cpus: scoped.max_cpus,
                     memory: scoped.memory,
+                    max_memory: scoped.max_memory,
                     max_duration: scoped.max_duration,
                     idle_timeout: scoped.idle_timeout,
                     rlimits: scoped.rlimits,
@@ -884,6 +962,7 @@ fn resolve_with_host_sources(
                     user: scoped.user,
                     hostname: scoped.hostname,
                     guest_clock: scoped.guest_clock,
+                    events: scoped.events,
                     security: scoped.security,
                     entrypoint: scoped.entrypoint,
                     cmd: scoped.cmd,
@@ -932,11 +1011,24 @@ fn resolve_with_host_sources(
 
     input.normalize();
 
+    // Reuse keeps the running or stored routes. An explicit CLI list replaces the file routes.
+    // Neither operation needs to validate file routes that it will not apply.
+    if matches!(
+        mode,
+        ConfigResolution::Reuse
+            | ConfigResolution::Launch {
+                replace_file_vsock: true
+            }
+    ) {
+        input.vsock = None;
+    }
+
     let config_scripts = input.scripts.clone().unwrap_or_default();
     for name in config_scripts.keys() {
         validate_script_name(name)?;
     }
 
+    let inspect_host_sources = !matches!(mode, ConfigResolution::Check);
     let config_patch = materialize_config_patch(&input, inspect_host_sources)?;
     #[cfg(feature = "net")]
     let config_patch = {
@@ -947,13 +1039,28 @@ fn resolve_with_host_sources(
         )?;
         config_patch.network(network)
     };
+    let record_events = input
+        .events
+        .as_ref()
+        .and_then(|events| events.record.clone());
     #[cfg(not(feature = "net"))]
-    if input.network.is_some() || input.secrets.is_some() || input.secret_violation_action.is_some()
+    if input.network.is_some()
+        || input.secrets.is_some()
+        || input.secret_violation_action.is_some()
+        || record_events
+            .as_ref()
+            .is_some_and(|categories| !categories.is_empty())
     {
         anyhow::bail!("network and secret config require an msb build with networking enabled");
     }
 
     Ok(ResolvedSandboxConfig {
+        record_events,
+        explicit_max_cpus: input.max_cpus,
+        explicit_max_memory_mib: input
+            .max_memory
+            .as_ref()
+            .and(config_patch.resources.max_memory_mib),
         #[cfg(test)]
         input,
         config_patch,
@@ -970,6 +1077,9 @@ fn load_root(path: &Path) -> anyhow::Result<SandboxConfigInput> {
     interpolate_value(&mut value, &mut Vec::new()).map_err(|err| {
         anyhow::anyhow!("invalid sandbox configuration {}: {err}", path.display())
     })?;
+    normalize_root_sections(&mut value).map_err(|err| {
+        anyhow::anyhow!("invalid sandbox configuration {}: {err}", path.display())
+    })?;
     let mut input: SandboxConfigInput = serde_json::from_value(value).map_err(|err| {
         anyhow::anyhow!("invalid sandbox configuration {}: {err}", path.display())
     })?;
@@ -978,6 +1088,40 @@ fn load_root(path: &Path) -> anyhow::Result<SandboxConfigInput> {
     // scoped sources merge so a later network list can replace the root list as documented.
     input.normalize();
     Ok(input)
+}
+
+fn normalize_root_sections(value: &mut Value) -> anyhow::Result<()> {
+    let Some(root) = value.as_object_mut() else {
+        return Ok(());
+    };
+
+    // Normalize each file before layering so flat and nested keys have equal precedence.
+    flatten_root_section::<ResourceConfigInput>(root, "resources")?;
+    flatten_root_section::<RuntimeConfigInput>(root, "runtime")?;
+    flatten_root_section::<FilesystemConfigInput>(root, "filesystem")
+}
+
+fn flatten_root_section<T: DeserializeOwned>(
+    root: &mut serde_json::Map<String, Value>,
+    name: &str,
+) -> anyhow::Result<()> {
+    let Some(section) = root.remove(name) else {
+        return Ok(());
+    };
+    // Use the scoped file's schema to validate field names and types.
+    T::deserialize(&section).map_err(|err| anyhow::anyhow!("`{name}`: {err}"))?;
+
+    let Value::Object(fields) = section else {
+        anyhow::bail!("`{name}` must be a mapping");
+    };
+    for (key, value) in fields {
+        anyhow::ensure!(
+            !root.contains_key(&key),
+            "specify `{key}` or `{name}.{key}`, not both in one file"
+        );
+        root.insert(key, value);
+    }
+    Ok(())
 }
 
 fn load_typed<T: DeserializeOwned>(path: &Path, kind: &str) -> anyhow::Result<T> {
@@ -1244,6 +1388,9 @@ fn absolutize_input(input: &mut SandboxConfigInput, base: PathBuf) {
     if let Some(patches) = &mut input.patches {
         absolutize_patch_inputs(patches, &base);
     }
+    if let Some(vsock) = &mut input.vsock {
+        vsock.base = base;
+    }
 }
 
 fn absolutize_filesystem_input(input: &mut FilesystemConfigInput, base: PathBuf) {
@@ -1381,11 +1528,26 @@ fn materialize_config_patch(
 
     let mut resources = SandboxResourcesPatch::new();
     if let Some(cpus) = input.cpus {
-        resources = resources.cpus(cpus).max_cpus(cpus);
+        resources = resources.cpus(cpus);
     }
-    if let Some(memory) = &input.memory {
-        let memory = parse_size("memory", memory)?;
-        resources = resources.memory_mib(memory).max_memory_mib(memory);
+    if let Some(max_cpus) = input.max_cpus.or(input.cpus) {
+        resources = resources.max_cpus(max_cpus);
+    }
+    let memory = input
+        .memory
+        .as_deref()
+        .map(|value| parse_size("memory", value))
+        .transpose()?;
+    if let Some(memory) = memory {
+        resources = resources.memory_mib(memory);
+    }
+    let max_memory = input
+        .max_memory
+        .as_deref()
+        .map(|value| parse_size("max_memory", value))
+        .transpose()?;
+    if let Some(max_memory) = max_memory.or(memory) {
+        resources = resources.max_memory_mib(max_memory);
     }
     config_patch = config_patch.resources(resources);
 
@@ -1458,6 +1620,15 @@ fn materialize_config_patch(
         config_patch = config_patch.init(materialize_init(value)?);
     }
     config_patch = config_patch.runtime(runtime);
+
+    if let Some(vsock) = &input.vsock {
+        let routes = vsock
+            .routes
+            .iter()
+            .map(|route| parse_vsock_route(route, "vsock", Some(&vsock.base)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        config_patch = config_patch.vsock(VsockSpecPatch::new().routes(routes));
+    }
 
     if let Some(mounts) = &input.mounts {
         config_patch = config_patch.mounts(
@@ -2588,6 +2759,8 @@ shell: "/bin/sh"
 user: "lower"
 hostname: "lower"
 guest_clock: sync
+events:
+  record: [network]
 security: default
 entrypoint: ["lower-entrypoint"]
 cmd: ["lower-command"]
@@ -2624,6 +2797,8 @@ shell: "/bin/bash"
 user: "higher"
 hostname: "higher"
 guest_clock: "off"
+events:
+  record: []
 security: restricted
 entrypoint: ["higher-entrypoint"]
 cmd: ["higher-command"]
@@ -2646,6 +2821,7 @@ patches:
 image: "python:3.12"
 pull_policy: always
 registry: { username: higher, password_env: PATH }
+events: {}
 "#,
         );
 
@@ -2674,7 +2850,9 @@ registry: { username: higher, password_env: PATH }
             pull_policy,
             registry,
             cpus,
+            max_cpus,
             memory,
+            max_memory,
             max_duration,
             idle_timeout,
             rlimits,
@@ -2683,6 +2861,7 @@ registry: { username: higher, password_env: PATH }
             user,
             hostname,
             guest_clock,
+            events,
             security,
             entrypoint,
             cmd,
@@ -2697,6 +2876,7 @@ registry: { username: higher, password_env: PATH }
             secret_violation_action,
             scripts,
             ports,
+            vsock,
         } = resolved.input;
 
         assert!(matches!(image, Some(ImageInput::String(value)) if value == "python:3.12"));
@@ -2704,8 +2884,11 @@ registry: { username: higher, password_env: PATH }
         let registry = registry.unwrap();
         assert_eq!(registry.username.as_deref(), Some("higher"));
         assert_eq!(registry.password_env.as_deref(), Some("PATH"));
+        assert_eq!(events.unwrap().record, Some(vec![]));
         assert_eq!(cpus, Some(2));
+        assert!(max_cpus.is_none());
         assert_eq!(memory.as_deref(), Some("2G"));
+        assert!(max_memory.is_none());
         assert_eq!(max_duration.as_deref(), Some("3m"));
         assert_eq!(idle_timeout.as_deref(), Some("4m"));
         let rlimits = rlimits.unwrap();
@@ -2751,6 +2934,7 @@ registry: { username: higher, password_env: PATH }
         assert!(secret_violation_action.is_none());
         assert_eq!(scripts.unwrap()["inherited"], "echo lower");
         assert!(ports.is_none());
+        assert!(vsock.is_none());
     }
 
     #[test]
@@ -3949,6 +4133,100 @@ secrets:
     }
 
     #[tokio::test]
+    async fn nested_flat_and_scoped_configs_merge_with_explicit_ceilings() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("config");
+        fs::create_dir(&subdir).unwrap();
+        let root = write_config(
+            &subdir,
+            "Sandboxfile",
+            r#"
+image: alpine
+resources: { cpus: 2, max_cpus: 8, memory: "1G" }
+runtime:
+  workdir: "/app"
+  env: { KEEP: "yes", MODE: "before" }
+  events: { record: [] }
+filesystem:
+  mounts:
+    - bind: "./data"
+      target: /data
+"#,
+        );
+        let flat = write_config(
+            dir.path(),
+            "flat.yaml",
+            "cpus: 4\nworkdir: /overridden\nenv: { MODE: after }\n",
+        );
+        let scoped = write_config(dir.path(), "resources.yaml", "max_memory: 4G\nmemory: 2G\n");
+        let sources = SandboxConfigSources::default()
+            .source(SandboxConfigKind::Root, root)
+            .source(SandboxConfigKind::Root, flat)
+            .source(SandboxConfigKind::Resources, scoped);
+
+        let resolved = resolve(&sources).unwrap();
+        let builder = resolved.apply(SandboxBuilder::new("nested")).unwrap();
+        let config = builder.build().await.unwrap();
+
+        assert_eq!(resolved.record_events, Some(vec![]));
+        assert_eq!(config.spec.resources.cpus, 4);
+        assert_eq!(config.spec.resources.max_cpus, 8);
+        assert_eq!(config.spec.resources.memory_mib, 2048);
+        assert_eq!(config.spec.resources.max_memory_mib, 4096);
+        assert_eq!(config.spec.runtime.workdir.as_deref(), Some("/overridden"));
+        assert_eq!(resolved.input.env.as_ref().unwrap()["KEEP"], "yes");
+        assert_eq!(resolved.input.env.as_ref().unwrap()["MODE"], "after");
+        assert!(matches!(
+            &resolved.input.mounts.as_ref().unwrap()[0],
+            MountInput::Object(mount) if mount.bind.as_deref() ==
+                Some(fs::canonicalize(&subdir).unwrap().join("./data").as_path())
+        ));
+
+        let opts = SandboxOpts {
+            cpus: Some(9),
+            memory: Some("5G".into()),
+            ..Default::default()
+        };
+        let builder = resolved.apply(SandboxBuilder::new("nested-cli")).unwrap();
+        let error = resolved
+            .apply_cli_options(builder, &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("max_cpus 8"));
+
+        let opts = SandboxOpts {
+            max_cpus: Some(10),
+            ..opts
+        };
+        let builder = resolved.apply(SandboxBuilder::new("nested-cli")).unwrap();
+        let error = resolved
+            .apply_cli_options(builder, &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("max_memory 4096 MiB"));
+
+        let opts = SandboxOpts {
+            max_memory: Some("6G".into()),
+            ..opts
+        };
+        let builder = resolved.apply(SandboxBuilder::new("nested-cli")).unwrap();
+        let config = resolved
+            .apply_cli_options(builder, &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(config.spec.resources.cpus, 9);
+        assert_eq!(config.spec.resources.max_cpus, 10);
+        assert_eq!(config.spec.resources.memory_mib, 5120);
+        assert_eq!(config.spec.resources.max_memory_mib, 6144);
+    }
+
+    #[tokio::test]
     async fn cli_scalars_override_files_and_select_the_script_shell() {
         let dir = tempfile::tempdir().unwrap();
         let root = write_config(
@@ -3986,6 +4264,119 @@ scripts: { start: "python app.py" }
             config.spec.runtime.scripts["start"],
             "#!/bin/bash\npython app.py\n"
         );
+    }
+
+    #[test]
+    fn ignored_vsock_route_does_not_hide_snapshot_source() {
+        #[cfg(unix)]
+        let (foreign, local) = (r"\\.\pipe\service:5000", "/run/service.sock:5000");
+        #[cfg(windows)]
+        let (foreign, local) = ("/run/service.sock:5000", r"\\.\pipe\service:5000");
+
+        let dir = tempfile::tempdir().unwrap();
+        let contents = format!("image: {{snapshot: history}}\nvsock: ['{foreign}']\n");
+        let file = write_config(dir.path(), "Sandboxfile", &contents);
+        let opts = SandboxOpts {
+            config: SandboxConfigSources::default().source(SandboxConfigKind::Root, file),
+            vsock: vec![local.into()],
+            ..Default::default()
+        };
+
+        let error = check(&opts.config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("vsock host path must be absolute")
+        );
+
+        assert_eq!(
+            snapshot_source_for_reuse(&opts.config).as_deref(),
+            Some("history")
+        );
+
+        let resolved = resolve_for_launch(&opts).unwrap();
+        assert_eq!(resolved.snapshot_source(), Some("history"));
+        assert!(resolved.config_patch.vsock.routes.is_none());
+
+        let image = write_config(dir.path(), "image.yaml", "image: alpine\n");
+        let sources = opts.config.source(SandboxConfigKind::Root, image);
+        assert_eq!(snapshot_source_for_reuse(&sources), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vsock_file_and_cli_lists_replace_earlier_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let override_dir = dir.path().join("override");
+        fs::create_dir(&override_dir).unwrap();
+        let base = write_config(
+            dir.path(),
+            "base.yaml",
+            "image: alpine\nvsock: ['/run/base.sock:5000', '/run/removed.sock:5001']\n",
+        );
+        let later = write_config(
+            &override_dir,
+            "later.yaml",
+            "vsock: ['./link/../later.sock:5000', '/run/events.sock:5000/dgram']\n",
+        );
+        let empty = write_config(dir.path(), "empty.yaml", "vsock: []\n");
+        let sources = SandboxConfigSources::default()
+            .source(SandboxConfigKind::Root, base)
+            .source(SandboxConfigKind::Root, later);
+
+        let layered = resolve(&sources)
+            .unwrap()
+            .apply(SandboxBuilder::new("vsock-layered"))
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let routes = &layered.spec.vsock.routes;
+        assert_eq!(routes.len(), 2);
+        let expected = fs::canonicalize(&override_dir)
+            .unwrap()
+            .join("./link/../later.sock");
+        assert_eq!(routes[0].host_socket.as_os_str(), expected.as_os_str());
+        assert_eq!(routes[0].port, 5000);
+        assert_eq!(
+            routes[0].socket_type,
+            microsandbox::sandbox::VsockSocketType::Stream
+        );
+        assert_eq!(routes[1].host_socket, Path::new("/run/events.sock"));
+        assert_eq!(routes[1].port, 5000);
+        assert_eq!(
+            routes[1].socket_type,
+            microsandbox::sandbox::VsockSocketType::Dgram
+        );
+
+        let opts = SandboxOpts {
+            config: sources,
+            vsock: vec!["/run/cli.sock:5000".into(), "/run/extra.sock:5002".into()],
+            ..Default::default()
+        };
+        let builder = resolve_for_launch(&opts)
+            .unwrap()
+            .apply(SandboxBuilder::new("vsock-cli"))
+            .unwrap();
+        let overridden = crate::commands::common::apply_sandbox_opts_after_config(builder, &opts)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let routes = &overridden.spec.vsock.routes;
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].host_socket, Path::new("/run/cli.sock"));
+        assert_eq!(routes[1].host_socket, Path::new("/run/extra.sock"));
+
+        let sources = opts.config.source(SandboxConfigKind::Root, empty);
+        let cleared = resolve(&sources)
+            .unwrap()
+            .apply(SandboxBuilder::new("vsock-cleared"))
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert!(cleared.spec.vsock.is_empty());
     }
 
     #[cfg(feature = "net")]

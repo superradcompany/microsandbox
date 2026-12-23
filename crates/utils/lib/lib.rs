@@ -3,6 +3,7 @@
 pub mod copy;
 #[cfg(windows)]
 pub mod elevation_share;
+pub mod event_retention;
 pub mod extent;
 pub mod format;
 pub mod log_text;

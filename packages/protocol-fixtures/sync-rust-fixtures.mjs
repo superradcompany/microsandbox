@@ -8,6 +8,10 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 const copies = [
   ["packages/protocol-fixtures/control-v1.json", "crates/protocol/tests/fixtures/control-v1.json"],
   ...[
+    "packages/microsandbox-types/rust/lib/fixtures/sandbox-events-v1.json",
+    "sdk/rust/lib/logs/fixtures/sandbox-events-v1.json",
+  ].map(destination => ["packages/protocol-fixtures/sandbox-events-v1.json", destination]),
+  ...[
     "crates/protocol/tests/fixtures/legacy_control_records.rs",
     "crates/runtime/tests/fixtures/legacy_control_records.rs",
     "packages/control-client/rust/tests/fixtures/legacy_control_records.rs",
