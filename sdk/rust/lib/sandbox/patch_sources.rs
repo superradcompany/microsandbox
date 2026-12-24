@@ -7,8 +7,10 @@ use std::fs::Permissions;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::num::NonZero;
+#[cfg(all(unix, not(target_os = "linux")))]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf, absolute};
 use std::sync::Arc;
 
@@ -314,6 +316,7 @@ impl Budget {
         destination: &Path,
         depth: usize,
     ) -> io::Result<()> {
+        #[cfg(not(target_os = "linux"))]
         let source_device = device(&file).map_err(|err| path_error(source, err))?;
 
         #[cfg(unix)]
@@ -358,8 +361,14 @@ impl Budget {
                 } else {
                     files::SourceKind::Regular
                 };
-                files::open_child(&file, &name, kind)
-                    .map_err(|err| path_error(&source_child, err))?
+                files::open_child(&file, &name, kind).map_err(|err| {
+                    let err = if err.raw_os_error() == Some(libc::EXDEV) {
+                        io::Error::other("copy source crosses a filesystem")
+                    } else {
+                        err
+                    };
+                    path_error(&source_child, err)
+                })?
             };
 
             #[cfg(not(target_os = "linux"))]
@@ -384,6 +393,10 @@ impl Budget {
                     .into_std()
             };
 
+            // Linux open_child already enforces the mount boundary with
+            // openat2(RESOLVE_NO_XDEV); st_dev may legitimately differ between
+            // lower and upper layers of the same overlayfs mount.
+            #[cfg(not(target_os = "linux"))]
             if device(&child).map_err(|err| path_error(&source_child, err))? != source_device {
                 return Err(path_error(
                     &source_child,
@@ -450,6 +463,7 @@ fn path_error(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn device(file: &File) -> io::Result<u64> {
     #[cfg(unix)]
     {
