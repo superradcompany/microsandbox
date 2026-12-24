@@ -24,6 +24,8 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(feature = "engine")]
 use std::time::Duration;
 
+#[cfg(feature = "engine")]
+use hickory_proto::rr::Name;
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 
@@ -442,6 +444,43 @@ impl NetworkPolicy {
                 continue;
             }
             if matches_destination(&rule.destination, addr, shared) {
+                return Some(rule.action);
+            }
+        }
+        None
+    }
+
+    /// Evaluate only explicit domain egress rules for a DNS name and ignore the
+    /// policy default. The local-name check uses this distinction so rules that
+    /// merely open DNS, such as `Any` or `Group::Host`, never admit `.local`.
+    ///
+    /// Protocol and port filters do not apply, as in [`Self::evaluate_dns_query`].
+    /// Labels are compared rather than text, so an escaped dot inside a label
+    /// cannot pass for a zone boundary.
+    #[cfg(feature = "engine")]
+    pub(crate) fn evaluate_explicit_dns_name(&self, name: &Name) -> Option<Action> {
+        for rule in &self.rules {
+            if !matches!(rule.direction, Direction::Egress | Direction::Any) {
+                continue;
+            }
+            let (Destination::Domain(target) | Destination::DomainSuffix(target)) =
+                &rule.destination
+            else {
+                continue;
+            };
+            let Ok(target) = target.as_str().parse::<Name>() else {
+                continue;
+            };
+
+            let matched = if matches!(rule.destination, Destination::Domain(_)) {
+                target.eq_ignore_root(name)
+            } else {
+                // The CLI and rule builder reject single-label suffixes, but a
+                // directly built or deserialized policy can contain one. It
+                // still denies; it must not admit a whole top-level zone.
+                target.zone_of(name) && (rule.action.is_deny() || target.iter().count() > 1)
+            };
+            if matched {
                 return Some(rule.action);
             }
         }

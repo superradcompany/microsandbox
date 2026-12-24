@@ -67,6 +67,7 @@ pub(super) struct NamePolicy<'a> {
     boundaries: OnceCell<Boundaries>,
     hostnames: OnceCell<HashMap<IpAddr, Vec<String>>>,
     discovery: OnceCell<bool>,
+    platform_discovery: OnceCell<bool>,
     ranges: RefCell<HashMap<AddressRange, bool>>,
 }
 
@@ -98,17 +99,17 @@ impl<'a> NamePolicy<'a> {
             boundaries: OnceCell::new(),
             hostnames: OnceCell::new(),
             discovery: OnceCell::new(),
+            platform_discovery: OnceCell::new(),
             ranges: RefCell::new(HashMap::new()),
         }
     }
 
     pub(super) fn allows_name(&self, name: &Name) -> bool {
-        if name
-            .iter()
-            .next_back()
-            .is_some_and(|label| label.eq_ignore_ascii_case(b"local"))
-        {
-            return *self.discovery.get_or_init(|| self.broad_private_access());
+        if is_local_name(name) {
+            return self.domain_rule_admits(name)
+                || *self
+                    .discovery
+                    .get_or_init(|| self.covers_private_ranges(|addr| self.admits(addr)));
         }
         let Some(range) = reverse_range(name) else {
             return true;
@@ -125,6 +126,29 @@ impl<'a> NamePolicy<'a> {
         // the same zone, and must not repeat a whole-cache proof in one reply.
         self.ranges.borrow_mut().insert(range, allowed);
         allowed
+    }
+
+    /// Whether an explicit tenant domain rule admits this `.local` name.
+    ///
+    /// The configured resolver can belong to the host operator, so the platform
+    /// policy must open the name too: by its own domain rule, or by broad
+    /// private-network access. This never authorizes an address.
+    pub(super) fn domain_rule_admits(&self, name: &Name) -> bool {
+        if !is_local_name(name)
+            || self.tenant.evaluate_explicit_dns_name(name) != Some(Action::Allow)
+        {
+            return false;
+        }
+        let Some(platform) = self.platform else {
+            return true;
+        };
+
+        match platform.evaluate_explicit_dns_name(name) {
+            Some(action) => action.is_allow(),
+            None => *self
+                .platform_discovery
+                .get_or_init(|| self.platform_broad_access(platform)),
+        }
     }
 
     pub(super) fn allows_address(&self, addr: IpAddr) -> bool {
@@ -207,7 +231,15 @@ impl<'a> NamePolicy<'a> {
         })
     }
 
-    fn broad_private_access(&self) -> bool {
+    fn platform_broad_access(&self, policy: &NetworkPolicy) -> bool {
+        self.covers_private_ranges(|addr| {
+            [Protocol::Tcp, Protocol::Udp]
+                .into_iter()
+                .any(|protocol| self.floor_allows(policy, addr, protocol))
+        })
+    }
+
+    fn covers_private_ranges(&self, admits: impl Fn(IpAddr) -> bool) -> bool {
         // The Private profile deliberately excludes Host and LinkLocal. Require
         // every native Private segment, not those other groups, so normal
         // --net private remains useful. Returned host/link-local records still
@@ -234,7 +266,7 @@ impl<'a> NamePolicy<'a> {
                 };
                 translated
                     || !matches_group(DestinationGroup::Private, addr, self.shared)
-                    || self.admits(addr)
+                    || admits(addr)
             })
         })
     }
@@ -362,6 +394,12 @@ impl Boundaries {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+fn is_local_name(name: &Name) -> bool {
+    name.iter()
+        .next_back()
+        .is_some_and(|label| label.eq_ignore_ascii_case(b"local"))
+}
 
 fn push_span(points: &mut Vec<u128>, first: u128, last: u128) {
     points.push(first);
@@ -511,6 +549,95 @@ mod tests {
         assert!(!allow_name(&policy, "11.in-addr.arpa."));
         assert!(!allow_name(&policy, &reverse("2001:4860:1234::2")));
         assert!(allow_name(&policy, "4.33.23.11.in-addr.arpa."));
+    }
+
+    #[test]
+    fn explicit_domain_rules_admit_only_the_local_names_they_cover() {
+        let shared = SharedState::new(4);
+        let exact = NetworkPolicy::from_profiles([NetworkProfile::Public])
+            .allow_domain("wiki.corp.local")
+            .unwrap();
+        let suffix = NetworkPolicy::from_profiles([NetworkProfile::Public])
+            .allow_domain_suffix("corp.local")
+            .unwrap();
+        for (name, by_exact, by_suffix) in [
+            ("Wiki.Corp.LOCAL.", true, true),
+            ("deep.wiki.corp.local.", false, true),
+            ("db.corp.local.", false, true),
+            ("corp.local.", false, true),
+            ("evilcorp.local.", false, false),
+            ("printer.local.", false, false),
+            ("local.", false, false),
+            // One label containing a dot is not a host below `corp.local`.
+            ("printer\\.corp.local.", false, false),
+            ("wiki\\.corp.local.", false, false),
+        ] {
+            for (tenant, expected) in [(&exact, by_exact), (&suffix, by_suffix)] {
+                let policy = NamePolicy::new(tenant, None, &shared);
+                assert_eq!(allow_name(&policy, name), expected, "{name}");
+                assert!(!policy.allows_address("10.20.0.5".parse().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn local_names_need_an_explicit_ordered_domain_allow() {
+        let shared = SharedState::new(4);
+        let allows = |tenant: &NetworkPolicy, name: &str| {
+            allow_name(&NamePolicy::new(tenant, None, &shared), name)
+        };
+
+        let mut tenant = NetworkPolicy::allow_all();
+        tenant.rules.extend([
+            Rule::allow_dns(),
+            Rule::allow_egress(Destination::Any),
+            Rule::allow_ingress(Destination::Domain("wiki.corp.local".parse().unwrap())),
+        ]);
+        assert!(!allows(&tenant, "wiki.corp.local."));
+
+        let tenant = NetworkPolicy::none()
+            .allow_domain_suffix("corp.local")
+            .unwrap()
+            .deny_domain("secret.corp.local")
+            .unwrap();
+        assert!(allows(&tenant, "wiki.corp.local."));
+        assert!(!allows(&tenant, "secret.corp.local."));
+
+        let mut tenant = NetworkPolicy::none()
+            .allow_domain("wiki.corp.local")
+            .unwrap();
+        tenant.rules[0].protocols = vec![Protocol::Tcp];
+        tenant.rules[0].ports = vec![crate::policy::PortRange::single(443)];
+        assert!(allows(&tenant, "wiki.corp.local."));
+
+        let tenant = NetworkPolicy::none().allow_domain_suffix("local").unwrap();
+        assert!(!allows(&tenant, "printer.local."));
+        assert!(!allows(&tenant, "_services._dns-sd._udp.local."));
+    }
+
+    #[test]
+    fn platform_policy_limits_tenant_domain_rules_for_local_names() {
+        let shared = SharedState::new(4);
+        let tenant = NetworkPolicy::none()
+            .allow_domain("wiki.corp.local")
+            .unwrap();
+        let public = NetworkPolicy::from_profiles([NetworkProfile::Public]);
+        let private = NetworkPolicy::from_profiles([NetworkProfile::Private]);
+        for (platform, expected) in [
+            (public.clone(), false),
+            (private.clone(), true),
+            (NetworkPolicy::allow_all(), true),
+            (public.allow_domain_suffix("corp.local").unwrap(), true),
+            (private.deny_domain("wiki.corp.local").unwrap(), false),
+        ] {
+            let policy = NamePolicy::new(&tenant, Some(&platform), &shared);
+            assert_eq!(
+                allow_name(&policy, "wiki.corp.local."),
+                expected,
+                "{platform:?}"
+            );
+            assert!(!allow_name(&policy, "printer.local."));
+        }
     }
 
     #[test]

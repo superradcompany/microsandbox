@@ -89,6 +89,20 @@ msb run alpine --pull never \
 
 Nameserver settings select the default upstreams. Applications can request another resolver if network policy allows it, and DNS over HTTPS looks like ordinary HTTPS. Pair corporate DNS with destination restrictions when all lookups must follow company policy. See [DNS configuration](/networking/dns) for SDK examples and transport behavior.
 
+<Accordion title="Example: an internal .local zone">
+  Names under `.local` are refused by default because they can expose devices on the host's network. If your company serves a `.local` zone through ordinary DNS, allow each name and its address:
+
+  ```bash
+  msb run alpine --pull never \
+    --dns-nameserver 10.20.0.53 \
+    --net-default deny \
+    --net-rule "allow@dns,allow@wiki.corp.local,allow@10.20.30.40" \
+    -- nslookup wiki.corp.local
+  ```
+
+  Use `allow@*.corp.local` to cover the whole zone. See [network defenses](/security/network#dns-rebinding) for aliases and shared hosts.
+</Accordion>
+
 <Accordion title="Example: Tailscale MagicDNS">
   Use the service's full [MagicDNS name](https://tailscale.com/docs/features/magicdns). A reachable host [Quad100 resolver](https://tailscale.com/docs/reference/quad100) can be an explicit upstream; validate it for the installed client mode.
 

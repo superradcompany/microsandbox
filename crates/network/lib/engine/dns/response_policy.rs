@@ -59,7 +59,7 @@ pub(super) fn filter_response(
     if denied.is_empty() && !signature_denied {
         return true;
     }
-    if !complete_answer(query, response) {
+    if !complete_answer(query, response) && !complete_empty_answer(policy, query, response) {
         return false;
     }
 
@@ -357,6 +357,41 @@ fn complete_answer(query: &Message, response: &Message) -> bool {
         };
         owner = next;
     }
+}
+
+/// Recognize "this name has no such record" for a `.local` name that a domain
+/// rule admits. A rule for one host does not admit its zone, whose SOA comes with
+/// every empty reply. Refusing that reply would turn it into NXDOMAIN, and some
+/// stub resolvers then also discard the host's address from the other family.
+///
+/// The SOA separates an empty answer from a referral, which must stay refused.
+fn complete_empty_answer(policy: &NamePolicy<'_>, query: &Message, response: &Message) -> bool {
+    let [question] = query.queries.as_slice() else {
+        return false;
+    };
+    if query.metadata.op_code != OpCode::Query
+        || response.metadata.response_code != ResponseCode::NoError
+        || response.metadata.truncation
+    {
+        return false;
+    }
+
+    let mut owner = question.name();
+    for record in &response.answers {
+        let RData::CNAME(target) = &record.data else {
+            return false;
+        };
+        if &record.name != owner || record.dns_class != question.query_class() {
+            return false;
+        }
+        owner = &target.0;
+    }
+
+    policy.domain_rule_admits(owner)
+        && response
+            .authorities
+            .iter()
+            .any(|record| matches!(record.data, RData::SOA(_)) && record.name.zone_of(owner))
 }
 
 fn dname_substitution(record: &Record, owner: &Name) -> Option<Name> {
@@ -793,6 +828,79 @@ mod tests {
         response
             .authorities
             .push(record("printer.local.", RData::NS(NS(name("ns.example.")))));
+        assert!(!filter_response(&policy, &query, &mut response, true));
+    }
+
+    #[test]
+    fn empty_answers_drop_zone_data_only_for_rule_admitted_local_names() {
+        let shared = SharedState::new(4);
+        let tenant = NetworkPolicy::from_profiles([NetworkProfile::Public])
+            .allow_domains(["wiki.corp.local", "web.corp.local"])
+            .unwrap();
+        let policy = NamePolicy::new(&tenant, None, &shared);
+        let soa = |zone: &str| {
+            let host = name("ns1.corp.local.");
+            record(
+                zone,
+                RData::SOA(SOA::new(host.clone(), host, 1, 2, 3, 4, 5)),
+            )
+        };
+        let alias = |owner: &str, target: &str| record(owner, RData::CNAME(CNAME(name(target))));
+        let empty = |question: &str, answers: Vec<Record>, authority: Record| {
+            let (mut query, mut response) = pair();
+            query.queries = vec![Query::query(name(question), RecordType::AAAA)];
+            response.queries = query.queries.clone();
+            response.answers = answers;
+            response.authorities = vec![authority];
+            response.additionals = vec![record(
+                "ns1.corp.local.",
+                RData::A(A("10.20.0.2".parse().unwrap())),
+            )];
+            (query, response)
+        };
+
+        for (question, answers) in [
+            ("wiki.corp.local.", vec![]),
+            (
+                "wiki.corp.local.",
+                vec![alias("wiki.corp.local.", "web.corp.local.")],
+            ),
+            (
+                "public.example.",
+                vec![alias("public.example.", "wiki.corp.local.")],
+            ),
+        ] {
+            let (query, mut response) = empty(question, answers.clone(), soa("corp.local."));
+            assert!(filter_response(&policy, &query, &mut response, true));
+            assert_eq!(response.answers, answers);
+            assert!(response.authorities.is_empty() && response.additionals.is_empty());
+        }
+
+        let referral = record("corp.local.", RData::NS(NS(name("ns1.corp.local."))));
+        for (question, answers, authority) in [
+            ("wiki.corp.local.", vec![], referral),
+            ("wiki.corp.local.", vec![], soa("other.local.")),
+            ("public.example.", vec![], soa("example.")),
+            (
+                "wiki.corp.local.",
+                vec![alias("wiki.corp.local.", "db.corp.local.")],
+                soa("corp.local."),
+            ),
+            (
+                "wiki.corp.local.",
+                vec![alias("web.corp.local.", "wiki.corp.local.")],
+                soa("corp.local."),
+            ),
+        ] {
+            let (query, mut response) = empty(question, answers, authority);
+            assert!(
+                !filter_response(&policy, &query, &mut response, true),
+                "{response:?}"
+            );
+        }
+
+        let (query, mut response) = empty("wiki.corp.local.", vec![], soa("corp.local."));
+        response.metadata.truncation = true;
         assert!(!filter_response(&policy, &query, &mut response, true));
     }
 
