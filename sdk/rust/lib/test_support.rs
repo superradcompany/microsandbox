@@ -1,16 +1,29 @@
 //! Fixture decoding, isolated backend construction, a scripted HTTP server, and synchronization
 //! for crate unit tests.
 
+#[cfg(all(feature = "local", target_os = "linux"))]
+use std::{fs::File, path::Path};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
+#[cfg(all(feature = "local", target_os = "linux"))]
+use microsandbox_db::{
+    DbWriteConnection,
+    entity::{run, writeback_allocation},
+};
 use microsandbox_protocol::{
     codec,
     core::Ready,
     message::{Message, MessageType},
 };
+#[cfg(all(feature = "local", target_os = "linux"))]
+use microsandbox_runtime::writeback_recovery::private_lease_dir;
+#[cfg(all(feature = "local", target_os = "linux"))]
+use microsandbox_utils::process_lock;
+#[cfg(all(feature = "local", target_os = "linux"))]
+use sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use crate::agent::{AgentClient, AgentConnection};
@@ -154,4 +167,55 @@ pub(crate) fn local_backend_builder(
         .config_path(home.join("config.json"))
         .managed_config_path(home.join("managed.json"))
         .home(home)
+}
+
+/// Charge a finished run with an allocation from an earlier boot, backed by a lease file in the
+/// sandbox's private directory.
+#[cfg(all(feature = "local", target_os = "linux"))]
+pub(crate) async fn insert_private_writeback_lease(
+    db: &DbWriteConnection,
+    sandbox_id: i32,
+    sandbox_dir: &Path,
+) -> File {
+    let run_id = run::ActiveModel {
+        sandbox_id: Set(sandbox_id),
+        status: Set(run::RunStatus::Terminated),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+    .id;
+    let id = format!("{run_id:032x}");
+    let lease_name = format!("{id}.lock");
+
+    let lease_dir = private_lease_dir(sandbox_dir);
+    std::fs::create_dir_all(&lease_dir).unwrap();
+    let lease = process_lock::create_new_lock_file(&lease_dir.join(&lease_name)).unwrap();
+    writeback_allocation::ActiveModel {
+        id: Set(id),
+        run_id: Set(run_id),
+        lease_name: Set(lease_name),
+        per_disk_limit_bytes: Set(512 * 1024 * 1024),
+        disk_count: Set(1),
+        reserved_bytes: Set(512 * 1024 * 1024),
+        pool_bytes: Set(512 * 1024 * 1024),
+        boot_id: Set("00000000-0000-0000-0000-000000000000".to_string()),
+        backing_devices: Set("0:0".to_string()),
+        created_at: Set(chrono::Utc::now().naive_utc()),
+    }
+    .insert(db)
+    .await
+    .unwrap();
+
+    lease
+}
+
+/// Count the allocations still charged to the host writeback pool.
+#[cfg(all(feature = "local", target_os = "linux"))]
+pub(crate) async fn writeback_allocation_count(db: &DbWriteConnection) -> u64 {
+    writeback_allocation::Entity::find()
+        .count(db)
+        .await
+        .unwrap()
 }

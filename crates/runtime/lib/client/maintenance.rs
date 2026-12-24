@@ -31,7 +31,7 @@ use microsandbox_db::{
         sandbox::{self as sandbox_entity, SandboxStatus},
     },
 };
-use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
+use microsandbox_utils::{SECRETS_SUBDIR, process_lock, resolve_home};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult,
@@ -43,6 +43,7 @@ use tokio::task;
 use crate::ipc::SandboxSocketPaths;
 #[cfg(unix)]
 use crate::launch::BOOTSTRAP_ROOTFS_DIR;
+use crate::writeback_recovery::{private_lease_dir, recover_sandbox_allocations, shared_lease_dir};
 use crate::{RuntimeError, RuntimeResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -107,6 +108,9 @@ pub enum CleanupOutcome {
 
     /// Runtime socket cleanup failed; the row remains so cleanup can retry.
     ArtifactRemoveFailed,
+
+    /// Writeback lease recovery failed; the row remains so cleanup can retry.
+    LeaseRecoveryFailed,
 
     /// The sandbox row was already gone (cleaned by another runtime).
     AlreadyGone,
@@ -452,6 +456,17 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
         return Ok(CleanupOutcome::ArtifactRemoveFailed);
     }
 
+    // The exit observer can still hold a lease it failed to release. Leave it for
+    // a later sweep, once this process and its lock are gone.
+    if let Err(err) = recover_private_writeback_leases(db, run_dir, &dir, sandbox.id).await {
+        tracing::warn!(
+            sandbox = %sandbox.name,
+            error = %err,
+            "ephemeral cleanup failed to recover writeback leases; keeping row for retry"
+        );
+        return Ok(CleanupOutcome::LeaseRecoveryFailed);
+    }
+
     // Remove the on-disk state before deleting the DB row. If this fails, the
     // DB row remains and the cleanup remains visible/retryable. Missing
     // directories count as success so a crash between directory removal and
@@ -487,6 +502,32 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
     cleanup_managed_secrets(run_dir, managed_refs).await;
 
     Ok(CleanupOutcome::Removed)
+}
+
+/// Recover writeback allocations whose lease files are deleted with the sandbox directory.
+/// Shared leases outlive that directory, so admission can still recover them on its own.
+async fn recover_private_writeback_leases(
+    db: &DbWriteConnection,
+    run_dir: &Path,
+    sandbox_dir: &Path,
+    sandbox_id: i32,
+) -> RuntimeResult<()> {
+    let private_dir = private_lease_dir(sandbox_dir);
+    if !private_dir.try_exists()? {
+        return Ok(());
+    }
+
+    let shared_dir = shared_lease_dir(run_dir);
+    recover_sandbox_allocations(db, sandbox_id, move |lease_name| {
+        match process_lock::open_existing_lock_file(&private_dir.join(lease_name)) {
+            // Rows created before private leases were enabled.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                process_lock::open_existing_lock_file(&shared_dir.join(lease_name))
+            }
+            result => result,
+        }
+    })
+    .await
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1135,8 +1176,9 @@ fn is_missing_maintenance_lease_table(err: &DbErr) -> bool {
 mod tests {
     use std::time::Duration;
 
+    use microsandbox_db::entity::writeback_allocation;
     use microsandbox_migration::{Migrator, MigratorTrait};
-    use sea_orm::ActiveModelTrait;
+    use sea_orm::{ActiveModelTrait, PaginatorTrait};
     use tempfile::TempDir;
 
     use super::*;
@@ -1286,6 +1328,52 @@ mod tests {
         .unwrap();
     }
 
+    /// Charge a finished run with an allocation from an earlier boot, backed by a lease file.
+    async fn insert_writeback_lease(
+        db: &DbWriteConnection,
+        sandbox_id: i32,
+        lease_dir: &Path,
+    ) -> std::fs::File {
+        let run_id = run_entity::ActiveModel {
+            sandbox_id: Set(sandbox_id),
+            status: Set(run_entity::RunStatus::Terminated),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id;
+        let id = format!("{run_id:032x}");
+        let lease_name = format!("{id}.lock");
+
+        std::fs::create_dir_all(lease_dir).unwrap();
+        let lease = process_lock::create_new_lock_file(&lease_dir.join(&lease_name)).unwrap();
+        writeback_allocation::ActiveModel {
+            id: Set(id),
+            run_id: Set(run_id),
+            lease_name: Set(lease_name),
+            per_disk_limit_bytes: Set(512 * 1024 * 1024),
+            disk_count: Set(1),
+            reserved_bytes: Set(512 * 1024 * 1024),
+            pool_bytes: Set(512 * 1024 * 1024),
+            boot_id: Set("00000000-0000-0000-0000-000000000000".to_string()),
+            backing_devices: Set("0:0".to_string()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+
+        lease
+    }
+
+    async fn allocation_count(db: &DbWriteConnection) -> u64 {
+        writeback_allocation::Entity::find()
+            .count(db)
+            .await
+            .unwrap()
+    }
+
     async fn status_of(db: &DbWriteConnection, id: i32) -> Option<SandboxStatus> {
         sandbox_entity::Entity::find_by_id(id)
             .one(db)
@@ -1360,6 +1448,52 @@ mod tests {
         assert!(!sandbox_dir.exists(), "directory should be removed");
         #[cfg(unix)]
         assert_socket_artifacts_absent(dir.path(), &socket_paths, "eph");
+    }
+
+    #[tokio::test]
+    async fn cleanup_recovers_private_writeback_leases_before_removal() {
+        let (dir, db) = test_db().await;
+        let id = insert_sandbox(&db, "eph", SandboxStatus::Crashed, true).await;
+        let sandbox_dir = dir.path().join("eph");
+        let run_dir = dir.path().join("run");
+        let private = insert_writeback_lease(&db, id, &private_lease_dir(&sandbox_dir)).await;
+        insert_writeback_lease(&db, id, &shared_lease_dir(&run_dir)).await;
+        assert!(process_lock::try_lock_exclusive(&private).unwrap());
+
+        let outcome = cleanup_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, CleanupOutcome::LeaseRecoveryFailed);
+        assert!(status_of(&db, id).await.is_some(), "row should remain");
+        assert!(sandbox_dir.exists(), "lease files should remain");
+        assert_eq!(allocation_count(&db).await, 2);
+
+        process_lock::unlock(&private).unwrap();
+        let outcome = cleanup_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, CleanupOutcome::Removed);
+        assert!(status_of(&db, id).await.is_none(), "row should be deleted");
+        assert!(!sandbox_dir.exists(), "directory should be removed");
+        assert_eq!(allocation_count(&db).await, 0);
+    }
+
+    #[tokio::test]
+    async fn cleanup_leaves_shared_writeback_leases_to_admission() {
+        let (dir, db) = test_db().await;
+        let id = insert_sandbox(&db, "eph", SandboxStatus::Crashed, true).await;
+        let run_dir = dir.path().join("run");
+        let shared = insert_writeback_lease(&db, id, &shared_lease_dir(&run_dir)).await;
+        assert!(process_lock::try_lock_exclusive(&shared).unwrap());
+
+        let outcome = cleanup_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, CleanupOutcome::Removed);
+        assert_eq!(allocation_count(&db).await, 1);
     }
 
     #[tokio::test]

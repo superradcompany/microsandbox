@@ -211,6 +211,8 @@ mod tests {
     use crate::context::local::creation::CreationStorage;
     use crate::db::entity::run as run_entity;
     use crate::sandbox::{MountBuilder, SandboxBuilder, SandboxConfig, SandboxStatus};
+    #[cfg(target_os = "linux")]
+    use crate::test_support::{insert_private_writeback_lease, writeback_allocation_count};
 
     struct OwnedFixture {
         _directory: tempfile::TempDir,
@@ -453,6 +455,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .id;
+            #[cfg(target_os = "linux")]
+            insert_private_writeback_lease(pools.write(), id, &fixture.sandbox_dir).await;
             if direct_rollback {
                 fixture
                     .backend
@@ -469,6 +473,8 @@ mod tests {
             assert_eq!(error.to_string(), "startup failed");
             assert!(!fixture.sandbox_dir.exists());
             assert!(!fixture.backend.volume_path("created").exists());
+            #[cfg(target_os = "linux")]
+            assert_eq!(writeback_allocation_count(pools.write()).await, 0);
             assert!(
                 sandbox_entity::Entity::find_by_id(id)
                     .one(pools.write())
