@@ -10965,6 +10965,106 @@ mod tests {
         assert_eq!(saved.config().unwrap().spec.labels, concurrent.spec.labels);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_start_waiting_for_named_volume_does_not_block_restart_rollback() {
+        let temp = tempfile::Builder::new()
+            .prefix("msb-start-rollback")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let backend = backend_with_runtime(temp.path(), None).await;
+        let local = backend.as_local().unwrap();
+        let rootfs = temp.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+        std::fs::create_dir_all(local.sandboxes_dir().join("api")).unwrap();
+        std::fs::create_dir_all(local.volume_path("data")).unwrap();
+        insert_directory_volume(local, "data").await;
+
+        let previous = SandboxBuilder::new("api")
+            .image(rootfs.to_str().unwrap())
+            .volume("/data", |mount| mount.named("data"))
+            .build()
+            .await
+            .unwrap();
+        insert_stopped_sandbox(&backend, &previous).await;
+        let handle = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        let mut changed = previous.clone();
+        changed
+            .spec
+            .labels
+            .insert("team".into(), "requested".into());
+        let locks = lock_named_volumes(local, &changed, Some(&previous))
+            .await
+            .unwrap();
+        let saved_json = persist_config(&backend, &handle, &changed, None, None)
+            .await
+            .unwrap();
+
+        // The competing start arrives after modify saves the requested configuration.
+        let mut competing = Box::pin(backend.sandbox_ops().start_detached(backend.clone(), "api"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), competing.as_mut())
+                .await
+                .is_err()
+        );
+
+        let transition_timeout = Some(Duration::from_secs(1));
+        let attempts = std::cell::Cell::new(0);
+        let restart = start_or_restore(
+            &backend,
+            &handle,
+            saved_json,
+            DiskReservations::default(),
+            transition_timeout,
+            |disk_reservations, expected_config| {
+                attempts.set(attempts.get() + 1);
+                let backend = &backend;
+                let handle = &handle;
+                async move {
+                    start_after_modify(
+                        backend,
+                        handle,
+                        SpawnMode::Detached,
+                        SandboxStartOptions {
+                            transition_timeout,
+                            disk_reservations,
+                            expected_config: Some(&expected_config),
+                        },
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
+        assert_eq!(attempts.get(), 2, "rollback should reach its start attempt");
+        let Err(error) = restart else {
+            panic!("the test runtime should fail to start");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("previous configuration is saved"),
+            "{error}"
+        );
+        let current = backend
+            .sandbox_ops()
+            .get(backend.clone(), "api")
+            .await
+            .unwrap();
+        assert_eq!(current.config_json(), handle.config_json());
+        assert_eq!(current.status_snapshot(), SandboxStatus::Stopped);
+
+        drop(locks);
+        let result = tokio::time::timeout(Duration::from_secs(5), competing)
+            .await
+            .expect("the competing start should resume after rollback");
+        assert!(result.is_err(), "the test runtime should fail to start");
+    }
+
     #[tokio::test]
     async fn restart_does_not_restore_over_a_pending_replacement() {
         for replacement_before_start in [true, false] {
