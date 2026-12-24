@@ -265,9 +265,9 @@ impl LocalContext {
     /// Per-sandbox private writeback lease directory (`sandboxes/<name>/runtime-leases/writeback`).
     #[cfg(target_os = "linux")]
     pub(crate) fn private_writeback_lease_dir(&self, name: &str) -> PathBuf {
-        self.sandboxes_dir()
-            .join(name)
-            .join("runtime-leases/writeback")
+        microsandbox_runtime::writeback_recovery::private_lease_dir(
+            &self.sandboxes_dir().join(name),
+        )
     }
 
     /// Resolved volumes directory.

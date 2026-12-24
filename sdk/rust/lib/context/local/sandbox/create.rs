@@ -75,6 +75,8 @@ use crate::runtime::launch_contract;
 use crate::runtime::protected_state::StoragePreparation;
 use crate::runtime::spawn::DiskReservations;
 use crate::runtime::{ProcessHandle, SpawnMode, acquire_sandbox_lifecycle_guard};
+#[cfg(target_os = "linux")]
+use crate::sandbox::lease_recovery;
 #[cfg(feature = "net")]
 use crate::sandbox::validation::{parse_image_reference, validate_published_ports};
 use crate::sandbox::{
@@ -1486,9 +1488,15 @@ impl LocalContext {
             )
             .await?;
         } else {
-            let managed_refs = sandbox_entity::Entity::find_by_id(sandbox_id)
+            let model = sandbox_entity::Entity::find_by_id(sandbox_id)
                 .one(write_db)
-                .await?
+                .await?;
+            #[cfg(target_os = "linux")]
+            if let Some(model) = &model {
+                lease_recovery::recover(self, &self.sandboxes_dir().join(&model.name), sandbox_id)
+                    .await?;
+            }
+            let managed_refs = model
                 .map(|model| {
                     ManagedSecretRefs::from_row(
                         Some(&model.config),
@@ -2356,6 +2364,12 @@ impl LocalContext {
             }
 
             socket_paths.runtime.remove_artifacts()?;
+            // Recover before parking, so a failure leaves the original in place instead of
+            // blocking lookups of its published replacement.
+            #[cfg(target_os = "linux")]
+            if let Some(local) = local {
+                lease_recovery::recover(local, sandbox_dir, model.id).await?;
+            }
             replacement::park(
                 pools.write(),
                 &config.spec.name,
@@ -3066,6 +3080,8 @@ mod tests {
         SandboxListBuilder, SandboxStatus, StatVirtualization, VolumeMount,
     };
     use crate::snapshot::SnapshotReference;
+    #[cfg(target_os = "linux")]
+    use crate::test_support::{insert_private_writeback_lease, writeback_allocation_count};
     use crate::{MicrosandboxError, WorkdirProblem};
 
     //--------------------------------------------------------------------------------------------------
@@ -5140,6 +5156,66 @@ esac
                 .unwrap()
                 .is_some_and(|row| row.name.starts_with(".msb-retained-"))
         );
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_prepare_create_target_recovers_writeback_leases_before_parking() {
+        let home = tempdir().unwrap();
+        let local = crate::test_support::local_backend_builder(home.path())
+            .build()
+            .unwrap();
+        let pools = local.db().await.unwrap();
+        let sandbox_dir = local.sandboxes_dir().join("leased");
+        let run_dir = local.config().run_dir();
+        let mut config = test_config("leased");
+        let sandbox_id = LocalContext::insert_sandbox_record(pools.write(), &config)
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(pools.write(), sandbox_id, SandboxStatus::Stopped)
+            .await
+            .unwrap();
+        let lease = insert_private_writeback_lease(pools.write(), sandbox_id, &sandbox_dir).await;
+        config.replace_existing = true;
+
+        assert!(microsandbox_utils::process_lock::try_lock_exclusive(&lease).unwrap());
+        let error = LocalContext::prepare_create_target(
+            pools,
+            &config,
+            &sandbox_dir,
+            &run_dir,
+            Some(&local),
+            &mut None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("still held by a live runtime"),
+            "{error}"
+        );
+        assert!(sandbox_dir.exists());
+        assert_eq!(writeback_allocation_count(pools.write()).await, 1);
+        assert!(
+            !LocalContext::has_pending_replacement(pools.write(), "leased")
+                .await
+                .unwrap()
+        );
+
+        microsandbox_utils::process_lock::unlock(&lease).unwrap();
+        LocalContext::prepare_create_target(
+            pools,
+            &config,
+            &sandbox_dir,
+            &run_dir,
+            Some(&local),
+            &mut None,
+        )
+        .await
+        .unwrap();
+
+        assert!(!sandbox_dir.exists());
+        assert_eq!(writeback_allocation_count(pools.write()).await, 0);
     }
 
     #[tokio::test]
