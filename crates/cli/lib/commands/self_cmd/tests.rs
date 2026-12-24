@@ -1386,3 +1386,40 @@ async fn resume_verification_rejects_empty_or_missing_backups_without_creating_t
     assert!(verify_sqlite_backup(&backup).await.is_err());
     assert_eq!(fs::metadata(&backup).unwrap().len(), 0);
 }
+
+#[test]
+fn uninstall_categories_remove_snapshots_and_policy_event_journals() {
+    let home = tempfile::tempdir().unwrap();
+    let snapshots = home.path().join(microsandbox_utils::SNAPSHOTS_SUBDIR);
+    let events = home
+        .path()
+        .join(microsandbox_utils::EVENTS_SUBDIR)
+        .join("1")
+        .join("1-boot_00000000000000000000000000000001");
+    let unrelated = home.path().join("keep.txt");
+    fs::create_dir_all(snapshots.join("group/member")).unwrap();
+    fs::create_dir_all(&events).unwrap();
+    fs::write(snapshots.join("group/snapshot.json"), b"descriptor").unwrap();
+    fs::write(events.join("000001.jsonl"), b"event").unwrap();
+    fs::write(&unrelated, b"keep").unwrap();
+
+    remove_category(home.path(), UninstallCategory::Snapshots).unwrap();
+    assert!(!snapshots.exists());
+    assert!(events.exists());
+    assert!(unrelated.exists());
+
+    remove_category(home.path(), UninstallCategory::Events).unwrap();
+    assert!(!home.path().join(microsandbox_utils::EVENTS_SUBDIR).exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn uninstall_categories_cover_every_data_subdirectory() {
+    for category in UninstallCategory::ITEMS {
+        assert!(!category.short_name().is_empty());
+        assert!(!category.label().is_empty());
+    }
+    for required in [UninstallCategory::Snapshots, UninstallCategory::Events] {
+        assert!(UninstallCategory::ITEMS.contains(&required));
+    }
+}
