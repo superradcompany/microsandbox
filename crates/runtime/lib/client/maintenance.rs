@@ -710,9 +710,8 @@ pub async fn clear_install_exclusive_lease_idempotent(
 /// A missing table means the database has not reached the maintenance-lease
 /// migration yet. In that case startup continues so normal migrations can
 /// create it. Once the table exists, the install-exclusive row becomes a hard
-/// refusal while unexpired.
+/// refusal while it has a holder and is unexpired.
 pub async fn refuse_if_install_exclusive_held<C: ConnectionTrait>(db: &C) -> RuntimeResult<()> {
-    let now = chrono::Utc::now().naive_utc();
     let lease = match lease_entity::Entity::find_by_id(lease_entity::INSTALL_EXCLUSIVE)
         .one(db)
         .await
@@ -722,7 +721,12 @@ pub async fn refuse_if_install_exclusive_held<C: ConnectionTrait>(db: &C) -> Run
         Err(err) => return Err(err.into()),
     };
 
+    // A release clears the holder and records its own time as the deadline.
+    // A release that commits while this read waits for SQLite therefore leaves
+    // a deadline later than any clock sampled before the read.
+    let now = chrono::Utc::now().naive_utc();
     if let Some(lease) = lease
+        && lease.holder_pid.is_some()
         && lease.lease_expires_at > now
     {
         return Err(RuntimeError::Custom(format!(
@@ -1136,7 +1140,7 @@ mod tests {
     use std::time::Duration;
 
     use microsandbox_migration::{Migrator, MigratorTrait};
-    use sea_orm::ActiveModelTrait;
+    use sea_orm::{ActiveModelTrait, TransactionTrait};
     use tempfile::TempDir;
 
     use super::*;
@@ -1548,6 +1552,37 @@ mod tests {
             .await
             .unwrap();
         refuse_if_install_exclusive_held(&db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_exclusive_release_while_reader_waits_is_not_refused() {
+        let (dir, db) = test_db().await;
+        let provider = DbWriteConnection::open(
+            &dir.path().join("test.db"),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let lease = acquire_install_exclusive_lease(&provider).await.unwrap();
+
+        // Occupy the reader's only pool connection, so the reader samples its
+        // clock and then waits, as another process may wait on SQLite.
+        let blocker = db.inner().begin().await.unwrap();
+        let reader = tokio::spawn({
+            let db = db.clone();
+            async move { refuse_if_install_exclusive_held(&db).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The holder releases while the reader waits, so the release time it
+        // records is later than the time the reader sampled.
+        clear_install_exclusive_lease(&provider, &lease)
+            .await
+            .unwrap();
+        blocker.rollback().await.unwrap();
+
+        reader.await.unwrap().unwrap();
     }
 
     #[tokio::test]
