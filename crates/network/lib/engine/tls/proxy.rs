@@ -171,14 +171,12 @@ impl TlsProxy {
 
         // Without SNI, authenticate the original destination IP, never a cached
         // DNS name or the host-side address used for gateway forwarding.
-        // Canonicalize so byte equality against rule destinations works.
         let has_sni = sni_name.is_some();
         let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
-        let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
         let event_hostname = has_sni.then_some(sni_name.as_str());
 
         if let Some(expected) = expected_sni.as_deref()
-            && !sni_name.eq_ignore_ascii_case(expected.trim_end_matches('.'))
+            && !sni_name.eq_ignore_ascii_case(expected)
         {
             tracing::debug!(
                 sni = %sni_name,
@@ -666,14 +664,19 @@ pub(crate) async fn read_client_hello(
         // (for example TLS 1.1 without signature_algorithms). Preserve the
         // existing wire-level SNI peek before asking rustls to validate TLS.
         if let Some(hello) = sni::parse_client_hello(&initial_buf) {
+            let Some(name) = hello.server_name else {
+                return Ok((None, initial_buf));
+            };
+
+            // Reject a malformed suffix before it can look like absent SNI.
+            let canonical = sni::canonical_hostname(&name)?;
+
             // Match rustls: IP literals and invalid DNS names are absent SNI.
-            let name = hello.server_name.filter(|name| {
-                matches!(
-                    ServerName::try_from(name.as_str()),
-                    Ok(ServerName::DnsName(_))
-                )
-            });
-            return Ok((name, initial_buf));
+            let is_dns_name = matches!(
+                ServerName::try_from(name.as_str()),
+                Ok(ServerName::DnsName(_))
+            );
+            return Ok((is_dns_name.then_some(canonical), initial_buf));
         }
 
         while consumed < initial_buf.len() {
@@ -687,7 +690,11 @@ pub(crate) async fn read_client_hello(
             consumed += read;
             match acceptor.accept() {
                 Ok(Some(accepted)) => {
-                    let name = accepted.client_hello().server_name().map(str::to_owned);
+                    let name = accepted
+                        .client_hello()
+                        .server_name()
+                        .map(sni::canonical_hostname)
+                        .transpose()?;
                     return Ok((name, initial_buf));
                 }
                 Ok(None) => {}
@@ -1239,6 +1246,19 @@ mod tests {
             assert_eq!(name, None);
             assert_eq!(buffered, hello);
         }
+    }
+
+    #[tokio::test]
+    async fn client_hello_rejects_extra_root_dots_before_hostname_fallback() {
+        let (_, mut rx) = mpsc::channel(1);
+        let hello = legacy_client_hello(Some("Example.COM."));
+
+        let (name, _) = read_client_hello(&mut rx, hello).await.unwrap();
+        assert_eq!(name.as_deref(), Some("example.com"));
+
+        let hello = legacy_client_hello(Some("Example.COM.."));
+        let error = read_client_hello(&mut rx, hello).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

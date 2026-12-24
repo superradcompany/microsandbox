@@ -97,7 +97,6 @@ async fn respond(
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ClientHello timed out"))??;
     let sni_name = sni_name.unwrap_or_else(|| guest_dst.ip().to_string());
-    let sni_name = sni_name.trim_end_matches('.').to_ascii_lowercase();
     tracing::debug!(sni = %sni_name, dst = %guest_dst, "TLS egress denied by default policy");
     if tls.should_bypass(&sni_name) {
         return Ok(());

@@ -20,7 +20,7 @@ use percent_encoding::percent_decode;
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
-use crate::engine::addr::normalize_ip_addr;
+use crate::engine::addr::{normalize_ip_addr, strip_fqdn_dot};
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
 use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::shared::SharedState;
@@ -232,10 +232,7 @@ struct SecretHostIdentity<'a> {
 #[derive(Clone)]
 enum HttpAuthorityValidator {
     /// Require every HTTP authority-bearing field to match the connection identity.
-    Sni {
-        name: String,
-        has_scoped_secrets: bool,
-    },
+    Sni(String),
     /// Require every HTTP authority-bearing field to be allowed by egress policy.
     Policy {
         guest_dst: SocketAddr,
@@ -644,10 +641,7 @@ impl SecretsHandler {
             sni,
             true,
             Some(SecretHostIdentity { guest_ip, shared }),
-            Some(HttpAuthorityValidator::Sni {
-                name: sni.to_string(),
-                has_scoped_secrets: config.has_host_scoped_secrets(),
-            }),
+            Some(HttpAuthorityValidator::Sni(sni.to_string())),
             false,
         )
     }
@@ -662,10 +656,7 @@ impl SecretsHandler {
             sni,
             true,
             None,
-            Some(HttpAuthorityValidator::Sni {
-                name: sni.to_string(),
-                has_scoped_secrets: config.has_host_scoped_secrets(),
-            }),
+            Some(HttpAuthorityValidator::Sni(sni.to_string())),
             false,
         )
     }
@@ -686,10 +677,7 @@ impl SecretsHandler {
             host,
             false,
             Some(SecretHostIdentity { guest_ip, shared }),
-            Some(HttpAuthorityValidator::Sni {
-                name: host.to_string(),
-                has_scoped_secrets: config.has_host_scoped_secrets(),
-            }),
+            Some(HttpAuthorityValidator::Sni(host.to_string())),
             false,
         )
     }
@@ -967,7 +955,7 @@ impl SecretsHandler {
         if !summary
             .host
             .as_deref()
-            .is_some_and(|host| authority_matches_sni(host, &self.sni, false))
+            .is_some_and(|host| authority_matches_sni(host, &self.sni))
         {
             return;
         }
@@ -2879,10 +2867,7 @@ fn validate_authority(
     validator: &HttpAuthorityValidator,
 ) -> Result<(), SecretViolationAction> {
     match validator {
-        HttpAuthorityValidator::Sni {
-            name,
-            has_scoped_secrets,
-        } => authority_matches_sni(authority, name, *has_scoped_secrets)
+        HttpAuthorityValidator::Sni(name) => authority_matches_sni(authority, name)
             .then_some(())
             .ok_or(SecretViolationAction::Block),
         HttpAuthorityValidator::Policy {
@@ -2895,11 +2880,11 @@ fn validate_authority(
             // different host (including placeholder passthrough exemptions).
             if secret_host
                 .as_ref()
-                .is_some_and(|host| !authority_matches_sni(authority, host, true))
+                .is_some_and(|host| !authority_matches_sni(authority, host))
             {
                 return Err(SecretViolationAction::Block);
             }
-            let Some(hostname) = authority_hostname(authority, false) else {
+            let Some(hostname) = authority_hostname(authority) else {
                 return Err(SecretViolationAction::Block);
             };
             let hostname = hostname.to_ascii_lowercase();
@@ -3229,43 +3214,32 @@ fn is_http_token_byte(byte: u8) -> bool {
     )
 }
 
-fn authority_matches_sni(authority: &str, sni: &str, has_scoped_secrets: bool) -> bool {
-    authority_hostname(authority, has_scoped_secrets).is_some_and(|hostname| {
+fn authority_matches_sni(authority: &str, sni: &str) -> bool {
+    authority_hostname(authority).is_some_and(|hostname| {
         if let Ok(address) = sni.parse::<IpAddr>() {
             return hostname.parse::<IpAddr>().is_ok_and(|host| host == address);
         }
-        hostname.eq_ignore_ascii_case(sni.trim_end_matches('.'))
+        strip_fqdn_dot(sni).is_some_and(|name| hostname.eq_ignore_ascii_case(name))
     })
 }
 
-fn authority_hostname(authority: &str, reject_multiple_trailing_dots: bool) -> Option<&str> {
-    let authority = authority.trim();
-    if reject_multiple_trailing_dots && authority.ends_with("..") {
+fn authority_hostname(authority: &str) -> Option<&str> {
+    let authority = strip_fqdn_dot(authority.trim())?;
+    if authority.is_empty() {
         return None;
     }
 
-    let without_trailing_dots = authority.trim_end_matches('.');
-    if without_trailing_dots.is_empty() {
-        return None;
-    }
-
-    let host = if let Some(rest) = without_trailing_dots.strip_prefix('[') {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
         let (host, _port) = rest.split_once(']')?;
         host
     } else {
-        match without_trailing_dots.rsplit_once(':') {
+        match authority.rsplit_once(':') {
             Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
-            _ => without_trailing_dots,
+            _ => return Some(authority),
         }
     };
 
-    // The connection identity may already be canonical. Check the request's
-    // original hostname before it can inherit that identity's secret permissions.
-    if reject_multiple_trailing_dots && host.ends_with("..") {
-        return None;
-    }
-
-    Some(host.trim_end_matches('.'))
+    strip_fqdn_dot(host)
 }
 
 fn secret_host_allowed(
@@ -4411,6 +4385,20 @@ mod tests {
             malformed_handler
                 .substitute(b"GET /bad HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n")
                 .unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn plain_http_policy_validates_the_authority_without_secrets() {
+        let config = SecretsConfig::default();
+        let mut handler = plain_http_policy_handler(&config);
+        let valid = b"GET / HTTP/1.1\r\nHost: a.example.:8080\r\n\r\n";
+        let malformed = b"GET / HTTP/1.1\r\nHost: a.example..:8080\r\n\r\n";
+
+        assert_eq!(handler.substitute(valid).unwrap().as_ref(), valid);
+        assert_eq!(
+            handler.substitute(malformed).unwrap_err(),
             SecretViolationAction::Block
         );
     }

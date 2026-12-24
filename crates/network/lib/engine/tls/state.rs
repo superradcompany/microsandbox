@@ -818,7 +818,7 @@ mod tests {
             path: PathBuf::from("/tmp/two.pem"),
         });
         config.scoped_verify_upstream.push(ScopedVerifyUpstream {
-            pattern: "*.internal".to_string(),
+            pattern: "*.internal..".to_string(),
             verify: false,
         });
 
