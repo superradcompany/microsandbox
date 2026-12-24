@@ -692,6 +692,11 @@ fn render_anyhow_error(err: &anyhow::Error) -> i32 {
         microsandbox_cli::ui::error_with_lines(setup_err.title(), &lines);
         return 1;
     }
+    #[cfg(windows)]
+    if microsandbox_cli::ui::has_elevated_sandbox_denial(err.as_ref()) {
+        microsandbox_cli::ui::sandbox_error(err.as_ref());
+        return 1;
+    }
     if find_unsupported_feature_in_chain(err) {
         microsandbox_cli::ui::error_with_lines(
             "this sandbox's runtime is too old for the requested feature",
@@ -839,6 +844,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         multi_tenant: cfg!(feature = "net"),
         deferred_command_bindings: true,
         restored_exec_limits: true,
+        share_elevated_sandboxes: cfg!(windows),
         network_policy_events: cfg!(all(unix, feature = "net")),
         network_policy_event_filters: cfg!(all(unix, feature = "net")),
     }
