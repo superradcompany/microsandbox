@@ -45,6 +45,7 @@ use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, Term
 use super::{LocalContext, creation};
 use crate::MicrosandboxResult;
 use crate::context::local::creation::CreationStorage;
+use crate::context::local::volume::named_volume_mount_names;
 use crate::context::{
     Context,
     sandbox::{LogStream, MetricsStream, SandboxIdentity, SandboxOps, SandboxRecordPage},
@@ -65,6 +66,7 @@ use crate::sandbox::{
     load_sandbox_record, validate_env, validate_hostname, validate_labels, validate_volume_mounts,
 };
 use crate::secret_store::{ManagedSecretRefs, ManagedSecretStore};
+use crate::volume::{lock_volume_name, try_lock_volume_name};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -82,7 +84,14 @@ const AGENT_SHUTDOWN_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct SandboxStartOptions<'a> {
     pub(crate) transition_timeout: Option<Duration>,
     pub(crate) disk_reservations: DiskReservations,
+    /// Saved configuration for a modify restart. Callers supplying this
+    /// already hold the named-volume locks for both configurations.
     pub(crate) expected_config: Option<&'a str>,
+}
+
+enum SandboxStartAttempt {
+    Started(Sandbox),
+    VolumeBusy { sandbox_id: i32, volume: String },
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -121,15 +130,38 @@ impl LocalContext {
         &self,
         backend: Arc<dyn Context>,
         name: &str,
+        mut expected_id: Option<i32>,
+        mode: SpawnMode,
+        mut options: SandboxStartOptions<'_>,
+    ) -> MicrosandboxResult<Sandbox> {
+        // A would-be start should stay bound to the same sandbox after releasing the
+        // transition guard, even when the caller selected it by name.
+        loop {
+            match self
+                .try_start_sandbox(&backend, name, expected_id, mode, &mut options)
+                .await?
+            {
+                SandboxStartAttempt::Started(sandbox) => return Ok(sandbox),
+                SandboxStartAttempt::VolumeBusy { sandbox_id, volume } => {
+                    expected_id = Some(sandbox_id);
+                    // Wait without sandbox ownership, then reacquire locks against the
+                    // current configuration. Recovery itself can need the volume lock.
+                    drop(lock_volume_name(self, &volume).await?);
+                }
+            }
+        }
+    }
+
+    async fn try_start_sandbox(
+        &self,
+        backend: &Arc<dyn Context>,
+        name: &str,
         expected_id: Option<i32>,
         mode: SpawnMode,
-        options: SandboxStartOptions<'_>,
-    ) -> MicrosandboxResult<Sandbox> {
-        let SandboxStartOptions {
-            transition_timeout,
-            disk_reservations,
-            expected_config,
-        } = options;
+        options: &mut SandboxStartOptions<'_>,
+    ) -> MicrosandboxResult<SandboxStartAttempt> {
+        let expected_config = options.expected_config;
+        let transition_timeout = options.transition_timeout;
         tracing::debug!(sandbox = name, ?mode, "start_local: loading record");
         // Serialize the state decision and launcher-to-runtime handoff by name. The database CAS
         // below remains the authoritative start claim; this guard also protects deterministic
@@ -314,6 +346,23 @@ impl LocalContext {
         validate_labels(&config.spec.labels)?;
         validate_volume_mounts(&mut config.spec.mounts)?;
         self.validate_start_state(&config, &self.sandboxes_dir().join(name))?;
+        // Removal checks the catalog under the same name locks. Keep them until
+        // Starting is visible. Modify restart already holds its volume locks and
+        // may need the transition guard, so an ordinary start can only try-lock here.
+        let mut named_volume_locks = Vec::new();
+        if expected_config.is_none() {
+            let names = named_volume_mount_names(&config)?;
+            for volume in names {
+                let Some(lock) = try_lock_volume_name(self, volume)? else {
+                    return Ok(SandboxStartAttempt::VolumeBusy {
+                        sandbox_id: model.id,
+                        volume: volume.to_owned(),
+                    });
+                };
+                named_volume_locks.push(lock);
+            }
+            self.resolve_named_volumes(&config).await?;
+        }
         // Claim the start for the configuration we prepared. A stopped edit can save a new
         // configuration while we hold the transition guard, up until this claim succeeds.
         if !Self::compare_and_set_sandbox_status_with_config(
@@ -341,12 +390,14 @@ impl LocalContext {
                 current.status
             )));
         }
+        drop(named_volume_locks);
 
         #[cfg(windows)]
         drop(previous_runtime_guard);
         #[cfg(windows)]
         let lifecycle_guard = None;
 
+        let disk_reservations = std::mem::take(&mut options.disk_reservations);
         let started = async {
             let storage = CreationStorage::acquire(self, name)?;
             self.prepare_sandbox_launch(&config, &storage, StoragePreparation::Existing)
@@ -387,7 +438,7 @@ impl LocalContext {
                 if matches!(mode, SpawnMode::Detached) {
                     sandbox.finish_detached_creation().await?;
                 }
-                Ok(sandbox)
+                Ok(SandboxStartAttempt::Started(sandbox))
             }
             Err(err) => {
                 let _ = Self::compare_and_set_sandbox_status(
@@ -3286,6 +3337,101 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "start should not spin for 5s waiting on an unrelated reused PID (took {:?})",
             started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_waits_for_named_volume_lock_before_claiming_status() {
+        use sea_orm::ActiveModelTrait as _;
+
+        let temp = tempfile::Builder::new()
+            .prefix("msb-start-volume")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let backend = Arc::new(
+            crate::test_support::local_backend_builder(temp.path())
+                .build()
+                .unwrap(),
+        );
+        let pools = backend.db().await.unwrap();
+
+        let now = chrono::Utc::now().naive_utc();
+        let volume = crate::db::entity::volume::ActiveModel {
+            name: Set("data".into()),
+            kind: Set("directory".into()),
+            created_at: Set(Some(now)),
+            updated_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        let volume_dir = backend.volume_path("data");
+        std::fs::create_dir_all(&volume_dir).unwrap();
+        std::fs::write(volume_dir.join("keep.txt"), b"keep").unwrap();
+        let rootfs = temp.path().join("rootfs");
+        std::fs::create_dir_all(&rootfs).unwrap();
+
+        let config = crate::sandbox::SandboxBuilder::new("app")
+            .image(rootfs.to_str().unwrap())
+            .volume("/data", |mount| mount.named("data"))
+            .build()
+            .await
+            .unwrap();
+        let sandbox_id = LocalContext::insert_sandbox_record(pools.write(), &config)
+            .await
+            .unwrap();
+        LocalContext::update_sandbox_status(pools.write(), sandbox_id, SandboxStatus::Stopped)
+            .await
+            .unwrap();
+        std::fs::create_dir_all(backend.sandboxes_dir().join("app")).unwrap();
+
+        let held = crate::volume::lock_volume_name(&backend, "data")
+            .await
+            .unwrap();
+        let backend_dyn: Arc<dyn Context> = backend.clone();
+        let mut start = Box::pin(backend.start_sandbox_with_options(
+            backend_dyn,
+            "app",
+            Some(sandbox_id),
+            SpawnMode::Detached,
+            super::SandboxStartOptions::default(),
+        ));
+        let while_locked = tokio::time::timeout(Duration::from_millis(250), &mut start).await;
+        if let Ok(result) = while_locked {
+            let detail = match result {
+                Ok(_) => "started successfully".to_string(),
+                Err(error) => error.to_string(),
+            };
+            panic!("start advanced while the named-volume removal lock was held: {detail}");
+        }
+        assert_eq!(
+            crate::sandbox::load_sandbox_record(pools.read(), "app")
+                .await
+                .unwrap()
+                .status,
+            SandboxStatus::Stopped
+        );
+
+        backend
+            .remove_volume_storage(volume.id, volume_dir.clone(), held, None)
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), start)
+            .await
+            .expect("start did not resume after the named-volume lock was released");
+        assert!(
+            matches!(result, Err(crate::MicrosandboxError::VolumeNotFound(name)) if name == "data"),
+            "start should fail because removal deleted the volume"
+        );
+        assert!(!volume_dir.exists());
+        assert_eq!(
+            crate::sandbox::load_sandbox_record(pools.read(), "app")
+                .await
+                .unwrap()
+                .status,
+            SandboxStatus::Stopped
         );
     }
 }

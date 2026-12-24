@@ -685,6 +685,32 @@ pub(crate) async fn lock_volume_name(
     local: &LocalContext,
     name: &str,
 ) -> MicrosandboxResult<Arc<File>> {
+    let file = open_volume_name_lock(local, name)?;
+
+    // A sibling create can hold this lock while awaiting its guest's readiness. Keep
+    // the file in the future so cancellation leaves no background lock waiter.
+    while !microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    Ok(Arc::new(file))
+}
+
+/// Try a named-volume lock without waiting for its current owner.
+#[cfg(feature = "local")]
+pub(crate) fn try_lock_volume_name(
+    local: &LocalContext,
+    name: &str,
+) -> MicrosandboxResult<Option<File>> {
+    let file = open_volume_name_lock(local, name)?;
+    if microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
+        return Ok(Some(file));
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "local")]
+fn open_volume_name_lock(local: &LocalContext, name: &str) -> MicrosandboxResult<File> {
     let volumes_dir = local.volumes_dir();
     std::fs::create_dir_all(&volumes_dir)?;
     let locks_dir = volumes_dir.join(".locks");
@@ -697,16 +723,7 @@ pub(crate) async fn lock_volume_name(
         .write(true)
         .open(&path)?;
 
-    // A sibling create can hold this lock while awaiting its guest's readiness. Never block
-    // the task polling both creates, and keep the file owned by this future during each wait
-    // so cancellation releases it without leaving a background lock-acquisition worker.
-    // Use the shared primitive on Windows too: a no-op would let batch siblings provision
-    // the same name concurrently before either publishes its volume record.
-    while !microsandbox_utils::process_lock::try_lock_exclusive(&file)? {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-
-    Ok(Arc::new(file))
+    Ok(file)
 }
 
 #[cfg(feature = "local")]
