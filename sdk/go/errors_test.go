@@ -400,6 +400,7 @@ func TestKindFromFFIAllTags(t *testing.T) {
 		want ErrorKind
 	}{
 		{ffi.KindSandboxNotFound, ErrSandboxNotFound},
+		{ffi.KindSandboxNotRunning, ErrSandboxNotRunning},
 		{ffi.KindSandboxAlreadyExists, ErrSandboxAlreadyExists},
 		{ffi.KindSandboxReplaced, ErrSandboxReplaced},
 		{ffi.KindSandboxStopTimedOut, ErrSandboxStopTimedOut},
