@@ -222,14 +222,11 @@ fn resolve_bin_dir() -> anyhow::Result<PathBuf> {
     Ok(home.join("bin"))
 }
 
-/// Validate that an alias name is safe to use as a filename in the bin directory.
+/// Validate that an alias name is both safe as a filename and accepted as a
+/// persisted sandbox name when the generated command runs.
 fn validate_alias_name(name: &str) -> anyhow::Result<()> {
-    if name.is_empty() {
-        anyhow::bail!("alias name cannot be empty");
-    }
-    if name.contains('/') || name.contains('\\') || name.contains(':') || name.contains("..") {
-        anyhow::bail!("alias name must not contain '/', '\\', ':', or '..'");
-    }
+    microsandbox::validate_sandbox_name(name)
+        .map_err(|error| anyhow::anyhow!("invalid alias name: {error}"))?;
 
     const RESERVED: &[&str] = &["msb", "agentd"];
     if RESERVED.contains(&name) {
@@ -757,6 +754,27 @@ mod tests {
             path,
             PathBuf::from(r"C:\Users\Stephen\.microsandbox\bin\hello.cmd")
         );
+    }
+
+    #[test]
+    fn alias_names_match_sandbox_name_validation() {
+        for valid in ["hello", "team.app-1", "worker_2"] {
+            assert!(validate_alias_name(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "my app",
+            "-leading",
+            ".hidden",
+            "app/name",
+            "app\\name",
+            "app:name",
+        ] {
+            assert!(validate_alias_name(invalid).is_err(), "{invalid}");
+        }
+        let max = "a".repeat(microsandbox::MAX_SANDBOX_NAME_BYTES);
+        assert!(validate_alias_name(&max).is_ok());
+        assert!(validate_alias_name(&format!("{max}a")).is_err());
+        assert!(validate_alias_name("msb").is_err());
     }
 
     #[test]
