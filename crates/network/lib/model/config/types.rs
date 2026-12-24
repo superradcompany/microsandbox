@@ -13,9 +13,15 @@ use microsandbox_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::dns::{Nameserver, ParseNameserverError};
-use crate::policy::NetworkPolicy;
+use crate::policy::{Destination, DestinationGroup, Direction, NetworkPolicy, Protocol};
 use crate::proxy::{OutboundProxy, ResolvedOutboundProxy};
 use crate::secrets::config::SecretsConfig;
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const HTTPS_PORT: u16 = 443;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -250,6 +256,45 @@ pub enum PortProtocol {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl NetworkConfig {
+    /// Hosts whose HTTPS connections strict hostname mode will refuse, written
+    /// as in policy rules (`example.com`, `*.example.com`).
+    ///
+    /// Strict mode refuses a connection allowed only by hostname when it cannot
+    /// inspect the request, which for HTTPS on port 443 takes TLS interception.
+    /// Hosts after an address rule that may decide the connection first are left
+    /// out, because their addresses are not known until they are resolved.
+    pub fn hosts_with_blocked_https(&self) -> Vec<String> {
+        let intercepted = self.tls.enabled && self.tls.intercepted_ports.contains(&HTTPS_PORT);
+        if !self.enabled || !self.strict || intercepted {
+            return Vec::new();
+        }
+
+        let mut hosts = Vec::new();
+        for rule in &self.policy.rules {
+            let covers_https = matches!(rule.direction, Direction::Egress | Direction::Any)
+                && (rule.protocols.is_empty() || rule.protocols.contains(&Protocol::Tcp))
+                && (rule.ports.is_empty()
+                    || rule.ports.iter().any(|range| range.contains(HTTPS_PORT)));
+            if !covers_https {
+                continue;
+            }
+
+            let host = match &rule.destination {
+                Destination::Domain(domain) => domain.to_string(),
+                Destination::DomainSuffix(suffix) => format!("*.{suffix}"),
+                Destination::Any | Destination::Group(DestinationGroup::Public) => break,
+                Destination::Cidr(_) | Destination::Group(_) if rule.action.is_allow() => break,
+                Destination::Cidr(_) | Destination::Group(_) => continue,
+            };
+            if rule.action.is_allow() && !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        hosts
+    }
+}
+
 impl DnsConfig {
     /// Validate user-configured nameservers.
     ///
@@ -447,8 +492,96 @@ mod tests {
     use super::{InterfaceOverrides, NetworkConfig, PortProtocol};
     use crate::config::NetworkBuilder;
     use crate::dns::Nameserver;
-    use crate::policy::{Destination, NetworkPolicy, Rule};
+    use crate::policy::{Destination, DestinationGroup, NetworkPolicy, PortRange, Protocol, Rule};
     use crate::proxy::OutboundProxy;
+
+    #[test]
+    fn blocked_https_hosts_follow_strict_mode_interception_and_rule_order() {
+        let domain = |name: &str| Rule::allow_egress(Destination::Domain(name.parse().unwrap()));
+        let on_port = |mut rule: Rule, port: u16| {
+            rule.protocols = vec![Protocol::Tcp];
+            rule.ports = vec![PortRange::single(port)];
+            rule
+        };
+        let address = Rule::allow_egress(Destination::Cidr("192.0.2.1/32".parse().unwrap()));
+        let suffix = Rule::allow_egress(Destination::DomainSuffix("corp.example".parse().unwrap()));
+        let config = |rules: Vec<Rule>| NetworkConfig {
+            policy: NetworkPolicy {
+                rules,
+                ..NetworkPolicy::none()
+            },
+            ..Default::default()
+        };
+
+        for (rules, expected) in [
+            (vec![], vec![]),
+            (
+                vec![
+                    Rule::allow_dns(),
+                    on_port(domain("a.example"), 443),
+                    domain("a.example"),
+                    suffix,
+                ],
+                vec!["a.example", "*.corp.example"],
+            ),
+            (vec![on_port(domain("a.example"), 80)], vec![]),
+            (
+                vec![Rule::deny_egress(Destination::Domain(
+                    "a.example".parse().unwrap(),
+                ))],
+                vec![],
+            ),
+            (
+                vec![Rule::allow_ingress(Destination::Domain(
+                    "a.example".parse().unwrap(),
+                ))],
+                vec![],
+            ),
+            (vec![address.clone(), domain("a.example")], vec![]),
+            (vec![domain("a.example"), address], vec!["a.example"]),
+            (
+                vec![
+                    Rule::deny_egress(Destination::Group(DestinationGroup::Private)),
+                    domain("a.example"),
+                ],
+                vec!["a.example"],
+            ),
+            (
+                vec![Rule::deny_egress(Destination::Any), domain("a.example")],
+                vec![],
+            ),
+        ] {
+            assert_eq!(
+                config(rules.clone()).hosts_with_blocked_https(),
+                expected,
+                "{rules:?}"
+            );
+        }
+
+        let blocked = config(vec![domain("a.example")]);
+        let mut intercepted = blocked.clone();
+        intercepted.tls.enabled = true;
+        assert!(intercepted.hosts_with_blocked_https().is_empty());
+        intercepted.tls.intercepted_ports = vec![8443];
+        assert_eq!(intercepted.hosts_with_blocked_https(), ["a.example"]);
+        for relaxed in [
+            NetworkConfig {
+                strict: false,
+                ..blocked.clone()
+            },
+            NetworkConfig {
+                enabled: false,
+                ..blocked
+            },
+        ] {
+            assert!(relaxed.hosts_with_blocked_https().is_empty());
+        }
+        assert!(
+            NetworkConfig::default()
+                .hosts_with_blocked_https()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn strict_defaults_and_explicit_opt_out_survive_wire_round_trips() {

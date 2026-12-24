@@ -24,6 +24,7 @@ use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
 use crate::engine::policy_event::POLICY_EVENTS;
 use crate::engine::secrets::config::SecretsConfigExt;
+use crate::engine::strict_denial::StrictDenialCause;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
 use crate::engine::tls::state::TlsState;
@@ -263,16 +264,10 @@ impl TcpProxy {
                 EgressEvaluation::Allow => {
                     let require_http = strict && allowed_by_hostname;
                     if require_http && first_flight_is_opaque(sni.as_deref(), &initial_buf) {
-                        tracing::debug!(
-                            sni = sni.as_deref(),
-                            dst = %guest_dst,
-                            "TCP egress denied by strict hostname policy",
-                        );
-                        POLICY_EVENTS.connection(
+                        shared.strict_denials.report(
                             guest_dst,
-                            Protocol::Tcp,
                             sni.as_deref(),
-                            Some("strict_hostname_policy"),
+                            StrictDenialCause::from_first_flight(sni.as_deref(), &initial_buf),
                         );
                         proxy_connect.mark_policy_denied();
                         shared.proxy_wake.wake();
@@ -809,16 +804,10 @@ async fn handle_connect_tunnel(
                 HostnameSource::Sni(expected_sni),
             )
         {
-            POLICY_EVENTS.connection(
+            shared.strict_denials.report(
                 tunnel_dst,
-                Protocol::Tcp,
                 Some(expected_sni),
-                Some("strict_hostname_policy"),
-            );
-            tracing::debug!(
-                sni = %expected_sni,
-                dst = %tunnel_dst,
-                "CONNECT tunnel denied by strict hostname policy",
+                StrictDenialCause::TlsNotIntercepted,
             );
             proxy_connect.mark_policy_denied();
             shared.proxy_wake.wake();

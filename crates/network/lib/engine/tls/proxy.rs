@@ -20,6 +20,7 @@ use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
 use crate::engine::policy_event::POLICY_EVENTS;
+use crate::engine::strict_denial::StrictDenialCause;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
@@ -243,17 +244,9 @@ impl TlsProxy {
         let should_bypass = tls_state.should_bypass(&sni_name);
         let strict_hostname_only = strict && allowed_by_hostname;
         if should_bypass && strict_hostname_only {
-            tracing::debug!(
-                sni = %sni_name,
-                dst = %guest_dst,
-                "TLS bypass denied by strict hostname policy",
-            );
-            POLICY_EVENTS.connection(
-                guest_dst,
-                Protocol::Tcp,
-                event_hostname,
-                Some("strict_hostname_policy"),
-            );
+            shared
+                .strict_denials
+                .report(guest_dst, event_hostname, StrictDenialCause::TlsBypassed);
             proxy_connect.mark_policy_denied();
             shared.proxy_wake.wake();
             return Ok(());

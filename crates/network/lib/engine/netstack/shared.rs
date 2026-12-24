@@ -24,6 +24,7 @@ use crate::engine::http_deny::{
     DEFAULT_HTTP_DENY_MESSAGE, http_forbidden_response, json_http_forbidden_response,
     render_http_deny_message,
 };
+use crate::engine::strict_denial::StrictDenials;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -105,6 +106,9 @@ pub struct SharedState {
 
     /// HTTP denial settings installed before the network starts.
     http: OnceLock<HttpConfig>,
+
+    /// Reporter for connections refused by strict hostname mode.
+    pub(crate) strict_denials: StrictDenials,
 
     /// Whether guest-facing TCP relay sockets enable Nagle batching.
     pub(crate) tcp_nagle: bool,
@@ -486,6 +490,7 @@ impl SharedStateBuilder {
             nat64_prefixes: OnceLock::new(),
             metrics: NetworkMetrics::default(),
             http: OnceLock::new(),
+            strict_denials: StrictDenials::default(),
             tcp_nagle: self.tcp_nagle,
         }
     }
