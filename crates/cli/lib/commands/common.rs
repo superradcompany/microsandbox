@@ -127,6 +127,13 @@ pub(crate) async fn display_blocked_https_warning(sandbox: &Sandbox) {
 #[cfg(not(feature = "net"))]
 pub(crate) async fn display_blocked_https_warning(_sandbox: &Sandbox) {}
 
+/// Borrow the `LocalContext` inside the resolved default backend, or error.
+pub fn local_backend_ref(backend: &Arc<dyn Context>) -> anyhow::Result<&LocalContext> {
+    backend
+        .as_local()
+        .ok_or_else(|| anyhow::anyhow!("this command requires a local backend"))
+}
+
 #[cfg(feature = "net")]
 fn blocked_https_warning(network: &NetworkConfig) -> Option<(String, String)> {
     let hosts = network.hosts_with_blocked_https();
@@ -159,13 +166,6 @@ fn blocked_https_warning(network: &NetworkConfig) -> Option<(String, String)> {
         format!("HTTPS to {listed} will be blocked: strict hostname mode {reason}"),
         format!("{fix}, allow the address before the hostname rule, or use `--net-strict=false`"),
     ))
-}
-
-/// Borrow the `LocalContext` inside the resolved default backend, or error.
-pub fn local_backend_ref(backend: &Arc<dyn Context>) -> anyhow::Result<&LocalContext> {
-    backend
-        .as_local()
-        .ok_or_else(|| anyhow::anyhow!("this command requires a local backend"))
 }
 
 //--------------------------------------------------------------------------------------------------

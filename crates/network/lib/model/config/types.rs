@@ -329,45 +329,6 @@ impl NetworkConfig {
     }
 }
 
-impl HostnamePattern {
-    fn new(name: &str, is_suffix: bool) -> Self {
-        Self {
-            name: name.to_string(),
-            is_suffix,
-        }
-    }
-
-    /// Normalize a TLS bypass entry as the runtime does.
-    fn from_bypass(pattern: &str) -> Self {
-        let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
-        match pattern.strip_prefix("*.") {
-            Some(suffix) => Self::new(suffix, true),
-            None => Self::new(&pattern, false),
-        }
-    }
-
-    /// Whether every host that `other` matches also matches this pattern.
-    fn covers(&self, other: &Self) -> bool {
-        if self.is_suffix {
-            is_within(&other.name, &self.name)
-        } else {
-            self == other
-        }
-    }
-
-    /// The hosts of this pattern that also match one of `patterns`.
-    fn overlap(&self, patterns: &[Self]) -> Vec<Self> {
-        if patterns.iter().any(|pattern| pattern.covers(self)) {
-            return vec![self.clone()];
-        }
-        patterns
-            .iter()
-            .filter(|pattern| self.covers(pattern))
-            .cloned()
-            .collect()
-    }
-}
-
 impl DnsConfig {
     /// Validate user-configured nameservers.
     ///
@@ -455,18 +416,48 @@ impl ResolvedNetworkConfig {
     }
 }
 
+impl HostnamePattern {
+    fn new(name: &str, is_suffix: bool) -> Self {
+        Self {
+            name: name.to_string(),
+            is_suffix,
+        }
+    }
+
+    /// Normalize a TLS bypass entry as the runtime does.
+    fn from_bypass(pattern: &str) -> Self {
+        let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+        match pattern.strip_prefix("*.") {
+            Some(suffix) => Self::new(suffix, true),
+            None => Self::new(&pattern, false),
+        }
+    }
+
+    /// Whether every host that `other` matches also matches this pattern.
+    fn covers(&self, other: &Self) -> bool {
+        if self.is_suffix {
+            is_within(&other.name, &self.name)
+        } else {
+            self == other
+        }
+    }
+
+    /// The hosts of this pattern that also match one of `patterns`.
+    fn overlap(&self, patterns: &[Self]) -> Vec<Self> {
+        if patterns.iter().any(|pattern| pattern.covers(self)) {
+            return vec![self.clone()];
+        }
+        patterns
+            .iter()
+            .filter(|pattern| self.covers(pattern))
+            .cloned()
+            .collect()
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
-
-impl fmt::Display for HostnamePattern {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_suffix {
-            f.write_str("*.")?;
-        }
-        f.write_str(&self.name)
-    }
-}
 
 impl From<usize> for ConnectionLimit {
     fn from(value: usize) -> Self {
@@ -541,15 +532,18 @@ impl Default for DnsConfig {
     }
 }
 
+impl fmt::Display for HostnamePattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_suffix {
+            f.write_str("*.")?;
+        }
+        f.write_str(&self.name)
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
-
-/// Whether `name` is `zone` or a name below it, aligned to labels.
-fn is_within(name: &str, zone: &str) -> bool {
-    name.strip_suffix(zone)
-        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
-}
 
 fn default_true() -> bool {
     true
@@ -569,6 +563,12 @@ fn default_nat64_prefixes() -> Vec<Ipv6Network> {
             .parse()
             .expect("well-known NAT64 prefix must be valid"),
     ]
+}
+
+/// Whether `name` is `zone` or a name below it, aligned to labels.
+fn is_within(name: &str, zone: &str) -> bool {
+    name.strip_suffix(zone)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
 }
 
 //--------------------------------------------------------------------------------------------------
