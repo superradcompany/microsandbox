@@ -1,10 +1,12 @@
 //! `msb install` command — create an executable alias for `msb run`.
 
 use std::fs;
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use clap::Args;
 
 use crate::sandbox_config;
@@ -191,10 +193,9 @@ pub async fn run(args: InstallArgs) -> anyhow::Result<()> {
     // Ensure bin dir exists.
     fs::create_dir_all(&bin_dir)?;
 
-    // Write and make executable.
-    fs::write(&alias_path, &script)?;
-    #[cfg(unix)]
-    fs::set_permissions(&alias_path, fs::Permissions::from_mode(0o755))?;
+    // Write and make executable. create_new refuses any entry that raced into
+    // place after prepare_alias_path, including a dangling symbolic link.
+    write_alias_script(&alias_path, &script)?;
 
     ui::success("Installed", alias_name);
 
@@ -583,11 +584,30 @@ pub(super) fn alias_candidates(bin_dir: &Path, alias_name: &str) -> Vec<PathBuf>
     }
 }
 
-/// Remove or reject existing files for an alias before writing the new shim.
+/// Remove or reject existing entries for an alias before writing the new shim.
+///
+/// `Path::exists` follows symbolic links and therefore treats a dangling link as
+/// absent; `symlink_metadata` detects every directory entry, including links.
 fn prepare_alias_path(bin_dir: &Path, alias_name: &str, force: bool) -> anyhow::Result<()> {
     for path in alias_candidates(bin_dir, alias_name) {
-        if !path.exists() {
-            continue;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect alias {}", path.display()));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to install alias over symbolic link {}",
+                path.display()
+            );
+        }
+        if !metadata.file_type().is_file() {
+            anyhow::bail!(
+                "refusing to overwrite non-file alias entry {}",
+                path.display()
+            );
         }
         if !force {
             anyhow::bail!("alias '{alias_name}' already exists (use --force to overwrite)");
@@ -597,7 +617,34 @@ fn prepare_alias_path(bin_dir: &Path, alias_name: &str, force: bool) -> anyhow::
         if !is_generated_alias(&content) {
             anyhow::bail!("refusing to overwrite non-msb alias {}", path.display());
         }
-        fs::remove_file(path)?;
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+/// Create the alias script without following or replacing an existing entry.
+fn write_alias_script(path: &Path, script: &str) -> anyhow::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o755);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create alias {}", path.display()))?;
+    let result = (|| -> anyhow::Result<()> {
+        file.write_all(script.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error).with_context(|| format!("write alias {}", path.display()));
     }
     Ok(())
 }
@@ -767,5 +814,48 @@ mod tests {
         assert!(is_generated_alias(&script));
         assert!(script.contains(r#""%~dp0msb.exe" run "alpine" -- "echo" "alias-ok""#));
         assert!(script.contains("rem # mode: tmp"));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn install_refuses_dangling_alias_symlink_without_creating_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let victim = dir.path().join("victim");
+        symlink(&victim, bin.join("hello")).unwrap();
+
+        for force in [false, true] {
+            let error = prepare_alias_path(&bin, "hello", force).unwrap_err();
+            assert!(
+                error.to_string().contains("symbolic link"),
+                "unexpected error: {error}"
+            );
+            assert!(
+                fs::symlink_metadata(bin.join("hello"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!victim.exists());
+        }
+
+        let error = write_alias_script(&bin.join("hello"), "#!/bin/sh\nexit 0\n").unwrap_err();
+        assert!(
+            format!("{error:#}").to_ascii_lowercase().contains("exist"),
+            "unexpected error: {error:#}"
+        );
+        assert!(!victim.exists());
+    }
+
+    #[test]
+    fn write_alias_script_refuses_to_replace_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hello");
+        fs::write(&path, "keep").unwrap();
+
+        assert!(write_alias_script(&path, "#!/bin/sh\nexit 0\n").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
     }
 }
