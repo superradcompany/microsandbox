@@ -1227,7 +1227,14 @@ fn matches_egress_destination_with_source(
                 let name_matches = name == domain.as_str();
                 let cache_matches =
                     || shared.any_resolved_hostname(addr, |hostname| hostname == domain.as_str());
-                (name_matches && (action.is_deny() || cache_matches())).into()
+                let short_name_matches = action.is_allow()
+                    && !name.contains('.')
+                    && domain
+                        .as_str()
+                        .strip_prefix(name)
+                        .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+                    && cache_matches();
+                (name_matches && (action.is_deny() || cache_matches()) || short_name_matches).into()
             }
             HostnameSource::CacheOnly => shared
                 .any_resolved_hostname(addr, |hostname| hostname == domain.as_str())
@@ -2446,6 +2453,50 @@ mod tests {
             HostnameSource::Sni("pypi.org"),
         );
         assert_eq!(eval, EgressEvaluation::Allow);
+    }
+
+    #[test]
+    fn hostname_source_sni_allows_single_label_claim_for_cached_allowed_fqdn() {
+        let shared = shared_with_host("sample-api.demo.svc.cluster.local", PYPI_V4);
+        let policy = allow_rule(Destination::Domain(name(
+            "sample-api.demo.svc.cluster.local",
+        )));
+        assert_eq!(
+            policy.evaluate_egress_with_source(
+                sock(PYPI_V4, 80),
+                Protocol::Tcp,
+                &shared,
+                HostnameSource::Sni("sample-api"),
+            ),
+            EgressEvaluation::Allow
+        );
+
+        for hostname in [
+            "sample-api.evil.test",
+            "sample-api.demo",
+            "api.sample-api.demo.svc.cluster.local",
+        ] {
+            assert_eq!(
+                policy.evaluate_egress_with_source(
+                    sock(PYPI_V4, 80),
+                    Protocol::Tcp,
+                    &shared,
+                    HostnameSource::Sni(hostname),
+                ),
+                EgressEvaluation::Deny
+            );
+        }
+
+        let shared = shared_with_host("other.demo.svc.cluster.local", PYPI_V4);
+        assert_eq!(
+            policy.evaluate_egress_with_source(
+                sock(PYPI_V4, 80),
+                Protocol::Tcp,
+                &shared,
+                HostnameSource::Sni("sample-api"),
+            ),
+            EgressEvaluation::Deny
+        );
     }
 
     /// SNI spoof: cache has `evil.com` only for IP X; the guest aims
