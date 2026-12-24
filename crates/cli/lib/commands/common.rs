@@ -138,19 +138,26 @@ fn blocked_https_warning(network: &NetworkConfig) -> Option<(String, String)> {
     if hosts.len() > MAX_LISTED_HOSTS {
         listed.push_str(&format!(" and {} more", hosts.len() - MAX_LISTED_HOSTS));
     }
-    let intercept = if network.tls.enabled {
-        "add `--tls-intercept-port 443`"
+    let (reason, fix) = if network.intercepts_https() {
+        (
+            "does not allow a TLS interception bypass",
+            "remove the `--tls-bypass` entry",
+        )
+    } else if network.tls.enabled {
+        (
+            "needs TLS interception on port 443",
+            "add `--tls-intercept-port 443`",
+        )
     } else {
-        "add `--tls-intercept`"
+        (
+            "needs TLS interception on port 443",
+            "add `--tls-intercept`",
+        )
     };
 
     Some((
-        format!(
-            "HTTPS to {listed} will be blocked: strict hostname mode needs TLS interception on port 443"
-        ),
-        format!(
-            "{intercept}, allow the address before the hostname rule, or use `--net-strict=false`"
-        ),
+        format!("HTTPS to {listed} will be blocked: strict hostname mode {reason}"),
+        format!("{fix}, allow the address before the hostname rule, or use `--net-strict=false`"),
     ))
 }
 
@@ -6303,7 +6310,7 @@ mod tests {
     // --- build_network_policy: --net-default / --no-net ---
 
     #[cfg(feature = "net")]
-    use microsandbox_network::policy::Action;
+    use microsandbox_network::policy::{Action, NetworkPolicy};
 
     #[cfg(feature = "net")]
     fn network_policy_opts(
@@ -6329,9 +6336,7 @@ mod tests {
     #[test]
     fn blocked_https_warning_lists_hosts_and_the_applicable_fix() {
         let network = |hosts: &[&str]| NetworkConfig {
-            policy: microsandbox_network::policy::NetworkPolicy::none()
-                .allow_domains(hosts)
-                .unwrap(),
+            policy: NetworkPolicy::none().allow_domains(hosts).unwrap(),
             ..Default::default()
         };
 
@@ -6347,6 +6352,13 @@ mod tests {
         let (message, hint) = blocked_https_warning(&other_port).unwrap();
         assert!(message.contains("a.example, b.example, c.example and 1 more"));
         assert!(hint.starts_with("add `--tls-intercept-port 443`,"));
+
+        let mut bypassed = network(&["a.example", "b.example"]);
+        bypassed.tls.enabled = true;
+        bypassed.tls.bypass = vec!["b.example".into()];
+        let (message, hint) = blocked_https_warning(&bypassed).unwrap();
+        assert!(message.starts_with("HTTPS to b.example will be blocked"));
+        assert!(hint.starts_with("remove the `--tls-bypass` entry,"));
     }
 
     #[cfg(feature = "net")]

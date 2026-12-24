@@ -261,15 +261,17 @@ impl NetworkConfig {
     /// as in policy rules (`example.com`, `*.example.com`).
     ///
     /// Strict mode refuses a connection allowed only by hostname when it cannot
-    /// inspect the request, which for HTTPS on port 443 takes TLS interception.
+    /// inspect the request. HTTPS on port 443 therefore needs TLS interception,
+    /// see [`Self::intercepts_https`], and a host must not bypass it.
+    ///
     /// Hosts after an address rule that may decide the connection first are left
     /// out, because their addresses are not known until they are resolved.
     pub fn hosts_with_blocked_https(&self) -> Vec<String> {
-        let intercepted = self.tls.enabled && self.tls.intercepted_ports.contains(&HTTPS_PORT);
-        if !self.enabled || !self.strict || intercepted {
+        if !self.enabled || !self.strict {
             return Vec::new();
         }
 
+        let intercepts_https = self.intercepts_https();
         let mut hosts = Vec::new();
         for rule in &self.policy.rules {
             let covers_https = matches!(rule.direction, Direction::Egress | Direction::Any)
@@ -280,18 +282,34 @@ impl NetworkConfig {
                 continue;
             }
 
-            let host = match &rule.destination {
-                Destination::Domain(domain) => domain.to_string(),
-                Destination::DomainSuffix(suffix) => format!("*.{suffix}"),
+            let (name, is_suffix) = match &rule.destination {
+                Destination::Domain(domain) => (domain.as_str(), false),
+                Destination::DomainSuffix(suffix) => (suffix.as_str(), true),
                 Destination::Any | Destination::Group(DestinationGroup::Public) => break,
                 Destination::Cidr(_) | Destination::Group(_) if rule.action.is_allow() => break,
                 Destination::Cidr(_) | Destination::Group(_) => continue,
             };
-            if rule.action.is_allow() && !hosts.contains(&host) {
-                hosts.push(host);
+            if !rule.action.is_allow() {
+                continue;
+            }
+
+            let blocked = if intercepts_https {
+                bypassed_hosts(name, is_suffix, &self.tls.bypass)
+            } else {
+                vec![host_pattern(name, is_suffix)]
+            };
+            for host in blocked {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
             }
         }
         hosts
+    }
+
+    /// Whether TLS interception covers HTTPS on port 443.
+    pub fn intercepts_https(&self) -> bool {
+        self.tls.enabled && self.tls.intercepted_ports.contains(&HTTPS_PORT)
     }
 }
 
@@ -463,6 +481,45 @@ impl Default for DnsConfig {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// The part of one hostname rule that bypasses TLS interception.
+fn bypassed_hosts(name: &str, is_suffix: bool, bypass: &[String]) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for pattern in bypass {
+        let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+        let (base, is_wildcard) = match pattern.strip_prefix("*.") {
+            Some(base) => (base, true),
+            None => (pattern.as_str(), false),
+        };
+
+        let covers_rule = if is_wildcard {
+            is_within(name, base)
+        } else {
+            !is_suffix && name == base
+        };
+        if covers_rule {
+            return vec![host_pattern(name, is_suffix)];
+        }
+        if is_suffix && is_within(base, name) {
+            hosts.push(pattern);
+        }
+    }
+    hosts
+}
+
+fn host_pattern(name: &str, is_suffix: bool) -> String {
+    if is_suffix {
+        format!("*.{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Whether `name` is `zone` or a name below it, as TLS bypass patterns match.
+fn is_within(name: &str, zone: &str) -> bool {
+    name.strip_suffix(zone)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+}
+
 fn default_true() -> bool {
     true
 }
@@ -520,7 +577,7 @@ mod tests {
                     Rule::allow_dns(),
                     on_port(domain("a.example"), 443),
                     domain("a.example"),
-                    suffix,
+                    suffix.clone(),
                 ],
                 vec!["a.example", "*.corp.example"],
             ),
@@ -564,6 +621,33 @@ mod tests {
         assert!(intercepted.hosts_with_blocked_https().is_empty());
         intercepted.tls.intercepted_ports = vec![8443];
         assert_eq!(intercepted.hosts_with_blocked_https(), ["a.example"]);
+
+        for (rule, bypass, expected) in [
+            (domain("a.example"), "A.example.", vec!["a.example"]),
+            (domain("a.example"), "*.example", vec!["a.example"]),
+            (domain("a.example"), "*.a.example", vec!["a.example"]),
+            (domain("a.example"), "b.example", vec![]),
+            (domain("a.example"), "example", vec![]),
+            (suffix.clone(), "*.example", vec!["*.corp.example"]),
+            (suffix.clone(), "*.corp.example", vec!["*.corp.example"]),
+            (
+                suffix.clone(),
+                "wiki.corp.example",
+                vec!["wiki.corp.example"],
+            ),
+            (
+                suffix.clone(),
+                "*.dev.corp.example",
+                vec!["*.dev.corp.example"],
+            ),
+            (suffix, "*.evilcorp.example", vec![]),
+        ] {
+            let mut bypassed = config(vec![rule]);
+            bypassed.tls.enabled = true;
+            bypassed.tls.bypass = vec![bypass.into()];
+            assert_eq!(bypassed.hosts_with_blocked_https(), expected, "{bypass}");
+        }
+
         for relaxed in [
             NetworkConfig {
                 strict: false,
