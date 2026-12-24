@@ -4,7 +4,6 @@
 //! validate lease identities, check whether an allocation belongs to the
 //! current Linux boot, and flush backing filesystems before releasing quota.
 
-#[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::io;
@@ -120,6 +119,17 @@ pub fn parse_backing_devices(encoded: &str) -> RuntimeResult<Vec<DeviceId>> {
 /// belongs to the current Linux boot. Allocations from an earlier boot have no
 /// surviving page-cache dirty data and succeed immediately.
 pub fn recover_stale_allocation(allocation: &writeback_allocation::Model) -> RuntimeResult<()> {
+    recover_stale_allocation_with_files(allocation, &[])
+}
+
+/// Recover an abandoned allocation using files from the new admission if mountinfo misses.
+pub(crate) fn recover_stale_allocation_with_files(
+    allocation: &writeback_allocation::Model,
+    backing_files: &[File],
+) -> RuntimeResult<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (allocation, backing_files);
+
     #[cfg(target_os = "linux")]
     {
         let current_boot_id = current_boot_id()?;
@@ -130,18 +140,16 @@ pub fn recover_stale_allocation(allocation: &writeback_allocation::Model) -> Run
             return Ok(());
         }
         let devices = parse_backing_devices(&allocation.backing_devices)?;
-        sync_backing_devices(&devices)
+        sync_backing_devices_with_files(&devices, backing_files)
     }
 
     #[cfg(all(not(target_os = "linux"), test))]
     {
-        let _ = allocation;
         Ok(())
     }
 
     #[cfg(all(not(target_os = "linux"), not(test)))]
     {
-        let _ = allocation;
         Err(RuntimeError::Custom(
             "writeback crash recovery is only supported on Linux".into(),
         ))
@@ -151,10 +159,7 @@ pub fn recover_stale_allocation(allocation: &writeback_allocation::Model) -> Run
 /// Call `syncfs` on each recorded Linux backing filesystem device.
 #[cfg(target_os = "linux")]
 pub fn sync_backing_devices(devices: &[DeviceId]) -> RuntimeResult<()> {
-    for device in devices {
-        sync_backing_device(*device)?;
-    }
-    Ok(())
+    sync_backing_devices_with_files(devices, &[])
 }
 
 /// Decode an octal-escaped mount path field from `/proc/self/mountinfo`.
@@ -199,9 +204,24 @@ pub fn decode_mountinfo_path(value: &str) -> RuntimeResult<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn sync_backing_device(expected: DeviceId) -> RuntimeResult<()> {
-    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|error| RuntimeError::Custom(format!("read Linux mount table: {error}")))?;
+fn sync_backing_devices_with_files(
+    devices: &[DeviceId],
+    backing_files: &[File],
+) -> RuntimeResult<()> {
+    for device in devices {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|error| RuntimeError::Custom(format!("read Linux mount table: {error}")))?;
+        sync_backing_device(*device, &mountinfo, backing_files)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sync_backing_device(
+    expected: DeviceId,
+    mountinfo: &str,
+    backing_files: &[File],
+) -> RuntimeResult<()> {
     let mut matching_mount_seen = false;
     let mut last_error = None;
 
@@ -247,10 +267,23 @@ fn sync_backing_device(expected: DeviceId) -> RuntimeResult<()> {
         if device_id(metadata.dev()) != expected {
             continue;
         }
-        if unsafe { libc::syncfs(file.as_raw_fd()) } == 0 {
-            return Ok(());
+        match sync_filesystem(&file) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
         }
-        last_error = Some(RuntimeError::Io(io::Error::last_os_error()));
+    }
+
+    if !matching_mount_seen {
+        // Split overlayfs can report a different st_dev for regular files than for the mount.
+        // Verify the recorded st_dev on the same backing descriptor passed to syncfs.
+        for file in backing_files {
+            let Ok(metadata) = file.metadata() else {
+                continue;
+            };
+            if metadata.is_file() && device_id(metadata.dev()) == expected {
+                return sync_overlay(file, mountinfo);
+            }
+        }
     }
 
     Err(last_error.unwrap_or_else(|| {
@@ -267,10 +300,123 @@ fn sync_backing_device(expected: DeviceId) -> RuntimeResult<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn sync_overlay(file: &File, mountinfo: &str) -> RuntimeResult<()> {
+    // The mount ID only locates the pinned file's options in this namespace.
+    let prefix = format!("{} ", backing_mount_id(file)?);
+    let options = mountinfo
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .and_then(|line| line.split_once(" - overlay "))
+        .and_then(|(_, fs)| fs.split_once(' '));
+
+    // A volatile overlay can acknowledge syncfs without flushing the upper filesystem.
+    if let Some((_, options)) = options {
+        let mut options = options.split(',');
+        if options.next() == Some("rw")
+            && !options.any(|opt| matches!(opt, "volatile" | "fsync=volatile"))
+        {
+            return sync_filesystem(file);
+        }
+    }
+
+    Err(RuntimeError::Custom(
+        "cannot verify a writable, non-volatile overlay for writeback recovery".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn backing_mount_id(file: &File) -> RuntimeResult<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| RuntimeError::Custom("missing mount ID for writeback recovery".into()))
+}
+
+#[cfg(target_os = "linux")]
+fn sync_filesystem(file: &File) -> RuntimeResult<()> {
+    if unsafe { libc::syncfs(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(RuntimeError::Io(io::Error::last_os_error()))
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn parse_device_id(value: &str) -> Option<DeviceId> {
     let (major, minor) = value.split_once(':')?;
     Some(DeviceId {
         major: major.parse().ok()?,
         minor: minor.parse().ok()?,
     })
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs::File;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    use super::{DeviceId, backing_mount_id, device_id, sync_backing_device};
+    use crate::RuntimeError;
+
+    fn mountinfo_for(file: &File, expected: DeviceId, fs: &str) -> String {
+        let id = backing_mount_id(file).unwrap();
+        let minor = expected.minor + 1;
+        format!("{id} 1 0:{minor} / /merged rw - {fs}")
+    }
+
+    #[test]
+    fn mountinfo_device_miss_uses_matching_backing_file() {
+        let backing_file = tempfile::tempfile().unwrap();
+        let expected = device_id(backing_file.metadata().unwrap().dev());
+        let DeviceId { major, minor } = expected;
+        let mountinfo = mountinfo_for(&backing_file, expected, "overlay overlay rw");
+        let unopenable_mount =
+            format!("1 1 {major}:{minor} / /proc/self/mountinfo rw - proc proc rw\n{mountinfo}");
+        let unrelated = DeviceId {
+            major,
+            minor: minor + 2,
+        };
+        let backing_files = [backing_file];
+
+        assert!(sync_backing_device(expected, &mountinfo, &[]).is_err());
+        assert!(sync_backing_device(unrelated, &mountinfo, &backing_files).is_err());
+        assert!(sync_backing_device(expected, &unopenable_mount, &backing_files).is_err());
+        assert!(sync_backing_device(expected, "", &backing_files).is_err());
+
+        for fs in [
+            "ext4 /dev/root rw",
+            "overlay overlay ro",
+            "overlay overlay rw,volatile",
+            "overlay overlay rw,fsync=volatile",
+        ] {
+            let table = mountinfo_for(&backing_files[0], expected, fs);
+            assert!(sync_backing_device(expected, &table, &backing_files).is_err());
+        }
+
+        sync_backing_device(expected, &mountinfo, &backing_files).unwrap();
+    }
+
+    #[test]
+    fn mountinfo_device_miss_propagates_backing_sync_failure() {
+        let backing_file = tempfile::NamedTempFile::new().unwrap();
+        // An O_PATH descriptor supports fstat but cannot be passed to syncfs.
+        let path_only_file = File::options()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(backing_file.path())
+            .unwrap();
+        let expected = device_id(path_only_file.metadata().unwrap().dev());
+        let mountinfo = mountinfo_for(&path_only_file, expected, "overlay overlay rw");
+
+        let result = sync_backing_device(expected, &mountinfo, &[path_only_file]);
+
+        assert!(matches!(
+            result,
+            Err(RuntimeError::Io(error)) if error.raw_os_error() == Some(libc::EBADF)
+        ));
+    }
 }
