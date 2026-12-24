@@ -6,61 +6,42 @@ description: "Suspend across mobile backgrounding, capture live checkpoints, and
 icon: "code-branch"
 ---
 
-Use `suspend()` and `resume()` to persist guest memory before iOS Jetsam or Android's Low Memory Killer reclaims a backgrounded WebView, or use `snapshot()`, `snapshotWith()`, `Sandbox.restoreFrom()`, and `fork()` to checkpoint and branch a running guest. See [Snapshots](/mobile/snapshots) for cross-platform lifecycle guidance.
+Use `snapshot()` and `stop()` to persist guest memory before iOS Jetsam or Android's Low Memory Killer reclaims a backgrounded WebView, then recover it with `Sandbox.restore()`. Use `pause()` and `resume()` for resident in-memory pausing, or `fork()` to clone a running guest. See [Snapshots](/mobile/snapshots) for cross-platform lifecycle guidance.
 
-## Suspend and resume
+## Pause, resume, and background checkpointing
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">loadSnapshot()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">resume()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span>
 
 ```typescript
-suspend(id?: string): Promise<{ bytes: number }>
-suspend(store: SnapshotStore, id?: string): Promise<{ bytes: number }>
-
-resume(id?: string): Promise<Sandbox>
-resume(store: SnapshotStore, id?: string): Promise<Sandbox>
-
-static loadSnapshot(store: SnapshotStore, id: string): Promise<KernelSnapshot | null>
+pause(): Promise<void>
+resume(): Promise<void>
+static restore(snapshot: Snapshot | Checkpoint | string): RestoreBuilder<Sandbox>
 ```
 
-`suspend()` parks the VM, writes its encoded snapshot to the selected `SnapshotStore`, closes the guest agent transport, and releases guest RAM. `resume()` loads the saved checkpoint and boots a live `Sandbox` handle with guest memory and mounts restored.
-
-When `id` is omitted, the sandbox name is used. When `store` is omitted, the SDK uses `.snapshotStore(store)`, `Microsandbox.configure({ snapshotStore })`, or `Snapshot.defaultStore()`.
-
-Use `Sandbox.loadSnapshot(store, id)` to check whether a snapshot exists and decode it into a `KernelSnapshot` (returns `null` if absent), which can be passed to `builder.restore(kernelSnapshot).create()`.
+`pause()` freezes guest execution in memory without writing a snapshot, and `resume()` unfreezes it in place. To persist guest memory and filesystem state to storage and release RAM before moving to the background, call `sb.snapshot(group)` and `sb.stop()`, then restore later with `Sandbox.restore(group)` (backed automatically by `CatalogStore` and `SnapshotStore`).
 
 <Accordion title="Example">
 
 ```typescript
-import { MiB, Sandbox, SnapshotStore } from "@microsandbox/wasm";
+import { MiB, Microsandbox, Sandbox, SnapshotStore } from "@microsandbox/wasm";
 
 const store = await SnapshotStore.open("msb-mobile");
+Microsandbox.configure({ snapshotStore: store });
 
 const sb = await Sandbox.builder("workspace")
   .image("alpine")
   .memory(MiB(128))
   .worker(false)
-  .snapshotStore(store)
   .create();
 
 await sb.fs().write("/tmp/progress.txt", "step 2");
-const saved = await sb.suspend("primary");
-console.log(`Suspended (${saved.bytes} bytes)`);
+const saved = await sb.snapshot("primary");
+await sb.stop();
+console.log(`Captured ${saved.checkpoint.id} (${saved.checkpoint.metadata.sizeBytes} bytes)`);
 
-const existing = await Sandbox.loadSnapshot(store, "primary");
-const resumed = existing
-  ? await Sandbox.builder("workspace")
-      .image("alpine")
-      .memory(MiB(128))
-      .worker(false)
-      .snapshotStore(store)
-      .restore(existing)
-      .create()
-  : await Sandbox.builder("workspace")
-      .image("alpine")
-      .memory(MiB(128))
-      .worker(false)
-      .snapshotStore(store)
-      .create();
+const resumed = await Sandbox.restore("primary")
+  .name("workspace")
+  .restore();
 
 console.log(await resumed.fs().readToString("/tmp/progress.txt"));
 ```
@@ -112,7 +93,7 @@ Subscribe to `document` `visibilitychange` and `window` `pagehide` events inside
 <Accordion title="Example">
 
 ```typescript
-import { attachPageLifecycle } from "@microsandbox/wasm";
+import { Sandbox, attachPageLifecycle } from "@microsandbox/wasm";
 
 let activeSandbox: Sandbox | null = sb;
 
@@ -121,15 +102,15 @@ const detach = attachPageLifecycle({
     if (!activeSandbox) return;
     const current = activeSandbox;
     activeSandbox = null;
-    await current.suspend(store, "primary");
+    await current.snapshot("primary");
+    await current.stop();
   },
   onForeground: async () => {
     if (!activeSandbox) {
-      activeSandbox = await Sandbox.builder("workspace")
-        .image("alpine")
-        .memory(MiB(128))
+      activeSandbox = await Sandbox.restore("primary")
+        .name("workspace")
         .worker(false)
-        .resume(store, "primary");
+        .restore();
     }
   },
 });
@@ -139,7 +120,7 @@ const detach = attachPageLifecycle({
 
 ## Live snapshots and forking
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-hn">snapshotWith()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-hn">snapshotWith()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
 
 ```typescript
 snapshot(group: string): Promise<SnapshotCreateResult>
@@ -147,26 +128,24 @@ snapshotWith(
   group: string,
   configure: (options: SnapshotCaptureOptions) => SnapshotCaptureOptions,
 ): Promise<SnapshotCreateResult>
-static restoreFrom(snapshot: Snapshot): RestoreBuilder<Sandbox>
+static restore(snapshot: Snapshot | Checkpoint | string): RestoreBuilder<Sandbox>
 fork(newName: string): Promise<Sandbox>
 ```
 
-Capture a live checkpoint while leaving the source sandbox running (`SnapshotCreateResult`: `{ group, name, sizeBytes, snapshot }`). Pass `snapshotWith(group, configure)` to set `SnapshotCaptureOptions` (`name`, `full`, `recordIntegrity`, `guestFlush`, `labels`).
+Capture a live checkpoint while leaving the source sandbox running (`SnapshotCreateResult`: `{ snapshot, checkpoint, headUpdate }`). Pass `snapshotWith(group, configure)` to configure `SnapshotCaptureOptions` (`.name()`, `.full()`, `.recordIntegrity()`, `.guestFlush()`, `.label()`, `.labels()`).
 
-Use `Sandbox.restoreFrom(snapshot)` to create a `RestoreBuilder<Sandbox>` with overrides (`.name()`, `.hostname()`, `.workdir()`, `.shell()`, `.entrypoint()`, `.cmd()`, `.env()`, `.envs()`, `.label()`, `.labels()`, `.cpus()`, `.memory()`, `.maxCpus()`, `.maxMemory()`, `.disableNetwork()`, `.networkPolicy()`, `.proxy()`, `.security()`, `.maxDurationSeconds()`, `.idleTimeoutSeconds()`, `.diskOnly()`) and call `.restore()`. Call `sb.fork(newName)` to snapshot and restore an independent copy in one step.
+Use `Sandbox.restore(snapshot)` to create a `RestoreBuilder<Sandbox>` with overrides (`.name()`, `.hostname()`, `.workdir()`, `.shell()`, `.entrypoint()`, `.cmd()`, `.env()`, `.envs()`, `.label()`, `.labels()`, `.cpus()`, `.memory()`, `.maxCpus()`, `.maxMemory()`, `.disableNetwork()`, `.networkPolicy()`, `.proxy()`, `.security()`, `.maxDurationSeconds()`, `.idleTimeoutSeconds()`, `.diskOnly()`) and call `.restore()`. Call `sb.fork(newName)` to snapshot and restore an independent copy in one step.
 
-Manage registered snapshots with `Snapshot.list()`, `Snapshot.get(nameOrGroup)`, `Snapshot.remove(nameOrGroup)`, and `snapshot.destroy()`.
+Manage registered snapshot groups with `Snapshot.list()`, `Snapshot.get(name)`, `Snapshot.open(name)`, and `snapshot.remove()`, and individual checkpoints with `Checkpoint.list()`, `Checkpoint.get(id)`, `Checkpoint.remove(id)`, and `checkpoint.destroy()`.
 
 <Accordion title="Example">
 
 ```typescript
-const created = await sb.snapshotWith("baseline", (opts) => ({
-  ...opts,
-  name: "after-setup",
-  labels: { stage: "ready" },
-}));
+const created = await sb.snapshotWith("baseline", (opts) =>
+  opts.name("after-setup").label("stage", "ready"),
+);
 
-const branch = await Sandbox.restoreFrom(created.snapshot)
+const branch = await Sandbox.restore(created.snapshot)
   .name("workspace-branch")
   .env("MODE", "test")
   .disableNetwork()

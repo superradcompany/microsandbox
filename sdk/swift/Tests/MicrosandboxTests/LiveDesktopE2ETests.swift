@@ -156,7 +156,7 @@ struct LiveDesktopE2ETests {
         let fetched = try await Snapshot.get("swift-live-snap", engine: local.engine)
         #expect(fetched.group == "swift-live-snap")
 
-        let restored = try await Sandbox.restoreFrom(fetched)
+        let restored = try await Sandbox.restore(fetched)
             .name("swift-live-restored")
             .maxDurationSeconds(120)
             .idleTimeoutSeconds(60)
@@ -181,13 +181,12 @@ struct LiveDesktopE2ETests {
         try await forked.destroy()
         activeSandboxes.removeAll { $0.id == forked.id }
 
-        // 6. Live suspend + resume.
+        // 6. Live snapshot + stop + Sandbox.restore().
         try await sb.fs().write("/tmp/before-suspend.txt", text: "suspend-state-99")
-        let suspended = try await sb.suspend(snapshotId: "swift-suspend-snap")
-        #expect(suspended.snapshotId == "swift-suspend-snap")
-        #expect(suspended.bytes > 0)
+        let parked = try await sb.snapshot("swift-suspend-snap")
+        #expect(parked.sizeBytes > 0)
         // Allocated disk blocks should reflect actual usage (~50-200 MiB), not 4 GiB sparse logical size.
-        #expect(suspended.bytes < 1024 * 1024 * 1024)
+        #expect(parked.sizeBytes < 1024 * 1024 * 1024)
 
         // Verify checkpoint metadata stays immutable even if the source sandbox name is reused.
         let snapBeforeReuse = try await Snapshot.get("swift-suspend-snap", engine: local.engine)
@@ -214,15 +213,10 @@ struct LiveDesktopE2ETests {
         try await replacement.destroy()
         activeSandboxes.removeAll { $0.id == replacement.id }
 
-        let resumed = try await local.sandbox("swift-live-resumed")
-            .image("alpine")
-            .runtime(.vm)
-            .cpus(2)
-            .maxCpus(2)
-            .memory(256.mib)
-            .maxMemory(512.mib)
+        let resumed = try await Sandbox.restore("swift-suspend-snap", engine: local.engine)
+            .name("swift-live-resumed")
             .disableNetwork()
-            .resume(snapshotId: "swift-suspend-snap")
+            .restore()
         activeSandboxes.append(resumed)
         #expect(try await resumed.fs().readToString("/tmp/before-suspend.txt") == "suspend-state-99")
 

@@ -45,7 +45,7 @@ let snap = try await Snapshot.get("workshop-base", engine: remote.engine)
 ## Restore into a new sandbox
 
 ```swift Swift
-let restored = try await Sandbox.restoreFrom(snap)
+let restored = try await Sandbox.restore(snap)
     .name("workshop-clone")
     .cpus(2)
     .memory(2.gib)

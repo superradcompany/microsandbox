@@ -5,39 +5,54 @@ description: Capture snapshots, fork sandboxes, and suspend/resume across browse
 keywords: ["Browser SDK", "snapshots", "fork", "suspend", "resume", "opfs"]
 ---
 
-## Suspend and resume across reloads
+## Save and restore across reloads
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">loadSnapshot()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">resume()</span>
 
 ```typescript
-suspend(id?: string): Promise<{ bytes: number }>
-suspend(store: SnapshotStore, id?: string): Promise<{ bytes: number }>
+static restore(snapshot: Snapshot | Checkpoint | string): RestoreBuilder<Sandbox>
 
-resume(id?: string): Promise<Sandbox>
-resume(store: SnapshotStore, id?: string): Promise<Sandbox>
-
-static loadSnapshot(store: SnapshotStore, id: string): Promise<KernelSnapshot | null>
+pause(): Promise<void>
+resume(): Promise<void>
 ```
 
-`suspend()` parks the VM, persists its encoded memory snapshot, closes the guest agent connection, and releases guest RAM. `resume()` loads the saved snapshot and restores a new `Sandbox` handle. When `id` is omitted, the sandbox name is used. When `store` is omitted, the builder's `.snapshotStore(store)`, `Microsandbox.configure({ snapshotStore })`, or the default store fallback chain (`OPFS -> IndexedDB -> ephemeral memory`) is used.
+Use `sb.snapshot(group)` or `sb.snapshotWith(group, configure)` to persist a full VM snapshot into a `SnapshotStore`, stop the sandbox with `sb.stop()` to release RAM, and restore it later with `Sandbox.restore(snapshotOrGroup)`. By default in browsers, `CatalogStore` persists redacted sandbox, volume, and snapshot group metadata in IndexedDB (and on iOS/Android WebViews, alongside `DiskSnapshotStore`), so `Snapshot.list()` and `Sandbox.restore("workspace")` resolve automatically after a reload without manually storing raw keys. Raw store keys are also supported via `Sandbox.restore(savedKey).snapshotStore(store).image(...)`.
 
-Use `Sandbox.loadSnapshot(store, id)` to check whether a saved snapshot exists and decode it into a `KernelSnapshot` (returns `null` if absent), which can also be passed to `Sandbox.builder(...).restore(kernelSnapshot)`.
+For in-memory pausing without writing a snapshot, call `sb.pause()` and `sb.resume()`.
 
 <Accordion title="Example">
 
 ```typescript
-import { Sandbox, SnapshotStore } from "@microsandbox/wasm";
+import { Microsandbox, Sandbox, SnapshotStore } from "@microsandbox/wasm";
 
 const store = await SnapshotStore.open("my-app");
-await sb.suspend(store, "workspace");
+Microsandbox.configure({ snapshotStore: store });
 
-const existing = await Sandbox.loadSnapshot(store, "workspace");
-const resumed = existing
-  ? await Sandbox.builder("workspace").image("alpine").restore(existing).create()
-  : await Sandbox.builder("workspace").image("alpine").create();
+const sb = await Sandbox.builder("workspace")
+  .image("alpine")
+  .create();
+
+await sb.snapshot("workspace");
+await sb.stop();
+
+// Restore after a page reload directly by snapshot group name:
+const restored = await Sandbox.restore("workspace")
+  .name("workspace")
+  .restore();
 ```
 
 </Accordion>
+
+#### <span className="msb-hn">CatalogStore</span>
+
+```typescript
+CatalogStore.open(name?: string): Promise<CatalogStore>
+CatalogStore.indexedDb(dbName?: string): Promise<IndexedDbCatalogStore>
+CatalogStore.fromSnapshotStore(store: SnapshotStore, key?: string): SnapshotStoreCatalogAdapter
+CatalogStore.memory(): MemoryCatalogStore
+```
+
+Persists redacted sandbox configs (never literal secret values), named volume metadata, and snapshot group/checkpoint indexes across reloads. Pass `Microsandbox.configure({ catalogStore: CatalogStore.memory() })` to keep catalog registries ephemeral per tab.
 
 ## Snapshot stores and fallback chain
 
@@ -64,7 +79,7 @@ When no explicit store is configured, `Snapshot.defaultStore()` calls `SnapshotS
 | `IndexedDbSnapshotStore` | `IndexedDbSnapshotStore.open(dbName?)` / `SnapshotStore.indexedDb(dbName?)` | Persistent across page reloads via IndexedDB. Works on Safari and iOS WebKit main thread when OPFS writable streams are unavailable. |
 | `MemorySnapshotStore` | `new MemorySnapshotStore()` / `SnapshotStore.memory()` | Ephemeral in-memory fallback when neither OPFS nor IndexedDB is available. Snapshots do not survive a page reload. |
 
-Override where `snapshot()`, `snapshotWith()`, `fork()`, `suspend()`, and `resume()` store bytes globally with `Microsandbox.configure({ snapshotStore })`, or per sandbox with `.snapshotStore(store)` on `SandboxBuilder`.
+Override where `snapshot()`, `snapshotWith()`, `checkpoint()`, and `Sandbox.restore()` store bytes globally with `Microsandbox.configure({ snapshotStore })`, or per sandbox with `.snapshotStore(store)` on `SandboxBuilder`.
 
 <Accordion title="Example">
 
@@ -84,16 +99,17 @@ const store = await OpfsSnapshotStore.open("my-app").catch(() =>
 Microsandbox.configure({ snapshotStore: store });
 
 const sb = await Sandbox.builder("workspace").image("alpine").create();
-await sb.suspend();
+const { snapshot } = await sb.snapshot("workspace");
+await sb.stop();
 
-const resumed = await Sandbox.builder("workspace").image("alpine").resume();
+const resumed = await Sandbox.restore(snapshot).name("workspace").restore();
 ```
 
 </Accordion>
 
 ## Live snapshots and forking
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-hn">snapshotWith()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">snapshot()</span> / <span className="msb-hn">snapshotWith()</span> / <span className="msb-hn">checkpoint()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
 
 ```typescript
 snapshot(group: string): Promise<SnapshotCreateResult>
@@ -101,26 +117,25 @@ snapshotWith(
   group: string,
   configure: (options: SnapshotCaptureOptions) => SnapshotCaptureOptions,
 ): Promise<SnapshotCreateResult>
-static restoreFrom(snapshot: Snapshot): RestoreBuilder<Sandbox>
+checkpoint(name: string): Promise<Checkpoint>
+static restore(snapshot: Snapshot | Checkpoint | string): RestoreBuilder<Sandbox>
 fork(newName: string): Promise<Sandbox>
 ```
 
-`snapshot(group)` captures a full live checkpoint while the parent keeps running and returns `{ group, name, sizeBytes, snapshot }`. `snapshotWith(group, configure)` lets you customize `SnapshotCaptureOptions` (`name`, `full`, `recordIntegrity`, `guestFlush`, `labels`).
+`snapshot(group)` captures a full live checkpoint while the parent keeps running and returns `{ snapshot, checkpoint, headUpdate }`. `snapshotWith(group, configure)` lets you customize `SnapshotCaptureOptions` via its fluent builder (`.name(...)`, `.label(...)`, `.labels(...)`; on the Wasm runtime, full capture is required and `.full(false)`, `.recordIntegrity(...)`, and `.guestFlush(...)` are rejected). `checkpoint(name)` is a shorthand for capturing a named checkpoint under the sandbox's own group.
 
-Use `Sandbox.restoreFrom(snapshot)` to restore a new sandbox with optional overrides (`.name(...)`, `.hostname(...)`, `.workdir(...)`, `.shell(...)`, `.env(...)`, `.envs(...)`, `.label(...)`, `.labels(...)`, `.cpus(...)`, `.memory(...)`, `.maxCpus(...)`, `.maxMemory(...)`, `.disableNetwork()`, `.networkPolicy(...)`, `.security(...)`, `.maxDurationSeconds(...)`, `.idleTimeoutSeconds(...)`), or call `sb.fork(newName)` to snapshot and restore in one step.
+Use `Sandbox.restore(snapshot)` to restore a new sandbox with optional overrides (`.name(...)`, `.workdir(...)`, `.shell(...)`, `.user(...)`, `.env(...)`, `.envs(...)`, `.label(...)`, `.labels(...)`, `.disableNetwork()`, `.network(...)`, `.networkPolicy(...)`, `.proxy(...)`, `.volume(...)`, `.maxDurationSeconds(...)`, `.idleTimeoutSeconds(...)`, plus additive browser helpers `.snapshotStore(...)`, `.image(...)`, `.rootDisk(...)`), or call `sb.fork(newName)` to snapshot and restore in one step without registering checkpoints in `Snapshot.list()`. Changing `hostname`, `security`, `cpus`, `memory`, `maxCpus`, `maxMemory`, or `diskOnly` during restore is rejected on the Wasm runtime; resize live after restore with `modify({ cpus, memory })`.
 
-Manage registered snapshots with `Snapshot.list()`, `Snapshot.get(nameOrGroup)`, `Snapshot.remove(nameOrGroup)`, and `snapshot.destroy()`.
+Manage snapshot groups with `Snapshot.open(name)`, `Snapshot.list()`, `Snapshot.get(name)`, `snapshot.head()`, `snapshot.checkpoints()`, `snapshot.setHead(member)`, `snapshot.clearHead()`, and `snapshot.remove()`. Manage individual checkpoints with `Checkpoint.list()`, `Checkpoint.get(id)`, `Checkpoint.remove(id)`, and `checkpoint.destroy()`.
 
 <Accordion title="Example">
 
 ```typescript
-const created = await sb.snapshotWith("lessons", (opts) => ({
-  ...opts,
-  name: "step-1",
-  labels: { stage: "setup" },
-}));
+const created = await sb.snapshotWith("lessons", (opts) =>
+  opts.name("step-1").label("stage", "setup"),
+);
 
-const branch = await Sandbox.restoreFrom(created.snapshot)
+const branch = await Sandbox.restore(created.snapshot)
   .name("lesson-branch")
   .disableNetwork()
   .restore();

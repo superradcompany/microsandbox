@@ -57,15 +57,69 @@ public final class HostFilesystemBridge: @unchecked Sendable {
         }
     }
 
+    /// Resolve and register a bind mount identifier strictly as a contained subdirectory
+    /// under ``shareRoot`` (or validate an existing explicit share registration).
+    public func registerBindMount(hostPath: String, readonly: Bool) throws {
+        if let existing = withLock({ shares[hostPath] }) {
+            if existing.readonly != readonly {
+                let existingMode = existing.readonly ? "read-only" : "read-write"
+                let requestedMode = readonly ? "read-only" : "read-write"
+                throw MicrosandboxError.invalidConfig(
+                    "host share '\(hostPath)' is already registered \(existingMode) and cannot be mounted \(requestedMode)"
+                )
+            }
+            return
+        }
+
+        guard !hostPath.isEmpty,
+              !hostPath.hasPrefix("/"),
+              !hostPath.hasSuffix("/"),
+              !hostPath.contains("\\"),
+              !hostPath.contains("\0") else {
+            throw MicrosandboxError.invalidConfig(
+                "bind mount host path '\(hostPath)' must be a relative path inside shareRoot"
+            )
+        }
+        let parts = hostPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty else {
+            throw MicrosandboxError.invalidConfig("bind mount host path cannot be empty")
+        }
+
+        let target: URL
+        do {
+            target = try containedURL(parts: parts, inside: shareRoot)
+        } catch {
+            throw MicrosandboxError.invalidConfig(
+                "bind mount host path '\(hostPath)' escapes shareRoot: \(error.localizedDescription)"
+            )
+        }
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let resolved = target.standardizedFileURL.resolvingSymlinksInPath()
+        guard Self.isContained(path: resolved.path, inside: shareRoot.path) else {
+            throw MicrosandboxError.invalidConfig("bind mount host path '\(hostPath)' escapes shareRoot")
+        }
+        withLock {
+            shares[hostPath] = ShareConfig(root: resolved, readonly: readonly)
+        }
+    }
+
+    /// Validate and register every bind volume mount in `volumes` before launching a sandbox.
+    public func registerBindMounts(for volumes: [VolumeMount]) throws {
+        for vol in volumes where vol.kind == .bind {
+            guard let host = vol.host, !host.isEmpty else {
+                throw MicrosandboxError.invalidConfig("bind mount at '\(vol.guest)' requires a host path")
+            }
+            try registerBindMount(hostPath: host, readonly: vol.readonly)
+        }
+    }
+
     private func resolveShare(_ shareId: String?) throws -> ShareConfig {
         try withLock {
             if let shareId, !shareId.isEmpty {
-                if let cfg = shares[shareId] {
-                    return cfg
-                }
-                if !shares.isEmpty {
+                guard let cfg = shares[shareId] else {
                     throw POSIXError(.EACCES)
                 }
+                return cfg
             }
             return ShareConfig(root: shareRoot, readonly: false)
         }

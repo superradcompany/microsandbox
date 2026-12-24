@@ -293,17 +293,19 @@ final class SandboxViewModel: ObservableObject {
         let start = Date()
         do {
             state = .booting("Starting WKWebView engine...")
-            let (webView, engine) = try await ensureEngine()
+            let (_, engine) = try await ensureEngine()
             let builder = makeBuilder(engine: engine)
 
-            let hasSnapshot = (try? webView.snapshotStore.load(id: Self.snapshotId)) != nil
+            let hasSnapshot = (try? await engine.getSnapshot(name: Self.snapshotId)) != nil
             if hasSnapshot {
-                state = .booting("Resuming from disk snapshot...")
-                append("[msb] Resuming suspended VM from native disk snapshot...", kind: .system)
-                sandbox = try await builder.resume(snapshotId: Self.snapshotId)
+                state = .booting("Restoring from disk snapshot...")
+                append("[msb] Restoring VM from native disk snapshot...", kind: .system)
+                sandbox = try await Sandbox.restore(Self.snapshotId, engine: engine)
+                    .name("msb-demo")
+                    .restore()
                 let ms = Int(Date().timeIntervalSince(start) * 1000)
-                state = .running("Resumed (\(ms)ms)")
-                append("[msb] Resumed in \(ms)ms", kind: .ok)
+                state = .running("Restored (\(ms)ms)")
+                append("[msb] Restored in \(ms)ms", kind: .ok)
             } else {
                 state = .booting("Booting Alpine Linux...")
                 append("[msb] Booting Linux + agentd inside headless WKWebView...", kind: .system)
@@ -377,13 +379,14 @@ final class SandboxViewModel: ObservableObject {
         defer { isBusy = false }
 
         do {
-            state = .booting("Suspending...")
+            state = .booting("Snapshotting...")
             let t0 = Date()
-            let result = try await sandbox.suspend(snapshotId: Self.snapshotId)
+            let result = try await sandbox.snapshot(Self.snapshotId)
+            try await sandbox.stop()
             self.sandbox = nil
-            let mb = String(format: "%.1f", Double(result.bytes) / (1024.0 * 1024.0))
+            let mb = String(format: "%.1f", Double(result.sizeBytes) / (1024.0 * 1024.0))
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            state = .suspended("Suspended (\(mb) MB)")
+            state = .suspended("Parked (\(mb) MB)")
             append("[msb] Saved \(mb) MB snapshot to native disk in \(ms)ms.", kind: .system)
         } catch {
             state = .error("Suspend failed")
@@ -419,15 +422,22 @@ final class SandboxViewModel: ObservableObject {
             try? await sandbox.destroy()
             self.sandbox = nil
         }
-        if let webViewEngine {
-            try? webViewEngine.snapshotStore.remove(id: Self.snapshotId)
-        } else {
-            let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            let snapDir = baseDir.appendingPathComponent("dev.microsandbox.demo/snapshots", isDirectory: true)
-            try? DiskSnapshotStore(directory: snapDir).remove(id: Self.snapshotId)
+        var cleanupError: Error?
+        do {
+            let (_, engine) = try await ensureEngine()
+            let snapshots = try await engine.listSnapshots()
+            for snap in snapshots where snap.group == Self.snapshotId || snap.id == Self.snapshotId {
+                try await engine.removeSnapshot(name: snap.id)
+            }
+        } catch {
+            cleanupError = error
         }
-        state = .idle
-        append("[msb] Sandbox destroyed and saved snapshot cleared.", kind: .system)
+        if let cleanupError {
+            state = .error("Reset incomplete")
+            append("[reset error] \(cleanupError.localizedDescription)", kind: .stderr)
+        } else {
+            state = .idle
+            append("[msb] Sandbox destroyed and saved snapshot cleared.", kind: .system)
+        }
     }
 }

@@ -36,8 +36,9 @@ let out = try await sandbox.execWith("python3") {
 }
 print(try out.stdout())
 
-// Suspend when the app enters the background
-let snap = try await sandbox.suspend()
+// Snapshot and stop when the app enters the background
+let snap = try await sandbox.snapshot("code-runner")
+try await sandbox.stop()
 ```
 
 ```kotlin Kotlin
@@ -64,8 +65,9 @@ val out = sandbox.execWith("python3") {
 }
 println(out.stdout())
 
-// Suspend when the app backgrounds (or rely on autoSuspendOnBackground)
-val snap = sandbox.suspend()
+// Snapshot and stop when the app backgrounds (or rely on autoSuspendOnBackground)
+val snap = sandbox.snapshot("code-runner")
+sandbox.stop()
 ```
 
 ```dart Dart
@@ -90,12 +92,13 @@ final out = await sandbox.execWith('python3', (b) {
 });
 print(out.stdout());
 
-// Suspend before app backgrounding
-final snap = await sandbox.suspend();
+// Snapshot and stop before app backgrounding
+final snap = await sandbox.snapshot('code-runner');
+await sandbox.stop();
 ```
 </CodeGroup>
 
-When the app returns to the foreground, resume from the saved snapshot (`Sandbox.builder("code-runner").engine(engine).resume(snap)`) instead of cold-booting the image again.
+When the app returns to the foreground, restore from the saved snapshot (`Sandbox.restore("code-runner", engine: engine).name("code-runner").restore()` in Swift, `Sandbox.restore("code-runner", engine).name("code-runner").restore()` in Kotlin, or `Sandbox.restore('code-runner', name: 'code-runner', engine: engine)` in Dart) instead of cold-booting the image again.
 
 ## Reference
 

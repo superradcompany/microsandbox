@@ -6,7 +6,7 @@ description: Resize memory and vCPUs live on WebAssembly within JSPI/Asyncify li
 icon: "pen-to-square"
 ---
 
-Resize memory or virtual CPUs on a running browser sandbox without restarting the guest. Declare the maximum headroom when creating the sandbox with `.maxMemory()` and `.maxCpus()`, then adjust live with `setMemory()`, `setCpus()`, or `modify()`.
+Resize memory or virtual CPUs, update environment variables or labels, or rotate secrets on a running browser sandbox without restarting the guest. Declare resource headroom when creating the sandbox with `.maxMemory()` and `.maxCpus()`, then update live with `modify()`.
 
 ## Configure headroom at creation
 
@@ -38,29 +38,42 @@ final sb = await Sandbox.builder('resizable')
 ```
 </CodeGroup>
 
-Live resize calls (`setMemory()`, `setCpus()`, and `modify()`) are exposed in TypeScript.
+Live updates via `modify()` are exposed in both TypeScript and Dart (resource resize and dry-run planning are handled by the runtime host).
 
-## Resize memory and CPUs live
+## Modify resources and runtime settings live
 
-Call `setMemory()` or `setCpus()` to update one resource, or `modify()` to apply both in a single call:
+Call `modify()` to resize memory or CPUs, update `env`, `labels`, `workdir`, or rotate/revoke secrets in one call:
 
-```typescript
+<CodeGroup>
+```typescript TypeScript
 import { MiB } from "@microsandbox/wasm";
 
-// Grow guest memory to 256 MiB
-const appliedMemory = await sb.setMemory(MiB(256), { timeout: 5_000 });
+// Grow guest memory to 256 MiB and scale to 2 vCPUs
+const plan = await sb.modify({
+  cpus: 2,
+  memory: MiB(256),
+  labels: { tier: "boosted" },
+});
+console.log(plan.applied, plan.resizeStatus?.cpus, plan.resizeStatus?.memoryMib);
 
-// Scale to 2 vCPUs (requires native JSPI and cross-origin isolation)
-const appliedCpus = await sb.setCpus(2);
-
-// Update both together
-const plan = await sb.modify({ cpus: 2, memory: MiB(384) });
-console.log(appliedMemory, appliedCpus, plan.cpus, plan.memoryMib);
+// Preview changes without applying them
+const preview = await sb.modify({ memory: MiB(384), dryRun: true });
+console.log(preview.changes, preview.conflicts);
 ```
 
-- `setMemory(targetMiB, opts?)` and `setCpus(target, opts?)` accept an optional `{ timeout?: number }` and resolve with the applied allocation.
-- `modify({ cpus?, memory? })` applies both updates and returns `{ cpus?, memoryMib? }`.
-- All three throw `UnsupportedError` if the active runtime instance does not support live CPU hotplug or memory resize.
+```dart Dart
+final plan = await sb.modify(
+  cpus: 2,
+  memoryMib: 256,
+  labels: {'tier': 'boosted'},
+);
+print('${plan.applied} ${plan.changes.length}');
+```
+</CodeGroup>
+
+- `modify(opts)` supports `cpus`, `memory`, `workdir`, `env`, `envRemove`, `labels`, `labelsRemove`, `secrets`, `secretsRemove`, `policy`, and `dryRun`.
+- It returns a `SandboxModificationPlan` (`{ sandbox, status, applied, policy, changes, conflicts, warnings, resizeStatus }`).
+- Throws `UnsupportedError` when the active runtime instance does not support live CPU hotplug, memory resize, or secrets modification.
 
 ## JSPI vs. Asyncify constraints
 
@@ -69,7 +82,7 @@ Browser capabilities determine which live resize operations are available:
 | Runtime mode | Browsers | Memory resize | Multi-vCPU and CPU hotplug |
 | --- | --- | --- | --- |
 | Native WebAssembly JSPI | Chrome, Firefox, Safari and iOS 27+ | Supported within the configured maximum memory. | Supported when cross-origin isolation headers (COOP/COEP), SharedArrayBuffer, and Web Workers are available. |
-| Asyncify fallback | Safari and WKWebView on iOS and macOS 26 and earlier | Supported within the configured maximum memory. | Single-vCPU only. Capped at 1 vCPU so `maxCpus` stays portable; `cpus` or `setCpus()` above 1 throws `UnsupportedError`. |
+| Asyncify fallback | Safari and WKWebView on iOS and macOS 26 and earlier | Supported within the configured maximum memory. | Single-vCPU only. Capped at 1 vCPU so `maxCpus` stays portable; `cpus` or `modify({ cpus })` above 1 throws `UnsupportedError`. |
 
 Inspect the active environment before requesting multiple vCPUs:
 

@@ -61,11 +61,12 @@ for try await event in handle {
     }
 }
 
-// 4. Suspend to native disk snapshot storage and resume later.
-let suspended = try await sandbox.suspend(snapshotId: "demo-checkpoint")
-let resumed = try await Sandbox.builder("demo")
-    .image("alpine")
-    .resume(snapshotId: suspended.snapshotId)
+// 4. Snapshot to native disk storage, stop to release RAM, and restore later.
+let saved = try await sandbox.snapshot("demo-checkpoint")
+try await sandbox.stop()
+let resumed = try await Sandbox.restore(saved.group)
+    .name("demo")
+    .restore()
 
 try await resumed.destroy()
 ```

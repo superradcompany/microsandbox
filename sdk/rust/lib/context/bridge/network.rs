@@ -217,6 +217,30 @@ pub fn parse_portable_network_config(value: &Value) -> MicrosandboxResult<Networ
         builder = builder.secret_violation_action(action);
     }
 
+    if let Some(hosts) = obj
+        .get("secretPassthroughHosts")
+        .or_else(|| obj.get("secret_passthrough_hosts"))
+        .and_then(Value::as_array)
+    {
+        let mut parsed_hosts = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            let s = host.as_str().ok_or_else(|| {
+                MicrosandboxError::InvalidConfig(
+                    "secretPassthroughHosts entries must be strings".to_owned(),
+                )
+            })?;
+            parsed_hosts.push(s.to_owned());
+        }
+        if !parsed_hosts.is_empty() {
+            builder = builder.secrets(move |mut sb| {
+                for host in parsed_hosts {
+                    sb = sb.allow_placeholders_for(host);
+                }
+                sb
+            });
+        }
+    }
+
     builder = builder.secret_entries(collection(net, "secrets", parse_secret)?);
 
     if let Some(raw_proxy) = obj
@@ -392,7 +416,12 @@ fn apply_tls(mut builder: TlsBuilder, tls: &Value) -> TlsBuilder {
         }
     }
 
-    if let Some(block_quic) = tls.get("blockQuic").and_then(Value::as_bool) {
+    if let Some(block_quic) = tls
+        .get("blockQuic")
+        .or_else(|| tls.get("blockQuicOnIntercept"))
+        .or_else(|| tls.get("block_quic_on_intercept"))
+        .and_then(Value::as_bool)
+    {
         builder = builder.block_quic(block_quic);
     }
 

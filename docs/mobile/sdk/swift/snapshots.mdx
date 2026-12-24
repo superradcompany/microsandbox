@@ -3,27 +3,27 @@ title: "Snapshots"
 description: "Save a running sandbox and resume it later in iOS."
 ---
 
-## Suspend and resume across app lifecycle
+## Pause, resume, and background checkpointing
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">resume()</span>
 
 ```swift
-public func suspend(snapshotId: String? = nil) async throws -> SuspendResult
-public func resume(snapshotId: String) async throws -> Sandbox
+public func pause() async throws
+public func resume() async throws
 ```
 
-Persist guest memory to your app's configured `snapshotDirectory` and release RAM when moving to the background, then resume later without cold-booting. `suspend(snapshotId:)` returns `SuspendResult` (`snapshotId`, `bytes`).
+Pause a running sandbox in memory without destroying its VM state, then resume it in place. To persist guest memory to your app's `snapshotDirectory` and release RAM before moving to the background, call `sb.snapshot(_:)`, `sb.stop()`, and later `Sandbox.restore(_:)`.
 
 <Accordion title="Example">
 
 ```swift
-let saved = try await sb.suspend(snapshotId: "primary")
-print("Saved \(saved.snapshotId) (\(saved.bytes) bytes)")
+let saved = try await sb.snapshot("primary")
+try await sb.stop()
+print("Saved \(saved.group)/\(saved.name) (\(saved.sizeBytes) bytes)")
 
-let resumed = try await Sandbox.builder("workspace")
-    .image("alpine")
-    .memory(256.mib)
-    .resume(snapshotId: saved.snapshotId)
+let resumed = try await Sandbox.restore(saved.group)
+    .name("workspace")
+    .restore()
 ```
 
 </Accordion>
@@ -68,20 +68,22 @@ print("Captured \(result.group)/\(result.name) (\(result.sizeBytes) bytes)")
 
 ## Restore and fork
 
-#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
 
 ```swift
-public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
-public static func restoreFrom(_ snapshot: Snapshot, engine: any SandboxEngine) -> RestoreBuilder
+public static func restore(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
+public static func restore(_ snapshot: Snapshot, engine: any SandboxEngine) -> RestoreBuilder
+public static func restore(_ nameOrId: String, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
+public static func restore(_ nameOrId: String, engine: any SandboxEngine) -> RestoreBuilder
 public func fork(_ newName: String) async throws -> Sandbox
 ```
 
-Boot a new sandbox from a `Snapshot` with `Sandbox.restoreFrom(_:)` (which throws when using the optional-engine overload), customize settings on `RestoreBuilder` (`.name(_:)`, `.hostname(_:)`, `.workdir(_:)`, `.shell(_:)`, `.entrypoint(_:)`, `.cmd(_:)`, `.env(_:_:)`, `.envs(_:)`, `.label(_:_:)`, `.labels(_:)`, `.cpus(_:)`, `.memory(_:)`, `.maxCpus(_:)`, `.maxMemory(_:)`, `.disableNetwork()`, `.networkPolicy(_:)`, `.proxy(_:)`, `.security(_:)`, `.maxDurationSeconds(_:)`, `.idleTimeoutSeconds(_:)`, `.diskOnly()`), and call `.restore()`. Use `sb.fork(_:)` to clone a running sandbox in one step.
+Boot a new sandbox from a `Snapshot` or snapshot name/ID with `Sandbox.restore(_:)` (which throws when using the optional-engine overload), customize settings on `RestoreBuilder` (`.name(_:)`, `.hostname(_:)`, `.workdir(_:)`, `.shell(_:)`, `.entrypoint(_:)`, `.cmd(_:)`, `.env(_:_:)`, `.envs(_:)`, `.label(_:_:)`, `.labels(_:)`, `.cpus(_:)`, `.memory(_:)`, `.maxCpus(_:)`, `.maxMemory(_:)`, `.disableNetwork()`, `.networkPolicy(_:)`, `.proxy(_:)`, `.security(_:)`, `.maxDurationSeconds(_:)`, `.idleTimeoutSeconds(_:)`, `.diskOnly()`), and call `.restore()`. Use `sb.fork(_:)` to clone a running sandbox in one step.
 
 <Accordion title="Example">
 
 ```swift
-let restored = try await Sandbox.restoreFrom(result.snapshot)
+let restored = try await Sandbox.restore(result.snapshot)
     .name("workspace-branch")
     .env("MODE", "test")
     .disableNetwork()

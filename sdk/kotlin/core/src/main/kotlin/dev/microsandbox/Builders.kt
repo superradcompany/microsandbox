@@ -1935,20 +1935,4 @@ class SandboxBuilder(
         if (existing != null) return existing
         return create()
     }
-
-    /** Resume a previously suspended sandbox snapshot by [snapshotId]. */
-    suspend fun resume(snapshotId: String): Sandbox {
-        val engine = resolveEngine()
-        val config = build()
-        RustCore.validateIfLoaded(config)
-        val resumed = engine.resumeSandbox(config, snapshotId)
-        return Sandbox(
-            id = resumed.sandboxId,
-            name = resumed.name,
-            initialConfig = config,
-            engine = engine,
-            agentVersion = resumed.agentVersion,
-            inWorker = resumed.inWorker,
-        )
-    }
 }

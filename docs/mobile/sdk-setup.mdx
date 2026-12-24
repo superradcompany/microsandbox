@@ -55,7 +55,7 @@ print(output.stdout())
 
 Use [WKWebViewEngine](/mobile/sdk/swift/sandbox) if you store the bundle, shares or snapshots in a different directory.
 
-### Save files and suspend the sandbox
+### Save files and snapshot the sandbox
 
 ```swift
 let sb = try await Sandbox.builder("files").image("alpine").memory(256.mib).create()
@@ -65,16 +65,16 @@ let content = try await fs.readToString("/tmp/note.txt")
 print(content)
 
 // Checkpoint to app-private storage before entering background
-try await sb.suspend(snapshotId: "primary")
+let saved = try await sb.snapshot("primary")
+try await sb.stop()
 
-let resumed = try await Sandbox.builder("files")
-    .image("alpine")
-    .memory(256.mib)
-    .resume(snapshotId: "primary")
+let resumed = try await Sandbox.restore(saved.group)
+    .name("files")
+    .restore()
 ```
 
 <Note>
-Automatic background suspend is enabled by default in `WKWebViewEngineConfiguration` (`autoSuspendOnBackground: true`) as best effort within iOS background execution limits. Explicitly calling `suspend(snapshotId:)` when entering background gives the most reliable checkpointing.
+Automatic background checkpointing is enabled by default in `WKWebViewEngineConfiguration` (`autoSuspendOnBackground: true`) using `UIApplication.beginBackgroundTask` within iOS background execution limits. Explicitly calling `snapshot(_:)` and `stop()` before entering background gives the most reliable checkpointing.
 </Note>
 
   </Tab>
@@ -117,7 +117,7 @@ try {
 
 Use [AndroidWebViewEngine](/mobile/sdk/kotlin/sandbox) to change the asset prefix or storage directories.
 
-### Save files and suspend the sandbox
+### Save files and snapshot the sandbox
 
 ```kotlin
 val sb = Sandbox.builder("files").image("alpine").memory(256.MiB).create()
@@ -127,16 +127,16 @@ val content = fs.readToString("/tmp/note.txt")
 println(content)
 
 // Checkpoint to app-private storage in onStop()
-sb.suspend("primary")
+val saved = sb.snapshot("primary")
+sb.stop()
 
-val resumed = Sandbox.builder("files")
-    .image("alpine")
-    .memory(256.MiB)
-    .resume("primary")
+val resumed = Sandbox.restore(saved.group)
+    .name("files")
+    .restore()
 ```
 
 <Note>
-Android may reclaim background processes under memory pressure. Call `suspend(snapshotId)` in your lifecycle callback (such as `onStop`) to checkpoint active sandboxes before the process is killed.
+Android may reclaim background processes under memory pressure. Call `snapshot(group)` and `stop()` in your lifecycle callback (such as `onStop`) to checkpoint active sandboxes before the process is killed.
 </Note>
 
   </Tab>
@@ -178,7 +178,7 @@ try {
 }
 ```
 
-### Stream a terminal and suspend the session
+### Stream a terminal and snapshot the session
 
 Start a new sandbox for this session. The previous example closed its sandbox after the command finished.
 
@@ -194,12 +194,10 @@ await for (final ev in handle.events) {
 }
 
 // Checkpoint to app-private storage before entering background
-await sb.suspend(snapshotId: 'primary');
+final saved = await sb.snapshot('primary');
+await sb.stop();
 
-final resumed = await Sandbox.builder('terminal')
-    .image('alpine')
-    .memory(256.mib)
-    .resume(snapshotId: 'primary');
+final resumed = await Sandbox.restore(saved.group, name: 'terminal');
 ```
 
 Call `await MicrosandboxFlutter.configure(...)` before creating the first sandbox to change the bundle, share or snapshot directories.

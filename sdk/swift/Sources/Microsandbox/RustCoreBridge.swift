@@ -550,13 +550,6 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         return box.value ?? SandboxCreatedRecord(sandboxId: config.name, name: config.name)
     }
 
-    public func resumeSandbox(config: SandboxConfig, snapshotId: String) async throws -> SandboxCreatedRecord {
-        _ = try RustCore.buildSandboxConfig(config)
-        let rec = try await underlying.resumeSandbox(config: config, snapshotId: snapshotId)
-        withLock { sandboxIdToName[rec.sandboxId] = rec.name }
-        return rec
-    }
-
     public func findSandbox(name: String) async throws -> SandboxCreatedRecord? {
         try await underlying.findSandbox(name: name)
     }
@@ -646,10 +639,17 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         return res
     }
 
-    public func sandboxSuspend(sandboxId: String, snapshotId: String?) async throws -> SuspendResult {
-        let res = try await underlying.sandboxSuspend(sandboxId: sandboxId, snapshotId: snapshotId)
+    public func sandboxPause(sandboxId: String) async throws {
+        try await underlying.sandboxPause(sandboxId: sandboxId)
+    }
+
+    public func sandboxResume(sandboxId: String) async throws {
+        try await underlying.sandboxResume(sandboxId: sandboxId)
+    }
+
+    public func sandboxKill(sandboxId: String) async throws {
+        try await underlying.sandboxKill(sandboxId: sandboxId)
         withLock { _ = sandboxIdToName.removeValue(forKey: sandboxId) }
-        return res
     }
 
     public func sandboxRestart(sandboxId: String) async throws -> SandboxCreatedRecord {

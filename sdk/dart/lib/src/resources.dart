@@ -4,11 +4,15 @@ import 'dart:typed_data';
 import 'builders.dart';
 import 'sandbox.dart';
 
-/// Sandbox runtime status.
+/// Sandbox runtime status (matching desktop `SandboxStatus`).
 enum SandboxStatus {
+  created('created'),
+  starting('starting'),
   running('running'),
+  draining('draining'),
+  paused('paused'),
   stopped('stopped'),
-  suspended('suspended');
+  crashed('crashed');
 
   final String wireValue;
   const SandboxStatus(this.wireValue);
@@ -114,19 +118,6 @@ class FsMetadata {
         kind: (json['kind'] as String?) ?? 'file',
         size: (json['size'] as num?)?.toInt() ?? 0,
         mode: (json['mode'] as num?)?.toInt() ?? 0,
-      );
-}
-
-/// Result returned when suspending a sandbox to persistent snapshot storage.
-class SuspendResult {
-  final String snapshotId;
-  final int bytes;
-
-  const SuspendResult({required this.snapshotId, required this.bytes});
-
-  factory SuspendResult.fromJson(Map<String, dynamic> json, String fallbackId) => SuspendResult(
-        snapshotId: (json['snapshotId'] as String?) ?? fallbackId,
-        bytes: (json['bytes'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -351,12 +342,24 @@ class SnapshotMetadata {
     required this.sizeBytes,
   });
 
-  factory SnapshotMetadata.fromJson(Map<String, dynamic> json) => SnapshotMetadata(
-        id: (json['id'] as String?) ?? (json['name'] as String?) ?? '',
-        group: (json['group'] as String?) ?? '',
-        name: (json['name'] as String?) ?? '',
-        sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
-      );
+  factory SnapshotMetadata.fromJson(Map<String, dynamic> json) {
+    final nested = json['metadata'];
+    final meta = nested is Map<String, dynamic> ? nested : json;
+    final group = (meta['group'] as String?) ?? (json['group'] as String?) ?? '';
+    final name = (meta['name'] as String?) ?? (json['name'] as String?) ?? '';
+    final id = (meta['id'] as String?) ??
+        (json['id'] as String?) ??
+        (group.isNotEmpty && name.isNotEmpty ? '$group/$name' : name);
+    final sizeBytes = (meta['sizeBytes'] as num?)?.toInt() ??
+        (json['sizeBytes'] as num?)?.toInt() ??
+        0;
+    return SnapshotMetadata(
+      id: id,
+      group: group,
+      name: name,
+      sizeBytes: sizeBytes,
+    );
+  }
 }
 
 /// Detached job metadata.

@@ -21,11 +21,13 @@ class _MockChannel extends WebViewRpcChannel {
       case 'msb.sandbox.create':
         final cfg = params['config'] as Map<String, dynamic>;
         return {'sandboxId': 'sbx-dart-1', 'name': cfg['name']};
+      case 'msb.sandbox.pause':
       case 'msb.sandbox.resume':
-        final cfg = params['config'] as Map<String, dynamic>;
-        return {'sandboxId': 'sbx-dart-resumed', 'name': cfg['name']};
-      case 'msb.sandbox.suspend':
-        return {'snapshotId': params['snapshotId'] ?? 'dart-demo', 'bytes': 65536};
+      case 'msb.sandbox.kill':
+      case 'msb.sandbox.modify':
+        return {};
+      case 'msb.snapshot.restore':
+        return {'sandboxId': 'sbx-dart-restored', 'name': params['name'] ?? params['snapshot']};
       case 'msb.exec.run':
         return {'code': 0, 'stdoutBase64': base64Encode(utf8.encode('hello-dart\n')), 'stderrBase64': ''};
       case 'msb.exec.streamStart':
@@ -107,7 +109,7 @@ void main() {
     await channel.close();
   });
 
-  test('Dart SDK supports default engine, suspend/resume, streaming PTY, and live secret rotation', () async {
+  test('Dart SDK supports default engine, pause/resume, modify, restore, and streaming PTY', () async {
     final channel = _MockChannel();
     Microsandbox.registerDefaultEngineFactory(() => WebViewBridgeEngine(channel));
     try {
@@ -128,18 +130,23 @@ void main() {
       expect(await done.future, equals(0));
       expect(chunks.join(), contains('pty-ready'));
 
-      // Live secret rotation.
-      await sb.rotateSecret('API_KEY', 'sk-rotated');
-      await sb.setSecretAllowedHosts('API_KEY', ['api.example.com']);
-      await sb.removeSecret('API_KEY');
+      // Live modification (including secret updates/removals).
+      await sb.modify({
+        'secrets': [
+          {
+            'envVar': 'API_KEY',
+            'value': 'sk-rotated',
+            'allowedHosts': ['api.example.com'],
+          },
+        ],
+        'secretsRemove': ['OLD_KEY'],
+      });
 
-      // Suspend & resume via SandboxBuilder without passing engine explicitly.
-      final susp = await sb.suspend();
-      expect(susp.snapshotId, equals('pty-demo'));
-      expect(susp.bytes, equals(65536));
-
-      final resumed = await Sandbox.builder('pty-demo').image('alpine').resume();
-      expect(resumed.id, equals('sbx-dart-resumed'));
+      // Resident pause/resume + desktop-aligned snapshot restore.
+      await sb.pause();
+      await sb.resume();
+      final restored = await Sandbox.restore('pty-demo', name: 'pty-restored');
+      expect(restored.id, equals('sbx-dart-restored'));
 
       expect(
         channel.methods,
@@ -150,11 +157,10 @@ void main() {
           'msb.exec.resize',
           'msb.exec.signal',
           'msb.exec.stdinClose',
-          'msb.sandbox.rotateSecret',
-          'msb.sandbox.setSecretAllowedHosts',
-          'msb.sandbox.removeSecret',
-          'msb.sandbox.suspend',
+          'msb.sandbox.modify',
+          'msb.sandbox.pause',
           'msb.sandbox.resume',
+          'msb.snapshot.restore',
         ]),
       );
     } finally {

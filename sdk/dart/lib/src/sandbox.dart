@@ -77,7 +77,7 @@ class ExecHandle {
 }
 
 /// Global default engine holder so callers can use `Sandbox.builder(...).create()`,
-/// `Sandbox.builder(...).resume()`, and `Volume.builder(...).create()` without
+/// `Sandbox.builder(...).create()`, `Sandbox.restore(...)`, and `Volume.builder(...).create()` without
 /// manually threading a [WebViewBridgeEngine] everywhere.
 abstract final class Microsandbox {
   static WebViewBridgeEngine? _defaultEngine;
@@ -133,53 +133,49 @@ class WebViewBridgeEngine {
     );
   }
 
-  Future<Sandbox> resume(SandboxConfig config, {String? snapshotId}) async {
-    rustCore?.buildSandboxConfig(config);
-    final reply = await channel.call('msb.sandbox.resume', {
-      'config': config.toJson(),
-      'snapshotId': snapshotId ?? config.name,
+  Future<void> pause(String sandboxId) async {
+    await channel.call('msb.sandbox.pause', {'sandboxId': sandboxId});
+  }
+
+  Future<void> resume(String sandboxId) async {
+    await channel.call('msb.sandbox.resume', {'sandboxId': sandboxId});
+  }
+
+  Future<void> kill(String sandboxId) async {
+    await channel.call('msb.sandbox.kill', {'sandboxId': sandboxId});
+  }
+
+  Future<Map<String, dynamic>> modify(
+    String sandboxId,
+    Map<String, dynamic> options,
+  ) async {
+    return channel.call('msb.sandbox.modify', {
+      'sandboxId': sandboxId,
+      ...options,
+    });
+  }
+
+  Future<Sandbox> restoreSnapshot(
+    String snapshotId, {
+    String? name,
+    String? image,
+    Map<String, String>? env,
+    Map<String, String>? labels,
+    bool disableNetwork = false,
+  }) async {
+    final reply = await channel.call('msb.snapshot.restore', {
+      'snapshot': snapshotId,
+      if (name != null) 'name': name,
+      if (image != null) 'image': image,
+      if (env != null && env.isNotEmpty) 'env': env,
+      if (labels != null && labels.isNotEmpty) 'labels': labels,
+      if (disableNetwork) 'disableNetwork': true,
     });
     return Sandbox(
-      id: (reply['sandboxId'] as String?) ?? config.name,
-      name: (reply['name'] as String?) ?? config.name,
+      id: (reply['sandboxId'] as String?) ?? name ?? snapshotId,
+      name: (reply['name'] as String?) ?? name ?? snapshotId,
       engine: this,
-      defaultShell: config.shell,
     );
-  }
-
-  Future<SuspendResult> suspend(String sandboxId, {String? snapshotId}) async {
-    final reply = await channel.call('msb.sandbox.suspend', {
-      'sandboxId': sandboxId,
-      if (snapshotId != null) 'snapshotId': snapshotId,
-    });
-    return SuspendResult.fromJson(reply, snapshotId ?? sandboxId);
-  }
-
-  Future<void> rotateSecret(String sandboxId, String secretName, String value) async {
-    await channel.call('msb.sandbox.rotateSecret', {
-      'sandboxId': sandboxId,
-      'secretName': secretName,
-      'value': value,
-    });
-  }
-
-  Future<void> removeSecret(String sandboxId, String secretName) async {
-    await channel.call('msb.sandbox.removeSecret', {
-      'sandboxId': sandboxId,
-      'secretName': secretName,
-    });
-  }
-
-  Future<void> setSecretAllowedHosts(
-    String sandboxId,
-    String secretName,
-    List<String> hosts,
-  ) async {
-    await channel.call('msb.sandbox.setSecretAllowedHosts', {
-      'sandboxId': sandboxId,
-      'secretName': secretName,
-      'hosts': hosts,
-    });
   }
 
   Future<List<SandboxInfo>> listSandboxes() async {
@@ -543,6 +539,23 @@ class Sandbox {
       (engine ?? Microsandbox.requireDefaultEngine()).listSandboxes();
   static Future<void> remove(String name, [WebViewBridgeEngine? engine]) =>
       (engine ?? Microsandbox.requireDefaultEngine()).removeSandbox(name);
+  static Future<Sandbox> restore(
+    String snapshotId, {
+    String? name,
+    String? image,
+    Map<String, String>? env,
+    Map<String, String>? labels,
+    bool disableNetwork = false,
+    WebViewBridgeEngine? engine,
+  }) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).restoreSnapshot(
+        snapshotId,
+        name: name,
+        image: image,
+        env: env,
+        labels: labels,
+        disableNetwork: disableNetwork,
+      );
 
   Future<ExecOutput> exec(String cmd, [List<String> args = const []]) =>
       engine.exec(id, cmd, args);
@@ -585,14 +598,12 @@ class Sandbox {
   Future<SandboxMetrics> metrics() => engine.sandboxMetrics(id);
   Future<SnapshotMetadata> snapshot(String group) => engine.snapshot(id, group);
   Future<Sandbox> fork(String newName) => engine.fork(id, newName, defaultShell: defaultShell);
-  Future<SuspendResult> suspend({String? snapshotId}) =>
-      engine.suspend(id, snapshotId: snapshotId ?? name);
-  Future<void> rotateSecret(String secretName, String value) =>
-      engine.rotateSecret(id, secretName, value);
-  Future<void> removeSecret(String secretName) => engine.removeSecret(id, secretName);
-  Future<void> setSecretAllowedHosts(String secretName, List<String> hosts) =>
-      engine.setSecretAllowedHosts(id, secretName, hosts);
+  Future<void> pause() => engine.pause(id);
+  Future<void> resume() => engine.resume(id);
+  Future<Map<String, dynamic>> modify(Map<String, dynamic> options) =>
+      engine.modify(id, options);
 
   Future<void> stop() => engine.stop(id);
+  Future<void> kill() => engine.kill(id);
   Future<void> destroy() => engine.destroy(id);
 }

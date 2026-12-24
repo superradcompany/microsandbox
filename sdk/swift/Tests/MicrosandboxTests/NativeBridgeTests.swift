@@ -330,6 +330,50 @@ struct NativeBridgeTests {
         )
         let store = DiskSnapshotStore(directory: snapDir)
         #expect(throws: MicrosandboxError.self) { try store.load(id: "evil") }
+
+        // Unregistered non-empty shareId is rejected even when no shares are registered yet.
+        let freshRoot = try makeTempDir("msb-bind-root")
+        defer { try? FileManager.default.removeItem(at: freshRoot) }
+        let freshBridge = HostFilesystemBridge(shareRoot: freshRoot)
+        #expect(throws: POSIXError.self) { try freshBridge.stat(parts: [], shareId: "workspace") }
+
+        // registerBindMounts resolves distinct folders with distinct rw/ro permissions and rejects escapes.
+        let cfg = Sandbox.builder("bind-test")
+            .image("alpine")
+            .volume("/workspace") { $0.bind("workspace") }
+            .volume("/assets") { $0.bind("assets").readonly() }
+            .build()
+        try freshBridge.registerBindMounts(for: cfg.volumes)
+
+        let wsHandle = try freshBridge.open(
+            parts: ["hello.txt"],
+            read: false,
+            write: true,
+            create: true,
+            truncate: true,
+            append: false,
+            shareId: "workspace"
+        )
+        _ = try freshBridge.write(handleId: wsHandle, offset: 0, data: Data("ws".utf8))
+        freshBridge.close(handleId: wsHandle)
+
+        // File written to "workspace" must not appear in "assets", and "assets" must reject writes.
+        #expect(try freshBridge.readdir(parts: [], shareId: "workspace").map(\.name) == ["hello.txt"])
+        #expect(try freshBridge.readdir(parts: [], shareId: "assets").isEmpty)
+        #expect(throws: POSIXError.self) { try freshBridge.mkdir(parts: ["blocked"], shareId: "assets") }
+        #expect(throws: MicrosandboxError.self) {
+            try freshBridge.registerBindMount(hostPath: "../outside", readonly: false)
+        }
+        #expect(throws: MicrosandboxError.self) {
+            try freshBridge.registerBindMount(hostPath: "/etc", readonly: true)
+        }
+        // Conflicting reuse of an existing share in EITHER direction (rw -> ro or ro -> rw) must fail.
+        #expect(throws: MicrosandboxError.self) {
+            try freshBridge.registerBindMount(hostPath: "workspace", readonly: true)
+        }
+        #expect(throws: MicrosandboxError.self) {
+            try freshBridge.registerBindMount(hostPath: "assets", readonly: false)
+        }
     }
 
     @Test("HostNetworkBridge preserves byte-exact order under heavy pause/resume jitter and supports half-close")

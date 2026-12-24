@@ -6,9 +6,9 @@ description: "Create, reuse, inspect, stop, suspend, and remove on-device sandbo
 icon: "rotate"
 ---
 
-Create a sandbox when a user session starts, inspect or reuse it while active, and destroy it when finished. When the user needs to pick up where they left off, [suspend and resume](/mobile/snapshots) to persist the running guest to app storage.
+Create a sandbox when a user session starts, inspect or reuse it while active, and destroy it when finished. When the user needs to pick up where they left off, [snapshot and restore](/mobile/snapshots) to persist the running guest to app storage.
 
-The app's WebView owns the in-memory sandbox registry. After an app process restart, resume from a saved checkpoint to recover guest state, or mount an [app-owned folder](/mobile/volumes) to keep files across fresh boots.
+The app's WebView owns the sandbox registry and persists redacted sandbox, volume, and snapshot catalog metadata across restarts. After an app process restart, restore from a saved checkpoint to recover guest state, or mount an [app-owned folder](/mobile/volumes) to keep files across fresh boots.
 
 ## Create a sandbox
 
@@ -60,35 +60,38 @@ The preview runtime bundle includes `images/alpine.erofs` for `image("alpine")`.
 
 Use `env()` for ordinary guest environment variables and `script()` to register named scripts. Use [Secrets](/mobile/secrets) for credentials. Start with one vCPU and size memory for the workload, then check [uptime and memory limits](/mobile/metrics#read-uptime-and-memory-limits) on the lowest-memory device you support.
 
-## Suspend and resume
+## Snapshot, stop, and restore
 
-Suspend persists guest memory and filesystem state to app-private storage before releasing RAM. Resume restores the sandbox with the same name, image, and checkpoint ID.
+Capture a full checkpoint with `snapshot()` and call `stop()` to release RAM before moving to the background. Later, restore a running sandbox from that snapshot with `Sandbox.restore()`.
 
 <CodeGroup>
 ```swift Swift
-let saved = try await sandbox.suspend(snapshotId: "primary")
-let resumed = try await Sandbox.builder("session")
-    .image("alpine")
-    .memory(256.mib)
-    .resume(snapshotId: saved.snapshotId)
+let saved = try await sandbox.snapshot("primary")
+try await sandbox.stop()
+
+let resumed = try await Sandbox.restore(saved.group)
+    .name("session")
+    .restore()
 ```
 
 ```kotlin Kotlin
-val saved = sandbox.suspend("primary")
-val resumed = Sandbox.builder("session")
-    .image("alpine")
-    .memory(256.MiB)
-    .resume(saved.snapshotId)
+val saved = sandbox.snapshot("primary")
+sandbox.stop()
+
+val resumed = Sandbox.restore(saved.group)
+    .name("session")
+    .restore()
 ```
 
 ```dart Dart
-final saved = await sandbox.suspend(snapshotId: 'primary');
-final resumed = await Sandbox.builder('session')
-    .image('alpine')
-    .memory(256.mib)
-    .resume(snapshotId: saved.snapshotId);
+final saved = await sandbox.snapshot('primary');
+await sandbox.stop();
+
+final resumed = await Sandbox.restore(saved.group, name: 'session');
 ```
 </CodeGroup>
+
+For in-memory pausing without writing a snapshot to disk, call `pause()` and `resume()` on a running sandbox.
 
 See [Snapshots](/mobile/snapshots) for live checkpoints, restoring, and forking. To resize CPU count or memory on a running sandbox without recreating it, see [Modify a sandbox](/mobile/modify).
 

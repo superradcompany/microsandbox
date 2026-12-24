@@ -99,9 +99,9 @@ impl NativeBridgeTransport for MockNativeTransport {
 //--------------------------------------------------------------------------------------------------
 
 #[test]
-fn sandbox_status_wire_maps_paused_to_suspended() {
+fn sandbox_status_wire_maps_desktop_statuses() {
     assert_eq!(sandbox_status_wire(SandboxStatus::Running), "running");
-    assert_eq!(sandbox_status_wire(SandboxStatus::Paused), "suspended");
+    assert_eq!(sandbox_status_wire(SandboxStatus::Paused), "paused");
     assert_eq!(sandbox_status_wire(SandboxStatus::Stopped), "stopped");
 }
 

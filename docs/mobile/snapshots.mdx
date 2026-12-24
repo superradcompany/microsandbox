@@ -6,11 +6,11 @@ description: "Suspend across app backgrounding, capture live checkpoints, and fo
 icon: "code-branch"
 ---
 
-Use `suspend()` to save a running sandbox and release its RAM before the operating system reclaims the WebView. Use live snapshots and forks to checkpoint a prepared environment or clone a running guest into a second sandbox.
+Use `snapshot()` and `stop()` to save a running sandbox and release its RAM before the operating system reclaims the WebView, then recover it with `Sandbox.restore()`. Use live snapshots and forks to checkpoint a prepared environment or clone a running guest into a second sandbox.
 
-## Suspend and resume
+## Snapshot, stop, and restore
 
-The SDK-managed WebView writes suspended checkpoints to app-private disk storage. Resume with the same sandbox name, image, memory size, and checkpoint ID.
+The SDK-managed WebView writes checkpoints and redacted catalog metadata to app-private disk storage. Capture a checkpoint, stop the sandbox to free memory, and restore it later with `Sandbox.restore()`.
 
 <CodeGroup>
 ```swift Swift
@@ -21,12 +21,12 @@ let sandbox = try await Sandbox.builder("session")
     .memory(256.mib)
     .create()
 
-let saved = try await sandbox.suspend(snapshotId: "primary")
+let saved = try await sandbox.snapshot("primary")
+try await sandbox.stop()
 
-let resumed = try await Sandbox.builder("session")
-    .image("alpine")
-    .memory(256.mib)
-    .resume(snapshotId: saved.snapshotId)
+let resumed = try await Sandbox.restore(saved.group)
+    .name("session")
+    .restore()
 ```
 
 ```kotlin Kotlin
@@ -38,12 +38,12 @@ val sandbox = Sandbox.builder("session")
     .memory(256.MiB)
     .create()
 
-val saved = sandbox.suspend("primary")
+val saved = sandbox.snapshot("primary")
+sandbox.stop()
 
-val resumed = Sandbox.builder("session")
-    .image("alpine")
-    .memory(256.MiB)
-    .resume(saved.snapshotId)
+val resumed = Sandbox.restore(saved.group)
+    .name("session")
+    .restore()
 ```
 
 ```dart Dart
@@ -54,16 +54,14 @@ final sandbox = await Sandbox.builder('session')
     .memory(256.mib)
     .create();
 
-final saved = await sandbox.suspend(snapshotId: 'primary');
+final saved = await sandbox.snapshot('primary');
+await sandbox.stop();
 
-final resumed = await Sandbox.builder('session')
-    .image('alpine')
-    .memory(256.mib)
-    .resume(snapshotId: saved.snapshotId);
+final resumed = await Sandbox.restore(saved.group, name: 'session');
 ```
 </CodeGroup>
 
-The native engines can attempt an automatic suspend when the app enters the background, but the operating system can interrupt that save. For workflows where the user must resume later, trigger a checkpoint while the app is active and wait for it to finish. Keep important user files in an [app-owned folder](/mobile/files#keep-files-in-the-app).
+The native engines can attempt an automatic background checkpoint (using `UIApplication.beginBackgroundTask` on iOS and `ProcessLifecycleOwner` on Android), but the operating system can still interrupt that save. For workflows where the user must resume later, trigger a checkpoint while the app is active and wait for it to finish. Keep important user files in an [app-owned folder](/mobile/files#keep-files-in-the-app).
 
 ## Full snapshots
 
@@ -109,13 +107,13 @@ print('Captured ${quick.group}/${quick.name} (${quick.sizeBytes} bytes)');
 
 ## Forking
 
-Start a new sandbox from a captured checkpoint with `Sandbox.restoreFrom()`, optionally overriding its name, environment variables, or network policy. To clone a running sandbox directly without saving a reusable snapshot, call `fork()`.
+Start a new sandbox from a captured checkpoint with `Sandbox.restore()`, optionally overriding its name, environment variables, or network policy. To clone a running sandbox directly without saving a reusable snapshot, call `fork()`.
 
 <CodeGroup>
 ```swift Swift
 import Microsandbox
 
-let restored = try await Sandbox.restoreFrom(labeled.snapshot)
+let restored = try await Sandbox.restore(labeled.snapshot)
     .name("session-restored")
     .env("MODE", "test")
     .restore()
@@ -126,7 +124,7 @@ let forked = try await sandbox.fork("session-copy")
 ```kotlin Kotlin
 import dev.microsandbox.Sandbox
 
-val restored = Sandbox.restoreFrom(labeled.snapshot)
+val restored = Sandbox.restore(labeled.snapshot)
     .name("session-restored")
     .env("MODE", "test")
     .restore()
@@ -135,11 +133,15 @@ val forked = sandbox.fork("session-copy")
 ```
 
 ```dart Dart
+final restored = await Sandbox.restore(
+  quick.group,
+  name: 'session-restored',
+  env: {'MODE': 'test'},
+);
+
 final forked = await sandbox.fork('session-copy');
 ```
 </CodeGroup>
-
-`Sandbox.restoreFrom()` is available in Swift and Kotlin. In Dart, use `fork()` to clone a running sandbox or `Sandbox.builder(...).resume(snapshotId: ...)` to restore a suspended checkpoint.
 
 App-owned folders and named volumes still point to the same backing storage across restored and forked sandboxes. Use separate storage paths when both guests need independent copies of those files.
 
@@ -176,21 +178,23 @@ Snapshot.remove("baseline/after-setup")
 Check that the view has access to the Origin Private File System (OPFS). Use the [bundled sandbox helper](/mobile/configuration#bundle-the-guest) to recreate the builder with the same guest files.
 
 ```typescript
-import { OpfsSnapshotStore } from "@microsandbox/wasm";
+import { Microsandbox, OpfsSnapshotStore, Sandbox, Snapshot } from "@microsandbox/wasm";
 import { buildSandbox } from "./sandbox";
 
 const store = await OpfsSnapshotStore.open();
+Microsandbox.configure({ snapshotStore: store });
 const builder = await buildSandbox();
 const sb = await builder.create();
 try {
   await sb.fs().write("/tmp/progress", "step 2");
-  await sb.suspend(store, "lesson-1");
+  await sb.snapshot("lesson-1");
 } finally {
   await sb.stop();
 }
 
-const next = await buildSandbox();
-const resumed = await next.resume(store, "lesson-1");
+const resumed = await Sandbox.restore("lesson-1")
+  .name("lesson-resumed")
+  .restore();
 try {
   console.log(await resumed.fs().readToString("/tmp/progress"));
 } finally {
@@ -198,7 +202,7 @@ try {
 }
 ```
 
-Check for `step 2` in the WebView console. When you finish testing, remove the snapshot with `await store.remove("lesson-1")`.
+Check for `step 2` in the WebView console. When you finish testing, remove the snapshot group with `await (await Snapshot.get("lesson-1")).remove()`.
 
 The [mobile example](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/web/src/main.ts) uses `attachPageLifecycle` to request a save when the page leaves the foreground. Mobile operating systems can interrupt that save. Keep important files in the [native workspace](/mobile/files#keep-files-in-the-app) as you go.
 

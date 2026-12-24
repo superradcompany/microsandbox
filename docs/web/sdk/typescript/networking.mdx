@@ -78,7 +78,7 @@ secretEnv(envVar: string, value: string, allowedHost: string): this
 secret(configure: (b: SecretBuilder) => SecretBuilder): this
 ```
 
-Use `secretEnv(envVar, value, allowedHost)` for the common case: it binds `envVar` in the guest to `__MSB_SECRET_<ENV_VAR>__` and substitutes `value` only for `allowedHost`.
+Use `secretEnv(envVar, value, allowedHost)` for the common case: it binds `envVar` in the guest to `$MSB_<ENV_VAR>` and substitutes `value` only for `allowedHost`.
 
 Use `secret((s) => ...)` for fine-grained control through `SecretBuilder`:
 
@@ -105,34 +105,34 @@ const sb = await Sandbox.builder("api-agent")
   .create();
 ```
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span> (live secret updates)
 
 ```typescript
-rotateSecret(name: string, value: string): Promise<void>
-removeSecret(name: string): Promise<void>
-setSecretAllowedHosts(name: string, hosts: readonly string[]): Promise<void>
+modify(opts: {
+  secrets?: readonly SecretModification[];
+  secretsRemove?: readonly string[];
+}): Promise<SandboxModificationPlan>
 ```
 
-Manage configured secrets on a running sandbox without restarting the guest:
+Manage configured secrets on a running sandbox without restarting the guest through `sb.modify(...)`:
 
-- `rotateSecret(name, value)` replaces the real host-side secret value for future guest connections.
-- `setSecretAllowedHosts(name, hosts)` replaces the allowed host list for `name`.
-- `removeSecret(name)` revokes `name` so future connections stop substituting it.
+- `secrets`: rotate the real host-side `value` and/or replace `allowedHosts` for each listed `envVar`.
+- `secretsRemove`: revoke secrets by `envVar` so future connections stop substituting them.
 
-All three methods throw `UnsupportedError` if the sandbox was started without an active network secrets engine.
+Throws `UnsupportedError` if the sandbox was started without an active network secrets engine.
 
 ```typescript
-// Rotate credentials live without restarting the sandbox
-await sb.rotateSecret("OPENAI_API_KEY", nextApiKey);
-
-// Restrict or expand allowed hosts dynamically
-await sb.setSecretAllowedHosts("OPENAI_API_KEY", [
-  "api.openai.com",
-  "eu.api.openai.com",
-]);
-
-// Revoke a secret when the task finishes
-await sb.removeSecret("GITHUB_TOKEN");
+// Rotate credentials and update allowed hosts live without restarting the sandbox
+await sb.modify({
+  secrets: [
+    {
+      envVar: "OPENAI_API_KEY",
+      value: nextApiKey,
+      allowedHosts: ["api.openai.com", "eu.api.openai.com"],
+    },
+  ],
+  secretsRemove: ["GITHUB_TOKEN"],
+});
 ```
 
 ## Outbound proxies
@@ -175,4 +175,4 @@ const sb = await Sandbox.builder("bounded")
 static builder(): NetworkPolicyBuilder
 ```
 
-Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group (`public`, `private`, `loopback`, `linkLocal`, `meta`, `multicast`, `host`, `local`), protocol (`tcp`, `udp`), and port range.
+Define allow/deny egress rules by domain, domain suffix, IP, CIDR, destination group (`public`, `private`, `loopback`, `link-local`, `metadata`, `multicast`, `host`), protocol (`tcp`, `udp`), and port range, or compose built-in profiles with `NetworkPolicy.fromProfiles(...)`.

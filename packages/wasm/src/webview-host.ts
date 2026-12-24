@@ -34,14 +34,18 @@ import {
 import type { ExecHandle, ExecOptionsBuilder, ExecOutput, ExecSink } from "./exec.js";
 import { detectBrowserCapabilities, memoryRoDisk } from "./images.js";
 import {
+  Checkpoint,
   RestoreBuilder,
-  Snapshot,
+  SnapshotCaptureOptions,
   Volume,
   type Job,
+  type LogReadSource,
   type RedactedSandboxConfig,
-  type SnapshotCaptureOptions,
 } from "./resources.js";
-import { Sandbox } from "./sandbox.js";
+import { CatalogStore } from "./catalog.js";
+import { getDefaultSnapshotStore } from "./snapshot.js";
+import { Microsandbox } from "./config.js";
+import { Sandbox, type ModifyOptions, type SecretModifySpec } from "./sandbox.js";
 import type { SandboxOptions, SnapshotStore } from "./types.js";
 
 export const BRIDGE_PROTOCOL_VERSION = "msb.v1";
@@ -85,6 +89,10 @@ export interface WebViewHostOptions {
   rootDiskResolver?: (config: SandboxConfig) => SandboxOptions["rootDisk"] | undefined;
   /** Override snapshot store (defaults to native bridge `store.*` store). */
   snapshotStore?: SnapshotStore;
+  /** Override catalog store for persisting sandbox/volume/snapshot metadata across reloads. */
+  catalogStore?: CatalogStore;
+  /** When `true`, automatically persist catalog metadata inside `snapshotStore` (enabled by `attachWindowWebViewHost` for iOS/Android). */
+  persistCatalogInSnapshotStore?: boolean;
   /** Default `useNativeNet` when a create/resume RPC omits it (default `true` for native WebViews, `false` for browser/Flutter Web). */
   defaultUseNativeNet?: boolean;
   /** Whether host 9P shares are bridged via `dir: "host"` (`fs.*`) RPCs (default `true` for native WebViews, `false` for Flutter Web). */
@@ -156,8 +164,21 @@ function redactWireConfig(config: RedactedSandboxConfig) {
   return { ...config, network: { ...network, secrets } };
 }
 
-function snapshotWireMetadata({ metadata }: Snapshot) {
+function snapshotWireMetadata({ metadata }: Checkpoint) {
   return { ...metadata, config: redactWireConfig(metadata.config) };
+}
+
+async function sandboxWireInfo(sb: Sandbox) {
+  const [info, cfg] = await Promise.all([sb.info(), sb.config()]);
+  return {
+    ...info,
+    runtime: "wasm" as const,
+    inWorker: sb.inWorker,
+    cpus: cfg.cpus,
+    memoryMib: cfg.memoryMib,
+    hostname: cfg.hostname,
+    labels: cfg.labels,
+  };
 }
 
 function applyWireProxyOverride(rb: RestoreBuilder<Sandbox>, raw: unknown): void {
@@ -306,6 +327,42 @@ function normalizeConfig(rawInput: Record<string, unknown>): SandboxConfig {
     );
   }
 
+  let normalizedInit: SandboxConfig["init"] | undefined;
+  if (spec.init !== undefined && spec.init !== null) {
+    if (typeof spec.init !== "object" || Array.isArray(spec.init)) {
+      throw new InvalidConfigError("init must be a JSON object");
+    }
+    const initObj = spec.init as Record<string, unknown>;
+    for (const key of Object.keys(initObj)) {
+      if (key !== "cmd" && key !== "args" && key !== "env") {
+        throw new InvalidConfigError(`unsupported init field "${key}"`);
+      }
+    }
+    if (typeof initObj.cmd !== "string" || !initObj.cmd.trim()) {
+      throw new InvalidConfigError("init.cmd must be a non-empty string");
+    }
+    const initArgs: string[] = [];
+    if (initObj.args !== undefined) {
+      if (!Array.isArray(initObj.args) || !initObj.args.every((a) => typeof a === "string")) {
+        throw new InvalidConfigError("init.args must be an array of strings");
+      }
+      initArgs.push(...initObj.args);
+    }
+    const initEnv: Record<string, string> = {};
+    if (initObj.env !== undefined) {
+      if (typeof initObj.env !== "object" || initObj.env === null || Array.isArray(initObj.env)) {
+        throw new InvalidConfigError("init.env must be a string map");
+      }
+      for (const [k, v] of Object.entries(initObj.env as Record<string, unknown>)) {
+        if (typeof v !== "string") {
+          throw new InvalidConfigError(`init.env["${k}"] must be a string`);
+        }
+        initEnv[k] = v;
+      }
+    }
+    normalizedInit = { cmd: initObj.cmd, args: initArgs, env: initEnv };
+  }
+
   return {
     name,
     ...(imageRef ? { image: imageRef } : {}),
@@ -326,7 +383,7 @@ function normalizeConfig(rawInput: Record<string, unknown>): SandboxConfig {
     rlimits: Array.isArray(spec.rlimits) ? (spec.rlimits as SandboxConfig["rlimits"]) : [],
     ...(Array.isArray(spec.entrypoint) ? { entrypoint: spec.entrypoint as string[] } : {}),
     ...(Array.isArray(spec.cmd) ? { cmd: spec.cmd as string[] } : {}),
-    ...(spec.init ? { init: spec.init as SandboxConfig["init"] } : {}),
+    ...(normalizedInit ? { init: normalizedInit } : {}),
     scripts: (spec.scripts as Record<string, string>) ?? {},
     patches: Array.isArray(spec.patches) ? (spec.patches as SandboxConfig["patches"]) : [],
     volumes: Array.isArray(spec.volumes) ? (spec.volumes as SandboxConfig["volumes"]) : [],
@@ -353,6 +410,7 @@ function normalizeConfig(rawInput: Record<string, unknown>): SandboxConfig {
  */
 export class WebViewRuntimeHost {
   private readonly sandboxes = new Map<string, Sandbox>();
+  private readonly sandboxesByName = new Map<string, string>();
   private readonly streams = new Map<string, { handle: ExecHandle; stdin: ExecSink | null }>();
   private readonly jobs = new Map<string, Job>();
   private readonly nativeBridge: NativeBridgeClient;
@@ -376,6 +434,19 @@ export class WebViewRuntimeHost {
     };
     this.nativeBridge = new NativeBridgeClient(nativeTransport);
     this.snapshotStore = opts.snapshotStore ?? createNativeBridgeSnapshotStore(this.nativeBridge);
+    if (opts.catalogStore) {
+      Microsandbox.configure({
+        snapshotStore: this.snapshotStore,
+        catalogStore: opts.catalogStore,
+      });
+    } else if (opts.persistCatalogInSnapshotStore) {
+      Microsandbox.configure({
+        snapshotStore: this.snapshotStore,
+        catalogStore: CatalogStore.fromSnapshotStore(this.snapshotStore),
+      });
+    } else if (opts.snapshotStore) {
+      Microsandbox.configure({ snapshotStore: this.snapshotStore });
+    }
 
     this.unsubscribe = channel.onFromNative((raw) => {
       if (raw.dir === "host-reply" || raw.dir === "host-event") {
@@ -412,17 +483,52 @@ export class WebViewRuntimeHost {
     }
   }
 
-  private requireSandbox(sandboxId: unknown, name?: unknown): Sandbox {
+  private trackSandbox(sb: Sandbox): void {
+    const prevId = this.sandboxesByName.get(sb.name);
+    if (prevId && prevId !== sb.id) {
+      this.sandboxes.delete(prevId);
+    }
+    this.sandboxes.set(sb.id, sb);
+    this.sandboxesByName.set(sb.name, sb.id);
+  }
+
+  private untrackSandbox(sb: Sandbox): void {
+    this.sandboxes.delete(sb.id);
+    if (this.sandboxesByName.get(sb.name) === sb.id) {
+      this.sandboxesByName.delete(sb.name);
+    }
+  }
+
+  private findTrackedSandbox(sandboxId: unknown, name?: unknown): Sandbox | null {
     if (typeof sandboxId === "string" && sandboxId.length > 0) {
-      const sb = this.sandboxes.get(sandboxId);
-      if (!sb) throw new SandboxNotFoundError(sandboxId);
-      return sb;
+      return this.sandboxes.get(sandboxId) ?? null;
     }
     if (typeof name === "string" && name.length > 0) {
-      for (const sb of this.sandboxes.values()) {
-        if (sb.name === name) return sb;
+      const currentId = this.sandboxesByName.get(name);
+      if (currentId) {
+        return this.sandboxes.get(currentId) ?? null;
       }
-      throw new SandboxNotFoundError(name);
+    }
+    return null;
+  }
+
+  private async resolveSandbox(sandboxId: unknown, name?: unknown): Promise<Sandbox> {
+    const tracked = this.findTrackedSandbox(sandboxId, name);
+    if (tracked) return tracked;
+    if (typeof sandboxId === "string" && sandboxId.length > 0) {
+      // Fall back to hydrated catalog sandboxes by ID.
+      const page = await Sandbox.list();
+      const hydrated = page.sandboxes.find((s) => s.id === sandboxId);
+      if (hydrated) {
+        this.trackSandbox(hydrated);
+        return hydrated;
+      }
+      throw new SandboxNotFoundError(sandboxId);
+    }
+    if (typeof name === "string" && name.length > 0) {
+      const hydrated = await Sandbox.get(name);
+      this.trackSandbox(hydrated);
+      return hydrated;
     }
     throw new InvalidConfigError("sandboxId or name is required");
   }
@@ -510,7 +616,7 @@ export class WebViewRuntimeHost {
           false,
           config,
         );
-        this.sandboxes.set(sb.id, sb);
+        this.trackSandbox(sb);
         return {
           sandboxId: sb.id,
           name: sb.name,
@@ -519,28 +625,24 @@ export class WebViewRuntimeHost {
         };
       }
 
+      case "msb.sandbox.pause": {
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        await sb.pause();
+        return {};
+      }
+
       case "msb.sandbox.resume": {
-        const config = normalizeConfig((params.config as Record<string, unknown>) ?? {});
-        const snapshotId = String(params.snapshotId ?? "");
-        const sb = await Sandbox.resume(
-          this.buildSandboxOptions(config, params),
-          this.snapshotStore,
-          snapshotId,
-          config,
-        );
-        this.sandboxes.set(sb.id, sb);
-        return {
-          sandboxId: sb.id,
-          name: sb.name,
-          agentVersion: sb.ready.agent_version,
-          inWorker: sb.inWorker,
-        };
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        await sb.resume();
+        return {};
       }
 
       case "msb.sandbox.start": {
         const name = String(params.name ?? "");
-        const started = await Sandbox.start(name);
-        this.sandboxes.set(started.id, started);
+        const existing = await Sandbox.get(name);
+        const existingCfg = (await existing.config()) as unknown as SandboxConfig;
+        const started = await Sandbox.start(name, this.buildSandboxOptions(existingCfg, params));
+        this.trackSandbox(started);
         return {
           sandboxId: started.id,
           name: started.name,
@@ -550,56 +652,132 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.sandbox.info": {
-        const info = await this.requireSandbox(params.sandboxId, params.name).info();
-        return { ...info, createdAt: info.createdAt.toISOString() };
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        return sandboxWireInfo(sb);
       }
 
       case "msb.sandbox.status":
-        return { status: await this.requireSandbox(params.sandboxId, params.name).status() };
+        return { status: await (await this.resolveSandbox(params.sandboxId, params.name)).status() };
 
       case "msb.sandbox.config":
-        return redactWireConfig(await this.requireSandbox(params.sandboxId, params.name).config());
+        return redactWireConfig(await (await this.resolveSandbox(params.sandboxId, params.name)).config());
 
-      case "msb.sandbox.metrics":
-        return this.requireSandbox(params.sandboxId, params.name).metrics();
+      case "msb.sandbox.metrics": {
+        const m = await (await this.resolveSandbox(params.sandboxId, params.name)).metrics();
+        return { ...m, timestamp: m.timestamp.toISOString(), timestampMs: m.timestamp.getTime() };
+      }
 
-      case "msb.sandbox.logs":
+      case "msb.sandbox.logs": {
+        const rawSources = Array.isArray(params.sources)
+          ? (params.sources.map(String) as LogReadSource[])
+          : undefined;
+        const entries = await (await this.resolveSandbox(params.sandboxId, params.name)).logs({
+          tail: typeof params.tail === "number" ? params.tail : undefined,
+          since:
+            typeof params.since === "number"
+              ? new Date(params.since)
+              : typeof params.since === "string"
+                ? new Date(params.since)
+                : undefined,
+          until:
+            typeof params.until === "number"
+              ? new Date(params.until)
+              : typeof params.until === "string"
+                ? new Date(params.until)
+                : undefined,
+          sources: rawSources,
+        });
         return {
-          entries: await this.requireSandbox(params.sandboxId, params.name).logs({
-            tail: typeof params.tail === "number" ? params.tail : undefined,
-            since: typeof params.since === "number" ? params.since : undefined,
-          }),
+          entries: entries.map((e) => ({
+            timestamp: e.timestamp.getTime(),
+            source: e.source,
+            sessionId: e.sessionId,
+            cursor: e.cursor,
+            line: e.text(),
+            text: e.text(),
+          })),
         };
+      }
 
       case "msb.sandbox.ping":
-        return this.requireSandbox(params.sandboxId).ping();
+        return (await this.resolveSandbox(params.sandboxId)).ping();
 
       case "msb.sandbox.touch":
-        return this.requireSandbox(params.sandboxId).touch();
+        return (await this.resolveSandbox(params.sandboxId)).touch();
 
-      case "msb.sandbox.modify":
-        return this.requireSandbox(params.sandboxId).modify({
+      case "msb.sandbox.modify": {
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        const mod: ModifyOptions = {
           cpus: typeof params.cpus === "number" ? params.cpus : undefined,
-          memory: typeof params.memoryMib === "number" ? params.memoryMib : undefined,
-        });
+          memory:
+            typeof params.memoryMib === "number"
+              ? params.memoryMib
+              : typeof params.memory === "number"
+                ? params.memory
+                : undefined,
+          workdir: typeof params.workdir === "string" ? params.workdir : undefined,
+          env:
+            params.env && typeof params.env === "object"
+              ? (params.env as Record<string, string>)
+              : undefined,
+          envRemove: Array.isArray(params.envRemove) ? params.envRemove.map(String) : undefined,
+          labels:
+            params.labels && typeof params.labels === "object"
+              ? (params.labels as Record<string, string>)
+              : undefined,
+          labelsRemove: Array.isArray(params.labelsRemove)
+            ? params.labelsRemove.map(String)
+            : undefined,
+          secrets: Array.isArray(params.secrets)
+            ? (params.secrets as SecretModifySpec[])
+            : undefined,
+          secretsRemove: Array.isArray(params.secretsRemove)
+            ? params.secretsRemove.map(String)
+            : undefined,
+          dryRun: typeof params.dryRun === "boolean" ? params.dryRun : undefined,
+        };
+        const plan = await sb.modify(mod);
+        return {
+          ...plan,
+          ...(plan.resizeStatus?.cpus !== undefined ? { cpus: plan.resizeStatus.cpus } : {}),
+          ...(plan.resizeStatus?.memoryMib !== undefined
+            ? { memoryMib: plan.resizeStatus.memoryMib }
+            : {}),
+        };
+      }
 
       case "msb.sandbox.snapshot": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb =
+          this.findTrackedSandbox(params.sandboxId) ??
+          (await this.resolveSandbox(params.sandboxId));
         const group = String(params.group ?? "default");
-        const opts = (params.options as SnapshotCaptureOptions | undefined) ?? {};
-        const created = await sb.snapshotWith(group, () => opts);
+        const rawOpts = (params.options as Record<string, unknown> | undefined) ?? {};
+        const created = await sb.snapshotWith(group, (b: SnapshotCaptureOptions) => {
+          if (typeof rawOpts.name === "string") b.name(rawOpts.name);
+          if (typeof rawOpts.full === "boolean") b.full(rawOpts.full);
+          if (typeof rawOpts.recordIntegrity === "boolean") b.recordIntegrity(rawOpts.recordIntegrity);
+          if (typeof rawOpts.guestFlush === "string") {
+            b.guestFlush(rawOpts.guestFlush as "auto" | "required" | "skip");
+          }
+          if (rawOpts.labels && typeof rawOpts.labels === "object") {
+            b.labels(rawOpts.labels as Record<string, string>);
+          }
+          return b;
+        });
         return {
-          group: created.group,
-          name: created.name,
-          sizeBytes: created.sizeBytes,
-          metadata: snapshotWireMetadata(created.snapshot),
+          id: created.checkpoint.id,
+          group: created.checkpoint.group,
+          name: created.checkpoint.name,
+          sizeBytes: created.checkpoint.metadata.sizeBytes,
+          headUpdate: created.headUpdate,
+          metadata: snapshotWireMetadata(created.checkpoint),
         };
       }
 
       case "msb.sandbox.fork": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb = await this.resolveSandbox(params.sandboxId);
         const forked = await sb.fork(String(params.newName ?? `${sb.name}-fork`));
-        this.sandboxes.set(forked.id, forked);
+        this.trackSandbox(forked);
         return {
           sandboxId: forked.id,
           name: forked.name,
@@ -608,19 +786,14 @@ export class WebViewRuntimeHost {
         };
       }
 
-      case "msb.sandbox.suspend": {
-        const sb = this.requireSandbox(params.sandboxId);
-        const snapshotId = String(params.snapshotId ?? sb.name);
-        const res = await sb.suspend(this.snapshotStore, snapshotId);
-        this.sandboxes.delete(sb.id);
-        return { snapshotId, ...res };
-      }
-
       case "msb.sandbox.restart": {
-        const old = this.requireSandbox(params.sandboxId);
-        const restarted = await old.restart();
-        this.sandboxes.delete(old.id);
-        this.sandboxes.set(restarted.id, restarted);
+        const old = await this.resolveSandbox(params.sandboxId);
+        const restarted = await old.restart({
+          force: typeof params.force === "boolean" ? params.force : undefined,
+          timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+        });
+        this.untrackSandbox(old);
+        this.trackSandbox(restarted);
         return {
           sandboxId: restarted.id,
           name: restarted.name,
@@ -630,57 +803,59 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.sandbox.stop": {
-        const sb = this.requireSandbox(params.sandboxId, params.name);
-        await sb.stop(typeof params.timeoutMs === "number" ? params.timeoutMs : undefined);
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        if (typeof params.timeoutMs === "number") {
+          await sb.stopWithTimeout(params.timeoutMs);
+        } else {
+          await sb.stop();
+        }
+        return {};
+      }
+
+      case "msb.sandbox.kill": {
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        await sb.kill();
         return {};
       }
 
       case "msb.sandbox.destroy": {
-        const sb = this.requireSandbox(params.sandboxId, params.name);
-        await sb.destroy();
-        this.sandboxes.delete(sb.id);
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        await sb.destroy({
+          force: typeof params.force === "boolean" ? params.force : undefined,
+          timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+        });
+        this.untrackSandbox(sb);
         return {};
       }
 
       case "msb.sandbox.list": {
         const page = await Sandbox.list();
+        const items = await Promise.all(page.sandboxes.map(sandboxWireInfo));
         return {
-          items: page.items.map((i) => ({ ...i, createdAt: i.createdAt.toISOString() })),
-          nextCursor: page.nextCursor,
+          items,
+          sandboxes: items,
+          nextCursor: page.nextCursor ?? null,
         };
       }
 
       case "msb.sandbox.remove": {
         const targetName = String(params.name);
+        const prior = Array.from(this.sandboxes.values()).filter((sb) => sb.name === targetName);
+        const priorIds = new Set(prior.map((sb) => sb.id));
         await Sandbox.remove(targetName);
-        for (const [id, sb] of this.sandboxes.entries()) {
-          if (sb.name === targetName) this.sandboxes.delete(id);
+        for (const sb of prior) {
+          this.untrackSandbox(sb);
         }
-        return {};
-      }
-
-      case "msb.sandbox.rotateSecret": {
-        const sb = this.requireSandbox(params.sandboxId, params.name);
-        await sb.rotateSecret(String(params.secretName ?? params.envVar), String(params.value));
-        return {};
-      }
-
-      case "msb.sandbox.removeSecret": {
-        const sb = this.requireSandbox(params.sandboxId, params.name);
-        await sb.removeSecret(String(params.secretName ?? params.envVar));
-        return {};
-      }
-
-      case "msb.sandbox.setSecretAllowedHosts": {
-        const sb = this.requireSandbox(params.sandboxId, params.name);
-        const hosts = Array.isArray(params.hosts) ? params.hosts.map(String) : [];
-        await sb.setSecretAllowedHosts(String(params.secretName ?? params.envVar), hosts);
+        const indexed = this.sandboxesByName.get(targetName);
+        if (indexed && priorIds.has(indexed)) {
+          this.sandboxesByName.delete(targetName);
+        }
         return {};
       }
 
       // -- Exec & streaming PTY --------------------------------------------
       case "msb.exec.run": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb = await this.resolveSandbox(params.sandboxId);
         const cmd = String(params.cmd);
         const opts = params.options as ExecWireOptions | undefined;
         const out = await sb.execWith(cmd, (b) => {
@@ -691,7 +866,7 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.exec.default": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb = await this.resolveSandbox(params.sandboxId);
         const opts = params.options as ExecWireOptions | undefined;
         const out = opts
           ? await sb.execDefaultWith((b) => applyExecWireOptions(b, opts))
@@ -700,7 +875,7 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.exec.streamStart": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb = await this.resolveSandbox(params.sandboxId);
         const cmd = String(params.cmd);
         const opts = params.options as ExecWireOptions | undefined;
         const handle = await sb.execStreamWith(cmd, (b) => {
@@ -788,7 +963,7 @@ export class WebViewRuntimeHost {
 
       // -- Jobs ------------------------------------------------------------
       case "msb.job.start": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb = await this.resolveSandbox(params.sandboxId);
         const cmd = String(params.cmd);
         const opts = params.options as ExecWireOptions | undefined;
         const job = await sb.execDetachedWith(cmd, (b) => {
@@ -800,7 +975,7 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.job.list": {
-        const sb = this.requireSandbox(params.sandboxId);
+        const sb = await this.resolveSandbox(params.sandboxId);
         return sb.listJobsWith((b) => {
           if (params.all) b.all(true);
           if (typeof params.limit === "number") b.limit(params.limit);
@@ -857,7 +1032,7 @@ export class WebViewRuntimeHost {
 
       // -- Filesystem ------------------------------------------------------
       case "msb.fs.read": {
-        const bytes = await this.requireSandbox(params.sandboxId).fs().read(String(params.path));
+        const bytes = await (await this.resolveSandbox(params.sandboxId)).fs().read(String(params.path));
         return { dataBase64: bytesToBase64(bytes) };
       }
 
@@ -865,12 +1040,12 @@ export class WebViewRuntimeHost {
         const data = typeof params.dataBase64 === "string"
           ? base64ToBytes(params.dataBase64)
           : String(params.text ?? "");
-        await this.requireSandbox(params.sandboxId).fs().write(String(params.path), data);
+        await (await this.resolveSandbox(params.sandboxId)).fs().write(String(params.path), data);
         return {};
       }
 
       case "msb.fs.list": {
-        const entries = await this.requireSandbox(params.sandboxId).fs().list(String(params.path));
+        const entries = await (await this.resolveSandbox(params.sandboxId)).fs().list(String(params.path));
         return {
           entries: entries.map((e) => ({
             ...e,
@@ -880,27 +1055,27 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.fs.mkdir":
-        await this.requireSandbox(params.sandboxId).fs().mkdir(String(params.path));
+        await (await this.resolveSandbox(params.sandboxId)).fs().mkdir(String(params.path));
         return {};
 
       case "msb.fs.remove":
-        await this.requireSandbox(params.sandboxId).fs().remove(String(params.path));
+        await (await this.resolveSandbox(params.sandboxId)).fs().remove(String(params.path));
         return {};
 
       case "msb.fs.removeDir":
-        await this.requireSandbox(params.sandboxId).fs().removeDir(String(params.path));
+        await (await this.resolveSandbox(params.sandboxId)).fs().removeDir(String(params.path));
         return {};
 
       case "msb.fs.copy":
-        await this.requireSandbox(params.sandboxId).fs().copy(String(params.from), String(params.to));
+        await (await this.resolveSandbox(params.sandboxId)).fs().copy(String(params.from), String(params.to));
         return {};
 
       case "msb.fs.rename":
-        await this.requireSandbox(params.sandboxId).fs().rename(String(params.from), String(params.to));
+        await (await this.resolveSandbox(params.sandboxId)).fs().rename(String(params.from), String(params.to));
         return {};
 
       case "msb.fs.stat": {
-        const meta = await this.requireSandbox(params.sandboxId).fs().stat(String(params.path));
+        const meta = await (await this.resolveSandbox(params.sandboxId)).fs().stat(String(params.path));
         return {
           ...meta,
           modified: meta.modified ? meta.modified.toISOString() : null,
@@ -909,18 +1084,24 @@ export class WebViewRuntimeHost {
       }
 
       case "msb.fs.exists":
-        return { exists: await this.requireSandbox(params.sandboxId).fs().exists(String(params.path)) };
+        return { exists: await (await this.resolveSandbox(params.sandboxId)).fs().exists(String(params.path)) };
 
       // -- Volumes ---------------------------------------------------------
       case "msb.volume.create": {
         const b = Volume.builder(String(params.name));
-        if (params.kind === "disk" || params.kind === "dir") b.kind(params.kind);
+        if (params.kind === "disk") b.disk();
+        else if (params.kind === "dir") b.directory();
         if (typeof params.quotaMib === "number") b.quota(params.quotaMib);
         if (typeof params.sizeMib === "number") b.size(params.sizeMib);
-        if (typeof params.format === "string") b.format(params.format);
-        if (typeof params.fstype === "string") b.fstype(params.fstype);
+        if (typeof params.format === "string" || typeof params.fstype === "string") {
+          throw new UnsupportedError(
+            `disk volume options (format/fstype) for "${String(params.name)}" are not supported on the wasm runtime`,
+          );
+        }
         if (params.labels && typeof params.labels === "object") {
-          b.labels(params.labels as Record<string, string>);
+          for (const [k, v] of Object.entries(params.labels as Record<string, string>)) {
+            b.label(k, String(v));
+          }
         }
         const vol = await b.create();
         const info = await vol.info();
@@ -945,26 +1126,55 @@ export class WebViewRuntimeHost {
 
       // -- Snapshots -------------------------------------------------------
       case "msb.snapshot.list": {
-        const snaps = await Snapshot.list();
+        const snaps = await Checkpoint.list();
         return { items: snaps.map(snapshotWireMetadata) };
       }
 
       case "msb.snapshot.get": {
-        const snap = await Snapshot.get(String(params.name));
+        const snap = await Checkpoint.get(String(params.name));
         return snapshotWireMetadata(snap);
       }
 
       case "msb.snapshot.remove":
-        await Snapshot.remove(String(params.name));
+        await Checkpoint.remove(String(params.name));
         return {};
 
       case "msb.snapshot.restore": {
-        const snap = await Snapshot.get(String(params.snapshot));
-        const rb = Sandbox.restoreFrom(snap);
+        const snapshotRef = String(params.snapshot);
+        const rb = Sandbox.restore(snapshotRef).snapshotStore(this.snapshotStore);
+        let resolvedConfig: SandboxConfig | undefined;
+        try {
+          const ckpt = await Checkpoint.get(snapshotRef);
+          resolvedConfig = ckpt.metadata.config as unknown as SandboxConfig;
+        } catch {
+          // Raw cold store key without catalog metadata.
+        }
+        const targetName =
+          typeof params.name === "string"
+            ? params.name
+            : `${resolvedConfig ? resolvedConfig.name : snapshotRef}-restored`;
+        const hostBaseConfig: SandboxConfig = resolvedConfig
+          ? { ...resolvedConfig, name: targetName }
+          : normalizeConfig({
+              name: targetName,
+              ...(typeof params.image === "string" ? { image: params.image } : {}),
+              network: { enabled: !params.disableNetwork },
+            });
+        const builtHostOpts = this.buildSandboxOptions(hostBaseConfig, params);
+        const {
+          name: _hostName,
+          config: _hostCfg,
+          image: _hostImg,
+          snapshotStore: _hostStore,
+          ...hostRuntimeOpts
+        } = builtHostOpts;
+        rb.runtimeOptions(hostRuntimeOpts);
+        if (typeof params.image === "string") rb.image(params.image);
         if (typeof params.name === "string") rb.name(params.name);
         if (typeof params.hostname === "string") rb.hostname(params.hostname);
         if (typeof params.workdir === "string") rb.workdir(params.workdir);
         if (typeof params.shell === "string") rb.shell(params.shell);
+        if (typeof params.user === "string") rb.user(params.user);
         if (Array.isArray(params.entrypoint)) rb.entrypoint(params.entrypoint as string[]);
         if (Array.isArray(params.cmd)) rb.cmd(params.cmd as string[]);
         if (typeof params.cpus === "number") rb.cpus(params.cpus);
@@ -977,6 +1187,12 @@ export class WebViewRuntimeHost {
         if (params.disableNetwork) rb.disableNetwork();
         if (params.networkPolicy && typeof params.networkPolicy === "object") {
           rb.networkPolicy(params.networkPolicy as never);
+        }
+        if (typeof params.maxTcpConnections === "number") {
+          rb.maxTcpConnections(params.maxTcpConnections);
+        }
+        if (typeof params.maxUdpConnections === "number") {
+          rb.maxUdpConnections(params.maxUdpConnections);
         }
         if (params.proxy !== undefined) {
           applyWireProxyOverride(rb, params.proxy);
@@ -993,13 +1209,12 @@ export class WebViewRuntimeHost {
           rb.idleTimeoutSeconds(params.idleTimeoutSeconds);
         }
         if (params.diskOnly) rb.diskOnly();
-        if (params.replace) rb.replace();
         if (params.env && typeof params.env === "object") rb.envs(params.env as Record<string, string>);
         if (params.labels && typeof params.labels === "object") {
           rb.labels(params.labels as Record<string, string>);
         }
         const restored = await rb.restore();
-        this.sandboxes.set(restored.id, restored);
+        this.trackSandbox(restored);
         return {
           sandboxId: restored.id,
           name: restored.name,
@@ -1023,6 +1238,7 @@ export class WebViewRuntimeHost {
       void sb.destroy().catch(() => {});
     }
     this.sandboxes.clear();
+    this.sandboxesByName.clear();
     this.jobs.clear();
     this.nativeBridge.close();
   }
@@ -1084,15 +1300,23 @@ export function attachFlutterWebBridge(opts: WebViewHostOptions = {}): WebViewRu
     },
   };
 
+  const preConfiguredStore = Microsandbox.config().snapshotStore;
+  const resolveBrowserSnapshotStore = async (): Promise<SnapshotStore> => {
+    const configured = Microsandbox.config().snapshotStore;
+    if (configured && configured !== defaultBrowserSnapshotStore) {
+      return configured;
+    }
+    return getDefaultSnapshotStore();
+  };
   const defaultBrowserSnapshotStore: SnapshotStore = {
     async save(id, data) {
-      return (await Snapshot.defaultStore()).save(id, data);
+      return (await resolveBrowserSnapshotStore()).save(id, data);
     },
     async load(id) {
-      return (await Snapshot.defaultStore()).load(id);
+      return (await resolveBrowserSnapshotStore()).load(id);
     },
     async remove(id) {
-      return (await Snapshot.defaultStore()).remove(id);
+      return (await resolveBrowserSnapshotStore()).remove(id);
     },
   };
 
@@ -1100,7 +1324,7 @@ export function attachFlutterWebBridge(opts: WebViewHostOptions = {}): WebViewRu
     ...opts,
     defaultUseNativeNet: opts.defaultUseNativeNet ?? false,
     enableNativeHostShares: opts.enableNativeHostShares ?? false,
-    snapshotStore: opts.snapshotStore ?? defaultBrowserSnapshotStore,
+    snapshotStore: opts.snapshotStore ?? preConfiguredStore ?? defaultBrowserSnapshotStore,
   });
   const win = globalThis.window;
   if (win) {
@@ -1154,7 +1378,10 @@ export function attachWindowWebViewHost(opts: WebViewHostOptions = {}): WebViewR
     },
   };
 
-  const host = new WebViewRuntimeHost(channel, opts);
+  const host = new WebViewRuntimeHost(channel, {
+    ...opts,
+    persistCatalogInSnapshotStore: opts.persistCatalogInSnapshotStore ?? true,
+  });
   if (win) win.__msbWebViewHost = host;
   channel.sendToNative({
     dir: "sdk-event",

@@ -53,7 +53,6 @@ import dev.microsandbox.SandboxStatus
 import dev.microsandbox.SandboxTouchResult
 import dev.microsandbox.SnapshotCaptureOptions
 import dev.microsandbox.SnapshotMetadata
-import dev.microsandbox.SuspendResult
 import dev.microsandbox.UnsupportedException
 import dev.microsandbox.VolumeCreateSpec
 import dev.microsandbox.VolumeInfo
@@ -151,6 +150,8 @@ class AndroidWebViewEngine(
     @Volatile
     private var rawEventListener: ((event: String, paramsJson: String) -> Unit)? = null
 
+    private val lastAutoSnapshots = ConcurrentHashMap<String, String>()
+
     private val lifecycleObserver = object : DefaultLifecycleObserver {
         override fun onStop(owner: LifecycleOwner) {
             if (!config.autoSuspendOnBackground || closed.get()) return
@@ -159,9 +160,15 @@ class AndroidWebViewEngine(
             scope.launch {
                 for ((sandboxId, sandboxName) in snapshotTargets) {
                     runCatching {
-                        val snapshotId = "auto-$sandboxName"
-                        val result = sandboxSuspend(sandboxId, snapshotId)
-                        config.onAutoSuspended?.invoke(sandboxId, snapshotId, result.bytes)
+                        val group = "auto-$sandboxName"
+                        val uniqueName = "$sandboxName-${System.currentTimeMillis()}-${java.util.UUID.randomUUID().toString().take(8)}"
+                        val meta = sandboxSnapshot(sandboxId, group, SnapshotCaptureOptions(name = uniqueName))
+                        val prevId = lastAutoSnapshots.put(sandboxName, meta.id)
+                        if (prevId != null && prevId != meta.id) {
+                            runCatching { removeSnapshot(prevId) }
+                        }
+                        sandboxStop(sandboxId, 2_000L)
+                        config.onAutoSuspended?.invoke(sandboxId, meta.id, meta.sizeBytes)
                     }
                 }
             }
@@ -234,6 +241,7 @@ class AndroidWebViewEngine(
                 "runtime(\"vm\") requires desktop NativeRuntimeEngine.local(); AndroidWebViewEngine runs \"wasm\"",
             )
         }
+        hostFsBridge.registerBindMounts(config.volumes)
         val res = callRpcObject(
             "msb.sandbox.create",
             jsonObject {
@@ -244,25 +252,6 @@ class AndroidWebViewEngine(
         val created = parseCreateResult(res)
         activeSandboxes[created.sandboxId] = created.name
         return created
-    }
-
-    override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult {
-        if (config.runtime == SandboxRuntimeName.VM) {
-            throw UnsupportedException(
-                "runtime(\"vm\") requires desktop NativeRuntimeEngine.local(); AndroidWebViewEngine runs \"wasm\"",
-            )
-        }
-        val res = callRpcObject(
-            "msb.sandbox.resume",
-            jsonObject {
-                put("config", config.toJson())
-                put("snapshotId", snapshotId)
-                put("useNativeNet", config.network.enabled)
-            },
-        )
-        val resumed = parseCreateResult(res)
-        activeSandboxes[resumed.sandboxId] = resumed.name
-        return resumed
     }
 
     override suspend fun sandboxInfo(sandboxId: String): SandboxInfo {
@@ -349,16 +338,12 @@ class AndroidWebViewEngine(
         return forked
     }
 
-    override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult {
-        val res = callRpcObject(
-            "msb.sandbox.suspend",
-            jsonObject {
-                put("sandboxId", sandboxId)
-                put("snapshotId", snapshotId)
-            },
-        )
-        activeSandboxes.remove(sandboxId)
-        return SuspendResult(bytes = res.long("bytes") ?: 0L)
+    override suspend fun sandboxPause(sandboxId: String) {
+        callRpc("msb.sandbox.pause", jsonObject { put("sandboxId", sandboxId) })
+    }
+
+    override suspend fun sandboxResume(sandboxId: String) {
+        callRpc("msb.sandbox.resume", jsonObject { put("sandboxId", sandboxId) })
     }
 
     override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult {
@@ -377,6 +362,11 @@ class AndroidWebViewEngine(
                 putIfNotNull("timeoutMs", timeoutMs)
             },
         )
+        activeSandboxes.remove(sandboxId)
+    }
+
+    override suspend fun sandboxKill(sandboxId: String) {
+        callRpc("msb.sandbox.kill", jsonObject { put("sandboxId", sandboxId) })
         activeSandboxes.remove(sandboxId)
     }
 
@@ -687,7 +677,7 @@ class AndroidWebViewEngine(
     private fun trackSandboxLifecycleFromRawRpc(method: String, params: JsonObject, result: JsonValue) {
         val obj = result as? JsonObject
         when (method) {
-            "msb.sandbox.create", "msb.sandbox.start", "msb.sandbox.resume", "msb.sandbox.fork", "msb.snapshot.restore" -> {
+            "msb.sandbox.create", "msb.sandbox.start", "msb.sandbox.fork", "msb.snapshot.restore" -> {
                 val id = obj?.string("sandboxId") ?: obj?.string("name") ?: params.string("name")
                 val name = obj?.string("name") ?: params.string("name") ?: id
                 if (id != null && name != null) {
@@ -702,7 +692,7 @@ class AndroidWebViewEngine(
                     activeSandboxes[id] = name
                 }
             }
-            "msb.sandbox.suspend", "msb.sandbox.stop", "msb.sandbox.destroy", "msb.sandbox.remove" -> {
+            "msb.sandbox.stop", "msb.sandbox.kill", "msb.sandbox.destroy", "msb.sandbox.remove" -> {
                 untrackSandboxByIdOrName(params.string("sandboxId"), params.string("name"))
             }
         }

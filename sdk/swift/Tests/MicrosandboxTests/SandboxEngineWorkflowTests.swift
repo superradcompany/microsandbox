@@ -240,7 +240,7 @@ struct SandboxEngineWorkflowTests {
         let fetchedSnap = try await Snapshot.get("checkpoints/v1", engine: engine)
         #expect(fetchedSnap.metadata.labels["env"] == "prod")
 
-        let restored = try await Sandbox.restoreFrom(fetchedSnap, engine: engine)
+        let restored = try await Sandbox.restore(fetchedSnap, engine: engine)
             .name("worker-restored")
             .cpus(4)
             .memory(Size.mib(512))
@@ -257,17 +257,20 @@ struct SandboxEngineWorkflowTests {
 
         try await Snapshot.remove("checkpoints/v1", engine: engine)
 
-        // Suspend & Resume
-        try await sb.fs().write("/persisted.txt", text: "across-suspend")
-        let susp = try await sb.suspend(snapshotId: "snap-bg-1")
-        #expect(susp.snapshotId == "snap-bg-1")
-        #expect(susp.bytes > 0)
+        // Resident pause & resume + snapshot restore by ID
+        try await sb.pause()
+        #expect(try await sb.status() == .paused)
+        try await sb.resume()
+        #expect(try await sb.status() == .running)
 
-        let resumed = try await Sandbox.builder("worker-resumed")
-            .engine(engine)
-            .image("alpine")
-            .resume(snapshotId: "snap-bg-1")
-        #expect(try await resumed.fs().readToString("/persisted.txt") == "across-suspend")
+        try await sb.fs().write("/persisted.txt", text: "across-snapshot")
+        let bgSnap = try await sb.snapshot("snap-bg-1")
+        #expect(bgSnap.sizeBytes > 0)
+
+        let resumed = try await Sandbox.restore(bgSnap.snapshot.id, engine: engine)
+            .name("worker-resumed")
+            .restore()
+        #expect(try await resumed.fs().readToString("/persisted.txt") == "across-snapshot")
 
         // Typed RPC error decoding for all codes
         for code in MicrosandboxErrorCode.allCases {

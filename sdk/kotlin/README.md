@@ -69,11 +69,12 @@ sandbox.execStreamWith("/bin/sh") {
 sandbox.fs().write("/app/hello.txt", "from android")
 sandbox.fs().copyToHost("/app/hello.txt", File(cacheDir, "hello.txt"))
 
-// Suspend to native disk snapshot (also runs automatically on background via ProcessLifecycleOwner)
-sandbox.suspend("session-1")
+// Snapshot to native disk storage (also runs automatically on background via ProcessLifecycleOwner)
+sandbox.snapshot("session-1")
+sandbox.stop()
 
-// Resume later
-val resumed = Sandbox.builder("agent-1").image("alpine").resume("session-1")
+// Restore later
+val resumed = Sandbox.restore("session-1").name("agent-1").restore()
 resumed.destroy()
 ```
 

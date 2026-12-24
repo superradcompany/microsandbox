@@ -161,16 +161,6 @@ class NativeRuntimeEngine private constructor(
         return decodeExecOutput(raw)
     }
 
-    override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult {
-        val overrides = RestoreOverrides(
-            name = config.name,
-            env = config.env,
-            labels = config.labels,
-            disableNetwork = !config.network.enabled,
-        )
-        return restoreSnapshot(snapshotId, overrides)
-    }
-
     override suspend fun sandboxInfo(sandboxId: String): SandboxInfo {
         val replyJson = runBlockingIo { client.sandboxInfo(sandboxId) }
         return SandboxInfo.fromJson(JsonCodec.parseObject(replyJson))
@@ -253,11 +243,16 @@ class NativeRuntimeEngine private constructor(
         )
     }
 
-    override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult {
-        val replyJson = runBlockingIo { client.sandboxSuspend(sandboxId, snapshotId.ifBlank { null }) }
-        handleNames.remove(sandboxId)
-        val obj = JsonCodec.parseObject(replyJson)
-        return SuspendResult(bytes = obj.long("bytes") ?: 0L)
+    override suspend fun sandboxPause(sandboxId: String) {
+        throw UnsupportedOperationMicrosandboxException(
+            "resident pause() is not yet exposed over UniFFI NativeRuntimeEngine",
+        )
+    }
+
+    override suspend fun sandboxResume(sandboxId: String) {
+        throw UnsupportedOperationMicrosandboxException(
+            "resident resume() is not yet exposed over UniFFI NativeRuntimeEngine",
+        )
     }
 
     override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult {
@@ -273,6 +268,11 @@ class NativeRuntimeEngine private constructor(
     override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) {
         validateStopTimeout(timeoutMs)
         runBlockingIo { client.stopSandbox(sandboxId) }
+    }
+
+    override suspend fun sandboxKill(sandboxId: String) {
+        runBlockingIo { client.killSandbox(sandboxId) }
+        handleNames.remove(sandboxId)
     }
 
     override suspend fun sandboxDestroy(sandboxId: String) {

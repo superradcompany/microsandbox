@@ -461,13 +461,6 @@ class RustBackedSandboxEngine(
             call.result ?: SandboxCreateResult(sandboxId = name, name = name)
         }
 
-    override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult {
-        RustCore.buildSandboxConfig(config)
-        val rec = underlying.resumeSandbox(config, snapshotId)
-        sandboxIdToName[rec.sandboxId] = rec.name
-        return rec
-    }
-
     override suspend fun sandboxInfo(sandboxId: String): SandboxInfo = underlying.sandboxInfo(sandboxId)
     override suspend fun sandboxStatus(sandboxId: String): SandboxStatus = underlying.sandboxStatus(sandboxId)
     override suspend fun sandboxConfig(sandboxId: String): JsonObject = underlying.sandboxConfig(sandboxId)
@@ -500,10 +493,12 @@ class RustBackedSandboxEngine(
         return underlying.sandboxFork(sandboxId, newName)
     }
 
-    override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult {
-        val result = underlying.sandboxSuspend(sandboxId, snapshotId)
-        sandboxIdToName.remove(sandboxId)
-        return result
+    override suspend fun sandboxPause(sandboxId: String) {
+        underlying.sandboxPause(sandboxId)
+    }
+
+    override suspend fun sandboxResume(sandboxId: String) {
+        underlying.sandboxResume(sandboxId)
     }
 
     override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult =
@@ -516,6 +511,11 @@ class RustBackedSandboxEngine(
             return
         }
         underlying.sandboxStop(sandboxId, timeoutMs)
+    }
+
+    override suspend fun sandboxKill(sandboxId: String) {
+        underlying.sandboxKill(sandboxId)
+        sandboxIdToName.remove(sandboxId)
     }
 
     override suspend fun sandboxDestroy(sandboxId: String) {

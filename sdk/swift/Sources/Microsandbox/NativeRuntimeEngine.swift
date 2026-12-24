@@ -145,16 +145,6 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         )
     }
 
-    public func resumeSandbox(config: SandboxConfig, snapshotId: String) async throws -> SandboxCreatedRecord {
-        let overrides = RestoreOverrides(
-            name: config.name,
-            env: config.env,
-            labels: config.labels,
-            disableNetwork: !config.network.enabled
-        )
-        return try await restoreSnapshot(snapshot: snapshotId, overrides: overrides)
-    }
-
     public func findSandbox(name: String) async throws -> SandboxCreatedRecord? {
         do {
             let replyJson = try await runBlocking { [client] in
@@ -313,17 +303,23 @@ public final class NativeRuntimeEngine: SandboxEngine, @unchecked Sendable {
         return SandboxForkResult(sandboxId: resolvedId, name: resolvedName)
     }
 
-    public func sandboxSuspend(sandboxId: String, snapshotId: String?) async throws -> SuspendResult {
-        let replyJson = try await runBlocking { [client] in
-            try client.sandboxSuspend(name: sandboxId, snapshotId: snapshotId)
-        }
-        let fallbackName = resolvedName(for: sandboxId)
-        forgetHandle(sandboxId)
-        let obj = try parseJSONObject(replyJson)
-        return SuspendResult(
-            snapshotId: (obj["snapshotId"] as? String) ?? snapshotId ?? fallbackName,
-            bytes: (obj["bytes"] as? NSNumber)?.intValue ?? 0
+    public func sandboxPause(sandboxId: String) async throws {
+        throw MicrosandboxError.unsupportedOperation(
+            "resident pause() is not yet exposed over UniFFI NativeRuntimeEngine"
         )
+    }
+
+    public func sandboxResume(sandboxId: String) async throws {
+        throw MicrosandboxError.unsupportedOperation(
+            "resident resume() is not yet exposed over UniFFI NativeRuntimeEngine"
+        )
+    }
+
+    public func sandboxKill(sandboxId: String) async throws {
+        try await runBlocking { [client] in
+            try client.killSandbox(name: sandboxId)
+        }
+        forgetHandle(sandboxId)
     }
 
     public func sandboxRestart(sandboxId: String) async throws -> SandboxCreatedRecord {

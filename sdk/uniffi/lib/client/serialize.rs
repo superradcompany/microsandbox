@@ -32,12 +32,12 @@ use crate::error::NativeBridgeError;
 pub(crate) fn sandbox_status_wire(status: SandboxStatus) -> &'static str {
     match status {
         SandboxStatus::Running => "running",
-        SandboxStatus::Paused => "suspended",
-        SandboxStatus::Created
-        | SandboxStatus::Starting
-        | SandboxStatus::Draining
-        | SandboxStatus::Stopped
-        | SandboxStatus::Crashed => "stopped",
+        SandboxStatus::Paused => "paused",
+        SandboxStatus::Created => "created",
+        SandboxStatus::Starting => "starting",
+        SandboxStatus::Draining => "draining",
+        SandboxStatus::Stopped => "stopped",
+        SandboxStatus::Crashed => "crashed",
     }
 }
 

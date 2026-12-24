@@ -406,6 +406,17 @@ impl VolumeBuilder {
         self
     }
 
+    /// Attach multiple key-value labels for organizing and filtering volumes.
+    pub fn labels(
+        mut self,
+        labels: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        self.config
+            .labels
+            .extend(labels.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+
     /// Build the volume config without creating it.
     pub fn build(self) -> VolumeConfig {
         self.config

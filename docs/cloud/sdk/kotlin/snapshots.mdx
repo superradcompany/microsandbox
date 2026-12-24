@@ -52,7 +52,7 @@ val snap = Snapshot.get("workshop-base", remote.engine)
 import dev.microsandbox.GiB
 import dev.microsandbox.Sandbox
 
-val restored = Sandbox.restoreFrom(snap)
+val restored = Sandbox.restore(snap)
     .name("workshop-clone")
     .cpus(2)
     .memory(2.GiB)

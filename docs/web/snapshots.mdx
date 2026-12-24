@@ -22,35 +22,40 @@ Open `OpfsSnapshotStore.open()` or `IndexedDbSnapshotStore.open()` explicitly wh
 
 <span id="suspend-and-resume-a-session" />
 
-## Suspend and resume
+## Save and restore across reloads
 
-Write state inside the guest, suspend the VM to persistent browser storage, and resume it in a new sandbox handle later.
+Write state inside the guest, capture a checkpoint to persistent browser storage, stop the VM, and restore it later with `Sandbox.restore()`.
+
+In browsers, `CatalogStore` persists redacted sandbox, volume, and snapshot group metadata in IndexedDB automatically (and on iOS/Android WebViews, alongside native `DiskSnapshotStore`), so `Snapshot.list()`, `Sandbox.list()`, and `Sandbox.restore("lessons")` work directly after a reload without manually tracking store keys.
 
 <CodeGroup>
 ```typescript TypeScript
-import { IndexedDbSnapshotStore, OpfsSnapshotStore, Sandbox } from "@microsandbox/wasm";
+import { IndexedDbSnapshotStore, Microsandbox, OpfsSnapshotStore, Sandbox } from "@microsandbox/wasm";
 
 const store = await OpfsSnapshotStore.open().catch(() =>
   IndexedDbSnapshotStore.open(),
 );
-const build = () => Sandbox.builder("lesson").image("alpine");
-const sb = await build().create();
+Microsandbox.configure({ snapshotStore: store });
+
+const sb = await Sandbox.builder("lesson")
+  .image("alpine")
+  .create();
 
 try {
   await sb.fs().write("/tmp/progress", "step 2");
-  await sb.suspend(store, "lesson-1");
+  await sb.snapshotWith("lessons", (o) => o.name("lesson-1"));
 } finally {
   await sb.stop();
 }
 
-const saved = await Sandbox.loadSnapshot(store, "lesson-1");
-if (saved) {
-  const resumed = await build().resume(store, "lesson-1");
-  try {
-    console.log(await resumed.fs().readToString("/tmp/progress"));
-  } finally {
-    await resumed.stop();
-  }
+// After a reload, restore directly by snapshot group name:
+const resumed = await Sandbox.restore("lessons")
+  .name("lesson")
+  .restore();
+try {
+  console.log(await resumed.fs().readToString("/tmp/progress"));
+} finally {
+  await resumed.stop();
 }
 ```
 
@@ -63,13 +68,11 @@ final sb = await Sandbox.builder('lesson')
     .create();
 
 await sb.fs().writeString('/tmp/progress', 'step 2');
-final saved = await sb.suspend(snapshotId: 'lesson-1');
-print('Suspended ${saved.snapshotId} (${saved.bytes} bytes)');
+final saved = await sb.snapshot('lesson-1');
+await sb.stop();
+print('Captured ${saved.name} (${saved.sizeBytes} bytes)');
 
-final resumed = await Sandbox.builder('lesson')
-    .image('alpine')
-    .memory(256.mib)
-    .resume(snapshotId: 'lesson-1');
+final resumed = await Sandbox.restore('lesson-1', name: 'lesson');
 try {
   print(await resumed.fs().readToString('/tmp/progress'));
 } finally {
@@ -78,7 +81,17 @@ try {
 ```
 </CodeGroup>
 
-The console prints `step 2`. A successful `suspend()` releases the original VM's RAM. Use the new sandbox handle returned by `resume()`.
+The console prints `step 2`. Stopping the original VM releases its RAM; use the new sandbox handle returned by `Sandbox.restore()`.
+
+## Pause and resume in memory
+
+Pause a running sandbox in memory without writing a snapshot to disk, then resume it in place when needed:
+
+```typescript
+await sb.pause();
+// Guest execution is parked in memory
+await sb.resume();
+```
 
 <span id="live-checkpoints-and-forking" />
 
@@ -88,12 +101,10 @@ Capture a live checkpoint of a running sandbox without stopping it. Use `snapsho
 
 <CodeGroup>
 ```typescript TypeScript
-const created = await sb.snapshotWith("lessons", (opts) => ({
-  ...opts,
-  name: "step-1",
-  labels: { stage: "setup" },
-}));
-console.log(created.snapshot.id, created.snapshot.metadata.sizeBytes);
+const created = await sb.snapshotWith("lessons", (opts) =>
+  opts.name("step-1").label("stage", "setup"),
+);
+console.log(created.snapshot.name, created.checkpoint.id, created.checkpoint.metadata.sizeBytes);
 ```
 
 ```dart Dart
@@ -104,12 +115,12 @@ print('Captured ${created.name} (${created.sizeBytes} bytes)');
 
 ## Forking
 
-Start an independent running copy directly from a running sandbox with `fork()`, or restore a captured checkpoint into a new named sandbox with `Sandbox.restoreFrom()` in TypeScript.
+Start an independent running copy directly from a running sandbox with `fork()`, or restore a captured snapshot group or checkpoint into a new named sandbox with `Sandbox.restore()`.
 
 <CodeGroup>
 ```typescript TypeScript
-// Restore from a saved live checkpoint with restore-time overrides
-const branch = await Sandbox.restoreFrom(created.snapshot)
+// Restore from a saved snapshot group or checkpoint with restore-time overrides
+const branch = await Sandbox.restore(created.snapshot)
   .name("lesson-branch")
   .restore();
 
@@ -118,46 +129,51 @@ const copy = await sb.fork("lesson-copy");
 ```
 
 ```dart Dart
-// Snapshot and start an independent running copy in one step
+// Restore from a saved snapshot with restore-time overrides
+final branch = await Sandbox.restore('lessons', name: 'lesson-branch');
+
+// Or snapshot and start an independent running copy in one step
 final copy = await sb.fork('lesson-copy');
 ```
 </CodeGroup>
 
-`snapshotWith()` and `Sandbox.restoreFrom()` with restore-time overrides are exposed in TypeScript.
+`snapshotWith()` and `Checkpoint` management are exposed in TypeScript.
 
 <span id="list-and-remove-snapshots" />
 
 ## Manage snapshots
 
-Inspect registered live checkpoints with `Snapshot.list()` and `Snapshot.get()`, remove them with `Snapshot.remove()` or `snapshot.destroy()`, and delete saved suspend sessions from a `SnapshotStore` with `store.remove()`.
+Inspect snapshot groups with `Snapshot.list()` and `Snapshot.get()`, inspect individual checkpoints with `Checkpoint.list()` and `Checkpoint.get()`, remove a group with `snapshot.remove()`, remove a single checkpoint with `Checkpoint.remove()` or `checkpoint.destroy()`, and delete raw entries from a `SnapshotStore` with `store.remove()`.
 
-Snapshot listing and deletion helpers are exposed in TypeScript.
+Snapshot group and checkpoint management helpers are exposed in TypeScript.
 
 ```typescript
-import { Snapshot } from "@microsandbox/wasm";
+import { Checkpoint, Snapshot } from "@microsandbox/wasm";
 
-const snapshots = await Snapshot.list();
-for (const snap of snapshots) {
-  console.log(snap.id, snap.group, snap.metadata.sizeBytes);
+const groups = await Snapshot.list();
+for (const group of groups) {
+  const info = await group.inspect();
+  console.log(info.name, info.head, info.checkpointCount);
 }
 
-const checkpoint = await Snapshot.get("step-1");
+const checkpoint = await Checkpoint.get("lessons/step-1");
 await checkpoint.destroy();
 
-// Or remove a registered checkpoint by name or group
-await Snapshot.remove("lessons");
+// Or remove an entire snapshot group and all of its checkpoints
+const lessons = await Snapshot.get("lessons");
+await lessons.remove();
 
-// Free a saved suspend snapshot from a SnapshotStore
-await store.remove("lesson-1");
+// Free a raw entry from a SnapshotStore
+await store.remove(savedKey);
 ```
 
 <span id="what-you-need-to-keep" />
 
 ## Mount behavior
 
-Use the same root image when you resume a suspended session. If you supplied a writable disk or a shared directory (such as a `MemoryShare` or `OpfsShare`), keep its contents separately and reconnect the share when rebuilding the sandbox.
+Use the same root image when cold-restoring after a reload. Owned and tmpfs mounts are captured automatically inside the snapshot envelope; if you supplied an external shared directory (such as a `MemoryShare` or `OpfsShare`), reconnect it with `.volume(...)` on `Sandbox.restore()`.
 
-When you are finished with a suspended session, call `await store.remove("lesson-1")` to free browser storage.
+When you are finished with a stored snapshot, call `await snapshot.remove()` or `await store.remove(savedKey)` to free browser storage.
 
 ## Reference
 

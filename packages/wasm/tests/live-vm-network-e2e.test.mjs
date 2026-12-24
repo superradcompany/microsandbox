@@ -134,7 +134,7 @@ async function startMockDnsServer(records) {
 }
 
 describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS, proxies, caps & rate limits", () => {
-  it("runs guest HTTPS TLS MITM with auto-trusted CA, secret injection, 403 leak block, and live rotateSecret / setSecretAllowedHosts / removeSecret", async () => {
+  it("runs guest HTTPS TLS MITM with auto-trusted CA, secret injection, 403 leak block, and live modify({ secrets, secretsRemove })", async () => {
     const allowedCert = generateSelfSignedCert("api.e2e.test");
     const evilCert = generateSelfSignedCert("evil.e2e.test");
 
@@ -211,8 +211,8 @@ describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS
       assert.match(rEvil.stdout(), /403 Forbidden/);
       assert.equal(receivedEvil.length, 0, "leaked secret must never reach unauthorized upstream");
 
-      // 4. Live rotateSecret swaps the injected credential for the very next guest HTTPS call!
-      await sb.rotateSecret("API_KEY", "sk-v2-rotated-live");
+      // 4. Live modify({ secrets }) rotates the injected credential for the very next guest HTTPS call!
+      await sb.modify({ secrets: [{ envVar: "API_KEY", value: "sk-v2-rotated-live" }] });
       const r2 = await sb.shell(
         `wget -qO- --header="Authorization: Bearer $API_KEY" https://api.e2e.test:${allowedPort}/v2`,
       );
@@ -220,16 +220,16 @@ describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS
       assert.equal(receivedAllowed.length, 2);
       assert.match(receivedAllowed[1], /Authorization: Bearer sk-v2-rotated-live/);
 
-      // 5. Live setSecretAllowedHosts narrows allowed hosts and immediately blocks api.e2e.test!
-      await sb.setSecretAllowedHosts("API_KEY", ["other.e2e.test"]);
+      // 5. Live modify({ secrets }) narrows allowed hosts and immediately blocks api.e2e.test!
+      await sb.modify({ secrets: [{ envVar: "API_KEY", allowedHosts: ["other.e2e.test"] }] });
       const rBlocked = await sb.shell(
         `wget -S -O - --header="Authorization: Bearer $API_KEY" https://api.e2e.test:${allowedPort}/v3 2>&1 || true`,
       );
       assert.match(rBlocked.stdout(), /403 Forbidden/);
       assert.equal(receivedAllowed.length, 2);
 
-      // 6. Live removeSecret stops substitution so placeholder passes through un-substituted.
-      await sb.removeSecret("API_KEY");
+      // 6. Live modify({ secretsRemove }) stops substitution so placeholder passes through un-substituted.
+      await sb.modify({ secretsRemove: ["API_KEY"] });
       const rRemoved = await sb.shell(
         `wget -qO- --header="Authorization: Bearer $API_KEY" https://api.e2e.test:${allowedPort}/v4`,
       );
@@ -245,7 +245,7 @@ describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS
     }
   });
 
-  it("drives msb.sandbox.rotateSecret / setSecretAllowedHosts / removeSecret over WebViewRuntimeHost JSON-RPC on a live VM", async () => {
+  it("drives msb.sandbox.modify({ secrets, secretsRemove }) over WebViewRuntimeHost JSON-RPC on a live VM", async () => {
     const cert = generateSelfSignedCert("rpc.e2e.test");
     const received = [];
     const server = tls.createServer({ key: cert.key, cert: cert.cert }, (sock) => {
@@ -355,10 +355,9 @@ describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS
       assert.equal(exec1.code, 0, decodeStdout(exec1));
       assert.match(received[0], /X-Tok: rpc-secret-v1/);
 
-      await rpc("msb.sandbox.rotateSecret", {
+      await rpc("msb.sandbox.modify", {
         sandboxId,
-        secretName: "RPC_TOKEN",
-        value: "rpc-secret-v2",
+        secrets: [{ envVar: "RPC_TOKEN", value: "rpc-secret-v2" }],
       });
       const exec2 = await rpc("msb.exec.run", {
         sandboxId,
@@ -368,10 +367,9 @@ describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS
       assert.equal(exec2.code, 0, decodeStdout(exec2));
       assert.match(received[1], /X-Tok: rpc-secret-v2/);
 
-      await rpc("msb.sandbox.setSecretAllowedHosts", {
+      await rpc("msb.sandbox.modify", {
         sandboxId,
-        secretName: "RPC_TOKEN",
-        hosts: ["other.e2e.test"],
+        secrets: [{ envVar: "RPC_TOKEN", allowedHosts: ["other.e2e.test"] }],
       });
       const exec3 = await rpc("msb.exec.run", {
         sandboxId,
@@ -381,7 +379,7 @@ describe("Live booted Alpine Linux VM E2E: TLS MITM, secret rotation, pinned DNS
       assert.match(decodeStdout(exec3), /403 Forbidden/);
       assert.equal(received.length, 2);
 
-      await rpc("msb.sandbox.removeSecret", { sandboxId, secretName: "RPC_TOKEN" });
+      await rpc("msb.sandbox.modify", { sandboxId, secretsRemove: ["RPC_TOKEN"] });
       const exec4 = await rpc("msb.exec.run", {
         sandboxId,
         cmd: "sh",

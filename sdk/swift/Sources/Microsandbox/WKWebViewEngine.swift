@@ -275,8 +275,11 @@ private actor WKBridgeState {
         activeSandboxIds.map { ($0.key, $0.value) }
     }
 
-    func recordSuspended(name: String, snapshotId: String) {
+    @discardableResult
+    func recordSuspended(name: String, snapshotId: String) -> String? {
+        let previous = suspendedSnapshots[name]
         suspendedSnapshots[name] = snapshotId
+        return previous
     }
 
     func failAll(error: any Error) {
@@ -510,13 +513,22 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         }
     }
 
-    /// Suspend all active sandboxes into ``snapshotStore`` (invoked automatically on iOS background/memory warning).
+    /// Capture snapshots and stop active sandboxes into ``snapshotStore`` (invoked automatically on iOS background/memory warning).
     public func suspendAllActiveSandboxes() async {
         let active = await state.trackedSandboxes()
         for entry in active {
-            let snapId = "autosuspend-\(entry.name)"
-            if (try? await sandboxSuspend(sandboxId: entry.id, snapshotId: snapId)) != nil {
-                await state.recordSuspended(name: entry.name, snapshotId: snapId)
+            let group = "autopark-\(entry.name)"
+            let uniqueName = "\(entry.name)-\(Int(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(8))"
+            if let meta = try? await sandboxSnapshot(
+                sandboxId: entry.id,
+                group: group,
+                options: SnapshotCaptureOptions(name: uniqueName)
+            ) {
+                let previousId = await state.recordSuspended(name: entry.name, snapshotId: meta.id)
+                if let previousId, previousId != meta.id {
+                    try? await removeSnapshot(name: previousId)
+                }
+                try? await sandboxStop(sandboxId: entry.id, timeoutMs: 2_000)
             }
         }
     }
@@ -571,10 +583,24 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
             let bgObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.didEnterBackgroundNotification,
                 object: nil,
-                queue: nil
+                queue: .main
             ) { [weak self] _ in
                 guard let self else { return }
-                Task { await self.suspendAllActiveSandboxes() }
+                Task { @MainActor in
+                    var taskId: UIBackgroundTaskIdentifier = .invalid
+                    let endTask: @MainActor () -> Void = {
+                        if taskId != .invalid {
+                            let id = taskId
+                            taskId = .invalid
+                            UIApplication.shared.endBackgroundTask(id)
+                        }
+                    }
+                    taskId = UIApplication.shared.beginBackgroundTask(withName: "microsandbox.autopark") {
+                        Task { @MainActor in endTask() }
+                    }
+                    await self.suspendAllActiveSandboxes()
+                    endTask()
+                }
             }
             let memObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.didReceiveMemoryWarningNotification,
@@ -1092,7 +1118,7 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         let replyObj = (try? JSONSerialization.jsonObject(with: replyData)) as? [String: Any]
         let paramsObj = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8))) as? [String: Any]
         switch method {
-        case "msb.sandbox.create", "msb.sandbox.start", "msb.sandbox.resume", "msb.sandbox.fork", "msb.snapshot.restore":
+        case "msb.sandbox.create", "msb.sandbox.start", "msb.sandbox.fork", "msb.snapshot.restore":
             let id = (replyObj?["sandboxId"] as? String)
                 ?? (replyObj?["name"] as? String)
                 ?? (paramsObj?["name"] as? String)
@@ -1118,7 +1144,7 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
             if let id, let name {
                 await state.trackSandbox(id: id, name: name)
             }
-        case "msb.sandbox.suspend", "msb.sandbox.stop", "msb.sandbox.destroy", "msb.sandbox.remove":
+        case "msb.sandbox.stop", "msb.sandbox.kill", "msb.sandbox.destroy", "msb.sandbox.remove":
             if let oldId = paramsObj?["sandboxId"] as? String {
                 await state.untrackSandbox(id: oldId)
             }
@@ -1154,6 +1180,7 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
                 "runtime(.vm) requires desktop NativeRuntimeEngine.local(); WKWebViewEngine runs .wasm"
             )
         }
+        try filesystemBridge.registerBindMounts(for: config.volumes)
         struct Params: Encodable {
             let config: SandboxConfig
             let useNativeNet: Bool
@@ -1161,30 +1188,6 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         let rec = try await callRPC(
             method: "msb.sandbox.create",
             params: Params(config: config, useNativeNet: configuration.useNativeNet),
-            as: SandboxCreatedRecord.self
-        )
-        await state.trackSandbox(id: rec.sandboxId, name: rec.name)
-        return rec
-    }
-
-    public func resumeSandbox(config: SandboxConfig, snapshotId: String) async throws -> SandboxCreatedRecord {
-        if config.runtime == .vm {
-            throw MicrosandboxError.unsupportedOperation(
-                "runtime(.vm) requires desktop NativeRuntimeEngine.local(); WKWebViewEngine runs .wasm"
-            )
-        }
-        struct Params: Encodable {
-            let config: SandboxConfig
-            let snapshotId: String
-            let useNativeNet: Bool
-        }
-        let rec = try await callRPC(
-            method: "msb.sandbox.resume",
-            params: Params(
-                config: config,
-                snapshotId: snapshotId,
-                useNativeNet: configuration.useNativeNet
-            ),
             as: SandboxCreatedRecord.self
         )
         await state.trackSandbox(id: rec.sandboxId, name: rec.name)
@@ -1340,18 +1343,18 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         return res
     }
 
-    public func sandboxSuspend(sandboxId: String, snapshotId: String?) async throws -> SuspendResult {
-        struct Params: Encodable {
-            let sandboxId: String
-            let snapshotId: String?
-        }
-        let res = try await callRPC(
-            method: "msb.sandbox.suspend",
-            params: Params(sandboxId: sandboxId, snapshotId: snapshotId),
-            as: SuspendResult.self
+    public func sandboxPause(sandboxId: String) async throws {
+        _ = try await callRPC(
+            method: "msb.sandbox.pause",
+            params: SandboxIdParams(sandboxId: sandboxId)
         )
-        await state.untrackSandbox(id: sandboxId)
-        return res
+    }
+
+    public func sandboxResume(sandboxId: String) async throws {
+        _ = try await callRPC(
+            method: "msb.sandbox.resume",
+            params: SandboxIdParams(sandboxId: sandboxId)
+        )
     }
 
     public func sandboxRestart(sandboxId: String) async throws -> SandboxCreatedRecord {
@@ -1374,6 +1377,14 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
             method: "msb.sandbox.stop",
             params: Params(sandboxId: sandboxId, timeoutMs: timeoutMs)
         )
+    }
+
+    public func sandboxKill(sandboxId: String) async throws {
+        _ = try await callRPC(
+            method: "msb.sandbox.kill",
+            params: SandboxIdParams(sandboxId: sandboxId)
+        )
+        await state.untrackSandbox(id: sandboxId)
     }
 
     public func sandboxDestroy(sandboxId: String) async throws {

@@ -48,7 +48,7 @@ Build allow/deny egress or ingress rules with `RuleBuilder` (`egress()`, `ingres
 |---|---|
 | `.enabled(bool)` | Enable or disable guest networking. |
 | `.policy(value)` | Attach a `NetworkPolicy`, `NetworkPolicyBuilder`, or `BuiltNetworkPolicy`. |
-| `.secretEnv(envVar, value, allowedHost)` | Inject a placeholder (`__MSB_SECRET_<ENV_VAR>__`) into `envVar` and substitute `value` only for `allowedHost`. |
+| `.secretEnv(envVar, value, allowedHost)` | Inject a placeholder (`$MSB_<ENV_VAR>`) into `envVar` and substitute `value` only for `allowedHost`. |
 | `.port(host, guest)` | Declare a TCP port publish mapping. |
 | `.strict(bool)` | Enable strict network policy enforcement. |
 | `.trustHostCAs(bool)` | Trust host CA certificates in the guest. |
@@ -67,15 +67,16 @@ final sb = await Sandbox.builder('restricted')
 
 ## Runtime secret management
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span>
 
 ```dart
-Future<void> rotateSecret(String secretName, String value)
-Future<void> removeSecret(String secretName)
-Future<void> setSecretAllowedHosts(String secretName, List<String> hosts)
+Future<SandboxModificationPlan> modify({
+  List<SecretModification>? secrets,
+  List<String>? secretsRemove,
+})
 ```
 
-Configure secrets with `.network((n) => n.secretEnv(...))` and update or revoke them on a running sandbox without restarting the guest. Requires an active browser Wisp relay; otherwise throws `MicrosandboxException` (`MicrosandboxErrorCode.unsupported`).
+Configure secrets with `.network((n) => n.secretEnv(...))` and rotate, re-scope, or revoke them on a running sandbox without restarting the guest. Requires an active browser Wisp relay; otherwise throws `MicrosandboxException` (`MicrosandboxErrorCode.unsupported`).
 
 ```dart
 final sb = await Sandbox.builder('api-agent')
@@ -83,10 +84,14 @@ final sb = await Sandbox.builder('api-agent')
     .network((n) => n.secretEnv('OPENAI_API_KEY', apiKey, 'api.openai.com'))
     .create();
 
-await sb.rotateSecret('OPENAI_API_KEY', nextApiKey);
-await sb.setSecretAllowedHosts('OPENAI_API_KEY', [
-  'api.openai.com',
-  'eu.api.openai.com',
-]);
-await sb.removeSecret('OPENAI_API_KEY');
+await sb.modify(
+  secrets: [
+    SecretModification(
+      envVar: 'OPENAI_API_KEY',
+      value: nextApiKey,
+      allowedHosts: ['api.openai.com', 'eu.api.openai.com'],
+    ),
+  ],
+  secretsRemove: ['GITHUB_TOKEN'],
+);
 ```

@@ -113,6 +113,27 @@ export interface NativeNetworkBootstrap {
   secretEnv?: Array<{ key: string; value: string }>;
 }
 
+/** Captured directory/file/symlink tree node for owned/tmpfs shares across snapshots & forks. */
+export type CapturedShareNode =
+  | { kind: "dir"; name: string; mode: number; children: CapturedShareNode[] }
+  | { kind: "file"; name: string; mode: number; data: Uint8Array }
+  | { kind: "symlink"; name: string; target: string };
+
+/** Captured mount 9P tag topology preserved across snapshots, forks, and suspend/resume. */
+export interface CapturedMountTopologyEntry {
+  readonly tag: string;
+  readonly guest: string;
+  readonly kind: string;
+  readonly source?: "volume" | "custom";
+  readonly singleFile?: string;
+  readonly readonly?: boolean;
+  readonly noexec?: boolean;
+  readonly nosuid?: boolean;
+  readonly nodev?: boolean;
+  readonly overrideUid?: number;
+  readonly overrideGid?: number;
+}
+
 /** Internal/advanced options bag used by `SandboxBuilder` and `Sandbox.resume`. */
 export interface SandboxOptions {
   name?: string;
@@ -171,6 +192,10 @@ export interface SandboxOptions {
   fetchImpl?: typeof fetch;
   createKernelImpl?: (opts: CreateKernelOptions & WorkerOption) => Promise<KernelHandle>;
   restore?: KernelSnapshot;
+  /** @internal Captured trees for `owned` / `tmpfs` mounts restored from a snapshot or fork. */
+  ownedShareSnapshots?: Record<string, CapturedShareNode[]>;
+  /** @internal Captured 9P volume mount tag topology restored from a snapshot or fork. */
+  mountTopology?: readonly CapturedMountTopologyEntry[];
 }
 
 /** Minimal `Vsock` surface required by the 9P2000.L server. */

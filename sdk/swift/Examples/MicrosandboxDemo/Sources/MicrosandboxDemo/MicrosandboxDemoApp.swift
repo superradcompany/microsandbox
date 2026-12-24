@@ -333,8 +333,8 @@ struct MicrosandboxDemoApp: App {
             let ping = try await sb.ping()
             let touch = try await sb.touch()
             try check(info.status == .running && metrics.memoryLimitBytes > 0 && ping.latencyMs >= 0 && touch.activitySeq >= 1, "info + metrics + ping + touch")
-            let mod = try await sb.setMemory(Size.mib(224))
-            try check(mod.memoryMib == 224, "live memory hotplug setMemory(224 MiB)")
+            let mod = try await sb.modify(ModifyOptions(memory: Size.mib(224)))
+            try check(mod.memoryMib == 224, "live memory hotplug modify(memory: 224 MiB)")
 
             // 10. Live snapshot + Snapshot.list/get/remove + RestoreBuilder overrides + fork
             try await fs.write("/tmp/wk-snap.txt", text: "BEFORE_SNAP")
@@ -347,9 +347,8 @@ struct MicrosandboxDemoApp: App {
             let stillAlive = try await sb.shell("echo ALIVE_AFTER_SNAP")
             try check(stillAlive.stdout().contains("ALIVE_AFTER_SNAP"), "parent still running after live snapshot")
 
-            let restored = try await Sandbox.restoreFrom(fetchedSnap)
+            let restored = try await Sandbox.restore(fetchedSnap)
                 .name("wk-restored")
-                .hostname("wk-restored-host")
                 .workdir("/tmp")
                 .env("RESTORED_FLAG", "yes")
                 .disableNetwork()
@@ -359,7 +358,7 @@ struct MicrosandboxDemoApp: App {
                 restoredCheck.stdout().contains("BEFORE_SNAP")
                     && restoredCheck.stdout().contains(":yes")
                     && restoredCheck.stdout().contains("/tmp"),
-                "Sandbox.restoreFrom(snap) with hostname/workdir/env/disableNetwork overrides"
+                "Sandbox.restore(snap) with workdir/env/disableNetwork overrides"
             )
             try await restored.destroy()
 
@@ -369,25 +368,17 @@ struct MicrosandboxDemoApp: App {
             try await Snapshot.remove(snap.name)
             try check(true, "Snapshot.remove()")
 
-            // 11. Suspend to native disk + Resume + verify RAM & scripts
+            // 11. Snapshot + stop + Sandbox.restore + verify RAM & scripts
             try await fs.write("/tmp/wk-susp.txt", text: "SURVIVED_DISK")
-            let susp = try await sb.suspend(snapshotId: "wk-full-snap")
-            try check(susp.snapshotId == "wk-full-snap" && susp.bytes > 1024, "suspend() -> \(susp.bytes / (1024 * 1024)) MB on disk")
+            let parked = try await sb.snapshot("wk-full-snap")
+            try check(parked.sizeBytes > 1024, "snapshot() -> \(parked.sizeBytes / (1024 * 1024)) MB on disk")
+            try await sb.stop()
 
-            sb = try await Sandbox.builder("wk-full")
-                .image("alpine")
-                .cpus(1)
-                .maxCpus(2)
-                .memory(Size.mib(192))
-                .maxMemory(Size.mib(256))
-                .script("hi", "#!/bin/sh\necho HI_FROM_SWIFT:$1\n")
-                .volume("/workspace") { $0.bind("workspace") }
-                .volume("/ro-host") { $0.bind("ro-host").readonly() }
-                .volume("/named") { $0.named("wk-vol") }
-                .volume("/owned") { $0.owned() }
-                .resume(snapshotId: "wk-full-snap")
-            try check(try await sb.fs().readToString("/tmp/wk-susp.txt") == "SURVIVED_DISK", "resume() preserved RAM state")
-            try check((try await sb.exec("hi", args: ["resumed"])).stdout().contains("HI_FROM_SWIFT:resumed"), "resume() preserved scripts")
+            sb = try await Sandbox.restore(parked.snapshot)
+                .name("wk-full-restored")
+                .restore()
+            try check(try await sb.fs().readToString("/tmp/wk-susp.txt") == "SURVIVED_DISK", "restore() preserved RAM state")
+            try check((try await sb.exec("hi", args: ["resumed"])).stdout().contains("HI_FROM_SWIFT:resumed"), "restore() preserved scripts")
 
             // 12. Stop -> Start -> Restart -> Destroy -> Remove + Restricted & NetworkPolicy sandboxes
             try await sb.stop()

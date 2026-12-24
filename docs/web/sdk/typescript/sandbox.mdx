@@ -17,7 +17,9 @@ Microsandbox.reset(): void
 Microsandbox.capabilities(): RuntimeCapabilities
 ```
 
-Configure app-wide defaults shared across `Sandbox`, `Volume`, and `Snapshot` (such as `snapshotStore`, `network`, `imageBaseUrl`, `imageCache`, `agentd`, `worker`, `memory64`, `fetchImpl`, `hostShareResolver`, and `onAssetProgress`). Any option set directly on a `SandboxBuilder` overrides the global default, while per-sandbox `.network(...)` calls layer on top of a global `network` callback.
+Configure app-wide defaults shared across `Sandbox`, `Volume`, and `Snapshot` (such as `snapshotStore`, `catalogStore`, `network`, `imageBaseUrl`, `imageCache`, `agentd`, `worker`, `memory64`, `fetchImpl`, `hostShareResolver`, and `onAssetProgress`). Any option set directly on a `SandboxBuilder` overrides the global default, while per-sandbox `.network(...)` calls layer on top of a global `network` callback.
+
+By default in browsers, `catalogStore` uses `CatalogStore.open()` (IndexedDB with in-memory fallback) to persist redacted sandbox, volume, and snapshot group metadata across reloads; pass `catalogStore: CatalogStore.memory()` to keep registries per-tab.
 
 <Accordion title="Example">
 
@@ -40,18 +42,19 @@ const sb = await Sandbox.builder("playground").image("alpine").create();
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
 
 ```typescript
-static builder(name?: string): SandboxBuilder
+static builder(name: string): SandboxBuilder
 ```
 
-Create a builder. The name also supplies the default hostname. Set the image and any [resource or download options](/web/configuration) before calling `create()`.
+Create a builder. `name` is required and also supplies the default hostname. Set the image and any [resource or download options](/web/configuration) before calling `create()`.
 
-#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">list()</span> / <span className="msb-hn">listWith()</span>
 
 ```typescript
 static list(): Promise<SandboxPage>
+static listWith(configure: (b: SandboxListBuilder) => SandboxListBuilder): Promise<SandboxPage>
 ```
 
-List sandboxes currently tracked in the active browser runtime.
+List sandboxes currently tracked in the active browser runtime (`{ sandboxes: Sandbox[], nextCursor?: string }`), optionally filtered by label or pagination options via `SandboxListBuilder`.
 
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">get()</span> / <span className="msb-hn">getRunning()</span>
 
@@ -60,7 +63,7 @@ static get(name: string): Promise<Sandbox>
 static getRunning(name: string): Promise<Sandbox>
 ```
 
-Look up a sandbox by name in the active browser session. `get()` throws `SandboxNotFoundError` if missing. `getRunning()` also throws `SandboxNotRunningError` when the sandbox exists in the registry but is stopped or suspended.
+Look up a sandbox by name in the active browser session. `get()` throws `SandboxNotFoundError` if missing. `getRunning()` resumes a paused sandbox or starts a stopped sandbox to return a running handle.
 
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">start()</span>
 
@@ -76,7 +79,7 @@ Start a stopped sandbox in the active session.
 static remove(name: string): Promise<void>
 ```
 
-Stop (if running) and remove a sandbox entry from the registry.
+Remove a stopped sandbox entry from the registry. Throws `SandboxStillRunningError` if the sandbox is still running or paused.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">status()</span> / <span className="msb-hn">config()</span>
 
@@ -86,7 +89,7 @@ status(): Promise<SandboxStatus>
 config(): Promise<SandboxConfig>
 ```
 
-Inspect live metadata (`id`, `name`, `status`, `runtime`, `inWorker`, `cpus`, `memoryMib`, `hostname`, `labels`, `createdAt`), current lifecycle status (`"running" | "stopped" | "suspended"`), and effective configuration.
+Inspect lifecycle metadata (`id`, `name`, `status`, `lastFailureMessage`, `createdAt`, `updatedAt`), current lifecycle status (`"created" | "starting" | "running" | "draining" | "paused" | "stopped" | "crashed"`), and effective `SandboxConfig`.
 
 #### <span className="msb-recv">sb.</span><span className="msb-hn">ping()</span> / <span className="msb-hn">touch()</span>
 
@@ -119,33 +122,43 @@ logStream(opts?: LogStreamOptions): Promise<LogStream>
 
 Read buffered sandbox logs or follow live log entries.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">setCpus()</span> / <span className="msb-hn">setMemory()</span> / <span className="msb-hn">modify()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span>
 
 ```typescript
-setCpus(target: number, opts?: { timeout?: number }): Promise<number>
-setMemory(targetMiB: number, opts?: { timeout?: number }): Promise<number>
 modify(opts?: ModifyOptions): Promise<SandboxModificationPlan>
 ```
 
-Resize virtual CPUs or guest memory dynamically within the configured `.maxCpus(...)` and `.maxMemory(...)` headroom. `modify({ cpus?, memory? })` applies both changes in one call and returns `{ cpus?, memoryMib? }`. Throws `UnsupportedError` when the active runtime instance does not support live CPU hotplug or memory resize.
+Update a running sandbox live without restarting the guest: resize `cpus` and `memory` (within `.maxCpus(...)` / `.maxMemory(...)` headroom), update `workdir`, `env` / `envRemove`, `labels` / `labelsRemove`, or rotate/revoke `secrets` / `secretsRemove`. Pass `dryRun: true` to preview the `SandboxModificationPlan` without applying changes. Throws `UnsupportedError` when the active runtime instance does not support a requested live modification.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-hn">resume()</span>
+
+```typescript
+pause(): Promise<void>
+resume(): Promise<void>
+```
+
+Pause guest execution in memory without destroying the VM, and resume it in place.
+
+#### <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span> / <span className="msb-hn">forkMany()</span>
 
 ```typescript
 fork(newName: string): Promise<Sandbox>
+forkMany(newNames: readonly string[]): Promise<ForkManyOutcome[]>
 ```
 
-Capture a live checkpoint of the running sandbox and restore an independent running copy named `newName`. See [Snapshots](/web/sdk/typescript/snapshots) for `snapshot()`, `snapshotWith()`, `suspend()`, and `Sandbox.restoreFrom()`.
+Capture a live checkpoint of the running sandbox and restore one or more independent running copies without registering checkpoints in `Snapshot.list()`. See [Snapshots](/web/sdk/typescript/snapshots) for `snapshot()`, `snapshotWith()`, `checkpoint()`, and `Sandbox.restore()`.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / restart() / destroy()
+#### <span className="msb-recv">sb.</span><span className="msb-hn">stop()</span> / <span className="msb-hn">stopWithTimeout()</span> / <span className="msb-hn">kill()</span> / <span className="msb-hn">restart()</span> / <span className="msb-hn">destroy()</span>
 
 ```typescript
-stop(timeoutMs?: number): Promise<void>
-restart(): Promise<Sandbox>
-destroy(): Promise<void>
+stop(): Promise<void>
+stopWithTimeout(timeoutMs: number): Promise<void>
+kill(): Promise<void>
+restart(options?: RestartOptions): Promise<Sandbox>
+destroy(options?: DestroyOptions): Promise<void>
 ```
 
-Use `stop()` to shut down the guest. `restart()` returns the restarted sandbox. `destroy()` also removes its registry entry. The default timeout is 5,000 ms. Call this in a `finally` block. To keep a running session, [save a snapshot](/web/snapshots) before stopping.
+Use `stop()` to shut down the guest gracefully (5,000 ms default), `stopWithTimeout(ms)` to throw `StopTimeoutError` if shutdown does not finish in time, or `kill()` for immediate termination. `restart()` stops and boots a fresh sandbox from the saved config. `destroy()` stops and removes the registry entry. Call `stop()` or `destroy()` in a `finally` block. To keep a running session across reloads, [save a snapshot](/web/snapshots) before stopping.
 
 <Accordion title="Example">
 
@@ -227,15 +240,7 @@ create(): Promise<Sandbox>
 connectOrCreate(): Promise<Sandbox>
 ```
 
-`create()` loads guest assets, boots Linux, and waits for `agentd` to connect. `connectOrCreate()` returns the existing running sandbox with the same name in the active session if one is already running, or calls `create()` otherwise. The returned sandbox can [run a command](/web/sdk/typescript/execution) or [open the filesystem](/web/sdk/typescript/filesystem).
-
-#### <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
-
-```typescript
-resume(storeOrId?: SnapshotStore | string, id?: string): Promise<Sandbox>
-```
-
-Restore a session with the builder settings and image used to save it. The snapshot ID identifies the session in your store.
+`create()` loads guest assets, boots Linux, and waits for `agentd` to connect. `connectOrCreate()` returns the existing running sandbox with the same name (resuming it if paused, or starting it if stopped), or calls `create()` if absent. The returned sandbox can [run a command](/web/sdk/typescript/execution) or [open the filesystem](/web/sdk/typescript/filesystem). To restore a persisted snapshot, use [`Sandbox.restore()`](/web/sdk/typescript/snapshots).
 
 #### <span className="msb-recv">builder.</span><span className="msb-hn">display()</span>
 
@@ -339,7 +344,9 @@ All typed SDK errors extend `MicrosandboxError` (with `readonly code: Microsandb
 | `PatchFailedError` | `"patchFailed"` | A boot-time `.patch(...)` operation failed. |
 | `SandboxAlreadyExistsError` | `"sandboxAlreadyExists"` | Creating a sandbox whose name is already running without `.replace()`. |
 | `SandboxNotFoundError` | `"sandboxNotFound"` | Lookup, start, or removal of an unknown sandbox name. |
-| `SandboxNotRunningError` | `"sandboxNotRunning"` | `Sandbox.getRunning()` called on a stopped or suspended sandbox. |
+| `SandboxNotRunningError` | `"sandboxNotRunning"` | An operation requiring a running sandbox was called on a stopped or paused sandbox. |
+| `SandboxStillRunningError` | `"sandboxStillRunning"` | `Sandbox.remove()` called on a running or paused sandbox. |
+| `StopTimeoutError` | `"stopTimeout"` | `stopWithTimeout()` expired before the sandbox exited. |
 | `SnapshotAlreadyExistsError` | `"snapshotAlreadyExists"` | Registering a snapshot whose `group/name` already exists. |
 | `SnapshotNotFoundError` | `"snapshotNotFound"` | Lookup or removal of an unknown snapshot. |
 | `VolumeAlreadyExistsError` | `"volumeAlreadyExists"` | Creating a volume whose name already exists. |

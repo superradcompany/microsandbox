@@ -126,42 +126,40 @@ try {
 ```
 </CodeGroup>
 
-## Mount storage and suspend
+## Mount storage and snapshot
 
-Mobile operating systems reclaim backgrounded WebViews under memory pressure. Keep user files in a mounted share and checkpoint guest memory with `suspend()` before entering the background, then restore with `resume()`.
+Mobile operating systems reclaim backgrounded WebViews under memory pressure. Keep user files in a mounted share, capture guest state with `snapshot()` and `stop()` before entering the background, and restore later with `Sandbox.restore()`.
 
 <CodeGroup>
 ```typescript TypeScript
-import { MiB, Sandbox, SnapshotStore, attachPageLifecycle } from "@microsandbox/wasm";
+import { MiB, Microsandbox, Sandbox, SnapshotStore, attachPageLifecycle } from "@microsandbox/wasm";
 
 const store = await SnapshotStore.open("msb-mobile");
+Microsandbox.configure({ snapshotStore: store });
 
 const sb = await Sandbox.builder("session")
   .image("alpine")
   .memory(MiB(128))
   .worker(false)
   .volume("/workspace", (v) => v.memory({ "README.txt": "hello\n" }))
-  .snapshotStore(store)
   .create();
 
-// Suspend explicitly or wire background lifecycle events
+// Snapshot explicitly or wire background lifecycle events
 const detach = attachPageLifecycle({
   onBackground: async () => {
-    await sb.suspend("primary");
+    await sb.snapshot("primary");
+    await sb.stop();
   },
 });
 
-const saved = await sb.suspend("primary");
-console.log(`Saved ${saved.bytes} bytes`);
+const saved = await sb.snapshot("primary");
+await sb.stop();
+console.log(`Saved ${saved.checkpoint.metadata.sizeBytes} bytes`);
 detach();
 
-const resumed = await Sandbox.builder("session")
-  .image("alpine")
-  .memory(MiB(128))
-  .worker(false)
-  .volume("/workspace", (v) => v.memory({ "README.txt": "hello\n" }))
-  .snapshotStore(store)
-  .resume("primary");
+const resumed = await Sandbox.restore(saved.snapshot)
+  .name("session")
+  .restore();
 ```
 
 ```swift Swift
@@ -173,13 +171,12 @@ let sb = try await Sandbox.builder("session")
     .volume("/workspace") { $0.bind("workspace") }
     .create()
 
-let saved = try await sb.suspend(snapshotId: "primary")
+let saved = try await sb.snapshot("primary")
+try await sb.stop()
 
-let resumed = try await Sandbox.builder("session")
-    .image("alpine")
-    .memory(256.mib)
-    .volume("/workspace") { $0.bind("workspace") }
-    .resume(snapshotId: saved.snapshotId)
+let resumed = try await Sandbox.restore(saved.group)
+    .name("session")
+    .restore()
 ```
 
 ```kotlin Kotlin
@@ -192,13 +189,12 @@ val sb = Sandbox.builder("session")
     .volume("/workspace") { bind("workspace") }
     .create()
 
-val saved = sb.suspend("primary")
+val saved = sb.snapshot("primary")
+sb.stop()
 
-val resumed = Sandbox.builder("session")
-    .image("alpine")
-    .memory(256.MiB)
-    .volume("/workspace") { bind("workspace") }
-    .resume(saved.snapshotId)
+val resumed = Sandbox.restore(saved.group)
+    .name("session")
+    .restore()
 ```
 
 ```dart Dart
@@ -210,13 +206,10 @@ final sb = await Sandbox.builder('session')
     .volume('/workspace', (v) => v.bind('workspace'))
     .create();
 
-final saved = await sb.suspend(snapshotId: 'primary');
+final saved = await sb.snapshot('primary');
+await sb.stop();
 
-final resumed = await Sandbox.builder('session')
-    .image('alpine')
-    .memory(256.mib)
-    .volume('/workspace', (v) => v.bind('workspace'))
-    .resume(snapshotId: saved.snapshotId);
+final resumed = await Sandbox.restore(saved.group, name: 'session');
 ```
 </CodeGroup>
 

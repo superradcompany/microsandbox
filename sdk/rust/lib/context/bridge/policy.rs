@@ -40,7 +40,7 @@ enum Destination {
 enum Group {
     Private,
     Loopback,
-    #[serde(alias = "link_local")]
+    #[serde(alias = "link-local", alias = "link_local")]
     LinkLocal,
     #[serde(alias = "meta")]
     Metadata,

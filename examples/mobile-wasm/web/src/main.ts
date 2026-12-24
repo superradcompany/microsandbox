@@ -1,14 +1,16 @@
 // Shared browser / iOS WKWebView / Android WebView entrypoint for running
 // Microsandbox (`agentd` + `unkernel`) on mobile with native host bridging and
-// OPFS suspend/resume lifecycle persistence.
+// OPFS snapshot/restore lifecycle persistence.
 
 import {
   MemoryShare,
   MemorySnapshotStore,
   MiB,
+  Microsandbox,
   NativeBridgeClient,
   OpfsSnapshotStore,
   Sandbox,
+  Snapshot,
   attachPageLifecycle,
   createNativeBridgeNet,
   createNativeBridgeShare,
@@ -102,9 +104,10 @@ async function buildSandbox(): Promise<SandboxBuilder> {
     `Isolation: crossOriginIsolated=${caps.crossOriginIsolated}, cpus=${caps.recommendedCpus}, opfs=${caps.opfs}`,
   );
 
+  const assets = cachedAssets;
   const builder = Sandbox.builder("msb-mobile")
-    .agentd(cachedAssets.agentdBytes)
-    .imageWith((img) => img.blockDevice(memoryRoDisk(cachedAssets.rootfsBytes)))
+    .agentd(assets.agentdBytes)
+    .imageWith((img) => img.blockDevice(memoryRoDisk(assets.rootfsBytes)))
     .kernel("./unkernel.wasm")
     .memory(MiB(128))
     .cpus(caps.recommendedCpus)
@@ -118,14 +121,22 @@ async function buildSandbox(): Promise<SandboxBuilder> {
 }
 
 async function bootOrResume(): Promise<void> {
-  snapshotStore ??= await createSnapshotStore();
+  if (!snapshotStore) {
+    snapshotStore = await createSnapshotStore();
+    Microsandbox.configure({ snapshotStore });
+  }
   const builder = await buildSandbox();
-  const existing = await Sandbox.loadSnapshot(snapshotStore, SNAPSHOT_ID);
+  const existingGroup = await Snapshot.get(SNAPSHOT_ID).catch(() => null);
+  const existingHead = existingGroup ? await existingGroup.head() : null;
 
-  if (existing) {
-    log("Resuming suspended sandbox from OPFS snapshot...");
-    activeSandbox = await builder.resume(snapshotStore, SNAPSHOT_ID);
-    log("Resumed! All guest RAM and 9P mounts are live.");
+  if (existingHead) {
+    log("Restoring sandbox from OPFS snapshot...");
+    activeSandbox = await Sandbox.restore(SNAPSHOT_ID)
+      .name("msb-mobile")
+      .snapshotStore(snapshotStore)
+      .rootDisk(memoryRoDisk(cachedAssets!.rootfsBytes))
+      .restore();
+    log("Restored! All guest RAM and 9P mounts are live.");
   } else {
     log("Cold-booting agentd inside Wasm runtime...");
     activeSandbox = await builder.create();
@@ -141,10 +152,11 @@ async function bootOrResume(): Promise<void> {
       activeSandbox = null;
       window.msbSandbox = null;
       try {
-        const { bytes } = await sb.suspend(snapshotStore, SNAPSHOT_ID);
-        log(`Auto-suspended on background (${bytes} bytes saved).`);
+        const created = await sb.snapshot(SNAPSHOT_ID);
+        await sb.stop();
+        log(`Auto-parked on background (${created.checkpoint.metadata.sizeBytes} bytes saved).`);
       } catch (err) {
-        log(`Suspend error: ${String(err)}`);
+        log(`Snapshot error: ${String(err)}`);
       }
     },
     onForeground: async () => {
@@ -176,7 +188,10 @@ document.getElementById("suspend")?.addEventListener("click", () => {
   activeSandbox = null;
   window.msbSandbox = null;
   void sb
-    .suspend(snapshotStore, SNAPSHOT_ID)
-    .then(({ bytes }) => log(`Suspended to store (${bytes} bytes).`))
-    .catch((err) => log(`Suspend error: ${String(err)}`));
+    .snapshot(SNAPSHOT_ID)
+    .then(async (created) => {
+      await sb.stop();
+      log(`Saved snapshot to store (${created.checkpoint.metadata.sizeBytes} bytes).`);
+    })
+    .catch((err) => log(`Snapshot error: ${String(err)}`));
 });

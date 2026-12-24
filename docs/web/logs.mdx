@@ -19,19 +19,19 @@ import { Sandbox } from "@microsandbox/wasm";
 
 const sb = await Sandbox.builder("debug").image("alpine").create();
 
-// Read the last 50 console lines
+// Read the last 50 output lines
 const recent = await sb.logs({
   tail: 50,
-  sources: ["console"],
+  sources: ["output"],
 });
 
 for (const entry of recent) {
-  console.log(new Date(entry.timestamp).toISOString(), entry.line);
+  console.log(entry.timestamp.toISOString(), entry.text());
 }
 
-// Read entries recorded since a Unix epoch timestamp in milliseconds
-const sinceMs = Date.now() - 60_000;
-const lastMinute = await sb.logs({ since: sinceMs });
+// Read entries recorded since a Date
+const since = new Date(Date.now() - 60_000);
+const lastMinute = await sb.logs({ since });
 ```
 
 To observe raw kernel and guest console bytes while the VM is still booting, attach an `.onConsole()` callback on the builder:
@@ -49,14 +49,15 @@ const booting = await Sandbox.builder("boot-debug")
 
 ## Stream logs
 
-Call `logStream()` to replay matching buffered lines and continue receiving new lines as they arrive. Follow mode is enabled by default; set `follow: false` to read buffered entries through the stream interface and close immediately.
+Call `logStream()` to replay matching buffered lines and optionally follow new lines as they arrive. Follow mode defaults to `false`; set `follow: true` to stay subscribed for live entries.
 
 ```typescript
 const stream = await sb.logStream({ tail: 10, follow: true });
 
 for await (const entry of stream) {
-  console.log(`[${entry.source}] ${entry.line}`);
-  if (entry.line.includes("ready")) {
+  const line = entry.text();
+  console.log(`[${entry.source}] ${line}`);
+  if (line.includes("ready")) {
     break; // Exiting the loop or calling stream.close() unsubscribes
   }
 }
@@ -68,9 +69,9 @@ Stopping the sandbox automatically closes all active log streams. `LogStream` al
 
 | Source | Meaning |
 | --- | --- |
-| Console | Kernel and guest console output recorded under `"console"` |
+| `"stdout"` / `"stderr"` / `"output"` / `"system"` | Structured log sources (use `"all"` in `sources` to match all sources) |
 
-Each log entry includes a millisecond `timestamp`, a `source` label, and the decoded `line` text.
+Each `LogEntry` exposes a `Date` `timestamp`, `source`, `sessionId`, raw `data: Uint8Array`, monotonic `cursor`, and `entry.text()` to decode the UTF-8 line.
 
 ## Retention limits
 

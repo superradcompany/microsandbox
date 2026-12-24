@@ -53,7 +53,6 @@ public struct ExecStreamSession: Sendable {
 public protocol SandboxEngine: Sendable {
     // MARK: Sandbox Lifecycle
     func createSandbox(config: SandboxConfig) async throws -> SandboxCreatedRecord
-    func resumeSandbox(config: SandboxConfig, snapshotId: String) async throws -> SandboxCreatedRecord
     func findSandbox(name: String) async throws -> SandboxCreatedRecord?
     func findRunningSandbox(name: String) async throws -> SandboxCreatedRecord?
     func listSandboxes() async throws -> SandboxPage
@@ -74,9 +73,11 @@ public protocol SandboxEngine: Sendable {
         options: SnapshotCaptureOptions
     ) async throws -> SnapshotMetadata
     func sandboxFork(sandboxId: String, newName: String) async throws -> SandboxForkResult
-    func sandboxSuspend(sandboxId: String, snapshotId: String?) async throws -> SuspendResult
+    func sandboxPause(sandboxId: String) async throws
+    func sandboxResume(sandboxId: String) async throws
     func sandboxRestart(sandboxId: String) async throws -> SandboxCreatedRecord
     func sandboxStop(sandboxId: String, timeoutMs: Int?) async throws
+    func sandboxKill(sandboxId: String) async throws
     func sandboxDestroy(sandboxId: String) async throws
 
     // MARK: Command Execution & Streaming PTY

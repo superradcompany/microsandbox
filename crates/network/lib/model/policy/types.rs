@@ -279,11 +279,11 @@ pub enum EgressEvaluation {
 /// Egress action and the basis of an allow, determined by the same rule walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(feature = "core")]
-pub(crate) struct EgressDecision {
+pub struct EgressDecision {
     /// The first matching rule's action, or the egress default.
-    pub(crate) action: Action,
+    pub action: Action,
     /// Whether a matching hostname rule granted the allow.
-    pub(crate) allowed_by_hostname: bool,
+    pub allowed_by_hostname: bool,
 }
 
 /// Raw result of the egress rule walk, before the default is applied.
@@ -383,7 +383,7 @@ impl NetworkPolicy {
     /// Evaluate an outbound packet using cached DNS and record whether the
     /// winning rule allowed it by hostname.
     #[cfg(feature = "core")]
-    pub(crate) fn evaluate_cached_egress(
+    pub fn evaluate_cached_egress(
         &self,
         dst: SocketAddr,
         protocol: Protocol,

@@ -38,7 +38,7 @@ To run on a physical iPhone or iPad:
 iOS aggressively terminates backgrounded apps that hold large memory allocations.
 
 - Keep sandbox memory sized to your workload (for example, `256.mib` for lightweight shells or `512.mib`–`768.mib` for heavier package installs).
-- Suspend active sandboxes with `try await sb.suspend(snapshotId: "primary")` when the app moves to the background, and resume when returning to the foreground.
+- Snapshot active sandboxes with `try await sb.snapshot("primary")` and `try await sb.stop()` when the app moves to the background, then restore with `Sandbox.restore("primary")` when returning to the foreground.
 
 ### Single-vCPU behavior on iOS
 
@@ -74,8 +74,8 @@ Ensure your APK/AAB packages the native libraries for the target ABI (`arm64-v8a
 
 Android can terminate background app processes to reclaim memory.
 
-- Call `sb.suspend("primary")` in your Activity or Lifecycle observer (`onStop`) to checkpoint active sandboxes into app-private storage.
-- Restore with `Sandbox.builder("...").resume("primary")` when the user returns.
+- Call `sb.snapshot("primary")` and `sb.stop()` in your Activity or Lifecycle observer (`onStop`) to checkpoint active sandboxes into app-private storage.
+- Restore with `Sandbox.restore("primary").name("...").restore()` when the user returns.
 
 ### Outbound network requests fail
 

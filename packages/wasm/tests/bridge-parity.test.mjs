@@ -15,7 +15,7 @@ import "../dist/node.js";
 describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () => {
   it("SandboxBuilder serializes every Wasm/mobile builder and field via .build()", async () => {
     const cfg = await Sandbox.builder("full-spec")
-      .imageWith((i) => i.oci("alpine").rootDisk((d) => d.tmpfs().size(128)))
+      .imageWith((i) => i.oci("alpine").rootDisk((d) => d.flat().size(128)))
       .cpus(2)
       .maxCpus(4)
       .memory(MiB(256))
@@ -79,7 +79,7 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
     assert.equal(cfg.workdir, "/app");
     assert.equal(cfg.env.A, "1");
     assert.equal(cfg.env.B, "2");
-    assert.equal(cfg.env.API_KEY, "__MSB_SECRET_API_KEY__");
+    assert.equal(cfg.env.API_KEY, "$MSB_API_KEY");
     assert.equal(cfg.labels.tier, "mobile");
     assert.equal(cfg.labels.team, "core");
     assert.equal(cfg.rlimits.length, 2);
@@ -98,7 +98,7 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
     // Must round-trip cleanly as plain JSON for Swift / Kotlin bridge transport.
     const roundTripped = JSON.parse(JSON.stringify(cfg));
     assert.equal(roundTripped.name, "full-spec");
-    assert.equal(roundTripped.network.secrets[0].placeholder, "__MSB_SECRET_API_KEY__");
+    assert.equal(roundTripped.network.secrets[0].placeholder, "$MSB_API_KEY");
   });
 
   it("live E2E over WebViewRuntimeHost JSON-RPC bridge: create with scripts+patches+volumes, execDefault, stream, jobs, fs, metrics, snapshot, suspend+resume", async () => {
@@ -238,16 +238,20 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
       );
       assert.ok(streamEvents.some((e) => e.params.kind === "exited" && e.params.code === 0));
 
-      // Suspend to native disk snapshot store & resume cleanly!
-      const susp = await callRpc("msb.sandbox.suspend", { sandboxId, snapshotId: "native-snap-1" });
-      assert.equal(susp.snapshotId, "native-snap-1");
-      assert.ok(susp.bytes > 1024);
-      assert.ok(nativeSnapshotDisk.has("native-snap-1"));
+      // Live snapshot + stop + Sandbox.restore via WebView RPC!
+      const snap = await callRpc("msb.sandbox.snapshot", {
+        sandboxId,
+        group: "native-snap-1",
+        options: { name: "v1" },
+      });
+      assert.equal(snap.group, "native-snap-1");
+      assert.ok(snap.sizeBytes > 1024);
+      assert.ok(nativeSnapshotDisk.size > 0);
+      await callRpc("msb.sandbox.stop", { sandboxId });
 
-      const resumed = await callRpc("msb.sandbox.resume", {
-        config: cfg,
-        snapshotId: "native-snap-1",
-        useNativeNet: false,
+      const resumed = await callRpc("msb.snapshot.restore", {
+        snapshot: snap.metadata.id,
+        name: "bridge-sbx-restored",
       });
       const after = await callRpc("msb.fs.read", {
         sandboxId: resumed.sandboxId,
@@ -255,7 +259,7 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
       });
       assert.equal(Buffer.from(after.dataBase64, "base64").toString("utf8"), "from-bridge");
 
-      // Scripts seeded on the runtime share must still work after resume.
+      // Scripts seeded on the runtime share must still work after restore.
       try {
         const resumedScript = await callRpc("msb.exec.run", {
           sandboxId: resumed.sandboxId,
@@ -265,6 +269,8 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
         assert.match(Buffer.from(resumedScript.stdoutBase64, "base64").toString("utf8"), /HELLO_FROM_SCRIPT/);
       } finally {
         await callRpc("msb.sandbox.destroy", { sandboxId: resumed.sandboxId }).catch(() => {});
+        await callRpc("msb.sandbox.remove", { name: "bridge-sbx" }).catch(() => {});
+        await callRpc("msb.snapshot.remove", { name: snap.metadata.id }).catch(() => {});
       }
       await callRpc("msb.volume.remove", { name: "bridge-vol" });
       assert.equal((await Volume.list()).length, 0);
@@ -334,29 +340,32 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
         .join("");
       assert.match(stdoutChunks, /FLUTTER_WEB_BRIDGE_LIVE_OK/);
 
-      // Live suspend + resume using default SnapshotStore (must not hang!).
+      // Live snapshot + stop + restore using default SnapshotStore (must not hang!).
       await call("msb.fs.write", {
         sandboxId: created.sandboxId,
         path: "/tmp/fweb.txt",
         dataBase64: Buffer.from("flutter-web-state").toString("base64"),
       });
-      const susp = await call("msb.sandbox.suspend", {
+      const snap = await call("msb.sandbox.snapshot", {
         sandboxId: created.sandboxId,
-        snapshotId: "fweb-snap",
+        group: "fweb-snap",
       });
-      assert.ok(susp.bytes > 1024);
+      assert.ok(snap.sizeBytes > 1024);
+      await call("msb.sandbox.stop", { sandboxId: created.sandboxId });
 
-      const resumed = await call("msb.sandbox.resume", {
-        config: cfg,
-        snapshotId: "fweb-snap",
+      const restored = await call("msb.snapshot.restore", {
+        snapshot: snap.metadata.id,
+        name: "flutter-web-e2e-restored",
       });
       const readBack = await call("msb.fs.read", {
-        sandboxId: resumed.sandboxId,
+        sandboxId: restored.sandboxId,
         path: "/tmp/fweb.txt",
       });
       assert.equal(Buffer.from(readBack.dataBase64, "base64").toString("utf8"), "flutter-web-state");
 
-      await call("msb.sandbox.destroy", { sandboxId: resumed.sandboxId });
+      await call("msb.sandbox.destroy", { sandboxId: restored.sandboxId });
+      await call("msb.sandbox.remove", { name: "flutter-web-e2e" });
+      await call("msb.snapshot.remove", { name: snap.metadata.id });
     } finally {
       host.close();
       if (prevWindow === undefined) {

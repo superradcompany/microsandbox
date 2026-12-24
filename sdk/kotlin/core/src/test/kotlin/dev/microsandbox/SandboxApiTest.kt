@@ -140,10 +140,11 @@ class SandboxApiTest {
             val plan = sbx.modify(ModifyOptions(cpus = 4, memory = 512.MiB))
             assertEquals(4, plan.cpus)
             assertEquals(512, plan.memoryMib)
-            assertEquals(2, sbx.setCpus(2))
-            assertEquals(384, sbx.setMemory(384.MiB))
+            val plan2 = sbx.modify(ModifyOptions(cpus = 2, memory = 384.MiB))
+            assertEquals(2, plan2.cpus)
+            assertEquals(384, plan2.memoryMib)
 
-            // Snapshots, RestoreBuilder, Fork, Suspend & Resume
+            // Snapshots, RestoreBuilder, Fork, Pause & Resume
             val snapResult = sbx.snapshotWith("release") {
                 name("v1")
                 label("stage", "qa")
@@ -153,7 +154,7 @@ class SandboxApiTest {
             assertEquals(1, Snapshot.list().size)
             assertEquals("release/v1", Snapshot.get("release/v1").id)
 
-            val restored = Sandbox.restoreFrom(snapResult.snapshot)
+            val restored = Sandbox.restore(snapResult.snapshot)
                 .name("demo-restored")
                 .cpus(2)
                 .memory(512.MiB)
@@ -165,12 +166,12 @@ class SandboxApiTest {
             val forked = sbx.fork("demo-fork")
             assertEquals("demo-fork", forked.name)
 
-            val suspended = sbx.suspend("snap-bg-1")
-            assertTrue(suspended.bytes > 0L)
-            val resumed = Sandbox.builder("demo").image("alpine").resume("snap-bg-1")
-            assertEquals("demo", resumed.name)
+            sbx.pause()
+            assertEquals(SandboxStatus.PAUSED, sbx.status())
+            sbx.resume()
+            assertEquals(SandboxStatus.RUNNING, sbx.status())
 
-            val restarted = resumed.restart()
+            val restarted = sbx.restart()
             assertEquals("demo", restarted.name)
             restarted.destroy()
             forked.destroy()
@@ -280,6 +281,80 @@ class SandboxApiTest {
                 )
             }
             assertEquals(HostFsErrnoException.EROFS, roErr.errno)
+
+            // Unregistered non-empty shareId is rejected even on a fresh bridge with no shares yet.
+            val bindRoot = File(baseDir, "bind-root").apply { mkdirs() }
+            val bindBridge = HostFsBridge(defaultRootDir = bindRoot)
+            try {
+                val unregErr = assertFailsWith<HostFsErrnoException> {
+                    bindBridge.handleBridgeCall(
+                        "fs.readdir",
+                        jsonObject {
+                            put("shareId", "workspace")
+                            putStringList("parts", emptyList())
+                        },
+                    )
+                }
+                assertEquals(HostFsErrnoException.EACCES, unregErr.errno)
+
+                val cfg = Sandbox.builder("bind-test")
+                    .image("alpine")
+                    .volume("/workspace") { bind("workspace") }
+                    .volume("/assets") { bind("assets").readonly() }
+                    .build()
+                bindBridge.registerBindMounts(cfg.volumes)
+
+                bindBridge.handleBridgeCall(
+                    "fs.mkdir",
+                    jsonObject {
+                        put("shareId", "workspace")
+                        putStringList("parts", listOf("only-in-workspace"))
+                    },
+                )
+                val wsEntries = bindBridge.handleBridgeCall(
+                    "fs.readdir",
+                    jsonObject {
+                        put("shareId", "workspace")
+                        putStringList("parts", emptyList())
+                    },
+                ) as JsonArray
+                val assetsEntries = bindBridge.handleBridgeCall(
+                    "fs.readdir",
+                    jsonObject {
+                        put("shareId", "assets")
+                        putStringList("parts", emptyList())
+                    },
+                ) as JsonArray
+                assertEquals(1, wsEntries.size)
+                assertEquals(0, assetsEntries.size)
+
+                val assetsWriteErr = assertFailsWith<HostFsErrnoException> {
+                    bindBridge.handleBridgeCall(
+                        "fs.mkdir",
+                        jsonObject {
+                            put("shareId", "assets")
+                            putStringList("parts", listOf("blocked"))
+                        },
+                    )
+                }
+                assertEquals(HostFsErrnoException.EROFS, assetsWriteErr.errno)
+
+                assertFailsWith<InvalidConfigException> {
+                    bindBridge.registerBindMount("../outside", readonly = false)
+                }
+                assertFailsWith<InvalidConfigException> {
+                    bindBridge.registerBindMount("/etc", readonly = true)
+                }
+                // Conflicting reuse of an existing share in EITHER direction (rw -> ro or ro -> rw) must fail.
+                assertFailsWith<InvalidConfigException> {
+                    bindBridge.registerBindMount("workspace", readonly = true)
+                }
+                assertFailsWith<InvalidConfigException> {
+                    bindBridge.registerBindMount("assets", readonly = false)
+                }
+            } finally {
+                bindBridge.close()
+            }
         } finally {
             bridge.close()
             baseDir.deleteRecursively()
@@ -373,9 +448,6 @@ private class MockSandboxEngine : SandboxEngine {
         return SandboxCreateResult(sandboxId = id, name = config.name, agentVersion = "1.0.0", inWorker = false)
     }
 
-    override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult =
-        createSandbox(config)
-
     override suspend fun sandboxInfo(sandboxId: String): SandboxInfo {
         val s = requireSbx(sandboxId)
         return SandboxInfo(
@@ -441,9 +513,12 @@ private class MockSandboxEngine : SandboxEngine {
         return createSandbox(src.config.copy(name = newName, hostname = newName))
     }
 
-    override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult {
-        requireSbx(sandboxId).status = SandboxStatus.SUSPENDED
-        return SuspendResult(bytes = 8192L)
+    override suspend fun sandboxPause(sandboxId: String) {
+        requireSbx(sandboxId).status = SandboxStatus.PAUSED
+    }
+
+    override suspend fun sandboxResume(sandboxId: String) {
+        requireSbx(sandboxId).status = SandboxStatus.RUNNING
     }
 
     override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult {
@@ -453,6 +528,10 @@ private class MockSandboxEngine : SandboxEngine {
     }
 
     override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) {
+        requireSbx(sandboxId).status = SandboxStatus.STOPPED
+    }
+
+    override suspend fun sandboxKill(sandboxId: String) {
         requireSbx(sandboxId).status = SandboxStatus.STOPPED
     }
 

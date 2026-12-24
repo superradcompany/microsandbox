@@ -142,7 +142,6 @@ class CloudResourcesTest {
         val defaultEngine = object : SandboxEngine {
             override suspend fun hostCapabilities(): HostCapabilities = error("unused")
             override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult = error("unused")
-            override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxInfo(sandboxId: String): SandboxInfo = error("unused")
             override suspend fun sandboxStatus(sandboxId: String): SandboxStatus = error("unused")
             override suspend fun sandboxConfig(sandboxId: String): JsonObject = error("unused")
@@ -153,7 +152,9 @@ class CloudResourcesTest {
             override suspend fun sandboxModify(sandboxId: String, options: ModifyOptions): SandboxModificationPlan = error("unused")
             override suspend fun sandboxSnapshot(sandboxId: String, group: String, options: SnapshotCaptureOptions): SnapshotMetadata = error("unused")
             override suspend fun sandboxFork(sandboxId: String, newName: String): SandboxCreateResult = error("unused")
-            override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult = error("unused")
+            override suspend fun sandboxPause(sandboxId: String) = error("unused")
+            override suspend fun sandboxResume(sandboxId: String) = error("unused")
+            override suspend fun sandboxKill(sandboxId: String) = error("unused")
             override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) = error("unused")
             override suspend fun sandboxDestroy(sandboxId: String) = error("unused")
@@ -1047,7 +1048,6 @@ class CloudResourcesTest {
             override suspend fun hostCapabilities(): HostCapabilities =
                 HostCapabilities(protocol = "legacy-test", isBrowser = false, recommendedCpus = 1)
             override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult = error("unused")
-            override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxInfo(sandboxId: String): SandboxInfo = error("unused")
             override suspend fun sandboxStatus(sandboxId: String): SandboxStatus = SandboxStatus.RUNNING
             override suspend fun sandboxConfig(sandboxId: String): JsonObject = JsonObject.EMPTY
@@ -1071,7 +1071,9 @@ class CloudResourcesTest {
                 )
             }
             override suspend fun sandboxFork(sandboxId: String, newName: String): SandboxCreateResult = error("unused")
-            override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult = error("unused")
+            override suspend fun sandboxPause(sandboxId: String) = error("unused")
+            override suspend fun sandboxResume(sandboxId: String) = error("unused")
+            override suspend fun sandboxKill(sandboxId: String) = error("unused")
             override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) {}
             override suspend fun sandboxDestroy(sandboxId: String) {}
@@ -1336,7 +1338,6 @@ class CloudResourcesTest {
 
             override suspend fun hostCapabilities(): HostCapabilities = error("unused")
             override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult = error("unused")
-            override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxInfo(sandboxId: String): SandboxInfo = error("unused")
             override suspend fun sandboxStatus(sandboxId: String): SandboxStatus = error("unused")
             override suspend fun sandboxConfig(sandboxId: String): JsonObject = error("unused")
@@ -1347,7 +1348,9 @@ class CloudResourcesTest {
             override suspend fun sandboxModify(sandboxId: String, options: ModifyOptions): SandboxModificationPlan = error("unused")
             override suspend fun sandboxSnapshot(sandboxId: String, group: String, options: SnapshotCaptureOptions): SnapshotMetadata = error("unused")
             override suspend fun sandboxFork(sandboxId: String, newName: String): SandboxCreateResult = error("unused")
-            override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult = error("unused")
+            override suspend fun sandboxPause(sandboxId: String) = error("unused")
+            override suspend fun sandboxResume(sandboxId: String) = error("unused")
+            override suspend fun sandboxKill(sandboxId: String) = error("unused")
             override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) = error("unused")
             override suspend fun sandboxDestroy(sandboxId: String) = error("unused")
@@ -1561,7 +1564,6 @@ class CloudResourcesTest {
 
             override suspend fun hostCapabilities(): HostCapabilities = error("unused")
             override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult = error("unused")
-            override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxInfo(sandboxId: String): SandboxInfo = error("unused")
             override suspend fun sandboxStatus(sandboxId: String): SandboxStatus = error("unused")
             override suspend fun sandboxConfig(sandboxId: String): JsonObject = error("unused")
@@ -1572,7 +1574,9 @@ class CloudResourcesTest {
             override suspend fun sandboxModify(sandboxId: String, options: ModifyOptions): SandboxModificationPlan = error("unused")
             override suspend fun sandboxSnapshot(sandboxId: String, group: String, options: SnapshotCaptureOptions): SnapshotMetadata = error("unused")
             override suspend fun sandboxFork(sandboxId: String, newName: String): SandboxCreateResult = error("unused")
-            override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult = error("unused")
+            override suspend fun sandboxPause(sandboxId: String) = error("unused")
+            override suspend fun sandboxResume(sandboxId: String) = error("unused")
+            override suspend fun sandboxKill(sandboxId: String) = error("unused")
             override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) = error("unused")
             override suspend fun sandboxDestroy(sandboxId: String) = error("unused")
@@ -1878,7 +1882,6 @@ class CloudResourcesTest {
 
             override suspend fun hostCapabilities(): HostCapabilities = error("unused")
             override suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult = error("unused")
-            override suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxInfo(sandboxId: String): SandboxInfo = error("unused")
             override suspend fun sandboxStatus(sandboxId: String): SandboxStatus = error("unused")
             override suspend fun sandboxConfig(sandboxId: String): JsonObject = error("unused")
@@ -1889,7 +1892,9 @@ class CloudResourcesTest {
             override suspend fun sandboxModify(sandboxId: String, options: ModifyOptions): SandboxModificationPlan = error("unused")
             override suspend fun sandboxSnapshot(sandboxId: String, group: String, options: SnapshotCaptureOptions): SnapshotMetadata = error("unused")
             override suspend fun sandboxFork(sandboxId: String, newName: String): SandboxCreateResult = error("unused")
-            override suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult = error("unused")
+            override suspend fun sandboxPause(sandboxId: String) = error("unused")
+            override suspend fun sandboxResume(sandboxId: String) = error("unused")
+            override suspend fun sandboxKill(sandboxId: String) = error("unused")
             override suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult = error("unused")
             override suspend fun sandboxStop(sandboxId: String, timeoutMs: Long?) = error("unused")
             override suspend fun sandboxDestroy(sandboxId: String) = error("unused")

@@ -32,27 +32,34 @@ final child = await sb.fork('workspace-copy');
 
 </Accordion>
 
-## Suspend and resume
+## Restore, pause, and resume
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">resume()</span>
 
 ```dart
-Future<SuspendResult> suspend({String? snapshotId})
-Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine})
+static Future<Sandbox> restore(
+  String snapshotId, {
+  String? name,
+  String? image,
+  Map<String, String>? env,
+  Map<String, String>? labels,
+  bool disableNetwork = false,
+  WebViewBridgeEngine? engine,
+})
+Future<void> pause()
+Future<void> resume()
 ```
 
-Persist the sandbox's full memory and disk state to storage and stop it, then resume from that checkpoint later (including across app restarts). When `snapshotId` is omitted, the sandbox name is used as the checkpoint ID.
+Capture a full checkpoint with `sb.snapshot('primary')` and `sb.stop()` to release RAM, then restore a new sandbox later (including across app restarts) with `Sandbox.restore('primary', name: 'workspace')`. For in-memory pausing without writing a snapshot, call `sb.pause()` and `sb.resume()`.
 
 <Accordion title="Example">
 
 ```dart
-final saved = await sb.suspend(snapshotId: 'primary');
-print('Suspended ${saved.snapshotId} (${saved.bytes} bytes)');
+final saved = await sb.snapshot('primary');
+await sb.stop();
+print('Captured ${saved.group}/${saved.name} (${saved.sizeBytes} bytes)');
 
-final resumed = await Sandbox.builder('workspace')
-    .image('alpine')
-    .memory(256.mib)
-    .resume(snapshotId: 'primary');
+final resumed = await Sandbox.restore('primary', name: 'workspace');
 ```
 
 </Accordion>

@@ -28,6 +28,38 @@ export interface ExitStatus {
   readonly success: boolean;
 }
 
+/** Stdin handling mode for command execution (matching `microsandbox`). */
+export type StdinMode = "null" | "pipe" | "bytes";
+
+/** Stdin specification matching `microsandbox`. */
+export type Stdin =
+  | { readonly mode: "null" }
+  | { readonly mode: "pipe" }
+  | { readonly mode: "bytes"; readonly data: Uint8Array };
+
+/** POSIX resource limit identifier (matching `microsandbox`). */
+export type RlimitResource =
+  | "as"
+  | "core"
+  | "cpu"
+  | "data"
+  | "fsize"
+  | "locks"
+  | "memlock"
+  | "msgqueue"
+  | "nice"
+  | "nofile"
+  | "nproc"
+  | "rss"
+  | "rtprio"
+  | "rttime"
+  | "sigpending"
+  | "stack"
+  | (string & {});
+
+/** Resource limit tuple matching `microsandbox`. */
+export type Rlimit = ExecRlimit;
+
 /** Event emitted by `Sandbox.execStream` and friends (identical to `microsandbox`). */
 export type ExecEvent =
   | { kind: "started"; pid: number }

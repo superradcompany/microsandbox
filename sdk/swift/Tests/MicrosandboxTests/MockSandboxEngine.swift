@@ -67,20 +67,6 @@ actor MockSandboxEngine: SandboxEngine {
         return SandboxCreatedRecord(sandboxId: id, name: config.name, agentVersion: "1.0.0-mock", inWorker: false)
     }
 
-    func resumeSandbox(config: SandboxConfig, snapshotId: String) async throws -> SandboxCreatedRecord {
-        guard let saved = suspendedPayloads[snapshotId] else {
-            throw MicrosandboxError.snapshotNotFound(snapshotId)
-        }
-        let id = "sbx-\(seq)"
-        seq += 1
-        var stored = StoredSandbox(id: id, config: config, status: .running, createdAt: Date())
-        stored.files = saved.files
-        stored.dirs = saved.dirs
-        sandboxesById[id] = stored
-        sandboxIdByName[config.name] = id
-        return SandboxCreatedRecord(sandboxId: id, name: config.name, agentVersion: "1.0.0-mock", inWorker: false)
-    }
-
     func findSandbox(name: String) async throws -> SandboxCreatedRecord? {
         guard let id = sandboxIdByName[name], let sb = sandboxesById[id] else { return nil }
         return SandboxCreatedRecord(sandboxId: sb.id, name: sb.config.name, agentVersion: "1.0.0-mock", inWorker: false)
@@ -278,13 +264,22 @@ actor MockSandboxEngine: SandboxEngine {
         return SandboxForkResult(sandboxId: newId, name: newName)
     }
 
-    func sandboxSuspend(sandboxId: String, snapshotId: String?) async throws -> SuspendResult {
+    func sandboxPause(sandboxId: String) async throws {
         var sb = try requireSandbox(sandboxId)
-        let snapId = snapshotId ?? sb.config.name
-        suspendedPayloads[snapId] = (sb.config, sb.files, sb.dirs)
-        sb.status = .suspended
+        sb.status = .paused
         sandboxesById[sandboxId] = sb
-        return SuspendResult(snapshotId: snapId, bytes: 8192)
+    }
+
+    func sandboxResume(sandboxId: String) async throws {
+        var sb = try requireSandbox(sandboxId)
+        sb.status = .running
+        sandboxesById[sandboxId] = sb
+    }
+
+    func sandboxKill(sandboxId: String) async throws {
+        var sb = try requireSandbox(sandboxId)
+        sb.status = .stopped
+        sandboxesById[sandboxId] = sb
     }
 
     func sandboxRestart(sandboxId: String) async throws -> SandboxCreatedRecord {
@@ -667,6 +662,16 @@ actor MockSandboxEngine: SandboxEngine {
             cmd: overrides.cmd ?? meta.config.cmd,
             security: overrides.security ?? meta.config.security
         )
-        return try await resumeSandbox(config: merged, snapshotId: meta.id)
+        guard let saved = suspendedPayloads[meta.id] else {
+            throw MicrosandboxError.snapshotNotFound(meta.id)
+        }
+        let id = "sbx-\(seq)"
+        seq += 1
+        var stored = StoredSandbox(id: id, config: merged, status: .running, createdAt: Date())
+        stored.files = saved.files
+        stored.dirs = saved.dirs
+        sandboxesById[id] = stored
+        sandboxIdByName[merged.name] = id
+        return SandboxCreatedRecord(sandboxId: id, name: merged.name, agentVersion: "1.0.0-mock", inWorker: false)
     }
 }

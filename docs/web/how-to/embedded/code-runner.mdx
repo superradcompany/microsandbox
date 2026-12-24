@@ -36,9 +36,12 @@ const sandbox = await Sandbox.builder("code-runner")
   .image("python-3.12")
   .memory(512)
   .disableNetwork()
-  .volume("/workspace", (m) => m.memory({ "input.json": '{"values":[3,1,4,1,5]}' }))
+  .volume("/workspace", (m) => m.owned())
   .workdir("/workspace")
   .create();
+
+await sandbox.fs().write("/workspace/input.json", '{"values":[3,1,4,1,5]}');
+const clean = await sandbox.snapshot("clean");
 ```
 
 </Step>
@@ -73,7 +76,7 @@ export async function runUserScript(
 }
 ```
 
-To reset state between untrusted submissions without rebooting from scratch, capture a snapshot right after boot (`await sandbox.snapshot("clean")`) and restore from it with `Sandbox.restoreFrom("clean", ...)`.
+To reset state between untrusted submissions without rebooting from scratch, stop the current sandbox and restore from the clean snapshot captured right after setup (`await sandbox.stop(); await Sandbox.restore(clean.snapshot).name("code-runner").restore()`). Because `/workspace` uses an `owned()` mount, restoring resets both rootfs and `/workspace` changes back to the snapshot.
 
 </Step>
 </Steps>

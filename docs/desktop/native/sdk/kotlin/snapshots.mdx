@@ -28,7 +28,7 @@ LocalContext().use { local ->
         label("stage", "deps")
     }
 
-    val restored = Sandbox.restoreFrom(created.snapshot)
+    val restored = Sandbox.restore(created.snapshot)
         .name("worker-1")
         .cpus(2)
         .memory(512.MiB)
@@ -116,42 +116,39 @@ println(out.stdout())
 
 Clone a running sandbox into a new independent `Sandbox` named `newName` while the parent keeps running. The child inherits the parent's runtime and engine.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">resume()</span>
 
 ```kotlin
-suspend fun suspend(snapshotId: String = name): SuspendResult
+suspend fun pause()
+suspend fun resume()
 ```
 
-Capture a full snapshot (disk and memory) under `snapshotId` (defaulting to the sandbox name) and stop the sandbox to release host memory. Returns [`SuspendResult`](#suspendresult) with `bytes: Long`.
-
-#### <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
-
-```kotlin
-suspend fun resume(snapshotId: String): Sandbox
-```
+Pause a running sandbox in memory without destroying its VM state, then resume it in place when needed. To persist state to disk and release host memory, call `sb.snapshot(...)`, `sb.stop()`, and later `Sandbox.restore(...)`.
 
 <Accordion title="Example">
 
 ```kotlin
-val suspended = sb.suspend(snapshotId = "worker-parked")
-println("Saved ${suspended.bytes} bytes")
+sb.pause()
+sb.resume()
 
-val resumed = local.sandbox("worker-resumed")
+val saved = sb.snapshot("worker-parked")
+sb.stop()
+
+val restored = Sandbox.restore(saved.group, engine = local.engine)
+    .name("worker-resumed")
     .env("RESUMED", "1")
-    .resume("worker-parked")
+    .restore()
 ```
 
 </Accordion>
 
-Resume a previously suspended sandbox from `snapshotId`. On the desktop native engine, `resume(snapshotId)` restores the snapshot applying the builder's `name`, `env`, `labels`, and `disableNetwork()` settings.
-
 ## Restore from a snapshot
 
-#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span>
 
 ```kotlin
-fun restoreFrom(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder
-fun restoreFrom(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder
+fun restore(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder
+fun restore(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder
 ```
 
 Create a [`RestoreBuilder`](#restorebuilder) from either a [`Snapshot`](#manage-snapshots) handle or a snapshot name/group/ID string. When restoring from a `Snapshot` handle and omitting `engine`, the snapshot's bound engine is reused automatically.
@@ -165,7 +162,7 @@ Fluent builder for customizing a restored sandbox before calling `.restore()`. E
 ```kotlin
 val snap = Snapshot.get("baseline-history", engine = local.engine)
 
-val restored = Sandbox.restoreFrom(snap)
+val restored = Sandbox.restore(snap)
     .name("worker-2")
     .hostname("worker-2")
     .workdir("/app")
@@ -396,7 +393,7 @@ enum class GuestFlushMode(val wireValue: String) {
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>snapshot</code><a className="msb-type" href="#manage-snapshots">Snapshot</a></div>
-    <div className="msb-param-desc">Live handle ready to pass to <code>Sandbox.restoreFrom(snapshot)</code>.</div>
+    <div className="msb-param-desc">Live handle ready to pass to <code>Sandbox.restore(snapshot)</code>.</div>
   </div>
 </div>
 
@@ -440,14 +437,6 @@ enum class GuestFlushMode(val wireValue: String) {
     <div className="msb-param-desc">Captured sandbox configuration JSON object.</div>
   </div>
 </div>
-
-### SuspendResult
-
-```kotlin
-data class SuspendResult(
-    val bytes: Long,
-)
-```
 
 ## Errors
 

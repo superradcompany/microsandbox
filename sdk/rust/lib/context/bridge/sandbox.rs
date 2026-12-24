@@ -13,6 +13,7 @@ use super::context::{
     BridgeContext, RPC_SANDBOX_CREATE, RPC_SANDBOX_INFO, RPC_SANDBOX_LIST, RPC_SANDBOX_LOGS,
     RPC_SANDBOX_METRICS, RPC_SANDBOX_REMOVE, RPC_SANDBOX_START, RPC_SANDBOX_STOP, parse_timestamp,
 };
+use super::portable::sandbox_config_to_portable_json;
 use crate::context::sandbox::{LogStream, MetricsStream, SandboxRecordPage};
 use crate::context::{Context, SandboxOps};
 use crate::logs::{BootError, LogEntry, LogOptions, LogSource, LogStreamOptions};
@@ -34,7 +35,7 @@ impl SandboxOps for BridgeContext {
         let transport = Arc::clone(self.transport());
         let ctx = self.clone();
         Box::pin(async move {
-            let config_json = serde_json::to_value(&config)?;
+            let config_json = sandbox_config_to_portable_json(&config)?;
             let config_str = serde_json::to_string(&config)?;
             let reply = transport
                 .call(

@@ -87,7 +87,7 @@ static allowAll(): NetworkPolicy
 static none(): NetworkPolicy
 ```
 
-Define default-allow or default-deny rules matching domains, domain suffixes, IPs, CIDRs, destination groups (`public`, `private`, `loopback`, `linkLocal`, `meta`, `multicast`, `host`, `local`), protocols (`tcp`, `udp`, `icmpv4`, `icmpv6`), and ports or port ranges. Pass a `NetworkPolicy`, `NetworkPolicyBuilder`, or `BuiltNetworkPolicy` to `.policy(...)`, or raw JSON to `.policyJson(...)`.
+Define default-allow or default-deny rules matching domains, domain suffixes, IPs, CIDRs, destination groups (`public`, `private`, `loopback`, `link-local`, `metadata`, `multicast`, `host`, `local`), protocols (`tcp`, `udp`, `icmpv4`, `icmpv6`), and ports or port ranges. Pass a `NetworkPolicy`, `NetworkPolicyBuilder`, or `BuiltNetworkPolicy` to `.policy(...)`, or raw JSON to `.policyJson(...)`.
 
 ```typescript
 import { NetworkPolicy, Sandbox, createNativeBridgeNet } from "@microsandbox/wasm";
@@ -152,7 +152,7 @@ const sb = await Sandbox.builder("controlled")
 
 ## Secrets and live rotation
 
-Inject placeholders into the guest environment (`__MSB_SECRET_<ENV_VAR>__`) and substitute real credentials only on allowed HTTPS hosts.
+Inject placeholders into the guest environment (`$MSB_<ENV_VAR>`) and substitute real credentials only on allowed HTTPS hosts.
 
 #### <span className="msb-recv">builder.</span><span className="msb-hn">secretEnv()</span> / <span className="msb-hn">secret()</span>
 
@@ -165,15 +165,13 @@ On `NetworkBuilder`, you can also call `.secretEnvSimple(envVar, value, allowedH
 
 `SecretBuilder` supports `.env(varName)`, `.value(value)`, `.placeholder(placeholder)`, `.allow(host)`, `.allowAnyHostDangerous(bool)`, `.allowPlaceholderFor(host)` (alias `.allowPassthroughFor(host)`), `.requireTlsIdentity(bool)`, `.substituteInHeaders(bool)`, `.substituteInHeaderFields(fields)`, `.substituteInQuery(bool)`, `.substituteInBody(bool)`, and `.violationAction(action)`.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span>
 
 ```typescript
-rotateSecret(name: string, value: string): Promise<void>
-removeSecret(name: string): Promise<void>
-setSecretAllowedHosts(name: string, hosts: readonly string[]): Promise<void>
+modify(options: ModifyOptions): Promise<SandboxModificationPlan>
 ```
 
-Update secret values, replace host allow-lists, or revoke secrets on a running sandbox without restarting the guest. Throws `UnsupportedError` when the sandbox has no active secrets engine.
+Update secret values, replace host allow-lists, or revoke secrets on a running sandbox via `sb.modify({ secrets, secretsRemove })` without restarting the guest. Throws `UnsupportedError` when the sandbox has no active secrets engine.
 
 <Accordion title="Example">
 
@@ -195,9 +193,16 @@ const sb = await Sandbox.builder("api-client")
   )
   .create();
 
-await sb.rotateSecret("API_TOKEN", rotatedToken);
-await sb.setSecretAllowedHosts("API_TOKEN", ["api.example.com", "eu.api.example.com"]);
-await sb.removeSecret("API_TOKEN");
+await sb.modify({
+  secrets: [
+    {
+      envVar: "API_TOKEN",
+      value: rotatedToken,
+      allowedHosts: ["api.example.com", "eu.api.example.com"],
+    },
+  ],
+});
+await sb.modify({ secretsRemove: ["API_TOKEN"] });
 ```
 
 </Accordion>

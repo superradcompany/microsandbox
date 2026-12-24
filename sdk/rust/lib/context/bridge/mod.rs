@@ -12,6 +12,7 @@ mod errors;
 mod network;
 #[cfg(feature = "net")]
 mod policy;
+mod portable;
 mod sandbox;
 mod snapshot;
 mod spec;

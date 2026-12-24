@@ -168,9 +168,15 @@ public final class Sandbox: Sendable {
     }
 
     /// Create a ``RestoreBuilder`` to boot a new sandbox from a ``Snapshot``.
-    public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) -> RestoreBuilder {
+    public static func restore(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) -> RestoreBuilder {
         let resolved = engine ?? snapshot.engine
         return RestoreBuilder(snapshot: snapshot, engine: resolved)
+    }
+
+    /// Create a ``RestoreBuilder`` to boot a new sandbox from a snapshot name or ID.
+    public static func restore(_ snapshotNameOrId: String, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder {
+        let resolved = try engine ?? requireDefaultEngine()
+        return RestoreBuilder(snapshotId: snapshotNameOrId, engine: resolved)
     }
 
     // MARK: - Command Execution
@@ -358,14 +364,6 @@ public final class Sandbox: Sendable {
         try await engine.sandboxModify(sandboxId: id, options: options)
     }
 
-    public func setCpus(_ cpus: Int) async throws -> SandboxModificationPlan {
-        try await modify(ModifyOptions(cpus: cpus))
-    }
-
-    public func setMemory(_ memory: Mebibytes) async throws -> SandboxModificationPlan {
-        try await modify(ModifyOptions(memory: memory))
-    }
-
     // MARK: - Snapshots, Fork & Lifecycle
 
     public func snapshot(_ group: String) async throws -> SnapshotCreateResult {
@@ -404,8 +402,12 @@ public final class Sandbox: Sendable {
         )
     }
 
-    public func suspend(snapshotId: String? = nil) async throws -> SuspendResult {
-        try await engine.sandboxSuspend(sandboxId: id, snapshotId: snapshotId)
+    public func pause() async throws {
+        try await engine.sandboxPause(sandboxId: id)
+    }
+
+    public func resume() async throws {
+        try await engine.sandboxResume(sandboxId: id)
     }
 
     public func restart() async throws -> Sandbox {
@@ -421,6 +423,10 @@ public final class Sandbox: Sendable {
 
     public func stop(timeoutMs: Int? = nil) async throws {
         try await engine.sandboxStop(sandboxId: id, timeoutMs: timeoutMs)
+    }
+
+    public func kill() async throws {
+        try await engine.sandboxKill(sandboxId: id)
     }
 
     public func destroy() async throws {

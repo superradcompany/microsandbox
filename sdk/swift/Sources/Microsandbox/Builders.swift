@@ -2885,19 +2885,4 @@ public final class SandboxBuilder: @unchecked Sendable {
             engine: engine
         )
     }
-
-    /// Resume a previously suspended sandbox from a native snapshot ID.
-    public func resume(snapshotId: String) async throws -> Sandbox {
-        let cfg = build()
-        _ = try RustCore.buildSandboxConfig(cfg)
-        let engine = try resolvedEngine()
-        let resumed = try await engine.resumeSandbox(config: cfg, snapshotId: snapshotId)
-        return Sandbox(
-            id: resumed.sandboxId,
-            name: resumed.name,
-            agentVersion: resumed.agentVersion,
-            inWorker: resumed.inWorker,
-            engine: engine
-        )
-    }
 }

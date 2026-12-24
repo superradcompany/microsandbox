@@ -212,13 +212,13 @@ worker = snapshot.spawn_sandbox(name: "worker")
 ```
 
 ```swift Swift
-let worker = try await Sandbox.restoreFrom(snapshot)
+let worker = try await Sandbox.restore(snapshot)
     .name("worker")
     .restore()
 ```
 
 ```kotlin Kotlin
-val worker = Sandbox.restoreFrom(snapshot)
+val worker = Sandbox.restore(snapshot)
     .name("worker")
     .restore()
 ```
@@ -342,13 +342,13 @@ resumed = checkpoint.spawn_sandbox(name: "resumed")
 ```
 
 ```swift Swift
-let resumed = try await Sandbox.restoreFrom(checkpoint)
+let resumed = try await Sandbox.restore(checkpoint)
     .name("resumed")
     .restore()
 ```
 
 ```kotlin Kotlin
-val resumed = Sandbox.restoreFrom(checkpoint)
+val resumed = Sandbox.restore(checkpoint)
     .name("resumed")
     .restore()
 ```
@@ -485,14 +485,14 @@ if err != nil { return err }
 ```
 
 ```swift Swift
-let rebooted = try await Sandbox.restoreFrom(checkpoint)
+let rebooted = try await Sandbox.restore(checkpoint)
     .name("rebooted")
     .diskOnly()
     .restore()
 ```
 
 ```kotlin Kotlin
-val rebooted = Sandbox.restoreFrom(checkpoint)
+val rebooted = Sandbox.restore(checkpoint)
     .name("rebooted")
     .diskOnly()
     .restore()

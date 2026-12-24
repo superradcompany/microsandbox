@@ -12,6 +12,8 @@ export type MicrosandboxErrorCode =
   | "noDefaultCommand"
   | "patchFailed"
   | "protocol"
+  | "resizeTimeout"
+  | "resizeWait"
   | "runtime"
   | "sandboxAlreadyExists"
   | "sandboxFsOps"
@@ -156,6 +158,76 @@ export class UnsupportedError extends MicrosandboxError {
 export class UnsupportedOperationError extends MicrosandboxError {
   constructor(message: string, options?: ErrorOptions) {
     super("unsupportedOperation", message, options);
+  }
+}
+
+export class StopTimeoutError extends MicrosandboxError {
+  constructor(message = "sandbox stop timed out", options?: ErrorOptions) {
+    super("stopTimeout", message, options);
+  }
+}
+
+export class ResizeTimeoutError extends MicrosandboxError {
+  constructor(message = "sandbox resize timed out", options?: ErrorOptions) {
+    super("resizeTimeout", message, options);
+  }
+}
+
+export interface ResizeWaitFailure {
+  readonly resource: string;
+  readonly message: string;
+}
+
+export class ResizeWaitError extends MicrosandboxError {
+  readonly failures: readonly ResizeWaitFailure[];
+
+  constructor(
+    message: string,
+    failures: readonly ResizeWaitFailure[] = [],
+    options?: ErrorOptions,
+  ) {
+    super("resizeWait", message, options);
+    this.failures = failures;
+  }
+}
+
+export class IoError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("io", message, options);
+  }
+}
+
+export class ProtocolError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("protocol", message, options);
+  }
+}
+
+export class RuntimeError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("runtime", message, options);
+  }
+}
+
+export class SandboxFsOpsError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("sandboxFsOps", message, options);
+  }
+}
+
+export class SandboxStillRunningError extends MicrosandboxError {
+  constructor(name: string, options?: ErrorOptions, raw = false) {
+    super("sandboxStillRunning", raw ? name : `sandbox "${name}" is still running`, options);
+  }
+
+  static raw(message: string, options?: ErrorOptions): SandboxStillRunningError {
+    return new SandboxStillRunningError(message, options, true);
+  }
+}
+
+export class CustomError extends MicrosandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super("custom", message, options);
   }
 }
 

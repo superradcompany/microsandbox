@@ -28,7 +28,7 @@ let created = try await sb.snapshotWith("baseline-history") {
     )
 }
 
-let restored = try await Sandbox.restoreFrom(created.snapshot)
+let restored = try await Sandbox.restore(created.snapshot)
     .name("worker-1")
     .cpus(2)
     .memory(512.mib)
@@ -120,45 +120,44 @@ print(out.stdout())
 
 Clone a running sandbox into a new independent `Sandbox` named `newName` while the parent keeps running. The child uses the same engine and runtime as the parent.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">resume()</span>
 
 ```swift
-public func suspend(snapshotId: String? = nil) async throws -> SuspendResult
+public func pause() async throws
+public func resume() async throws
 ```
 
-Capture a full snapshot (disk and memory) under `snapshotId` (defaulting to the sandbox's own name) and stop the sandbox to release host memory. Returns [`SuspendResult`](#suspendresult) with the stored `snapshotId` and byte count.
-
-#### <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
-
-```swift
-public func resume(snapshotId: String) async throws -> Sandbox
-```
+Pause a running sandbox in memory without destroying its VM state, then resume it in place when needed. To persist state to disk and release host memory, call `sb.snapshot(...)`, `sb.stop()`, and later `Sandbox.restore(...)`.
 
 <Accordion title="Example">
 
 ```swift
-let suspended = try await sb.suspend(snapshotId: "worker-parked")
-print("Saved \(suspended.bytes) bytes to \(suspended.snapshotId)")
+try await sb.pause()
+try await sb.resume()
 
-let resumed = try await local.sandbox("worker-resumed")
+let saved = try await sb.snapshot("worker-parked")
+try await sb.stop()
+
+let restored = try await Sandbox.restore(saved.group, engine: local.engine)
+    .name("worker-resumed")
     .env("RESUMED", "1")
-    .resume(snapshotId: suspended.snapshotId)
+    .restore()
 ```
 
 </Accordion>
 
-Resume a previously suspended sandbox from `snapshotId`. On the desktop native engine, `resume(snapshotId:)` restores the snapshot applying the builder's `name`, `env`, `labels`, and `disableNetwork()` settings.
-
 ## Restore from a snapshot
 
-#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span>
 
 ```swift
-public static func restoreFrom(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
-public static func restoreFrom(_ snapshot: Snapshot, engine: any SandboxEngine) -> RestoreBuilder
+public static func restore(_ snapshot: Snapshot, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
+public static func restore(_ snapshot: Snapshot, engine: any SandboxEngine) -> RestoreBuilder
+public static func restore(_ nameOrId: String, engine: (any SandboxEngine)? = nil) throws -> RestoreBuilder
+public static func restore(_ nameOrId: String, engine: any SandboxEngine) -> RestoreBuilder
 ```
 
-Create a [`RestoreBuilder`](#restorebuilder) from a [`Snapshot`](#manage-snapshots) handle. When `engine` is omitted, the snapshot's bound engine is reused automatically.
+Create a [`RestoreBuilder`](#restorebuilder) from a [`Snapshot`](#manage-snapshots) handle or snapshot name/ID. When `engine` is omitted for a `Snapshot` handle, the snapshot's bound engine is reused automatically.
 
 ### RestoreBuilder
 
@@ -169,7 +168,7 @@ Fluent, thread-safe builder for customizing a restored sandbox before calling `.
 ```swift
 let snap = try await Snapshot.get("baseline-history", engine: local.engine)
 
-let restored = try await Sandbox.restoreFrom(snap)
+let restored = try await Sandbox.restore(snap)
     .name("worker-2")
     .hostname("worker-2")
     .workdir("/app")
@@ -407,7 +406,7 @@ public enum SnapshotScope: String, Sendable, Codable, Hashable {
   </div>
   <div className="msb-param">
     <div className="msb-param-key"><code>snapshot</code><a className="msb-type" href="#manage-snapshots">Snapshot</a></div>
-    <div className="msb-param-desc">Live handle ready to pass to <code>Sandbox.restoreFrom(_:)</code>.</div>
+    <div className="msb-param-desc">Live handle ready to pass to <code>Sandbox.restore(_:)</code>.</div>
   </div>
 </div>
 
@@ -451,15 +450,6 @@ public enum SnapshotScope: String, Sendable, Codable, Hashable {
     <div className="msb-param-desc">Captured sandbox configuration.</div>
   </div>
 </div>
-
-### SuspendResult
-
-```swift
-public struct SuspendResult: Sendable, Codable, Equatable {
-    public let snapshotId: String
-    public let bytes: Int
-}
-```
 
 ## Errors
 

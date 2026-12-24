@@ -29,6 +29,7 @@ describe("@microsandbox/wasm", () => {
   it("universal entrypoints contain zero node:* imports (browser / iOS WKWebView safe)", async () => {
     for (const file of [
       "index.js",
+      "catalog.js",
       "sandbox.js",
       "display.js",
       "builders.js",
@@ -385,7 +386,7 @@ describe("@microsandbox/wasm", () => {
 
   it("validates framebuffer geometry", () => {
     for (const size of [{ width: 10.5, height: 50 }, { width: 800, height: 0 }, { width: 640, height: 480, dpi: -1 }]) {
-      assert.throws(() => Sandbox.builder().display(size), (err) => err?.code === "invalidConfig");
+      assert.throws(() => Sandbox.builder("fb-test").display(size), (err) => err?.code === "invalidConfig");
     }
   });
 
@@ -452,10 +453,11 @@ timeout 10 dd if=/dev/input/event0 bs=24 count=2 2>/dev/null`);
     });
   }
 
-  it("boots Sandbox with MemoryShare + SingleFileShare 9P mounts, runs shell+fs, and suspends+resumes", async () => {
+  it("boots Sandbox with MemoryShare + SingleFileShare 9P mounts, runs shell+fs, and snapshots+restores", async () => {
     const agentdBytes = await readFile(agentdPath);
     const distroPath = await alpinePath();
     const rootDisk = await openDistroDisk(distroPath);
+    const store = new MemorySnapshotStore();
 
     const runtimeShare = new MemoryShare({
       scripts: {
@@ -467,16 +469,15 @@ timeout 10 dd if=/dev/input/event0 bs=24 count=2 2>/dev/null`);
     });
     const cfgShare = new SingleFileShare("app.toml", "target = \"mobile\"\n", { readonly: true });
 
-    const makeBuilder = () =>
-      Sandbox.builder("msb-mobile-wasm")
-        .agentd(agentdBytes)
-        .imageWith((img) => img.blockDevice(rootDisk))
-        .memory(MiB(256))
-        .runtimeShare(runtimeShare)
-        .volume("/workspace", (v) => v.share(workShare))
-        .volume("/etc/app.toml", (v) => v.share(cfgShare, { singleFile: { filename: "app.toml" } }).readonly());
-
-    const sandbox = await makeBuilder().create();
+    const sandbox = await Sandbox.builder("msb-mobile-wasm")
+      .agentd(agentdBytes)
+      .imageWith((img) => img.blockDevice(rootDisk))
+      .memory(MiB(256))
+      .runtimeShare(runtimeShare)
+      .snapshotStore(store)
+      .volume("/workspace", (v) => v.share(workShare))
+      .volume("/etc/app.toml", (v) => v.share(cfgShare, { singleFile: { filename: "app.toml" } }).readonly())
+      .create();
 
     try {
       assert.equal(sandbox.display, undefined);
@@ -527,14 +528,29 @@ timeout 10 dd if=/dev/input/event0 bs=24 count=2 2>/dev/null`);
       }
       assert.equal(sawHeartbeat, true, "expected /.msb/heartbeat.json in MemoryShare");
 
-      // 4. Mobile background suspend -> SnapshotStore persistence + live resume.
+      // 4. Snapshot persistence -> stop -> cold Sandbox.restore() from SnapshotStore.
       const hbBefore = JSON.parse(runtimeShare.readText("/heartbeat.json")).heartbeat_seq;
       await fs.write("/tmp/survived.txt", "survived-mobile-suspend\n");
-      const store = new MemorySnapshotStore();
-      const { bytes } = await sandbox.suspend(store, "mobile-bg");
-      assert.ok(bytes > 1024, `expected non-trivial snapshot, got ${bytes} bytes`);
+      const snapRes = await sandbox.snapshot("mobile-bg");
+      assert.ok(
+        snapRes.checkpoint.metadata.sizeBytes > 1024,
+        `expected non-trivial snapshot, got ${snapRes.checkpoint.metadata.sizeBytes} bytes`,
+      );
+      const rawBytes = await store.load(snapRes.checkpoint.storeKey);
+      assert.ok(rawBytes);
+      await snapRes.snapshot.remove();
+      await store.save("mobile-bg-cold", rawBytes);
+      await sandbox.stop();
 
-      const resumed = await makeBuilder().resume(store, "mobile-bg");
+      const resumed = await Sandbox.restore("mobile-bg-cold")
+        .name("msb-mobile-wasm")
+        .rootDisk(rootDisk)
+        .memory(MiB(256))
+        .runtimeShare(runtimeShare)
+        .snapshotStore(store)
+        .volume("/workspace", (v) => v.share(workShare))
+        .volume("/etc/app.toml", (v) => v.share(cfgShare, { singleFile: { filename: "app.toml" } }).readonly())
+        .restore();
       try {
         const after = await resumed.shell(
           "set -e; cat /tmp/survived.txt; hello.sh; cat /workspace/out.txt; echo resumed-write > /workspace/after-resume.txt; cat /etc/app.toml",

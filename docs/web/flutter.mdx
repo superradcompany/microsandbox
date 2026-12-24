@@ -109,12 +109,19 @@ final sb = await Sandbox.builder('agent')
         .secretEnv('OPENAI_API_KEY', apiKey, 'api.openai.com'))
     .create();
 
-await sb.rotateSecret('OPENAI_API_KEY', nextApiKey);
-await sb.setSecretAllowedHosts('OPENAI_API_KEY', ['api.openai.com']);
-await sb.removeSecret('OPENAI_API_KEY');
+await sb.modify(
+  secrets: [
+    SecretModification(
+      envVar: 'OPENAI_API_KEY',
+      value: nextApiKey,
+      allowedHosts: ['api.openai.com'],
+    ),
+  ],
+);
+await sb.modify(secretsRemove: ['OPENAI_API_KEY']);
 ```
 
-## Stream a terminal and suspend the session
+## Stream a terminal and snapshot the session
 
 Start a new sandbox for this session. The previous example destroyed its sandbox when done.
 
@@ -130,12 +137,10 @@ await for (final ev in handle.events) {
 }
 
 // Save the session before leaving the page.
-await sb.suspend(snapshotId: 'primary');
+await sb.snapshot('primary');
+await sb.stop();
 
-final resumed = await Sandbox.builder('terminal')
-    .image('alpine')
-    .memory(256.mib)
-    .resume(snapshotId: 'primary');
+final resumed = await Sandbox.restore('primary', name: 'terminal');
 ```
 
 ## Handle errors

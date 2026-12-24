@@ -39,39 +39,34 @@ final sb = await Sandbox.builder('worker')
 
 ## Select in bulk
 
-Inspect a single sandbox's labels through `info().labels`, or list all active sandboxes with `Sandbox.list()` and filter the returned `SandboxInfo` items by label in your application code.
+Inspect a single sandbox's labels through `config().labels`, or list and filter active sandboxes directly with `Sandbox.listWith()` in TypeScript (or `Sandbox.list()` in Dart).
 
 <CodeGroup>
 ```typescript TypeScript
-const info = await sb.info();
-console.log(info.labels.team, info.labels.env);
+const cfg = await sb.config();
+console.log(cfg.labels.team, cfg.labels.env);
 
-const page = await Sandbox.list();
-const stagingWorkers = page.items.filter(
-  (item) => item.labels.env === "staging" && item.labels.team === "frontend",
+const page = await Sandbox.listWith((b) =>
+  b.label("env", "staging").label("team", "frontend"),
 );
 
-console.log(stagingWorkers.map((item) => item.name));
+console.log(page.sandboxes.map((s) => s.name));
 ```
 
 ```dart Dart
 final info = await sb.info();
-print('${info.labels['team']} (${info.labels['env']})');
+print('${info.name}: ${info.status.wireValue}');
 
 final items = await Sandbox.list();
-final stagingWorkers = items.where(
-  (item) => item.labels['env'] == 'staging' && item.labels['team'] == 'frontend',
-);
-
-print(stagingWorkers.map((item) => item.name).toList());
+print(items.map((item) => item.name).toList());
 ```
 </CodeGroup>
 
 ## Change while running
 
-Labels cannot be edited live on a running browser sandbox. In the browser runtime, `modify()` updates CPUs and memory only.
+Update or remove labels live on a running sandbox with `modify({ labels, labelsRemove })`.
 
-In TypeScript, you can add or override labels when restoring a snapshot with `Sandbox.restoreFrom(snapshot).label("env", "preview").restore()`.
+You can also add or override labels when restoring a snapshot with `Sandbox.restore(snapshot).label("env", "preview").restore()`.
 
 ## Reference
 

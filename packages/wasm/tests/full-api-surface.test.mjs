@@ -53,7 +53,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
     let sb = null;
     try {
       const vol = await Volume.builder("full-api-vol")
-        .kind("dir")
+        .directory()
         .quota(MiB(64))
         .label("suite", "full-api")
         .create();
@@ -104,7 +104,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       // Registry & lifecycle queries
       assert.equal((await Sandbox.get("full-api-sbx")).id, sb.id);
       assert.equal((await Sandbox.getRunning("full-api-sbx")).id, sb.id);
-      assert.ok((await Sandbox.list()).items.some((i) => i.name === "full-api-sbx"));
+      assert.ok((await Sandbox.list()).sandboxes.some((i) => i.name === "full-api-sbx"));
       const same = await Sandbox.builder("full-api-sbx").imageWith((img) => img.blockDevice(disk)).connectOrCreate();
       assert.equal(same.id, sb.id);
       await assert.rejects(
@@ -115,11 +115,11 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
 
       // Info / status / config / ping / touch / metrics / logs
       const info = await sb.info();
-      assert.equal(info.hostname, "full-api-host");
+      assert.equal(info.name, "full-api-sbx");
       assert.equal(info.status, "running");
-      assert.equal(info.labels.tier, "test");
-      assert.equal(await sb.status(), "running");
       assert.equal((await sb.config()).hostname, "full-api-host");
+      assert.equal((await sb.config()).labels.tier, "test");
+      assert.equal(await sb.status(), "running");
 
       const ping = await sb.ping();
       assert.equal(ping.name, "full-api-sbx");
@@ -275,10 +275,11 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       const longExit = await longJob.wait();
       assert.equal(longExit.success, false);
 
-      // Live memory hotplug (modify / setMemory)
+      // Live memory hotplug (modify)
       const modPlan = await sb.modify({ memory: MiB(192) });
-      assert.equal(modPlan.memoryMib, 192);
-      assert.equal((await sb.info()).memoryMib, 192);
+      assert.equal(modPlan.applied, true);
+      assert.equal(modPlan.resizeStatus?.memoryMib, 192);
+      assert.equal((await sb.config()).memoryMib, 192);
 
       // Logs & logStream
       const logs = await sb.logs({ tail: 50 });
@@ -305,7 +306,7 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
     }
   });
 
-  test("2. live snapshot, restoreFrom, fork (independent parent+child), suspend+resume, and NoDefaultCommandError", async () => {
+  test("2. live snapshot, restore, fork (independent parent+child), resident pause/resume, cold restore, and NoDefaultCommandError", async () => {
     const disk = await openAlpine();
     const store = SnapshotStore.memory();
     let parent = null;
@@ -326,22 +327,20 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       await parent.fs().write("/tmp/marker.txt", "BEFORE_SNAP");
 
       // 1) Live snapshot MUST leave parent running!
-      const snapRes = await parent.snapshotWith("chk-group", (o) => ({
-        ...o,
-        name: "chk-1",
-        labels: { kind: "live" },
-      }));
-      assert.equal(snapRes.group, "chk-group");
-      assert.ok(snapRes.sizeBytes > 1024);
-      assert.ok((await Snapshot.list()).some((s) => s.name === snapRes.name));
-      assert.equal((await Snapshot.get(snapRes.name)).name, snapRes.name);
+      const snapRes = await parent.snapshotWith("chk-group", (o) =>
+        o.name("chk-1").label("kind", "live"),
+      );
+      assert.equal(snapRes.snapshot.name, "chk-group");
+      assert.ok(snapRes.checkpoint.metadata.sizeBytes > 1024);
+      assert.ok((await Snapshot.list()).some((s) => s.name === snapRes.snapshot.name));
+      assert.equal((await Snapshot.get(snapRes.snapshot.name)).name, snapRes.snapshot.name);
 
       // Verify parent is STILL alive after live snapshot!
       assert.equal((await parent.shell("echo PARENT_STILL_ALIVE")).stdout().trim(), "PARENT_STILL_ALIVE");
       await parent.fs().write("/tmp/after-snap.txt", "PARENT_ONLY");
 
       // 2) Restore from snapshot into a new sandbox with overrides!
-      restored = await Sandbox.restoreFrom(snapRes.snapshot)
+      restored = await Sandbox.restore(snapRes.snapshot)
         .name("snap-restored")
         .env("RESTORED_FLAG", "yes")
         .restore();
@@ -359,36 +358,28 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
       await forked.destroy();
       forked = null;
 
-      // 4) Suspend parent & resume using the builder's configured SnapshotStore (no store arg needed)!
-      const susp = await parent.suspend("susp-key-1");
-      assert.ok(susp.bytes > 1024);
-      assert.equal(await parent.status(), "suspended");
+      // 4) Resident pause() / resume() preserves in-memory guest state!
+      await parent.pause();
+      assert.equal(await parent.status(), "paused");
+      await parent.resume();
+      assert.equal(await parent.status(), "running");
+      assert.equal(await parent.fs().readToString("/tmp/after-snap.txt"), "PARENT_ONLY");
+
+      // 5) Snapshot + stop -> Sandbox.restore() from SnapshotStore!
+      const persistRes = await parent.snapshotWith("snap-parent-save", (o) => o.name("s1"));
+      assert.ok(persistRes.checkpoint.metadata.sizeBytes > 1024);
+      await parent.stop();
+      assert.equal(await parent.status(), "stopped");
       parent = null;
 
-      resumed = await Sandbox.builder("snap-parent")
-        .imageWith((img) => img.blockDevice(disk))
-        .memory(MiB(128))
-        .script("ping-script", "#!/bin/sh\necho PING_SCRIPT_OK\n")
-        .disableNetwork()
-        .snapshotStore(store)
-        .resume("susp-key-1");
+      resumed = await Sandbox.restore(persistRes.checkpoint)
+        .name("snap-parent")
+        .restore();
       assert.equal(await resumed.fs().readToString("/tmp/after-snap.txt"), "PARENT_ONLY");
       assert.equal((await resumed.exec("ping-script")).stdout().trim(), "PING_SCRIPT_OK");
-
-      // 5) Zero-arg suspend() / resume() using the configured store + sandbox name as default id.
-      const namedSusp = await resumed.suspend();
-      assert.ok(namedSusp.bytes > 1024);
-      resumed = null;
-
-      resumed = await Sandbox.builder("snap-parent")
-        .imageWith((img) => img.blockDevice(disk))
-        .memory(MiB(128))
-        .disableNetwork()
-        .snapshotStore(store)
-        .resume();
-      assert.equal(await resumed.fs().readToString("/tmp/after-snap.txt"), "PARENT_ONLY");
       await resumed.destroy();
       resumed = null;
+      await persistRes.snapshot.remove();
 
       // 6) Zero-config default store (no .snapshotStore() passed at all).
       let defaultSb = await Sandbox.builder("snap-default")
@@ -397,17 +388,17 @@ test.describe("full @microsandbox/wasm live API surface", { skip: !HAS_ALPINE },
         .disableNetwork()
         .create();
       await defaultSb.fs().write("/tmp/default-store.txt", "AUTO_STORE_OK");
-      await defaultSb.suspend();
+      const defaultSnap = await defaultSb.snapshot("snap-default-group");
+      await defaultSb.stop();
       defaultSb = null;
 
-      resumed = await Sandbox.builder("snap-default")
-        .imageWith((img) => img.blockDevice(disk))
-        .memory(MiB(128))
-        .disableNetwork()
-        .resume();
+      resumed = await Sandbox.restore(defaultSnap.snapshot)
+        .name("snap-default")
+        .restore();
       assert.equal(await resumed.fs().readToString("/tmp/default-store.txt"), "AUTO_STORE_OK");
+      await defaultSnap.snapshot.remove();
 
-      await snapRes.snapshot.destroy();
+      await snapRes.snapshot.remove();
     } finally {
       if (resumed) await resumed.destroy().catch(() => {});
       if (forked) await forked.destroy().catch(() => {});

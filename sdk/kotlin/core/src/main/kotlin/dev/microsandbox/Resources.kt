@@ -857,9 +857,13 @@ data class SandboxMetrics(
 }
 
 enum class SandboxStatus(val wireValue: String) {
+    CREATED("created"),
+    STARTING("starting"),
     RUNNING("running"),
+    DRAINING("draining"),
+    PAUSED("paused"),
     STOPPED("stopped"),
-    SUSPENDED("suspended");
+    CRASHED("crashed");
 
     companion object {
         fun fromWire(value: String?): SandboxStatus =
@@ -920,10 +924,13 @@ data class SandboxModificationPlan(
     val memoryMib: Int? = null,
 ) {
     companion object {
-        fun fromJson(obj: JsonObject): SandboxModificationPlan = SandboxModificationPlan(
-            cpus = obj.int("cpus"),
-            memoryMib = obj.int("memoryMib"),
-        )
+        fun fromJson(obj: JsonObject): SandboxModificationPlan {
+            val resizeStatus = obj.obj("resizeStatus")
+            return SandboxModificationPlan(
+                cpus = obj.int("cpus") ?: resizeStatus?.int("cpus"),
+                memoryMib = obj.int("memoryMib") ?: resizeStatus?.int("memoryMib"),
+            )
+        }
     }
 }
 

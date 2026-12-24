@@ -266,25 +266,25 @@ void main() {
         final earlyExit = await ptyCancel.wait().timeout(const Duration(seconds: 20));
         expect(earlyExit, 7);
 
-        // 5. Live suspend + resume preserving guest state across VM restart.
+        // 5. Live snapshot + stop + Sandbox.restore preserving guest state.
         await fs.writeString('/tmp/survived.txt', 'checkpoint-state-42');
-        final suspended = await sb.suspend(snapshotId: 'dart-e2e-snap');
-        expect(suspended.snapshotId, 'dart-e2e-snap');
-        expect(suspended.bytes, greaterThan(0));
+        final snap = await sb.snapshot('dart-e2e-snap');
+        expect(snap.sizeBytes, greaterThan(0));
+        await sb.stop();
         active = null;
 
-        final resumed = await Sandbox.builder('dart-live-e2e')
-            .image('alpine')
-            .memory(128.mib)
-            .disableNetwork()
-            .resume(snapshotId: 'dart-e2e-snap');
-        active = resumed;
+        final restored = await Sandbox.restore(
+          snap.id,
+          name: 'dart-live-e2e-restored',
+          disableNetwork: true,
+        );
+        active = restored;
 
         expect(
-          await resumed.fs().readToString('/tmp/survived.txt'),
+          await restored.fs().readToString('/tmp/survived.txt'),
           'checkpoint-state-42',
         );
-        final check = await resumed.exec('echo', ['resumed-ok']);
+        final check = await restored.exec('echo', ['resumed-ok']);
         expect(check.stdout().trim(), 'resumed-ok');
       } finally {
         if (active != null) {

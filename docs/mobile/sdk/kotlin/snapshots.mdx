@@ -3,27 +3,27 @@ title: "Snapshots"
 description: "Save a running sandbox and resume it later in Android."
 ---
 
-## Suspend and resume across app lifecycle
+## Pause, resume, and background checkpointing
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">resume()</span>
 
 ```kotlin
-suspend fun suspend(snapshotId: String = name): SuspendResult
-suspend fun resume(snapshotId: String): Sandbox
+suspend fun pause()
+suspend fun resume()
 ```
 
-Persist guest memory to your app's `snapshotDir` (`<filesDir>/msb-snapshots` by default) and release RAM when backgrounding, then resume later without cold-booting. `suspend` returns `SuspendResult` (`snapshotId`, `bytes`).
+Pause a running sandbox in memory without destroying its VM state, then resume it in place. To persist guest memory to your app's `snapshotDir` (`<filesDir>/msb-snapshots` by default) and release RAM when backgrounding, call `sb.snapshot(group)`, `sb.stop()`, and later `Sandbox.restore(group)`.
 
 <Accordion title="Example">
 
 ```kotlin
-val saved = sb.suspend("primary")
-println("Saved ${saved.snapshotId} (${saved.bytes} bytes)")
+val saved = sb.snapshot("primary")
+sb.stop()
+println("Saved ${saved.group}/${saved.name} (${saved.sizeBytes} bytes)")
 
-val resumed = Sandbox.builder("workspace")
-    .image("alpine")
-    .memory(256.MiB)
-    .resume(saved.snapshotId)
+val resumed = Sandbox.restore(saved.group)
+    .name("workspace")
+    .restore()
 ```
 
 </Accordion>
@@ -64,26 +64,26 @@ println("Captured ${result.group}/${result.name} (${result.sizeBytes} bytes)")
 
 ## Restore and fork
 
-#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restoreFrom()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+#### <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
 
 ```kotlin
-fun restoreFrom(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder
-fun restoreFrom(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder
+fun restore(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder
+fun restore(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder
 suspend fun fork(newName: String): Sandbox
 ```
 
-Boot a new sandbox from a `Snapshot` handle or by snapshot name/ID with `Sandbox.restoreFrom(...)`, apply overrides on `RestoreBuilder` (`.name(...)`, `.hostname(...)`, `.workdir(...)`, `.shell(...)`, `.entrypoint(...)`, `.cmd(...)`, `.env(...)`, `.envs(...)`, `.label(...)`, `.labels(...)`, `.cpus(...)`, `.memory(...)`, `.maxCpus(...)`, `.maxMemory(...)`, `.disableNetwork()`, `.networkPolicy(...)`, `.proxy { ... }`, `.security(...)`, `.maxDurationSeconds(...)`, `.idleTimeoutSeconds(...)`, `.diskOnly()`), and call `.restore()`. Use `sb.fork(newName)` to clone a running sandbox in one step.
+Boot a new sandbox from a `Snapshot` handle or by snapshot name/ID with `Sandbox.restore(...)`, apply overrides on `RestoreBuilder` (`.name(...)`, `.hostname(...)`, `.workdir(...)`, `.shell(...)`, `.entrypoint(...)`, `.cmd(...)`, `.env(...)`, `.envs(...)`, `.label(...)`, `.labels(...)`, `.cpus(...)`, `.memory(...)`, `.maxCpus(...)`, `.maxMemory(...)`, `.disableNetwork()`, `.networkPolicy(...)`, `.proxy { ... }`, `.security(...)`, `.maxDurationSeconds(...)`, `.idleTimeoutSeconds(...)`, `.diskOnly()`), and call `.restore()`. Use `sb.fork(newName)` to clone a running sandbox in one step.
 
 <Accordion title="Example">
 
 ```kotlin
-val restored = Sandbox.restoreFrom(result.snapshot)
+val restored = Sandbox.restore(result.snapshot)
     .name("workspace-branch")
     .env("MODE", "test")
     .disableNetwork()
     .restore()
 
-val byId = Sandbox.restoreFrom("baseline/after-deps")
+val byId = Sandbox.restore("baseline/after-deps")
     .name("workspace-branch-2")
     .restore()
 

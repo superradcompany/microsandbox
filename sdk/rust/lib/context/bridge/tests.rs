@@ -306,3 +306,223 @@ async fn portable_fixture_matches_builders_and_indexed_errors() {
     assert!(!other.substitution.headers);
     assert!(other.substitution.body);
 }
+
+#[tokio::test]
+async fn portable_sandbox_serialization_preserves_execution_mounts_and_secrets() {
+    let transport = RecordingBridge::new();
+    let ctx: Arc<dyn Context> = BridgeContext::new(transport);
+    let spec = json!({
+        "name": "portable-roundtrip",
+        "image": "alpine",
+        "cpus": 2,
+        "memoryMib": 192,
+        "hostname": "guest-host",
+        "workdir": "/tmp",
+        "user": "1000",
+        "shell": "/bin/ash",
+        "env": { "APP_ENV": "prod" },
+        "volumes": [
+            { "kind": "named", "name": "cache", "guest": "/cache", "readonly": true, "namedMode": "create", "namedKind": "dir", "quotaMib": 16, "overrideUid": 123, "overrideGid": 456 },
+            { "kind": "named", "name": "diskvol", "guest": "/disk", "namedMode": "ensure-exists", "namedKind": "disk", "sizeMib": 32 }
+        ],
+        "init": { "cmd": "/sbin/my-init", "args": ["--fast"], "env": { "INIT_MODE": "1" } },
+        "patches": [
+            { "kind": "text", "path": "/etc/hello.txt", "content": "hi-from-rust", "replace": true }
+        ],
+        "rootDisk": { "kind": "flat", "sizeMib": 96 },
+        "security": "restricted",
+        "network": {
+            "enabled": true,
+            "strict": true,
+            "tls": { "enabled": true, "blockQuic": false },
+            "secrets": [{
+                "envVar": "API_TOKEN",
+                "value": "sk-live-test",
+                "placeholder": "msb-ph",
+                "allowedHosts": ["api.example.com"],
+                "allowedHostPatterns": ["*.api.example.com"],
+                "passthroughHosts": ["proxy.example.com"],
+                "substitution": { "headers": true, "headerFields": ["authorization"], "query": false, "body": false }
+            }]
+        }
+    });
+    let built = super::build_portable_sandbox_config(Arc::clone(&ctx), &spec)
+        .await
+        .unwrap();
+    let wire = super::portable::sandbox_config_to_portable_json(&built).unwrap();
+
+    assert_eq!(wire["name"], "portable-roundtrip");
+    assert_eq!(wire["image"], "alpine");
+    assert_eq!(wire["cpus"], 2);
+    assert_eq!(wire["memoryMib"], 192);
+    assert_eq!(wire["hostname"], "guest-host");
+    assert_eq!(wire["workdir"], "/tmp");
+    assert_eq!(wire["user"], "1000");
+    assert_eq!(wire["shell"], "/bin/ash");
+    assert_eq!(wire["env"]["APP_ENV"], "prod");
+    assert_eq!(wire["security"], "restricted");
+    assert_eq!(wire["init"]["cmd"], "/sbin/my-init");
+    assert_eq!(wire["init"]["args"][0], "--fast");
+    assert_eq!(wire["init"]["env"]["INIT_MODE"], "1");
+    assert_eq!(wire["patches"][0]["kind"], "text");
+    assert_eq!(wire["patches"][0]["path"], "/etc/hello.txt");
+    assert_eq!(wire["patches"][0]["content"], "hi-from-rust");
+    assert_eq!(wire["rootDisk"]["kind"], "flat");
+    assert_eq!(wire["rootDisk"]["sizeMib"], 96);
+    assert_eq!(wire["network"]["tls"]["blockQuic"], false);
+
+    // Also verify tmpfs rootDisk round-trips cleanly without patches.
+    let tmpfs_spec = json!({
+        "name": "portable-tmpfs",
+        "image": "alpine",
+        "rootDisk": { "kind": "tmpfs", "sizeMib": 64 }
+    });
+    let tmpfs_built = super::build_portable_sandbox_config(Arc::clone(&ctx), &tmpfs_spec)
+        .await
+        .unwrap();
+    let tmpfs_wire = super::portable::sandbox_config_to_portable_json(&tmpfs_built).unwrap();
+    assert_eq!(tmpfs_wire["rootDisk"]["kind"], "tmpfs");
+    assert_eq!(tmpfs_wire["rootDisk"]["sizeMib"], 64);
+
+    // Existing named mount with default namedKind="dir" (emitted by TS/Swift/Kotlin builders)
+    // must validate cleanly, while conflicting top-level vs nested rootDisk must fail.
+    let existing_named = super::build_portable_sandbox_config(
+        Arc::clone(&ctx),
+        &json!({
+            "name": "portable-existing-named",
+            "image": "alpine",
+            "volumes": [{ "kind": "named", "name": "before", "guest": "/before", "namedMode": "existing", "namedKind": "dir" }]
+        }),
+    )
+    .await
+    .unwrap();
+    let existing_wire = super::portable::sandbox_config_to_portable_json(&existing_named).unwrap();
+    assert_eq!(existing_wire["volumes"][0]["namedMode"], "existing");
+
+    // Custom nat64Prefix and sandbox-wide secretPassthroughHosts round-trip through portable JSON,
+    // and unrepresentable multi-prefix / empty nat64_prefixes fail explicitly.
+    let net_custom = super::build_portable_sandbox_config(
+        Arc::clone(&ctx),
+        &json!({
+            "name": "portable-net-custom",
+            "image": "alpine",
+            "network": {
+                "enabled": true,
+                "nat64Prefix": "2001:db8:64::/96",
+                "secretPassthroughHosts": ["proxy.example.com", "*.internal.example.com"]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let net_custom_wire = super::portable::sandbox_config_to_portable_json(&net_custom).unwrap();
+    assert_eq!(
+        net_custom_wire["network"]["nat64Prefix"],
+        "2001:db8:64::/96"
+    );
+    assert_eq!(
+        net_custom_wire["network"]["secretPassthroughHosts"],
+        json!(["proxy.example.com", "*.internal.example.com"])
+    );
+    let mut multi_nat64 = net_custom.clone();
+    multi_nat64
+        .spec
+        .network
+        .nat64_prefixes
+        .push("2001:db8:65::/96".parse().unwrap());
+    assert!(matches!(
+        super::portable::sandbox_config_to_portable_json(&multi_nat64),
+        Err(crate::MicrosandboxError::InvalidConfig(_))
+    ));
+    let mut empty_nat64 = net_custom;
+    empty_nat64.spec.network.nat64_prefixes.clear();
+    assert!(matches!(
+        super::portable::sandbox_config_to_portable_json(&empty_nat64),
+        Err(crate::MicrosandboxError::InvalidConfig(_))
+    ));
+
+    // Invalid rootDisk combinations must fail instead of silently discarding caller options.
+    for bad in [
+        json!({ "name": "bad-rd-1", "image": "alpine", "rootDisk": { "kind": "tmpfs", "path": "/tmp/x.img" } }),
+        json!({ "name": "bad-rd-2", "image": "alpine", "rootDisk": { "kind": "tmpfs", "format": "raw" } }),
+        json!({ "name": "bad-rd-3", "imageConfig": { "kind": "bind", "path": "/tmp/root" }, "rootDisk": { "kind": "tmpfs", "sizeMib": 32 } }),
+        json!({ "name": "bad-rd-4", "image": "alpine", "volumes": [{ "kind": "named", "name": "v", "guest": "/v", "namedMode": "existing", "quotaMib": 4 }] }),
+        json!({ "name": "bad-rd-5", "image": "alpine", "rootDisk": { "kind": "tmpfs", "sizeMib": 64 }, "imageConfig": { "kind": "oci", "reference": "alpine", "rootDisk": { "kind": "flat", "sizeMib": 96 } } }),
+        json!({ "name": "bad-init-cwd", "image": "alpine", "init": { "cmd": "/sbin/init", "cwd": "/tmp" } }),
+        json!({ "name": "bad-uid-only", "image": "alpine", "volumes": [{ "kind": "owned", "guest": "/own", "overrideUid": 123 }] }),
+    ] {
+        let err = super::build_portable_sandbox_config(Arc::clone(&ctx), &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            super::bridge_error_code(&err),
+            "INVALID_CONFIG",
+            "{bad}: {err}"
+        );
+    }
+
+    assert_eq!(wire["volumes"][0]["kind"], "named");
+    assert_eq!(wire["volumes"][0]["name"], "cache");
+    assert_eq!(wire["volumes"][0]["guest"], "/cache");
+    assert_eq!(wire["volumes"][0]["readonly"], true);
+    assert_eq!(wire["volumes"][0]["namedMode"], "create");
+    assert_eq!(wire["volumes"][0]["namedKind"], "dir");
+    assert_eq!(wire["volumes"][0]["quotaMib"], 16);
+    assert_eq!(wire["volumes"][0]["overrideUid"], 123);
+    assert_eq!(wire["volumes"][0]["overrideGid"], 456);
+    assert_eq!(wire["volumes"][1]["namedMode"], "ensure-exists");
+    assert_eq!(wire["volumes"][1]["namedKind"], "disk");
+    assert_eq!(wire["volumes"][1]["sizeMib"], 32);
+    assert_eq!(wire["network"]["strict"], true);
+    assert_eq!(wire["network"]["secrets"][0]["envVar"], "API_TOKEN");
+    assert_eq!(wire["network"]["secrets"][0]["value"], "sk-live-test");
+    assert_eq!(
+        wire["network"]["secrets"][0]["allowedHosts"][0],
+        "api.example.com"
+    );
+    assert_eq!(
+        wire["network"]["secrets"][0]["allowedHostPatterns"][0],
+        "*.api.example.com"
+    );
+    assert_eq!(
+        wire["network"]["secrets"][0]["passthroughHosts"][0],
+        "proxy.example.com"
+    );
+    assert_eq!(
+        wire["network"]["secrets"][0]["substitution"]["headerFields"][0],
+        "authorization"
+    );
+}
+
+#[test]
+fn portable_volume_config_rejects_malformed_fields_and_uses_builder() {
+    let valid = super::build_portable_volume_config(&json!({
+        "name": "vol-ok",
+        "kind": "dir",
+        "quotaMib": 64,
+        "labels": { "team": "infra" }
+    }))
+    .unwrap();
+    assert_eq!(valid.name, "vol-ok");
+    assert_eq!(valid.quota_mib, Some(64));
+    assert_eq!(valid.labels, vec![("team".to_owned(), "infra".to_owned())]);
+
+    for bad in [
+        json!(["foo", "dir", null, null, {}]),
+        json!("not-an-object"),
+        json!({ "name": "vol-bad", "quotaMib": "not-a-number" }),
+        json!({ "name": "vol-bad", "quotaMib": -5 }),
+        json!({ "name": "vol-bad", "quotaMib": 0 }),
+        json!({ "name": "vol-bad", "sizeMib": "huge" }),
+        json!({ "name": "vol-bad", "kind": "tmpfs" }),
+        json!({ "name": "vol-bad", "labels": { "bad": 123 } }),
+        json!({ "name": "vol-bad", "unknownField": true }),
+    ] {
+        let err = super::build_portable_volume_config(&bad).unwrap_err();
+        assert_eq!(
+            super::bridge_error_code(&err),
+            "INVALID_CONFIG",
+            "{bad}: {err}"
+        );
+    }
+}

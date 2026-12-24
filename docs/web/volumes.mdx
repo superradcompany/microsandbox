@@ -122,15 +122,15 @@ const sb = await Sandbox.builder("app")
 
 ## Tmpfs
 
-An in-memory filesystem that disappears when the sandbox stops. Useful for scratch space, build artifacts, or temporary files that do not need to outlive the sandbox.
+An in-memory filesystem that disappears when the sandbox stops. Useful for scratch space, build artifacts, or temporary files that do not need to outlive the sandbox. Fixed `.size(...)` caps on tmpfs volumes are rejected on the Wasm runtime.
 
 <CodeGroup>
 ```typescript TypeScript
-import { MiB, Sandbox } from "@microsandbox/wasm";
+import { Sandbox } from "@microsandbox/wasm";
 
 const sb = await Sandbox.builder("scratch-demo")
   .image("alpine")
-  .volume("/scratch", (m) => m.tmpfs().size(MiB(64)))
+  .volume("/scratch", (m) => m.tmpfs())
   .create();
 ```
 
@@ -139,7 +139,7 @@ import 'package:microsandbox_flutter/microsandbox_flutter.dart';
 
 final sb = await Sandbox.builder('scratch-demo')
     .image('alpine')
-    .volume('/scratch', (m) => m.tmpfs().size(64.mib))
+    .volume('/scratch', (m) => m.tmpfs())
     .create();
 ```
 </CodeGroup>

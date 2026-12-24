@@ -6,6 +6,7 @@
 import type { BlockDevice, DiskSpec, NetBackend, NetSpec } from "unkernel";
 
 import { bytesToBase64 } from "./base64.js";
+import { InvalidConfigError, NetworkBuilderError, UnsupportedError } from "./errors.js";
 import { MemoryShare, OpfsShare, SingleFileShare, type MemoryTreeEntry } from "./p9-server.js";
 import type {
   ExecRlimit,
@@ -31,7 +32,7 @@ export interface BuiltRootDiskConfig {
 }
 
 export class RootDiskBuilder {
-  private _kind: RootDiskKind = "tmpfs";
+  private _kind: RootDiskKind = "managed";
   private _sizeMib?: number;
   private _path?: string;
   private _format?: "raw" | "qcow2";
@@ -157,7 +158,7 @@ export class ImageBuilder {
 
   rootDisk(sizeOrConfigure: number | ((d: RootDiskBuilder) => RootDiskBuilder)): this {
     if (typeof sizeOrConfigure === "number") {
-      this._rootDisk = new RootDiskBuilder().tmpfs().size(sizeOrConfigure).build();
+      this._rootDisk = new RootDiskBuilder().size(sizeOrConfigure).build();
     } else {
       this._rootDisk = sizeOrConfigure(new RootDiskBuilder()).build();
     }
@@ -281,7 +282,7 @@ export interface VolumeMount {
 }
 
 export class MountBuilder {
-  private _kind: VolumeMount["kind"] = "tmpfs";
+  private _kind?: VolumeMount["kind"];
   private _readonly = false;
   private _noexec = false;
   private _nosuid = false;
@@ -360,7 +361,7 @@ export class MountBuilder {
   named(name: string): this {
     this._kind = "named";
     this._name = name;
-    this._namedMode = "ensure-exists";
+    this._namedMode = "existing";
     return this;
   }
 
@@ -374,7 +375,7 @@ export class MountBuilder {
 
   namedWith(
     name: string,
-    mode: "existing" | "create" | "ensure-exists" = "ensure-exists",
+    mode: "existing" | "create" | "ensure-exists" = "existing",
     kind: "dir" | "directory" | "disk" = "dir",
     sizeMib?: number,
     quotaMib?: number,
@@ -456,6 +457,11 @@ export class MountBuilder {
   }
 
   build(): VolumeMount {
+    if (!this._kind) {
+      throw new InvalidConfigError(
+        `volume mount "${this.guestPath}" requires a mount source (.named(), .owned(), .tmpfs(), .bind(), .disk(), .memory(), .opfs(), .file(), or .share())`,
+      );
+    }
     return {
       kind: this._kind,
       guest: this.guestPath,
@@ -560,6 +566,7 @@ export class PatchBuilder {
 // ---------------------------------------------------------------------------
 
 export type RegistryAuth =
+  | { kind: "anonymous" }
   | { kind: "basic"; username: string; password: string }
   | { kind: "bearer"; token: string };
 
@@ -615,6 +622,20 @@ export class RegistryConfigBuilder {
 export type PolicyAction = "allow" | "deny";
 export type RuleDirection = "egress" | "ingress" | "any";
 export type ViolationAction = "block" | "block-and-log" | "block-and-terminate";
+export type DestinationGroup =
+  | "private"
+  | "loopback"
+  | "link-local"
+  | "metadata"
+  | "multicast"
+  | "host"
+  | "public";
+export type NetworkProfile = "public" | "private" | "host";
+
+export interface PortRangeSpec {
+  readonly start: number;
+  readonly end: number;
+}
 
 export interface BuiltNetworkPolicyDestination {
   readonly kind: "ip" | "cidr" | "domain" | "domainSuffix" | "group" | "any";
@@ -629,7 +650,7 @@ export interface BuiltNetworkPolicyRule {
   readonly direction: RuleDirection;
   readonly destination: BuiltNetworkPolicyDestination;
   readonly protocols: readonly string[];
-  readonly ports: readonly { readonly start: number; readonly end: number }[];
+  readonly ports: readonly PortRangeSpec[];
   readonly action: PolicyAction;
 }
 
@@ -638,6 +659,76 @@ export interface BuiltNetworkPolicy {
   readonly defaultIngress: PolicyAction;
   readonly rules: readonly BuiltNetworkPolicyRule[];
 }
+
+const EMPTY_LIST = Object.freeze([]) as readonly never[];
+
+export const Destination = {
+  any: (): BuiltNetworkPolicyDestination => ({ kind: "any" }),
+  cidr: (cidr: string): BuiltNetworkPolicyDestination => ({ kind: "cidr", cidr }),
+  domain: (domain: string): BuiltNetworkPolicyDestination => ({ kind: "domain", domain }),
+  domainSuffix: (suffix: string): BuiltNetworkPolicyDestination => ({ kind: "domainSuffix", suffix }),
+  group: (group: DestinationGroup): BuiltNetworkPolicyDestination => ({ kind: "group", group }),
+} as const;
+
+export const PortRange = {
+  single: (port: number): PortRangeSpec => ({ start: port, end: port }),
+  range: (start: number, end: number): PortRangeSpec => ({ start, end }),
+} as const;
+
+const allowDnsRule = (): BuiltNetworkPolicyRule => ({
+  direction: "egress",
+  destination: { kind: "group", group: "host" },
+  protocols: ["udp", "tcp"],
+  ports: [{ start: 53, end: 53 }],
+  action: "allow",
+});
+
+export const Rule = {
+  allowEgress: (destination: BuiltNetworkPolicyDestination): BuiltNetworkPolicyRule => ({
+    direction: "egress",
+    destination,
+    protocols: EMPTY_LIST,
+    ports: EMPTY_LIST,
+    action: "allow",
+  }),
+  denyEgress: (destination: BuiltNetworkPolicyDestination): BuiltNetworkPolicyRule => ({
+    direction: "egress",
+    destination,
+    protocols: EMPTY_LIST,
+    ports: EMPTY_LIST,
+    action: "deny",
+  }),
+  allowIngress: (destination: BuiltNetworkPolicyDestination): BuiltNetworkPolicyRule => ({
+    direction: "ingress",
+    destination,
+    protocols: EMPTY_LIST,
+    ports: EMPTY_LIST,
+    action: "allow",
+  }),
+  denyIngress: (destination: BuiltNetworkPolicyDestination): BuiltNetworkPolicyRule => ({
+    direction: "ingress",
+    destination,
+    protocols: EMPTY_LIST,
+    ports: EMPTY_LIST,
+    action: "deny",
+  }),
+  allowAny: (destination: BuiltNetworkPolicyDestination): BuiltNetworkPolicyRule => ({
+    direction: "any",
+    destination,
+    protocols: EMPTY_LIST,
+    ports: EMPTY_LIST,
+    action: "allow",
+  }),
+  denyAny: (destination: BuiltNetworkPolicyDestination): BuiltNetworkPolicyRule => ({
+    direction: "any",
+    destination,
+    protocols: EMPTY_LIST,
+    ports: EMPTY_LIST,
+    action: "deny",
+  }),
+  allowDns: allowDnsRule,
+  denyDns: (): BuiltNetworkPolicyRule => ({ ...allowDnsRule(), action: "deny" }),
+} as const;
 
 export class RuleDestinationBuilder {
   private dest: BuiltNetworkPolicyDestination = { kind: "any" };
@@ -678,12 +769,12 @@ export class RuleDestinationBuilder {
 }
 
 export class RuleBuilder {
-  private _direction: RuleDirection;
+  private _direction?: RuleDirection;
   private readonly _protocols: string[] = [];
   private readonly _ports: Array<{ start: number; end: number }> = [];
   private readonly _built: BuiltNetworkPolicyRule[] = [];
 
-  constructor(direction: RuleDirection = "egress") {
+  constructor(direction?: RuleDirection) {
     this._direction = direction;
   }
 
@@ -738,6 +829,11 @@ export class RuleBuilder {
   }
 
   private push(action: PolicyAction, destination: BuiltNetworkPolicyDestination): this {
+    if (!this._direction) {
+      throw new NetworkBuilderError(
+        "network policy rule requires a direction (.egress(), .ingress(), or .any())",
+      );
+    }
     this._built.push({
       direction: this._direction,
       destination,
@@ -754,16 +850,20 @@ export class RuleBuilder {
   denyPrivate(): this { return this.push("deny", { kind: "group", group: "private" }); }
   allowLoopback(): this { return this.push("allow", { kind: "group", group: "loopback" }); }
   denyLoopback(): this { return this.push("deny", { kind: "group", group: "loopback" }); }
-  allowLinkLocal(): this { return this.push("allow", { kind: "group", group: "linkLocal" }); }
-  denyLinkLocal(): this { return this.push("deny", { kind: "group", group: "linkLocal" }); }
-  allowMeta(): this { return this.push("allow", { kind: "group", group: "meta" }); }
-  denyMeta(): this { return this.push("deny", { kind: "group", group: "meta" }); }
+  allowLinkLocal(): this { return this.push("allow", { kind: "group", group: "link-local" }); }
+  denyLinkLocal(): this { return this.push("deny", { kind: "group", group: "link-local" }); }
+  allowMeta(): this { return this.push("allow", { kind: "group", group: "metadata" }); }
+  denyMeta(): this { return this.push("deny", { kind: "group", group: "metadata" }); }
   allowMulticast(): this { return this.push("allow", { kind: "group", group: "multicast" }); }
   denyMulticast(): this { return this.push("deny", { kind: "group", group: "multicast" }); }
   allowHost(): this { return this.push("allow", { kind: "group", group: "host" }); }
   denyHost(): this { return this.push("deny", { kind: "group", group: "host" }); }
-  allowLocal(): this { return this.push("allow", { kind: "group", group: "local" }); }
-  denyLocal(): this { return this.push("deny", { kind: "group", group: "local" }); }
+  allowLocal(): this {
+    return this.allowLoopback().allowLinkLocal().allowHost();
+  }
+  denyLocal(): this {
+    return this.denyLoopback().denyLinkLocal().denyHost();
+  }
 
   allowDomain(name: string): this { return this.push("allow", { kind: "domain", domain: name }); }
   denyDomain(name: string): this { return this.push("deny", { kind: "domain", domain: name }); }
@@ -828,7 +928,7 @@ export class NetworkPolicyBuilder {
   }
 
   rule(configure: (rb: RuleBuilder) => RuleBuilder): this {
-    this._rules.push(...configure(new RuleBuilder("egress")).buildRules());
+    this._rules.push(...configure(new RuleBuilder()).buildRules());
     return this;
   }
 
@@ -856,8 +956,16 @@ export class NetworkPolicyBuilder {
   }
 }
 
-export class NetworkPolicy {
-  constructor(readonly spec: BuiltNetworkPolicy) {}
+export class NetworkPolicy implements BuiltNetworkPolicy {
+  readonly defaultEgress: PolicyAction;
+  readonly defaultIngress: PolicyAction;
+  readonly rules: readonly BuiltNetworkPolicyRule[];
+
+  constructor(readonly spec: BuiltNetworkPolicy) {
+    this.defaultEgress = spec.defaultEgress;
+    this.defaultIngress = spec.defaultIngress;
+    this.rules = spec.rules;
+  }
 
   static builder(): NetworkPolicyBuilder {
     return new NetworkPolicyBuilder();
@@ -871,13 +979,29 @@ export class NetworkPolicy {
     return new NetworkPolicy(new NetworkPolicyBuilder().defaultDeny().build());
   }
 
+  /** Build a canonical deny-by-default policy from composable profiles (`"public"`, `"private"`, `"host"`). */
+  static fromProfiles(profiles: Iterable<NetworkProfile>): NetworkPolicy {
+    const requested = new Set(profiles);
+    const canonical: readonly NetworkProfile[] = ["public", "private", "host"];
+    for (const profile of requested) {
+      if (!canonical.includes(profile)) {
+        throw new RangeError(`unknown network profile: ${String(profile)}`);
+      }
+    }
+    return new NetworkPolicy({
+      defaultEgress: "deny",
+      defaultIngress: "allow",
+      rules: [
+        ...(requested.size > 0 ? [Rule.allowDns()] : []),
+        ...canonical
+          .filter((profile) => requested.has(profile))
+          .map((group) => Rule.allowEgress({ kind: "group", group })),
+      ],
+    });
+  }
+
   static publicOnly(): NetworkPolicy {
-    return new NetworkPolicy(
-      new NetworkPolicyBuilder()
-        .defaultDeny()
-        .egress((r) => r.denyPrivate().denyLoopback().denyLinkLocal().denyMeta().allowPublic())
-        .build(),
-    );
+    return NetworkPolicy.fromProfiles(["public"]);
   }
 }
 
@@ -925,7 +1049,7 @@ export interface HttpConfig {
 
 export class HttpBuilder {
   private _denyResponse = true;
-  private _denyResponseFormat: "text" | "json" = "text";
+  private _denyResponseFormat: "text" | "json" = "json";
   private _networkDenyMessage?: string;
   private _secretDenyMessage?: string;
 
@@ -1074,7 +1198,7 @@ export class SecretBuilder {
   violationAction(action: ViolationAction): this { this._violationAction = action; return this; }
 
   build(): SecretEntry {
-    const placeholder = this._placeholder || `__MSB_SECRET_${this._envVar}__`;
+    const placeholder = this._placeholder || `$MSB_${this._envVar}`;
     return {
       envVar: this._envVar,
       value: this._value,
@@ -1191,6 +1315,46 @@ export class NetworkRateLimiterBuilder {
   }
 }
 
+export type SecretSource =
+  | { readonly kind: "env"; readonly var: string }
+  | { readonly kind: "store"; readonly reference: string };
+
+export const SecretSource = {
+  env(variable: string): Extract<SecretSource, { kind: "env" }> {
+    return { kind: "env", var: variable };
+  },
+  store(reference: string): Extract<SecretSource, { kind: "store" }> {
+    return { kind: "store", reference };
+  },
+} as const;
+
+export interface BuiltSecretsConfig {
+  readonly passthroughHosts: readonly string[];
+  readonly violationAction?: ViolationAction;
+}
+
+export class SecretsBuilder {
+  private readonly _passthroughHosts: string[] = [];
+  private _violationAction?: ViolationAction;
+
+  allowPlaceholdersFor(host: string): this {
+    this._passthroughHosts.push(host);
+    return this;
+  }
+
+  violationAction(action: ViolationAction): this {
+    this._violationAction = action;
+    return this;
+  }
+
+  build(): BuiltSecretsConfig {
+    return {
+      passthroughHosts: [...this._passthroughHosts],
+      ...(this._violationAction ? { violationAction: this._violationAction } : {}),
+    };
+  }
+}
+
 export interface OutboundProxy {
   readonly kind: "httpConnect" | "socks4" | "socks5";
   readonly address: string;
@@ -1205,7 +1369,10 @@ export class HttpConnectProxyBuilder {
 
   constructor(private readonly address: string) {}
 
-  credentials(username: string, password: { kind: "env"; var: string }): this {
+  credentials(username: string, password: SecretSource): this {
+    if (password.kind === "store") {
+      throw new UnsupportedError("SecretSource.store() is not supported on the wasm runtime");
+    }
     this._username = username;
     this._passwordEnvVar = password.var;
     return this;
@@ -1244,7 +1411,10 @@ export class Socks5ProxyBuilder {
   private _passwordEnvVar?: string;
   constructor(private readonly address: string) {}
 
-  credentials(username: string, password: { kind: "env"; var: string }): this {
+  credentials(username: string, password: SecretSource): this {
+    if (password.kind === "store") {
+      throw new UnsupportedError("SecretSource.store() is not supported on the wasm runtime");
+    }
     this._username = username;
     this._passwordEnvVar = password.var;
     return this;
@@ -1281,6 +1451,7 @@ export interface NetworkConfig {
   readonly tls?: TlsConfig;
   readonly http?: HttpConfig;
   readonly secrets: readonly SecretEntry[];
+  readonly secretPassthroughHosts?: readonly string[];
   readonly secretViolationAction?: ViolationAction;
   readonly interfaceOverrides?: InterfaceOverrides;
   readonly maxTcpConnections?: number;
@@ -1310,6 +1481,7 @@ export class NetworkBuilder {
   private _tls?: TlsConfig;
   private _http?: HttpConfig;
   private readonly _secrets: SecretEntry[] = [];
+  private readonly _secretPassthroughHosts: string[] = [];
   private _secretViolationAction?: ViolationAction;
   private _interface?: InterfaceOverrides;
   private _maxTcp?: number;
@@ -1404,6 +1576,12 @@ export class NetworkBuilder {
     this._secrets.push(configure(new SecretBuilder()).build());
     return this;
   }
+  secrets(configure: (b: SecretsBuilder) => SecretsBuilder): this {
+    const built = configure(new SecretsBuilder()).build();
+    this._secretPassthroughHosts.push(...built.passthroughHosts);
+    if (built.violationAction) this._secretViolationAction = built.violationAction;
+    return this;
+  }
   secretEnv(envVar: string, value: string, placeholder: string, allowedHost: string): this {
     this._secrets.push(
       new SecretBuilder().env(envVar).value(value).placeholder(placeholder).allow(allowedHost).build(),
@@ -1458,6 +1636,9 @@ export class NetworkBuilder {
       ...(this._tls ? { tls: this._tls } : {}),
       ...(this._http ? { http: this._http } : {}),
       secrets: [...this._secrets],
+      ...(this._secretPassthroughHosts.length > 0
+        ? { secretPassthroughHosts: [...this._secretPassthroughHosts] }
+        : {}),
       ...(this._secretViolationAction ? { secretViolationAction: this._secretViolationAction } : {}),
       ...(this._interface ? { interfaceOverrides: this._interface } : {}),
       ...(this._maxTcp !== undefined ? { maxTcpConnections: this._maxTcp } : {}),

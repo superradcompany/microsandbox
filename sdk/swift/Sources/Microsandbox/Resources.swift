@@ -129,6 +129,16 @@ public final class VolumeBuilder: @unchecked Sendable {
         return self
     }
 
+    @discardableResult public func directory() -> Self {
+        withLock { _kind = .dir }
+        return self
+    }
+
+    @discardableResult public func disk() -> Self {
+        withLock { _kind = .disk }
+        return self
+    }
+
     @discardableResult public func kind(_ kind: VolumeKind) -> Self {
         withLock { _kind = kind }
         return self
@@ -432,12 +442,17 @@ public struct RestoreOverrides: Sendable, Codable, Equatable {
 /// Fluent builder for restoring a ``Sandbox`` from a ``Snapshot``.
 public final class RestoreBuilder: @unchecked Sendable {
     private let lock = NSLock()
-    private let snapshot: Snapshot
+    private let snapshotId: String
     private let engine: any SandboxEngine
     private var overrides = RestoreOverrides()
 
     public init(snapshot: Snapshot, engine: any SandboxEngine) {
-        self.snapshot = snapshot
+        self.snapshotId = snapshot.id
+        self.engine = engine
+    }
+
+    public init(snapshotId: String, engine: any SandboxEngine) {
+        self.snapshotId = snapshotId
         self.engine = engine
     }
 
@@ -487,7 +502,7 @@ public final class RestoreBuilder: @unchecked Sendable {
 
     public func restore() async throws -> Sandbox {
         let ov = buildOverrides()
-        let created = try await engine.restoreSnapshot(snapshot: snapshot.id, overrides: ov)
+        let created = try await engine.restoreSnapshot(snapshot: snapshotId, overrides: ov)
         return Sandbox(
             id: created.sandboxId,
             name: created.name,
@@ -782,11 +797,15 @@ public struct SandboxMetrics: Sendable, Codable, Equatable {
     }
 }
 
-/// Lifecycle state of a sandbox.
+/// Lifecycle state of a sandbox (matching desktop `SandboxStatus`).
 public enum SandboxStatus: String, Sendable, Codable, Hashable {
+    case created
+    case starting
     case running
+    case draining
+    case paused
     case stopped
-    case suspended
+    case crashed
 }
 
 /// Summary metadata for a sandbox.
@@ -858,6 +877,30 @@ public struct SandboxModificationPlan: Sendable, Codable, Equatable {
         self.cpus = cpus
         self.memoryMib = memoryMib
     }
+
+    private struct ResizeStatusPayload: Decodable {
+        let cpus: Int?
+        let memoryMib: Int?
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case cpus
+        case memoryMib
+        case resizeStatus
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let nested = try container.decodeIfPresent(ResizeStatusPayload.self, forKey: .resizeStatus)
+        self.cpus = try container.decodeIfPresent(Int.self, forKey: .cpus) ?? nested?.cpus
+        self.memoryMib = try container.decodeIfPresent(Int.self, forKey: .memoryMib) ?? nested?.memoryMib
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(cpus, forKey: .cpus)
+        try container.encodeIfPresent(memoryMib, forKey: .memoryMib)
+    }
 }
 
 /// Liveness probe response returned by ``Sandbox/ping()``.
@@ -879,17 +922,6 @@ public struct SandboxTouchResult: Sendable, Codable, Equatable {
     public init(name: String, activitySeq: Int) {
         self.name = name
         self.activitySeq = activitySeq
-    }
-}
-
-/// Result returned by ``Sandbox/suspend(snapshotId:)``.
-public struct SuspendResult: Sendable, Codable, Equatable {
-    public let snapshotId: String
-    public let bytes: Int
-
-    public init(snapshotId: String, bytes: Int) {
-        self.snapshotId = snapshotId
-        self.bytes = bytes
     }
 }
 

@@ -25,10 +25,10 @@ On Flutter Web, `MicrosandboxFlutterWeb` registers a default `WebViewBridgeEngin
 #### <span className="msb-recv">Sandbox.</span><span className="msb-hn">builder()</span>
 
 ```dart
-static SandboxBuilder builder([String name = 'sandbox'])
+static SandboxBuilder builder(String name)
 ```
 
-Build a `SandboxConfig` using chainable setters, then call `.create([engine])` or `.resume({snapshotId, engine})`.
+Build a `SandboxConfig` using chainable setters, then call `.create([engine])`. To restore a persisted snapshot, use [`Sandbox.restore()`](/web/sdk/dart/snapshots).
 
 | Method | Description |
 |---|---|
@@ -70,27 +70,39 @@ static Future<void> remove(String name, [WebViewBridgeEngine? engine])
 
 List active sandboxes or remove a sandbox by name through the default or provided engine.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">stop()</span> / <span className="msb-hn">destroy()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">info()</span> / <span className="msb-hn">metrics()</span> / <span className="msb-hn">pause()</span> / <span className="msb-hn">resume()</span> / <span className="msb-hn">stop()</span> / <span className="msb-hn">kill()</span> / <span className="msb-hn">destroy()</span>
 
 ```dart
 Future<SandboxInfo> info()
 Future<SandboxMetrics> metrics()
+Future<void> pause()
+Future<void> resume()
 Future<void> stop()
+Future<void> kill()
 Future<void> destroy()
 ```
 
-Inspect sandbox metadata (`id`, `name`, `status`, `cpus`, `memoryMib`, `hostname`, `labels`) and resource metrics (`cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `uptimeMs`), stop cleanly, or destroy the sandbox.
+Inspect sandbox lifecycle metadata (`id`, `name`, `status`, `lastFailureMessage`, `createdAt`, `updatedAt`) and resource metrics (`cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `uptimeMs`, `timestamp`), pause/resume in memory, stop or kill, or destroy the sandbox.
 
 <Note>
 In Flutter Web's Wasm runtime, `cpuPercent` returns `0.0` and `memoryBytes` reports the configured `memoryLimitBytes` rather than live guest RSS. `uptimeMs` reports actual elapsed uptime.
 </Note>
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span>
 
 ```dart
-Future<void> rotateSecret(String secretName, String value)
-Future<void> removeSecret(String secretName)
-Future<void> setSecretAllowedHosts(String secretName, List<String> hosts)
+Future<SandboxModificationPlan> modify({
+  int? cpus,
+  int? memoryMib,
+  String? workdir,
+  Map<String, String>? env,
+  List<String>? envRemove,
+  Map<String, String>? labels,
+  List<String>? labelsRemove,
+  List<SecretModification>? secrets,
+  List<String>? secretsRemove,
+  bool? dryRun,
+})
 ```
 
-Rotate a secret's real host-side value, revoke a secret, or update its host allow-list on a running sandbox without restarting the guest. Requires an active browser Wisp relay and secrets engine; throws `MicrosandboxException` with `MicrosandboxErrorCode.unsupported` otherwise.
+Update a running sandbox live without restarting the guest (resize CPUs or memory, update environment variables or labels, or rotate/re-scope/revoke secrets). Modifying secrets requires an active browser Wisp relay and secrets engine; throws `MicrosandboxException` with `MicrosandboxErrorCode.unsupported` otherwise.

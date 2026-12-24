@@ -566,12 +566,4 @@ class SandboxBuilder {
   /// Create and boot the sandbox using [engine] (or [Microsandbox.defaultEngine]).
   Future<Sandbox> create([WebViewBridgeEngine? engine]) =>
       (engine ?? Microsandbox.requireDefaultEngine()).create(build());
-
-  /// Resume a previously suspended sandbox snapshot using [engine] (or
-  /// [Microsandbox.defaultEngine]). Defaults [snapshotId] to the sandbox name.
-  Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine}) {
-    final config = build();
-    return (engine ?? Microsandbox.requireDefaultEngine())
-        .resume(config, snapshotId: snapshotId ?? config.name);
-  }
 }

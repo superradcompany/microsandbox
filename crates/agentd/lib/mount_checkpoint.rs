@@ -6,8 +6,6 @@ use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 use std::process;
-#[cfg(feature = "wasm")]
-use std::str;
 use std::{
     collections::BTreeSet,
     ffi::{CString, OsStr},
@@ -15,6 +13,7 @@ use std::{
     io,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::Path,
+    str,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -70,7 +69,7 @@ impl P9RefObserver {
         let mut runtime_dev = None;
         let mut mount_roots: HashMap<(u64, u64), Vec<String>> = HashMap::new();
 
-        for (tag, mountpoint) in parse_p9_mounts_bytes(mounts) {
+        for (tag, mountpoint) in parse_p9_mounts_bytes(mounts)? {
             let meta = fs::metadata(Path::new(OsStr::from_bytes(&mountpoint)))?;
             if tag == RUNTIME_FS_TAG {
                 runtime_dev = Some(meta.dev());
@@ -82,6 +81,13 @@ impl P9RefObserver {
             }
         }
 
+        if runtime_dev.is_none() && mount_roots.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no 9p host shares found in mountinfo",
+            ));
+        }
+
         Ok(Self {
             runtime_dev,
             mount_roots,
@@ -90,8 +96,14 @@ impl P9RefObserver {
         })
     }
 
-    fn has_targets(&self) -> bool {
-        self.runtime_dev.is_some() || !self.mount_roots.is_empty()
+    fn require_runtime_share(self) -> io::Result<Self> {
+        if self.runtime_dev.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected 9p runtime share `{RUNTIME_FS_TAG}` missing from mountinfo"),
+            ));
+        }
+        Ok(self)
     }
 
     fn observe_all(self) -> io::Result<ActiveHostShareRefs> {
@@ -103,10 +115,6 @@ impl P9RefObserver {
         proc_root: &Path,
         self_pid: u32,
     ) -> io::Result<ActiveHostShareRefs> {
-        if !self.has_targets() {
-            return Ok(ActiveHostShareRefs::default());
-        }
-
         for entry in fs::read_dir(proc_root)? {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -162,7 +170,7 @@ impl P9RefObserver {
 
         match fs::read(proc_dir.join("maps")) {
             Ok(maps) => {
-                for (major, minor, ino) in parse_maps_dev_inodes(&maps) {
+                for (major, minor, ino) in parse_maps_dev_inodes(&maps)? {
                     let dev = libc::makedev(major, minor) as u64;
                     self.record(dev, ino);
                 }
@@ -243,8 +251,8 @@ pub(crate) fn sync_external_mounts(
         return Ok(());
     }
 
-    let mounts = fs::read_to_string(PROC_MOUNTINFO_PATH)?;
-    for mountpoint in resolve_mountpoints(expected_tags, &mounts, share_fs)? {
+    let mounts = fs::read(PROC_MOUNTINFO_PATH)?;
+    for mountpoint in resolve_mountpoints_bytes(expected_tags, &mounts, share_fs)? {
         let path =
             CString::new(mountpoint).map_err(|_| io::Error::other("NUL in guest mountpoint"))?;
         // O_PATH is not accepted by syncfs. Opening the mount root read-only does not
@@ -274,7 +282,9 @@ pub(crate) fn drop_unreferenced_dcache() {
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> {
     let mounts = fs::read(PROC_MOUNTINFO_PATH)?;
-    P9RefObserver::from_mountinfo(&mounts)?.observe_all()
+    P9RefObserver::from_mountinfo(&mounts)?
+        .require_runtime_share()?
+        .observe_all()
 }
 
 /// Only genuine disappearing-process/descriptor errors (`ENOENT` / `ESRCH`,
@@ -293,92 +303,270 @@ pub(crate) fn observe_active_p9_references() -> io::Result<ActiveHostShareRefs> 
     Ok(ActiveHostShareRefs::default())
 }
 
+/// Validated fields of one `/proc/self/mountinfo` record, parsed strictly from raw bytes.
+struct ParsedMountinfo<'a> {
+    encoded_mountpoint: &'a [u8],
+    fs_type: &'a [u8],
+    source: &'a [u8],
+}
+
+fn parse_mountinfo_line(line: &[u8]) -> io::Result<ParsedMountinfo<'_>> {
+    let Some(sep) = line.windows(3).position(|window| window == b" - ") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed mountinfo line missing ' - ' separator",
+        ));
+    };
+    let fields = &line[..sep];
+    let filesystem = &line[sep + 3..];
+
+    let mut pre = fields
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|part| !part.is_empty());
+    let mount_id = pre
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mountinfo missing mount ID"))?;
+    let parent_id = pre
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mountinfo missing parent ID"))?;
+    let major_minor = pre.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "mountinfo missing major:minor")
+    })?;
+    let _root = pre
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mountinfo missing root"))?;
+    let encoded_mountpoint = pre.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "mountinfo missing mountpoint")
+    })?;
+    let _mount_opts = pre.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mountinfo missing mount options",
+        )
+    })?;
+
+    if str::from_utf8(mount_id)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_none()
+        || str::from_utf8(parent_id)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_none()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mountinfo has invalid mount/parent ID",
+        ));
+    }
+    let valid_dev = str::from_utf8(major_minor)
+        .ok()
+        .and_then(|s| s.split_once(':'))
+        .is_some_and(|(maj, min)| maj.parse::<u32>().is_ok() && min.parse::<u32>().is_ok());
+    if !valid_dev {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mountinfo has invalid major:minor device",
+        ));
+    }
+
+    let mut post = filesystem
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|part| !part.is_empty());
+    let fs_type = post.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mountinfo missing filesystem type",
+        )
+    })?;
+    let source = post.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "mountinfo missing mount source")
+    })?;
+    let super_options = post.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mountinfo missing superblock options",
+        )
+    })?;
+    if super_options.is_empty() || post.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mountinfo has malformed post-separator fields",
+        ));
+    }
+
+    Ok(ParsedMountinfo {
+        encoded_mountpoint,
+        fs_type,
+        source,
+    })
+}
+
 #[cfg(feature = "wasm")]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_p9_mounts_bytes(mounts: &[u8]) -> Vec<(String, Vec<u8>)> {
+fn parse_p9_mounts_bytes(mounts: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
     let mut results = Vec::new();
     for line in mounts.split(|&byte| byte == b'\n') {
-        let Some(sep) = line.windows(3).position(|window| window == b" - ") else {
-            continue;
-        };
-        let fields = &line[..sep];
-        let filesystem = &line[sep + 3..];
-        let mut fs_cols = filesystem
-            .split(|byte| byte.is_ascii_whitespace())
-            .filter(|part| !part.is_empty());
-        if fs_cols.next() != Some(AGENT_P9_FS_TYPE.as_bytes()) {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Some(tag_bytes) = fs_cols
-            .next()
-            .and_then(|source| source.strip_prefix(AGENT_P9_MOUNT_SOURCE_PREFIX.as_bytes()))
+        let parsed = parse_mountinfo_line(line)?;
+        if parsed.fs_type != AGENT_P9_FS_TYPE.as_bytes() {
+            continue;
+        }
+        let Some(tag_bytes) = parsed
+            .source
+            .strip_prefix(AGENT_P9_MOUNT_SOURCE_PREFIX.as_bytes())
         else {
             continue;
         };
-        let Ok(tag) = str::from_utf8(tag_bytes) else {
-            continue;
-        };
-        let Some(encoded_mountpoint) = fields
-            .split(|byte| byte.is_ascii_whitespace())
-            .filter(|part| !part.is_empty())
-            .nth(4)
-        else {
-            continue;
-        };
-        if let Ok(encoded_str) = str::from_utf8(encoded_mountpoint)
-            && let Ok(mountpoint) = decode_mountpoint(encoded_str)
-        {
-            results.push((tag.to_owned(), mountpoint));
+        if tag_bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "9p mountinfo line has empty share tag",
+            ));
         }
+        let tag = str::from_utf8(tag_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "9p mountinfo tag is not valid UTF-8",
+            )
+        })?;
+        let mountpoint = decode_mountpoint_bytes(parsed.encoded_mountpoint)?;
+        results.push((tag.to_owned(), mountpoint));
     }
-    results
+    Ok(results)
 }
 
 /// Extract `(major, minor, inode)` tuples from raw `/proc/<pid>/maps` bytes without
-/// requiring mapped filenames (column 5+) to be valid UTF-8.
+/// requiring mapped filenames (column 5+) to be valid UTF-8. Fails closed on any malformed record.
 #[cfg(feature = "wasm")]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_maps_dev_inodes(maps: &[u8]) -> Vec<(u32, u32, u64)> {
+fn parse_maps_dev_inodes(maps: &[u8]) -> io::Result<Vec<(u32, u32, u64)>> {
     let mut results = Vec::new();
     for line in maps.split(|&byte| byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
         let mut cols = line
             .split(|byte| byte.is_ascii_whitespace())
             .filter(|part| !part.is_empty());
-        let Some(dev_col) = cols.nth(3) else {
-            continue;
-        };
-        let Some(ino_col) = cols.next() else {
-            continue;
-        };
-        let Ok(ino_str) = str::from_utf8(ino_col) else {
-            continue;
-        };
-        let Ok(ino) = ino_str.parse::<u64>() else {
-            continue;
-        };
-        if ino == 0 {
-            continue;
+        let addr_col = cols.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed /proc/maps line missing address range",
+            )
+        })?;
+        let perms_col = cols.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed /proc/maps line missing permissions",
+            )
+        })?;
+        let offset_col = cols.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed /proc/maps line missing offset",
+            )
+        })?;
+        let dev_col = cols.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed /proc/maps line missing device",
+            )
+        })?;
+        let ino_col = cols.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed /proc/maps line missing inode",
+            )
+        })?;
+
+        let valid_addr = str::from_utf8(addr_col)
+            .ok()
+            .and_then(|s| s.split_once('-'))
+            .and_then(|(start, end)| {
+                let s = u64::from_str_radix(start, 16).ok()?;
+                let e = u64::from_str_radix(end, 16).ok()?;
+                Some(s < e)
+            })
+            .unwrap_or(false);
+        if !valid_addr {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid address range in /proc/maps",
+            ));
         }
-        let Ok(dev_str) = str::from_utf8(dev_col) else {
-            continue;
-        };
-        let Some((maj, min)) = dev_str.split_once(':') else {
-            continue;
-        };
-        if let (Ok(major), Ok(minor)) = (u32::from_str_radix(maj, 16), u32::from_str_radix(min, 16))
+        let valid_perms = matches!(
+            perms_col,
+            [b'r' | b'-', b'w' | b'-', b'x' | b'-', b'p' | b's']
+        );
+        if !valid_perms {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid permissions in /proc/maps",
+            ));
+        }
+        if str::from_utf8(offset_col)
+            .ok()
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .is_none()
         {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid offset in /proc/maps",
+            ));
+        }
+
+        let ino_str = str::from_utf8(ino_col).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 inode in /proc/maps")
+        })?;
+        let ino = ino_str.parse::<u64>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid inode in /proc/maps")
+        })?;
+        let dev_str = str::from_utf8(dev_col).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 device in /proc/maps")
+        })?;
+        let (maj, min) = dev_str.split_once(':').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid device format in /proc/maps",
+            )
+        })?;
+        let major = u32::from_str_radix(maj, 16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid major device hex in /proc/maps",
+            )
+        })?;
+        let minor = u32::from_str_radix(min, 16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid minor device hex in /proc/maps",
+            )
+        })?;
+        if ino != 0 {
             results.push((major, minor, ino));
         }
     }
-    results
+    Ok(results)
 }
 
 /// Resolve the complete request before opening anything. A path selector is never
 /// an arbitrary file to sync: it must name a decoded mountpoint in this namespace.
 /// Bare share tags only match the active backend's [`HostShareFs`].
+#[cfg(test)]
 fn resolve_mountpoints(
     expected: Vec<String>,
     mounts: &str,
+    share_fs: HostShareFs,
+) -> io::Result<Vec<Vec<u8>>> {
+    resolve_mountpoints_bytes(expected, mounts.as_bytes(), share_fs)
+}
+
+fn resolve_mountpoints_bytes(
+    expected: Vec<String>,
+    mounts: &[u8],
     share_fs: HostShareFs,
 ) -> io::Result<Vec<Vec<u8>>> {
     let mut tags = BTreeSet::new();
@@ -397,18 +585,16 @@ fn resolve_mountpoints(
         }
     }
     let mut selected = BTreeSet::new();
-    for line in mounts.lines() {
-        let Some((fields, filesystem)) = line.split_once(" - ") else {
-            return Err(io::Error::other("malformed guest mount inventory"));
-        };
-        let mut filesystem = filesystem.split_whitespace();
-        let kind = filesystem
-            .next()
-            .ok_or_else(|| io::Error::other("missing guest filesystem type"))?;
-        let tag = if kind == share_fs.fs_type() {
-            let source = filesystem
-                .next()
-                .ok_or_else(|| io::Error::other(format!("missing {} tag", share_fs.fs_type())))?;
+    for line in mounts.split(|&byte| byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let parsed = parse_mountinfo_line(line)?;
+        let tag = if let (Ok(kind), Ok(source)) = (
+            str::from_utf8(parsed.fs_type),
+            str::from_utf8(parsed.source),
+        ) && kind == share_fs.fs_type()
+        {
             share_fs.extract_mount_tag(kind, source)
         } else {
             None
@@ -417,11 +603,7 @@ fn resolve_mountpoints(
         if selected_tag.is_none() && paths.is_empty() {
             continue;
         }
-        let mountpoint = fields
-            .split_whitespace()
-            .nth(4)
-            .ok_or_else(|| io::Error::other("missing guest mountpoint"))?;
-        let mountpoint = decode_mountpoint(mountpoint)?;
+        let mountpoint = decode_mountpoint_bytes(parsed.encoded_mountpoint)?;
         let selected_path = paths.remove(&mountpoint);
         if let Some(tag) = selected_tag {
             tags.remove(tag);
@@ -448,24 +630,31 @@ fn resolve_mountpoints(
     }
 }
 
+#[cfg(test)]
 fn decode_mountpoint(encoded: &str) -> io::Result<Vec<u8>> {
-    let input = encoded.as_bytes();
+    decode_mountpoint_bytes(encoded.as_bytes())
+}
+
+fn decode_mountpoint_bytes(input: &[u8]) -> io::Result<Vec<u8>> {
     let mut output = Vec::with_capacity(input.len());
     let mut index = 0;
     while index < input.len() {
         if input[index] == b'\\' {
-            let escape = input
-                .get(index + 1..index + 4)
-                .ok_or_else(|| io::Error::other("truncated mountpoint escape"))?;
+            let escape = input.get(index + 1..index + 4).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated mountpoint escape")
+            })?;
             if !escape.iter().all(|byte| (b'0'..=b'7').contains(byte)) {
-                return Err(io::Error::other("invalid mountpoint escape"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid mountpoint escape",
+                ));
             }
             let value = u16::from(escape[0] - b'0') * 64
                 + u16::from(escape[1] - b'0') * 8
                 + u16::from(escape[2] - b'0');
-            output.push(
-                u8::try_from(value).map_err(|_| io::Error::other("invalid mountpoint octet"))?,
-            );
+            output.push(u8::try_from(value).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid mountpoint octet")
+            })?);
             index += 4;
         } else {
             output.push(input[index]);
@@ -490,11 +679,11 @@ mod tests {
     #[cfg(all(feature = "wasm", target_os = "linux"))]
     use std::process;
 
-    #[cfg(feature = "wasm")]
-    use super::parse_maps_dev_inodes;
     #[cfg(all(feature = "wasm", target_os = "linux"))]
     use super::{P9RefObserver, is_disappeared_proc_error};
     use super::{decode_mountpoint, resolve_mountpoints, try_start_sync};
+    #[cfg(feature = "wasm")]
+    use super::{parse_maps_dev_inodes, parse_p9_mounts_bytes};
     use crate::backend::HostShareFs;
 
     #[cfg(feature = "wasm")]
@@ -504,7 +693,47 @@ mod tests {
         maps.extend_from_slice(b"7f000000-7f001000 r--p 00000000 00:1e 4242 /tmp/file-");
         maps.push(0xff);
         maps.extend_from_slice(b"\n7f002000-7f003000 rw-p 00000000 00:00 0 [heap]\n");
-        assert_eq!(parse_maps_dev_inodes(&maps), vec![(0, 0x1e, 4242)]);
+        assert_eq!(parse_maps_dev_inodes(&maps).unwrap(), vec![(0, 0x1e, 4242)]);
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn p9_mountinfo_and_maps_parsers_fail_closed_on_malformed_records() {
+        assert!(parse_p9_mounts_bytes(b"2 1 0:2 / /share rw 9p kw9p:data rw\n").is_err());
+        assert!(parse_p9_mounts_bytes(b"2 1 0:2 / /bad\\09escape rw - 9p kw9p:data rw\n").is_err());
+        let mut raw_mountinfo = b"2 1 0:2 / /raw-".to_vec();
+        raw_mountinfo.push(0xff);
+        raw_mountinfo.extend_from_slice(b" rw - 9p kw9p:data rw\n");
+        let parsed = parse_p9_mounts_bytes(&raw_mountinfo).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "data");
+        assert_eq!(parsed[0].1, b"/raw-\xff");
+        assert!(parse_p9_mounts_bytes(b"2 1 0:2 - 9p kw9p:data rw\n").is_err());
+        assert!(parse_p9_mounts_bytes(b"2 1 0:2 / /share rw - 9p kw9p: rw\n").is_err());
+        assert!(parse_maps_dev_inodes(b"corrupt-maps-line\n").is_err());
+        assert!(parse_maps_dev_inodes(b"badaddr r--p 0000 00:1e 42 /file\n").is_err());
+        assert!(parse_maps_dev_inodes(b"7f00-7f01 bad! 0000 00:1e 42 /file\n").is_err());
+        assert!(parse_maps_dev_inodes(b"7f00-7f01 spxr 0000 00:1e 42 /file\n").is_err());
+        assert!(parse_maps_dev_inodes(b"7f00-7f01 ---- 0000 00:1e 42 /file\n").is_err());
+        assert!(parse_maps_dev_inodes(b"7f01-7f00 r--p 0000 00:1e 42 /file\n").is_err());
+        assert!(parse_maps_dev_inodes(b"7f00-7f00 r--p 0000 00:1e 42 /file\n").is_err());
+        assert!(parse_maps_dev_inodes(b"7f00-7f01 r--p bad_off 00:1e 42 /file\n").is_err());
+        assert!(parse_maps_dev_inodes(b"7f00-7f01 r--p 0000 baddev 42 /file\n").is_err());
+        assert!(parse_maps_dev_inodes(b"7f00-7f01 r--p 0000 00:1e notaninode /file\n").is_err());
+        assert!(parse_p9_mounts_bytes(b"badid 1 0:2 / /share rw - 9p kw9p:data rw\n").is_err());
+        assert!(parse_p9_mounts_bytes(b"2 1 baddev / /share rw - 9p kw9p:data rw\n").is_err());
+        assert!(parse_p9_mounts_bytes(b"2 1 0:2 / /share - 9p kw9p:data rw\n").is_err());
+        assert!(parse_p9_mounts_bytes(b"2 1 0:2 / /share rw - 9p kw9p:data\n").is_err());
+        assert!(parse_p9_mounts_bytes(b"2 1 0:2 / /share rw - 9p kw9p:data rw extra\n").is_err());
+        let mut mixed_mounts = b"1 0 0:1 / /raw-".to_vec();
+        mixed_mounts.push(0xff);
+        mixed_mounts
+            .extend_from_slice(b" rw - overlay overlay rw\n2 1 0:2 / /data rw - 9p kw9p:data rw\n");
+        assert_eq!(
+            super::resolve_mountpoints_bytes(vec!["data".into()], &mixed_mounts, HostShareFs::P9)
+                .unwrap(),
+            vec![b"/data".to_vec()]
+        );
     }
 
     const INVENTORY: &str = "1 0 0:1 / / rw - overlay overlay rw\n\
@@ -697,7 +926,8 @@ mod tests {
     #[cfg(all(feature = "wasm", target_os = "linux"))]
     #[test]
     fn p9_observer_fails_closed_on_inaccessible_mount_and_proc_errors() {
-        // 1. Inaccessible / missing mount root fails closed instead of returning empty success.
+        // 1. Empty target set, missing msb_runtime, and inaccessible mount root all fail closed.
+        assert!(P9RefObserver::from_mountinfo(b"1 0 0:1 / / rw - overlay overlay rw\n").is_err());
         let missing_mountinfo = b"2 1 0:2 / /nonexistent-p9-mount-root rw - 9p kw9p:data rw\n";
         assert!(P9RefObserver::from_mountinfo(missing_mountinfo).is_err());
 

@@ -16,17 +16,12 @@ import java.nio.file.StandardOpenOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Result returned when booting, resuming, forking, restarting, or restoring a sandbox. */
+/** Result returned when booting, forking, restarting, or restoring a sandbox. */
 data class SandboxCreateResult(
     val sandboxId: String,
     val name: String,
     val agentVersion: String? = null,
     val inWorker: Boolean = false,
-)
-
-/** Result returned when suspending a running sandbox to a snapshot store. */
-data class SuspendResult(
-    val bytes: Long,
 )
 
 /**
@@ -41,7 +36,6 @@ interface SandboxEngine : Closeable {
 
     // Sandbox lifecycle & observability
     suspend fun createSandbox(config: SandboxConfig): SandboxCreateResult
-    suspend fun resumeSandbox(config: SandboxConfig, snapshotId: String): SandboxCreateResult
     suspend fun sandboxInfo(sandboxId: String): SandboxInfo
     suspend fun sandboxStatus(sandboxId: String): SandboxStatus
     suspend fun sandboxConfig(sandboxId: String): JsonObject
@@ -56,9 +50,11 @@ interface SandboxEngine : Closeable {
         options: SnapshotCaptureOptions = SnapshotCaptureOptions(),
     ): SnapshotMetadata
     suspend fun sandboxFork(sandboxId: String, newName: String): SandboxCreateResult
-    suspend fun sandboxSuspend(sandboxId: String, snapshotId: String): SuspendResult
+    suspend fun sandboxPause(sandboxId: String)
+    suspend fun sandboxResume(sandboxId: String)
     suspend fun sandboxRestart(sandboxId: String): SandboxCreateResult
     suspend fun sandboxStop(sandboxId: String, timeoutMs: Long? = null)
+    suspend fun sandboxKill(sandboxId: String)
     suspend fun sandboxDestroy(sandboxId: String)
     suspend fun listSandboxes(): SandboxPage
     suspend fun removeSandbox(name: String)
@@ -413,6 +409,64 @@ class HostFsBridge(
         readonlyShares[shareId] = readonly
     }
 
+    /**
+     * Resolve and register a bind mount identifier strictly as a contained subdirectory
+     * under [defaultRoot] (or validate an existing explicit share registration).
+     */
+    fun registerBindMount(hostPath: String, readonly: Boolean) {
+        if (shareRoots.containsKey(hostPath)) {
+            val existingReadonly = readonlyShares[hostPath] == true
+            if (existingReadonly != readonly) {
+                val existingMode = if (existingReadonly) "read-only" else "read-write"
+                val requestedMode = if (readonly) "read-only" else "read-write"
+                throw InvalidConfigException(
+                    "host share '$hostPath' is already registered $existingMode and cannot be mounted $requestedMode",
+                )
+            }
+            return
+        }
+        if (hostPath.isEmpty() ||
+            hostPath.startsWith("/") ||
+            hostPath.endsWith("/") ||
+            hostPath.contains('\\') ||
+            hostPath.contains('\u0000')
+        ) {
+            throw InvalidConfigException(
+                "bind mount host path '$hostPath' must be a relative path inside shareRoot",
+            )
+        }
+        val parts = hostPath.split('/')
+        val target = try {
+            resolveContained(shareId = null, parts = parts, mustExist = false)
+        } catch (err: HostFsErrnoException) {
+            throw InvalidConfigException("bind mount host path '$hostPath' escapes shareRoot: ${err.message}")
+        }
+        target.mkdirs()
+        if (Files.isSymbolicLink(target.toPath())) {
+            throw InvalidConfigException("bind mount host path '$hostPath' cannot be a symlink")
+        }
+        val canonical = target.canonicalFile
+        val rootPath = defaultRoot.path
+        val rootPrefix = if (rootPath.endsWith(File.separator)) rootPath else "$rootPath${File.separator}"
+        if (canonical.path != rootPath && !canonical.path.startsWith(rootPrefix)) {
+            throw InvalidConfigException("bind mount host path '$hostPath' escapes shareRoot")
+        }
+        shareRoots[hostPath] = canonical
+        readonlyShares[hostPath] = readonly
+    }
+
+    /** Validate and register every bind volume mount in [volumes] before launching a sandbox. */
+    fun registerBindMounts(volumes: List<VolumeMount>) {
+        for (vol in volumes) {
+            if (vol.kind != MountKind.BIND) continue
+            val host = vol.host
+            if (host.isNullOrEmpty()) {
+                throw InvalidConfigException("bind mount at '${vol.guest}' requires a host path")
+            }
+            registerBindMount(host, vol.readonly)
+        }
+    }
+
     fun unregisterShare(shareId: String) {
         shareRoots.remove(shareId)
         readonlyShares.remove(shareId)
@@ -663,9 +717,10 @@ class HostFsBridge(
     private fun resolveRoot(shareId: String?): File {
         if (!shareId.isNullOrEmpty()) {
             shareRoots[shareId]?.let { return it }
-            if (shareRoots.isNotEmpty() || !allowDefaultRootFallback) {
-                throw HostFsErrnoException(HostFsErrnoException.EACCES, "unregistered host share: '$shareId'")
-            }
+            throw HostFsErrnoException(HostFsErrnoException.EACCES, "unregistered host share: '$shareId'")
+        }
+        if (!allowDefaultRootFallback) {
+            throw HostFsErrnoException(HostFsErrnoException.EACCES, "default host share root fallback is disabled")
         }
         return defaultRoot
     }

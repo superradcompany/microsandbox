@@ -139,18 +139,10 @@ class Sandbox internal constructor(
 
     suspend fun touch(): SandboxTouchResult = engine.sandboxTouch(id)
 
-    // -- Live Resize, Snapshots, Fork, Suspend & Lifecycle -------------------
+    // -- Live Resize, Snapshots, Fork, Pause/Resume & Lifecycle --------------
 
     suspend fun modify(options: ModifyOptions): SandboxModificationPlan =
         engine.sandboxModify(id, options)
-
-    suspend fun setCpus(target: Int): Int =
-        modify(ModifyOptions(cpus = target)).cpus ?: target
-
-    suspend fun setMemory(target: Mebibytes): Int =
-        modify(ModifyOptions(memory = target)).memoryMib ?: target.value
-
-    suspend fun setMemory(targetMiB: Int): Int = setMemory(Mebibytes(targetMiB))
 
     suspend fun snapshot(group: String): SnapshotCreateResult = snapshotWith(group) {}
 
@@ -181,13 +173,15 @@ class Sandbox internal constructor(
         )
     }
 
-    /**
-     * Park the sandbox, persist its VM memory snapshot to the native [SnapshotStore]
-     * under [snapshotId], and release guest RAM (essential before Android background
-     * termination / LMK).
-     */
-    suspend fun suspend(snapshotId: String = name): SuspendResult =
-        engine.sandboxSuspend(id, snapshotId)
+    /** Pause the running sandbox in memory without destroying its VM state. */
+    suspend fun pause() {
+        engine.sandboxPause(id)
+    }
+
+    /** Resume a paused sandbox in place. */
+    suspend fun resume() {
+        engine.sandboxResume(id)
+    }
 
     /** Gracefully stop and boot a fresh sandbox with the same configuration. */
     suspend fun restart(): Sandbox {
@@ -204,6 +198,10 @@ class Sandbox internal constructor(
 
     suspend fun stop(timeoutMs: Long? = null) {
         engine.sandboxStop(id, timeoutMs)
+    }
+
+    suspend fun kill() {
+        engine.sandboxKill(id)
     }
 
     suspend fun destroy() {
@@ -305,12 +303,12 @@ class Sandbox internal constructor(
             resolved.removeSandbox(name)
         }
 
-        fun restoreFrom(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder {
+        fun restore(snapshot: Snapshot, engine: SandboxEngine? = null): RestoreBuilder {
             val resolved = engine ?: snapshot.engine
             return RestoreBuilder(snapshot.id, resolved)
         }
 
-        fun restoreFrom(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder {
+        fun restore(snapshotNameOrId: String, engine: SandboxEngine? = null): RestoreBuilder {
             val resolved = engine ?: Microsandbox.requireDefaultEngine()
             return RestoreBuilder(snapshotNameOrId, resolved)
         }

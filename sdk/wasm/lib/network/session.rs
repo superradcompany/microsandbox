@@ -61,6 +61,7 @@ pub struct WasmNetworkSession {
     dns_query_timeout_ms: u64,
     pub(super) block_quic_on_intercept: bool,
     pub(super) rebind_protection: bool,
+    pub(super) strict: bool,
     has_secrets: bool,
     has_plain_http_secrets: bool,
 }
@@ -485,6 +486,7 @@ impl WasmNetworkSession {
             dns_query_timeout_ms: cfg.dns.query_timeout_ms,
             block_quic_on_intercept: cfg.tls.enabled && cfg.tls.block_quic_on_intercept,
             rebind_protection: cfg.dns.rebind_protection,
+            strict: cfg.strict,
             has_secrets,
             has_plain_http_secrets,
         })

@@ -49,7 +49,6 @@ Build a `SandboxConfig` using chainable setters (`image`, `runtime`, `cpus`, `ma
 
 ```dart
 Future<Sandbox> create([WebViewBridgeEngine? engine])
-Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine})
 SandboxConfig build()
 ```
 
@@ -91,33 +90,52 @@ Future<void> destroy()
 
 Inspect sandbox metadata and [runtime counters](/mobile/metrics) (`cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `uptimeMs`), stop cleanly, or destroy the sandbox.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">suspend()</span> / <span className="msb-recv">builder.</span><span className="msb-hn">resume()</span> / <span className="msb-recv">sb.</span><span className="msb-hn">fork()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">pause()</span> / <span className="msb-hn">resume()</span> / <span className="msb-hn">snapshot()</span> / <span className="msb-hn">fork()</span> / <span className="msb-recv">Sandbox.</span><span className="msb-hn">restore()</span>
 
 ```dart
-Future<SuspendResult> suspend({String? snapshotId})
-Future<Sandbox> resume({String? snapshotId, WebViewBridgeEngine? engine})
-Future<Sandbox> fork(String newName)
+Future<void> pause()
+Future<void> resume()
 Future<SnapshotMetadata> snapshot(String group)
+Future<Sandbox> fork(String newName)
+static Future<Sandbox> restore(
+  String snapshotId, {
+  String? name,
+  String? image,
+  Map<String, String>? env,
+  Map<String, String>? labels,
+  bool disableNetwork = false,
+  WebViewBridgeEngine? engine,
+})
 ```
 
-Save guest memory and disk state to storage with `suspend()` and restore later with `Sandbox.builder(...).resume(...)` (defaults `snapshotId` to the sandbox name), or create an independent copy of a running sandbox with `fork(newName)`. See [Snapshots](/mobile/sdk/dart/snapshots) for examples.
+Pause and resume a running sandbox in memory with `pause()` and `resume()`, capture a full checkpoint with `snapshot(group)` and `stop()`, restore it later with `Sandbox.restore(...)`, or create an independent copy of a running sandbox with `fork(newName)`. See [Snapshots](/mobile/sdk/dart/snapshots) for examples.
 
-#### <span className="msb-recv">sb.</span><span className="msb-hn">rotateSecret()</span> / <span className="msb-hn">removeSecret()</span> / <span className="msb-hn">setSecretAllowedHosts()</span>
+#### <span className="msb-recv">sb.</span><span className="msb-hn">modify()</span>
 
 ```dart
-Future<void> rotateSecret(String secretName, String value)
-Future<void> removeSecret(String secretName)
-Future<void> setSecretAllowedHosts(String secretName, List<String> hosts)
+Future<void> modify({
+  int? cpus,
+  int? memoryMib,
+  List<SecretModifySpec>? secrets,
+  List<String>? secretsRemove,
+})
 ```
 
-Rotate a secret's real host-side value, revoke a secret, or replace its host allow-list on a running sandbox without restarting the guest.
+Adjust CPU/memory limits or update and revoke secrets on a running sandbox without restarting the guest.
 
 <Accordion title="Example">
 
 ```dart
-await sb.rotateSecret('GITHUB_TOKEN', nextToken);
-await sb.setSecretAllowedHosts('GITHUB_TOKEN', ['api.github.com']);
-await sb.removeSecret('GITHUB_TOKEN');
+await sb.modify(
+  secrets: [
+    SecretModifySpec(
+      envVar: 'GITHUB_TOKEN',
+      value: nextToken,
+      allowedHosts: ['api.github.com'],
+    ),
+  ],
+);
+await sb.modify(secretsRemove: ['GITHUB_TOKEN']);
 ```
 
 </Accordion>

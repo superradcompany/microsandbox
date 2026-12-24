@@ -102,17 +102,32 @@ void main() {
           case 'msb.exec.resize':
           case 'msb.sandbox.destroy':
             return jsonEncode({});
-          case 'msb.sandbox.suspend':
-            final snapId = params['snapshotId'] as String;
-            savedSnapshots[snapId] = 'checkpoint-bytes';
-            return jsonEncode({'snapshotId': snapId, 'bytes': 4096});
+          case 'msb.sandbox.pause':
           case 'msb.sandbox.resume':
-            final snapId = params['snapshotId'] as String;
+          case 'msb.sandbox.stop':
+            return jsonEncode({});
+          case 'msb.sandbox.snapshot':
+            final group = params['group'] as String;
+            savedSnapshots[group] = 'checkpoint-bytes';
+            return jsonEncode({
+              'id': '$group/ckpt-1',
+              'group': group,
+              'name': 'ckpt-1',
+              'sourceSandbox': 'flutter-app',
+              'sizeBytes': 4096,
+              'scope': 'full',
+              'labels': <String, String>{},
+              'createdAt': '2026-01-01T00:00:00Z',
+            });
+          case 'msb.snapshot.restore':
+            final snapId = params['snapshot'] as String;
             if (!savedSnapshots.containsKey(snapId)) {
               throw PlatformException(code: 'SNAPSHOT_NOT_FOUND', message: 'missing $snapId');
             }
-            final cfg = params['config'] as Map<String, dynamic>;
-            return jsonEncode({'sandboxId': 'sb-flutter-2', 'name': cfg['name']});
+            return jsonEncode({
+              'sandboxId': 'sb-flutter-2',
+              'name': params['name'] ?? 'flutter-app',
+            });
           default:
             return jsonEncode({});
         }
@@ -156,15 +171,16 @@ void main() {
     expect(exitCode, 0);
     expect(chunks.join(), contains('FLUTTER_EVENT_CHANNEL_OK'));
 
-    // 4. Suspend and resume round-trip.
-    final suspended = await sb.suspend(snapshotId: 'primary');
-    expect(suspended.snapshotId, 'primary');
-    expect(suspended.bytes, 4096);
+    // 4. Pause/resume and snapshot/restore round-trip.
+    await sb.pause();
+    await sb.resume();
 
-    final resumed = await Sandbox.builder('flutter-app')
-        .image('alpine')
-        .memory(256.mib)
-        .resume(snapshotId: 'primary');
+    final saved = await sb.snapshot('primary');
+    expect(saved.group, 'primary');
+    expect(saved.sizeBytes, 4096);
+    await sb.stop();
+
+    final resumed = await Sandbox.restore('primary', name: 'flutter-app');
     expect(resumed.id, 'sb-flutter-2');
 
     await resumed.destroy();
@@ -175,8 +191,11 @@ void main() {
       'msb.exec.streamStart',
       'msb.exec.resize',
       'msb.exec.stdin',
-      'msb.sandbox.suspend',
+      'msb.sandbox.pause',
       'msb.sandbox.resume',
+      'msb.sandbox.snapshot',
+      'msb.sandbox.stop',
+      'msb.snapshot.restore',
       'msb.sandbox.destroy',
       'shutdown',
     ]));

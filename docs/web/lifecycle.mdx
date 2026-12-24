@@ -78,15 +78,15 @@ final sb = await Sandbox.builder('app-box')
 
 Multi-vCPU sandboxes (`cpus > 1`) require native WebAssembly JSPI and cross-origin isolation headers. See [Modify](/web/modify) for browser capability detection.
 
-## Suspend and resume
+## Pause and resume
 
-Stopping a sandbox or reloading the page discards in-memory VM state. To save live memory and resume a session later across page reloads, see [Snapshots](/web/snapshots).
+Pause a running sandbox in memory with `pause()` and resume it in place with `resume()`. Stopping a sandbox or reloading the page discards in-memory VM state; to persist VM memory across page reloads, see [Snapshots](/web/snapshots).
 
 ## Stop and start again
 
 Stopping powers off the guest and releases VM resources while keeping its entry in the active session registry. Starting boots a fresh VM from that saved configuration rather than resuming old processes.
 
-In TypeScript, `stop()` accepts an optional timeout (5,000 ms by default), `Sandbox.start(name)` boots a stopped registry entry, and `restart()` stops the guest and starts a fresh VM in one call.
+In TypeScript, `stop()` stops cleanly with the default 5,000 ms timeout (use `stopWithTimeout(ms)` for a custom timeout or `kill()` for immediate shutdown), `Sandbox.start(name)` boots a stopped registry entry, and `restart()` stops the guest and starts a fresh VM in one call.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -132,40 +132,37 @@ final replaced = await Sandbox.builder('workspace')
 
 ## List and inspect
 
-Query the active session registry with `Sandbox.list()` and inspect live metadata with `info()`. In TypeScript, you can also look up a handle directly by name with `Sandbox.get()` or `Sandbox.getRunning()` and check lifecycle state with `status()`.
+Query the active session registry with `Sandbox.list()` or `Sandbox.listWith()` and inspect live metadata with `info()` and `config()`. In TypeScript, you can also look up a handle directly by name with `Sandbox.get()` or `Sandbox.getRunning()` and check lifecycle state with `status()`.
 
 <CodeGroup>
 ```typescript TypeScript
 const page = await Sandbox.list();
-for (const item of page.items) {
-  console.log(item.name, item.status, item.memoryMib, item.labels);
+for (const item of page.sandboxes) {
+  console.log(item.name, await item.status());
 }
 
-const staging = page.items.filter((item) => item.labels.env === "staging");
-console.log("Staging sandboxes:", staging.map((item) => item.name));
+const staging = await Sandbox.listWith((b) => b.label("env", "staging"));
+console.log("Staging sandboxes:", staging.sandboxes.map((s) => s.name));
 
 const existing = await Sandbox.get("workspace");
 const running = await Sandbox.getRunning("workspace");
 const info = await running.info();
 const status = await running.status();
-console.log(info.hostname, status);
+console.log(info.name, status);
 ```
 
 ```dart Dart
 final items = await Sandbox.list();
 for (final item in items) {
-  print('${item.name}: ${item.status.wireValue} (${item.memoryMib} MiB)');
+  print('${item.name}: ${item.status.wireValue}');
 }
 
-final staging = items.where((item) => item.labels['env'] == 'staging');
-print('Staging sandboxes: ${staging.map((item) => item.name).toList()}');
-
 final info = await sb.info();
-print('${info.hostname}: ${info.status.wireValue} (${info.cpus} vCPU, ${info.memoryMib} MiB)');
+print('${info.name}: ${info.status.wireValue}');
 ```
 </CodeGroup>
 
-`Sandbox.get()` throws `SandboxNotFoundError` when the name is not in the registry. `Sandbox.getRunning()` also throws `SandboxNotRunningError` if the sandbox is stopped or suspended.
+`Sandbox.get()` throws `SandboxNotFoundError` when the name is not in the registry. `Sandbox.getRunning()` resumes a paused sandbox or starts a stopped sandbox to return a running handle.
 
 ## Check health and keep a sandbox active
 
@@ -181,7 +178,7 @@ console.log("activity sequence:", activity.activitySeq);
 
 ## Destroy or remove
 
-Use `destroy()` to stop a running sandbox and remove its entry from the active registry in one step, or call `Sandbox.remove(name)` to remove a sandbox by name without holding a handle.
+Use `destroy()` to stop a running sandbox and remove its entry from the active registry in one step, or stop the sandbox and call `Sandbox.remove(name)` to remove a stopped entry by name (`Sandbox.remove()` throws `SandboxStillRunningError` if the sandbox is still running or paused).
 
 <CodeGroup>
 ```typescript TypeScript

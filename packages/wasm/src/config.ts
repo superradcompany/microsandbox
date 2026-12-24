@@ -4,8 +4,10 @@
 // on a `SandboxBuilder` or method call overrides the global default.
 
 import type { RegistryRecord } from "./sandbox.js";
-import type { StoredVolume, StoredSnapshot } from "./resources.js";
+import type { StoredVolume, StoredSnapshot, StoredSnapshotGroup } from "./resources.js";
 import type { NetworkBuilder, SandboxConfig } from "./builders.js";
+import type { CatalogStore } from "./catalog.js";
+import { switchCatalogStore } from "./catalog.js";
 import { detectBrowserCapabilities } from "./images.js";
 import type {
   AgentdSource,
@@ -24,8 +26,10 @@ import type {
  * precedence over global defaults.
  */
 export interface MicrosandboxConfig {
-  /** Default persistence backend for `snapshot()`, `fork()`, `suspend()`, and `resume()`. */
+  /** Default persistence backend for `snapshot()`, `checkpoint()`, `fork()`, and `Sandbox.restore()`. */
   snapshotStore?: SnapshotStore;
+  /** Persistence backend for browser/WebView sandbox, volume, and snapshot catalog metadata. */
+  catalogStore?: CatalogStore;
   /** Default network configuration applied before per-sandbox `.network()` calls (for example `(n) => n.wisp("wss://wisp.example.com/")`). */
   network?: (b: NetworkBuilder) => NetworkBuilder;
   /** Default base URL used to resolve preset image names like `"alpine"`. */
@@ -52,6 +56,7 @@ class RuntimeContext {
   readonly volumes = new Map<string, StoredVolume>();
   readonly sandboxes = new Map<string, RegistryRecord>();
   readonly snapshots = new Map<string, StoredSnapshot>();
+  readonly snapshotGroups = new Map<string, StoredSnapshotGroup>();
   readonly restoration = new WeakMap<StoredSnapshot["metadata"], { config: SandboxConfig; options?: SandboxOptions }>();
   readonly creating = new Set<string>();
   readonly capturing = new Set<string>();
@@ -59,6 +64,7 @@ class RuntimeContext {
   snapshotSeq = 1;
   sandboxIdSeq = 1;
   jobIdSeq = 1;
+  logCursorSeq = 1;
 }
 
 export const runtime = new RuntimeContext();
@@ -83,7 +89,10 @@ export const Microsandbox = {
         (next as Record<string, unknown>)[key] = value;
       }
     }
+    const prevCatalogStore = runtime.config.catalogStore;
+    const catalogChanged = "catalogStore" in config && config.catalogStore !== prevCatalogStore;
     runtime.config = next;
+    if (catalogChanged) switchCatalogStore();
   },
 
   /** Return a frozen snapshot of the current global configuration. */
@@ -93,7 +102,11 @@ export const Microsandbox = {
 
   /** Clear all global overrides back to built-in defaults. */
   reset(): void {
+    const hadCustomCatalog = runtime.config.catalogStore !== undefined;
     runtime.config = {};
+    if (hadCustomCatalog) {
+      switchCatalogStore();
+    }
   },
 
   /** Inspect current browser / runtime capabilities (COOP/COEP, SharedArrayBuffer, OPFS, JSPI). */

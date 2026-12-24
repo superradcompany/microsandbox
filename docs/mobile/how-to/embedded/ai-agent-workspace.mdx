@@ -109,7 +109,7 @@ print(result.stdout());
 ```
 </CodeGroup>
 
-Keep the sandbox running across turns in the conversation, and call `sandbox.suspend()` (or rely on Android's `autoSuspendOnBackground`) when the user switches away so the next tool call resumes quickly.
+Keep the sandbox running across turns in the conversation, and call `sandbox.snapshot("primary")` + `sandbox.stop()` (or rely on `autoSuspendOnBackground`) when the user switches away so the next tool call can restore quickly with `Sandbox.restore("primary")`.
 
 ## Reference
 
