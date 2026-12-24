@@ -408,6 +408,10 @@ For plaintext HTTP, microsandbox can inspect the `Host` header and require it to
 
 Strict hostname policy is enabled by default. When the policy allows a request by hostname, strict mode denies it unless microsandbox can inspect the request authority. IP, CIDR, group, and default allow rules are outside this hostname check. Set `--net-strict=false` or `network.strict: false` in sandbox configuration to opt out.
 
+A refused connection is reset, so the guest may only report a TLS or connection error. `msb create` and `msb run` warn when a hostname rule allows HTTPS that strict mode will block. At the default log level, `runtime.log` also records the destination and a fix, once per destination. [Record network events](/sandboxes/events#network-policy-events) to keep every refusal.
+
+To allow the connection by address instead, put the address rule before the hostname rule. The first matching rule decides.
+
 TLS interception uses port `443` by default. A custom port list replaces that default, so include `443` if you also need to intercept standard HTTPS. See [how to configure intercepted ports](/networking/tls#intercepted-ports).
 
 Outside DNS forwarding, strict mode denies UDP traffic, including QUIC and HTTP/3, when the first matching rule allows it by hostname. For WebSockets, strict mode verifies the hostname during the handshake and permits frames after the upstream server confirms the upgrade.

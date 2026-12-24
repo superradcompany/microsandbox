@@ -18,7 +18,7 @@ use microsandbox::sandbox::{
     TransparentHugePagePolicy, VolumeMount, VsockRouteSpec, VsockSocketType,
 };
 #[cfg(feature = "net")]
-use microsandbox_network::config::{PortProtocol, PublishedPort};
+use microsandbox_network::config::{NetworkConfig, PortProtocol, PublishedPort};
 #[cfg(feature = "net")]
 use microsandbox_network::{OutboundProxyBuilder, OutboundProxyConfig};
 #[cfg(feature = "net")]
@@ -30,6 +30,10 @@ use crate::ui;
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
+
+/// Hosts named in one blocked-HTTPS warning before the rest are counted.
+#[cfg(feature = "net")]
+const MAX_LISTED_HOSTS: usize = 3;
 
 static CLI_CONTEXT: OnceLock<Arc<dyn Context>> = OnceLock::new();
 
@@ -99,11 +103,69 @@ pub(crate) async fn display_restore_warnings(sandbox: &Sandbox) {
     }
 }
 
+/// Warn when the created sandbox's saved policy cannot serve HTTPS to a host it
+/// allows. The saved configuration already includes interception enabled by secrets.
+#[cfg(feature = "net")]
+pub(crate) async fn display_blocked_https_warning(sandbox: &Sandbox) {
+    // The sandbox is already running, so an unreadable configuration only costs this hint.
+    let Ok(config) = sandbox.config().await else {
+        return;
+    };
+    let Some(network) = config
+        .local_spec()
+        .and_then(|spec| serde_json::to_value(&spec.network).ok())
+        .and_then(|network| serde_json::from_value::<NetworkConfig>(network).ok())
+    else {
+        return;
+    };
+
+    if let Some((message, hint)) = blocked_https_warning(&network) {
+        ui::warn_with_lines(&message, &[ui::ErrorLine::Hint(&hint)]);
+    }
+}
+
+#[cfg(not(feature = "net"))]
+pub(crate) async fn display_blocked_https_warning(_sandbox: &Sandbox) {}
+
 /// Borrow the `LocalContext` inside the resolved default backend, or error.
 pub fn local_backend_ref(backend: &Arc<dyn Context>) -> anyhow::Result<&LocalContext> {
     backend
         .as_local()
         .ok_or_else(|| anyhow::anyhow!("this command requires a local backend"))
+}
+
+#[cfg(feature = "net")]
+fn blocked_https_warning(network: &NetworkConfig) -> Option<(String, String)> {
+    let hosts = network.hosts_with_blocked_https();
+    if hosts.is_empty() {
+        return None;
+    }
+
+    let mut listed = hosts[..hosts.len().min(MAX_LISTED_HOSTS)].join(", ");
+    if hosts.len() > MAX_LISTED_HOSTS {
+        listed.push_str(&format!(" and {} more", hosts.len() - MAX_LISTED_HOSTS));
+    }
+    let (reason, fix) = if network.intercepts_https() {
+        (
+            "does not allow a TLS interception bypass",
+            "remove the `--tls-bypass` entry",
+        )
+    } else if network.tls.enabled {
+        (
+            "needs TLS interception on port 443",
+            "add `--tls-intercept-port 443`",
+        )
+    } else {
+        (
+            "needs TLS interception on port 443",
+            "add `--tls-intercept`",
+        )
+    };
+
+    Some((
+        format!("HTTPS to {listed} will be blocked: strict hostname mode {reason}"),
+        format!("{fix}, allow the address before the hostname rule, or use `--net-strict=false`"),
+    ))
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -6248,7 +6310,7 @@ mod tests {
     // --- build_network_policy: --net-default / --no-net ---
 
     #[cfg(feature = "net")]
-    use microsandbox_network::policy::Action;
+    use microsandbox_network::policy::{Action, NetworkPolicy};
 
     #[cfg(feature = "net")]
     fn network_policy_opts(
@@ -6268,6 +6330,35 @@ mod tests {
             net_default_ingress: default_ingress.map(str::to_owned),
             ..Default::default()
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn blocked_https_warning_lists_hosts_and_the_applicable_fix() {
+        let network = |hosts: &[&str]| NetworkConfig {
+            policy: NetworkPolicy::none().allow_domains(hosts).unwrap(),
+            ..Default::default()
+        };
+
+        assert!(blocked_https_warning(&network(&[])).is_none());
+
+        let (message, hint) = blocked_https_warning(&network(&["a.example"])).unwrap();
+        assert!(message.starts_with("HTTPS to a.example will be blocked"));
+        assert!(hint.starts_with("add `--tls-intercept`,"));
+
+        let mut other_port = network(&["a.example", "b.example", "c.example", "d.example"]);
+        other_port.tls.enabled = true;
+        other_port.tls.intercepted_ports = vec![8443];
+        let (message, hint) = blocked_https_warning(&other_port).unwrap();
+        assert!(message.contains("a.example, b.example, c.example and 1 more"));
+        assert!(hint.starts_with("add `--tls-intercept-port 443`,"));
+
+        let mut bypassed = network(&["a.example", "b.example"]);
+        bypassed.tls.enabled = true;
+        bypassed.tls.bypass = vec!["b.example".into()];
+        let (message, hint) = blocked_https_warning(&bypassed).unwrap();
+        assert!(message.starts_with("HTTPS to b.example will be blocked"));
+        assert!(hint.starts_with("remove the `--tls-bypass` entry,"));
     }
 
     #[cfg(feature = "net")]

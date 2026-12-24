@@ -73,6 +73,7 @@ pub async fn run(
         Ok(Ok(sandbox)) => {
             display.finish();
             super::common::display_restore_warnings(&sandbox).await;
+            super::common::display_blocked_https_warning(&sandbox).await;
             sandbox.detach().await?;
             // Print auto-generated name to stdout so it's scriptable.
             if !is_named {
