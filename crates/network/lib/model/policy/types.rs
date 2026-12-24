@@ -1227,13 +1227,7 @@ fn matches_egress_destination_with_source(
                 let name_matches = name == domain.as_str();
                 let cache_matches =
                     || shared.any_resolved_hostname(addr, |hostname| hostname == domain.as_str());
-                let short_name_matches = action.is_allow()
-                    && !name.contains('.')
-                    && domain
-                        .as_str()
-                        .strip_prefix(name)
-                        .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
-                    && cache_matches();
+                let short_name_matches = is_short_name_of(name, domain.as_str()) && cache_matches();
                 (name_matches && (action.is_deny() || cache_matches()) || short_name_matches).into()
             }
             HostnameSource::CacheOnly => shared
@@ -1249,7 +1243,13 @@ fn matches_egress_destination_with_source(
                         matches_suffix(hostname, suffix.as_str())
                     })
                 };
-                (name_matches && (action.is_deny() || cache_matches())).into()
+                // An exact allow accepts the short name, so a suffix deny must see it too.
+                let short_name_denied = action.is_deny()
+                    && shared.any_resolved_hostname(addr, |hostname| {
+                        is_short_name_of(name, hostname)
+                            && matches_suffix(hostname, suffix.as_str())
+                    });
+                (name_matches && (action.is_deny() || cache_matches()) || short_name_denied).into()
             }
             HostnameSource::CacheOnly => shared
                 .any_resolved_hostname(addr, |hostname| matches_suffix(hostname, suffix.as_str()))
@@ -1274,6 +1274,15 @@ fn matches_destination(dest: &Destination, addr: IpAddr, shared: &SharedState) -
         ),
         DestinationMatch::Match,
     )
+}
+
+/// True if `name` is the first label of `fqdn`, as left by DNS search expansion.
+#[cfg(feature = "engine")]
+fn is_short_name_of(name: &str, fqdn: &str) -> bool {
+    !name.contains('.')
+        && fqdn
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1)
 }
 
 /// Label-aware suffix match on pre-canonicalized strings.
@@ -2497,6 +2506,36 @@ mod tests {
             ),
             EgressEvaluation::Deny
         );
+    }
+
+    #[test]
+    fn hostname_source_sni_single_label_claim_respects_earlier_deny() {
+        let fqdn = "sample-api.demo.svc.cluster.local";
+        let shared = shared_with_host(fqdn, PYPI_V4);
+        for denied in [
+            Destination::Domain(name(fqdn)),
+            Destination::DomainSuffix(name("demo.svc.cluster.local")),
+        ] {
+            let policy = NetworkPolicy {
+                rules: vec![
+                    Rule::deny_egress(denied),
+                    Rule::allow_egress(Destination::Domain(name(fqdn))),
+                ],
+                ..NetworkPolicy::none()
+            };
+            for claim in ["sample-api", fqdn] {
+                assert_eq!(
+                    policy.evaluate_egress_with_source(
+                        sock(PYPI_V4, 80),
+                        Protocol::Tcp,
+                        &shared,
+                        HostnameSource::Sni(claim),
+                    ),
+                    EgressEvaluation::Deny,
+                    "{claim}"
+                );
+            }
+        }
     }
 
     /// SNI spoof: cache has `evil.com` only for IP X; the guest aims
