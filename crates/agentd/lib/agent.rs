@@ -1258,6 +1258,16 @@ pub async fn run(
                 }
                 let id = envelope.id;
                 match envelope.output {
+                    SessionOutput::Launched => {
+                        if finish_exec_launch(&mut state, id, None, &mut serial_out_buf)? {
+                            activity.record_guest_message();
+                        }
+                    }
+                    SessionOutput::LaunchFailed(failure) => {
+                        if finish_exec_launch(&mut state, id, Some(failure), &mut serial_out_buf)? {
+                            activity.record_guest_message();
+                        }
+                    }
                     SessionOutput::Stdout(data) => {
                         let len = data.len();
                         let msg = Message::with_payload(MessageType::ExecStdout, id, &ExecStdout { data })
@@ -2649,6 +2659,34 @@ async fn restore_client_state(
         .map_err(|error| AgentdError::ExecSession(error.into()))
 }
 
+/// Answer an exec request once its child reports the launch result, releasing the execution slot
+/// on failure. Returns false when the session was already removed by a disconnect or shutdown.
+fn finish_exec_launch(
+    state: &mut AgentState,
+    id: u32,
+    failure: Option<ExecFailed>,
+    out_buf: &mut Vec<u8>,
+) -> AgentdResult<bool> {
+    let Some(session) = state.sessions.get_mut(&id) else {
+        return Ok(false);
+    };
+    if let Some(failure) = failure {
+        eprintln!("failed to spawn exec session {id}: {}", failure.message);
+        // Normally the child already exited; an unreadable report must not leave one running.
+        let _ = session.send_signal(libc::SIGKILL);
+        state.sessions.remove(&id);
+        encode_exec_failed(id, failure, out_buf)?;
+        return Ok(true);
+    }
+    session.mark_launched();
+    let pid = session.pid();
+    let reply = Message::with_payload(MessageType::ExecStarted, id, &ExecStarted { pid })
+        .map_err(|e| AgentdError::ExecSession(format!("encode started: {e}")))?;
+    codec::encode_to_buf(&reply, out_buf)
+        .map_err(|e| AgentdError::ExecSession(format!("encode started frame: {e}")))?;
+    Ok(true)
+}
+
 /// Retired producers still drain stdout/stderr so inherited children never hit a closed pipe.
 fn discard_inherited_output(
     state: &mut AgentState,
@@ -2658,10 +2696,17 @@ fn discard_inherited_output(
     if envelope.generation == generation {
         return false;
     }
-    if matches!(envelope.output, SessionOutput::Exited(_)) {
-        state
-            .detached_sessions
-            .remove(&(envelope.generation, envelope.id));
+    let key = (envelope.generation, envelope.id);
+    match envelope.output {
+        SessionOutput::Launched => {
+            if let Some(session) = state.detached_sessions.get_mut(&key) {
+                session.mark_launched();
+            }
+        }
+        SessionOutput::LaunchFailed(_) | SessionOutput::Exited(_) => {
+            state.detached_sessions.remove(&key);
+        }
+        _ => {}
     }
     true
 }
@@ -3196,15 +3241,7 @@ async fn handle_message_with_charge(
                 policy,
             ) {
                 Ok(session) => {
-                    let reply = Message::with_payload(
-                        MessageType::ExecStarted,
-                        msg.id,
-                        &ExecStarted { pid: session.pid() },
-                    )
-                    .map_err(|e| AgentdError::ExecSession(format!("encode started: {e}")))?;
-                    codec::encode_to_buf(&reply, out_buf).map_err(|e| {
-                        AgentdError::ExecSession(format!("encode started frame: {e}"))
-                    })?;
+                    // `ExecStarted` or `ExecFailed` follows once the child reports its launch.
                     state.sessions.insert(msg.id, session);
                 }
                 Err(e) => {
@@ -6957,6 +6994,8 @@ mod tests {
             .unwrap();
             let pid = session.pid() as i32;
             state.sessions.insert(1, session);
+            let launched = await_exec_launch(&mut state, &mut output).await;
+            assert_eq!(launched.t, MessageType::ExecStarted);
             let _cleanup = StoppedProcessGuard(pid);
             time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -7115,6 +7154,142 @@ mod tests {
         }
     }
 
+    /// Apply the next session event as a launch result and return the host's reply.
+    async fn await_exec_launch(
+        state: &mut AgentState,
+        output: &mut tokio::sync::mpsc::Receiver<SessionOutputEnvelope>,
+    ) -> Message {
+        let envelope = time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .expect("launch result timed out")
+            .expect("launch result");
+        let failure = match envelope.output {
+            SessionOutput::Launched => None,
+            SessionOutput::LaunchFailed(failure) => Some(failure),
+            _ => panic!("expected a launch result"),
+        };
+        let mut encoded = Vec::new();
+        assert!(finish_exec_launch(state, envelope.id, failure, &mut encoded).unwrap());
+        decode_reply_skipping_credit(&mut BytesMut::from(encoded.as_slice()))
+    }
+
+    #[tokio::test]
+    async fn failed_launch_reports_once_and_releases_its_execution_slot() {
+        for tty in [false, true] {
+            let mut state = AgentState::default();
+            let (mut sender, mut output) = SessionOutputSender::channel();
+            let mut activity = ActivityTracker::new();
+            let heartbeat = heartbeat::HeartbeatControl::default();
+            let mut workload = WorkloadLatch::unavailable("test process has no workload cgroup");
+            let config = AgentdConfig {
+                exec_limits: Some(ExecLimits {
+                    max_executions: 1,
+                    ..Default::default()
+                }),
+                user: None,
+                security_profile: Default::default(),
+                default_cwd: None,
+                default_env: Vec::new(),
+            };
+            for (id, cmd, expected) in [
+                (1, "/nonexistent/command", MessageType::ExecFailed),
+                (2, "/bin/true", MessageType::ExecStarted),
+            ] {
+                let request: ExecRequest =
+                    serde_json::from_value(serde_json::json!({ "cmd": cmd, "tty": tty })).unwrap();
+                let mut encoded = Vec::new();
+                for message in [
+                    Message::with_payload(MessageType::ExecRequest, id, &request).unwrap(),
+                    Message::with_payload(
+                        MessageType::ExecStdin,
+                        id,
+                        &ExecStdin {
+                            data: b"input".to_vec(),
+                        },
+                    )
+                    .unwrap(),
+                ] {
+                    handle_message(
+                        message,
+                        &mut state,
+                        &mut activity,
+                        &mut sender,
+                        &mut encoded,
+                        &config,
+                        &mut workload,
+                        &heartbeat,
+                    )
+                    .await
+                    .unwrap();
+                }
+                assert!(encoded.is_empty(), "replied before the launch result");
+                assert_eq!(
+                    state.sessions.len(),
+                    1,
+                    "a launching command holds its slot"
+                );
+                let reply = await_exec_launch(&mut state, &mut output).await;
+                assert_eq!(reply.t, expected, "tty={tty} {reply:?}");
+                assert_eq!(
+                    state.sessions.contains_key(&id),
+                    expected == MessageType::ExecStarted
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_during_launch_still_drains_or_releases_the_inherited_session() {
+        for (cmd, args) in [("/bin/cat", vec![]), ("/nonexistent/command", vec!["x"])] {
+            let mut state = AgentState::default();
+            let (mut sender, mut output) = SessionOutputSender::channel();
+            let request: ExecRequest =
+                serde_json::from_value(serde_json::json!({ "cmd": cmd, "args": args })).unwrap();
+            let mut session = ExecSession::spawn(
+                1,
+                &request,
+                &[],
+                sender.clone(),
+                None,
+                crate::config::SecurityProfile::Default,
+                None,
+                None,
+            )
+            .unwrap();
+            session.enqueue_stdin(b"accepted".to_vec(), None).unwrap();
+            state.sessions.insert(1, session);
+            restore_client_state(&mut state, &mut sender).await.unwrap();
+            assert_eq!(state.detached_sessions.len(), 1);
+
+            // `cat` exits only after its accepted input and the synthesized EOF are delivered.
+            let mut received = Vec::new();
+            time::timeout(Duration::from_secs(5), async {
+                while !state.detached_sessions.is_empty() {
+                    tokio::select! {
+                        (_, _, result) = std::future::poll_fn(|cx| poll_pending_stdin(&mut state, cx)) => result.unwrap(),
+                        envelope = output.recv() => {
+                            let envelope = envelope.unwrap();
+                            if let SessionOutput::Stdout(data) = &envelope.output {
+                                received.extend_from_slice(data);
+                            }
+                            assert!(discard_inherited_output(&mut state, &envelope, sender.generation()));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("inherited launch leaked its session");
+            assert_eq!(
+                received.as_slice(),
+                if cmd == "/bin/cat" {
+                    b"accepted".as_slice()
+                } else {
+                    b""
+                }
+            );
+        }
+    }
+
     #[tokio::test]
     async fn restore_releases_completed_sessions_with_unread_output() {
         for tty in [false, true] {
@@ -7157,7 +7332,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let reply = decode_reply_skipping_credit(&mut BytesMut::from(encoded.as_slice()));
+            let reply = await_exec_launch(&mut state, &mut output).await;
             assert_eq!(reply.t, MessageType::ExecStarted, "{reply:?}");
 
             // Consume the reader's real exit event, but leave its output unacknowledged.
@@ -7188,7 +7363,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                decode_reply_skipping_credit(&mut BytesMut::from(encoded.as_slice())).t,
+                await_exec_launch(&mut state, &mut output).await.t,
                 MessageType::ExecStarted,
                 "completed inherited output leaked the only execution slot"
             );
@@ -7239,6 +7414,7 @@ mod tests {
             .unwrap();
             let pid = session.pid();
             state.sessions.insert(id, session);
+            await_exec_launch(&mut state, &mut output).await;
             let before = time::timeout(Duration::from_secs(5), output.recv())
                 .await
                 .unwrap()

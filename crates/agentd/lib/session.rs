@@ -1,11 +1,10 @@
 //! Exec session management: spawning processes with PTY or pipe I/O.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{CStr, CString};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::{iter, mem, ptr};
@@ -41,6 +40,9 @@ const PR_CAPBSET_DROP: libc::c_int = 24;
 const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_int = 4;
 const DEFAULT_USER_SPEC: &str = "0:0";
+
+/// Failure stage reported for every pipe-mode launch error.
+const PIPE_LAUNCH_STAGE: &str = "Command::spawn";
 
 /// Bound only the drain after the tracked process exits, not its total output.
 /// Linux PTYs have a 640 KiB flip-buffer budget plus the 4 KiB N_TTY buffer;
@@ -146,6 +148,11 @@ fn exec_failed_from_io_error(err: &std::io::Error, cmd: &str, stage: &str) -> Ex
 // Types
 //--------------------------------------------------------------------------------------------------
 
+unsafe extern "C" {
+    /// The environment `execvp` passes on. A forked child replaces only its own copy.
+    static mut environ: *const *const libc::c_char;
+}
+
 /// Bulk flow identity: owning client incarnation and stream id.
 pub(crate) type BulkFlowKey = (ClientIncarnation, u32);
 
@@ -180,6 +187,9 @@ pub struct ExecSession {
     stdin_received: u64,
     /// Exit code retained until all published output has been acknowledged.
     pending_exit: Option<i32>,
+    /// Whether the child is known to have reached its command. Stdin waits for this, so a
+    /// command that never starts reports one launch failure instead of a broken pipe first.
+    launched: bool,
 }
 
 /// Runtime-authorized limits together with the output window and acknowledgement
@@ -206,6 +216,12 @@ struct PendingStdin {
 
 /// Output from a session that the agent loop should forward to the host.
 pub enum SessionOutput {
+    /// The child reached its command. Always precedes the session's output and exit.
+    Launched,
+
+    /// The child could not reach its command. No other event follows.
+    LaunchFailed(ExecFailed),
+
     /// Data from stdout (or PTY master).
     Stdout(Vec<u8>),
 
@@ -395,24 +411,22 @@ struct GroupEntry {
     gid: libc::gid_t,
 }
 
-struct ExecErrorPipe {
-    read_end: OwnedFd,
-    write_end: OwnedFd,
+/// Parent side of a child that may still be blocked between fork and exec.
+struct PendingLaunch {
+    /// Read end of the launch pipe; nonblocking so waiting never occupies the agent loop.
+    report: AsyncFd<OwnedFd>,
+    /// Command label for the failure message.
+    cmd: String,
 }
 
+/// Where a child failed before reaching its command.
 #[repr(i32)]
-enum PtyExecErrorStage {
+enum LaunchStage {
     // Keep the existing "execvp" label for exec and cgroup placement errors.
     Spawn,
     Chdir,
-}
-
-/// A piped process whose exit status is observed by [`ProcessManager`].
-struct PipedProcess {
-    stdin: Option<tokio::process::ChildStdin>,
-    stdout: Option<tokio::process::ChildStdout>,
-    stderr: Option<tokio::process::ChildStderr>,
-    exit_watcher: ProcessExitWatcher,
+    /// Any pipe-mode failure; these share one label.
+    Pipe,
 }
 
 #[repr(C)]
@@ -644,7 +658,7 @@ impl SessionOutput {
             {
                 output.frame.capacity()
             }
-            Self::Exited(_) | Self::Raw(_) => 0,
+            Self::Launched | Self::LaunchFailed(_) | Self::Exited(_) | Self::Raw(_) => 0,
         };
 
         allocation
@@ -935,6 +949,10 @@ impl ExecSession {
     ///
     /// If `req.tty` is true, uses a PTY. Otherwise, uses piped stdin/stdout/stderr.
     /// A background task is spawned to read output and send events via `tx`.
+    ///
+    /// Returns as soon as the child is forked and tracked. Entering its working directory and
+    /// loading its command can block for as long as a mount is stalled, so the background task
+    /// reports the result as [`SessionOutput::Launched`] or [`SessionOutput::LaunchFailed`].
     /// The child does not inherit the variables named in `removed_env`; the
     /// request's own entries and `HOME` are set afterwards.
     #[allow(clippy::too_many_arguments)] // Forwards every launch input to the selected spawn mode.
@@ -1016,6 +1034,11 @@ impl ExecSession {
         } else {
             None
         }
+    }
+
+    /// Release stdin held while the child was still launching.
+    pub(crate) fn mark_launched(&mut self) {
+        self.launched = true;
     }
 
     /// Returns the PID of the spawned process (as u32 for the protocol).
@@ -1101,7 +1124,7 @@ impl ExecSession {
             charge
         };
         let mut written = 0;
-        if self.pending_stdin.is_empty() {
+        if self.launched && self.pending_stdin.is_empty() {
             if data.is_empty() {
                 self.close_stdin();
                 return Ok(());
@@ -1170,6 +1193,9 @@ impl ExecSession {
     /// Consume one bounded turn without losing a partial-write cursor when a lifecycle event
     /// cancels this poll. Restored detached sessions use the same path for accepted input only.
     pub(crate) fn poll_pending_stdin(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if !self.launched {
+            return Poll::Pending;
+        }
         let mut progressed = false;
         for _ in 0..16 {
             let Some(pending) = self.pending_stdin.front() else {
@@ -1268,7 +1294,7 @@ impl ExecSession {
     ) -> AgentdResult<Self> {
         let output_window = OutputWindow::new(policy.map(|p| p.output_limit))?;
         let pty = pty::openpty(None, None)?;
-        let err_pipe = new_exec_error_pipe()?;
+        let (launch, launch_report) = new_launch_pipe(&req.cmd)?;
         // Closing the write end wakes the PTY reader without signalling any process.
         // Allocate before fork so failure cannot strand an already-started command.
         let exit_pipe = pipe2(OFlag::O_CLOEXEC)?;
@@ -1342,6 +1368,10 @@ impl ExecSession {
         // Pre-parse rlimits before fork (no allocations in child).
         let parsed_rlimits = rlimit::to_libc(&req.rlimits);
 
+        // Prepare every parent descriptor before fork so failure cannot strand a child.
+        let reader_fd = pty.master.try_clone()?;
+        let pty_master = nonblocking_input(pty.master)?;
+
         // Prevent the central reaper from observing this child before its PID
         // and generation are registered.
         let spawn_guard = process_manager.spawn_guard()?;
@@ -1358,17 +1388,7 @@ impl ExecSession {
         #[allow(unreachable_code)]
         if pid == 0 {
             // Child process — only async-signal-safe operations from here.
-            drop(pty.master);
-            drop(err_pipe.read_end);
-            let err_fd = err_pipe.write_end.as_raw_fd();
-
-            // Join the workload cgroup before any user code can execute. This
-            // closes the post-spawn PID-assignment race with checkpoint freeze.
-            if let Some(ref placement) = workload_placement
-                && placement.place_current().is_err()
-            {
-                write_exec_error_and_exit(err_fd, PtyExecErrorStage::Spawn);
-            }
+            let err_fd = launch_report.as_raw_fd();
 
             // Create new session.
             if unsafe { libc::setsid() } < 0 {
@@ -1395,6 +1415,15 @@ impl ExecSession {
                     libc::close(slave_fd);
                 }
             }
+            close_inherited_fds(err_fd, workload_placement.as_ref());
+
+            // Join the workload cgroup before any user code can execute. This
+            // closes the post-spawn PID-assignment race with checkpoint freeze.
+            if let Some(ref placement) = workload_placement
+                && placement.place_current().is_err()
+            {
+                write_exec_error_and_exit(err_fd, last_errno(), LaunchStage::Spawn);
+            }
 
             // Drop and set environment variables using pre-built CStrings.
             for key in &c_removed_env {
@@ -1412,7 +1441,7 @@ impl ExecSession {
             if let Some(ref dir) = c_cwd
                 && unsafe { libc::chdir(dir.as_ptr()) } != 0
             {
-                write_exec_error_and_exit(err_fd, PtyExecErrorStage::Chdir);
+                write_exec_error_and_exit(err_fd, last_errno(), LaunchStage::Chdir);
             }
 
             if apply_exec_security_profile(security_profile).is_err() {
@@ -1451,64 +1480,31 @@ impl ExecSession {
             }
 
             // If execvp returns, it failed.
-            write_exec_error_and_exit(err_fd, PtyExecErrorStage::Spawn);
+            write_exec_error_and_exit(err_fd, last_errno(), LaunchStage::Spawn);
         }
 
         // Parent process.
         drop(pty.slave);
-        drop(err_pipe.write_end);
+        drop(launch_report);
         let exit_watcher = spawn_guard.track(pid)?;
         let process_identity = exit_watcher.identity();
 
-        match read_exec_error(err_pipe.read_end.as_raw_fd()) {
-            Ok(Some((errno, stage))) => {
-                drop(exit_watcher);
-                process_manager.release(process_identity);
-
-                let io_err = std::io::Error::from_raw_os_error(errno);
-                let failure = match stage {
-                    PtyExecErrorStage::Spawn => {
-                        exec_failed_from_io_error(&io_err, &req.cmd, "execvp")
-                    }
-                    PtyExecErrorStage::Chdir => ExecFailed {
-                        kind: ExecFailureKind::BadCwd,
-                        ..exec_failed_from_io_error(&io_err, &req.cmd, "chdir")
-                    },
-                };
-                return Err(AgentdError::ExecSpawnFailed(failure));
+        // Spawn background reader task. It reports the launch before any output.
+        let reader_window = output_window.clone();
+        tokio::spawn(async move {
+            if launch.publish(id, &tx).await {
+                pty_reader_task(
+                    id,
+                    reader_fd,
+                    exit_watcher,
+                    exit_pipe,
+                    tx,
+                    reader_window,
+                    policy.map_or(4096, |p| p.output_chunk_size as usize),
+                )
+                .await;
             }
-            Ok(None) => {}
-            Err(error) => {
-                let _ =
-                    process_manager.signal_process_group(process_identity, Signal::SIGKILL as i32);
-                process_manager.release(process_identity);
-                return Err(error);
-            }
-        }
-
-        // Dup the master fd for the reader task.
-        let reader_fd = unsafe { libc::dup(pty.master.as_raw_fd()) };
-        if reader_fd < 0 {
-            let _ = process_manager.signal_process_group(process_identity, Signal::SIGKILL as i32);
-            process_manager.release(process_identity);
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let reader_fd = unsafe { OwnedFd::from_raw_fd(reader_fd) };
-        let pty_master = nonblocking_input(pty.master).inspect_err(|_| {
-            let _ = process_manager.signal_process_group(process_identity, Signal::SIGKILL as i32);
-            process_manager.release(process_identity);
-        })?;
-
-        // Spawn background reader task.
-        tokio::spawn(pty_reader_task(
-            id,
-            reader_fd,
-            exit_watcher,
-            exit_pipe,
-            tx,
-            output_window.clone(),
-            policy.map_or(4096, |p| p.output_chunk_size as usize),
-        ));
+        });
 
         Ok(Self {
             process_identity,
@@ -1527,6 +1523,7 @@ impl ExecSession {
             stdin_eof_received: false,
             stdin_received: 0,
             pending_exit: None,
+            launched: false,
         })
     }
 
@@ -1544,99 +1541,162 @@ impl ExecSession {
         policy: Option<ExecLimits>,
     ) -> AgentdResult<Self> {
         let output_window = OutputWindow::new(policy.map(|p| p.output_limit))?;
-        let mut cmd = Command::new(&req.cmd);
-        cmd.args(&req.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        for key in removed_env {
-            cmd.env_remove(key);
-        }
-        for var in &req.env {
-            if let Some((key, val)) = var.split_once('=') {
-                cmd.env(key, val);
-            }
-        }
-
-        if let Some(ref dir) = req.cwd {
-            cmd.current_dir(dir);
-        }
+        let spawn_failed = |error: &std::io::Error| {
+            AgentdError::ExecSpawnFailed(exec_failed_from_io_error(
+                error,
+                &req.cmd,
+                PIPE_LAUNCH_STAGE,
+            ))
+        };
 
         let resolved_user = resolve_requested_user(req, default_user)?;
-        if let Some(home) = default_home_dir(req, resolved_user.as_ref())? {
-            cmd.env("HOME", home.to_string_lossy().into_owned());
+        let default_home = default_home_dir(req, resolved_user.as_ref())?;
+
+        // Pre-build all strings before fork to avoid allocating in the child.
+        let c_args = iter::once(&req.cmd)
+            .chain(&req.args)
+            .map(|arg| CString::new(arg.as_str()).map_err(std::io::Error::from))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| spawn_failed(&error))?;
+        let c_env = child_environment(req, removed_env, default_home.as_deref())
+            .map_err(|error| spawn_failed(&error))?;
+        let c_cwd = req
+            .cwd
+            .as_ref()
+            .map(|dir| CString::new(dir.as_str()).map_err(std::io::Error::from))
+            .transpose()
+            .map_err(|error| spawn_failed(&error))?;
+        let argv = null_terminated_ptrs(&c_args);
+        let envp = null_terminated_ptrs(&c_env);
+
+        // Pre-parse rlimits before fork (no allocations in child).
+        let parsed_rlimits = rlimit::to_libc(&req.rlimits);
+
+        // Prepare every parent descriptor before fork so failure cannot strand a child.
+        let (launch, launch_report) = new_launch_pipe(&req.cmd)?;
+        let ((child_stdin, stdin), (stdout, child_stdout), (stderr, child_stderr)) = (|| {
+            Ok::<_, std::io::Error>((
+                pipe2(OFlag::O_CLOEXEC)?,
+                pipe2(OFlag::O_CLOEXEC)?,
+                pipe2(OFlag::O_CLOEXEC)?,
+            ))
+        })()
+        .map_err(|error| spawn_failed(&error))?;
+        let stdin = nonblocking_input(stdin)?;
+        let stdout = tokio::process::ChildStdout::from_std(stdout.into())
+            .map_err(|error| spawn_failed(&error))?;
+        let stderr = tokio::process::ChildStderr::from_std(stderr.into())
+            .map_err(|error| spawn_failed(&error))?;
+
+        // Prevent the central reaper from observing this child before its PID
+        // and generation are registered.
+        let spawn_guard = process_manager.spawn_guard()?;
+
+        // Fork.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(spawn_failed(&std::io::Error::last_os_error()));
         }
 
-        // Apply the security profile and resource limits in the child before exec.
-        let parsed_rlimits = rlimit::to_libc(&req.rlimits);
-        unsafe {
-            cmd.pre_exec(move || {
-                // This uses only write(2) in the child and therefore remains
-                // safe in the fork-to-exec window.
-                if let Some(ref placement) = workload_placement {
-                    placement.place_current()?;
+        if pid == 0 {
+            // Child process: every string and pointer array was built before fork.
+            let err_fd = launch_report.as_raw_fd();
+            let error = (|| {
+                for (fd, target) in [(&child_stdin, 0), (&child_stdout, 1), (&child_stderr, 2)] {
+                    if unsafe { libc::dup2(fd.as_raw_fd(), target) } < 0 {
+                        return std::io::Error::last_os_error();
+                    }
+                }
+                close_inherited_fds(err_fd, workload_placement.as_ref());
+
+                // Join the workload cgroup before any user code can execute. This
+                // closes the post-spawn PID-assignment race with checkpoint freeze.
+                if let Some(ref placement) = workload_placement
+                    && let Err(error) = placement.place_current()
+                {
+                    return error;
                 }
                 // Become a session (and process-group) leader so signals sent
                 // to the group reach every descendant the command spawns, not
                 // just the direct child. The PTY path does the same for its
                 // controlling terminal; here it exists purely for group kills.
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
+                if unsafe { libc::setsid() } < 0 {
+                    return std::io::Error::last_os_error();
                 }
-                apply_exec_security_profile(security_profile).map_err(agentd_to_io_error)?;
+                if let Some(ref dir) = c_cwd
+                    && unsafe { libc::chdir(dir.as_ptr()) } != 0
+                {
+                    return std::io::Error::last_os_error();
+                }
+                if let Err(error) = reset_child_signals() {
+                    return error;
+                }
+                if let Err(error) = apply_exec_security_profile(security_profile) {
+                    return agentd_to_io_error(error);
+                }
 
                 // Group lookup must finish before limits can prevent opening /etc/group.
-                if let Some(ref user) = resolved_user {
-                    apply_resolved_groups(user).map_err(agentd_to_io_error)?;
+                if let Some(ref user) = resolved_user
+                    && let Err(error) = apply_resolved_groups(user)
+                {
+                    return agentd_to_io_error(error);
                 }
 
                 // Apply limits before dropping the privilege needed to raise hard limits.
                 for (resource, limit) in &parsed_rlimits {
-                    if libc::setrlimit(*resource as _, limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                    if unsafe { libc::setrlimit(*resource as _, limit) } != 0 {
+                        return std::io::Error::last_os_error();
                     }
                 }
 
-                if let Some(ref user) = resolved_user {
-                    apply_resolved_user(user).map_err(agentd_to_io_error)?;
+                if let Some(ref user) = resolved_user
+                    && let Err(error) = apply_resolved_user(user)
+                {
+                    return agentd_to_io_error(error);
                 }
-                Ok(())
-            });
+
+                // execvp resolves the command through the child's own PATH. On success this
+                // never returns.
+                unsafe {
+                    environ = envp.as_ptr();
+                    libc::execvp(argv[0], argv.as_ptr());
+                }
+                std::io::Error::last_os_error()
+            })();
+            write_exec_error_and_exit(
+                err_fd,
+                error.raw_os_error().unwrap_or(libc::EINVAL),
+                LaunchStage::Pipe,
+            );
         }
 
-        let PipedProcess {
-            stdin,
-            stdout,
-            stderr,
-            exit_watcher,
-        } = spawn_piped_process(cmd, process_manager)?;
+        // Parent process.
+        drop((child_stdin, child_stdout, child_stderr, launch_report));
+        let exit_watcher = spawn_guard.track(pid)?;
         let process_identity = exit_watcher.identity();
-        let stdin = stdin
-            .map(|input| input.into_owned_fd().and_then(nonblocking_input))
-            .transpose()
-            .inspect_err(|_| {
-                let _ =
-                    process_manager.signal_process_group(process_identity, Signal::SIGKILL as i32);
-                process_manager.release(process_identity);
-            })?;
 
-        // Spawn background reader task.
-        tokio::spawn(pipe_reader_task(
-            id,
-            stdout,
-            stderr,
-            exit_watcher,
-            tx,
-            output_window.clone(),
-            policy.map_or(4096, |p| p.output_chunk_size as usize),
-        ));
+        // Spawn background reader task. It reports the launch before any output.
+        let reader_window = output_window.clone();
+        tokio::spawn(async move {
+            if launch.publish(id, &tx).await {
+                pipe_reader_task(
+                    id,
+                    Some(stdout),
+                    Some(stderr),
+                    exit_watcher,
+                    tx,
+                    reader_window,
+                    policy.map_or(4096, |p| p.output_chunk_size as usize),
+                )
+                .await;
+            }
+        });
 
         Ok(Self {
             process_identity,
             process_manager: Arc::clone(process_manager),
             pty_master: None,
-            stdin,
+            stdin: Some(stdin),
             pending_stdin: VecDeque::new(),
             flow: policy
                 .zip(output_window)
@@ -1649,7 +1709,44 @@ impl ExecSession {
             stdin_eof_received: false,
             stdin_received: 0,
             pending_exit: None,
+            launched: false,
         })
+    }
+}
+
+impl PendingLaunch {
+    /// Wait for the child to reach its command and publish the result. Returns whether the
+    /// session should go on to produce output and an exit.
+    async fn publish(self, id: u32, tx: &SessionOutputSender) -> bool {
+        let failure = match self.wait().await {
+            Ok(None) => return tx.send(id, SessionOutput::Launched).await,
+            Ok(Some((errno, stage))) => {
+                let error = std::io::Error::from_raw_os_error(errno);
+                match stage {
+                    LaunchStage::Spawn => exec_failed_from_io_error(&error, &self.cmd, "execvp"),
+                    LaunchStage::Chdir => ExecFailed {
+                        kind: ExecFailureKind::BadCwd,
+                        ..exec_failed_from_io_error(&error, &self.cmd, "chdir")
+                    },
+                    LaunchStage::Pipe => {
+                        exec_failed_from_io_error(&error, &self.cmd, PIPE_LAUNCH_STAGE)
+                    }
+                }
+            }
+            Err(error) => exec_failed_from_io_error(&error, &self.cmd, "launch_report"),
+        };
+        tx.send(id, SessionOutput::LaunchFailed(failure)).await;
+        false
+    }
+
+    async fn wait(&self) -> std::io::Result<Option<(i32, LaunchStage)>> {
+        loop {
+            let mut ready = self.report.readable().await?;
+            match ready.try_io(|report| read_exec_error(report.as_raw_fd())) {
+                Ok(result) => return result,
+                Err(_would_block) => continue,
+            }
+        }
     }
 }
 
@@ -1684,112 +1781,125 @@ impl Drop for ExecSession {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-fn spawn_piped_process(
-    mut command: Command,
-    process_manager: &ProcessManager,
-) -> AgentdResult<PipedProcess> {
-    let cmd_label = command.get_program().to_string_lossy().into_owned();
-
-    // Prevent the central reaper from observing this child before its PID and
-    // generation are registered.
-    let spawn_guard = process_manager.spawn_guard()?;
-    let mut child = command.spawn().map_err(|error| {
-        AgentdError::ExecSpawnFailed(exec_failed_from_io_error(
-            &error,
-            &cmd_label,
-            "Command::spawn",
-        ))
-    })?;
-    let pid = child.id() as i32;
-    let exit_watcher = spawn_guard.track(pid)?;
-    let process_identity = exit_watcher.identity();
-
-    let stdio = (|| {
-        let stdin = child
-            .stdin
-            .take()
-            .map(tokio::process::ChildStdin::from_std)
-            .transpose()?;
-        let stdout = child
-            .stdout
-            .take()
-            .map(tokio::process::ChildStdout::from_std)
-            .transpose()?;
-        let stderr = child
-            .stderr
-            .take()
-            .map(tokio::process::ChildStderr::from_std)
-            .transpose()?;
-        Ok::<_, std::io::Error>((stdin, stdout, stderr))
-    })();
-    let (stdin, stdout, stderr) = stdio.map_err(|error| {
-        // The command has already exec'd successfully. If an async stdio
-        // adapter cannot be registered, do not leave an unreported process
-        // group running after the host receives ExecFailed.
-        let _ = process_manager.signal_process_group(process_identity, Signal::SIGKILL as i32);
-        process_manager.release(process_identity);
-        AgentdError::ExecSpawnFailed(exec_failed_from_io_error(
-            &error,
-            &cmd_label,
-            "Command::spawn",
-        ))
-    })?;
-
-    // `std::process::Child` has no asynchronous reaper on drop. Once the PID
-    // is tracked, the process manager owns its exit status during normal
-    // operation; terminal teardown may reap it directly as a fallback.
-    drop(child);
-
-    Ok(PipedProcess {
-        stdin,
-        stdout,
-        stderr,
-        exit_watcher,
-    })
+/// Create the pipe that reports whether a child reached its command. The write end closes on
+/// exec, so EOF without a report means success.
+fn new_launch_pipe(cmd: &str) -> AgentdResult<(PendingLaunch, OwnedFd)> {
+    let (read_end, write_end) = pipe2(OFlag::O_CLOEXEC)?;
+    let pending = PendingLaunch {
+        report: nonblocking_input(read_end)?,
+        cmd: cmd.to_string(),
+    };
+    Ok((pending, write_end))
 }
 
-fn new_exec_error_pipe() -> AgentdResult<ExecErrorPipe> {
-    let mut fds = [0; 2];
-    let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    if ret != 0 {
-        return Err(std::io::Error::last_os_error().into());
+/// Build `KEY=VALUE` entries: the inherited environment without `removed_env`, then the
+/// request's own entries and the default `HOME`.
+fn child_environment(
+    req: &ExecRequest,
+    removed_env: &[String],
+    default_home: Option<&CStr>,
+) -> std::io::Result<Vec<CString>> {
+    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for key in removed_env {
+        env.remove(OsStr::new(key));
     }
-
-    Ok(ExecErrorPipe {
-        read_end: unsafe { OwnedFd::from_raw_fd(fds[0]) },
-        write_end: unsafe { OwnedFd::from_raw_fd(fds[1]) },
-    })
+    for (key, value) in req.env.iter().filter_map(|var| var.split_once('=')) {
+        env.insert(key.into(), value.into());
+    }
+    if let Some(home) = default_home {
+        env.insert("HOME".into(), OsStr::from_bytes(home.to_bytes()).into());
+    }
+    env.into_iter()
+        .map(|(mut entry, value)| {
+            entry.push("=");
+            entry.push(value);
+            CString::new(entry.as_bytes()).map_err(Into::into)
+        })
+        .collect()
 }
 
-fn write_exec_error_and_exit(err_fd: RawFd, stage: PtyExecErrorStage) -> ! {
-    let errno = unsafe { *libc::__errno_location() };
+/// Borrow `strings` as the null-terminated pointer array expected by exec.
+fn null_terminated_ptrs(strings: &[CString]) -> Vec<*const libc::c_char> {
+    strings
+        .iter()
+        .map(|string| string.as_ptr())
+        .chain(iter::once(ptr::null()))
+        .collect()
+}
+
+/// Close every descriptor the child inherited except stdio, its launch report, and its cgroup.
+///
+/// Close-on-exec is not enough: a child blocked before exec would keep other sessions' stdin,
+/// PTY, and exit pipes open, so those sessions would never observe EOF or hangup. Best effort,
+/// because a kernel without `close_range` still closes these descriptors on exec.
+fn close_inherited_fds(err_fd: RawFd, placement: Option<&WorkloadPlacement>) {
+    let cgroup_fd = placement.map_or(err_fd, AsRawFd::as_raw_fd);
+    let mut first: libc::c_int = 3;
+    for keep in [err_fd.min(cgroup_fd), err_fd.max(cgroup_fd)] {
+        if first < keep {
+            unsafe { libc::syscall(libc::SYS_close_range, first, keep - 1, 0) };
+        }
+        first = first.max(keep + 1);
+    }
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first,
+            libc::c_ulong::from(u32::MAX),
+            0,
+        )
+    };
+}
+
+/// Give the command an empty signal mask and the default `SIGPIPE` action, which the Rust
+/// runtime ignores in agentd itself.
+fn reset_child_signals() -> std::io::Result<()> {
+    let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+    unsafe {
+        if libc::sigemptyset(set.as_mut_ptr()) != 0
+            || libc::sigprocmask(libc::SIG_SETMASK, set.as_ptr(), ptr::null_mut()) != 0
+            || libc::signal(libc::SIGPIPE, libc::SIG_DFL) == libc::SIG_ERR
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn last_errno() -> i32 {
+    unsafe { *libc::__errno_location() }
+}
+
+fn write_exec_error_and_exit(err_fd: RawFd, errno: i32, stage: LaunchStage) -> ! {
     let report = [errno, stage as i32];
     let _ = unsafe { libc::write(err_fd, report.as_ptr().cast(), mem::size_of_val(&report)) };
     unsafe { libc::_exit(127) }
 }
 
-fn read_exec_error(err_fd: RawFd) -> AgentdResult<Option<(i32, PtyExecErrorStage)>> {
+/// Decode one complete launch report. `None` means the pipe closed without one.
+fn read_exec_error(err_fd: RawFd) -> std::io::Result<Option<(i32, LaunchStage)>> {
     let mut report = [0i32; 2];
     let report_size = mem::size_of_val(&report);
     let n = unsafe { libc::read(err_fd, report.as_mut_ptr().cast(), report_size) };
     if n < 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(std::io::Error::last_os_error());
     }
     if n == 0 {
         return Ok(None);
     }
     if n as usize != report_size {
-        return Err(AgentdError::ExecSession(format!(
+        return Err(std::io::Error::other(format!(
             "short exec error report: expected {report_size} bytes, got {n}"
         )));
     }
 
     let [errno, stage] = report;
     let stage = match stage {
-        value if value == PtyExecErrorStage::Spawn as i32 => PtyExecErrorStage::Spawn,
-        value if value == PtyExecErrorStage::Chdir as i32 => PtyExecErrorStage::Chdir,
+        value if value == LaunchStage::Spawn as i32 => LaunchStage::Spawn,
+        value if value == LaunchStage::Chdir as i32 => LaunchStage::Chdir,
+        value if value == LaunchStage::Pipe as i32 => LaunchStage::Pipe,
         _ => {
-            return Err(AgentdError::ExecSession(format!(
+            return Err(std::io::Error::other(format!(
                 "unknown exec error stage: {stage}"
             )));
         }
@@ -2633,7 +2743,11 @@ mod tests {
                 match envelope.output {
                     SessionOutput::Stdout(data) => stdout.extend_from_slice(&data),
                     SessionOutput::Exited(code) => panic!("session exited early with {code}"),
-                    SessionOutput::Stderr(_) | SessionOutput::Raw(_) | SessionOutput::Bulk(_) => {}
+                    SessionOutput::LaunchFailed(failure) => panic!("launch failed: {failure:?}"),
+                    SessionOutput::Launched
+                    | SessionOutput::Stderr(_)
+                    | SessionOutput::Raw(_)
+                    | SessionOutput::Bulk(_) => {}
                 }
             }
         })
@@ -2930,16 +3044,13 @@ mod tests {
             .expect("spawning runtime");
         let exit_watcher = {
             let _runtime_guard = spawning_runtime.enter();
-            let mut command = Command::new("/bin/sh");
-            command
+            let spawn_guard = process_manager.spawn_guard().expect("spawn guard");
+            #[allow(clippy::zombie_processes)] // The process manager owns the exit status.
+            let child = StdCommand::new("/bin/sh")
                 .args(["-c", "exit 63"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let process =
-                spawn_piped_process(command, &process_manager).expect("spawn piped process");
-            let PipedProcess { exit_watcher, .. } = process;
-            exit_watcher
+                .spawn()
+                .expect("spawn process");
+            spawn_guard.track(child.id() as i32).expect("track process")
         };
         drop(spawning_runtime);
 
@@ -3124,7 +3235,8 @@ mod tests {
                     SessionOutput::Stdout(data) | SessionOutput::Stderr(data) => {
                         output.extend(data)
                     }
-                    SessionOutput::Raw(_) | SessionOutput::Bulk(_) => {}
+                    SessionOutput::LaunchFailed(failure) => panic!("launch failed: {failure:?}"),
+                    SessionOutput::Launched | SessionOutput::Raw(_) | SessionOutput::Bulk(_) => {}
                 }
             }
             panic!("session closed without an exit status");
@@ -3183,6 +3295,30 @@ mod tests {
         assert_exec_refuses_invalid_cwd(missing.to_str().unwrap(), libc::ENOENT).await;
     }
 
+    /// Await the launch result and release held stdin, as the agent loop does.
+    async fn await_launch(
+        session: &mut ExecSession,
+        rx: &mut mpsc::Receiver<SessionOutputEnvelope>,
+    ) {
+        let event = time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("launch result timed out")
+            .expect("launch result");
+        assert!(matches!(event.output, SessionOutput::Launched));
+        session.mark_launched();
+    }
+
+    async fn next_launch_failure(rx: &mut mpsc::Receiver<SessionOutputEnvelope>) -> ExecFailed {
+        let event = time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("launch result timed out")
+            .expect("launch result");
+        let SessionOutput::LaunchFailed(failure) = event.output else {
+            panic!("expected a launch failure");
+        };
+        failure
+    }
+
     async fn assert_exec_refuses_invalid_cwd(cwd: &str, errno: i32) {
         for tty in [false, true] {
             let mut request: ExecRequest = serde_json::from_value(serde_json::json!({
@@ -3224,8 +3360,8 @@ mod tests {
             assert_eq!(output, "/usr\n", "tty={tty}");
 
             request.cwd = Some(cwd.to_owned());
-            let (tx, _rx) = SessionOutputSender::channel();
-            let result = ExecSession::spawn(
+            let (tx, mut rx) = SessionOutputSender::channel();
+            let _session = ExecSession::spawn(
                 8,
                 &request,
                 &[],
@@ -3234,11 +3370,10 @@ mod tests {
                 SecurityProfile::Default,
                 None,
                 None,
-            );
+            )
+            .expect("fork pwd");
 
-            let Err(AgentdError::ExecSpawnFailed(failure)) = result else {
-                panic!("expected spawn failure for tty={tty} cwd={cwd}, got {result:?}");
-            };
+            let failure = next_launch_failure(&mut rx).await;
             assert_eq!(failure.errno, Some(errno), "tty={tty} cwd={cwd}");
             if tty {
                 assert_eq!(failure.stage.as_deref(), Some("chdir"));
@@ -3271,6 +3406,7 @@ mod tests {
                     policy,
                 )
                 .expect("spawn stdin credit session");
+                await_launch(&mut session, &mut rx).await;
                 assert_eq!(session.take_stdin_ack(), None);
                 session.enqueue_stdin(b"hello\n".to_vec(), None).unwrap();
                 assert_eq!(session.take_stdin_ack(), policy.map(|_| 6));
@@ -3413,6 +3549,7 @@ mod tests {
                             }
                         }
                         SessionOutput::Exited(code) => break code,
+                        SessionOutput::Launched => {}
                         _ => panic!("unexpected PTY event"),
                     }
                 }
@@ -3501,7 +3638,7 @@ mod tests {
         let req: ExecRequest = serde_json::from_value(serde_json::json!({
             "cmd": "/bin/sh", "args": ["-c", "exec </dev/null >/dev/null 2>&1; sleep .3; exit 9"], "tty": true,
         })).unwrap();
-        let _session = ExecSession::spawn(
+        let mut session = ExecSession::spawn(
             72,
             &req,
             &[],
@@ -3512,6 +3649,7 @@ mod tests {
             None,
         )
         .unwrap();
+        await_launch(&mut session, &mut rx).await;
         assert!(
             time::timeout(Duration::from_millis(50), rx.recv())
                 .await
@@ -3558,7 +3696,11 @@ mod tests {
                         exit = Some(code);
                         break;
                     }
-                    SessionOutput::Stderr(_) | SessionOutput::Raw(_) | SessionOutput::Bulk(_) => {}
+                    SessionOutput::LaunchFailed(failure) => panic!("launch failed: {failure:?}"),
+                    SessionOutput::Launched
+                    | SessionOutput::Stderr(_)
+                    | SessionOutput::Raw(_)
+                    | SessionOutput::Bulk(_) => {}
                 }
             }
         })
@@ -3741,7 +3883,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_spawn_pipe_error_does_not_include_probe_details() {
-        let (tx, _rx) = SessionOutputSender::channel();
+        let (tx, mut rx) = SessionOutputSender::channel();
         let req = ExecRequest {
             cmd: "/definitely/not/a/real/binary".to_string(),
             args: Vec::new(),
@@ -3758,7 +3900,7 @@ mod tests {
         // started its reaper thread. A private manager cannot guard this spawn
         // from the global `waitpid(-1, ...)` owner.
         let process_manager = ProcessManager::get().expect("get process manager");
-        let err = ExecSession::spawn_pipe(
+        let _session = ExecSession::spawn_pipe(
             9,
             &req,
             &[],
@@ -3769,15 +3911,12 @@ mod tests {
             None,
             None,
         )
-        .expect_err("spawn should fail");
+        .expect("fork child");
 
-        // Spawn failures now produce the typed `ExecSpawnFailed` so
-        // the host can render a useful message + hint. The classifier
-        // maps ENOENT on the binary path to `NotFound`.
-        let payload = match &err {
-            AgentdError::ExecSpawnFailed(p) => p,
-            other => panic!("expected ExecSpawnFailed, got: {other:?}"),
-        };
+        // Launch failures carry the typed payload so the host can render a
+        // useful message + hint. The classifier maps ENOENT on the binary
+        // path to `NotFound`.
+        let payload = next_launch_failure(&mut rx).await;
         assert_eq!(payload.kind, ExecFailureKind::NotFound);
         assert_eq!(payload.errno, Some(libc::ENOENT));
         assert_eq!(payload.errno_name.as_deref(), Some("ENOENT"));
@@ -3795,5 +3934,89 @@ mod tests {
         assert!(!message.contains("path_probe="));
         assert!(!message.contains("cwd_probe="));
         assert!(!message.contains("target_probe="));
+    }
+
+    #[tokio::test]
+    async fn stalled_launch_does_not_block_other_sessions() {
+        let request = |cmd: &str, args: &[&str], tty: bool| -> ExecRequest {
+            serde_json::from_value(serde_json::json!({ "cmd": cmd, "args": args, "tty": tty }))
+                .unwrap()
+        };
+        let spawn = |id, req: &ExecRequest, tx: &SessionOutputSender, placement| {
+            ExecSession::spawn(
+                id,
+                req,
+                &[],
+                tx.clone(),
+                None,
+                SecurityProfile::Default,
+                placement,
+                None,
+            )
+            .unwrap()
+        };
+
+        for tty in [false, true] {
+            // This session predates the stalled child, which therefore inherits its stdin pipe.
+            let (cat_tx, mut cat_rx) = SessionOutputSender::channel();
+            let mut cat = spawn(1, &request("/bin/cat", &[], false), &cat_tx, None);
+            await_launch(&mut cat, &mut cat_rx).await;
+
+            // A full pipe blocks the child's cgroup write, like a stalled mount blocks chdir.
+            let (_unread, full) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+            while write_nonblocking_fd(full.as_raw_fd(), &[0; 4096]).is_ok() {}
+            while write_nonblocking_fd(full.as_raw_fd(), &[0]).is_ok() {}
+            assert_eq!(
+                unsafe { libc::fcntl(full.as_raw_fd(), libc::F_SETFL, 0) },
+                0
+            );
+            let (tx, mut rx) = SessionOutputSender::channel();
+            let mut stalled = spawn(
+                2,
+                &request("/bin/true", &[], tty),
+                &tx,
+                Some(WorkloadPlacement::for_test(full)),
+            );
+            stalled.enqueue_stdin(b"held".to_vec(), None).unwrap();
+            assert!(stalled.has_pending_stdin());
+
+            // Later commands launch and exit, so neither the caller nor the reaper is blocked.
+            let (next_tx, mut next_rx) = SessionOutputSender::channel();
+            for next_tty in [false, true] {
+                let mut next = spawn(
+                    3,
+                    &request("/bin/sh", &["-c", "exit 5"], next_tty),
+                    &next_tx,
+                    None,
+                );
+                await_launch(&mut next, &mut next_rx).await;
+                let event = time::timeout(Duration::from_secs(5), next_rx.recv())
+                    .await
+                    .expect("a stalled launch must not delay another exit")
+                    .unwrap();
+                assert!(matches!(event.output, SessionOutput::Exited(5)));
+            }
+
+            // The stalled child must not keep the older session's stdin open.
+            cat.enqueue_stdin(Vec::new(), None).unwrap();
+            let event = time::timeout(Duration::from_secs(5), cat_rx.recv())
+                .await
+                .expect("a stalled launch must not hold another session's stdin open")
+                .unwrap();
+            assert!(matches!(event.output, SessionOutput::Exited(0)));
+
+            // It never reported a launch, and a disconnect can still kill it.
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            stalled.send_signal(libc::SIGKILL).unwrap();
+            time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(rx.recv().await.unwrap().output, SessionOutput::Exited(-1)) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("a stalled launch must be killable");
+        }
     }
 }
