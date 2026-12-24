@@ -279,3 +279,31 @@ fn open_beneath(
 
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    #[test]
+    fn open_child_refuses_cross_mount_entries() {
+        let Ok(root_metadata) = std::fs::metadata("/") else {
+            return;
+        };
+        let Ok(proc_metadata) = std::fs::metadata("/proc") else {
+            return;
+        };
+        if !proc_metadata.is_dir() || proc_metadata.dev() == root_metadata.dev() {
+            return;
+        }
+
+        let root = File::open("/").unwrap();
+        let error = open_child(&root, Path::new("proc"), SourceKind::Directory).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EXDEV), "{error}");
+    }
+}
