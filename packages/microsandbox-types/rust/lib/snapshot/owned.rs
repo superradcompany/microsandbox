@@ -161,6 +161,7 @@ impl OwnedMountSnapshot {
         else {
             return invalid("owned volume inventory contains an external mount");
         };
+        validate_options(options)?;
         Ok(Self {
             guest: guest.clone(),
             storage: storage.clone(),
@@ -219,6 +220,7 @@ pub fn validate_owned_volumes(volumes: &[OwnedVolumeCapture]) -> SnapshotManifes
         {
             return invalid("owned volume guest path is not canonical");
         }
+        validate_options(&volume.mount.options)?;
         match (storage, &volume.data) {
             (OwnedVolumeStorage::Disk { capacity_mib }, OwnedVolumeData::Disk { generation }) => {
                 generation.validate()?;
@@ -248,6 +250,15 @@ pub fn validate_owned_volumes(volumes: &[OwnedVolumeCapture]) -> SnapshotManifes
             }
             _ => return invalid("owned volume storage and captured backing kinds differ"),
         }
+    }
+    Ok(())
+}
+
+// `MountOptions` tolerates unknown fields, so readers that predate `cache` would drop it from
+// the inventory and from the generation-2 disk checkpoint reply. Neither may carry it.
+fn validate_options(options: &MountOptions) -> SnapshotManifestResult<()> {
+    if options.cache.is_some() {
+        return invalid("owned volume inventory cannot carry a page cache policy");
     }
     Ok(())
 }

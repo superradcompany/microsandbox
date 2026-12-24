@@ -143,6 +143,11 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub restored_exec_limits: bool,
 
+    /// The `cache` policy of a virtiofs mount is honored by the runtime.
+    /// Older runtimes omit this capability and reject the mount option.
+    #[serde(default)]
+    pub mount_cache: bool,
+
     /// The runtime can record network policy events independently of log level.
     /// Older runtimes omit this capability.
     #[serde(default)]

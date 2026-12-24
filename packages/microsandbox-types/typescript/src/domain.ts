@@ -91,6 +91,11 @@ export type MountOptions = {
    * must be set together.
    */
   override_gid?: number | null;
+  /**
+   * Guest page cache policy for virtiofs-backed mounts. `None` keeps the
+   * default, [`MountCachePolicy::Auto`].
+   */
+  cache?: MountCachePolicy | null;
 };
 
 export type OwnedVolumeStorage = {
@@ -110,6 +115,8 @@ export type OwnedVolumeStorage = {
 export type StatVirtualization = "strict" | "relaxed" | "off";
 
 export type HostPermissions = "private" | "mirror";
+
+export type MountCachePolicy = "auto" | "always";
 
 export type SecretSubstitution = {
   /**

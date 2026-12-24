@@ -19,8 +19,8 @@ use microsandbox_types::secret_plan::{
     SecretSettings,
 };
 use microsandbox_types::{
-    EnvVar, HostPermissions, MountOptions, NamedVolumeCreate, NamedVolumeMode, OwnedVolumeStorage,
-    RootDisk, RootfsSource, StatVirtualization, VolumeKind, VolumeMount,
+    EnvVar, HostPermissions, MountCachePolicy, MountOptions, NamedVolumeCreate, NamedVolumeMode,
+    OwnedVolumeStorage, RootDisk, RootfsSource, StatVirtualization, VolumeKind, VolumeMount,
     canonical_guest_mount_path,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::Expr};
@@ -3329,6 +3329,9 @@ fn mount_option_settings(options: &MountOptions) -> Vec<String> {
     }
     if let Some(gid) = options.override_gid {
         settings.push(format!("gid={gid}"));
+    }
+    if options.cache == Some(MountCachePolicy::Always) {
+        settings.push("cache=always".to_string());
     }
     settings
 }

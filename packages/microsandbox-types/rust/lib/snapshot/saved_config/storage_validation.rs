@@ -282,6 +282,13 @@ fn validate_mount(mount: &SavedMount) -> SnapshotManifestResult<()> {
             ..
         } => match storage {
             OwnedVolumeStorage::Directory { .. } => {
+                if options.cache.is_some() {
+                    return invalid(
+                        "SCFG_VALUE",
+                        "active.storage.mounts.options",
+                        "owned storage cannot carry a page cache policy",
+                    );
+                }
                 validate_directory(options, *stat_virtualization, *host_permissions)?
             }
             OwnedVolumeStorage::Disk { capacity_mib } => {
@@ -395,6 +402,13 @@ fn validate_non_virtiofs(options: &SavedMountOptions) -> SnapshotManifestResult<
             "SCFG_VALUE",
             "active.storage.mounts.options",
             "guest ownership overrides require a filesystem overlay",
+        );
+    }
+    if options.cache.is_some() {
+        return invalid(
+            "SCFG_VALUE",
+            "active.storage.mounts.options",
+            "a page cache policy requires a virtiofs mount",
         );
     }
     Ok(())

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use super::value::deserialize_present;
 use super::{SavedBindingReference, SavedValue};
 use crate::{
-    DiskImageFormat, HostPermissions, MountOptions, OwnedVolumeStorage, StatVirtualization,
-    VsockSocketType,
+    DiskImageFormat, HostPermissions, MountCachePolicy, MountOptions, OwnedVolumeStorage,
+    StatVirtualization, VsockSocketType,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -60,6 +60,13 @@ pub struct SavedMountOptions {
         deserialize_with = "deserialize_present"
     )]
     pub override_gid: Option<u32>,
+    /// Guest page cache policy; requires virtiofs. Omission preserves the default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub cache: Option<MountCachePolicy>,
 }
 
 /// Backing kind observed for a bind root; do not infer it from a source filename suffix.
@@ -237,6 +244,7 @@ impl From<&MountOptions> for SavedMountOptions {
             nodev,
             override_uid,
             override_gid,
+            cache,
         } = value;
         Self {
             readonly: *readonly,
@@ -245,6 +253,7 @@ impl From<&MountOptions> for SavedMountOptions {
             nodev: *nodev,
             override_uid: *override_uid,
             override_gid: *override_gid,
+            cache: *cache,
         }
     }
 }
@@ -258,6 +267,7 @@ impl From<SavedMountOptions> for MountOptions {
             nodev: value.nodev,
             override_uid: value.override_uid,
             override_gid: value.override_gid,
+            cache: value.cache,
         }
     }
 }

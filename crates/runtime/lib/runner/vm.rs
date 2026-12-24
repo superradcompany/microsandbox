@@ -21,7 +21,7 @@ use std::time::Duration;
 use microsandbox_db::DbWriteConnection;
 use microsandbox_db::entity::run as run_entity;
 #[cfg(unix)]
-use microsandbox_filesystem::{BindIdentityMap, BindIdentityMapHandle};
+use microsandbox_filesystem::{BindIdentityMap, BindIdentityMapHandle, CachePolicy};
 use microsandbox_filesystem::{
     DynFileSystem, HostPermissions, PassthroughConfig, PassthroughFs, SingleFileFs,
     StatVirtualization,
@@ -2494,6 +2494,8 @@ fn build_vm(
             quota_bytes: parsed.quota_bytes,
             #[cfg(unix)]
             bind_identity_map: mount_bind_identity_map,
+            #[cfg(unix)]
+            cache_policy: mount_cache_policy(parsed.cache_always),
             #[cfg(windows)]
             default_owner: override_owner,
             ..Default::default()
@@ -2674,6 +2676,8 @@ fn build_vm(
             no_symlink_root: !parsed.follow_root_symlinks,
             #[cfg(unix)]
             bind_identity_map: mount_bind_identity_map,
+            #[cfg(unix)]
+            cache_policy: mount_cache_policy(parsed.cache_always),
             #[cfg(windows)]
             default_owner: override_owner,
             quota_bytes: parsed.quota_bytes,
@@ -3969,6 +3973,8 @@ struct ParsedMountSpec {
     /// (`gid=` option). `None` keeps the runtime default. Must be set together
     /// with [`override_uid`](Self::override_uid).
     override_gid: Option<u32>,
+    /// Keep guest pages across opens (`cache=always`).
+    cache_always: bool,
 }
 
 /// Parse a `--mount` spec into [`ParsedMountSpec`].
@@ -3976,7 +3982,7 @@ struct ParsedMountSpec {
 /// Wire grammar: `tag:host_path[:opts]`, where `opts` is a comma-separated
 /// option block of flags (`ro`, `rw`, `noexec`, `nosuid`, `nodev`,
 /// `follow-root-symlinks`) and keyed policies (`stat-virt=...`, `host-perms=...`,
-/// `uid=...`, `gid=...`). The `follow-root-symlinks` flag opts the mount out of the
+/// `cache=auto|always`, `uid=...`, `gid=...`). The `follow-root-symlinks` flag opts the mount out of the
 /// default no-follow root resolution; its absence keeps the protective default on.
 /// `uid=`/`gid=` set the guest owner presented for host files that have no per-file
 /// override (see [`ParsedMountSpec::override_uid`]); they must be given together.
@@ -4016,6 +4022,8 @@ fn parse_mount_spec(spec: &str) -> Result<ParsedMountSpec, String> {
     let mut seen_quota = false;
     let mut seen_uid = false;
     let mut seen_gid = false;
+    let mut cache_always = false;
+    let mut seen_cache = false;
 
     if let Some(opts) = options {
         for opt in opts.split(',') {
@@ -4137,6 +4145,29 @@ fn parse_mount_spec(spec: &str) -> Result<ParsedMountSpec, String> {
                                 format!("invalid gid {value:?} (expected an unsigned integer)")
                             })?);
                         }
+                        "cache" => {
+                            if seen_cache {
+                                return Err(
+                                    "mount option `cache` specified more than once".to_string()
+                                );
+                            }
+                            seen_cache = true;
+                            cache_always = match value {
+                                "auto" => false,
+                                "always" if cfg!(windows) => {
+                                    return Err(
+                                        "mount option `cache=always` is not supported on Windows hosts"
+                                            .to_string(),
+                                    );
+                                }
+                                "always" => true,
+                                other => {
+                                    return Err(format!(
+                                        "invalid cache {other:?} (expected auto|always)"
+                                    ));
+                                }
+                            };
+                        }
                         other => return Err(format!("unknown mount option {other:?}")),
                     }
                 }
@@ -4166,7 +4197,18 @@ fn parse_mount_spec(spec: &str) -> Result<ParsedMountSpec, String> {
         quota_bytes,
         override_uid,
         override_gid,
+        cache_always,
     })
+}
+
+/// Filesystem cache policy for a parsed mount.
+#[cfg(unix)]
+fn mount_cache_policy(cache_always: bool) -> CachePolicy {
+    if cache_always {
+        CachePolicy::Always
+    } else {
+        CachePolicy::Auto
+    }
 }
 
 /// Split `host_path[:opts]`, skipping the drive colon in Windows paths.
@@ -4287,10 +4329,10 @@ mod tests {
     };
     #[cfg(unix)]
     use super::{
-        BOOTSTRAP_ROOTFS_DIR, BindIdentityMapRegistration, PARENT_WATCH_DETACH,
+        BOOTSTRAP_ROOTFS_DIR, BindIdentityMapRegistration, CachePolicy, PARENT_WATCH_DETACH,
         ParentWatchdogSignal, TrampolineRootfsGuard, bind_identity_map_for_mount,
-        bootstrap_trampoline_backend, read_parent_watchdog_signal, remove_trampoline_rootfs_dirs,
-        trampoline_rootfs_cleanup_on_exit,
+        bootstrap_trampoline_backend, mount_cache_policy, read_parent_watchdog_signal,
+        remove_trampoline_rootfs_dirs, trampoline_rootfs_cleanup_on_exit,
     };
     use super::{
         DiskMountSpec, UpperLayerSpec, UpperSpec, prepare_runtime_restore_namespace,
@@ -5071,6 +5113,39 @@ mod tests {
         let err = parse_mount_spec("foo:/host/data:follow-root-symlinks,follow-root-symlinks")
             .unwrap_err();
         assert!(err.contains("follow-root-symlinks"), "got: {err}");
+    }
+
+    #[test]
+    fn test_parse_mount_spec_cache() {
+        assert!(!parse_mount_spec("foo:/host/data").unwrap().cache_always);
+        assert!(
+            !parse_mount_spec("foo:/host/data:cache=auto")
+                .unwrap()
+                .cache_always
+        );
+
+        let err = parse_mount_spec("foo:/host/data:cache=never").unwrap_err();
+        assert!(err.contains("invalid cache"), "got: {err}");
+        let err = parse_mount_spec("foo:/host/data:cache=auto,cache=auto").unwrap_err();
+        assert!(
+            err.contains("`cache` specified more than once"),
+            "got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_parse_mount_spec_cache_always() {
+        let p = parse_mount_spec("foo:/host/data:cache=always").unwrap();
+        assert!(p.cache_always);
+        assert_eq!(mount_cache_policy(p.cache_always), CachePolicy::Always);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_parse_mount_spec_cache_always_is_unsupported() {
+        let err = parse_mount_spec("foo:/host/data:cache=always").unwrap_err();
+        assert!(err.contains("not supported on Windows"), "got: {err}");
     }
 
     #[test]

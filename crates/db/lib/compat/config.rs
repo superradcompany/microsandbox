@@ -73,7 +73,7 @@ pub async fn prepare<C: ConnectionTrait>(db: &C, version: &Version) -> Result<()
         for row in rows {
             let id: i64 = row.try_get("", "id")?;
             let raw: String = row.try_get("", "payload")?;
-            reject_store_secret_sources_in_caller_overrides(&raw).map_err(|reason| {
+            check_caller_overrides(&raw, version).map_err(|reason| {
                 DbErr::Custom(format!(
                     "secret_config_downgrade_unrepresentable: sandbox {id} caller_config_overrides: {reason}"
                 ))
@@ -92,7 +92,8 @@ pub fn to_current(value: &mut Value) -> Result<(), &'static str> {
 /// Prepare a saved configuration for a previous contract.
 /// Returns `None` when the original bytes already work; rejects lossy conversions.
 pub fn to_previous_version(raw: &str, version: &Version) -> Result<Option<String>, &'static str> {
-    if !version.pre.is_empty() {
+    // Candidates from v0.8.5 on differ from this release only in what is rejected below.
+    if !version.pre.is_empty() && predates_store_secret_sources(version) {
         return Err("saved-config compatibility requires a stable release version");
     }
     if matches!(
@@ -101,8 +102,11 @@ pub fn to_previous_version(raw: &str, version: &Version) -> Result<Option<String
     ) {
         reject_isolated_image_cache_dir(raw)?;
     }
-    if requires_downgrade(version) {
+    if predates_store_secret_sources(version) {
         reject_store_secret_sources(raw)?;
+    }
+    if requires_downgrade(version) {
+        reject_mount_cache_always(raw)?;
     }
     match (version.major, version.minor, version.patch) {
         (0, 6, patch) => to_v0_6(raw, patch),
@@ -117,13 +121,20 @@ pub fn to_previous_version(raw: &str, version: &Version) -> Result<Option<String
 pub fn requires_downgrade(version: &Version) -> bool {
     matches!(
         (version.major, version.minor, version.patch),
-        (0, 6, _) | (0, 7, _) | (0, 8, 0..=4)
+        (0, 6, _) | (0, 7, _) | (0, 8, 0..=7)
     )
 }
 
 /// Whether compatibility preparation for this destination can rewrite saved records.
 pub fn requires_rewrite(version: &Version) -> bool {
     matches!((version.major, version.minor), (0, 6))
+}
+
+fn predates_store_secret_sources(version: &Version) -> bool {
+    matches!(
+        (version.major, version.minor, version.patch),
+        (0, 6, _) | (0, 7, _) | (0, 8, 0..=4)
+    )
 }
 
 fn reject_isolated_image_cache_dir(raw: &str) -> Result<(), &'static str> {
@@ -135,6 +146,32 @@ fn reject_isolated_image_cache_dir(raw: &str) -> Result<(), &'static str> {
         return Err("isolated image cache directories require v0.8.2 or later");
     }
     Ok(())
+}
+
+// `auto` is what every release does, so only `always` is lost by an older reader.
+fn reject_mount_cache_always(raw: &str) -> Result<(), &'static str> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid configuration JSON")?;
+    // Saved configurations and caller overrides are checked alike: a later start can
+    // resolve the overrides again.
+    let requested = ["/mounts", "/caller_config_overrides/spec/mounts"]
+        .into_iter()
+        .filter_map(|path| value.pointer(path))
+        .any(value_has_mount_cache_always);
+    if requested {
+        return Err("mount cache=always requires v0.8.8 or later");
+    }
+    Ok(())
+}
+
+fn value_has_mount_cache_always(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            value.pointer("/options/cache").and_then(Value::as_str) == Some("always")
+                || map.values().any(value_has_mount_cache_always)
+        }
+        Value::Array(items) => items.iter().any(value_has_mount_cache_always),
+        _ => false,
+    }
 }
 
 fn reject_store_secret_sources(raw: &str) -> Result<(), &'static str> {
@@ -177,6 +214,13 @@ fn value_has_store_source(value: &Value) -> bool {
         Value::Array(items) => items.iter().any(value_has_store_source),
         _ => false,
     }
+}
+
+fn check_caller_overrides(raw: &str, version: &Version) -> Result<(), &'static str> {
+    if predates_store_secret_sources(version) {
+        reject_store_secret_sources_in_caller_overrides(raw)?;
+    }
+    reject_mount_cache_always(raw)
 }
 
 fn reject_store_secret_sources_in_caller_overrides(raw: &str) -> Result<(), &'static str> {
@@ -253,9 +297,15 @@ mod tests {
 
     #[test]
     fn current_rc_needs_no_historical_saved_config_projection() {
-        let version = Version::parse("0.8.5-rc.1").unwrap();
+        let version = Version::parse("0.8.8-rc.1").unwrap();
         assert!(!requires_downgrade(&version));
         assert!(!requires_rewrite(&version));
+        // Earlier candidates only lose `cache=always`; anything else must stay unblocked.
+        let version = Version::parse("0.8.5-rc.1").unwrap();
+        assert!(!requires_rewrite(&version));
+        assert!(to_previous_version("{}", &version).unwrap().is_none());
+        let always = r#"{"mounts":[{"type":"Bind","options":{"cache":"always"}}]}"#;
+        assert!(to_previous_version(always, &version).is_err());
         assert!(to_previous_version("{}", &Version::parse("0.8.0-rc.1").unwrap()).is_err());
     }
 
@@ -363,23 +413,53 @@ mod tests {
     }
 
     #[test]
-    fn downgrade_target_gates_cover_releases_before_0_8_5() {
+    fn downgrade_target_gates_cover_releases_before_0_8_8() {
         for version in [
             "0.6.0", "0.6.18", "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.6",
-            "0.7.7", "0.8.0", "0.8.1", "0.8.2", "0.8.4",
+            "0.7.7", "0.8.0", "0.8.1", "0.8.2", "0.8.4", "0.8.5", "0.8.7",
         ] {
             assert!(requires_downgrade(&Version::parse(version).unwrap()));
         }
         for version in [
             "0.7.0", "0.7.1", "0.7.2", "0.7.3", "0.7.4", "0.7.5", "0.7.6", "0.7.7", "0.8.0",
-            "0.8.1", "0.8.2", "0.8.4",
+            "0.8.1", "0.8.2", "0.8.4", "0.8.5", "0.8.7",
         ] {
             assert!(!requires_rewrite(&Version::parse(version).unwrap()));
         }
         assert!(requires_rewrite(&Version::parse("0.6.18").unwrap()));
-        for version in ["0.5.0", "0.8.5", "1.6.0"] {
+        for version in ["0.5.0", "0.8.8", "1.6.0"] {
             assert!(!requires_downgrade(&Version::parse(version).unwrap()));
         }
+    }
+
+    #[test]
+    fn downgrade_rejects_mount_cache_always_before_0_8_8() {
+        let with_cache = |cache: Value| {
+            serde_json::json!({
+                "name": "cached-sandbox",
+                "mounts": [
+                    {"type": "Tmpfs", "guest": "/tmp", "options": {}},
+                    {"type": "Bind", "host": "/srv", "guest": "/data", "options": {"cache": cache}}
+                ]
+            })
+            .to_string()
+        };
+        let always = with_cache("always".into());
+        for target in ["0.6.18", "0.7.0", "0.7.7", "0.8.0", "0.8.5", "0.8.7"] {
+            let target = Version::parse(target).unwrap();
+            let err = to_previous_version(&always, &target)
+                .expect_err("mount cache=always must block downgrade");
+            assert!(err.contains("v0.8.8"), "{target}: {err}");
+            // Older releases already behave as `auto`, so nothing is lost.
+            for harmless in [with_cache("auto".into()), with_cache(Value::Null)] {
+                to_previous_version(&harmless, &target).unwrap();
+            }
+        }
+        assert!(
+            to_previous_version(&always, &Version::new(0, 8, 8))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -646,5 +726,45 @@ mod tests {
         })
         .to_string();
         assert!(reject_store_secret_sources_in_caller_overrides(&with_env).is_ok());
+
+        // v0.8.5 introduced store references, so only older targets refuse them.
+        assert!(check_caller_overrides(&with_secret, &Version::new(0, 8, 4)).is_err());
+        assert!(check_caller_overrides(&with_secret, &Version::new(0, 8, 5)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn prepare_rejects_mount_cache_always_only_in_caller_overrides() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE sandbox (id INTEGER PRIMARY KEY, config TEXT NOT NULL, active_config TEXT, caller_config_overrides TEXT)",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("INSERT INTO sandbox (id, config) VALUES (1, '{}')")
+            .await
+            .unwrap();
+        for (cache, refused) in [("auto", false), ("always", true)] {
+            let overrides = serde_json::json!({
+                "config_digest": [],
+                "caller_config_overrides": {"spec": {"mounts": [
+                    {"type": "Bind", "host": "/srv", "guest": "/data", "options": {"cache": cache}}
+                ]}}
+            })
+            .to_string();
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "UPDATE sandbox SET caller_config_overrides = ?",
+                [overrides.into()],
+            ))
+            .await
+            .unwrap();
+            let result = prepare(&db, &Version::new(0, 8, 7)).await;
+            assert_eq!(result.is_err(), refused, "{cache}: {result:?}");
+            if let Err(error) = result {
+                let error = error.to_string();
+                assert!(error.contains("caller_config_overrides") && error.contains("v0.8.8"));
+            }
+            prepare(&db, &Version::new(0, 8, 8)).await.unwrap();
+        }
     }
 }

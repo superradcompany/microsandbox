@@ -22,7 +22,7 @@ use microsandbox_runtime::launch::{LaunchCapabilities, LaunchConfig};
 use microsandbox_types::HttpDenyResponseFormat;
 use microsandbox_types::compat as types_compat;
 use microsandbox_types::{
-    CpuPlacement, RootDisk, RootfsSource, TransparentHugePagePolicy, VolumeMount,
+    CpuPlacement, MountCachePolicy, RootDisk, RootfsSource, TransparentHugePagePolicy, VolumeMount,
 };
 use semver::Version;
 use serde_json::{Value, json};
@@ -786,6 +786,7 @@ pub(crate) async fn validate_runtime_config(
         .await?;
     validate_exec_limits(&runtime.msb_path, config).await?;
     validate_guest_clock(&runtime.msb_path, config).await?;
+    validate_mount_cache(&runtime.msb_path, config).await?;
     validate_fs_state_limit(&runtime.msb_path, global).await?;
     #[cfg(feature = "net")]
     validate_multi_tenant_config(&runtime.msb_path, config, global).await?;
@@ -1034,6 +1035,37 @@ pub(crate) async fn validate_guest_clock(
         return Err(MicrosandboxError::unsupported(
             crate::error::Operation::SandboxStart,
             crate::error::UnsupportedReason::NotAvailable(upgrade_required("runtime.guest_clock")),
+        ));
+    }
+    Ok(())
+}
+
+/// Probe mount cache policy support only when a mount asks for more than the default.
+/// Runtimes that predate the capability would otherwise reject the mount option late.
+pub(crate) async fn validate_mount_cache(
+    path: &Path,
+    config: &SandboxConfig,
+) -> MicrosandboxResult<()> {
+    let requested = config.spec.mounts.iter().any(|mount| {
+        let (VolumeMount::Owned { options, .. }
+        | VolumeMount::Bind { options, .. }
+        | VolumeMount::Named { options, .. }
+        | VolumeMount::Tmpfs { options, .. }
+        | VolumeMount::DiskImage { options, .. }) = mount;
+        options.cache == Some(MountCachePolicy::Always)
+    });
+    if !requested {
+        return Ok(());
+    }
+
+    let supported = capabilities(path)
+        .await
+        .ok()
+        .is_some_and(|capabilities| capabilities.mount_cache);
+    if !supported {
+        return Err(MicrosandboxError::unsupported(
+            crate::error::Operation::SandboxStart,
+            crate::error::UnsupportedReason::NotAvailable(upgrade_required("mount cache=always")),
         ));
     }
     Ok(())
@@ -2089,6 +2121,53 @@ mod tests {
         // A captured guest without an advertised policy keeps the legacy path.
         config.restore_resources.agent_ready = Some(Ready::default());
         validate_exec_limits(&old, &config).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mount_cache_always_requires_an_explicit_runtime_capability() {
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let with_cache = |cache| {
+            let mut config = SandboxConfig::default();
+            config.spec.mounts.push(VolumeMount::Bind {
+                host: "/host/data".into(),
+                guest: "/data".into(),
+                options: microsandbox_types::MountOptions {
+                    cache,
+                    ..Default::default()
+                },
+                stat_virtualization: microsandbox_types::StatVirtualization::Strict,
+                host_permissions: microsandbox_types::HostPermissions::Private,
+                follow_root_symlinks: false,
+                quota_mib: None,
+            });
+            config
+        };
+
+        // What every runtime already does must avoid probing, including on an old runtime.
+        for cache in [None, Some(MountCachePolicy::Auto)] {
+            validate_mount_cache(&dir.path().join("no-probe"), &with_cache(cache))
+                .await
+                .unwrap();
+        }
+
+        let config = with_cache(Some(MountCachePolicy::Always));
+        let old = script(
+            dir.path(),
+            "no-mount-cache",
+            r#"printf '%s' '{"protocols":[2,1]}'"#,
+        );
+        let error = validate_mount_cache(&old, &config).await.unwrap_err();
+        assert!(matches!(error, MicrosandboxError::Unsupported { .. }));
+        assert!(error.to_string().contains("cache=always"));
+
+        let current = script(
+            dir.path(),
+            "mount-cache",
+            r#"printf '%s' '{"protocols":[2,1],"mount_cache":true}'"#,
+        );
+        validate_mount_cache(&current, &config).await.unwrap();
     }
 
     #[cfg(unix)]

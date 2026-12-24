@@ -159,6 +159,49 @@ mod tests {
         assert!(target.spec.env.is_empty());
     }
 
+    // Ties the downgrade check to the override shape this SDK really saves.
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn mount_cache_always_in_overrides_blocks_downgrade() {
+        use microsandbox_types::MountCachePolicy;
+        use sea_orm::ConnectionTrait;
+
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE sandbox (id INTEGER PRIMARY KEY, config TEXT NOT NULL, active_config TEXT, caller_config_overrides TEXT)",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("INSERT INTO sandbox (id, config) VALUES (1, '{}')")
+            .await
+            .unwrap();
+        for (policy, refused) in [
+            (MountCachePolicy::Auto, false),
+            (MountCachePolicy::Always, true),
+        ] {
+            let mount = crate::sandbox::MountBuilder::new("/data")
+                .bind("/host/data")
+                .cache(policy)
+                .build()
+                .unwrap();
+            let mut patch = SandboxConfigPatch::new();
+            patch.spec.mounts_mut(vec![mount]);
+            let config = SandboxConfig {
+                caller_config_overrides: Some(Box::new(patch)),
+                ..Default::default()
+            };
+            let stored = config.caller_config_overrides_json("{}").unwrap().unwrap();
+            db.execute_unprepared(&format!(
+                "UPDATE sandbox SET caller_config_overrides = '{stored}'"
+            ))
+            .await
+            .unwrap();
+            let result =
+                microsandbox_db::compat::config::prepare(&db, &semver::Version::new(0, 8, 7)).await;
+            assert_eq!(result.is_err(), refused, "{stored}: {result:?}");
+        }
+    }
+
     #[test]
     fn legacy_or_older_writer_edits_do_not_invent_intent() {
         let config = SandboxConfig {

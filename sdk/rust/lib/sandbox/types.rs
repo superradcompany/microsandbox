@@ -467,6 +467,17 @@ impl MountBuilder {
         self
     }
 
+    /// Set the guest page cache policy. Default: [`MountCachePolicy::Auto`].
+    ///
+    /// [`MountCachePolicy::Always`] keeps a file's cached pages when the guest opens it
+    /// again. Use it only while nothing but this guest writes to the mounted files:
+    /// the guest may otherwise keep reading stale contents. Valid only for bind mounts
+    /// and directory-backed named mounts.
+    pub fn cache(mut self, policy: MountCachePolicy) -> Self {
+        self.options.cache = Some(policy);
+        self
+    }
+
     /// Set size limit (for tmpfs).
     ///
     /// Accepts bare `u32` (interpreted as MiB) or a [`SizeExt`](crate::size::SizeExt) helper:
@@ -608,6 +619,13 @@ impl MountBuilder {
                     .into(),
             ));
         }
+        if self.options.cache.is_some()
+            && (!is_virtiofs || matches!(self.mount, MountKind::Owned(_)))
+        {
+            return Err(crate::MicrosandboxError::InvalidConfig(
+                ".cache() is only valid for bind and directory-backed named volume mounts".into(),
+            ));
+        }
         if let MountKind::Named {
             name,
             create: Some(create),
@@ -630,6 +648,11 @@ impl MountBuilder {
             if has_mount_owner(&self.options) {
                 return Err(crate::MicrosandboxError::InvalidConfig(format!(
                     "mount owner is only valid for directory named volumes: {name}"
+                )));
+            }
+            if self.options.cache.is_some() {
+                return Err(crate::MicrosandboxError::InvalidConfig(format!(
+                    "mount cache is only valid for directory named volumes: {name}"
                 )));
             }
         }
@@ -1298,6 +1321,13 @@ fn validate_volume_mount(mount: &VolumeMount) -> crate::MicrosandboxResult<()> {
             host_permissions,
         } => match storage {
             OwnedVolumeStorage::Directory { .. } => {
+                // Captured owned mounts travel in the released disk checkpoint reply and
+                // snapshot inventory, whose older readers would drop this policy unnoticed.
+                if options.cache.is_some() {
+                    return Err(crate::MicrosandboxError::InvalidConfig(format!(
+                        "mount cache is not supported for sandbox-owned volumes: {guest}"
+                    )));
+                }
                 validate_virtiofs_policies(*stat_virtualization, *host_permissions, options)?
             }
             OwnedVolumeStorage::Disk { capacity_mib } => {
@@ -1457,6 +1487,11 @@ fn validate_non_virtiofs_ownership(options: &MountOptions) -> crate::Microsandbo
                 .into(),
         ));
     }
+    if options.cache.is_some() {
+        return Err(crate::MicrosandboxError::InvalidConfig(
+            "mount cache is only valid for bind and directory-backed named volume mounts".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1479,6 +1514,11 @@ pub(crate) fn validate_named_disk_mount_options(
     if has_mount_owner(options) {
         return Err(crate::MicrosandboxError::InvalidConfig(format!(
             "mount owner is only valid for directory named volumes: {name}"
+        )));
+    }
+    if options.cache.is_some() {
+        return Err(crate::MicrosandboxError::InvalidConfig(format!(
+            "mount cache is only valid for directory named volumes: {name}"
         )));
     }
     Ok(())
@@ -1533,7 +1573,7 @@ impl From<PathBuf> for ImageSource {
 //--------------------------------------------------------------------------------------------------
 
 pub use microsandbox_types::{
-    DeploymentProfile, DiskImageFormat, FlatClone, HostPermissions, MountOptions,
+    DeploymentProfile, DiskImageFormat, FlatClone, HostPermissions, MountCachePolicy, MountOptions,
     NamedVolumeCreate, NamedVolumeMode, OciRootfsSource, OwnedVolumeStorage, Patch, RootDisk,
     RootfsSource, SecurityProfile, StatVirtualization, VolumeKind, VolumeMount,
 };
@@ -1773,6 +1813,61 @@ mod tests {
             }
             other => panic!("expected bind mount, got {other:?}"),
         }
+    }
+
+    // Ties the downgrade check to the shape this SDK really saves.
+    #[tokio::test]
+    async fn test_saved_mount_cache_always_blocks_downgrade() {
+        for (policy, refused) in [
+            (MountCachePolicy::Auto, false),
+            (MountCachePolicy::Always, true),
+        ] {
+            let config = crate::sandbox::SandboxBuilder::new("cached")
+                .image("/tmp/rootfs")
+                .volume("/data", |m| m.bind("/host/data").cache(policy))
+                .build()
+                .await
+                .unwrap();
+            let saved = serde_json::to_string(&config).unwrap();
+            let result = microsandbox_db::compat::config::to_previous_version(
+                &saved,
+                &semver::Version::new(0, 8, 7),
+            );
+            assert_eq!(result.is_err(), refused, "{policy:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn test_mount_builder_cache_policy() {
+        let mount = MountBuilder::new("/data")
+            .bind("/host/data")
+            .cache(MountCachePolicy::Always)
+            .build()
+            .unwrap();
+        let VolumeMount::Bind { options, .. } = mount else {
+            panic!("expected bind mount, got {mount:?}");
+        };
+        assert_eq!(options.cache, Some(MountCachePolicy::Always));
+
+        for builder in [
+            MountBuilder::new("/data").tmpfs(),
+            MountBuilder::new("/data").disk("/host/data.raw"),
+            MountBuilder::new("/data").named_with("data", |v| v.create().disk().size(64u32)),
+            MountBuilder::new("/data").owned(),
+            MountBuilder::new("/data").owned_with(|v| v.disk().size(64u32)),
+        ] {
+            let err = builder.cache(MountCachePolicy::Auto).build().unwrap_err();
+            assert!(err.to_string().contains("cache"), "got: {err}");
+        }
+
+        // Mounts assembled without the builder must not slip past the same rule.
+        let mut owned = MountBuilder::new("/data").owned().build().unwrap();
+        let VolumeMount::Owned { options, .. } = &mut owned else {
+            panic!("expected owned mount, got {owned:?}");
+        };
+        options.cache = Some(MountCachePolicy::Always);
+        let err = validate_volume_mounts(&mut [owned]).unwrap_err();
+        assert!(err.to_string().contains("sandbox-owned"), "got: {err}");
     }
 
     #[test]

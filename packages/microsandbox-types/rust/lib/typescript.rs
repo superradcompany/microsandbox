@@ -33,8 +33,8 @@ use crate::{
     CloudSnapshotOperationStatus, CloudSnapshotSourceBinding, CloudSnapshotSourceStatus,
     CloudSnapshotSpec, CloudUpdateServiceRequest, CloudUpdateSnapshotGroupRequest,
     CloudViolationAction, CloudVolumeMount, Destination, DestinationGroup, Direction, EnvVar,
-    HandoffInit, HostPermissions, ModificationPolicy, MountOptions, NetworkPolicy,
-    OwnedVolumeStorage, PortRange, Protocol, Rule, SandboxLogLevel, SandboxPolicy,
+    HandoffInit, HostPermissions, ModificationPolicy, MountCachePolicy, MountOptions,
+    NetworkPolicy, OwnedVolumeStorage, PortRange, Protocol, Rule, SandboxLogLevel, SandboxPolicy,
     SecretSubstitution, SecurityProfile, StatVirtualization,
 };
 
@@ -55,6 +55,7 @@ const DOMAIN_TYPE_NAMES: &[&str] = &[
     "EnvVar",
     "HandoffInit",
     "HostPermissions",
+    "MountCachePolicy",
     "MountOptions",
     "OwnedVolumeStorage",
     "NetworkPolicy",
@@ -163,6 +164,7 @@ pub fn domain_declarations() -> Vec<String> {
         OwnedVolumeStorage::decl(&cfg),
         StatVirtualization::decl(&cfg),
         HostPermissions::decl(&cfg),
+        MountCachePolicy::decl(&cfg),
         SecretSubstitution::decl(&cfg),
         NetworkPolicy::decl(&cfg),
         Rule::decl(&cfg),

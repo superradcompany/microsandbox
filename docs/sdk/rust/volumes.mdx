@@ -1375,6 +1375,23 @@ let sb = Sandbox::builder("worker")
     .await?;
 ```
 
+#### <span className="msb-recv">mount.</span><span className="msb-hn">cache()</span>
+
+```rust
+fn cache(self, policy: MountCachePolicy) -> Self
+```
+
+Set the [guest page cache](/sandboxes/volumes#guest-page-cache) policy for a virtiofs-backed mount. Default: [`Auto`](#mountcachepolicy). Use [`Always`](#mountcachepolicy) only while nothing but this guest writes to the mounted files. Valid only for bind and directory-backed named mounts. `Always` is refused for cloud sandboxes, and fails to start on a runtime that does not support it.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>policy</code><a className="msb-type" href="#mountcachepolicy">MountCachePolicy</a></div>
+    <div className="msb-param-desc">Guest page cache policy.</div>
+  </div>
+</div>
+
 #### <span className="msb-recv">mount.</span><span className="msb-hn">size()</span>
 
 <a id="mb-size"></a>
@@ -1636,7 +1653,7 @@ Configuration for creating a named volume. Re-exported as both `VolumeSpec` and 
 
 ### MountOptions
 
-Guest mount behavior shared by every mount kind. Set via the [`MountBuilder`](#mountbuilder) toggles; all fields default to `false`.
+Guest mount behavior shared by every mount kind. Set via the [`MountBuilder`](#mountbuilder) toggles; flags default to `false`, and optional fields to `None`.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -1646,6 +1663,16 @@ Guest mount behavior shared by every mount kind. Set via the [`MountBuilder`](#m
 | `nodev` | `bool` | Device files on the mount are ignored |
 | `override_uid` | `Option<u32>` | Guest uid fallback for host files without a per-file override; set together with `override_gid` via [`MountBuilder::owner()`](#mount-owner) |
 | `override_gid` | `Option<u32>` | Guest gid fallback for host files without a per-file override; set together with `override_uid` via [`MountBuilder::owner()`](#mount-owner) |
+| `cache` | `Option<MountCachePolicy>` | [Guest page cache policy](#mountcachepolicy); `None` is `Auto`. Set via [`MountBuilder::cache()`](#mount-cache) |
+
+### MountCachePolicy
+
+Guest page cache policy for a virtiofs-backed mount. Default: `Auto`. Set via [`MountBuilder::cache()`](#mount-cache).
+
+| Variant | Description |
+|---------|-------------|
+| `Auto` | Drop a file's cached pages whenever the guest opens it |
+| `Always` | Keep cached pages across opens; only safe while nothing but this guest writes to the files |
 
 ### StatVirtualization
 

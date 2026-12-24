@@ -1184,3 +1184,17 @@ Group operations and explicit restore `disk_size_mib` require a supporting serve
 `SandboxConfig::active_foreground_command` is an optional, additive field (`#[serde(default, skip_serializing_if = "Option::is_none")]`) written only to a running sandbox's `active_config` via `clone_for_active_persistence()` so `msb status` / `msb ps` displays the one-shot foreground command launched by `msb run`.
 
 `clone_for_persistence()` strips `active_foreground_command`, so durable `config` rows, snapshot saved configs, forks/branches, and default `msb exec` command resolution remain unchanged. Older readers deserialize `SandboxConfig` without `deny_unknown_fields`, so they ignore `active_foreground_command` and fall back to `spec.runtime.cmd` (or omit it if they rewrite `active_config` during a live modify). No SQLite schema migration, wire protocol, or launch contract changes.
+
+## Guest page cache policy for virtiofs mounts
+
+`MountOptions::cache` is an optional, additive field (`auto` or `always`) for bind mounts and directory-backed named volumes. Omission and `auto` both keep the behavior of every released runtime, and the SDK never sends either to the runtime.
+
+`always` adds `cache=always` to the runtime's mount argument and needs a runtime advertising the `mount_cache` launch capability (Linux and macOS hosts). The SDK checks this only when a mount asks for `always`, and refuses an older runtime before launch with an upgrade-required error. Other sandboxes keep launching on older runtimes without a probe. The guest mount specification is unchanged, because older `agentd` builds reject options they do not know.
+
+Saved sandbox configuration: `config`, `active_config` and `caller_config_overrides` record the field without a SQLite migration. `crates/db/lib/compat/config.rs` refuses a managed downgrade below v0.8.8 while any of them requests `always`; `auto` does not block it. An older CLI or SDK that opens the catalog without that preflight ignores the field and starts the sandbox with `auto`. The guest then reads files from the host again after each open, which is slower but never stale. If the older release rewrites the row, the setting is lost and must be set again.
+
+Snapshots: the strict `SavedMountOptions` document records `cache` only when it is set. Older readers reject such a document as having an unknown field instead of dropping the setting; documents without it keep their released bytes. A sandbox restored with its memory treats `always` as `auto` until its next normal start, because its cached pages need not match the files on the destination.
+
+Sandbox-owned volumes refuse the option. Their mount options are part of the released generation-2 `control.disk.checkpoint.result` reply and of the `microsandbox.owned-volumes` snapshot inventory, and readers of both ignore unknown mount options. Neither shape changes: building or validating the inventory fails if a policy is present. Supporting owned volumes later needs a new control generation.
+
+Cloud creation refuses `always` before sending the request, because servers ignore mount options they do not know.

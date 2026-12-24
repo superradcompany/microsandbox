@@ -224,6 +224,12 @@ pub struct PassthroughFs {
     /// Whether writeback caching is negotiated.
     pub(crate) writeback: AtomicBool,
 
+    /// Whether this backend was rebuilt from a checkpoint.
+    ///
+    /// Restored guest memory carries pages cached from the source's files, which the
+    /// destination's files need not match.
+    pub(crate) restored: AtomicBool,
+
     /// File containing the init binary bytes (memfd on Linux, tmpfile on macOS).
     pub(crate) init_file: File,
 
@@ -410,6 +416,7 @@ impl PassthroughFs {
             dir_handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1), // 0=init handle
             writeback: AtomicBool::new(false),
+            restored: AtomicBool::new(false),
             init_file,
             #[cfg(target_os = "linux")]
             has_openat2,
@@ -483,9 +490,20 @@ impl PassthroughFs {
         Ok(())
     }
 
+    /// Cache policy in effect for new opens.
+    ///
+    /// `Always` falls back to `Auto` after a restore, so that opens drop pages the guest
+    /// cached before the checkpoint instead of trusting them for the destination's files.
+    fn effective_cache_policy(&self) -> CachePolicy {
+        match self.cfg.cache_policy {
+            CachePolicy::Always if self.restored.load(Ordering::Acquire) => CachePolicy::Auto,
+            policy => policy,
+        }
+    }
+
     /// Get the `OpenOptions` for file opens based on cache policy.
     pub(crate) fn cache_open_options(&self) -> OpenOptions {
-        match self.cfg.cache_policy {
+        match self.effective_cache_policy() {
             CachePolicy::Never => OpenOptions::DIRECT_IO,
             CachePolicy::Auto => OpenOptions::empty(),
             CachePolicy::Always => OpenOptions::KEEP_CACHE,
@@ -494,7 +512,7 @@ impl PassthroughFs {
 
     /// Get the `OpenOptions` for directory opens based on cache policy.
     pub(crate) fn cache_dir_options(&self) -> OpenOptions {
-        match self.cfg.cache_policy {
+        match self.effective_cache_policy() {
             CachePolicy::Never => OpenOptions::DIRECT_IO,
             CachePolicy::Auto => OpenOptions::empty(),
             CachePolicy::Always => OpenOptions::CACHE_DIR,

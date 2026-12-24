@@ -801,6 +801,7 @@ struct CliMountOptions {
     format: Option<DiskImageFormat>,
     override_uid: Option<u32>,
     override_gid: Option<u32>,
+    cache: Option<microsandbox::sandbox::MountCachePolicy>,
 }
 
 /// Which keyed options are valid for a public CLI mount flag.
@@ -2334,10 +2335,11 @@ pub fn apply_explicit_named_mount(
     if matches!(parsed.options.named_kind, Some(VolumeKind::Disk))
         && (parsed.options.stat_virtualization.is_some()
             || parsed.options.host_permissions.is_some()
-            || parsed.options.override_uid.is_some())
+            || parsed.options.override_uid.is_some()
+            || parsed.options.cache.is_some())
     {
         anyhow::bail!(
-            "mount-named kind=disk does not support stat-virt=..., host-perms=..., or uid/gid"
+            "mount-named kind=disk does not support stat-virt=..., host-perms=..., cache=..., or uid/gid"
         );
     }
 
@@ -2403,6 +2405,9 @@ fn owned_mount_from_spec(spec: &str) -> anyhow::Result<(String, MountBuilder)> {
     if options.follow_root_symlinks {
         anyhow::bail!("mount-owned does not accept follow-root-symlinks");
     }
+    if options.cache.is_some() {
+        anyhow::bail!("mount-owned does not accept cache");
+    }
     // Keep storage options in the owned sub-builder; applying .size() to the
     // outer mount builder would accidentally select tmpfs-only semantics.
     let mount = MountBuilder::new(guest).owned_with(|mut volume| {
@@ -2450,6 +2455,9 @@ fn apply_common_mount_options(mut mount: MountBuilder, options: CliMountOptions)
     }
     if let (Some(uid), Some(gid)) = (options.override_uid, options.override_gid) {
         mount = mount.owner(uid, gid);
+    }
+    if let Some(cache) = options.cache {
+        mount = mount.cache(cache);
     }
     mount
 }
@@ -2535,7 +2543,7 @@ fn parse_cli_mount_options(
     opts: Option<&str>,
     support: CliMountOptionSupport,
 ) -> anyhow::Result<CliMountOptions> {
-    use microsandbox::sandbox::{HostPermissions, StatVirtualization};
+    use microsandbox::sandbox::{HostPermissions, MountCachePolicy, StatVirtualization};
 
     let mut parsed = CliMountOptions::default();
     let mut seen_access = false;
@@ -2552,6 +2560,7 @@ fn parse_cli_mount_options(
     let mut seen_format = false;
     let mut seen_uid = false;
     let mut seen_gid = false;
+    let mut seen_cache = false;
 
     let Some(opts) = opts else {
         return Ok(parsed);
@@ -2697,8 +2706,21 @@ fn parse_cli_mount_options(
                             anyhow::anyhow!("invalid gid {value:?} (expected an unsigned integer)")
                         })?);
                     }
+                    "cache" if support.policies => {
+                        if seen_cache {
+                            anyhow::bail!("mount option `cache` specified more than once");
+                        }
+                        seen_cache = true;
+                        parsed.cache = Some(match value {
+                            "auto" => MountCachePolicy::Auto,
+                            "always" => MountCachePolicy::Always,
+                            other => {
+                                anyhow::bail!("invalid cache {other:?} (expected auto|always)")
+                            }
+                        });
+                    }
                     "stat-virt" | "host-perms" | "size" | "quota" | "kind" | "fstype"
-                    | "format" | "uid" | "gid" => {
+                    | "format" | "uid" | "gid" | "cache" => {
                         anyhow::bail!("mount option `{key}` is not valid here");
                     }
                     other => anyhow::bail!("unknown mount option {other:?}"),
@@ -5129,6 +5151,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_apply_volume_cache_on_bind_and_named_directory() {
+        for spec in ["/host:/data:cache=always", "mycache:/data:cache=always"] {
+            let options = match build_one(spec).await {
+                VolumeMount::Bind { options, .. } | VolumeMount::Named { options, .. } => options,
+                other => panic!("expected a virtiofs mount, got {other:?}"),
+            };
+            assert_eq!(
+                options.cache,
+                Some(microsandbox::sandbox::MountCachePolicy::Always)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_apply_volume_owner_on_bind_and_named_directory() {
         for spec in [
             "/host:/data:uid=4242,gid=4343",
@@ -5421,6 +5457,7 @@ mod tests {
             "/data:size=1G",
             "/data:kind=disk,size=1G,stat-virt=strict",
             "/data:kind=disk,size=1G,quota=0",
+            "/data:cache=always",
         ] {
             assert!(
                 validate_mount_owned_spec(spec).is_err(),
