@@ -1235,8 +1235,9 @@ fn matches_egress_destination_with_source(
         Destination::Domain(domain) => match source {
             HostnameSource::Sni(name) => {
                 let name_matches = domain.matches(name);
+                // The name itself, not another one the wildcards cover.
                 let cache_matches =
-                    || shared.any_resolved_hostname(addr, |hostname| domain.matches(hostname));
+                    || shared.any_resolved_hostname(addr, |hostname| hostname == name);
                 (name_matches && (action.is_deny() || cache_matches())).into()
             }
             HostnameSource::CacheOnly => shared
@@ -2926,6 +2927,25 @@ mod tests {
             );
             assert_eq!(evaluate(&unrelated, sni), EgressEvaluation::Deny);
         }
+    }
+
+    /// Each name a wildcard covers needs its own DNS answer, as it would with
+    /// one exact rule per name. An answer for a sibling is not enough.
+    #[test]
+    fn wildcard_domain_does_not_accept_a_siblings_cache_binding() {
+        let shared = shared_with_host("files2.pythonhosted.org", FILES_V4);
+        let policy = allow_rule(Destination::Domain(name("files*.pythonhosted.org")));
+        let evaluate = |sni| {
+            policy.evaluate_egress_with_source(
+                sock(FILES_V4, 443),
+                Protocol::Tcp,
+                &shared,
+                HostnameSource::Sni(sni),
+            )
+        };
+
+        assert_eq!(evaluate("files2.pythonhosted.org"), EgressEvaluation::Allow);
+        assert_eq!(evaluate("files1.pythonhosted.org"), EgressEvaluation::Deny);
     }
 
     #[test]
