@@ -299,6 +299,12 @@ impl Drop for StagedLayerGuard {
     }
 }
 
+impl Drop for GeneratedLayer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -565,11 +571,6 @@ fn save_docker_archive_inner(
         ));
     }
 
-    let output_file = File::create(output).map_err(|e| ImageError::Cache {
-        path: output.to_path_buf(),
-        source: e,
-    })?;
-    let mut archive = tar::Builder::new(BufWriter::new(output_file));
     let mut generated_layers: HashMap<String, GeneratedLayer> = HashMap::new();
     let mut appended_layers: HashSet<String> = HashSet::new();
     let mut manifest_entries = Vec::with_capacity(images.len());
@@ -609,30 +610,37 @@ fn save_docker_archive_inner(
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest_entries)
         .map_err(|e| ImageError::ConfigParse(format!("serialize docker manifest: {e}")))?;
-    append_bytes(&mut archive, "manifest.json", &manifest_bytes)?;
 
-    for (config_name, config_bytes) in config_entries {
-        append_bytes(&mut archive, &config_name, &config_bytes)?;
-    }
+    // Stage every generated layer before creating the destination so a missing or
+    // corrupt cache entry cannot truncate an existing archive.
+    let result = (|| -> ImageResult<()> {
+        let output_file = File::create(output).map_err(|e| ImageError::Cache {
+            path: output.to_path_buf(),
+            source: e,
+        })?;
+        let mut archive = tar::Builder::new(BufWriter::new(output_file));
+        append_bytes(&mut archive, "manifest.json", &manifest_bytes)?;
 
-    for image in images {
-        for layer in &image.layers {
-            let generated = generated_layers.get(&layer.diff_id).ok_or_else(|| {
-                ImageError::ManifestParse(format!("missing generated layer {}", layer.diff_id))
-            })?;
-            if appended_layers.insert(generated.hex.clone()) {
-                append_layer_entries(&mut archive, generated)?;
+        for (config_name, config_bytes) in config_entries {
+            append_bytes(&mut archive, &config_name, &config_bytes)?;
+        }
+
+        for image in images {
+            for layer in &image.layers {
+                let generated = generated_layers.get(&layer.diff_id).ok_or_else(|| {
+                    ImageError::ManifestParse(format!("missing generated layer {}", layer.diff_id))
+                })?;
+                if appended_layers.insert(generated.hex.clone()) {
+                    append_layer_entries(&mut archive, generated)?;
+                }
             }
         }
-    }
 
-    archive.finish().map_err(ImageError::Io)?;
+        archive.finish().map_err(ImageError::Io)?;
+        Ok(())
+    })();
 
-    for layer in generated_layers.values() {
-        let _ = std::fs::remove_file(&layer.path);
-    }
-
-    Ok(())
+    result
 }
 
 fn save_oci_archive_inner(
@@ -646,11 +654,6 @@ fn save_oci_archive_inner(
         ));
     }
 
-    let output_file = File::create(output).map_err(|e| ImageError::Cache {
-        path: output.to_path_buf(),
-        source: e,
-    })?;
-    let mut archive = tar::Builder::new(BufWriter::new(output_file));
     let mut generated_layers: HashMap<String, GeneratedLayer> = HashMap::new();
     let mut appended_metadata_blobs: HashSet<String> = HashSet::new();
     let mut appended_layer_blobs: HashSet<String> = HashSet::new();
@@ -727,38 +730,44 @@ fn save_oci_archive_inner(
     }))
     .map_err(|e| ImageError::ManifestParse(format!("serialize OCI index: {e}")))?;
 
-    append_bytes(
-        &mut archive,
-        "oci-layout",
-        br#"{"imageLayoutVersion":"1.0.0"}"#,
-    )?;
-    append_bytes(&mut archive, "index.json", &index_bytes)?;
-    append_directory(&mut archive, "blobs")?;
-    append_directory(&mut archive, "blobs/sha256")?;
-
-    for (hex, bytes) in metadata_blobs {
-        append_blob_bytes(&mut archive, &hex, &bytes)?;
-    }
-
-    for diff_id in layer_blob_order {
-        let generated = generated_layers.get(&diff_id).ok_or_else(|| {
-            ImageError::ManifestParse(format!("missing generated layer {diff_id}"))
+    // Stage every generated layer before creating the destination so a missing or
+    // corrupt cache entry cannot truncate an existing archive.
+    let result = (|| -> ImageResult<()> {
+        let output_file = File::create(output).map_err(|e| ImageError::Cache {
+            path: output.to_path_buf(),
+            source: e,
         })?;
-        append_blob_file(
+        let mut archive = tar::Builder::new(BufWriter::new(output_file));
+        append_bytes(
             &mut archive,
-            &generated.hex,
-            &generated.path,
-            generated.size,
+            "oci-layout",
+            br#"{"imageLayoutVersion":"1.0.0"}"#,
         )?;
-    }
+        append_bytes(&mut archive, "index.json", &index_bytes)?;
+        append_directory(&mut archive, "blobs")?;
+        append_directory(&mut archive, "blobs/sha256")?;
 
-    archive.finish().map_err(ImageError::Io)?;
+        for (hex, bytes) in metadata_blobs {
+            append_blob_bytes(&mut archive, &hex, &bytes)?;
+        }
 
-    for layer in generated_layers.values() {
-        let _ = std::fs::remove_file(&layer.path);
-    }
+        for diff_id in layer_blob_order {
+            let generated = generated_layers.get(&diff_id).ok_or_else(|| {
+                ImageError::ManifestParse(format!("missing generated layer {diff_id}"))
+            })?;
+            append_blob_file(
+                &mut archive,
+                &generated.hex,
+                &generated.path,
+                generated.size,
+            )?;
+        }
 
-    Ok(())
+        archive.finish().map_err(ImageError::Io)?;
+        Ok(())
+    })();
+
+    result
 }
 
 #[cfg(test)]
@@ -2412,6 +2421,44 @@ mod tests {
             reloaded[0].metadata.config.cmd,
             Some(vec!["cat".into(), "/hello.txt".into()])
         );
+    }
+
+    #[test]
+    fn save_failure_preserves_existing_output() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("source.tar");
+        write_test_docker_archive(&input, "preserve:latest");
+        let cache_dir = temp.path().join("cache");
+        let loaded = runtime
+            .block_on(load_archive(
+                &cache_dir,
+                &input,
+                ImageLoadOptions::default(),
+            ))
+            .unwrap();
+        let cache = GlobalCache::new(&cache_dir).unwrap();
+        let layer_path =
+            cache.layer_erofs_path(&loaded[0].metadata.layers[0].diff_id.parse().unwrap());
+        std::fs::write(&layer_path, b"corrupt erofs").unwrap();
+
+        for (name, format) in [
+            ("docker", ImageArchiveFormat::Docker),
+            ("oci", ImageArchiveFormat::Oci),
+        ] {
+            let output = temp.path().join(format!("existing-{name}.tar"));
+            std::fs::write(&output, b"existing archive").unwrap();
+            let request = save_request_from_loaded(&loaded[0]);
+            save_archive(&cache, &output, &[request], format).unwrap_err();
+            assert_eq!(
+                std::fs::read(&output).unwrap(),
+                b"existing archive",
+                "{name} save failure replaced the existing output"
+            );
+        }
     }
 
     #[test]
