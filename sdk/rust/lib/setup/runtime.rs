@@ -8,12 +8,14 @@ use std::{
 use flate2::read::GzDecoder;
 use futures::StreamExt;
 use serde::Serialize;
-use sha2::{Digest as _, Sha256};
 use tar::Archive;
 
 use crate::{MicrosandboxError, MicrosandboxResult, config::GlobalConfig};
 #[cfg(unix)]
 use microsandbox_utils::LIBKRUNFW_ABI;
+use microsandbox_utils::release_checksum::{
+    parse_release_checksum, release_checksums_url, verify_release_asset,
+};
 use microsandbox_utils::{BIN_SUBDIR, LIB_SUBDIR, PREBUILT_VERSION};
 
 use super::verify::verify_installation;
@@ -97,7 +99,8 @@ pub struct InstallOptions {
     pub force: bool,
     /// Verify the published pair after installation.
     pub verify: bool,
-    /// Optional expected SHA-256 for archive bytes.
+    /// Optional expected SHA-256 for archive bytes. Release downloads without
+    /// an explicit digest verify the release's `checksums.sha256` entry.
     pub expected_archive_sha256: Option<String>,
 }
 
@@ -144,24 +147,57 @@ pub async fn install_runtime(
     config: &GlobalConfig,
     options: InstallOptions,
 ) -> MicrosandboxResult<ResolvedRuntime> {
-    let archive = match &options.source {
+    let (archive, pending_digest) = match &options.source {
         InstallSource::ReleaseDownload => {
+            let filename =
+                microsandbox_utils::bundle_filename(std::env::consts::ARCH, std::env::consts::OS);
+            let expected = match options.expected_archive_sha256.as_deref() {
+                Some(expected) => expected.to_owned(),
+                None => {
+                    let checksums_url = release_checksums_url(&options.version);
+                    tracing::info!(
+                        version = %options.version,
+                        %checksums_url,
+                        "downloading microsandbox runtime checksums"
+                    );
+                    let manifest = download_bytes(&checksums_url).await?;
+                    let manifest = std::str::from_utf8(&manifest).map_err(|error| {
+                        MicrosandboxError::Custom(format!(
+                            "release checksum manifest for v{} is not UTF-8: {error}",
+                            options.version
+                        ))
+                    })?;
+                    parse_release_checksum(manifest, &filename).map_err(|error| {
+                        MicrosandboxError::Custom(format!(
+                            "release checksum entry for {filename} unavailable: {error}"
+                        ))
+                    })?
+                }
+            };
             let url = microsandbox_utils::bundle_download_url(
                 &options.version,
                 std::env::consts::ARCH,
                 std::env::consts::OS,
             );
             tracing::info!(version = %options.version, %url, "downloading microsandbox runtime");
-            download_bytes(&url).await?
+            let bytes = download_bytes(&url).await?;
+            verify_archive_digest(&bytes, &expected)?;
+            (bytes, None)
         }
-        InstallSource::Archive(path) => tokio::fs::read(path).await?,
-        InstallSource::EmbeddedArchive => EMBEDDED_RUNTIME_ARCHIVE
-            .ok_or_else(|| {
-                MicrosandboxError::RuntimeNotInstalled(
-                    "this SDK was built without embed-binaries".into(),
-                )
-            })?
-            .to_vec(),
+        InstallSource::Archive(path) => (
+            tokio::fs::read(path).await?,
+            options.expected_archive_sha256.clone(),
+        ),
+        InstallSource::EmbeddedArchive => (
+            EMBEDDED_RUNTIME_ARCHIVE
+                .ok_or_else(|| {
+                    MicrosandboxError::RuntimeNotInstalled(
+                        "this SDK was built without embed-binaries".into(),
+                    )
+                })?
+                .to_vec(),
+            options.expected_archive_sha256.clone(),
+        ),
         InstallSource::Directory(directory) => {
             install_directory(config, directory, options.force)?;
             if options.verify {
@@ -171,7 +207,7 @@ pub async fn install_runtime(
         }
     };
 
-    if let Some(expected) = options.expected_archive_sha256.as_deref() {
+    if let Some(expected) = pending_digest.as_deref() {
         verify_archive_digest(&archive, expected)?;
     }
     install_archive_bytes(config, &archive, options.force)?;
@@ -627,19 +663,8 @@ async fn download_bytes(url: &str) -> MicrosandboxResult<Vec<u8>> {
 }
 
 fn verify_archive_digest(bytes: &[u8], expected: &str) -> MicrosandboxResult<()> {
-    let expected = expected.strip_prefix("sha256:").unwrap_or(expected);
-    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(MicrosandboxError::Custom(
-            "invalid expected SHA-256 digest".into(),
-        ));
-    }
-    let actual = hex::encode(Sha256::digest(bytes));
-    if !actual.eq_ignore_ascii_case(expected) {
-        return Err(MicrosandboxError::Custom(format!(
-            "runtime archive SHA-256 mismatch: expected {expected}, got {actual}"
-        )));
-    }
-    Ok(())
+    verify_release_asset(bytes, expected)
+        .map_err(|error| MicrosandboxError::Custom(error.to_string()))
 }
 
 fn verify_home(config: &GlobalConfig) -> MicrosandboxResult<()> {
@@ -1317,6 +1342,8 @@ mod tests {
     #[cfg(feature = "embed-binaries")]
     #[test]
     fn embedded_ensure_materializes_into_normal_home_layout_without_network_io() {
+        use sha2::{Digest as _, Sha256};
+
         let home = tempfile::tempdir().unwrap();
         let config = GlobalConfig {
             home: Some(home.path().to_path_buf()),

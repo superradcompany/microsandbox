@@ -334,7 +334,7 @@ if err != nil {
 | Version | Select the release to download; defaults to the SDK's pinned release. |
 | Force | Replace a complete installation; never repair a partial pair. |
 | Verify | Verify the installed pair; enabled by default. |
-| Expected archive SHA-256 | Validate downloaded, local, or embedded archive bytes before publishing files. |
+| Expected archive SHA-256 | Optional explicit digest checked before publishing archive bytes. Release downloads without one verify the matching entry from the release's `checksums.sha256`. |
 
 An embedded source requires a native SDK built with an embedded runtime archive. If unavailable, explicit installation errors. Ensure still reuses an existing pair before acquisition, even when an embedded source is requested. To require a pre-provisioned runtime, call resolve directly. Each call uses its own configuration; Go no longer caches a process-wide successful setup result.
 

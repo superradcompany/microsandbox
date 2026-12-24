@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 #[cfg(all(feature = "download-binaries", unix))]
 use microsandbox_utils::LIBKRUNFW_ABI;
 #[cfg(feature = "download-binaries")]
-use microsandbox_utils::{PREBUILT_VERSION, bundle_download_url, resolve_home};
+use microsandbox_utils::release_checksum::{
+    parse_release_checksum, release_checksums_url, verify_release_asset,
+};
+#[cfg(feature = "download-binaries")]
+use microsandbox_utils::{PREBUILT_VERSION, bundle_download_url, bundle_filename, resolve_home};
 #[cfg(any(feature = "download-binaries", feature = "embed-binaries"))]
 use microsandbox_utils::{libkrunfw_filename, msb_binary_filename};
 
@@ -209,20 +213,42 @@ fn build_http_client() -> ureq::Agent {
 
 #[cfg(feature = "download-binaries")]
 fn download_release_archive() -> Vec<u8> {
-    use std::io::Read as _;
-
     let cache = cached_release_archive_path();
-    if let Ok(bytes) = std::fs::read(&cache) {
+    if let Some(bytes) = read_verified_cached_release_archive() {
         return bytes;
     }
 
     // Build scripts run for the host, so Rust's compile-time architecture constants describe the
     // ARM64 Surface even when Cargo is producing an x64 binary for Prism. Cargo's target variables
     // are the source of truth for selecting the distributable runtime bundle.
+    let filename = bundle_filename(&target_arch(), &target_os());
+    let checksums_url = release_checksums_url(PREBUILT_VERSION);
+    println!("cargo:warning=downloading microsandbox runtime checksums from {checksums_url}");
+    let manifest = download_http_bytes(&checksums_url);
+    let manifest = String::from_utf8(manifest).unwrap_or_else(|error| {
+        panic!("release checksum manifest from {checksums_url} is not UTF-8: {error}")
+    });
+    let expected = parse_release_checksum(&manifest, &filename).unwrap_or_else(|error| {
+        panic!("failed to read release checksum for {filename} from {checksums_url}: {error}")
+    });
+
     let url = bundle_download_url(PREBUILT_VERSION, &target_arch(), &target_os());
     println!("cargo:warning=downloading microsandbox runtime v{PREBUILT_VERSION} from {url}");
+    let bytes = download_http_bytes(&url);
+    verify_release_asset(&bytes, &expected).unwrap_or_else(|error| {
+        panic!("release archive checksum verification failed for {url}: {error}")
+    });
+    publish_cached_file(&cache, &bytes);
+    publish_cached_file(&cached_release_checksums_path(), manifest.as_bytes());
+    bytes
+}
+
+#[cfg(feature = "download-binaries")]
+fn download_http_bytes(url: &str) -> Vec<u8> {
+    use std::io::Read as _;
+
     let response = build_http_client()
-        .get(&url)
+        .get(url)
         .call()
         .unwrap_or_else(|error| panic!("failed to download {url}: {error}"));
     let mut bytes = Vec::new();
@@ -231,8 +257,17 @@ fn download_release_archive() -> Vec<u8> {
         .into_reader()
         .read_to_end(&mut bytes)
         .unwrap_or_else(|error| panic!("failed to read {url}: {error}"));
-    publish_cached_archive(&cache, &bytes);
     bytes
+}
+
+#[cfg(feature = "download-binaries")]
+fn read_verified_cached_release_archive() -> Option<Vec<u8>> {
+    let bytes = std::fs::read(cached_release_archive_path()).ok()?;
+    let manifest = std::fs::read_to_string(cached_release_checksums_path()).ok()?;
+    let filename = bundle_filename(&target_arch(), &target_os());
+    let expected = parse_release_checksum(&manifest, &filename).ok()?;
+    verify_release_asset(&bytes, &expected).ok()?;
+    Some(bytes)
 }
 
 #[cfg(feature = "download-binaries")]
@@ -255,7 +290,17 @@ fn cached_release_archive_path() -> PathBuf {
 }
 
 #[cfg(feature = "download-binaries")]
-fn publish_cached_archive(cache: &Path, bytes: &[u8]) {
+fn cached_release_checksums_path() -> PathBuf {
+    let archive = cached_release_archive_path();
+    let filename = archive
+        .file_name()
+        .expect("runtime archive cache filename")
+        .to_string_lossy();
+    archive.with_file_name(format!("{filename}.sha256"))
+}
+
+#[cfg(feature = "download-binaries")]
+fn publish_cached_file(cache: &Path, bytes: &[u8]) {
     let directory = cache.parent().expect("runtime archive cache parent");
     std::fs::create_dir_all(directory)
         .unwrap_or_else(|error| panic!("failed to create {}: {error}", directory.display()));
@@ -264,7 +309,7 @@ fn publish_cached_archive(cache: &Path, bytes: &[u8]) {
         .unwrap_or_else(|error| panic!("failed to stage {}: {error}", staged.display()));
     match std::fs::rename(&staged, cache) {
         Ok(()) => {}
-        // Another build script may publish the same immutable version/target archive first.
+        // Another build script may publish the same immutable version/target input first.
         Err(_) if cache.is_file() => {
             let _ = std::fs::remove_file(staged);
         }
@@ -274,7 +319,7 @@ fn publish_cached_archive(cache: &Path, bytes: &[u8]) {
 
 #[cfg(feature = "download-binaries")]
 fn cached_archive_matches_pair(msb_destination: &Path, library_destination: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(cached_release_archive_path()) else {
+    let Some(bytes) = read_verified_cached_release_archive() else {
         return false;
     };
     let Ok(stage) = tempfile::tempdir() else {

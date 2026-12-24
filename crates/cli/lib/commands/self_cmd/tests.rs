@@ -141,6 +141,62 @@ fn downgrade_operation_lock_preserves_filesystem_errors() {
 }
 
 #[test]
+fn release_bundle_digest_requires_matching_asset_and_sha256() {
+    let version = parse_version("0.8.7").unwrap();
+    let bundle_url = microsandbox_utils::bundle_download_url(
+        &version.to_string(),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    );
+    let digest = format!("sha256:{}", "a".repeat(64));
+
+    let release = serde_json::json!({
+        "tag_name": "v0.8.7",
+        "assets": [
+            {"browser_download_url": "https://example.invalid/other.tar.gz", "digest": digest},
+            {"browser_download_url": bundle_url, "digest": digest.clone()}
+        ]
+    });
+    assert_eq!(
+        release_bundle_digest_from_release(&release, &version).unwrap(),
+        digest
+    );
+
+    let missing_digest = serde_json::json!({
+        "tag_name": "v0.8.7",
+        "assets": [{"browser_download_url": bundle_url}]
+    });
+    assert!(
+        release_bundle_digest_from_release(&missing_digest, &version)
+            .unwrap_err()
+            .to_string()
+            .contains("does not publish a SHA-256 digest")
+    );
+
+    let unsupported = serde_json::json!({
+        "tag_name": "v0.8.7",
+        "assets": [{"browser_download_url": bundle_url, "digest": "sha512:abcd"}]
+    });
+    assert!(
+        release_bundle_digest_from_release(&unsupported, &version)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported digest")
+    );
+
+    let missing_asset = serde_json::json!({
+        "tag_name": "v0.8.7",
+        "assets": []
+    });
+    assert!(
+        release_bundle_digest_from_release(&missing_asset, &version)
+            .unwrap_err()
+            .to_string()
+            .contains("does not contain the expected bundle asset")
+    );
+}
+
+#[test]
 fn cancellation_retires_only_unstarted_downgrade_journals() {
     for phase in [
         DowngradePhase::TargetStaged,
