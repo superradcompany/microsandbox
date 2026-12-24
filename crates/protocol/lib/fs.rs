@@ -17,6 +17,14 @@ pub const FS_CHUNK_SIZE: usize = 3 * 1024 * 1024;
 /// (`core.fs.read_file` and `core.fs.write_file`).
 pub const FS_INLINE_MAX_BYTES: usize = 256 * 1024;
 
+/// Guest capability version for safe path `SetStat` resizes when
+/// `follow_symlink` is false.
+///
+/// Version 1 opens the path with `O_NOFOLLOW`, so a symlink target cannot be
+/// resized and a path swap cannot turn a regular-file resize into a symlink
+/// follow.
+pub const FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION: u8 = 1;
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------

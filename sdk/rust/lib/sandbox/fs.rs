@@ -163,6 +163,7 @@ pub struct FsReadStream {
     bulk_finish_seen: bool,
     runtime: Option<Arc<RuntimeSession>>,
     pub(super) file: Option<Arc<super::fs_handle::FsHandleState>>,
+    executor: Option<tokio::runtime::Handle>,
 }
 
 /// A streaming writer for file data to the sandbox.
@@ -711,6 +712,31 @@ impl FsReadStream {
             bulk_finish_seen: false,
             runtime: None,
             file: None,
+            executor: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    /// Close the read stream, cancelling any in-flight guest read and releasing
+    /// an owned handle and retained run.
+    ///
+    /// Unlike dropping the stream, this waits for the cancellation or handle
+    /// close request and reports a delivery failure.
+    pub async fn close(&mut self) -> MicrosandboxResult<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let bulk = self.bulk.take().is_some();
+        let close_handle = self.close_handle.take();
+        let client = self.client.take();
+        let runtime = self.runtime.take();
+        let file = self.file.take();
+        self.executor.take();
+        match client {
+            Some(client) => {
+                close_fs_read_cleanup(self.id, client, close_handle, bulk, runtime, file).await
+            }
+            None => Ok(()),
         }
     }
 
@@ -846,6 +872,7 @@ impl FsReadStream {
         }
         if let Some(client) = self.client.take() {
             spawn_fs_cleanup(
+                self.executor.take(),
                 self.id,
                 client,
                 self.close_handle.take(),
@@ -944,6 +971,7 @@ impl FsWriteSink {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         spawn_fs_cleanup(
+            None,
             self.id,
             self.client.clone(),
             self.close_handle,
@@ -1137,7 +1165,63 @@ impl Drop for FsWriteSink {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+async fn run_fs_cleanup(
+    id: u32,
+    client: Arc<AgentConnection>,
+    close_handle: Option<AgentFsHandle>,
+    bulk: bool,
+    runtime: Option<Arc<RuntimeSession>>,
+    file: Option<Arc<super::fs_handle::FsHandleState>>,
+) -> MicrosandboxResult<()> {
+    let _retained = (runtime, file);
+    let owned_handle = close_handle.is_some();
+    let mut error = None;
+    if bulk {
+        let cancel = BulkCancel {
+            kind: BulkKind::Filesystem,
+            reason: BulkCancelReason::CallerCancelled,
+            message: "host filesystem stream ended before completion".into(),
+        };
+        if let Err(cancel_error) = client.cancel_bulk(id, &cancel).await {
+            error = Some(MicrosandboxError::from(cancel_error));
+        }
+    }
+    if let Some(handle) = close_handle
+        && let Err(close_error) = agent::close_handle(&client, handle).await
+    {
+        error.get_or_insert(close_error);
+    }
+    match error {
+        Some(error) => Err(error),
+        None => {
+            if owned_handle {
+                client.finish();
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn close_fs_read_cleanup(
+    id: u32,
+    client: Arc<AgentConnection>,
+    close_handle: Option<AgentFsHandle>,
+    bulk: bool,
+    runtime: Option<Arc<RuntimeSession>>,
+    file: Option<Arc<super::fs_handle::FsHandleState>>,
+) -> MicrosandboxResult<()> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run_fs_cleanup(id, client, close_handle, bulk, runtime, file),
+    )
+    .await
+    .map_err(|_| {
+        MicrosandboxError::SandboxFsOps("filesystem read stream cleanup timed out".into())
+    })?
+}
+
 fn spawn_fs_cleanup(
+    executor: Option<tokio::runtime::Handle>,
     id: u32,
     client: Arc<AgentConnection>,
     close_handle: Option<AgentFsHandle>,
@@ -1145,26 +1229,16 @@ fn spawn_fs_cleanup(
     runtime: Option<Arc<RuntimeSession>>,
     file: Option<Arc<super::fs_handle::FsHandleState>>,
 ) {
-    let Ok(executor) = tokio::runtime::Handle::try_current() else {
+    let Some(executor) = executor.or_else(|| tokio::runtime::Handle::try_current().ok()) else {
         return;
     };
     executor.spawn(async move {
-        let _retained = (runtime, file);
         // Destructor/error cleanup is bounded; it must not pin a run forever
         // after the consumer has gone away or the transport has failed.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            if bulk {
-                let cancel = BulkCancel {
-                    kind: BulkKind::Filesystem,
-                    reason: BulkCancelReason::CallerCancelled,
-                    message: "host filesystem stream ended before completion".into(),
-                };
-                let _ = client.cancel_bulk(id, &cancel).await;
-            }
-            if let Some(handle) = close_handle {
-                let _ = agent::close_handle(&client, handle).await;
-            }
-        })
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_fs_cleanup(id, client, close_handle, bulk, runtime, file),
+        )
         .await;
     });
 }
@@ -1410,8 +1484,9 @@ pub(crate) mod agent {
             BulkOffer, BulkReceiveState, BulkSendState,
         },
         fs::{
-            FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsOp, FsOpenOptions, FsReadFileRequest, FsRequest,
-            FsResponseData, FsSetAttrs, FsWriteFileRequest,
+            FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION, FsOp,
+            FsOpenOptions, FsReadFileRequest, FsRequest, FsResponseData, FsSetAttrs,
+            FsWriteFileRequest,
         },
         message::MessageType,
     };
@@ -1421,6 +1496,7 @@ pub(crate) mod agent {
         MicrosandboxError, MicrosandboxResult,
         agent::{AGENT_CONNECT_TIMEOUT, AgentClient, AgentConnection},
         context::Context,
+        error::{Operation, UnsupportedReason},
     };
 
     use super::{
@@ -2080,6 +2156,21 @@ pub(crate) mod agent {
         follow_symlink: bool,
         attrs: FsSetAttrs,
     ) -> MicrosandboxResult<()> {
+        let client = backend.fs_agent(name).await?;
+        if !follow_symlink && attrs.size.is_some() {
+            let ready = client.ready()?;
+            if ready
+                .fs_set_stat_no_follow_resize_version
+                .is_none_or(|version| version < FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION)
+            {
+                return Err(MicrosandboxError::unsupported(
+                    Operation::SandboxFsSetStat,
+                    UnsupportedReason::NotAvailable(format!(
+                        "path SetStat resize without following symlinks requires guest capability version {FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION}; restart the sandbox to update its runtime"
+                    )),
+                ));
+            }
+        }
         let req = FsRequest {
             op: FsOp::SetStat {
                 path: path.to_string(),
@@ -2088,7 +2179,6 @@ pub(crate) mod agent {
             },
             bulk: None,
         };
-        let client = backend.fs_agent(name).await?;
         let resp_msg = client.request_once(MessageType::FsRequest, &req).await?;
         check_response(resp_msg)
     }
@@ -2640,6 +2730,146 @@ mod tests {
         }
     }
 
+    struct OneAgent(Arc<crate::agent::AgentClient>);
+
+    impl FsAgentSource for OneAgent {
+        fn fs_agent<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> futures::future::BoxFuture<'a, MicrosandboxResult<AgentConnection>> {
+            let client = Arc::clone(&self.0);
+            Box::pin(async move { Ok(AgentConnection::shared(client)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn read_stream_close_sends_bulk_cancel_before_returning() {
+        use microsandbox_protocol::{
+            bulk::{BulkCancel, BulkCancelReason, BulkFlow, BulkKind},
+            codec,
+        };
+
+        let (client, mut peer) = crate::test_support::agent_client_pair().await;
+        let bulk = BulkReceiveState::new(
+            BulkKind::Filesystem,
+            BulkFlow::GuestToHost,
+            microsandbox_protocol::bulk::DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
+            microsandbox_protocol::bulk::DEFAULT_BULK_WINDOW,
+            microsandbox_protocol::bulk::DEFAULT_BULK_WINDOW,
+        )
+        .unwrap();
+        let (_tx, rx) = mpsc::channel(1);
+        let stream = FsReadStream::with_connection_and_close(
+            900,
+            rx,
+            Arc::new(AgentConnection::shared(Arc::new(client))),
+            None,
+            Some(bulk),
+        );
+        let task = tokio::spawn(async move {
+            let mut stream = stream;
+            stream.close().await
+        });
+
+        let cancel = codec::read_message(&mut peer).await.unwrap();
+        assert_eq!(cancel.id, 900);
+        assert_eq!(cancel.t, MessageType::BulkCancel);
+        let cancel: BulkCancel = cancel.payload().unwrap();
+        assert_eq!(cancel.kind, BulkKind::Filesystem);
+        assert_eq!(cancel.reason, BulkCancelReason::CallerCancelled);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_stat_no_follow_resize_requires_guest_capability_before_dispatch() {
+        let (client, mut peer) = crate::test_support::agent_client_pair().await;
+        let source = OneAgent(Arc::new(client));
+        let error = agent::set_stat(
+            &source,
+            "sandbox",
+            "/tmp/target",
+            false,
+            FsSetAttrs {
+                size: Some(0),
+                ..FsSetAttrs::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            MicrosandboxError::Unsupported {
+                op: Operation::SandboxFsSetStat,
+                reason: UnsupportedReason::NotAvailable(_),
+            }
+        ));
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                microsandbox_protocol::codec::read_message(&mut peer),
+            )
+            .await
+            .is_err(),
+            "unsupported SetStat must not reach the guest"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_stat_no_follow_resize_checks_capability_present() {
+        use microsandbox_protocol::{
+            codec,
+            core::Ready,
+            fs::{FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION, FsOp, FsRequest},
+        };
+
+        let (client, mut peer) = crate::test_support::agent_client_pair_with_ready(Ready {
+            fs_set_stat_no_follow_resize_version: Some(FS_SET_STAT_NO_FOLLOW_RESIZE_VERSION),
+            ..Ready::default()
+        })
+        .await;
+        let source = OneAgent(Arc::new(client));
+        let task = tokio::spawn(async move {
+            agent::set_stat(
+                &source,
+                "sandbox",
+                "/tmp/target",
+                false,
+                FsSetAttrs {
+                    size: Some(2),
+                    ..FsSetAttrs::default()
+                },
+            )
+            .await
+        });
+
+        let request = codec::read_message(&mut peer).await.unwrap();
+        assert_eq!(request.t, MessageType::FsRequest);
+        assert!(matches!(
+            request.payload::<FsRequest>().unwrap().op,
+            FsOp::SetStat {
+                follow_symlink: false,
+                attrs: FsSetAttrs { size: Some(2), .. },
+                ..
+            }
+        ));
+        codec::write_message(
+            &mut peer,
+            &Message::with_payload(
+                MessageType::FsResponse,
+                request.id,
+                &FsResponse {
+                    ok: true,
+                    error: None,
+                    data: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        task.await.unwrap().unwrap();
+    }
+
     #[test]
     fn only_exact_owned_small_filesystem_writes_stay_inline() {
         assert!(!should_offer_fs_write_bulk(false, true, None));
@@ -2676,6 +2906,7 @@ mod tests {
             bulk_finish_seen: false,
             runtime: None,
             file: None,
+            executor: None,
         };
 
         let error = stream.recv().await.unwrap_err();
@@ -2721,6 +2952,7 @@ mod tests {
                 bulk_finish_seen: false,
                 runtime: None,
                 file: None,
+                executor: None,
             };
 
             if bulk {
@@ -2808,6 +3040,7 @@ mod pause_tests {
             bulk_finish_seen: false,
             runtime: None,
             file: None,
+            executor: None,
         };
         let result = tokio::time::timeout(std::time::Duration::from_secs(1), stream.recv())
             .await

@@ -34,6 +34,7 @@ mod tests {
         let ready = AgentReadyPayload {
             exec_limits: None,
             fs_inline_max_bytes: None,
+            fs_set_stat_no_follow_resize_version: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,
@@ -89,6 +90,7 @@ mod tests {
         let ready = AgentReadyPayload {
             exec_limits: None,
             fs_inline_max_bytes: None,
+            fs_set_stat_no_follow_resize_version: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,
@@ -393,6 +395,7 @@ mod tests {
         let ready = AgentReadyPayload {
             exec_limits: None,
             fs_inline_max_bytes: None,
+            fs_set_stat_no_follow_resize_version: None,
             bulk_transport: None,
             local_transport: None,
             relay_lease: None,

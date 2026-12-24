@@ -83,12 +83,17 @@ pub(crate) fn cloud_backend(
 ///
 /// The peer reads and writes the frames a relay would, so a test can play the guest.
 pub(crate) async fn agent_client_pair() -> (AgentClient, DuplexStream) {
+    agent_client_pair_with_ready(Ready::default()).await
+}
+
+/// Connect an in-memory agent client to a peer advertising the supplied Ready payload.
+pub(crate) async fn agent_client_pair_with_ready(ready: Ready) -> (AgentClient, DuplexStream) {
     let (host, mut peer) = tokio::io::duplex(64 * 1024);
     let connect = AgentClient::connect_stream_with_timeout(host, Duration::from_secs(3));
     let handshake = async {
         peer.write_all(&1u32.to_be_bytes()).await.unwrap();
         peer.write_all(&1024u32.to_be_bytes()).await.unwrap();
-        let ready = Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+        let ready = Message::with_payload(MessageType::Ready, 0, &ready).unwrap();
         codec::write_message(&mut peer, &ready).await.unwrap();
 
         peer

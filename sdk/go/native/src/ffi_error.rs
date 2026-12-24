@@ -37,6 +37,15 @@ impl FfiError {
         )
     }
 
+    /// Invalid-handle error for the fs-handle registry, whose ids belong to a
+    /// namespace separate from sandbox handles.
+    pub(super) fn invalid_fs_handle(handle: Handle) -> Self {
+        Self::new(
+            error_kind::INVALID_HANDLE,
+            format!("unknown filesystem handle: {handle}"),
+        )
+    }
+
     pub(super) fn internal(message: impl Into<String>) -> Self {
         Self::new(error_kind::INTERNAL, message)
     }
