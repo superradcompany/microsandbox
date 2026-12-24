@@ -246,10 +246,11 @@ fn validate_alias_name(name: &str) -> anyhow::Result<()> {
 /// - `ghcr.io/foo/bar:latest` → `bar`
 /// - `library/alpine` → `alpine`
 /// - `ubuntu@sha256:abc` → `ubuntu`
+/// - `registry.example.com:5443/team/app:1.0` → `app`
 fn derive_name(image: &str) -> &str {
-    let without_digest = image.split('@').next().unwrap_or(image);
-    let without_tag = without_digest.split(':').next().unwrap_or(without_digest);
-    without_tag.rsplit('/').next().unwrap_or(without_tag)
+    let without_digest = image.split_once('@').map_or(image, |(name, _)| name);
+    let last = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    last.split_once(':').map_or(last, |(name, _)| name)
 }
 
 /// Quote an argument for the generated Windows command shim.
@@ -683,6 +684,21 @@ mod tests {
             tmp,
             list: false,
             command: vec!["echo".to_string(), "alias-ok".to_string()],
+        }
+    }
+
+    #[test]
+    fn derives_alias_name_from_image_reference() {
+        for (image, expected) in [
+            ("ubuntu", "ubuntu"),
+            ("ubuntu:24.04", "ubuntu"),
+            ("ubuntu@sha256:abc", "ubuntu"),
+            ("ghcr.io/foo/bar:latest", "bar"),
+            ("library/alpine", "alpine"),
+            ("registry.example.com:5443/team/app-one:1.0", "app-one"),
+            ("localhost:5000/team/app-two@sha256:abc", "app-two"),
+        ] {
+            assert_eq!(derive_name(image), expected, "{image}");
         }
     }
 
