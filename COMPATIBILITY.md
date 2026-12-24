@@ -494,6 +494,8 @@ Sources: [`Cargo.toml`](Cargo.toml), [`crates/filesystem/build.rs`](crates/files
 
 Do not independently substitute or upgrade one component because its upstream ABI appears compatible. Verify the release bundle as a unit on every supported OS and architecture, including the embedded matching agentd, firmware/kernel, library soname, device behavior, and package-version checks.
 
+The `msb_krun` and `msb_krun_utils` 0.1.48 crates publish the guest-memory observation and block capacity APIs already used by the runtime through its Git overrides. The runtime resolves both crates from crates.io and uses them with the existing firmware, guest protocol, and checkpoint encoding. Reattaching an admitted block backend makes its capacity observable while preserving the saved device state.
+
 The bundled Linux 6.12.118 kernel requires the virtio-fs completion-length fix in `msb_krun` 0.1.46. Ship the runtime and firmware together: older hosts report zero used-ring lengths and fail the kernel's response validation before guest initialization. The updated host also supports the previous 6.12.117 kernel. Full memory snapshots retain their captured kernel; installing new firmware does not add multigrain timestamps to those snapshots or already-running guests. A fresh guest boot uses the updated kernel. The backport improves observed nanosecond mtime/ctime updates on guest tmpfs, ext4, XFS and Btrfs without changing the timer frequency; it does not guarantee unique millisecond-rounded timestamps or change host-shared virtio-fs timestamp behavior.
 
 Normal x86 boot now declares `krun.poweroff=i8042` in libkrun's default kernel command line. Matching libkrunfw registers a low-priority final poweroff handler that sends the existing i8042 exit byte after orderly Linux shutdown. Generic KVM identity is not enough to enable it. Without both the host declaration and the new kernel, Linux may halt without releasing VMM ownership; StopWithTimeout reports expiry without killing. Existing running guests and full snapshots retain their captured kernel and require a fresh boot/recapture to acquire the handler. ARM platform poweroff, explicit custom command-line replacement and SEV/TDX built-in overrides are unchanged; they are not implicitly qualified by the normal Linux x86 test.
@@ -511,6 +513,8 @@ Observable network behavior is an effective compatibility contract. It includes 
 TLS reconnects may use SNI to revalidate an expired DNS binding. A fresh policy-filtered answer must contain the chosen IP before connection policy is rechecked; no prior guest lookup is required. Deferring SYN admission never dials upstream. Non-SNI connections, UDP, ICMP, and ingress still require live bindings. No launch fields, persisted formats, protocols, SDK contracts, or agent/kernel requirements change. Older runtimes retain their previous TTL-expiry behavior.
 
 For local secret substitution on direct plain HTTP or intercepted HTTPS connections, an exact IP allow entry requires the request host to match the original guest destination IP. DNS cache entries cannot authorize a different IP. Plain HTTP still requires per-secret opt-in. Intercepted HTTPS follows the configured upstream certificate verification policy. This check runs in `msb` and uses existing secret configuration. Running sandboxes pick it up when restarted with the updated runtime.
+
+Local proxy hostname inspection accepts one trailing DNS root dot. Requests with multiple trailing dots are rejected before hostname policy, TLS verification, or secret substitution can use the name. Existing policy and TLS configuration use their established parsing rules. Running sandboxes pick up request validation when restarted with the updated runtime.
 
 Omitted HTTP denial settings now default to enabled + JSON, including in older payloads and saved configs. Denied requests may return `403` instead of a connection error; callers must check status. Set `deny_response: false` for silent closure or `deny_response_format: text` for legacy bodies and `{host}` substitution. JSON requires the `http_deny_json` runtime capability. Cloud behavior is unchanged. See [denial responses](docs/networking/overview.mdx#what-a-denied-http-request-sees) for message settings and protocol limits.
 
@@ -569,6 +573,97 @@ Paused runtimes omit the host-residency scan and clear the existing `SAMPLE_FLAG
 Operational artifacts are consumed across process boundaries and can influence lifecycle decisions. These include `/.msb/heartbeat.json`, `boot-error.json`, `exec.log`, runtime and kernel logs, temporary filenames, JSON field names, sequence numbers, timestamps, source labels, rotation suffixes, and atomic rename behavior.
 
 Heartbeat semantics are compatibility-sensitive: missing or stale data alone is not proof that a sandbox has died, while active sessions affect idle shutdown. Boot errors must remain available before agent readiness. Log schemas and rotation ordering must remain readable by current SDK consumers.
+
+Local network policy recording is an opt-in saved sandbox setting. Omission
+keeps recording off. Older SDKs can restart these sandboxes without recording,
+and a subsequent write of the saved configuration by an older SDK can drop
+the setting.
+
+Public configuration accepts categories and recording filters through
+`events.record` in Sandboxfiles and `sandbox_defaults.events.record` in user
+and managed defaults. Earlier PR builds accepted the flat `record_events`
+key, which these config readers now reject. Each filter selects at most one
+`kind`. The `network`
+shorthand selects network denials and logged or terminating secret blocks.
+Silent secret blocks and observed passthrough require explicit outcomes. The SDK saves the
+resolved filter list in `network_event_recording`. It accepts the earlier PR
+build's saved boolean, with `true` retaining all outcomes and `false`
+disabling recording. Released older readers ignore the field and can restart
+without recording. Ordinary defaults apply at creation.
+Managed values also apply at start and restart without rewriting the sandbox's
+saved configuration. A supporting launcher checks the runtime before stopping
+a running sandbox for restart when recording is required.
+
+The launcher requires the additive `network_policy_event_filters` capability
+before sending the filter list through `--network-policy-event-filters`.
+An earlier PR runtime can advertise recording without supporting filters, so
+the launcher refuses to start a sandbox that requests them. A newer runtime
+continues to accept the original recording flag alone from earlier launchers.
+The publisher filters the record before writing either output.
+New secret records use distinct `blocked`, `blocked_and_logged`,
+`blocked_and_terminated`, and `passthrough` outcomes. Old PR journals still
+replay with their original `denied` outcome and action in `reason`. Earlier
+pre-release PR readers do not recognize the new outcome values. No released
+SDK or runtime exposed this event contract.
+
+Programmatic filters use the same selector schema in the language SDKs. The Go
+SDK sends the optional `record_event_filters` native JSON field only when
+requested and checks the native library for `msb_supports_event_recording_filters`
+before create or restore dispatch. Existing category-only calls retain the
+original `record_events` field and capability check.
+
+Network policy records use one dedicated tracing target and versioned JSON
+messages in the existing host runtime log. The generic log line and its
+rotation remain compatible with older readers. New runtimes also write a
+host-private, versioned per-run journal under the local home. A background
+writer appends accepted records before emitting their targeted log copies.
+Successfully journaled copies carry an optional
+`journaled` marker in the runtime log so new readers can suppress duplicates.
+Local reads still accept earlier runtime log records and their cursors. New
+journal cursors have an `event-v1:` prefix and identify a boot, segment, and
+offset. Named streams combining the journal and runtime log can emit
+`event-v2:` cursors with both positions and the original replay cutoff.
+Resuming from a single-source cursor carries its boundary into the other
+source, including events in the same millisecond when no offset is available.
+Followers merge retained entries before switching to live delivery
+with the same readers. The reader still accepts the single-source formats.
+The Rust SDK uses `EventCursor` and `EventStreamStart` for event replay.
+The string encoding of all three event cursor forms is unchanged.
+Previous readers reject the event prefixes. The public event JSON schema stays
+the same.
+Network policy records can include an optional `run_id` assigned by the
+producer. Readers can replay earlier records without a run ID. The CLI omits
+the JSON field for those records rather than inferring a run from the current
+sandbox state.
+
+Journal metadata captures the launch identity and labels independently of
+the sandbox catalog. The journal stays outside the guest export and survives
+sandbox deletion. The runtime reserves queue space for the first terminating
+violation and waits for its journal write and sync before requesting teardown.
+If a write fails, the runtime reports it and enforcement continues. When the
+queue fills, other events fall back to the runtime log. Once VM exit is
+underway, the exit observer bounds the drain of all queued events, including
+when an independent shutdown races a pending violation.
+
+The host journal applies `events.max_age` and `events.max_bytes` after layering
+local and managed configuration. The launcher passes the resolved values in
+host process environment variables. The next recording launch publishes those
+limits in the private home retention file under the allocation lock. A writer
+lease preserves the open file reservation across changes to the home budget.
+Expiry and quota eviction remove closed segments from the start of each run.
+A saved cursor into an evicted file expires while an existing follower can
+continue at the next retained segment. Sandbox labels are retained as context
+for collectors and do not establish organization ownership.
+Unrecognized run layouts are accounted for by current file sizes and are
+preserved without using their lease or segment formats.
+Older launchers omit the environment values. Current runtimes use the home's
+last applied limits, or the defaults for an unconfigured home. Older SDKs
+ignore the file settings and can drop them when saving user preferences.
+Current SDKs preserve the user's event settings.
+
+`msb events --json` has its own output version. Its `category` and
+`kind` identify the event, and `details` contains their specific fields. CLI
+output versioning is independent of the runtime's stored record format.
 
 Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/runner/exec_log.rs`](crates/runtime/lib/runner/exec_log.rs).
 

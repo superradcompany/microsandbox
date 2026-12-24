@@ -595,14 +595,22 @@ char *msb_sandbox_handle_log_stream(uint64_t cancel_id,
                                     uintptr_t buf_len);
 
 /**
+ * Open a local sandbox's typed event stream.
+ */
+char *msb_sandbox_event_stream(uint64_t cancel_id,
+                               Handle handle,
+                               const char *opts_json,
+                               unsigned char *buf,
+                               uintptr_t buf_len);
+
+/**
  * Block for the next log entry on this stream. Returns a single log-entry
  * JSON object, or `{"done":true}` when the stream has ended.
  */
 char *msb_log_recv(uint64_t cancel_id, Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
 /**
- * Close (drop) a log stream. The background driver task exits when the
- * channel receiver is dropped.
+ * Close a log stream, waking a pending read and stopping its driver task.
  */
 char *msb_log_close(Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
@@ -789,7 +797,11 @@ char *msb_image_prune(uint64_t cancel_id, unsigned char *buf, uintptr_t buf_len)
  * Prune cached image data with explicit options. `options_json` selects the
  * prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
  * manifests and never removes an image reference.
+ * Capability probe: whether this native library supports `cache_dir` in
+ * `msb_image_prune_with_options`.
  */
+bool msb_image_prune_supports_cache_dir(void);
+
 char *msb_image_prune_with_options(uint64_t cancel_id,
                                    const char *options_json,
                                    unsigned char *buf,
@@ -1108,6 +1120,11 @@ bool msb_supports_exec_rlimits(void);
  * Capability marker for sandbox-wide resource limits in the Go bindings.
  */
 bool msb_supports_sandbox_rlimits(void);
+
+/**
+ * Capability marker for explicit event recording filters in the Go bindings.
+ */
+bool msb_supports_event_recording_filters(void);
 
 /**
  * Advertise enforcement of the snapshot import byte limit.

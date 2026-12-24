@@ -116,6 +116,8 @@ def test_image_namespace_includes_cache_management() -> None:
     assert hasattr(Image, "remove")
 
     parameters = signature(Image.prune).parameters
-    assert tuple(parameters) == ("dangling_only",)
+    assert tuple(parameters) == ("dangling_only", "cache_dir")
     assert parameters["dangling_only"].kind is Parameter.KEYWORD_ONLY
     assert parameters["dangling_only"].default is False
+    assert parameters["cache_dir"].kind is Parameter.KEYWORD_ONLY
+    assert parameters["cache_dir"].default is None

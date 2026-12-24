@@ -1,0 +1,15 @@
+---
+title: "v0.8.7"
+sidebarTitle: "v0.8.7"
+description: "Flat rootfs artifact and isolated cache directory pruning, plus faster streaming exec over pooled Cloud agent connections."
+---
+
+## Highlights
+
+- **Prune flat rootfs artifacts and isolated cache directories.** `msb image prune` and `Image::prune_local_with_options` now reclaim superseded flat rootfs refs and unreferenced `.raw` blobs while holding shared storage leases against concurrent materialization. Pass `--cache-dir <PATH>` (or `ImagePruneOptions.cache_dir` in Rust) to prune isolated cache directories cleanly. [Image prune](/cli/image-commands#msb-image-prune) · [Rust image management](/sdk/rust/images)
+- **Immediate connection pool release on streaming exec exit.** Streaming exec sessions now finish and return pooled Cloud agent WebSocket connections as soon as the guest reports terminal exit or spawn failure, avoiding GC-driven redials across Node.js/TypeScript, Python, Go, and Rust bindings while rejecting late control/stdin writes cleanly.
+
+## Fixes
+
+- Avoid repolling a completed output-acknowledgement future during exec stream cleanup when acknowledgement delivery fails, ensuring connection slots and stdin windows always close cleanly.
+- Handle late SSH `window-change` and `signal` requests on already-ended exec channels as channel failures or no-ops instead of disconnecting the SSH session.

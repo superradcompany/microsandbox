@@ -20,13 +20,14 @@ use super::connection::ProxyConnectState;
 #[cfg(test)]
 use super::connection::ProxyConnectStatus;
 use super::upstream::UpstreamTcpTarget;
+use crate::engine::addr::strip_fqdn_dot;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
+use crate::engine::policy_event::POLICY_EVENTS;
 use crate::engine::secrets::config::SecretsConfigExt;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
 use crate::engine::tls::state::TlsState;
-use crate::host_name::strip_fqdn_dot;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
@@ -238,10 +239,19 @@ impl TcpProxy {
         // deferred to `classify_first_flight` after the socket is open, where it can
         // run without stalling server-first protocols (see below).
         let peek_started = tokio::time::Instant::now();
-        let (mut initial_buf, sni) = if hostname_policy_deferred {
+        let (mut initial_buf, raw_sni) = if hostname_policy_deferred {
             peek_for_sni(&mut from_smoltcp, PEEK_BUF_SIZE, PEEK_BUDGET).await
         } else {
             (Vec::new(), None)
+        };
+        let sni = match raw_sni.as_deref().map(sni::canonical_hostname).transpose() {
+            Ok(sni) => sni,
+            Err(error) => {
+                POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, None, Some("domain_policy"));
+                proxy_connect.mark_policy_denied();
+                shared.proxy_wake.wake();
+                return Err(error);
+            }
         };
 
         // Re-evaluate egress against the *guest* dst — the address the
@@ -268,6 +278,12 @@ impl TcpProxy {
                             dst = %guest_dst,
                             "TCP egress denied by strict hostname policy",
                         );
+                        POLICY_EVENTS.connection(
+                            guest_dst,
+                            Protocol::Tcp,
+                            sni.as_deref(),
+                            Some("strict_hostname_policy"),
+                        );
                         proxy_connect.mark_policy_denied();
                         shared.proxy_wake.wake();
                         return Ok(());
@@ -275,6 +291,12 @@ impl TcpProxy {
                     require_http
                 }
                 EgressEvaluation::Deny => {
+                    POLICY_EVENTS.connection(
+                        guest_dst,
+                        Protocol::Tcp,
+                        sni.as_deref(),
+                        Some("domain_policy"),
+                    );
                     tracing::debug!(
                         dst = %guest_dst,
                         source = source.label(),
@@ -300,6 +322,12 @@ impl TcpProxy {
                     .await;
                 }
                 EgressEvaluation::DeferUntilHostname => {
+                    POLICY_EVENTS.connection(
+                        guest_dst,
+                        Protocol::Tcp,
+                        sni.as_deref(),
+                        Some("domain_policy"),
+                    );
                     debug_assert!(false, "DeferUntilHostname leaked into TCP proxy task");
                     if shared.http_deny_response_enabled() {
                         initial_buf = peek_for_http_request(
@@ -348,6 +376,10 @@ impl TcpProxy {
                 dns_forwarder.clone(),
             )
             .await;
+        }
+
+        if upstream.is_none() {
+            POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, sni.as_deref(), None);
         }
 
         // Connect upstream *before* finishing the secrets-side classification. A
@@ -468,14 +500,18 @@ impl TcpProxy {
                     network_policy.clone(),
                     shared.clone(),
                 )
+                .with_guest_dst(guest_dst)
                 .with_require_http(strict_hostname_only),
             )
         } else if !secrets.secrets.is_empty() {
             Some(match http_host {
                 Some(host) => {
                     SecretsHandler::new_plain_http(&secrets, &host, guest_dst.ip(), &shared)
+                        .with_guest_dst(guest_dst)
                 }
-                None => SecretsHandler::new_plain_http_invalid_host(&secrets),
+                None => {
+                    SecretsHandler::new_plain_http_invalid_host(&secrets).with_guest_dst(guest_dst)
+                }
             })
         } else {
             None
@@ -783,6 +819,12 @@ async fn handle_connect_tunnel(
                 HostnameSource::Sni(expected_sni),
             )
         {
+            POLICY_EVENTS.connection(
+                tunnel_dst,
+                Protocol::Tcp,
+                Some(expected_sni),
+                Some("strict_hostname_policy"),
+            );
             tracing::debug!(
                 sni = %expected_sni,
                 dst = %tunnel_dst,
@@ -792,6 +834,12 @@ async fn handle_connect_tunnel(
             shared.proxy_wake.wake();
             return Ok(());
         }
+        POLICY_EVENTS.connection(
+            tunnel_dst,
+            Protocol::Tcp,
+            connect_req.target.expected_sni.as_deref(),
+            None,
+        );
         proxy_stream.write_all(&connect_headers).await?;
         proxy_stream.flush().await?;
         let (proxy_resp, header_end) = read_connect_response_headers(&mut proxy_stream).await?;
@@ -1098,7 +1146,12 @@ fn parse_connect_target(authority: &str) -> io::Result<ConnectTarget> {
         }
         (host, port)
     };
-    let host = strip_fqdn_dot(host.trim());
+    let host = strip_fqdn_dot(host.trim()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "CONNECT hostname has multiple trailing dots",
+        )
+    })?;
     if host.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1198,8 +1251,8 @@ fn denied_host_label(sni: Option<&str>, buf: &[u8], guest_dst: SocketAddr) -> St
 /// - The buffer does not yet contain `\r\n\r\n` (headers incomplete)
 /// - No `Host:` header is present
 ///
-/// Strips port suffix, lowercases, and trims whitespace. Result is
-/// ready for byte-equal matching against `SecretEntry::allowed_hosts`.
+/// Lowercases the host and strips a port and one root dot. Keep malformed
+/// suffixes visible so the request still goes through authority validation.
 fn extract_http_host(buf: &[u8]) -> Option<String> {
     if buf.first() == Some(&0x16) {
         return None;
@@ -1217,9 +1270,12 @@ fn extract_http_host(buf: &[u8]) -> Option<String> {
         .find(|h| h.name.eq_ignore_ascii_case("host"))
         .and_then(|h| std::str::from_utf8(h.value).ok())
         .and_then(|v| {
-            let host = strip_fqdn_dot(v.trim());
+            let raw = v.trim();
+            let Some(authority) = strip_fqdn_dot(raw) else {
+                return Some(raw.to_ascii_lowercase());
+            };
 
-            if let Some(rest) = host.strip_prefix('[') {
+            if let Some(rest) = authority.strip_prefix('[') {
                 let (ipv6, after) = rest.split_once(']')?;
 
                 if after.is_empty()
@@ -1227,18 +1283,20 @@ fn extract_http_host(buf: &[u8]) -> Option<String> {
                         .strip_prefix(':')
                         .is_some_and(|port| port.parse::<u16>().is_ok())
                 {
-                    return Some(strip_fqdn_dot(ipv6).to_ascii_lowercase());
+                    return Some(strip_fqdn_dot(ipv6).unwrap_or(ipv6).to_ascii_lowercase());
                 }
 
                 return None;
             }
 
-            let stripped = match host.rsplit_once(':') {
-                Some((h, port)) if !h.contains(':') && port.parse::<u16>().is_ok() => h,
-                _ => host,
+            let host = match authority.rsplit_once(':') {
+                Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => {
+                    strip_fqdn_dot(host).unwrap_or(host)
+                }
+                _ => authority,
             };
 
-            Some(strip_fqdn_dot(stripped).to_ascii_lowercase())
+            Some(host.to_ascii_lowercase())
         })
         .filter(|h| !h.is_empty())
 }
@@ -1427,8 +1485,7 @@ pub(crate) async fn peek_for_sni(
         }
     };
 
-    let canonical = raw_sni.map(|s| strip_fqdn_dot(&s).to_ascii_lowercase());
-    (buf, canonical)
+    (buf, raw_sni)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -1676,19 +1733,6 @@ mod tests {
     }
 
     #[test]
-    fn connect_target_keeps_extra_trailing_dots_so_sni_cannot_match_the_plain_host() {
-        let target = parse_connect_target("example.com..:443").unwrap();
-        let expected = target.expected_sni.as_deref().unwrap();
-
-        // The TLS proxy compares the ClientHello SNI with this value directly.
-        assert_eq!(expected, "example.com.");
-        assert!(!"example.com".eq_ignore_ascii_case(expected));
-
-        let target = parse_connect_target("example.com.:443").unwrap();
-        assert_eq!(target.expected_sni.as_deref(), Some("example.com"));
-    }
-
-    #[test]
     fn parse_connect_target_requires_authority_port() {
         assert!(parse_connect_target("example.com").is_err());
         assert!(parse_connect_target("2001:db8::1:443").is_err());
@@ -1697,6 +1741,15 @@ mod tests {
         assert_eq!(target.host, "2001:db8::1");
         assert_eq!(target.port, 8443);
         assert_eq!(target.expected_sni, None);
+    }
+
+    #[test]
+    fn parse_connect_target_accepts_one_root_dot() {
+        let target = parse_connect_target("Example.COM.:443").unwrap();
+
+        assert_eq!(target.host, "example.com");
+        assert_eq!(target.expected_sni.as_deref(), Some("example.com"));
+        assert!(parse_connect_target("example.com..:443").is_err());
     }
 
     #[test]
@@ -1852,14 +1905,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peek_for_sni_extracts_and_canonicalizes() {
+    async fn peek_for_sni_preserves_the_wire_hostname() {
         let (tx, mut rx) = mpsc::channel(4);
-        let hello = synthetic_client_hello("Example.COM");
+        let hello = synthetic_client_hello("Example.COM.");
         tx.send(Bytes::from(hello.clone())).await.unwrap();
         drop(tx); // close so peek returns even if SNI didn't satisfy
 
         let (buf, sni) = peek_for_sni(&mut rx, PEEK_BUF_SIZE, PEEK_BUDGET).await;
-        assert_eq!(sni.as_deref(), Some("example.com"));
+        assert_eq!(sni.as_deref(), Some("Example.COM."));
         assert_eq!(buf, hello);
     }
 
@@ -3272,6 +3325,57 @@ mod tests {
         .unwrap();
 
         assert_eq!(proxy_connect.status(), ProxyConnectStatus::PolicyDenied);
+    }
+
+    #[tokio::test]
+    async fn hostname_denial_closes_before_dial_for_invalid_sni() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = listener.local_addr().unwrap();
+        let policy = Arc::new(NetworkPolicy {
+            default_egress: Action::Allow,
+            rules: vec![Rule::deny_egress(Destination::Domain(
+                "blocked.example".parse().unwrap(),
+            ))],
+            ..NetworkPolicy::allow_all()
+        });
+
+        for name in ["blocked.example.", "blocked.example.."] {
+            let shared = Arc::new(shared_with("allowed.example", "127.0.0.1"));
+            let status = Arc::new(ProxyConnectState::new());
+            let (from_tx, from_rx) = mpsc::channel(1);
+            let (to_tx, _to_rx) = mpsc::channel(1);
+            from_tx
+                .send(Bytes::from(synthetic_client_hello(name)))
+                .await
+                .unwrap();
+            drop(from_tx);
+
+            let result = TcpProxy::new(
+                None,
+                dst,
+                UpstreamTcpTarget::direct(dst),
+                from_rx,
+                to_tx,
+                shared,
+                policy.clone(),
+                Arc::new(SecretsConfig::default()),
+                None,
+                false,
+                status.clone(),
+                None,
+                tokio::sync::watch::channel(None).1,
+            )
+            .try_run()
+            .await;
+
+            assert_eq!(result.is_err(), name.ends_with(".."), "{name}");
+            assert_eq!(status.status(), ProxyConnectStatus::PolicyDenied, "{name}");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

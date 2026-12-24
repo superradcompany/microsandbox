@@ -14,7 +14,10 @@ use crate::context::{
     sandbox::{LogStream, MetricsStream, SandboxIdentity, SandboxOps, SandboxRecordPage},
 };
 use crate::error::{Operation, UnsupportedReason};
-use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
+use crate::logs::{
+    BootError, EventStream, EventStreamOptions, EventStreamScope, LogEntry, LogOptions,
+    LogStreamOptions,
+};
 use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{
     OciRootfsSource, RestartOptions, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig,
@@ -92,7 +95,7 @@ enum CloudCreateSpec<'a> {
 /// Wire shape of the cloud's registry-credential selection.
 ///
 /// `auto` is expressed by omitting the field.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub(in crate::context) enum CloudRegistrySelection {
     /// Pull anonymously, even when a stored credential matches the registry.
@@ -106,6 +109,19 @@ pub(in crate::context) enum CloudRegistrySelection {
         /// Registry password or access token.
         password: String,
     },
+}
+
+impl std::fmt::Debug for CloudRegistrySelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloudRegistrySelection::Anonymous => f.write_str("Anonymous"),
+            CloudRegistrySelection::Inline { username, .. } => f
+                .debug_struct("Inline")
+                .field("username", username)
+                .field("password", &"[redacted]")
+                .finish(),
+        }
+    }
 }
 
 /// Fields used by SDK operations from the sandbox's spec as returned by the API.
@@ -595,6 +611,21 @@ impl SandboxOps for RemoteContext {
         Box::pin(async move { RemoteContext::log_stream(self, name, opts).await })
     }
 
+    fn event_stream<'a>(
+        &'a self,
+        _scope: EventStreamScope<'a>,
+        _opts: &'a EventStreamOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<EventStream>> {
+        Box::pin(async {
+            Err(MicrosandboxError::unsupported(
+                Operation::SandboxEventStream,
+                UnsupportedReason::NotAvailable(
+                    "sandbox events are unavailable in the cloud".into(),
+                ),
+            ))
+        })
+    }
+
     fn follow_logs<'a>(
         &'a self,
         _backend: Arc<dyn Context>,
@@ -910,6 +941,9 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         )
     };
 
+    if config.records_network_policy_events() {
+        return Err(unsupported("record_events (local-only)"));
+    }
     if config.spec.resources.nested_virt == Some(true) {
         return Err(unsupported("nested_virt (local-only)"));
     }
@@ -1325,6 +1359,31 @@ mod tests {
 
         assert_eq!(backend.default_stop_timeout(), Duration::from_secs(360));
         assert!(!backend.should_force_kill_after_stop_timeout());
+    }
+
+    #[tokio::test]
+    async fn cloud_sandbox_handles_report_event_streaming_as_unsupported() {
+        let backend =
+            Arc::new(test_support::cloud_backend("http://127.0.0.1:1", "test-key").unwrap());
+        let cloud: CloudCreateSandboxResponse =
+            serde_json::from_str(CLOUD_SANDBOX_RESPONSE_FIXTURE).unwrap();
+        let config = sandbox_config_from_cloud(&cloud).unwrap();
+        let record = SandboxRecord::from_cloud(backend.clone(), cloud.clone()).unwrap();
+        let sandbox = Sandbox::from_cloud(backend, cloud, config);
+        let opts = EventStreamOptions::default();
+
+        for result in [
+            record.event_stream(&opts).await,
+            sandbox.event_stream(&opts).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(MicrosandboxError::Unsupported {
+                    op: Operation::SandboxEventStream,
+                    reason: UnsupportedReason::NotAvailable(_),
+                })
+            ));
+        }
     }
 
     type ConfigMutation = fn(&mut SandboxConfig);
@@ -2589,6 +2648,25 @@ mod tests {
         // The credentials ride only in the registry section of the body.
         let body = serde_json::to_string(&json).unwrap();
         assert_eq!(body.matches("\"p\"").count(), 1);
+    }
+
+    #[test]
+    fn cloud_registry_selection_debug_redacts_password() {
+        let selection = CloudRegistrySelection::Inline {
+            username: "builder".into(),
+            password: "sentinel-cloud-registry-password".into(),
+        };
+
+        let debug = format!("{selection:?}");
+        assert!(debug.contains("builder"));
+        assert!(
+            !debug.contains("sentinel-cloud-registry-password"),
+            "{debug}"
+        );
+
+        let json = serde_json::to_value(&selection).unwrap();
+        assert_eq!(json["mode"], "inline");
+        assert_eq!(json["password"], "sentinel-cloud-registry-password");
     }
 
     #[test]

@@ -2220,7 +2220,8 @@ async fn resolve_cached_metadata_pull_result_async(
         return Ok(None);
     }
     if materialization.includes_flat()
-        && flat::read_current_flat_ref(cache, &manifest_digest, &cached_diff_ids, platform)?
+        && flat::read_current_flat_ref_async(cache, &manifest_digest, &cached_diff_ids, platform)
+            .await?
             .is_none()
     {
         return Ok(None);

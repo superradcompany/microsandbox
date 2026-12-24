@@ -531,6 +531,29 @@ async fn sequential_commands_reuse_one_websocket() {
 }
 
 #[tokio::test]
+async fn sequential_streaming_commands_reuse_one_websocket_without_dropping_handles() {
+    let gateway = FakeGateway::start().await;
+    let sandbox = gateway.sandbox();
+    let mut retained = Vec::new();
+
+    for _ in 0..3 {
+        let mut handle = sandbox
+            .exec_stream("true", Vec::<String>::new())
+            .await
+            .unwrap();
+        let control = handle.control();
+        let output = handle.collect().await.unwrap();
+        assert!(output.status().success);
+        // Keep handle and control alive across subsequent calls, matching
+        // GC-managed bindings (Node/Bun/Python/Go) that retain wrappers.
+        retained.push((handle, control));
+    }
+
+    assert_eq!(gateway.upgrades(), 1);
+    drop(retained);
+}
+
+#[tokio::test]
 async fn abandoned_command_closes_its_websocket_and_the_next_one_dials() {
     let mut gateway = FakeGateway::start().await;
     let sandbox = gateway.sandbox();

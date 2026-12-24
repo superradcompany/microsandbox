@@ -420,6 +420,24 @@ impl RestoreBuilder {
         self
     }
 
+    /// Record the default events for these categories on the restored sandbox.
+    pub fn record_events(
+        mut self,
+        categories: impl IntoIterator<Item = crate::logs::EventCategory>,
+    ) -> Self {
+        self.inner = self.inner.record_events(categories);
+        self
+    }
+
+    /// Record events matching any of the selectors on the restored sandbox.
+    pub fn record_event_filters(
+        mut self,
+        selectors: impl IntoIterator<Item = crate::logs::EventRecordingSelector>,
+    ) -> Self {
+        self.inner = self.inner.record_event_filters(selectors);
+        self
+    }
+
     /// Set host runtime logging for the restored sandbox.
     pub fn log_level(mut self, level: crate::LogLevel) -> Self {
         self.inner = self.inner.log_level(level);

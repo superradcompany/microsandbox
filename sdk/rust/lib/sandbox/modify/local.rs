@@ -24,6 +24,7 @@ use microsandbox_types::{
     canonical_guest_mount_path,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set, sea_query::Expr};
+use tokio::task::JoinHandle;
 
 #[cfg(feature = "local")]
 use crate::context::local::control::LabelUpdateOwner;
@@ -1512,6 +1513,27 @@ async fn grow_root_disk_now(
     target_mib: u32,
     transition_timeout: Option<Duration>,
 ) -> MicrosandboxResult<()> {
+    queue_stopped_root_growth(
+        backend,
+        name,
+        expected_id,
+        config,
+        target_mib,
+        transition_timeout,
+    )
+    .await?
+    .await
+    .map_err(|error| MicrosandboxError::Runtime(format!("disk growth task failed: {error}")))?
+}
+
+async fn queue_stopped_root_growth(
+    backend: &Arc<dyn Context>,
+    name: &str,
+    expected_id: i32,
+    config: &SandboxConfig,
+    target_mib: u32,
+    transition_timeout: Option<Duration>,
+) -> MicrosandboxResult<JoinHandle<MicrosandboxResult<()>>> {
     let local_backend = backend.as_local().ok_or_else(|| {
         crate::MicrosandboxError::unsupported(
             Operation::SandboxModify,
@@ -1554,7 +1576,7 @@ async fn grow_root_disk_now(
     crate::runtime::protected_state::prepare(local_backend, config, &sandbox_dir).await?;
     let config = config.clone();
     let runtime_dir = sandbox_dir.join("runtime");
-    tokio::task::spawn_blocking(move || {
+    let worker = tokio::task::spawn_blocking(move || {
         // Keep ownership in the worker, including across the asynchronous fallback helpers.
         // Canceling the caller or shutting down its executor must not release a live writer's lock.
         let _guard = guard;
@@ -1595,9 +1617,8 @@ async fn grow_root_disk_now(
             )
             .await
         })
-    })
-    .await
-    .map_err(|error| MicrosandboxError::Runtime(format!("disk growth task failed: {error}")))?
+    });
+    Ok(worker)
 }
 
 /// Discover which live-control operations the running sandbox serves.
@@ -1803,7 +1824,16 @@ async fn validate_prospective_runtime(
         return Ok(());
     }
 
-    validate_runtime_config(prospective, local.config()).await
+    let recording = local.launch_network_event_recording(prospective);
+    let mut launch_config;
+    let config = if restart_required && recording != &prospective.network_event_recording {
+        launch_config = prospective.clone();
+        launch_config.network_event_recording = recording.clone();
+        &launch_config
+    } else {
+        prospective
+    };
+    validate_runtime_config(config, local.config()).await
 }
 
 fn plan_requires_restart(plan: &SandboxModificationPlan) -> bool {
@@ -4427,20 +4457,21 @@ mod tests {
                     .unwrap()
                     .unwrap();
             let backend: Arc<dyn Context> = local.clone();
-            let mut pending = tokio::spawn(async move {
-                grow_root_disk_now(&backend, "growth", id, &config, 1, None).await
+            let (queued, submitted) = tokio::sync::oneshot::channel();
+            let pending = tokio::spawn(async move {
+                let worker = queue_stopped_root_growth(&backend, "growth", id, &config, 1, None)
+                    .await
+                    .unwrap();
+                queued.send(worker.abort_handle()).unwrap();
+                worker.await.unwrap()
             });
+            let lineage_path =
+                microsandbox_runtime::ipc::snapshot_lineage_lock_path(&run_dir, "growth");
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while let Some(lineage) =
-                    microsandbox_runtime::ipc::try_acquire_snapshot_lineage_guard(
-                        &run_dir, "growth",
-                    )
-                    .unwrap()
-                {
-                    drop(lineage);
+                while !lineage_path.is_file() {
                     assert!(
                         !pending.is_finished(),
-                        "growth ended before acquiring lineage"
+                        "growth ended before opening the lineage lock"
                     );
                     tokio::task::yield_now().await;
                 }
@@ -4455,26 +4486,12 @@ mod tests {
             });
             ready.await.unwrap();
             drop(lifecycle);
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    match CreationStorage::acquire(&local, "growth") {
-                        Ok(storage) => drop(storage),
-                        Err(error) => {
-                            assert!(error.to_string().contains("retry"), "{error}");
-                            break;
-                        }
-                    }
-                    if pending.is_finished() {
-                        panic!(
-                            "growth ended before reserving storage: {:?}",
-                            (&mut pending).await
-                        );
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+
+            // Lock contention alone cannot show that the blocking worker owns the guards.
+            let worker = tokio::time::timeout(std::time::Duration::from_secs(5), submitted)
+                .await
+                .expect("growth did not queue its blocking worker")
+                .expect("growth ended before queuing its blocking worker");
             pending.abort();
             assert!(pending.await.unwrap_err().is_cancelled());
             assert!(CreationStorage::acquire(&local, "growth").is_err());
@@ -4489,21 +4506,17 @@ mod tests {
             release.send(()).unwrap();
             blocker.await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if let Some(owner) = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
-                        &local.config().run_dir(),
-                        "growth",
-                    )
-                    .unwrap()
-                    {
-                        drop(owner);
-                        break;
-                    }
+                while !worker.is_finished() {
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .unwrap();
+            .expect("the detached growth worker did not finish");
+            assert!(
+                microsandbox_runtime::ipc::try_acquire_lifecycle_guard(&run_dir, "growth")
+                    .unwrap()
+                    .is_some()
+            );
             CreationStorage::acquire(&local, "growth").unwrap();
         });
     }

@@ -4074,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "age",
  "anyhow",
@@ -4148,7 +4148,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agent-client"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "ciborium",
@@ -4167,7 +4167,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-agentd"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4186,7 +4186,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-cli"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-control-client"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ciborium",
  "microsandbox-protocol",
@@ -4250,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-db"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "async-trait",
  "libc",
@@ -4267,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-filesystem"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "bincode",
  "cap-primitives",
@@ -4291,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-go"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.23.1",
  "cap-std",
@@ -4311,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-image"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "astral-tokio-tar",
  "async-compression",
@@ -4344,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "chrono",
  "libc",
@@ -4355,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-metrics-collector"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4383,7 +4383,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-migration"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "microsandbox-db",
  "microsandbox-types",
@@ -4394,7 +4394,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-network"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4445,7 +4445,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-node"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "chrono",
@@ -4463,7 +4463,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "bytes",
  "chrono",
@@ -4480,7 +4480,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-protocol-client"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "microsandbox-protocol",
  "serde",
@@ -4492,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-py"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "chrono",
  "futures",
@@ -4511,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-runtime"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "age",
  "base64 0.23.1",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "chrono",
  "dprint-plugin-typescript",
@@ -4579,7 +4579,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-types-macros"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4588,9 +4588,10 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-utils"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "dirs",
+ "humantime",
  "libc",
  "reflink-copy",
  "tempfile",
@@ -4601,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "microsandbox-vsock"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "libc",
  "msb_krun",
@@ -4724,8 +4725,9 @@ dependencies = [
 
 [[package]]
 name = "msb_krun"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f326a4fda41a975e1f1ff52ffb250d3d98e15f6ff6e32c797c349d4684a0cbd"
 dependencies = [
  "crossbeam-channel",
  "kvm-bindings",
@@ -4743,8 +4745,9 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_arch"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cedc42791ff59b392297569838f20ec02077f30c473659238634beb81e85865d"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -4757,13 +4760,15 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_arch_gen"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0694c8c52e85804bfdba188ce3d98659cf901740233e257b1f54b0d810a5c91"
 
 [[package]]
 name = "msb_krun_cpuid"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9012f3e41d6d50d3bbb49124eb88a358e056d808449a66da6d95d8598e3bba9e"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -4772,8 +4777,9 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_devices"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3ac4e83516467b5006bf31100a01af2b23695aaf10b9d4d0e5b08acc545412a"
 dependencies = [
  "bincode",
  "bitflags 1.3.2",
@@ -4802,8 +4808,9 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_hvf"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f128a9d3876b7b51fcaed531e39cdd9f7dbadf32aa9140568d17725828a40d14"
 dependencies = [
  "crossbeam-channel",
  "libloading 0.8.9",
@@ -4814,8 +4821,9 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_kernel"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23fb8151cb0eec40fa8cdf28fc1f6e9a7b1226229b9c2a751920268ed9bfb24a"
 dependencies = [
  "msb-vm-memory",
  "msb_krun_utils",
@@ -4823,8 +4831,9 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_polly"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c152c069bf8de0ccbf9a27f690a770e7e102f61359f74ce2aed556ddbc47bad"
 dependencies = [
  "libc",
  "msb_krun_utils",
@@ -4832,16 +4841,18 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_smbios"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0289b579f929bcaee63cfb7d128b7829c0071acfcf02f778fed454b4c9fd775"
 dependencies = [
  "msb-vm-memory",
 ]
 
 [[package]]
 name = "msb_krun_utils"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3dce7dbf82c7d72c3365f820c875bff897d814cc90e790b6e1eb996a4917732"
 dependencies = [
  "bitflags 1.3.2",
  "crossbeam-channel",
@@ -4855,8 +4866,9 @@ dependencies = [
 
 [[package]]
 name = "msb_krun_vmm"
-version = "0.1.47"
-source = "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a"
+version = "0.1.48"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3cb64130a6204165365d19a12cc355026fc4520d49fbc44e77bdb50365f6531"
 dependencies = [
  "bincode",
  "bzip2",
@@ -4916,6 +4928,8 @@ dependencies = [
  "napi-sys",
  "nohash-hasher",
  "rustc-hash",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -6808,9 +6822,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saa"
-version = "5.6.5"
+version = "5.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50e6b0aa893a6b8f9706cf731a65c4400dd6e7362e3849579398d41b8cf32c32"
+checksum = "a71bd000984e8b9c044c7051f5a4bd104f30ef915b3e4cc9e5b6e63b2776ea94"
 
 [[package]]
 name = "salsa20"
@@ -8115,14 +8129,14 @@ dependencies = [
 
 [[package]]
 name = "test-init"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "test-macros"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8131,7 +8145,7 @@ dependencies = [
 
 [[package]]
 name = "test-utils"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "tempfile",
  "test-macros",

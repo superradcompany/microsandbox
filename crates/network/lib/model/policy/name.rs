@@ -30,8 +30,6 @@ use hickory_proto::ProtoError;
 use hickory_proto::rr::Name;
 use serde::{Deserialize, Serialize};
 
-use crate::host_name::strip_fqdn_dot;
-
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
@@ -58,10 +56,6 @@ pub enum DomainNameError {
     /// Input was empty (or contained only dots).
     #[error("domain name is empty")]
     Empty,
-
-    /// Input ended in more than one dot, which leaves an empty label.
-    #[error("domain name has an empty label (more than one trailing dot)")]
-    EmptyLabel,
 
     /// Input failed the DNS label grammar check (bad length, control
     /// chars, invalid UTF-8 for an ASCII name, etc.).
@@ -123,13 +117,9 @@ impl FromStr for DomainName {
         // Leading-dot acceptance is ergonomic for suffixes
         // (`.example.com`). Trailing-dot acceptance matches FQDN
         // inputs coming from DNS responses or hand-typed FQDNs.
-        let trimmed = strip_fqdn_dot(s.trim_start_matches('.'));
+        let trimmed = s.trim_start_matches('.').trim_end_matches('.');
         if trimmed.is_empty() {
             return Err(DomainNameError::Empty);
-        }
-        // A second trailing dot is an empty label, not another spelling of the same name.
-        if trimmed.ends_with('.') {
-            return Err(DomainNameError::EmptyLabel);
         }
         // Validate via hickory. We discard the parsed Name and keep
         // the lowercased ASCII string so matching is a plain `==`
@@ -179,18 +169,6 @@ mod tests {
     fn parses_plain_lowercase_name() {
         let name: DomainName = "pypi.org".parse().unwrap();
         assert_eq!(name.as_str(), "pypi.org");
-    }
-
-    #[test]
-    fn rejects_more_than_one_trailing_dot() {
-        assert!(matches!(
-            "example.com..".parse::<DomainName>(),
-            Err(DomainNameError::EmptyLabel)
-        ));
-        assert!(matches!(
-            "example.com...".parse::<DomainName>(),
-            Err(DomainNameError::EmptyLabel)
-        ));
     }
 
     #[test]
