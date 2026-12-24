@@ -5633,8 +5633,8 @@ esac
             .unwrap();
         assert_eq!(rows.len(), 1);
         let saved = SandboxConfig::from_stored(
-            &rows[0].0.config,
-            rows[0].0.caller_config_overrides.as_deref(),
+            &rows[0].model.config,
+            rows[0].model.caller_config_overrides.as_deref(),
         )
         .unwrap();
         assert_eq!(

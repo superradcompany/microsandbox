@@ -8,7 +8,7 @@ use std::time::Duration;
 use microsandbox_db::entity::run;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
@@ -45,6 +45,13 @@ pub(crate) struct RecordedOwner {
     pub process: Option<RuntimeProcess>,
 }
 
+/// Observation of the process named by a matching SDK ownership record.
+pub(crate) enum RecordedOwnerObservation {
+    NoRecord,
+    Verified(RecordedOwner),
+    AccessDenied(io::Error),
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
@@ -57,36 +64,12 @@ impl RuntimeProcess {
                 "invalid runtime PID",
             ));
         }
-        // SAFETY: rights only permit identity inspection and waiting, never termination.
-        let raw = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                0,
-                pid as u32,
-            )
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        let Some(handle) = open_process(pid, access)? else {
+            return Ok(None);
         };
-        if raw.is_null() {
-            let error = io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                Ok(None)
-            } else {
-                Err(error)
-            };
-        }
-        // SAFETY: OpenProcess returned a new owned handle.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let mut creation: FILETIME = unsafe { std::mem::zeroed() };
-        let mut exit = creation;
-        let mut kernel = creation;
-        let mut user = creation;
-        if unsafe { GetProcessTimes(raw, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Some(Self {
-            pid,
-            birth: (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime),
-            handle,
-        }))
+        let birth = process_birth(&handle)?;
+        Ok(Some(Self { pid, birth, handle }))
     }
 
     pub(crate) fn pid(&self) -> i32 {
@@ -174,15 +157,84 @@ pub(crate) fn recorded_owner(
     directory: &Path,
     run: &run::Model,
 ) -> MicrosandboxResult<Option<RecordedOwner>> {
+    match observe_recorded_owner(directory, run)? {
+        RecordedOwnerObservation::NoRecord => Ok(None),
+        RecordedOwnerObservation::Verified(owner) => Ok(Some(owner)),
+        RecordedOwnerObservation::AccessDenied(error) => Err(error.into()),
+    }
+}
+
+/// Look up the recorded process, keeping a denied identity check distinct from exit.
+pub(crate) fn observe_recorded_owner(
+    directory: &Path,
+    run: &run::Model,
+) -> MicrosandboxResult<RecordedOwnerObservation> {
     let Some(record) = matching_record(directory, run)? else {
-        return Ok(None);
+        return Ok(RecordedOwnerObservation::NoRecord);
     };
-    let process =
-        RuntimeProcess::capture(record.pid)?.filter(|process| process.birth == record.birth);
-    Ok(Some(RecordedOwner {
+
+    let process = match RuntimeProcess::capture(record.pid) {
+        Ok(process) => process.filter(|process| process.birth == record.birth),
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            // A process can allow identity queries while denying a wait handle.
+            // Even then only a missing process or a different birth proves reuse/exit.
+            let queried_birth = open_process(record.pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                .and_then(|handle| handle.as_ref().map(process_birth).transpose());
+            match queried_birth {
+                Ok(None) => None,
+                Ok(Some(birth)) if birth != record.birth => None,
+                Ok(Some(_)) => return Ok(RecordedOwnerObservation::AccessDenied(error)),
+                Err(query_error)
+                    if query_error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) =>
+                {
+                    return Ok(RecordedOwnerObservation::AccessDenied(error));
+                }
+                Err(query_error) => return Err(query_error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    Ok(RecordedOwnerObservation::Verified(RecordedOwner {
         lifecycle_lock: record.lifecycle_lock,
         process,
     }))
+}
+
+fn open_process(pid: i32, access: u32) -> io::Result<Option<OwnedHandle>> {
+    // SAFETY: callers request rights for identity inspection and waiting.
+    let raw = unsafe { OpenProcess(access, 0, pid as u32) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(code) if code == ERROR_INVALID_PARAMETER as i32 => Ok(None),
+            _ => Err(error),
+        };
+    }
+
+    // SAFETY: OpenProcess returned a new owned handle.
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(raw) }))
+}
+
+fn process_birth(handle: &OwnedHandle) -> io::Result<u64> {
+    let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    let result = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
 /// Whether the matching run recorded that its runtime holds a lifecycle lock.
@@ -217,14 +269,86 @@ fn changed() -> MicrosandboxError {
 //--------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::marker::PhantomData;
     use std::process::{Child, Command, Stdio};
+    use std::ptr;
 
-    struct ChildFixture(Child);
+    use windows_sys::Win32::Security::{
+        ACL, ACL_REVISION, AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid,
+        DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, ImpersonateLoggedOnUser, InitializeAcl,
+        InitializeSecurityDescriptor, RevertToSelf, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+        SetKernelObjectSecurity, SetSecurityDescriptorDacl, TOKEN_DUPLICATE, TOKEN_QUERY,
+        WinWorldSid,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub(crate) struct ChildFixture(Child);
+
+    pub(crate) struct UnprivilegedThread(PhantomData<*mut ()>);
+
+    impl UnprivilegedThread {
+        pub(crate) fn enter() -> Self {
+            let mut token = ptr::null_mut();
+            let mut restricted = ptr::null_mut();
+
+            // SAFETY: Both token APIs fill the handle on success. Impersonation only
+            // changes this test thread and the guard reverts it before the thread returns.
+            unsafe {
+                assert_ne!(
+                    OpenProcessToken(
+                        GetCurrentProcess(),
+                        TOKEN_DUPLICATE | TOKEN_QUERY,
+                        &mut token
+                    ),
+                    0,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+                let token = OwnedHandle::from_raw_handle(token);
+                assert_ne!(
+                    CreateRestrictedToken(
+                        token.as_raw_handle(),
+                        DISABLE_MAX_PRIVILEGE,
+                        0,
+                        ptr::null(),
+                        0,
+                        ptr::null(),
+                        0,
+                        ptr::null(),
+                        &mut restricted
+                    ),
+                    0,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+                let restricted = OwnedHandle::from_raw_handle(restricted);
+                assert_ne!(
+                    ImpersonateLoggedOnUser(restricted.as_raw_handle()),
+                    0,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+            }
+            Self(PhantomData)
+        }
+    }
+
+    impl Drop for UnprivilegedThread {
+        fn drop(&mut self) {
+            // SAFETY: The guard cannot be moved to another thread and owns impersonation.
+            assert_ne!(
+                unsafe { RevertToSelf() },
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+        }
+    }
 
     impl ChildFixture {
-        fn start() -> Self {
+        pub(crate) fn start() -> Self {
             Self(
                 Command::new(std::env::current_exe().unwrap())
                     .args([
@@ -238,6 +362,46 @@ mod tests {
                     .spawn()
                     .unwrap(),
             )
+        }
+
+        pub(crate) fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+
+        pub(crate) fn restrict_process_access(&self, access: u32) {
+            let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
+            let mut sid_size = size_of_val(&sid) as u32;
+            let mut acl = [0u32; 32];
+            let acl_size = size_of_val(&acl) as u32;
+            let acl = acl.as_mut_ptr().cast::<ACL>();
+            let mut descriptor = SECURITY_DESCRIPTOR::default();
+            let descriptor = ptr::from_mut(&mut descriptor).cast();
+
+            // SAFETY: all buffers are aligned and sized for their Win32 structures.
+            // The new ACL applies only to the fixture and leaves its existing handle usable.
+            unsafe {
+                let sid = sid.as_mut_ptr().cast();
+                assert_ne!(
+                    CreateWellKnownSid(WinWorldSid, ptr::null_mut(), sid, &mut sid_size),
+                    0
+                );
+                assert_ne!(InitializeAcl(acl, acl_size, ACL_REVISION), 0);
+                if access != 0 {
+                    assert_ne!(AddAccessAllowedAce(acl, ACL_REVISION, access, sid), 0);
+                }
+                assert_ne!(InitializeSecurityDescriptor(descriptor, 1), 0);
+                assert_ne!(SetSecurityDescriptorDacl(descriptor, 1, acl, 0), 0);
+                assert_ne!(
+                    SetKernelObjectSecurity(
+                        self.0.as_raw_handle(),
+                        DACL_SECURITY_INFORMATION,
+                        descriptor
+                    ),
+                    0,
+                    "{}",
+                    io::Error::last_os_error()
+                );
+            }
         }
     }
 
@@ -262,6 +426,13 @@ mod tests {
             started_at: None,
             terminated_at: None,
         }
+    }
+
+    pub(crate) fn simulate_recycled_pid(directory: &Path) {
+        let path = directory.join("sdk-process.json");
+        let mut record: Record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record.birth -= 1;
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
     }
 
     #[test]
@@ -296,10 +467,7 @@ mod tests {
         assert!(!recorded_lifecycle_lock(directory.path(), &run).unwrap());
         assert!(recorded_owner(directory.path(), &run).unwrap().is_none());
         run.id -= 1;
-        let path = directory.path().join("sdk-process.json");
-        let mut record: Record = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        record.birth -= 1;
-        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        simulate_recycled_pid(directory.path());
         assert!(
             recorded_owner(directory.path(), &run)
                 .unwrap()
@@ -307,6 +475,31 @@ mod tests {
                 .process
                 .is_none()
         );
+        assert!(process.alive().unwrap());
+    }
+
+    #[test]
+    fn query_only_access_detects_reuse_but_preserves_matching_process() {
+        let child = ChildFixture::start();
+        let process = RuntimeProcess::capture(child.0.id() as i32)
+            .unwrap()
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let run = run(process.pid);
+        process.publish(directory.path(), &run, false).unwrap();
+        child.restrict_process_access(PROCESS_QUERY_LIMITED_INFORMATION);
+        let _unprivileged = UnprivilegedThread::enter();
+
+        let observed = observe_recorded_owner(directory.path(), &run).unwrap();
+        assert!(matches!(
+            observed,
+            RecordedOwnerObservation::AccessDenied(_)
+        ));
+
+        simulate_recycled_pid(directory.path());
+
+        let owner = recorded_owner(directory.path(), &run).unwrap().unwrap();
+        assert!(owner.process.is_none());
         assert!(process.alive().unwrap());
     }
 
