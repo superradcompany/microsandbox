@@ -716,6 +716,91 @@ mod tests {
         assert_eq!(std::fs::read(&user).unwrap(), before);
     }
 
+    #[cfg(feature = "local")]
+    #[test]
+    fn empty_config_paths_are_rejected_instead_of_resolving_to_a_directory() {
+        use serde_json::json;
+
+        let _guard = crate::test_support::lock_env();
+        let previous = ["MSB_PATH", "MSB_LIBKRUNFW_PATH", "MSB_AGENTD_PATH"]
+            .map(|name| (name, std::env::var_os(name)));
+        let _restore = scopeguard::guard(previous, |previous| {
+            for (name, value) in previous {
+                // SAFETY: the shared environment lock remains held through restoration.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        });
+        // SAFETY: environment-mutating tests hold the shared lock.
+        unsafe {
+            std::env::remove_var("MSB_PATH");
+            std::env::remove_var("MSB_LIBKRUNFW_PATH");
+            std::env::remove_var("MSB_AGENTD_PATH");
+        }
+
+        for (field, value) in [
+            ("home", json!({"home": ""})),
+            ("paths.msb", json!({"paths": {"msb": ""}})),
+            ("paths.libkrunfw", json!({"paths": {"libkrunfw": ""}})),
+            ("paths.agentd", json!({"paths": {"agentd": ""}})),
+            ("paths.cache", json!({"paths": {"cache": ""}})),
+            ("paths.sandboxes", json!({"paths": {"sandboxes": ""}})),
+            ("paths.volumes", json!({"paths": {"volumes": ""}})),
+            ("paths.snapshots", json!({"paths": {"snapshots": ""}})),
+            ("paths.logs", json!({"paths": {"logs": ""}})),
+            ("paths.secrets", json!({"paths": {"secrets": ""}})),
+            (
+                "registries.ca_certs",
+                json!({"registries": {"ca_certs": ""}}),
+            ),
+        ] {
+            let config =
+                BackendConfig::new(serde_json::from_value(value).unwrap(), Default::default());
+            let error = match config.prepare_for_local_backend(Default::default()) {
+                Ok(_) => panic!("{field}: expected empty path to be rejected"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(&format!("local backend `{field}` path must not be empty")),
+                "{field}: {error}"
+            );
+        }
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn empty_runtime_path_environment_values_are_ignored() {
+        let _guard = crate::test_support::lock_env();
+        let previous = ["MSB_PATH", "MSB_LIBKRUNFW_PATH", "MSB_AGENTD_PATH"]
+            .map(|name| (name, std::env::var_os(name)));
+        let _restore = scopeguard::guard(previous, |previous| {
+            for (name, value) in previous {
+                // SAFETY: the shared environment lock remains held through restoration.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        });
+        // SAFETY: environment-mutating tests hold the shared lock.
+        unsafe {
+            std::env::set_var("MSB_PATH", "");
+            std::env::set_var("MSB_LIBKRUNFW_PATH", "");
+            std::env::set_var("MSB_AGENTD_PATH", "");
+        }
+
+        let patch = PathsConfigPatch::from_env_or_sdk(&Default::default()).unwrap();
+        assert!(patch.msb.is_none());
+        assert!(patch.libkrunfw.is_none());
+        assert!(patch.agentd.is_none());
+    }
+
     #[test]
     fn local_preparation_validates_after_later_layers_supply_referenced_profiles() {
         let user = serde_json::from_str(r#"{"sandbox_defaults":{"placement_profile":"latency"}}"#)
