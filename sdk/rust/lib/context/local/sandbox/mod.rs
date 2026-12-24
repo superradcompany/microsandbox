@@ -14,12 +14,17 @@ mod process_exit;
 mod process_exit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod signals;
+mod start;
 mod stop;
+
+#[cfg(test)]
+mod start_tests;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod signal_tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,6 +88,8 @@ pub(crate) struct SandboxStartOptions<'a> {
     pub(crate) transition_timeout: Option<Duration>,
     pub(crate) disk_reservations: DiskReservations,
     pub(crate) expected_config: Option<&'a str>,
+    /// Name locks covering both the selected configuration and a possible rollback.
+    pub(crate) named_volume_locks: Option<&'a [Arc<File>]>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -129,6 +136,7 @@ impl LocalContext {
             transition_timeout,
             disk_reservations,
             expected_config,
+            named_volume_locks,
         } = options;
         tracing::debug!(sandbox = name, ?mode, "start_local: loading record");
         // Serialize the state decision and launcher-to-runtime handoff by name. The database CAS
@@ -313,21 +321,9 @@ impl LocalContext {
         validate_env(&config.spec.env)?;
         validate_labels(&config.spec.labels)?;
         validate_volume_mounts(&mut config.spec.mounts)?;
-        self.validate_start_state(&config, &self.sandboxes_dir().join(name))?;
-        // Claim the start for the configuration we prepared. A stopped edit can save a new
-        // configuration while we hold the transition guard, up until this claim succeeds.
-        if !Self::compare_and_set_sandbox_status_with_config(
-            write_db,
-            model.id,
-            &[
-                SandboxStatus::Created,
-                SandboxStatus::Stopped,
-                SandboxStatus::Crashed,
-            ],
-            SandboxStatus::Starting,
-            Some(&model.config),
-        )
-        .await?
+        if !self
+            .claim_sandbox_start(write_db, &model, &config, named_volume_locks)
+            .await?
         {
             let current = load_sandbox_record(pools.read(), name).await?;
             if current.id != model.id {
