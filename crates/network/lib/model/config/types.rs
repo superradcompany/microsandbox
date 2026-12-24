@@ -3,6 +3,7 @@
 //! These types represent the user-facing declarative network configuration
 //! for sandbox networking. Designed for the smoltcp in-process engine.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::{NonZeroU32, NonZeroUsize};
 
@@ -252,6 +253,14 @@ pub enum PortProtocol {
     Udp,
 }
 
+/// One host, or a suffix that covers the name itself and everything below it.
+/// Policy rules and TLS bypass entries both match this way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostnamePattern {
+    name: String,
+    is_suffix: bool,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
@@ -271,8 +280,14 @@ impl NetworkConfig {
             return Vec::new();
         }
 
-        let intercepts_https = self.intercepts_https();
-        let mut hosts = Vec::new();
+        let bypass: Option<Vec<_>> = self.intercepts_https().then(|| {
+            let patterns = self.tls.bypass.iter();
+            patterns
+                .map(|pattern| HostnamePattern::from_bypass(pattern))
+                .collect()
+        });
+        let mut denied: Vec<HostnamePattern> = Vec::new();
+        let mut blocked: Vec<HostnamePattern> = Vec::new();
         for rule in &self.policy.rules {
             let covers_https = matches!(rule.direction, Direction::Egress | Direction::Any)
                 && (rule.protocols.is_empty() || rule.protocols.contains(&Protocol::Tcp))
@@ -282,34 +297,74 @@ impl NetworkConfig {
                 continue;
             }
 
-            let (name, is_suffix) = match &rule.destination {
-                Destination::Domain(domain) => (domain.as_str(), false),
-                Destination::DomainSuffix(suffix) => (suffix.as_str(), true),
+            let target = match &rule.destination {
+                Destination::Domain(domain) => HostnamePattern::new(domain.as_str(), false),
+                Destination::DomainSuffix(suffix) => HostnamePattern::new(suffix.as_str(), true),
                 Destination::Any | Destination::Group(DestinationGroup::Public) => break,
                 Destination::Cidr(_) | Destination::Group(_) if rule.action.is_allow() => break,
                 Destination::Cidr(_) | Destination::Group(_) => continue,
             };
-            if !rule.action.is_allow() {
+            if rule.action.is_deny() {
+                denied.push(target);
                 continue;
             }
 
-            let blocked = if intercepts_https {
-                bypassed_hosts(name, is_suffix, &self.tls.bypass)
-            } else {
-                vec![host_pattern(name, is_suffix)]
+            let uninspected = match &bypass {
+                Some(bypass) => target.overlap(bypass),
+                None => vec![target],
             };
-            for host in blocked {
-                if !hosts.contains(&host) {
-                    hosts.push(host);
+            for host in uninspected {
+                // An earlier deny decides first, whatever strict mode would do.
+                if !denied.iter().any(|deny| deny.covers(&host)) && !blocked.contains(&host) {
+                    blocked.push(host);
                 }
             }
         }
-        hosts
+        blocked.iter().map(HostnamePattern::to_string).collect()
     }
 
     /// Whether TLS interception covers HTTPS on port 443.
     pub fn intercepts_https(&self) -> bool {
         self.tls.enabled && self.tls.intercepted_ports.contains(&HTTPS_PORT)
+    }
+}
+
+impl HostnamePattern {
+    fn new(name: &str, is_suffix: bool) -> Self {
+        Self {
+            name: name.to_string(),
+            is_suffix,
+        }
+    }
+
+    /// Normalize a TLS bypass entry as the runtime does.
+    fn from_bypass(pattern: &str) -> Self {
+        let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+        match pattern.strip_prefix("*.") {
+            Some(suffix) => Self::new(suffix, true),
+            None => Self::new(&pattern, false),
+        }
+    }
+
+    /// Whether every host that `other` matches also matches this pattern.
+    fn covers(&self, other: &Self) -> bool {
+        if self.is_suffix {
+            is_within(&other.name, &self.name)
+        } else {
+            self == other
+        }
+    }
+
+    /// The hosts of this pattern that also match one of `patterns`.
+    fn overlap(&self, patterns: &[Self]) -> Vec<Self> {
+        if patterns.iter().any(|pattern| pattern.covers(self)) {
+            return vec![self.clone()];
+        }
+        patterns
+            .iter()
+            .filter(|pattern| self.covers(pattern))
+            .cloned()
+            .collect()
     }
 }
 
@@ -404,6 +459,15 @@ impl ResolvedNetworkConfig {
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
+impl fmt::Display for HostnamePattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_suffix {
+            f.write_str("*.")?;
+        }
+        f.write_str(&self.name)
+    }
+}
+
 impl From<usize> for ConnectionLimit {
     fn from(value: usize) -> Self {
         match NonZeroUsize::new(value) {
@@ -481,40 +545,7 @@ impl Default for DnsConfig {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// The part of one hostname rule that bypasses TLS interception.
-fn bypassed_hosts(name: &str, is_suffix: bool, bypass: &[String]) -> Vec<String> {
-    let mut hosts = Vec::new();
-    for pattern in bypass {
-        let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
-        let (base, is_wildcard) = match pattern.strip_prefix("*.") {
-            Some(base) => (base, true),
-            None => (pattern.as_str(), false),
-        };
-
-        let covers_rule = if is_wildcard {
-            is_within(name, base)
-        } else {
-            !is_suffix && name == base
-        };
-        if covers_rule {
-            return vec![host_pattern(name, is_suffix)];
-        }
-        if is_suffix && is_within(base, name) {
-            hosts.push(pattern);
-        }
-    }
-    hosts
-}
-
-fn host_pattern(name: &str, is_suffix: bool) -> String {
-    if is_suffix {
-        format!("*.{name}")
-    } else {
-        name.to_string()
-    }
-}
-
-/// Whether `name` is `zone` or a name below it, as TLS bypass patterns match.
+/// Whether `name` is `zone` or a name below it, aligned to labels.
 fn is_within(name: &str, zone: &str) -> bool {
     name.strip_suffix(zone)
         .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
@@ -646,6 +677,48 @@ mod tests {
             bypassed.tls.enabled = true;
             bypassed.tls.bypass = vec![bypass.into()];
             assert_eq!(bypassed.hosts_with_blocked_https(), expected, "{bypass}");
+        }
+
+        let deny = |destination| Rule::deny_egress(destination);
+        let corp = Destination::DomainSuffix("corp.example".parse().unwrap());
+        let wiki = Destination::Domain("wiki.corp.example".parse().unwrap());
+        let allow_corp = Rule::allow_egress(corp.clone());
+        for (rules, bypass, expected) in [
+            (
+                vec![deny(wiki.clone()), allow_corp.clone()],
+                Some("wiki.corp.example"),
+                vec![],
+            ),
+            (
+                vec![deny(wiki.clone()), allow_corp.clone()],
+                Some("*.corp.example"),
+                vec!["*.corp.example"],
+            ),
+            (
+                vec![allow_corp.clone(), deny(wiki.clone())],
+                Some("wiki.corp.example"),
+                vec!["wiki.corp.example"],
+            ),
+            (
+                vec![on_port(deny(wiki.clone()), 80), allow_corp],
+                Some("wiki.corp.example"),
+                vec!["wiki.corp.example"],
+            ),
+            (
+                vec![deny(corp), Rule::allow_egress(wiki.clone())],
+                None,
+                vec![],
+            ),
+            (
+                vec![deny(wiki.clone()), Rule::allow_egress(wiki)],
+                None,
+                vec![],
+            ),
+        ] {
+            let mut config = config(rules.clone());
+            config.tls.enabled = bypass.is_some();
+            config.tls.bypass = bypass.into_iter().map(String::from).collect();
+            assert_eq!(config.hosts_with_blocked_https(), expected, "{rules:?}");
         }
 
         for relaxed in [
