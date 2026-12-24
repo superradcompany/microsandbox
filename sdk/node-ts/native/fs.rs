@@ -125,20 +125,38 @@ impl JsSandboxFsOps {
 
     /// Copy a file from the host into the sandbox.
     #[napi]
-    pub async fn copy_from_host(&self, host_path: String, guest_path: String) -> Result<()> {
-        self.fs
-            .copy_from_host(&host_path, &guest_path)
-            .await
-            .map_err(to_napi_error)
+    pub fn copy_from_host<'env>(
+        &self,
+        env: &'env Env,
+        host_path: String,
+        guest_path: String,
+    ) -> Result<PromiseRaw<'env, ()>> {
+        let host_path = crate::path::anchor_local_host_path(&host_path);
+        let fs = self.fs.clone();
+        env.spawn_future(async move {
+            let host_path = host_path?;
+            fs.copy_from_host(&host_path, &guest_path)
+                .await
+                .map_err(to_napi_error)
+        })
     }
 
     /// Copy a file from the sandbox to the host.
     #[napi]
-    pub async fn copy_to_host(&self, guest_path: String, host_path: String) -> Result<()> {
-        self.fs
-            .copy_to_host(&guest_path, &host_path)
-            .await
-            .map_err(to_napi_error)
+    pub fn copy_to_host<'env>(
+        &self,
+        env: &'env Env,
+        guest_path: String,
+        host_path: String,
+    ) -> Result<PromiseRaw<'env, ()>> {
+        let host_path = crate::path::anchor_local_host_path(&host_path);
+        let fs = self.fs.clone();
+        env.spawn_future(async move {
+            let host_path = host_path?;
+            fs.copy_to_host(&guest_path, &host_path)
+                .await
+                .map_err(to_napi_error)
+        })
     }
 
     /// Read a file with streaming (~3 MiB chunks).

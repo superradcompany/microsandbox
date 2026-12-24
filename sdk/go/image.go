@@ -2,6 +2,7 @@ package microsandbox
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
@@ -88,7 +89,12 @@ func (imageFactory) PruneDangling(ctx context.Context) (*ImagePruneReport, error
 // image reference imported. tags apply extra references to the first image
 // in the archive.
 func (imageFactory) Load(ctx context.Context, inputPath string, tags ...string) ([]*ImageHandle, error) {
-	infos, err := ffi.ImageLoad(ctx, inputPath, tags)
+	// Native dispatch can run after another goroutine changes the process cwd.
+	resolved, err := anchorLocalHostPath(inputPath)
+	if err != nil {
+		return nil, fmt.Errorf("microsandbox: resolve image archive path %q: %w", inputPath, err)
+	}
+	infos, err := ffi.ImageLoad(ctx, resolved, tags)
 	if err != nil {
 		return nil, wrapFFI(err)
 	}
@@ -102,7 +108,11 @@ func (imageFactory) Load(ctx context.Context, inputPath string, tags ...string) 
 // Save exports cached images to an archive file at outputPath. Returns
 // ErrImageNotFound when any reference is missing from the local cache.
 func (imageFactory) Save(ctx context.Context, references []string, outputPath string, format ImageArchiveFormat) error {
-	return wrapFFI(ffi.ImageSave(ctx, references, outputPath, string(format)))
+	resolved, err := anchorLocalHostPath(outputPath)
+	if err != nil {
+		return fmt.Errorf("microsandbox: resolve image archive path %q: %w", outputPath, err)
+	}
+	return wrapFFI(ffi.ImageSave(ctx, references, resolved, string(format)))
 }
 
 // ---------------------------------------------------------------------------

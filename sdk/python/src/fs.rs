@@ -181,6 +181,7 @@ impl PySandboxFs {
         host_path: String,
         guest_path: String,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let host_path = crate::helpers::anchor_host_path(&host_path)?;
         let fs = self.inner.clone();
         crate::runtime::future_into_py(py, async move {
             fs.copy_from_host(&host_path, &guest_path)
@@ -197,6 +198,7 @@ impl PySandboxFs {
         guest_path: String,
         host_path: String,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let host_path = crate::helpers::anchor_host_path(&host_path)?;
         let fs = self.inner.clone();
         crate::runtime::future_into_py(py, async move {
             fs.copy_to_host(&guest_path, &host_path)

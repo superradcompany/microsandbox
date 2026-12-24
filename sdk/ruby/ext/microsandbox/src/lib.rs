@@ -518,6 +518,18 @@ fn symbol(name: &str) -> Symbol {
     current_ruby().to_symbol(name)
 }
 
+/// Capture a local host path at the Ruby call boundary before releasing the GVL.
+fn anchor_local_host_path(ruby: &Ruby, value: String) -> Result<String, Error> {
+    if value.is_empty() {
+        return Ok(value);
+    }
+    let path =
+        std::path::absolute(&value).map_err(|error| argument_error(ruby, error.to_string()))?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| argument_error(ruby, "host path is not valid UTF-8"))
+}
+
 fn argument_error(ruby: &Ruby, message: impl Into<String>) -> Error {
     Error::new(ruby.exception_arg_error(), message.into())
 }
@@ -1744,6 +1756,7 @@ impl RubySandbox {
         host_path: String,
         guest_path: String,
     ) -> Result<(), Error> {
+        let host_path = anchor_local_host_path(ruby, host_path)?;
         let sb = this.inner_clone()?;
         run(ruby, async move {
             sb.fs().copy_from_host(&host_path, &guest_path).await
@@ -1756,6 +1769,7 @@ impl RubySandbox {
         guest_path: String,
         host_path: String,
     ) -> Result<(), Error> {
+        let host_path = anchor_local_host_path(ruby, host_path)?;
         let sb = this.inner_clone()?;
         run(ruby, async move {
             sb.fs().copy_to_host(&guest_path, &host_path).await
@@ -2470,7 +2484,7 @@ fn snapshot_save(ruby: &Ruby, args: &[Value]) -> Result<(), Error> {
         ],
     )?;
     let reference = parsed.required.0;
-    let out = PathBuf::from(parsed.required.1);
+    let out = PathBuf::from(anchor_local_host_path(ruby, parsed.required.1)?);
     let opts = snapshot_save_opts(ruby, parsed.keywords)?;
     run(ruby, async move {
         Snapshot::save_by_reference(&reference, &out, opts).await
@@ -2727,7 +2741,7 @@ fn parse_snapshot_save_args(ruby: &Ruby, args: &[Value]) -> Result<(PathBuf, Sav
         ],
     )?;
     Ok((
-        PathBuf::from(parsed.required.0),
+        PathBuf::from(anchor_local_host_path(ruby, parsed.required.0)?),
         snapshot_save_opts(ruby, parsed.keywords)?,
     ))
 }

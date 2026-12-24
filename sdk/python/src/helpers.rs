@@ -1397,6 +1397,18 @@ pub(crate) fn prepare_fork_volumes(
         .collect()
 }
 
+/// Anchor a local host path at the language call boundary.
+///
+/// Empty paths remain unchanged so a later validation error keeps its meaning;
+/// relative paths are made absolute without resolving symlinks or collapsing `..`.
+pub(crate) fn anchor_host_path(path: impl AsRef<std::path::Path>) -> std::io::Result<PathBuf> {
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
+        return Ok(PathBuf::new());
+    }
+    std::path::absolute(path)
+}
+
 /// Make a mount config's relative `bind` and `disk` host paths absolute against
 /// the current working directory.
 fn anchor_local_host_paths(mount: &Bound<'_, PyDict>) -> PyResult<()> {
@@ -3450,5 +3462,18 @@ pub(crate) mod tests {
                 .contains("invalid HTTP CONNECT credentials"),
             "{error}"
         );
+    }
+    #[test]
+    fn anchor_host_path_preserves_empty_and_absolute_paths() {
+        assert_eq!(anchor_host_path("").unwrap(), PathBuf::new());
+        let absolute = std::env::temp_dir().join("msb-anchor-test");
+        assert_eq!(anchor_host_path(&absolute).unwrap(), absolute);
+    }
+
+    #[test]
+    fn anchor_host_path_resolves_relative_against_current_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        let relative = PathBuf::from("link/../archive.tar");
+        assert_eq!(anchor_host_path(&relative).unwrap(), cwd.join(relative));
     }
 }

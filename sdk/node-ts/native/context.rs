@@ -207,7 +207,11 @@ impl JsContext {
     #[napi]
     pub fn snapshot_builder(&self, name: String) -> JsSnapshotBuilder {
         let builder = self.inner.checkpoints().builder(&name);
-        JsSnapshotBuilder::from_builder(name, builder)
+        JsSnapshotBuilder::from_builder(
+            name,
+            builder,
+            self.inner.kind() == microsandbox::context::ContextKind::Local,
+        )
     }
 
     #[napi]

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use microsandbox::snapshot::{
     HeadUpdateReason, LoadOpts as RustLoadOpts, SaveOpts as RustSaveOpts,
@@ -469,52 +468,77 @@ impl JsSnapshot {
 impl JsSnapshot {
     /// Walk `dir` and parse each snapshot artifact within it.
     #[napi(js_name = "listDir")]
-    pub async fn list_dir(dir: String) -> Result<Vec<JsSnapshot>> {
-        let snapshots = RustSnapshot::list_dir(PathBuf::from(dir))
-            .await
-            .map_err(to_napi_error)?;
-        Ok(snapshots.into_iter().map(JsSnapshot::from_rust).collect())
+    pub fn list_dir<'env>(
+        env: &'env Env,
+        dir: String,
+    ) -> Result<PromiseRaw<'env, Vec<JsSnapshot>>> {
+        let dir = crate::path::anchor_local_host_path(&dir);
+        env.spawn_future(async move {
+            let dir = dir?;
+            let snapshots = RustSnapshot::list_dir(&dir).await.map_err(to_napi_error)?;
+            Ok(snapshots.into_iter().map(JsSnapshot::from_rust).collect())
+        })
     }
 
     /// Rebuild the backend snapshot index from artifacts in `dir`.
     #[napi]
-    pub async fn reindex(dir: Option<String>) -> Result<u32> {
-        let n = match dir {
-            Some(path) => RustSnapshot::reindex(PathBuf::from(path)).await,
-            None => RustSnapshot::reindex_default().await,
-        };
-        let n = n.map_err(to_napi_error)?;
-        Ok(n as u32)
+    pub fn reindex<'env>(env: &'env Env, dir: Option<String>) -> Result<PromiseRaw<'env, u32>> {
+        let dir = dir.map(|path| crate::path::anchor_local_host_path(&path));
+        env.spawn_future(async move {
+            let n = match dir {
+                Some(path) => RustSnapshot::reindex(path?).await,
+                None => RustSnapshot::reindex_default().await,
+            };
+            let n = n.map_err(to_napi_error)?;
+            Ok(n as u32)
+        })
     }
 
     /// Bundle a snapshot into a `.tar.zst` archive.
     #[napi]
-    pub async fn save(name_or_path: String, out: String, opts: Option<JsSaveOpts>) -> Result<()> {
-        RustSnapshot::save_by_reference(
-            &name_or_path,
-            &PathBuf::from(out),
-            save_opts_to_rust(opts)?,
-        )
-        .await
-        .map_err(to_napi_error)
+    pub fn save<'env>(
+        env: &'env Env,
+        name_or_path: String,
+        out: String,
+        opts: Option<JsSaveOpts>,
+    ) -> Result<PromiseRaw<'env, ()>> {
+        let out = crate::path::anchor_local_host_path(&out);
+        env.spawn_future(async move {
+            let out = out?;
+            RustSnapshot::save_by_reference(&name_or_path, &out, save_opts_to_rust(opts)?)
+                .await
+                .map_err(to_napi_error)
+        })
     }
 
     /// Bundle this snapshot into a `.tar.zst` archive.
     #[napi(js_name = "saveTo")]
-    pub async fn save_to(&self, out: String, opts: Option<JsSaveOpts>) -> Result<()> {
+    pub fn save_to<'env>(
+        &self,
+        env: &'env Env,
+        out: String,
+        opts: Option<JsSaveOpts>,
+    ) -> Result<PromiseRaw<'env, ()>> {
         let snapshot = self.inner.clone();
-        snapshot
-            .save_to(&PathBuf::from(out), save_opts_to_rust(opts)?)
-            .await
-            .map_err(to_napi_error)
+        let out = crate::path::anchor_local_host_path(&out);
+        env.spawn_future(async move {
+            let out = out?;
+            snapshot
+                .save_to(&out, save_opts_to_rust(opts)?)
+                .await
+                .map_err(to_napi_error)
+        })
     }
 
     /// Configure a new archive containing this snapshot's disk data and
     /// replacement labels and integrity metadata.
     /// Returns an unsupported-operation error when artifact archives are unavailable.
     #[napi(js_name = "copyTo")]
-    pub fn copy_to(&self, output_archive_path: String) -> JsSnapshotCopyBuilder {
-        JsSnapshotCopyBuilder::from_rust(self.inner.copy_to(output_archive_path))
+    pub fn copy_to(&self, output_archive_path: String) -> Result<JsSnapshotCopyBuilder> {
+        let output_archive_path = crate::path::anchor_local_host_path(&output_archive_path)?;
+        Ok(JsSnapshotCopyBuilder::from_rust(
+            self.inner.copy_to(output_archive_path),
+        ))
     }
 
     /// Remove this exact retained checkpoint and serialize its operation-owned result.

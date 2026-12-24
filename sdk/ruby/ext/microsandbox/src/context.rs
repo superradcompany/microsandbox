@@ -4,7 +4,7 @@ use std::{cell::RefCell, sync::Arc};
 
 use magnus::{Error, RModule, Ruby, Value, function, method, prelude::*, typed_data};
 use microsandbox_core::snapshot::HeadUpdateReason;
-use microsandbox_core::{Context, SnapshotBuilder};
+use microsandbox_core::{Context, ContextKind, SnapshotBuilder};
 
 use crate::{RubySandbox, RubySandboxBuilder, RubySnapshot, RubyVolume, RubyVolumeBuilder};
 
@@ -40,6 +40,7 @@ struct RubyCheckpoints {
 #[magnus::wrap(class = "Microsandbox::SnapshotBuilder", size)]
 struct RubySnapshotBuilder {
     inner: RefCell<Option<SnapshotBuilder>>,
+    local: bool,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -302,6 +303,7 @@ impl RubyCheckpoints {
     fn builder(&self, name: String) -> RubySnapshotBuilder {
         RubySnapshotBuilder {
             inner: RefCell::new(Some(self.inner.checkpoints().builder(name))),
+            local: self.inner.kind() == ContextKind::Local,
         }
     }
 }
@@ -323,7 +325,16 @@ impl RubySnapshotBuilder {
     ) -> Result<typed_data::Obj<Self>, Error> {
         Self::update(this, |b| b.from_sandbox(source))
     }
-    fn dest_dir(this: typed_data::Obj<Self>, path: String) -> Result<typed_data::Obj<Self>, Error> {
+    fn dest_dir(
+        ruby: &Ruby,
+        this: typed_data::Obj<Self>,
+        path: String,
+    ) -> Result<typed_data::Obj<Self>, Error> {
+        let path = if this.local {
+            crate::anchor_local_host_path(ruby, path)?
+        } else {
+            path
+        };
         Self::update(this, |b| b.dest_dir(path))
     }
     fn group(this: typed_data::Obj<Self>, group: String) -> Result<typed_data::Obj<Self>, Error> {
@@ -377,8 +388,12 @@ fn snapshot_context(this: &RubySnapshot) -> RubyContext {
     }
 }
 fn snapshot_builder(name: String) -> RubySnapshotBuilder {
+    let local = microsandbox_core::context::configured_provider_kind()
+        .map(|kind| kind == ContextKind::Local)
+        .unwrap_or(false);
     RubySnapshotBuilder {
         inner: RefCell::new(Some(microsandbox_core::Checkpoint::builder(name))),
+        local,
     }
 }
 fn sandbox_ctx(context: &RubyContext) -> RubySandboxes {

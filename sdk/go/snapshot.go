@@ -87,10 +87,11 @@ func (a *SnapshotArchive) Path() string             { return a.path }
 // SnapshotCopyBuilder configures a new archive containing an existing
 // snapshot's disk data and replacement metadata.
 type SnapshotCopyBuilder struct {
-	snapshot          *Checkpoint
-	outputArchivePath string
-	labels            map[string]string
-	recordIntegrity   bool
+	snapshot             *Checkpoint
+	outputArchivePath    string
+	outputArchivePathErr error
+	labels               map[string]string
+	recordIntegrity      bool
 }
 
 // Checkpoint payload scope values, as reported by Checkpoint.Scope
@@ -244,13 +245,29 @@ func (s *Checkpoint) Destroy(ctx context.Context, force bool) error {
 	return wrapFFI(s.inner.Operation(ctx, "destroy", map[string]any{"force": force}, nil))
 }
 func (s *Checkpoint) SaveTo(ctx context.Context, path string, opts SnapshotSaveOptions) error {
+	if checkpointUsesLocalPaths(s) {
+		resolved, err := anchorLocalHostPath(path)
+		if err != nil {
+			return fmt.Errorf("microsandbox: resolve snapshot archive path %q: %w", path, err)
+		}
+		path = resolved
+	}
 	if opts.Compatibility != "" {
 		return snapshotObjectRequest(ctx, s.inner.SnapshotReceiver(), map[string]any{"op": "save", "path": path, "options": snapshotSaveOptionsWire(opts)}, nil)
 	}
 	return wrapFFI(s.inner.Operation(ctx, "save", map[string]any{"path": path, "options": ffi.SnapshotSaveOptions{Compatibility: opts.Compatibility, WithParents: opts.WithParents, WithImage: opts.WithImage, PlainTar: opts.PlainTar, Since: opts.Since, LastLayers: opts.LastLayers}}, nil))
 }
 func (s *Checkpoint) CopyTo(path string) *SnapshotCopyBuilder {
-	return &SnapshotCopyBuilder{snapshot: s, outputArchivePath: path, labels: map[string]string{}}
+	builder := &SnapshotCopyBuilder{snapshot: s, outputArchivePath: path, labels: map[string]string{}}
+	if checkpointUsesLocalPaths(s) {
+		resolved, err := anchorLocalHostPath(path)
+		if err != nil {
+			builder.outputArchivePathErr = fmt.Errorf("microsandbox: resolve snapshot copy path %q: %w", path, err)
+		} else {
+			builder.outputArchivePath = resolved
+		}
+	}
+	return builder
 }
 func (b *SnapshotCopyBuilder) Labels(labels map[string]string) *SnapshotCopyBuilder {
 	b.labels = cloneMap(labels)
@@ -264,7 +281,27 @@ func (b *SnapshotCopyBuilder) Save(ctx context.Context) error {
 	if b == nil || b.snapshot == nil {
 		return &Error{Kind: ErrInvalidConfig, Message: "snapshot copy builder has no source"}
 	}
+	if b.outputArchivePathErr != nil {
+		return b.outputArchivePathErr
+	}
 	return wrapFFI(b.snapshot.inner.Operation(ctx, "copy", map[string]any{"path": b.outputArchivePath, "options": ffi.SnapshotCopyOptions{Labels: b.labels, RecordIntegrity: b.recordIntegrity}}, nil))
+}
+
+// checkpointUsesLocalPaths preserves remote path selectors. A nil context is
+// treated as local for detached/test checkpoints without a retained backend.
+func checkpointUsesLocalPaths(checkpoint *Checkpoint) bool {
+	if checkpoint == nil || checkpoint.inner == nil {
+		return true
+	}
+	destination := checkpoint.Context()
+	return destination == nil || destination.Kind() == ContextLocal
+}
+
+func (s *Checkpoints) anchorLocalPath(path string) (string, error) {
+	if s == nil || s.selected == nil || s.selected.Kind() != ContextLocal {
+		return path, nil
+	}
+	return anchorLocalHostPath(path)
 }
 
 type Checkpoints struct{ selected Context }
@@ -312,14 +349,29 @@ func (s *Checkpoints) Create(ctx context.Context, opts SnapshotCreateOptions) (*
 	if opts.FromSandbox == "" {
 		return nil, &Error{Kind: ErrInvalidConfig, Message: "snapshot create requires a source sandbox (FromSandbox)"}
 	}
+	resolved, err := s.anchorLocalPath(opts.DestDir)
+	if err != nil {
+		return nil, fmt.Errorf("microsandbox: resolve snapshot destination %q: %w", opts.DestDir, err)
+	}
+	opts.DestDir = resolved
 	return oneSnapshot(s.operation(ctx, "snapshot_create", opts.FromSandbox, snapshotCreateOptions(opts)))
 }
 func (s *Checkpoints) CreateArchive(ctx context.Context, opts SnapshotArchiveOptions) (*SnapshotArchive, error) {
 	if opts.FromSandbox == "" || opts.ArchivePath == "" {
 		return nil, &Error{Kind: ErrInvalidConfig, Message: "snapshot archive create requires FromSandbox and ArchivePath"}
 	}
+	resolvedArchive, err := s.anchorLocalPath(opts.ArchivePath)
+	if err != nil {
+		return nil, fmt.Errorf("microsandbox: resolve snapshot archive path %q: %w", opts.ArchivePath, err)
+	}
+	resolvedDest, err := s.anchorLocalPath(opts.DestDir)
+	if err != nil {
+		return nil, fmt.Errorf("microsandbox: resolve snapshot destination %q: %w", opts.DestDir, err)
+	}
+	opts.ArchivePath = resolvedArchive
+	opts.DestDir = resolvedDest
 	var result ffi.SnapshotArchiveInfo
-	err := s.request(ctx, "snapshot_create_archive", opts.FromSandbox, map[string]any{"path": opts.ArchivePath, "plain_tar": opts.PlainTar, "options": snapshotCreateOptions(opts.SnapshotCreateOptions)}, &result)
+	err = s.request(ctx, "snapshot_create_archive", opts.FromSandbox, map[string]any{"path": opts.ArchivePath, "plain_tar": opts.PlainTar, "options": snapshotCreateOptions(opts.SnapshotCreateOptions)}, &result)
 	if err != nil {
 		return nil, err
 	}
@@ -335,17 +387,25 @@ func (s *Checkpoints) List(ctx context.Context) ([]*Checkpoint, error) {
 	return s.operation(ctx, "snapshot_list", "", nil)
 }
 func (s *Checkpoints) ListDir(ctx context.Context, dir string) ([]*Checkpoint, error) {
-	return s.operation(ctx, "snapshot_list_dir", dir, nil)
+	resolved, err := s.anchorLocalPath(dir)
+	if err != nil {
+		return nil, fmt.Errorf("microsandbox: resolve snapshot directory %q: %w", dir, err)
+	}
+	return s.operation(ctx, "snapshot_list_dir", resolved, nil)
 }
 func (s *Checkpoints) Remove(ctx context.Context, reference string, force bool) error {
 	_, err := s.operation(ctx, "snapshot_remove", reference, map[string]any{"force": force})
 	return err
 }
 func (s *Checkpoints) Reindex(ctx context.Context, dir string) (uint32, error) {
+	resolved, err := s.anchorLocalPath(dir)
+	if err != nil {
+		return 0, fmt.Errorf("microsandbox: resolve snapshot directory %q: %w", dir, err)
+	}
 	var result struct {
 		Count uint32 `json:"count"`
 	}
-	err := s.request(ctx, "snapshot_reindex", dir, nil, &result)
+	err = s.request(ctx, "snapshot_reindex", resolved, nil, &result)
 	return result.Count, err
 }
 func (s *Checkpoints) Save(ctx context.Context, reference, path string, opts SnapshotSaveOptions) error {
