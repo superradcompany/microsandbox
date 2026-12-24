@@ -142,6 +142,10 @@ pub async fn run(args: InstallArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| derive_name(&display_image));
 
     validate_alias_name(alias_name)?;
+    if !args.tmp {
+        microsandbox_types::validate_sandbox_name(alias_name)?;
+    }
+
     for volume in &args.volume {
         validate_volume_spec(volume)?;
     }
