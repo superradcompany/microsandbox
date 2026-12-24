@@ -4,7 +4,7 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use hickory_net::proto::rr::rdata::{AAAA, NS, PTR};
+use hickory_net::proto::rr::rdata::{AAAA, NS, PTR, SOA, TXT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -116,6 +116,54 @@ async fn query(
         .await
         .unwrap();
     Message::from_bytes(&response).unwrap()
+}
+
+fn domain_rule(name: &str) -> Rule {
+    Rule::allow_egress(Destination::Domain(name.parse().unwrap()))
+}
+
+fn corp_soa() -> Record {
+    record(
+        "corp.local.",
+        RData::SOA(SOA::new(
+            Name::from_ascii("ns1.corp.local.").unwrap(),
+            Name::from_ascii("admin.corp.local.").unwrap(),
+            1,
+            2,
+            3,
+            4,
+            5,
+        )),
+    )
+}
+
+/// An ordinary internal zone: `wiki` has only an IPv4 address, and every reply
+/// carries the authority data that a real nameserver would attach.
+fn corp_zone(request: &Message) -> Message {
+    let question = &request.queries[0];
+    let wiki = Name::from_ascii("wiki.corp.local.").unwrap();
+    if question.name() == &wiki && question.query_type() == RecordType::A {
+        let mut response = reply(
+            request,
+            vec![record(
+                "wiki.corp.local.",
+                RData::A(A::from(Ipv4Addr::new(10, 20, 0, 5))),
+            )],
+        );
+        response.authorities.push(record(
+            "corp.local.",
+            RData::NS(NS(Name::from_ascii("ns1.corp.local.").unwrap())),
+        ));
+        response.additionals.push(record(
+            "ns1.corp.local.",
+            RData::A(A::from(Ipv4Addr::new(10, 20, 0, 2))),
+        ));
+        return response;
+    }
+
+    let mut response = reply(request, vec![]);
+    response.authorities.push(corp_soa());
+    response
 }
 
 fn public_answer(request: &Message) -> Message {
@@ -371,5 +419,161 @@ async fn response_authorization_refreshes_bindings_changed_during_upstream_wait(
         .await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
+    }
+}
+
+#[tokio::test]
+async fn domain_rule_admits_a_local_name_but_not_its_private_address() {
+    for address_rule in [false, true] {
+        let (upstream, hits) = resolver(corp_zone).await;
+        let mut forwarder = protected_forwarder(upstream).await;
+        let rules =
+            &mut Arc::make_mut(&mut Arc::get_mut(&mut forwarder).unwrap().network_policy).rules;
+        rules.push(domain_rule("wiki.corp.local"));
+        if address_rule {
+            rules.push(egress_rule("10.20.0.5/32", Action::Allow));
+        }
+
+        for (index, transport) in [Transport::Udp, Transport::Tcp, Transport::Dot]
+            .into_iter()
+            .enumerate()
+        {
+            let result = query(&forwarder, "Wiki.Corp.LOCAL.", RecordType::A, transport).await;
+
+            assert_eq!(hits.load(Ordering::SeqCst), index + 1);
+            if address_rule {
+                assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+                assert_eq!(result.answers.len(), 1);
+                assert!(result.authorities.is_empty(), "zone data stays hidden");
+                assert!(result.additionals.is_empty(), "sibling hosts stay hidden");
+            } else {
+                assert_eq!(result.metadata.response_code, ResponseCode::NXDomain);
+                assert!(result.answers.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn domain_rule_for_one_local_name_keeps_other_local_names_refused() {
+    let (upstream, hits) = resolver(corp_zone).await;
+    let mut forwarder = protected_forwarder(upstream).await;
+    let rules = &mut Arc::make_mut(&mut Arc::get_mut(&mut forwarder).unwrap().network_policy).rules;
+    rules.push(domain_rule("wiki.corp.local"));
+    rules.push(egress_rule("10.20.0.0/16", Action::Allow));
+
+    for name in [
+        "printer.local.",
+        "_services._dns-sd._udp.local.",
+        "corp.local.",
+        "db.corp.local.",
+        "deep.wiki.corp.local.",
+    ] {
+        for transport in [Transport::Udp, Transport::Tcp, Transport::Dot] {
+            let result = query(&forwarder, name, RecordType::PTR, transport).await;
+            assert_eq!(
+                result.metadata.response_code,
+                ResponseCode::NXDomain,
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Some stub resolvers fail the whole lookup when either address family returns
+/// NXDOMAIN, so an IPv4-only host needs an empty IPv6 answer instead.
+#[tokio::test]
+async fn admitted_local_name_without_a_record_type_stays_an_empty_answer() {
+    let (upstream, _) = resolver(corp_zone).await;
+    let mut forwarder = protected_forwarder(upstream).await;
+    Arc::make_mut(&mut Arc::get_mut(&mut forwarder).unwrap().network_policy)
+        .rules
+        .push(domain_rule("wiki.corp.local"));
+
+    for transport in [Transport::Udp, Transport::Tcp, Transport::Dot] {
+        let result = query(&forwarder, "wiki.corp.local.", RecordType::AAAA, transport).await;
+        assert_eq!(result.metadata.response_code, ResponseCode::NoError);
+        assert!(result.answers.is_empty());
+        assert!(result.authorities.is_empty(), "zone data stays hidden");
+    }
+}
+
+#[tokio::test]
+async fn admitted_local_alias_needs_a_rule_for_its_target() {
+    for target_rule in [false, true] {
+        let (upstream, _) = resolver(|request| {
+            reply(
+                request,
+                vec![
+                    record(
+                        "wiki.corp.local.",
+                        RData::CNAME(CNAME(Name::from_ascii("web01.corp.local.").unwrap())),
+                    ),
+                    record(
+                        "web01.corp.local.",
+                        RData::A(A::from(Ipv4Addr::new(10, 20, 0, 5))),
+                    ),
+                ],
+            )
+        })
+        .await;
+        let mut forwarder = protected_forwarder(upstream).await;
+        let rules =
+            &mut Arc::make_mut(&mut Arc::get_mut(&mut forwarder).unwrap().network_policy).rules;
+        rules.push(domain_rule("wiki.corp.local"));
+        rules.push(egress_rule("10.20.0.5/32", Action::Allow));
+        if target_rule {
+            rules.push(domain_rule("web01.corp.local"));
+        }
+
+        for transport in [Transport::Udp, Transport::Tcp, Transport::Dot] {
+            let result = query(&forwarder, "wiki.corp.local.", RecordType::A, transport).await;
+            let expected = if target_rule {
+                ResponseCode::NoError
+            } else {
+                ResponseCode::NXDomain
+            };
+            assert_eq!(result.metadata.response_code, expected);
+        }
+    }
+}
+
+/// On a shared host the resolver belongs to the operator, so a tenant rule alone
+/// must not expose names from the host's network, whatever the record type.
+#[tokio::test]
+async fn tenant_domain_rule_cannot_pass_the_platform_floor() {
+    for (platform, expected_hits) in [
+        (NetworkPolicy::from_profiles([NetworkProfile::Public]), 0),
+        (NetworkPolicy::allow_all(), 1),
+    ] {
+        let (upstream, hits) = resolver(|request| {
+            reply(
+                request,
+                vec![Record::from_rdata(
+                    request.queries[0].name().clone(),
+                    60,
+                    RData::TXT(TXT::new(vec!["internal".into()])),
+                )],
+            )
+        })
+        .await;
+        let mut forwarder = protected_forwarder(upstream).await;
+        let mutable = Arc::get_mut(&mut forwarder).unwrap();
+        Arc::make_mut(&mut mutable.network_policy)
+            .rules
+            .push(domain_rule("wiki.corp.local"));
+        mutable.platform_policy = Some(Arc::new(platform));
+
+        let result = query(
+            &forwarder,
+            "wiki.corp.local.",
+            RecordType::TXT,
+            Transport::Udp,
+        )
+        .await;
+
+        assert_eq!(hits.load(Ordering::SeqCst), expected_hits);
+        assert_eq!(result.answers.len(), expected_hits);
     }
 }
