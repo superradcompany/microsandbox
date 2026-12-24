@@ -147,7 +147,13 @@ impl CleanupState {
         // it can race a fork that briefly retains the original open file description.
         if let Some(model) = model {
             local
-                .rollback_failed_startup_guarded(pools.write(), model.id, &self.volumes, &guard)
+                .rollback_failed_startup_guarded(
+                    pools.write(),
+                    model.id,
+                    &self.name,
+                    &self.volumes,
+                    &guard,
+                )
                 .await?;
         } else {
             local.rollback_created_named_volumes(&self.volumes).await?;
@@ -166,6 +172,10 @@ impl CleanupState {
             // name. Remove its root disk/staging too, or the directory alone would
             // prevent an immediate retry. External bind/named storage is not beneath it.
             // A cancelled formatter only owns its unique sibling temporary directory.
+            microsandbox_utils::runtime_metrics::remove_file(
+                &local.config().run_dir(),
+                &self.name,
+            )?;
             crate::sandbox::remove_dir_if_exists(&local.sandboxes_dir().join(&self.name))?;
         }
 
@@ -652,10 +662,17 @@ mod tests {
             .retain(|mount| !matches!(mount, microsandbox_types::VolumeMount::Owned { .. }));
 
         let mut cleanup = fixture.arm().await;
+        let metrics = microsandbox_utils::runtime_metrics::path(
+            &fixture.backend.config().run_dir(),
+            "legacy-unpublished",
+        );
+        std::fs::create_dir_all(metrics.parent().unwrap()).unwrap();
+        std::fs::write(&metrics, b"private metrics").unwrap();
 
         let error = finish_test_failure(&mut cleanup).await;
         assert_eq!(error.to_string(), "startup failed");
         assert!(!fixture.sandbox_dir.exists());
+        assert!(!metrics.exists());
         fixture.assert_preserved();
     }
 

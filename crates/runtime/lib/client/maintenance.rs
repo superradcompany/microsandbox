@@ -31,7 +31,7 @@ use microsandbox_db::{
         sandbox::{self as sandbox_entity, SandboxStatus},
     },
 };
-use microsandbox_utils::{SECRETS_SUBDIR, resolve_home};
+use microsandbox_utils::{SECRETS_SUBDIR, resolve_home, runtime_metrics};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult,
@@ -451,6 +451,14 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
         );
         return Ok(CleanupOutcome::ArtifactRemoveFailed);
     }
+    if let Err(err) = runtime_metrics::remove_file(run_dir, &sandbox.name) {
+        tracing::warn!(
+            sandbox = %sandbox.name,
+            error = %err,
+            "ephemeral cleanup failed to remove private metrics file; keeping row for retry"
+        );
+        return Ok(CleanupOutcome::ArtifactRemoveFailed);
+    }
 
     // Remove the on-disk state before deleting the DB row. If this fails, the
     // DB row remains and the cleanup remains visible/retryable. Missing
@@ -837,6 +845,9 @@ async fn reconcile_stale_active(
             SandboxStatus::Starting | SandboxStatus::Draining
         ) {
             socket_paths.remove_artifacts()?;
+            if sandbox.ephemeral {
+                runtime_metrics::remove_file(run_dir, &sandbox.name)?;
+            }
             #[cfg(unix)]
             remove_bootstrap_trampoline(&sandboxes_dir.join(&sandbox.name))?;
             let now = chrono::Utc::now().naive_utc();
@@ -893,6 +904,9 @@ async fn reconcile_stale_active(
     // this before the terminal transition so a failure leaves the row in the
     // active maintenance query and therefore retryable.
     socket_paths.remove_artifacts()?;
+    if sandbox.ephemeral {
+        runtime_metrics::remove_file(run_dir, &sandbox.name)?;
+    }
     #[cfg(unix)]
     remove_bootstrap_trampoline(&sandboxes_dir.join(&sandbox.name))?;
 
@@ -1348,6 +1362,9 @@ mod tests {
         let sandbox_dir = dir.path().join("eph");
         std::fs::create_dir_all(&sandbox_dir).unwrap();
         let run_dir = dir.path().join("run");
+        let metrics = runtime_metrics::path(&run_dir, "eph");
+        std::fs::create_dir_all(metrics.parent().unwrap()).unwrap();
+        std::fs::write(&metrics, b"private metrics").unwrap();
         #[cfg(unix)]
         let socket_paths = seed_socket_artifacts(dir.path(), &run_dir, "eph");
 
@@ -1358,8 +1375,62 @@ mod tests {
         assert_eq!(outcome, CleanupOutcome::Removed);
         assert!(status_of(&db, id).await.is_none(), "row should be deleted");
         assert!(!sandbox_dir.exists(), "directory should be removed");
+        assert!(!metrics.exists(), "private metrics file should be removed");
         #[cfg(unix)]
         assert_socket_artifacts_absent(dir.path(), &socket_paths, "eph");
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_row_retryable_when_private_metrics_removal_fails() {
+        let (dir, db) = test_db().await;
+        let id = insert_sandbox(&db, "metrics-blocked", SandboxStatus::Stopped, true).await;
+        let run_dir = dir.path().join("run");
+        let metrics = runtime_metrics::path(&run_dir, "metrics-blocked");
+        std::fs::create_dir_all(metrics.join("child")).unwrap();
+        std::fs::write(metrics.join("child/keep"), b"not a file").unwrap();
+        let sandbox_dir = dir.path().join("metrics-blocked");
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+
+        let outcome = cleanup_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CleanupOutcome::ArtifactRemoveFailed);
+        assert!(status_of(&db, id).await.is_some());
+        assert!(sandbox_dir.exists());
+
+        std::fs::remove_dir_all(&metrics).unwrap();
+        let outcome = cleanup_terminal_ephemeral_sandbox(&db, dir.path(), &run_dir, id)
+            .await
+            .unwrap();
+        assert_eq!(outcome, CleanupOutcome::Removed);
+        assert!(!sandbox_dir.exists());
+        assert!(!metrics.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_active_reconciliation_removes_ephemeral_metrics_file() {
+        let (dir, db) = test_db().await;
+        let run_dir = dir.path().join("run");
+        let id = insert_sandbox(&db, "stale-eph", SandboxStatus::Running, true).await;
+        insert_run(&db, id, Some(DEAD_PID), run_entity::RunStatus::Running).await;
+        let metrics = runtime_metrics::path(&run_dir, "stale-eph");
+        std::fs::create_dir_all(metrics.parent().unwrap()).unwrap();
+        std::fs::write(&metrics, b"stale private metrics").unwrap();
+        let model = lifecycle_sandboxes()
+            .filter(sandbox_entity::Column::Id.eq(id))
+            .into_model::<LifecycleSandbox>()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            reconcile_stale_active(&db, dir.path(), &run_dir, &model)
+                .await
+                .unwrap()
+        );
+        assert_eq!(status_of(&db, id).await, Some(SandboxStatus::Crashed));
+        assert!(!metrics.exists());
     }
 
     #[tokio::test]

@@ -26,13 +26,6 @@ use crate::{
 };
 
 //--------------------------------------------------------------------------------------------------
-// Constants
-//--------------------------------------------------------------------------------------------------
-
-/// Subdirectory under `run_dir` holding private per-sandbox metrics files.
-const PRIVATE_METRICS_SUBDIR: &str = "runtime-metrics";
-
-//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
@@ -45,7 +38,7 @@ pub(crate) fn shm_name(sandbox_name: &str) -> String {
 
 /// Host path of a sandbox's private metrics file under `run_dir`.
 pub(crate) fn metrics_path(run_dir: &Path, sandbox_name: &str) -> PathBuf {
-    run_dir.join(PRIVATE_METRICS_SUBDIR).join(sandbox_name)
+    microsandbox_utils::runtime_metrics::path(run_dir, sandbox_name)
 }
 
 /// Initialize and atomically install a private single-slot metrics file for a
@@ -68,7 +61,7 @@ pub(crate) fn install(
         }
     }
 
-    let dir = run_dir.join(PRIVATE_METRICS_SUBDIR);
+    let dir = microsandbox_utils::runtime_metrics::directory(run_dir);
     fs::create_dir_all(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
 
@@ -136,11 +129,7 @@ pub(crate) fn read(
 /// Remove a sandbox's private metrics file if present.
 #[cfg(target_os = "linux")]
 pub(crate) fn remove(run_dir: &Path, sandbox_name: &str) -> io::Result<()> {
-    match fs::remove_file(metrics_path(run_dir, sandbox_name)) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
+    microsandbox_utils::runtime_metrics::remove_file(run_dir, sandbox_name)
 }
 
 //--------------------------------------------------------------------------------------------------

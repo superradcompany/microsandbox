@@ -8,6 +8,7 @@ pub mod log_text;
 pub mod private_file;
 pub mod process;
 pub mod process_lock;
+pub mod runtime_metrics;
 pub mod secret;
 pub mod size;
 pub mod ttl_reverse_index;
