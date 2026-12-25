@@ -839,6 +839,7 @@ fn own_launch_capabilities() -> microsandbox_runtime::launch::LaunchCapabilities
         multi_tenant: cfg!(feature = "net"),
         deferred_command_bindings: true,
         restored_exec_limits: true,
+        mount_host_path_encoding: true,
         network_policy_events: cfg!(all(unix, feature = "net")),
         network_policy_event_filters: cfg!(all(unix, feature = "net")),
     }
