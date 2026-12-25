@@ -1331,22 +1331,6 @@ impl ExecSession {
             .chain(iter::once(ptr::null()))
             .collect();
 
-        // Pre-build the inherited variables to drop, then the ones to set.
-        let c_removed_env: Vec<CString> = removed_env
-            .iter()
-            .filter_map(|key| CString::new(key.as_str()).ok())
-            .collect();
-        let c_env: Vec<(CString, CString)> = req
-            .env
-            .iter()
-            .filter_map(|var| {
-                let (key, val) = var.split_once('=')?;
-                let k = CString::new(key).ok()?;
-                let v = CString::new(val).ok()?;
-                Some((k, v))
-            })
-            .collect();
-
         // Pre-build cwd CString.
         let c_cwd = req
             .cwd
@@ -1357,13 +1341,9 @@ impl ExecSession {
 
         let resolved_user = resolve_requested_user(req, default_user)?;
         let default_home = default_home_dir(req, resolved_user.as_ref())?;
-        let home_key = default_home
-            .as_ref()
-            .map(|_| {
-                CString::new("HOME")
-                    .map_err(|e| AgentdError::ExecSession(format!("invalid home env key: {e}")))
-            })
-            .transpose()?;
+        let c_env = child_environment(req, removed_env, default_home.as_deref())
+            .map_err(|e| AgentdError::ExecSession(format!("invalid environment: {e}")))?;
+        let envp = null_terminated_ptrs(&c_env);
 
         // Pre-parse rlimits before fork (no allocations in child).
         let parsed_rlimits = rlimit::to_libc(&req.rlimits);
@@ -1425,18 +1405,6 @@ impl ExecSession {
                 write_exec_error_and_exit(err_fd, last_errno(), LaunchStage::Spawn);
             }
 
-            // Drop and set environment variables using pre-built CStrings.
-            for key in &c_removed_env {
-                unsafe {
-                    libc::unsetenv(key.as_ptr());
-                }
-            }
-            for (key, val) in &c_env {
-                unsafe {
-                    libc::setenv(key.as_ptr(), val.as_ptr(), 1);
-                }
-            }
-
             // Set working directory.
             if let Some(ref dir) = c_cwd
                 && unsafe { libc::chdir(dir.as_ptr()) } != 0
@@ -1468,14 +1436,11 @@ impl ExecSession {
                 unsafe { libc::_exit(1) };
             }
 
-            if let (Some(key), Some(home)) = (&home_key, &default_home) {
-                unsafe {
-                    libc::setenv(key.as_ptr(), home.as_ptr(), 1);
-                }
-            }
-
             // execvp — on success this never returns.
+            // Replace the environment by pointer: `setenv` takes a lock that another thread may
+            // have held at fork, which would hang the child forever.
             unsafe {
+                environ = envp.as_ptr();
                 libc::execvp(argv_ptrs[0], argv_ptrs.as_ptr());
             }
 
