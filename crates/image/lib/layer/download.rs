@@ -279,9 +279,15 @@ impl Layer {
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
-                // A digest mismatch is also reported here, but only once every
-                // byte has arrived; retrying that would not be a resume.
-                Err(error) if expected_size.is_none_or(|expected| downloaded < expected) => {
+                // The stream verifies the digest once the body has ended. A
+                // mismatch means the bytes on disk are wrong, so they are
+                // discarded and nothing is resumed.
+                Err(error) if is_digest_error(&error) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(part_path).await;
+                    return Err(ImageError::Io(error).into());
+                }
+                Err(error) => {
                     // Finish pending writes so the resume offset is accurate.
                     file.flush().await.map_err(|e| ImageError::Cache {
                         path: part_path.clone(),
@@ -289,7 +295,6 @@ impl Layer {
                     })?;
                     return Err(FetchError::Interrupted(error));
                 }
-                Err(error) => return Err(ImageError::Io(error).into()),
             };
             hasher.update(&chunk);
             file.write_all(&chunk)
@@ -414,6 +419,13 @@ fn hash_file_hasher(path: &Path) -> ImageResult<Sha256> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher)
+}
+
+/// Whether a blob stream error is a failed digest check, not a transport error.
+fn is_digest_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<oci_client::errors::DigestError>())
 }
 
 fn remove_file_if_exists(path: &Path) -> ImageResult<()> {
