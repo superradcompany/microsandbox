@@ -2,7 +2,12 @@
 
 use std::io;
 use std::process::Child;
-use std::sync::{OnceLock, Weak, mpsc};
+use std::ptr;
+use std::sync::{
+    Weak,
+    atomic::{AtomicPtr, AtomicU32, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
@@ -17,12 +22,22 @@ use super::handle::ProcessHandle;
 //--------------------------------------------------------------------------------------------------
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-static FALLBACK: OnceLock<mpsc::Sender<Work>> = OnceLock::new();
-static FALLBACK_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const ATFORK_UNREGISTERED: u32 = 0;
+const ATFORK_REGISTERED: u32 = u32::MAX;
+
+static FALLBACK: AtomicPtr<Fallback> = AtomicPtr::new(ptr::null_mut());
+static ATFORK_STATE: AtomicU32 = AtomicU32::new(ATFORK_UNREGISTERED);
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Published per-process fallback channel. Entries live until process exit so concurrent readers
+/// never observe dangling pointers and forked children never drop an inherited parent sender.
+struct Fallback {
+    pid: u32,
+    sender: mpsc::Sender<Work>,
+}
 
 /// Exactly one owner collects an owned child; retained observers access its existing mutex.
 enum Work {
@@ -158,27 +173,135 @@ fn schedule(work: Work, _runtime: Option<Handle>) {
 
 /// Ensure drop can always hand off an unreaped child, including after Tokio shuts down.
 pub(super) fn prepare() -> io::Result<()> {
-    if FALLBACK.get().is_some() {
-        return Ok(());
-    }
-    let _init = FALLBACK_INIT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if FALLBACK.get().is_none() {
-        let (sender, receiver) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("msb-reaper".into())
-            .spawn(move || fallback_loop(receiver))?;
-        let _ = FALLBACK.set(sender);
-    }
-    Ok(())
+    fallback_sender().map(|_| ())
 }
 
 fn enqueue(work: Work) {
-    let sender = FALLBACK.get().expect("child reaper prepared before spawn");
+    let sender = match fallback_sender() {
+        Ok(sender) => sender,
+        Err(error) => {
+            tracing::error!(%error, "failed to start child reaper");
+            return;
+        }
+    };
     if sender.send(work).is_err() {
         tracing::error!("child reaper stopped unexpectedly");
     }
+}
+
+/// Return the published sender when `ptr` belongs to `pid`.
+///
+/// # Safety
+///
+/// `ptr` must be null or point to a valid, immutable [`Fallback`] that lives for `'static`.
+unsafe fn fallback_for_pid(ptr: *mut Fallback, pid: u32) -> Option<&'static mpsc::Sender<Work>> {
+    if ptr.is_null() {
+        return None;
+    }
+
+    // SAFETY: Caller guarantees `ptr` is valid, immutable, and lives for `'static`.
+    let entry = unsafe { &*ptr };
+    (entry.pid == pid).then_some(&entry.sender)
+}
+
+fn fallback_sender() -> io::Result<&'static mpsc::Sender<Work>> {
+    let pid = std::process::id();
+    let current = FALLBACK.load(Ordering::Acquire);
+    // SAFETY: Non-null pointers stored in `FALLBACK` are published once and live until exit.
+    if let Some(sender) = unsafe { fallback_for_pid(current, pid) } {
+        return Ok(sender);
+    }
+
+    register_atfork(pid);
+
+    loop {
+        let current = FALLBACK.load(Ordering::Acquire);
+        // SAFETY: Non-null pointers stored in `FALLBACK` are published once and live until exit.
+        if let Some(sender) = unsafe { fallback_for_pid(current, pid) } {
+            return Ok(sender);
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let spawn_result = std::thread::Builder::new()
+            .name("msb-reaper".into())
+            .spawn(move || fallback_loop(receiver));
+        if let Err(error) = spawn_result {
+            let latest = FALLBACK.load(Ordering::Acquire);
+            // SAFETY: Non-null pointers stored in `FALLBACK` live until process exit.
+            if let Some(sender) = unsafe { fallback_for_pid(latest, pid) } {
+                return Ok(sender);
+            }
+            return Err(error);
+        }
+
+        let candidate = Box::into_raw(Box::new(Fallback { pid, sender }));
+        match FALLBACK.compare_exchange(current, candidate, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // SAFETY: `candidate` was just published and published entries live until process
+                // exit.
+                return Ok(&unsafe { &*candidate }.sender);
+            }
+            Err(_) => {
+                // SAFETY: `candidate` was created in this process and never published, so dropping
+                // it only disconnects the duplicate reaper thread we just spawned.
+                drop(unsafe { Box::from_raw(candidate) });
+            }
+        }
+    }
+}
+
+fn register_atfork(pid: u32) {
+    if ATFORK_STATE.load(Ordering::Acquire) == ATFORK_REGISTERED {
+        return;
+    }
+
+    if pid == ATFORK_UNREGISTERED || pid == ATFORK_REGISTERED {
+        return;
+    }
+
+    loop {
+        match ATFORK_STATE.load(Ordering::Acquire) {
+            ATFORK_REGISTERED => return,
+            state if state == pid => {
+                // Another thread in this process is registering the handler; yield until it
+                // finishes so `prepare()` does not return before the child hook is installed.
+                std::thread::yield_now();
+            }
+            state => {
+                // Either unregistered (0) or inherited mid-registration from a parent across
+                // `fork()` (`state != pid`). Claim registration for the current process.
+                if ATFORK_STATE
+                    .compare_exchange(state, pid, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+
+                // SAFETY: `clear_after_fork` only performs an atomic store with no locks or
+                // allocations, so it is safe to run in a forked child.
+                let status = unsafe { libc::pthread_atfork(None, None, Some(clear_after_fork)) };
+                if status == 0 {
+                    ATFORK_STATE.store(ATFORK_REGISTERED, Ordering::Release);
+                } else {
+                    ATFORK_STATE.store(ATFORK_UNREGISTERED, Ordering::Release);
+                    tracing::warn!(
+                        error = %io::Error::from_raw_os_error(status),
+                        "failed to register child reaper fork handler; falling back to pid checks \
+                         (grandchild pid reuse remains possible)"
+                    );
+                }
+                return;
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn clear_after_fork() {
+    // Unpublish any inherited parent sender without dropping it (dropping a parent channel sender
+    // after fork can wake the parent's parked receiver waker, aborting on macOS libdispatch).
+    // Clearing here also prevents a future grandchild that reuses the parent's PID from mistaking
+    // the inherited entry for its own.
+    FALLBACK.store(ptr::null_mut(), Ordering::Release);
 }
 
 fn fallback_loop(receiver: mpsc::Receiver<Work>) {
@@ -211,5 +334,5 @@ fn fallback_loop(receiver: mpsc::Receiver<Work>) {
 // Tests
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests;
