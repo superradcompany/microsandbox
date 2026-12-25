@@ -3212,7 +3212,8 @@ pub enum Destination {
     /// IP address or CIDR block (e.g. `"1.2.3.4"`, `"10.0.0.0/8"`).
     #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     Cidr(#[cfg_attr(feature = "ts", ts(type = "string"))] IpNetwork),
-    /// Exact domain name (e.g. `"example.com"`).
+    /// Domain name, with or without wildcards (e.g. `"example.com"`,
+    /// `"crl*.example.com"`).
     Domain(String),
     /// Domain suffix — the apex and any subdomain of it.
     DomainSuffix(String),

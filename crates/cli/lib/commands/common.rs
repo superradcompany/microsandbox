@@ -511,6 +511,8 @@ pub struct SandboxOpts {
     /// (`public`, `private`, `multicast`, ...), plus the semantic `dns`
     /// target for gateway UDP/TCP port 53. Suffixes must be at
     /// least two labels (e.g. `*.example.com`, not `*.com`).
+    /// Inside a domain label, `?` matches one character and `*` zero
+    /// or more (e.g. `crl*.example.com`).
     ///
     /// Examples: --net-rule "allow@public"
     /// --net-rule "deny@198.51.100.5,allow@public"
