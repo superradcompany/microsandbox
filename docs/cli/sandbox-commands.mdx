@@ -459,6 +459,7 @@ msb start --label app=engine          # Start every sandbox labeled app=engine
 msb stop devbox                # Wait indefinitely for graceful completion
 msb stop --force devbox        # Force kill immediately
 msb stop -t 30 devbox          # Fail after 30s without killing
+msb stop --force-after 30 devbox  # Kill if still running after 30s
 msb stop --label app=engine    # Stop every sandbox labeled app=engine
 ```
 </CodeGroup>
@@ -467,11 +468,14 @@ Stop waits until shutdown completes, with no default timeout. A timeout fails wi
 
 `--force` kills immediately and may lose unsynced writes.
 
+`--force-after` asks for a graceful stop first and kills the sandbox only if it has not completed in time, for example when a stalled host mount keeps the guest from powering off. Other errors, such as a paused sandbox, are returned without killing. It cannot be combined with `--force` or `--timeout`, and is unavailable on cloud.
+
 | Flag | Description |
 |------|-------------|
 | `--label` | Stop every sandbox carrying this label (`KEY=VALUE`). Repeatable; AND-matched. Unioned with any named sandboxes |
 | `-f`, `--force` | Force terminate immediately. Pending writes may be lost |
 | `-t`, `--timeout` | Total graceful-completion budget in seconds; expiry fails without killing. Omit to wait indefinitely |
+| `--force-after` | Graceful-completion budget in seconds; expiry kills the sandbox. Pending writes may be lost |
 | `-q`, `--quiet` | Suppress progress output |
 
 <span id="msb-sandbox-pause-resume" />
