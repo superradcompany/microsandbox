@@ -1,5 +1,5 @@
 // Compiled by npm run typecheck. Exercise the same fluent types consumers import.
-import { Sandbox, Volume, type JobOutputSource, type LogLevel, type PullPolicy, type VolumeKind } from "../../src/index.js";
+import { NetworkBuilder, Sandbox, Volume, type JobOutputSource, type LogLevel, type PullPolicy, type ViolationAction, type VolumeKind } from "../../src/index.js";
 
 export async function publicTypes(filters: JobOutputSource[]) {
   const volume = await Volume.get("cache");
@@ -31,4 +31,26 @@ export async function publicTypes(filters: JobOutputSource[]) {
   // @ts-expect-error Replay gaps are events, not output sources.
   await job.logs({ sources: ["gap"] });
   return kind;
+}
+
+export function builtNetworkConfig() {
+  const network = new NetworkBuilder()
+    .trustHostCAs(true)
+    .secretEnvSimple("API_KEY", "value", "api.example.com")
+    .secretViolationAction("block-and-terminate")
+    .tls(tls => tls.blockQuic(false).interceptCaCert("ca.pem").interceptCaKey("ca.key"))
+    .build();
+  const trustHostCas: boolean = network.trustHostCas;
+  const violationAction: ViolationAction = network.secrets.violationAction;
+  const host = network.secrets.secrets[0]?.allowedHosts[0];
+  const exactHost: string | undefined = typeof host === "object" && "exact" in host ? host.exact : undefined;
+  const blockQuic: boolean | undefined = network.tls?.blockQuicOnIntercept;
+  const caPath: string | null | undefined = network.tls?.interceptCa.certPath;
+  // @ts-expect-error
+  void network.trustHostCAs;
+  // @ts-expect-error
+  void network.secretViolationAction;
+  // @ts-expect-error
+  void network.tls?.blockQuic;
+  return { trustHostCas, violationAction, exactHost, blockQuic, caPath };
 }

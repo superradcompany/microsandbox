@@ -1952,8 +1952,6 @@ Built network configuration produced by `NetworkBuilder.build()`. Keys are camel
 | policy | [`NetworkPolicy`](#networkpolicy) ` \| null` | Active policy |
 | dns | [`DnsConfig`](#dnsconfig) ` \| null` | DNS interception |
 | tls | [`TlsConfig`](#tlsconfig) ` \| null` | TLS interception |
-| secrets | `readonly SecretEntry[]` | Secret entries |
-| secretViolationAction | [`ViolationAction`](/sdk/typescript/secrets#violationaction) ` \| null` | Action on disallowed secret use |
 | maxTcpConnections | `number \| null` | Maximum concurrent TCP connections |
 | maxUdpConnections | `number \| null` (optional) | Maximum concurrent UDP relay sessions |
 | tcpAcceptQueueSize | `number \| null` (optional) | Accept-queue depth for published TCP port listeners; absent means the default, 1,024 |
@@ -1961,7 +1959,7 @@ Built network configuration produced by `NetworkBuilder.build()`. Keys are camel
 | rateLimiter | [`NetworkRateLimiterConfig`](#networkratelimiterconfig) ` \| null` | Local rate limits grouped by direction |
 | interface | `{ ipv4Pool?, ipv6Pool?, ipv4Address?, ipv6Address?, mac?, mtu? }` | Optional interface overrides |
 | nat64Prefixes | `readonly string[]` | NAT64 `/96` prefixes for policy classification. Defaults to `64:ff9b::/96` |
-| trustHostCAs | `boolean` | Ship host CAs into the guest |
+| trustHostCas | `boolean` | Ship host CAs into the guest. Set with `trustHostCAs()` |
 | outboundProxy | [`OutboundProxy`](/sdk/typescript/proxies#outboundproxy)` \| null` | Canonical outbound proxy configuration stored in the sandbox network spec; `null` when unset |
 
 #### http
@@ -1978,6 +1976,27 @@ http: {
 
 `denyResponse` defaults to `true` and the format to `json`. When enabled, an omitted
 or `null` message uses the built-in message. See [HTTP denial responses](/networking/overview#http-denial-responses).
+
+#### secrets
+
+```typescript
+secrets: {
+  secrets: readonly {
+    envVar: string;
+    value: string;
+    source?: SecretSource;
+    placeholder: string;
+    allowedHosts: readonly ("any" | { exact: string } | { wildcard: string })[];
+    substitution: SecretSubstitution;
+    passthroughHosts: readonly ("any" | { exact: string } | { wildcard: string })[];
+    violationAction?: ViolationAction;
+    requireTlsIdentity: boolean;
+  }[];
+  violationAction: ViolationAction;
+}
+```
+
+Entries keep their stored form, so each host is one pattern object rather than the separate lists that [`SecretBuilder.build()`](/sdk/typescript/secrets#secretentry) returns. The outer `violationAction` is the network-wide default set with `secretViolationAction()`; an entry's own `violationAction` overrides it.
 
 ### NetworkProfile
 
@@ -2079,15 +2098,16 @@ TLS interception configuration.
 
 | Field | Type | Description |
 |-------|------|-------------|
+| enabled | `boolean` | Whether TLS interception is on |
 | bypass | `readonly string[]` | Bypass globs (e.g. `"*.googleapis.com"`) |
 | verifyUpstream | `boolean \| null` | Verify upstream certs |
 | interceptedPorts | `readonly number[]` | Intercepted TCP ports |
-| blockQuic | `boolean \| null` | Block QUIC on intercepted ports |
-| upstreamCaCertPaths | `readonly string[]` | Extra trust roots for upstream verification |
-| scopedUpstreamCaCerts | `readonly ScopedUpstreamCaCert[]` | Host-scoped extra trust roots for upstream verification |
+| blockQuicOnIntercept | `boolean` | Block QUIC on intercepted ports. Set with `blockQuic()` |
+| upstreamCaCert | `readonly string[]` | Extra trust roots for upstream verification |
+| scopedUpstreamCaCert | `readonly ScopedUpstreamCaCert[]` | Host-scoped extra trust roots for upstream verification |
 | scopedVerifyUpstream | `readonly ScopedVerifyUpstream[]` | Host-scoped upstream certificate verification overrides |
-| interceptCaCertPath | `string \| null` | Custom intercept CA cert (PEM) |
-| interceptCaKeyPath | `string \| null` | Custom intercept CA key (PEM) |
+| interceptCa | `{ certPath: string \| null; keyPath: string \| null }` | Custom intercept CA cert and key (PEM) |
+| cache | `{ capacity: number; validityHours: number }` | Size and lifetime of the per-domain certificate cache |
 
 ### ScopedUpstreamCaCert
 
