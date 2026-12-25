@@ -1010,6 +1010,8 @@ fn open_vol_fd(dev: u64, ino: u64) -> io::Result<i32> {
 /// procfd entry. Adding `O_NOFOLLOW` here would make every procfd reopen fail
 /// with `ELOOP`, because `/proc/self/fd/N` is itself a symlink. Real host
 /// symlinks are rejected before reopen so we never follow them through procfd.
+/// Host FIFOs and devices are opened with `O_NONBLOCK`: opening a FIFO otherwise
+/// waits for its other end, which would stall every request on this mount.
 pub(crate) fn open_inode_fd(fs: &PassthroughFs, inode: u64, flags: i32) -> io::Result<i32> {
     #[cfg(target_os = "linux")]
     {
@@ -1020,7 +1022,10 @@ pub(crate) fn open_inode_fd(fs: &PassthroughFs, inode: u64, flags: i32) -> io::R
         }
         let mut buf = [0u8; 20];
         let fd_str = format_fd_cstr(inode_fd.raw(), &mut buf);
-        let reopen_flags = (flags & !libc::O_NOFOLLOW) | libc::O_CLOEXEC;
+        let mut reopen_flags = (flags & !libc::O_NOFOLLOW) | libc::O_CLOEXEC;
+        if !matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) {
+            reopen_flags |= libc::O_NONBLOCK;
+        }
         let fd = unsafe { libc::openat(fs.proc_self_fd.as_raw_fd(), fd_str, reopen_flags) };
         if fd < 0 {
             return Err(platform::linux_error(io::Error::last_os_error()));
