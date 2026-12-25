@@ -31,7 +31,7 @@ use crate::netstack::shared::SharedState;
 use crate::policy::{NetworkPolicy, Protocol};
 use crate::tcp::deferred_close::DeferredClose;
 use crate::tcp::socket::new_guest_socket;
-use crate::udp::relay::{construct_udp_response, extract_udp_payload};
+use crate::udp::relay::{construct_udp_response_frames, extract_udp_payload};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -407,6 +407,7 @@ impl PortPublisher {
         guest_ipv6: Option<Ipv6Addr>,
         gateway_mac: [u8; 6],
         guest_mac: [u8; 6],
+        mtu: usize,
         policy: Arc<NetworkPolicy>,
         shared: Arc<SharedState>,
         tokio_handle: &tokio::runtime::Handle,
@@ -441,6 +442,7 @@ impl PortPublisher {
             ephemeral_port.clone(),
             gateway_mac,
             guest_mac,
+            mtu,
             policy,
             shared,
             tokio_handle,
@@ -806,6 +808,7 @@ impl PortPublisher {
         ephemeral_port: Arc<AtomicU16>,
         gateway_mac: [u8; 6],
         guest_mac: [u8; 6],
+        mtu: usize,
         policy: Arc<NetworkPolicy>,
         shared: Arc<SharedState>,
         tokio_handle: &tokio::runtime::Handle,
@@ -876,6 +879,7 @@ impl PortPublisher {
                             shared,
                             EthernetAddress(gateway_mac),
                             EthernetAddress(guest_mac),
+                            mtu,
                         )
                         .await
                         {
@@ -1047,6 +1051,7 @@ async fn udp_listener_task(
     shared: Arc<SharedState>,
     gateway_mac: EthernetAddress,
     guest_mac: EthernetAddress,
+    mtu: usize,
 ) -> std::io::Result<()> {
     log_published_port_listener("UDP", bind_addr, guest_port);
 
@@ -1083,6 +1088,7 @@ async fn udp_listener_task(
                     &shared,
                     gateway_mac,
                     guest_mac,
+                    mtu,
                 );
             }
             outbound = outbound_rx.recv() => {
@@ -1260,8 +1266,10 @@ fn inject_udp_datagram_to_guest(
     shared: &SharedState,
     gateway_mac: EthernetAddress,
     guest_mac: EthernetAddress,
+    mtu: usize,
 ) {
-    let Some(frame) = construct_udp_response(peer, guest_dst, payload, gateway_mac, guest_mac)
+    let Some(frames) =
+        construct_udp_response_frames(peer, guest_dst, payload, gateway_mac, guest_mac, mtu)
     else {
         tracing::debug!(
             peer = %peer,
@@ -1271,8 +1279,11 @@ fn inject_udp_datagram_to_guest(
         return;
     };
 
-    if !shared.push_rx_frame_and_wake(frame) {
-        tracing::debug!("published UDP datagram dropped because rx_ring is full");
+    for frame in frames {
+        if !shared.push_rx_frame_and_wake(frame) {
+            tracing::debug!("published UDP datagram dropped because rx_ring is full");
+            break;
+        }
     }
 }
 
@@ -1427,9 +1438,11 @@ mod tests {
     use smoltcp::iface::Config;
     use smoltcp::phy::{Loopback, Medium};
     use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
-    use smoltcp::wire::{IpAddress, IpCidr};
+    use smoltcp::wire::{EthernetFrame, IpAddress, IpCidr};
 
     use super::*;
+    use crate::udp::fragments::Ipv4UdpFragmentReassembler;
+    use crate::udp::relay::construct_udp_response;
 
     const TEST_GUEST_PORT: u16 = 8080;
 
@@ -1678,6 +1691,7 @@ mod tests {
                 None,
                 [2, 0, 0, 0, 0, 1],
                 [2, 0, 0, 0, 0, 2],
+                1500,
                 Arc::new(NetworkPolicy::default()),
                 Arc::new(SharedState::new(4)),
                 &tokio::runtime::Handle::current(),
@@ -2118,6 +2132,7 @@ mod tests {
             None,
             [2, 0, 0, 0, 0, 1],
             [2, 0, 0, 0, 0, 2],
+            1500,
             Arc::new(NetworkPolicy::default()),
             h.shared.clone(),
             &tokio::runtime::Handle::current(),
@@ -2384,6 +2399,7 @@ mod tests {
                 None,
                 [2, 0, 0, 0, 0, 1],
                 [2, 0, 0, 0, 0, 2],
+                1500,
                 Arc::new(NetworkPolicy::default()),
                 h.shared.clone(),
                 &tokio::runtime::Handle::current(),
@@ -2770,10 +2786,49 @@ mod tests {
             &shared,
             EthernetAddress([0x02, 0, 0, 0, 0, 1]),
             EthernetAddress([0x02, 0, 0, 0, 0, 2]),
+            1500,
         );
 
         let frame = shared.rx_ring.pop().expect("published UDP frame");
         assert_eq!(shared.rx_bytes(), frame.len() as u64);
+    }
+
+    #[test]
+    fn inject_udp_datagram_to_guest_fragments_datagrams_larger_than_the_guest_mtu() {
+        let shared = SharedState::new(8);
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), 50000);
+        let guest = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2)), 5353);
+        let payload = vec![b'x'; 4000];
+
+        inject_udp_datagram_to_guest(
+            peer,
+            guest,
+            &payload,
+            &shared,
+            EthernetAddress([0x02, 0, 0, 0, 0, 1]),
+            EthernetAddress([0x02, 0, 0, 0, 0, 2]),
+            1500,
+        );
+
+        let max_frame_len = EthernetFrame::<&[u8]>::header_len() + 1500;
+        let mut reassembler = Ipv4UdpFragmentReassembler::new();
+        let mut datagram = None;
+        while let Some(frame) = shared.rx_ring.pop() {
+            assert!(
+                frame.len() <= max_frame_len,
+                "a {}-byte frame does not fit the guest MTU",
+                frame.len()
+            );
+            datagram = reassembler.push(&frame);
+        }
+
+        let datagram = datagram.expect("the fragments reassemble into one datagram");
+        assert_eq!(datagram.src, peer);
+        assert_eq!(datagram.dst, guest);
+        assert_eq!(
+            extract_udp_payload(&datagram.frame),
+            Some(payload.as_slice())
+        );
     }
 
     #[test]

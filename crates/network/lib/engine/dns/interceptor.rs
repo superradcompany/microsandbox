@@ -100,6 +100,7 @@ impl DnsInterceptor {
         gateway: GatewayIps,
         gateway_mac: [u8; 6],
         guest_mac: [u8; 6],
+        mtu: usize,
     ) -> (Self, DnsForwarderHandle) {
         // Create and bind the smoltcp UDP socket.
         let rx_meta = vec![PacketMetadata::EMPTY; DNS_SOCKET_PACKET_SLOTS];
@@ -142,6 +143,7 @@ impl DnsInterceptor {
             shared,
             gateway_mac,
             guest_mac,
+            mtu,
         );
         tokio_handle.spawn(proxy.run());
 

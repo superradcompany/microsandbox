@@ -288,6 +288,7 @@ pub fn smoltcp_poll_loop(
         config.gateway,
         config.gateway_mac,
         config.guest_mac,
+        config.mtu,
     );
     let mut port_publisher = PortPublisher::new(
         published_ports,
@@ -296,6 +297,7 @@ pub fn smoltcp_poll_loop(
         config.guest_ipv6,
         config.gateway_mac,
         config.guest_mac,
+        config.mtu,
         network_policy.clone(),
         shared.clone(),
         &tokio_handle,
@@ -1372,6 +1374,7 @@ mod tests {
                 config.guest_ipv6,
                 config.gateway_mac,
                 config.guest_mac,
+                config.mtu,
                 Arc::new(NetworkPolicy::none()),
                 shared.clone(),
                 &handle,

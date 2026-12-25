@@ -20,7 +20,7 @@ use super::super::common::transport::Transport;
 use super::super::forwarder::{DnsForwarder, DnsForwarderHandle};
 use super::super::interceptor::DnsQuery;
 use crate::netstack::shared::SharedState;
-use crate::udp::relay::construct_udp_response;
+use crate::udp::relay::construct_udp_response_frames;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -47,6 +47,7 @@ pub(crate) struct UdpProxy {
     gateway_mac: EthernetAddress,
     /// Destination MAC on synthesized response frames.
     guest_mac: EthernetAddress,
+    mtu: usize,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -61,6 +62,7 @@ impl UdpProxy {
         shared: Arc<SharedState>,
         gateway_mac: [u8; 6],
         guest_mac: [u8; 6],
+        mtu: usize,
     ) -> Self {
         Self {
             query_rx,
@@ -68,6 +70,7 @@ impl UdpProxy {
             shared,
             gateway_mac: EthernetAddress(gateway_mac),
             guest_mac: EthernetAddress(guest_mac),
+            mtu,
         }
     }
 
@@ -80,6 +83,7 @@ impl UdpProxy {
             shared,
             gateway_mac,
             guest_mac,
+            mtu,
         } = self;
 
         let Some(forwarder) = DnsForwarder::wait(forwarder).await else {
@@ -110,6 +114,7 @@ impl UdpProxy {
                     shared,
                     gateway_mac,
                     guest_mac,
+                    mtu,
                 );
             });
         }
@@ -141,6 +146,7 @@ fn inject_dns_response(
     shared: Arc<SharedState>,
     gateway_mac: EthernetAddress,
     guest_mac: EthernetAddress,
+    mtu: usize,
 ) {
     let Some(response_source) = response_source else {
         tracing::debug!("dns/udp: response dropped because original destination is missing");
@@ -150,19 +156,23 @@ fn inject_dns_response(
     let response_source = SocketAddr::new(smoltcp_ip_to_std(response_source), DNS_PORT);
     let response_dest = smoltcp_endpoint_to_std(response_dest);
 
-    let Some(frame) = construct_udp_response(
+    let Some(frames) = construct_udp_response_frames(
         response_source,
         response_dest,
         payload,
         gateway_mac,
         guest_mac,
+        mtu,
     ) else {
         tracing::debug!("dns/udp: response dropped because address families differ");
         return;
     };
 
-    if !shared.push_rx_frame_and_wake(frame) {
-        tracing::debug!("dns/udp: response dropped because rx_ring is full");
+    for frame in frames {
+        if !shared.push_rx_frame_and_wake(frame) {
+            tracing::debug!("dns/udp: response dropped because rx_ring is full");
+            break;
+        }
     }
 }
 
@@ -172,8 +182,13 @@ fn inject_dns_response(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use smoltcp::wire::EthernetFrame;
+
+    use super::*;
+    use crate::udp::fragments::Ipv6UdpFragmentReassembler;
+    use crate::udp::relay::extract_udp_payload;
 
     #[test]
     fn smoltcp_ip_to_std_v4_round_trip() {
@@ -221,9 +236,55 @@ mod tests {
             shared.clone(),
             EthernetAddress([0x02, 0, 0, 0, 0, 1]),
             EthernetAddress([0x02, 0, 0, 0, 0, 2]),
+            1500,
         );
 
         let frame = shared.rx_ring.pop().expect("DNS response frame");
         assert_eq!(shared.rx_bytes(), frame.len() as u64);
+    }
+
+    #[test]
+    fn injected_dns_response_larger_than_the_guest_mtu_is_fragmented() {
+        let shared = Arc::new(SharedState::new(8));
+        let resolver: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let guest: Ipv6Addr = "fd42:6d73:62::2".parse().unwrap();
+        let dest = IpEndpoint {
+            addr: smoltcp::wire::IpAddress::Ipv6(guest),
+            port: 49152,
+        };
+        let response = vec![b'r'; 3000];
+
+        inject_dns_response(
+            dest,
+            Some(smoltcp::wire::IpAddress::Ipv6(resolver)),
+            &response,
+            shared.clone(),
+            EthernetAddress([0x02, 0, 0, 0, 0, 1]),
+            EthernetAddress([0x02, 0, 0, 0, 0, 2]),
+            1500,
+        );
+
+        let max_frame_len = EthernetFrame::<&[u8]>::header_len() + 1500;
+        let mut reassembler = Ipv6UdpFragmentReassembler::new();
+        let mut datagram = None;
+        while let Some(frame) = shared.rx_ring.pop() {
+            assert!(
+                frame.len() <= max_frame_len,
+                "a {}-byte frame does not fit the guest MTU",
+                frame.len()
+            );
+            datagram = reassembler.push(&frame);
+        }
+
+        let datagram = datagram.expect("the fragments reassemble into one datagram");
+        assert_eq!(
+            datagram.src,
+            SocketAddr::new(IpAddr::V6(resolver), DNS_PORT)
+        );
+        assert_eq!(datagram.dst, SocketAddr::new(IpAddr::V6(guest), 49152));
+        assert_eq!(
+            extract_udp_payload(&datagram.frame),
+            Some(response.as_slice())
+        );
     }
 }
