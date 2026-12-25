@@ -237,6 +237,7 @@ pub fn to_py_err(err: microsandbox::MicrosandboxError) -> PyErr {
             SandboxNotRunning(_) => ("SandboxNotRunningError", err.to_string()),
             SandboxStopTimedOut { .. } => ("SandboxStopTimedOutError", err.to_string()),
             ExecTimeout(_) => ("ExecTimeoutError", err.to_string()),
+            ExecFailed(_) => ("ExecFailedError", err.to_string()),
             StopTimeout { .. } => ("StopTimeoutError", err.to_string()),
             ResizeTimeout { .. } => ("ResizeTimeoutError", err.to_string()),
             SandboxFsOps(_) => ("FilesystemError", err.to_string()),
@@ -371,6 +372,8 @@ fn camel_to_snake(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use microsandbox::protocol::exec::{ExecFailed, ExecFailureKind};
+
     use super::*;
 
     /// Make `microsandbox.errors` importable from the source tree without the
@@ -413,6 +416,40 @@ mod tests {
                     .extract::<String>()
                     .unwrap(),
                 "modification-not-confirmed"
+            );
+        });
+    }
+
+    #[test]
+    fn a_spawn_failure_raises_exec_failed_error() {
+        Python::initialize();
+        Python::attach(|py| {
+            import_source_errors(py);
+            let error = microsandbox::MicrosandboxError::ExecFailed(ExecFailed {
+                kind: ExecFailureKind::NotFound,
+                errno: Some(2),
+                errno_name: Some("ENOENT".to_string()),
+                message: "no-such-binary: not found on PATH".to_string(),
+                stage: Some("execvp".to_string()),
+            });
+            let message = error.to_string();
+
+            let raised = to_py_err(error);
+            let class = py
+                .import(crate::provider::public_module("errors").as_str())
+                .unwrap()
+                .getattr("ExecFailedError")
+                .unwrap();
+            assert!(raised.value(py).is_instance(&class).unwrap());
+            assert_eq!(raised.value(py).str().unwrap().to_string(), message);
+            assert_eq!(
+                raised
+                    .value(py)
+                    .getattr("code")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "exec-failed"
             );
         });
     }
