@@ -1456,8 +1456,12 @@ impl ExecSession {
 
         // Spawn background reader task. It reports the launch before any output.
         let reader_window = output_window.clone();
+        let launch_manager = Arc::clone(process_manager);
         tokio::spawn(async move {
-            if launch.publish(id, &tx).await {
+            if launch
+                .publish(id, &tx, &launch_manager, process_identity)
+                .await
+            {
                 pty_reader_task(
                     id,
                     reader_fd,
@@ -1642,8 +1646,12 @@ impl ExecSession {
 
         // Spawn background reader task. It reports the launch before any output.
         let reader_window = output_window.clone();
+        let launch_manager = Arc::clone(process_manager);
         tokio::spawn(async move {
-            if launch.publish(id, &tx).await {
+            if launch
+                .publish(id, &tx, &launch_manager, process_identity)
+                .await
+            {
                 pipe_reader_task(
                     id,
                     Some(stdout),
@@ -1682,9 +1690,23 @@ impl ExecSession {
 impl PendingLaunch {
     /// Wait for the child to reach its command and publish the result. Returns whether the
     /// session should go on to produce output and an exit.
-    async fn publish(self, id: u32, tx: &SessionOutputSender) -> bool {
+    async fn publish(
+        self,
+        id: u32,
+        tx: &SessionOutputSender,
+        process_manager: &ProcessManager,
+        identity: ProcessIdentity,
+    ) -> bool {
         let failure = match self.wait().await {
-            Ok(None) => return tx.send(id, SessionOutput::Launched).await,
+            Ok(None) if process_manager.has_executed(identity) => {
+                return tx.send(id, SessionOutput::Launched).await;
+            }
+            // The pipe also closes when the child is killed before it reaches the command.
+            Ok(None) => exec_failed_from_io_error(
+                &std::io::Error::other("terminated before the command started"),
+                &self.cmd,
+                "launch",
+            ),
             Ok(Some((errno, stage))) => {
                 let error = std::io::Error::from_raw_os_error(errno);
                 match stage {
@@ -1747,7 +1769,7 @@ impl Drop for ExecSession {
 //--------------------------------------------------------------------------------------------------
 
 /// Create the pipe that reports whether a child reached its command. The write end closes on
-/// exec, so EOF without a report means success.
+/// exec or death, so EOF without a report means success only if the child has executed.
 fn new_launch_pipe(cmd: &str) -> AgentdResult<(PendingLaunch, OwnedFd)> {
     let (read_end, write_end) = pipe2(OFlag::O_CLOEXEC)?;
     let pending = PendingLaunch {
@@ -3970,18 +3992,22 @@ mod tests {
                 .unwrap();
             assert!(matches!(event.output, SessionOutput::Exited(0)));
 
-            // It never reported a launch, and a disconnect can still kill it.
+            // It never reported a launch. Killing it reports a failure, not a start and an exit.
             assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
             stalled.send_signal(libc::SIGKILL).unwrap();
-            time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if matches!(rx.recv().await.unwrap().output, SessionOutput::Exited(-1)) {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect("a stalled launch must be killable");
+            let failure = next_launch_failure(&mut rx).await;
+            assert_eq!(failure.kind, ExecFailureKind::Other, "tty={tty}");
+            assert_eq!(failure.stage.as_deref(), Some("launch"), "tty={tty}");
+            assert!(
+                failure.message.contains("before the command started"),
+                "tty={tty}: {}",
+                failure.message
+            );
+            drop(tx);
+            let next = time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the launch task must finish");
+            assert!(next.is_none(), "tty={tty}: event after a failed launch");
         }
     }
 }
