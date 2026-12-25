@@ -104,6 +104,14 @@ Set optional HTTP CONNECT username/password authentication. Pass `SecretSource::
 
 The source is resolved once each time the sandbox starts. Changing it affects the next start, not a sandbox that is already running. `config_json()` and the database contain the source reference but never the resolved password.
 
+### user_agent()
+
+```rust
+fn user_agent(self, user_agent: impl Into<String>) -> Self
+```
+
+Set an optional `User-Agent` header sent on the HTTP CONNECT request. Must be non-empty, at most 256 bytes, contain only visible ASCII, spaces, or tabs, and must not start or end with whitespace.
+
 ## SecretSource
 
 ### env()

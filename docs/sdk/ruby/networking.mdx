@@ -122,6 +122,14 @@ sandbox = Microsandbox::Sandbox.create("proxied", image: "alpine", proxy: proxy)
 
 </Accordion>
 
+#### <span className="msb-recv">outbound_proxy.</span><span className="msb-hn">user_agent!()</span>
+
+```ruby
+outbound_proxy.user_agent!(user_agent) # => nil
+```
+
+Set the `User-Agent` header sent on HTTP CONNECT requests. Raises `ArgumentError` on SOCKS4 or SOCKS5 proxies.
+
 #### <span className="msb-recv">Microsandbox::OutboundProxy.</span><span className="msb-hn">socks4()</span>
 
 ```ruby

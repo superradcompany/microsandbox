@@ -1211,6 +1211,7 @@ export interface NapiHttpConnectProxyBuilder {
     username: string,
     password: { kind: "env"; var: string },
   ): this;
+  userAgent(userAgent: string): this;
 }
 
 export interface NapiSocks4ProxyBuilder {

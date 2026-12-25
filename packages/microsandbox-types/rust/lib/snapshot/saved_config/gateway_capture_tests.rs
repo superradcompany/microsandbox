@@ -79,6 +79,7 @@ fn all_proxy_protocols_preserve_authentication_presence_and_exclude_material() {
             OutboundProxy::HttpConnect {
                 address: "SENTINEL_HTTP:80".into(),
                 credentials: None,
+                user_agent: None,
             },
             SavedProxyProtocol::HttpConnect,
             false,

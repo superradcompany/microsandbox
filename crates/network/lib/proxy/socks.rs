@@ -16,7 +16,6 @@ use tokio::net::TcpStream;
 use tokio_socks::tcp::Socks4Stream;
 use zeroize::Zeroizing;
 
-use super::http_connect::HttpConnectCredentials;
 #[cfg(feature = "engine")]
 use super::http_connect::HttpConnectProtocol;
 use super::types::{
@@ -103,6 +102,7 @@ impl ResolvedOutboundProxy {
             OutboundProxy::HttpConnect {
                 address,
                 credentials,
+                user_agent,
             } => {
                 let credentials = match (credentials, resolved) {
                     (None, None) => None,
@@ -134,6 +134,7 @@ impl ResolvedOutboundProxy {
                 Ok(Some(Self::HttpConnect {
                     address: *address,
                     credentials,
+                    user_agent: user_agent.clone(),
                 }))
             }
             OutboundProxy::Socks4 { address, user_id } => {
@@ -193,7 +194,16 @@ impl ResolvedOutboundProxy {
             Self::HttpConnect {
                 address,
                 credentials,
-            } => HttpConnectProtocol::connect(*address, destination, credentials.as_ref()).await,
+                user_agent,
+            } => {
+                HttpConnectProtocol::connect(
+                    *address,
+                    destination,
+                    credentials.as_ref(),
+                    user_agent.as_deref(),
+                )
+                .await
+            }
             Self::Socks4 { address, user_id } => match user_id {
                 Some(user_id) => {
                     Socks4Stream::connect_with_userid(*address, destination, user_id).await
@@ -256,9 +266,19 @@ impl ResolvedOutboundProxy {
 impl OutboundProxy {
     fn validate(&self) -> Result<(), OutboundProxyBuildError> {
         match self {
-            Self::HttpConnect { credentials, .. } => credentials
-                .as_ref()
-                .map_or(Ok(()), HttpConnectCredentials::validate),
+            Self::HttpConnect {
+                credentials,
+                user_agent,
+                ..
+            } => {
+                if let Some(credentials) = credentials {
+                    credentials.validate()?;
+                }
+                if let Some(user_agent) = user_agent {
+                    super::http_connect::validate_user_agent(user_agent)?;
+                }
+                Ok(())
+            }
             Self::Socks4 { user_id, .. } => Self::validate_socks4_user_id(user_id.as_deref()),
             Self::Socks5 { credentials, .. } => credentials
                 .as_ref()
@@ -1060,6 +1080,7 @@ mod tests {
             OutboundProxy::HttpConnect {
                 address: "127.0.0.1:1080".parse().unwrap(),
                 credentials: None,
+                user_agent: None,
             }
         );
         assert_eq!(http.to_string(), "http://127.0.0.1:1080");

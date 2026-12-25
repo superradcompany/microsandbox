@@ -129,6 +129,20 @@ class MicrosandboxTest < Test::Unit::TestCase
     assert_match(/invalid HTTP CONNECT credentials/, error.message)
   end
 
+  def test_create_applies_http_connect_user_agent
+    proxy = Microsandbox::OutboundProxy.http_connect("127.0.0.1:3128")
+    proxy.user_agent!("bad\r\nagent")
+
+    error = assert_raise(Microsandbox::NetworkPolicyError) do
+      Microsandbox::Sandbox.create("ruby-test", proxy: proxy)
+    end
+
+    assert_match(/invalid HTTP CONNECT user agent/, error.message)
+
+    socks = Microsandbox::OutboundProxy.socks5("127.0.0.1:1080")
+    assert_raise(ArgumentError) { socks.user_agent!("curl/8.14.1") }
+  end
+
   def test_unknown_create_keyword_is_rejected_before_runtime_start
     error = assert_raise(ArgumentError) do
       Microsandbox::Sandbox.create("ruby-test", unsupported_option: true)

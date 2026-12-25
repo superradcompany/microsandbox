@@ -155,6 +155,25 @@ impl JsHttpConnectProxyBuilder {
         )?;
         Ok(self)
     }
+
+    /// Set the `User-Agent` header sent on the HTTP CONNECT request.
+    #[napi]
+    pub fn user_agent(&mut self, user_agent: String) -> Result<&Self> {
+        let builder = self
+            .selection
+            .take()
+            .ok_or_else(|| napi::Error::from_reason("HttpConnectProxyBuilder already consumed"))?;
+        let OutboundProxySelection::HttpConnect(builder) = builder else {
+            return Err(napi::Error::from_reason(
+                "HttpConnectProxyBuilder selection was replaced",
+            ));
+        };
+        self.selection
+            .replace(Some(OutboundProxySelection::HttpConnect(
+                builder.user_agent(user_agent),
+            )));
+        Ok(self)
+    }
 }
 
 #[napi]

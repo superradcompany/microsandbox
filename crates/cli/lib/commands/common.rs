@@ -700,6 +700,11 @@ pub struct SandboxOpts {
     )]
     pub http_connect_password_store: Option<String>,
 
+    /// `User-Agent` header sent on HTTP CONNECT proxy tunnel requests.
+    #[cfg(feature = "net")]
+    #[arg(long, value_name = "VALUE", requires = "proxy")]
+    pub http_connect_user_agent: Option<String>,
+
     // --- TLS interception ---
     /// Intercept and inspect HTTPS traffic via a built-in TLS proxy.
     #[cfg(feature = "net")]
@@ -852,8 +857,9 @@ impl SandboxOpts {
                 || self.http_connect_username.is_some()
                 || self.http_connect_password_env.is_some()
                 || self.http_connect_password_store.is_some()
+                || self.http_connect_user_agent.is_some()
             {
-                anyhow::bail!("proxy authentication flags require --proxy");
+                anyhow::bail!("proxy authentication or header flags require --proxy");
             }
             return Ok(None);
         };
@@ -902,6 +908,10 @@ impl SandboxOpts {
                         "--http-connect-password-env and --http-connect-password-store are mutually exclusive"
                     ),
                 };
+                let proxy = match self.http_connect_user_agent.as_deref() {
+                    Some(user_agent) => proxy.user_agent(user_agent),
+                    None => proxy,
+                };
                 Ok(Some(proxy.build()?))
             }
             OutboundProxy::Socks4 { address, .. } => {
@@ -914,8 +924,9 @@ impl SandboxOpts {
                 if self.http_connect_username.is_some()
                     || self.http_connect_password_env.is_some()
                     || self.http_connect_password_store.is_some()
+                    || self.http_connect_user_agent.is_some()
                 {
-                    anyhow::bail!("HTTP CONNECT authentication flags require an http:// proxy");
+                    anyhow::bail!("HTTP CONNECT flags require an http:// proxy");
                 }
 
                 let proxy = OutboundProxyBuilder::new().socks4(address.to_string());
@@ -932,8 +943,9 @@ impl SandboxOpts {
                 if self.http_connect_username.is_some()
                     || self.http_connect_password_env.is_some()
                     || self.http_connect_password_store.is_some()
+                    || self.http_connect_user_agent.is_some()
                 {
-                    anyhow::bail!("HTTP CONNECT authentication flags require an http:// proxy");
+                    anyhow::bail!("HTTP CONNECT flags require an http:// proxy");
                 }
 
                 let proxy = OutboundProxyBuilder::new().socks5(address.to_string());
@@ -1310,6 +1322,7 @@ impl SandboxOpts {
             || self.http_connect_username.is_some()
             || self.http_connect_password_env.is_some()
             || self.http_connect_password_store.is_some()
+            || self.http_connect_user_agent.is_some()
             || self.tls_intercept
             || !self.tls_intercept_port.is_empty()
             || !self.tls_bypass.is_empty()

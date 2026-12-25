@@ -2014,12 +2014,15 @@ impl LocalContext {
             let config = self
                 .registry_config(pinned_ref.registry(), registry_overrides)
                 .await?;
-            let registry =
+            let mut builder =
                 Registry::builder(microsandbox_image::Platform::host_linux(), cache.clone())
                     .auth(config.auth)
                     .extra_ca_certs(config.ca_certs)
-                    .add_insecure_registries(config.insecure_registries)
-                    .build()?;
+                    .add_insecure_registries(config.insecure_registries);
+            if let Some(user_agent) = config.user_agent {
+                builder = builder.user_agent(user_agent);
+            }
+            let registry = builder.build()?;
             let (pull_result, metadata) = registry
                 .pull_snapshot_metadata_with_metadata(&pinned_ref)
                 .await?;
@@ -2153,11 +2156,14 @@ impl LocalContext {
         let config = self
             .registry_config(image_ref.registry(), registry_overrides)
             .await?;
-        let registry = Registry::builder(platform, cache.clone())
+        let mut builder = Registry::builder(platform, cache.clone())
             .auth(config.auth)
             .extra_ca_certs(config.ca_certs)
-            .add_insecure_registries(config.insecure_registries)
-            .build()?;
+            .add_insecure_registries(config.insecure_registries);
+        if let Some(user_agent) = config.user_agent {
+            builder = builder.user_agent(user_agent);
+        }
+        let registry = builder.build()?;
 
         Ok(registry
             .pull_with_metadata(&image_ref, &options, progress)

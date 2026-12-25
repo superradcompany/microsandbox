@@ -232,10 +232,22 @@ impl LocalContext {
         hostname: &str,
         options: RegistryOptions,
     ) -> MicrosandboxResult<RegistryConfig> {
+        self.registry_config_with_user_agent(hostname, options, None)
+            .await
+    }
+
+    /// Resolve per-pull options and an optional per-pull `User-Agent` override
+    /// through this backend's complete configuration layers.
+    pub async fn registry_config_with_user_agent(
+        &self,
+        hostname: &str,
+        options: RegistryOptions,
+        user_agent: Option<String>,
+    ) -> MicrosandboxResult<RegistryConfig> {
         self.inner
             .config
             .registry_layers(hostname)
-            .options(RegistrySettingsPatch::from_options(options))
+            .options(RegistrySettingsPatch::from_options(options).with_user_agent(user_agent))
             .build()
             .into_config()
             .resolve(hostname, self.config())

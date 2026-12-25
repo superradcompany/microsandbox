@@ -15,6 +15,12 @@ use crate::{
 use super::client::{Registry, resolve_platform_digest};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const MAX_USER_AGENT_BYTES: usize = 256;
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -25,6 +31,7 @@ pub struct RegistryBuilder {
     pub(super) auth: oci_client::secrets::RegistryAuth,
     pub(super) insecure_registries: Vec<String>,
     pub(super) extra_ca_certs: Vec<Vec<u8>>,
+    pub(super) user_agent: Option<String>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -40,6 +47,7 @@ impl RegistryBuilder {
             auth: oci_client::secrets::RegistryAuth::Anonymous,
             insecure_registries: Vec::new(),
             extra_ca_certs: Vec::new(),
+            user_agent: None,
         }
     }
 
@@ -66,11 +74,25 @@ impl RegistryBuilder {
         self
     }
 
+    /// Override the `User-Agent` header sent on proxy `CONNECT` and registry HTTP requests.
+    ///
+    /// Must be non-empty, at most 256 bytes, contain only visible ASCII,
+    /// spaces, or tabs, and must not start or end with whitespace.
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
     /// Build the registry client.
     ///
     /// Returns [`ImageError::InvalidCertificate`] if any PEM data in
-    /// `extra_ca_certs` cannot be parsed as valid certificates.
+    /// `extra_ca_certs` cannot be parsed as valid certificates, or
+    /// [`ImageError::InvalidUserAgent`] if `user_agent` is invalid.
     pub fn build(self) -> ImageResult<Registry> {
+        if let Some(user_agent) = &self.user_agent {
+            validate_user_agent(user_agent)?;
+        }
+
         let protocol = if self.insecure_registries.is_empty() {
             ClientProtocol::Https
         } else {
@@ -100,14 +122,18 @@ impl RegistryBuilder {
         }
 
         let platform = self.platform.clone();
-        let client = Client::new(ClientConfig {
+        // Use `try_from` instead of `Client::new` because `new` silently falls
+        // back to `Client::default()` on builder error, which would drop custom
+        // CA certificates, insecure registries, and the configured User-Agent.
+        let client = Client::try_from(ClientConfig {
             protocol,
             extra_root_certificates,
+            user_agent_override: self.user_agent,
             platform_resolver: Some(Box::new(move |manifests| {
                 resolve_platform_digest(manifests, &platform)
             })),
             ..Default::default()
-        });
+        })?;
 
         Ok(Registry {
             client,
@@ -116,4 +142,27 @@ impl RegistryBuilder {
             cache: self.cache,
         })
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Validate an HTTP `User-Agent` header value before constructing the client.
+fn validate_user_agent(user_agent: &str) -> ImageResult<()> {
+    let reason = if user_agent.is_empty() {
+        "must not be empty"
+    } else if user_agent.len() > MAX_USER_AGENT_BYTES {
+        "must not exceed 256 bytes"
+    } else if user_agent.starts_with([' ', '\t']) || user_agent.ends_with([' ', '\t']) {
+        "must not start or end with whitespace"
+    } else if !user_agent
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+    {
+        "must contain only visible ASCII, spaces, or tabs"
+    } else {
+        return Ok(());
+    };
+    Err(ImageError::InvalidUserAgent(reason.to_string()))
 }

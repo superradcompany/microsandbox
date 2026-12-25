@@ -220,6 +220,7 @@ async fn check_stalled_ipv6_fallback() {
         outbound_proxy: Some(OutboundProxy::HttpConnect {
             address: listener.local_addr().unwrap(),
             credentials: None,
+            user_agent: None,
         }),
         ..Default::default()
     };

@@ -243,6 +243,7 @@ russh = "0.65.4"
 russh-sftp = "2.3.0"
 
 [patch.crates-io]
-# Temporary 0.18.0 backport for retrying token-service failures on denied pulls.
+# Temporary 0.18.0 backport for retrying token-service failures on denied pulls
+# and dynamic User-Agent overrides (oras-project/rust-oci-client#349).
 # Remove after switching to a published release with compatible pull behavior.
-oci-client = { git = "https://github.com/superradcompany/rust-oci-client", rev = "da5739bc3520efcca8b7f0a1d9cc0bdb87a0a93f" }
+oci-client = { git = "https://github.com/superradcompany/rust-oci-client", rev = "d3af1f6e8f9cf7a6b04093708a622f3b0d671656" }

@@ -107,6 +107,11 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub http_connect_proxy_auth: bool,
 
+    /// HTTP CONNECT outbound proxy `User-Agent` headers are supported. Older
+    /// runtimes omit this capability and would silently omit the header.
+    #[serde(default)]
+    pub http_connect_proxy_user_agent: bool,
+
     /// The launch field `guest_clock` is honored by the runtime.
     /// Older runtimes omit this capability.
     #[serde(default)]

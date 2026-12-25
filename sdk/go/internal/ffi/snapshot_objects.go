@@ -102,6 +102,9 @@ func (object *SnapshotObject) Spawn(ctx context.Context, name string, options Re
 	if err := object.library.CheckRestoreGuestClock(ctx, options.GuestClock); err != nil {
 		return nil, err
 	}
+	if err := object.library.CheckHTTPConnectUserAgent(options.Proxy); err != nil {
+		return nil, err
+	}
 	raw, err := object.Call(ctx, map[string]any{"op": "spawn", "name": name, "options": options})
 	if err != nil {
 		return nil, err

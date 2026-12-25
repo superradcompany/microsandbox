@@ -29,6 +29,7 @@ use super::types::{
 const CONNECT_RESPONSE_HEADER_LIMIT: usize = 8192;
 #[cfg(feature = "engine")]
 const CONNECT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_USER_AGENT_BYTES: usize = 256;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -54,6 +55,7 @@ pub struct ResolvedHttpConnectCredentials {
 pub struct HttpConnectProxyBuilder {
     address: String,
     credentials: Option<HttpConnectCredentials>,
+    user_agent: Option<String>,
 }
 
 /// HTTP CONNECT wire protocol operations.
@@ -70,6 +72,7 @@ impl HttpConnectProxyBuilder {
         Self {
             address: address.into(),
             credentials: None,
+            user_agent: None,
         }
     }
 
@@ -83,6 +86,15 @@ impl HttpConnectProxyBuilder {
             username: username.into(),
             password,
         });
+        self
+    }
+
+    /// Sets the `User-Agent` header sent on the HTTP CONNECT request.
+    ///
+    /// Must be non-empty, at most 256 bytes, contain only visible ASCII,
+    /// spaces, or tabs, and must not start or end with whitespace.
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
         self
     }
 }
@@ -153,20 +165,28 @@ impl HttpConnectProtocol {
         address: SocketAddr,
         destination: SocketAddr,
         credentials: Option<&ResolvedHttpConnectCredentials>,
+        user_agent: Option<&str>,
     ) -> io::Result<TcpStream> {
-        Self::connect_with_timeout(address, destination, credentials, CONNECT_RESPONSE_TIMEOUT)
-            .await
+        Self::connect_with_timeout(
+            address,
+            destination,
+            credentials,
+            user_agent,
+            CONNECT_RESPONSE_TIMEOUT,
+        )
+        .await
     }
 
     async fn connect_with_timeout(
         address: SocketAddr,
         destination: SocketAddr,
         credentials: Option<&ResolvedHttpConnectCredentials>,
+        user_agent: Option<&str>,
         response_timeout: Duration,
     ) -> io::Result<TcpStream> {
         let mut stream = TcpStream::connect(address).await?;
         let authority = destination.to_string();
-        let request = Self::build_connect_request(&authority, credentials);
+        let request = Self::build_connect_request(&authority, credentials, user_agent);
 
         stream.write_all(request.as_bytes()).await?;
         stream.flush().await?;
@@ -215,6 +235,7 @@ impl HttpConnectProtocol {
     fn build_connect_request(
         authority: &str,
         credentials: Option<&ResolvedHttpConnectCredentials>,
+        user_agent: Option<&str>,
     ) -> Zeroizing<String> {
         let encoded = credentials.map(|credentials| {
             let userinfo = Zeroizing::new(format!(
@@ -231,6 +252,9 @@ impl HttpConnectProtocol {
             + " HTTP/1.1\r\nHost: ".len()
             + authority.len()
             + "\r\n".len();
+        if let Some(user_agent) = user_agent {
+            capacity += "User-Agent: ".len() + user_agent.len() + "\r\n".len();
+        }
         if let Some(token) = token {
             capacity += "Proxy-Authorization: Basic ".len() + token.len() + "\r\n".len();
         }
@@ -242,6 +266,11 @@ impl HttpConnectProtocol {
         request.push_str(" HTTP/1.1\r\nHost: ");
         request.push_str(authority);
         request.push_str("\r\n");
+        if let Some(user_agent) = user_agent {
+            request.push_str("User-Agent: ");
+            request.push_str(user_agent);
+            request.push_str("\r\n");
+        }
         if let Some(token) = token {
             request.push_str("Proxy-Authorization: Basic ");
             request.push_str(token);
@@ -367,10 +396,14 @@ impl OutboundProxyConfig for HttpConnectProxyBuilder {
         if let Some(credentials) = &self.credentials {
             credentials.validate()?;
         }
+        if let Some(user_agent) = &self.user_agent {
+            validate_user_agent(user_agent)?;
+        }
 
         Ok(OutboundProxy::HttpConnect {
             address,
             credentials: self.credentials,
+            user_agent: self.user_agent,
         })
     }
 }
@@ -401,6 +434,26 @@ fn validate_username(username: &str) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+/// Validates an HTTP CONNECT `User-Agent` header value (RFC 9110 field value,
+/// bounded length, visible ASCII/SP/HTAB, no leading or trailing whitespace).
+pub(super) fn validate_user_agent(user_agent: &str) -> Result<(), OutboundProxyBuildError> {
+    let reason = if user_agent.is_empty() {
+        "must not be empty"
+    } else if user_agent.len() > MAX_USER_AGENT_BYTES {
+        "must not exceed 256 bytes"
+    } else if user_agent.starts_with([' ', '\t']) || user_agent.ends_with([' ', '\t']) {
+        "must not start or end with whitespace"
+    } else if !user_agent
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+    {
+        "must contain only visible ASCII, spaces, or tabs"
+    } else {
+        return Ok(());
+    };
+    Err(OutboundProxyBuildError::InvalidHttpConnectUserAgent { reason })
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -961,7 +1014,13 @@ mod tests {
             bounded(release_rx).await.unwrap();
         });
 
-        let result = bounded(HttpConnectProtocol::connect(address, destination(), None)).await;
+        let result = bounded(HttpConnectProtocol::connect(
+            address,
+            destination(),
+            None,
+            None,
+        ))
+        .await;
 
         let request = bounded(request_rx).await.unwrap();
         release_tx.send(()).unwrap();
@@ -990,9 +1049,14 @@ mod tests {
             bounded(stream.write_all(b"pong")).await.unwrap();
         });
 
-        let mut stream = bounded(HttpConnectProtocol::connect(address, destination(), None))
-            .await
-            .unwrap();
+        let mut stream = bounded(HttpConnectProtocol::connect(
+            address,
+            destination(),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), address);
         assert_eq!(
             bounded(request_rx).await.unwrap(),
@@ -1052,8 +1116,12 @@ mod tests {
                 }
             });
 
-            let mut handshake =
-                Box::pin(HttpConnectProtocol::connect(address, destination(), None));
+            let mut handshake = Box::pin(HttpConnectProtocol::connect(
+                address,
+                destination(),
+                None,
+                None,
+            ));
 
             let request = tokio::select! {
                 biased;
@@ -1098,6 +1166,7 @@ mod tests {
                 address,
                 destination(),
                 None,
+                None,
                 test_timeout,
             ));
 
@@ -1129,7 +1198,12 @@ mod tests {
     #[tokio::test]
     async fn cancelling_connect_closes_proxy_socket() {
         let (address, request_rx, written_rx, task) = spawn_stalled_proxy(Vec::new()).await;
-        let handshake = tokio::spawn(HttpConnectProtocol::connect(address, destination(), None));
+        let handshake = tokio::spawn(HttpConnectProtocol::connect(
+            address,
+            destination(),
+            None,
+            None,
+        ));
 
         let request = bounded(request_rx).await.unwrap();
         assert_eq!(request, expected_request(destination()));
@@ -1230,14 +1304,95 @@ mod tests {
         let credentials = ResolvedHttpConnectCredentials::new("user", "a\u{ff}\u{e9}");
         for authority in ["192.0.2.10:443", "[2001:db8::1]:443"] {
             for credentials in [None, Some(&credentials)] {
-                let request = HttpConnectProtocol::build_connect_request(authority, credentials);
-                assert_eq!(
-                    request.capacity(),
-                    request.len(),
-                    "request for {authority} was not allocated in one pass"
-                );
+                for user_agent in [None, Some("curl/8.14.1")] {
+                    let request = HttpConnectProtocol::build_connect_request(
+                        authority,
+                        credentials,
+                        user_agent,
+                    );
+                    assert_eq!(
+                        request.capacity(),
+                        request.len(),
+                        "request for {authority} was not allocated in one pass"
+                    );
+                }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn connect_sends_configured_user_agent_header() {
+        let (address, request_rx, task) =
+            spawn_mock_proxy(b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec()).await;
+        let result = bounded(HttpConnectProtocol::connect(
+            address,
+            destination(),
+            None,
+            Some("curl/8.14.1"),
+        ))
+        .await;
+        let request = bounded(request_rx).await.expect("request capture stalled");
+        join_proxy(task).await;
+        result.expect("tunnel with user-agent");
+
+        let expected = format!(
+            "CONNECT {0} HTTP/1.1\r\nHost: {0}\r\nUser-Agent: curl/8.14.1\r\n\r\n",
+            destination()
+        )
+        .into_bytes();
+        assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn builder_validates_and_round_trips_http_connect_user_agent() {
+        let oversized = "a".repeat(super::MAX_USER_AGENT_BYTES + 1);
+        for invalid in [
+            "",
+            " ",
+            " leading",
+            "trailing ",
+            "\tleading",
+            "bad\r\nheader",
+            "bad\nheader",
+            "bad\x7fchar",
+            "caf\u{e9}",
+            oversized.as_str(),
+        ] {
+            let error = OutboundProxyBuilder::new()
+                .http_connect("127.0.0.1:3128")
+                .user_agent(invalid)
+                .build()
+                .expect_err("invalid user-agent must be rejected");
+            assert!(
+                matches!(
+                    error,
+                    OutboundProxyBuildError::InvalidHttpConnectUserAgent { .. }
+                ),
+                "unexpected error for {invalid:?}: {error}"
+            );
+        }
+
+        let proxy = OutboundProxyBuilder::new()
+            .http_connect("127.0.0.1:3128")
+            .user_agent("Mozilla/5.0 (compatible)")
+            .build()
+            .unwrap();
+        let json = serde_json::to_value(&proxy).unwrap();
+        assert_eq!(json["user_agent"], "Mozilla/5.0 (compatible)");
+        let restored: OutboundProxy = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, proxy);
+
+        // Unset user_agent omits the key to preserve older wire payloads.
+        let plain = OutboundProxyBuilder::new()
+            .http_connect("127.0.0.1:3128")
+            .build()
+            .unwrap();
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("user_agent")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -1348,6 +1503,7 @@ mod tests {
         let resolved = ResolvedOutboundProxy::HttpConnect {
             address: "127.0.0.1:3128".parse().unwrap(),
             credentials: None,
+            user_agent: None,
         };
 
         // Older runtimes decode this variant without a credentials member, so an
@@ -1423,7 +1579,13 @@ mod tests {
         destination: SocketAddr,
     ) -> (io::Result<TcpStream>, Vec<u8>) {
         let (address, request_rx, task) = spawn_mock_proxy(response).await;
-        let result = bounded(HttpConnectProtocol::connect(address, destination, None)).await;
+        let result = bounded(HttpConnectProtocol::connect(
+            address,
+            destination,
+            None,
+            None,
+        ))
+        .await;
 
         let request = bounded(request_rx).await.expect("request capture stalled");
         join_proxy(task).await;
@@ -1443,6 +1605,7 @@ mod tests {
             address,
             destination,
             Some(credentials),
+            None,
         ))
         .await;
 

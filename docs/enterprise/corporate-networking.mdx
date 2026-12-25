@@ -162,7 +162,7 @@ Configure image pulls separately from guest traffic. Add your registry, corporat
 
 Replace the sample host and CA path. Make the PEM bundle administrator-owned and employee-readable, and provision the token separately in the CLI or SDK process's environment.
 
-Managed host entries override only the fields they supply. Use `insecure: false` to require TLS while keeping employee credentials. Supply `auth` to enforce credentials, or `auth: null` to require anonymous access. Managed `ca_certs` replaces user and per-call custom registry certificates. See [registry configuration](/configuration#registries).
+Managed host entries override only the fields they supply. Use `insecure: false` to require TLS while keeping employee credentials. Supply `auth` to enforce credentials, or `auth: null` to require anonymous access. Managed `ca_certs` replaces user and per-call custom registry certificates. If a corporate proxy rejects the default `User-Agent` on `CONNECT` requests, set `registries.user_agent` for image pulls (or pass `--user-agent` to `msb pull`) and `user_agent` on `sandbox_defaults.outbound_proxy` for HTTP CONNECT sandboxes. See [registry configuration](/configuration#registries).
 
 ## Keep development services private
 

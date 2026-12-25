@@ -265,6 +265,7 @@ pub fn prepare_gateway_configuration(
             (SavedProxyProtocol::HttpConnect, None) => OutboundProxy::HttpConnect {
                 address: address.clone(),
                 credentials: None,
+                user_agent: None,
             },
             (SavedProxyProtocol::Socks4, None) => OutboundProxy::Socks4 {
                 address: address.clone(),

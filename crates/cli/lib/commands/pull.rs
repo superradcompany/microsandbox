@@ -31,6 +31,10 @@ pub struct PullArgs {
     #[arg(long, value_name = "PATH")]
     pub ca_certs: Option<String>,
 
+    /// Override the `User-Agent` header sent on proxy `CONNECT` and registry requests.
+    #[arg(long, value_name = "VALUE")]
+    pub user_agent: Option<String>,
+
     /// Rootfs artifacts to prepare in addition to downloaded OCI content.
     ///
     /// When omitted, a configured flat OCI root-disk default selects flat materialization;

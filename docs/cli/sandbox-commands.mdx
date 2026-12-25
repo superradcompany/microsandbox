@@ -113,6 +113,7 @@ Common flags:
 | `--socks4-user-id` | Optional SOCKS4 user ID. Requires a `socks4://` proxy |
 | `--socks5-username`, `--socks5-password-env`, `--socks5-password-store` | SOCKS5 username and exactly one password source: a host environment variable or a host secret-store reference |
 | `--http-connect-username`, `--http-connect-password-env`, `--http-connect-password-store` | HTTP CONNECT username and exactly one password source: a host environment variable or a host secret-store reference; requires an `http://` proxy |
+| `--http-connect-user-agent` | Optional `User-Agent` header sent on HTTP CONNECT tunnel requests; requires an `http://` proxy |
 | `--secret` | Configure `NAME[:OPTIONS]@HOST[,HOST...]`; options control substitution and placeholder passthrough |
 | `--secret-violation-action` | Set `block`, `block-and-log`, or `block-and-terminate` for blocked placeholders |
 | `--tmpfs` | Mount an in-memory filesystem |

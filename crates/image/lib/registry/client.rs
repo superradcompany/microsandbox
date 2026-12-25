@@ -3342,6 +3342,32 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn test_registry_builder_rejects_invalid_user_agent() {
+        let oversized = "a".repeat(257);
+        for invalid in [
+            "",
+            " ",
+            " leading",
+            "trailing ",
+            "bad\r\nagent",
+            "caf\u{e9}",
+            oversized.as_str(),
+        ] {
+            let temp = tempdir().unwrap();
+            let cache = GlobalCache::new(temp.path()).unwrap();
+            let error = super::Registry::builder(Platform::default(), cache)
+                .user_agent(invalid)
+                .build()
+                .err()
+                .expect("invalid user agent must fail");
+            assert!(
+                matches!(error, crate::error::ImageError::InvalidUserAgent(_)),
+                "unexpected error for {invalid:?}: {error}"
+            );
+        }
+    }
+
     /// Generate a self-signed CA certificate and return PEM bytes.
     fn generate_test_ca_pem() -> Vec<u8> {
         let key_pair = rcgen::KeyPair::generate().unwrap();
