@@ -27,6 +27,8 @@ mod test_quota;
 mod test_readonly;
 mod test_remove_ops;
 mod test_root_containment;
+#[cfg(target_os = "linux")]
+mod test_special_files;
 mod test_special_ops;
 mod test_stat_virt;
 mod test_vol_lookup;

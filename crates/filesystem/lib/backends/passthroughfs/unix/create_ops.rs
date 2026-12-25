@@ -116,6 +116,16 @@ pub(crate) fn do_create(
             return Err(platform::linux_error(error));
         }
 
+        // Opening a host FIFO waits for its other end and would stall every request on this
+        // mount. A special file cannot back a regular CREATE handle anyway.
+        let existing = platform::fstatat_nofollow(parent_fd.raw(), name)?;
+        if matches!(
+            platform::mode_file_type(existing.st_mode),
+            platform::MODE_FIFO | platform::MODE_CHR | platform::MODE_BLK
+        ) {
+            return Err(platform::enxio());
+        }
+
         let existing_flags = open_flags & !(libc::O_CREAT | libc::O_EXCL);
         let existing_fd = unsafe { libc::openat(parent_fd.raw(), name.as_ptr(), existing_flags) };
         if existing_fd < 0 {
