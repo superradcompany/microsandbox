@@ -1341,7 +1341,11 @@ impl ExecSession {
 
         let resolved_user = resolve_requested_user(req, default_user)?;
         let default_home = default_home_dir(req, resolved_user.as_ref())?;
-        let c_env = child_environment(req, removed_env, default_home.as_deref())
+        // PTY mode skips entries that cannot be set; pipe mode refuses the launch.
+        let requested_env = env_entries(req).filter(|(key, value)| {
+            !key.is_empty() && !(key.contains('\0') || value.contains('\0'))
+        });
+        let c_env = child_environment(requested_env, removed_env, default_home.as_deref())
             .map_err(|e| AgentdError::ExecSession(format!("invalid environment: {e}")))?;
         let envp = null_terminated_ptrs(&c_env);
 
@@ -1527,7 +1531,7 @@ impl ExecSession {
             .map(|arg| CString::new(arg.as_str()).map_err(std::io::Error::from))
             .collect::<std::io::Result<Vec<_>>>()
             .map_err(|error| spawn_failed(&error))?;
-        let c_env = child_environment(req, removed_env, default_home.as_deref())
+        let c_env = child_environment(env_entries(req), removed_env, default_home.as_deref())
             .map_err(|error| spawn_failed(&error))?;
         let c_cwd = req
             .cwd
@@ -1779,10 +1783,15 @@ fn new_launch_pipe(cmd: &str) -> AgentdResult<(PendingLaunch, OwnedFd)> {
     Ok((pending, write_end))
 }
 
+/// Split the request's `KEY=VALUE` environment entries, ignoring any without `=`.
+fn env_entries(req: &ExecRequest) -> impl Iterator<Item = (&str, &str)> {
+    req.env.iter().filter_map(|var| var.split_once('='))
+}
+
 /// Build `KEY=VALUE` entries: the inherited environment without `removed_env`, then the
-/// request's own entries and the default `HOME`.
-fn child_environment(
-    req: &ExecRequest,
+/// `requested` entries and the default `HOME`.
+fn child_environment<'a>(
+    requested: impl Iterator<Item = (&'a str, &'a str)>,
     removed_env: &[String],
     default_home: Option<&CStr>,
 ) -> std::io::Result<Vec<CString>> {
@@ -1790,7 +1799,7 @@ fn child_environment(
     for key in removed_env {
         env.remove(OsStr::new(key));
     }
-    for (key, value) in req.env.iter().filter_map(|var| var.split_once('=')) {
+    for (key, value) in requested {
         env.insert(key.into(), value.into());
     }
     if let Some(home) = default_home {
@@ -3267,6 +3276,50 @@ mod tests {
                 "tty={tty}: {dropped}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pty_skips_environment_entries_that_cannot_be_set() {
+        let request: ExecRequest = serde_json::from_value(serde_json::json!({
+            "cmd": "/usr/bin/env",
+            "env": ["BAD=a\0b", "BAD\0KEY=x", "=empty", "KEPT=1"],
+            "tty": true,
+        }))
+        .unwrap();
+        let (tx, mut rx) = SessionOutputSender::channel();
+        let _session = ExecSession::spawn(
+            7,
+            &request,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn env");
+
+        let mut output = Vec::new();
+        time::timeout(Duration::from_secs(5), async {
+            while let Some(envelope) = rx.recv().await {
+                match envelope.output {
+                    SessionOutput::Stdout(data) => output.extend(data),
+                    SessionOutput::Exited(code) => return assert_eq!(code, 0),
+                    _ => {}
+                }
+            }
+            panic!("env session closed without an exit status");
+        })
+        .await
+        .expect("env session timed out");
+        let output = String::from_utf8_lossy(&output).replace('\r', "");
+        assert!(output.lines().any(|line| line == "KEPT=1"), "{output}");
+        assert!(
+            !output
+                .lines()
+                .any(|line| line.starts_with("BAD") || line.starts_with('=')),
+            "{output}"
+        );
     }
 
     #[tokio::test]
