@@ -3437,6 +3437,13 @@ mod tests {
         /// Layer blob requests rejected with `429 TOOMANYREQUESTS` before serving.
         throttle_blob_requests: usize,
         truncate_first_manifest: bool,
+        /// Layer blob requests whose connection closes halfway through the body.
+        truncate_blob_requests: usize,
+        /// Serve layer blobs of the right length but with the wrong bytes.
+        corrupt_blob: bool,
+        /// Layer blob requests whose connection closes after the whole body
+        /// but before the response is finished.
+        unterminated_blob_requests: usize,
         /// Status and number of failures to serve before issuing a token.
         token_failures: Option<(&'static str, usize)>,
     }
@@ -3746,6 +3753,30 @@ mod tests {
                             continue;
                         }
                         let total = thread_layer_bytes.len();
+                        if range_offset.is_some_and(|offset| offset >= total as u64) {
+                            let header = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                                 Content-Range: bytes */{total}\r\n\
+                                 Content-Length: 0\r\n\
+                                 Connection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            continue;
+                        }
+                        if seen < options.unterminated_blob_requests {
+                            // Every byte of the blob, without the final chunk.
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\n\
+                                 Content-Type: application/vnd.oci.image.layer.v1.tar\r\n\
+                                 Transfer-Encoding: chunked\r\n\
+                                 Connection: close\r\n\r\n\
+                                 {total:x}\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(&thread_layer_bytes);
+                            let _ = stream.write_all(b"\r\n");
+                            continue;
+                        }
                         let (status, content_range, body) = match range_offset {
                             Some(offset) => {
                                 let start =
@@ -3770,7 +3801,13 @@ mod tests {
                             body.len()
                         );
                         let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(body);
+                        if seen < options.truncate_blob_requests {
+                            let _ = stream.write_all(&body[..body.len() / 2]);
+                        } else if options.corrupt_blob {
+                            let _ = stream.write_all(&vec![0; body.len()]);
+                        } else {
+                            let _ = stream.write_all(body);
+                        }
                     } else {
                         let header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(header.as_bytes());
@@ -4056,6 +4093,167 @@ mod tests {
             server.layer_range_offsets(),
             vec![Some(prefix_len as u64), Some(prefix_len as u64)],
             "retry must reuse the resume offset"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_layer_download_resumes_after_interrupted_body() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                truncate_blob_requests: 2,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let digest: crate::digest::Digest = server.layer_digest.parse().unwrap();
+        let total = server.layer_bytes.len();
+        let layer = crate::layer::Layer::new(digest.clone(), &cache);
+        layer
+            .download(
+                &registry.client,
+                &reference,
+                Some(total as u64),
+                false,
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+
+        let downloaded = std::fs::read(cache.tar_path(&digest)).unwrap();
+        assert_eq!(downloaded, server.layer_bytes.as_slice());
+
+        let first = total / 2;
+        let second = first + (total - first) / 2;
+        assert_eq!(
+            server.layer_range_offsets(),
+            vec![None, Some(first as u64), Some(second as u64)],
+            "each retry must resume from the bytes already on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_layer_download_does_not_retry_complete_corrupt_body() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                corrupt_blob: true,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let digest: crate::digest::Digest = server.layer_digest.parse().unwrap();
+        let layer = crate::layer::Layer::new(digest.clone(), &cache);
+        let result = layer
+            .download(
+                &registry.client,
+                &reference,
+                Some(server.layer_bytes.len() as u64),
+                false,
+                None,
+                0,
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(server.layer_blob_requests(), 1);
+        assert!(!cache.tar_path(&digest).exists());
+    }
+
+    #[tokio::test]
+    async fn test_layer_download_reports_corrupt_body_when_size_unknown() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                corrupt_blob: true,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let digest: crate::digest::Digest = server.layer_digest.parse().unwrap();
+        let layer = crate::layer::Layer::new(digest.clone(), &cache);
+        let error = layer
+            .download(&registry.client, &reference, None, false, None, 0)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            server.layer_range_offsets(),
+            vec![None],
+            "a corrupt body must not be resumed, got: {error}"
+        );
+        assert!(
+            matches!(
+                &error,
+                crate::error::ImageError::Io(source) if source
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<oci_client::errors::DigestError>())
+            ),
+            "expected a digest error, got: {error}"
+        );
+        assert!(!cache.part_path(&digest).exists());
+        assert!(!cache.tar_path(&digest).exists());
+    }
+
+    #[tokio::test]
+    async fn test_layer_download_retries_transport_error_after_full_body() {
+        let server = MockOciRegistry::start_with_manifests(
+            None,
+            MockManifestOptions {
+                unterminated_blob_requests: 1,
+                ..Default::default()
+            },
+        );
+        let reference = server.reference(&format!("library/public@{}", server.manifest_digest));
+        let temp = tempdir().unwrap();
+        let cache = GlobalCache::new(temp.path()).unwrap();
+        let registry = super::Registry::builder(Platform::host_linux(), cache.clone())
+            .add_insecure_registries(vec![server.host()])
+            .build()
+            .unwrap();
+
+        let digest: crate::digest::Digest = server.layer_digest.parse().unwrap();
+        let layer = crate::layer::Layer::new(digest.clone(), &cache);
+        layer
+            .download(
+                &registry.client,
+                &reference,
+                Some(server.layer_bytes.len() as u64),
+                false,
+                None,
+                0,
+            )
+            .await
+            .unwrap();
+
+        let downloaded = std::fs::read(cache.tar_path(&digest)).unwrap();
+        assert_eq!(downloaded, server.layer_bytes.as_slice());
+        assert_eq!(
+            server.layer_range_offsets(),
+            vec![None],
+            "the complete .part file must be verified and kept, not fetched again"
         );
     }
 
