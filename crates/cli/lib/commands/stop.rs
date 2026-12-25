@@ -65,6 +65,15 @@ enum StopOutcome {
 
 /// Execute the `msb stop` command.
 pub async fn run(args: StopArgs) -> anyhow::Result<()> {
+    // Refuse before resolving targets: a backend without kill could only honor the graceful half.
+    if args.force_after.is_some()
+        && !common::selected_context()?
+            .sandbox_ops()
+            .should_force_kill_after_stop_timeout()
+    {
+        anyhow::bail!("--force-after is not supported for cloud sandboxes; use --timeout instead");
+    }
+
     let names = common::resolve_bulk_targets(&args.names, &args.label, args.quiet).await?;
     let mut failed = false;
 
@@ -107,12 +116,6 @@ pub async fn run(args: StopArgs) -> anyhow::Result<()> {
 
 /// Stop a single sandbox.
 async fn stop_one(name: &str, args: &StopArgs) -> anyhow::Result<StopOutcome> {
-    let context = common::selected_context()?;
-    // Refuse before dispatch: a backend without kill could only honor the graceful half.
-    if args.force_after.is_some() && !context.sandbox_ops().should_force_kill_after_stop_timeout() {
-        anyhow::bail!("--force-after is not supported for cloud sandboxes; use --timeout instead");
-    }
-
     let handle = common::sandbox_record(name).await?;
     if let Some(seconds) = args.force_after {
         let graceful = handle.stop_with_timeout(Duration::from_secs(seconds));
