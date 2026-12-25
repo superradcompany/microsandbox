@@ -71,6 +71,8 @@ func (fs *SandboxFSOps) SetStat(ctx context.Context, path string, followSymlink 
 // the zero FsSetAttrs returns nil without contacting the guest. Times are whole
 // Unix seconds, so sub-second precision is truncated.
 //
+// Timestamp updates require a guest that can apply them through the open file
+// descriptor. Older guests return ErrUnsupportedOperation before applying attrs.
 // Handle mutation is local-only because handles are local-only. After Close,
 // SetStat returns ErrInvalidHandle.
 func (h *FsHandle) SetStat(ctx context.Context, attrs FsSetAttrs) error {

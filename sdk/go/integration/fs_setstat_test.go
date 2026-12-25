@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -13,6 +14,78 @@ import (
 // variable at every call site.
 func fsSetUint64(value uint64) *uint64 {
 	return &value
+}
+
+func TestFsMetadataWithOlderGuest(t *testing.T) {
+	if os.Getenv("MSB_GO_TEST_LEGACY_FS_GUEST") != "1" {
+		t.Skip("requires a runtime with a pre-generation-15 guest agent")
+	}
+
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	fs := sb.FS()
+	const path = "/tmp/fs-metadata-legacy.txt"
+	const original = "original"
+	if err := fs.WriteString(ctx, path, original); err != nil {
+		t.Fatal(err)
+	}
+	cleanupGuestPath(t, path, func() error { return fs.Remove(ctx, path) })
+
+	if dir, err := fs.OpenDir(ctx, "/tmp"); !microsandbox.IsKind(err, microsandbox.ErrUnsupportedOperation) {
+		if dir != nil {
+			_ = dir.Close()
+		}
+		t.Fatalf("OpenDir on older guest = %v, want ErrUnsupportedOperation", err)
+	}
+	if _, err := fs.List(ctx, "/tmp"); err != nil {
+		t.Fatalf("path listing on older guest: %v", err)
+	}
+
+	handle, err := fs.OpenFile(ctx, path, microsandbox.FsOpenOptions{Read: true, Write: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handle.Close() })
+
+	size := uint64(3)
+	mtime := time.Unix(1_700_000_000, 0)
+	attrs := microsandbox.FsSetAttrs{Size: &size, ModTime: &mtime}
+	before, err := handle.Stat(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.SetStat(ctx, path, false, attrs); !microsandbox.IsKind(err, microsandbox.ErrUnsupportedOperation) {
+		t.Fatalf("no-follow path resize on older guest = %v, want ErrUnsupportedOperation", err)
+	}
+	if err := handle.SetStat(ctx, attrs); !microsandbox.IsKind(err, microsandbox.ErrUnsupportedOperation) {
+		t.Fatalf("handle timestamp update on older guest = %v, want ErrUnsupportedOperation", err)
+	}
+	stat, err := handle.Stat(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stat.Size != int64(len(original)) {
+		t.Fatalf("file size after rejected timestamp and size update = %d, want %d", stat.Size, len(original))
+	}
+	if !stat.ModTime.Equal(before.ModTime) {
+		t.Fatalf("modification time after rejected updates = %v, want %v", stat.ModTime, before.ModTime)
+	}
+
+	if err := handle.SetStat(ctx, microsandbox.FsSetAttrs{Size: &size}); err != nil {
+		t.Fatalf("handle resize on older guest: %v", err)
+	}
+	data, err := handle.ReadAt(ctx, 0, nil)
+	if err != nil || string(data) != original[:size] {
+		t.Fatalf("file after supported handle resize = %q, %v", data, err)
+	}
+
+	if err := fs.SetStat(ctx, path, true, microsandbox.FsSetAttrs{Size: fsSetUint64(2)}); err != nil {
+		t.Fatalf("following path resize on older guest: %v", err)
+	}
+	data, err = handle.ReadAt(ctx, 0, nil)
+	if err != nil || string(data) != original[:2] {
+		t.Fatalf("file after following path resize = %q, %v", data, err)
+	}
 }
 
 // TestFsSetStatPathFields applies every supported path attribute and verifies
@@ -28,8 +101,8 @@ func TestFsSetStatPathFields(t *testing.T) {
 	}
 	cleanupGuestPath(t, "file "+path, func() error { return fs.Remove(ctx, path) })
 
-	if err := fs.SetStat(ctx, path, true, microsandbox.FsSetAttrs{Size: fsSetUint64(10)}); err != nil {
-		t.Fatalf("SetStat extend: %v", err)
+	if err := fs.SetStat(ctx, path, false, microsandbox.FsSetAttrs{Size: fsSetUint64(10)}); err != nil {
+		t.Fatalf("SetStat extend regular file without following symlinks: %v", err)
 	}
 	stat, err := fs.Stat(ctx, path)
 	if err != nil {

@@ -80,8 +80,8 @@ func (fs *SandboxFSOps) OpenFile(ctx context.Context, path string, options FsOpe
 }
 
 // OpenDir opens a guest directory and returns an owned handle. The sandbox
-// must be a local, SDK-owned sandbox; other backends return
-// ErrUnsupportedOperation.
+// must be local and SDK-owned, and the guest must support descriptor-based
+// directory metadata. Unsupported backends or guests return ErrUnsupportedOperation.
 func (fs *SandboxFSOps) OpenDir(ctx context.Context, path string) (*FsHandle, error) {
 	inner, err := fs.sandbox.inner.FsOpenDir(ctx, path)
 	if err != nil {

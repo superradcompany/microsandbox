@@ -1236,7 +1236,8 @@ char *msb_fs_open_file(uint64_t cancel_id,
  *
  * Success writes `{"handle":<u64>}`. The caller must eventually release the
  * returned id with `msb_fs_handle_close`. Local-owned sandboxes only: the
- * core rejects other backends with an unsupported-operation error.
+ * core rejects other backends and guests without descriptor-based directory
+ * metadata with an unsupported-operation error.
  */
 char *msb_fs_open_dir(uint64_t cancel_id,
                       Handle handle,
@@ -1291,6 +1292,7 @@ char *msb_fs_handle_stat(uint64_t cancel_id,
  * unchanged, and a null pointer requests no attribute changes. The guest
  * still receives a `SetStat` with no attributes; the public Go zero-value
  * no-op shortcut is what avoids the call. The handle stays registered.
+ * Timestamp updates require a guest that applies them through the descriptor.
  * Success writes `{"ok":true}` and surfaces any guest rejection unchanged.
  */
 char *msb_fs_handle_set_stat(uint64_t cancel_id,

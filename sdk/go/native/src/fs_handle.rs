@@ -303,7 +303,8 @@ pub unsafe extern "C" fn msb_fs_open_file(
 ///
 /// Success writes `{"handle":<u64>}`. The caller must eventually release the
 /// returned id with `msb_fs_handle_close`. Local-owned sandboxes only: the
-/// core rejects other backends with an unsupported-operation error.
+/// core rejects other backends and guests without descriptor-based directory
+/// metadata with an unsupported-operation error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_fs_open_dir(
     cancel_id: u64,
@@ -316,7 +317,11 @@ pub unsafe extern "C" fn msb_fs_open_dir(
         let sb = get(handle)?;
         let path = unsafe { cstr(path) }?;
         Ok(Box::pin(async move {
-            let opened = sb.fs().open_dir(&path).await.map_err(FfiError::from)?;
+            let opened = sb
+                .fs()
+                .open_dir_with_descriptor_metadata(&path)
+                .await
+                .map_err(FfiError::from)?;
             let registered = register_fs_handle(opened)?;
             Ok(format!(r#"{{"handle":{registered}}}"#))
         }))
@@ -409,6 +414,7 @@ pub unsafe extern "C" fn msb_fs_handle_stat(
 /// unchanged, and a null pointer requests no attribute changes. The guest
 /// still receives a `SetStat` with no attributes; the public Go zero-value
 /// no-op shortcut is what avoids the call. The handle stays registered.
+/// Timestamp updates require a guest that applies them through the descriptor.
 /// Success writes `{"ok":true}` and surfaces any guest rejection unchanged.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_fs_handle_set_stat(
@@ -421,7 +427,12 @@ pub unsafe extern "C" fn msb_fs_handle_set_stat(
     let result: Result<(), FfiError> = (|| {
         let attrs = decode_set_attrs(attrs_json)?;
         with_fs_handle(cancel_id, fs_handle, |handle| {
-            Box::pin(async move { handle.set_stat(attrs.into()).await.map_err(FfiError::from) })
+            Box::pin(async move {
+                handle
+                    .set_stat_with_descriptor_times(attrs.into())
+                    .await
+                    .map_err(FfiError::from)
+            })
         })?;
         write_output(buf, buf_len, r#"{"ok":true}"#)
     })();

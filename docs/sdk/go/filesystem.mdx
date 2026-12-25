@@ -689,8 +689,6 @@ fmt.Printf("%s: %d bytes\n", stat.Kind, stat.Size)
 
 Open a guest file and return an owned [`*FsHandle`](#fshandle). The sandbox must be a local, SDK-owned sandbox; other backends return `ErrUnsupportedOperation`.
 
-The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry and keeps the run it opened alive until the process exits.
-
 <p className="msb-label">Parameters</p>
 
 <div className="msb-params">
@@ -743,9 +741,7 @@ fmt.Printf("directory: %v\n", stat.IsDir)
 
 </Accordion>
 
-Open a guest directory and return an owned [`*FsHandle`](#fshandle). The sandbox must be a local, SDK-owned sandbox; other backends return `ErrUnsupportedOperation`.
-
-The handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Close it explicitly when done: there is no finalizer, and a dropped handle leaks its registry entry and keeps the run it opened alive until the process exits.
+Open a guest directory and return an owned [`*FsHandle`](#fshandle). The sandbox must be local and SDK-owned. Guests without descriptor-based directory metadata return `ErrUnsupportedOperation`. Upgrade the runtime and restart the sandbox to use directory handles.
 
 <p className="msb-label">Parameters</p>
 
@@ -873,7 +869,7 @@ Send the EOF marker and wait for the guest to confirm; must be called to complet
 
 An owned handle to an open guest file or directory. Obtain via [`OpenFile`](#fs-openfile) or [`OpenDir`](#fs-opendir).
 
-A handle retains the run that opened it, so it stays usable after `Sandbox.Close`. There is no finalizer: call `Close` explicitly when done. A second `Close` is a no-op, and any operation after `Close` returns `ErrInvalidHandle`.
+A handle retains the run that opened it, so it stays usable after `Sandbox.Close`. Call `Close` explicitly when done. Without it, the registry holds the handle and keeps the run alive until the process exits. A second `Close` is a no-op, and any operation after `Close` returns `ErrInvalidHandle`.
 
 Operations on one handle do not queue: an overlapping call returns an error that reports the handle as busy, so serialize calls per handle. `Close` is not cancellable and waits for the guest close, matching [`FsReadStream.Close`](#fsreadstream).
 
@@ -919,6 +915,8 @@ if err := handle.SetStat(ctx, FsSetAttrs{Mode: &mode}); err != nil {
 </Accordion>
 
 Update metadata for the open entry. Nil fields in `attrs` are left unchanged, and the zero `FsSetAttrs` returns `nil` without contacting the guest. Times are carried as whole Unix seconds, so sub-second precision is truncated.
+
+Timestamp updates require a guest that applies them through the open file descriptor. Older guests return `ErrUnsupportedOperation` before applying any attributes. Upgrade the runtime and restart the sandbox to enable timestamp updates.
 
 Handle mutation is local-only because handles are local-only. A guest rejection is surfaced unchanged. After `Close`, returns `ErrInvalidHandle` even for the zero `FsSetAttrs`.
 

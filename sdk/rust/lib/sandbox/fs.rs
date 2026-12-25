@@ -423,9 +423,34 @@ impl SandboxFsOps {
 
     /// Open a directory and return an owned, run-bound handle.
     pub async fn open_dir(&self, path: &str) -> MicrosandboxResult<FsHandle> {
+        self.open_dir_on_run(path, false).await
+    }
+
+    /// Open a directory only if the guest can report metadata through its descriptor.
+    #[doc(hidden)]
+    pub async fn open_dir_with_descriptor_metadata(
+        &self,
+        path: &str,
+    ) -> MicrosandboxResult<FsHandle> {
+        self.open_dir_on_run(path, true).await
+    }
+
+    async fn open_dir_on_run(
+        &self,
+        path: &str,
+        require_descriptor_metadata: bool,
+    ) -> MicrosandboxResult<FsHandle> {
         self.require_owned_handle_support(Operation::SandboxFsOpenDir)?;
         let operation = self.prepare().await?;
         let client = Arc::new(operation.fs_agent(&self.name).await?);
+        if require_descriptor_metadata {
+            require_fs_metadata_support(
+                &client,
+                Operation::SandboxFsOpenDir,
+                "directory handle metadata",
+            )?;
+        }
+
         FsHandle::open(client, path.to_owned(), None, operation.runtime).await
     }
 
@@ -2775,6 +2800,114 @@ mod tests {
             let client = Arc::clone(&self.0);
             Box::pin(async move { Ok(AgentConnection::shared(client)) })
         }
+    }
+
+    #[tokio::test]
+    async fn directory_metadata_guard_refuses_generation_14_before_open() {
+        use microsandbox_protocol::{
+            codec,
+            fs::{FsOp, FsRequest, FsResponseData},
+        };
+
+        let (client, mut peer) = crate::test_support::agent_client_pair_with_generation(14).await;
+        let client = AgentConnection::shared(Arc::new(client));
+        let result = require_fs_metadata_support(
+            &client,
+            Operation::SandboxFsOpenDir,
+            "directory handle metadata",
+        );
+        assert!(matches!(
+            result,
+            Err(MicrosandboxError::Unsupported {
+                op: Operation::SandboxFsOpenDir,
+                ..
+            })
+        ));
+        crate::test_support::expect_silence(&mut peer).await;
+
+        let open = agent::open_dir(&client, "/tmp");
+        let guest = async {
+            let request = codec::read_message(&mut peer).await.unwrap();
+            assert_eq!(request.t, MessageType::FsRequest);
+            assert!(matches!(
+                request.payload::<FsRequest>().unwrap().op,
+                FsOp::OpenDir { .. }
+            ));
+            let response = Message::with_payload(
+                MessageType::FsResponse,
+                request.id,
+                &FsResponse {
+                    ok: true,
+                    error: None,
+                    data: Some(FsResponseData::Handle(73)),
+                },
+            )
+            .unwrap();
+            codec::write_message(&mut peer, &response).await.unwrap();
+        };
+        let (opened, ()) = tokio::join!(open, guest);
+        assert_eq!(opened.unwrap(), 73);
+    }
+
+    #[tokio::test]
+    async fn handle_timestamp_guard_refuses_mixed_update_on_generation_14() {
+        use microsandbox_protocol::{
+            codec,
+            fs::{FsOp, FsRequest},
+        };
+
+        let (client, mut peer) = crate::test_support::agent_client_pair_with_generation(14).await;
+        let client = Arc::new(AgentConnection::shared(Arc::new(client)));
+        let handle = FsHandle::new(73, client, None);
+
+        let attrs = FsSetAttrs {
+            size: Some(3),
+            mtime: Some(1_000),
+            ..Default::default()
+        };
+        let result = handle.set_stat_with_descriptor_times(attrs).await;
+        assert!(matches!(
+            result,
+            Err(MicrosandboxError::Unsupported {
+                op: Operation::SandboxFsSetStatHandle,
+                ..
+            })
+        ));
+        crate::test_support::expect_silence(&mut peer).await;
+
+        let resize = handle.set_stat_with_descriptor_times(FsSetAttrs {
+            size: Some(3),
+            ..Default::default()
+        });
+        let guest = async {
+            let request = codec::read_message(&mut peer).await.unwrap();
+            assert_eq!(request.t, MessageType::FsRequest);
+            assert!(matches!(
+                request.payload::<FsRequest>().unwrap().op,
+                FsOp::FSetStat {
+                    handle: 73,
+                    attrs: FsSetAttrs {
+                        size: Some(3),
+                        mtime: None,
+                        ..
+                    }
+                }
+            ));
+            let response = Message::with_payload(
+                MessageType::FsResponse,
+                request.id,
+                &FsResponse {
+                    ok: true,
+                    error: None,
+                    data: None,
+                },
+            )
+            .unwrap();
+            codec::write_message(&mut peer, &response).await.unwrap();
+        };
+        let (resized, ()) = tokio::join!(resize, guest);
+        resized.unwrap();
+        handle.transfer_close();
     }
 
     #[tokio::test]
