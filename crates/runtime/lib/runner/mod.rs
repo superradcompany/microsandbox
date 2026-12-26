@@ -15,6 +15,7 @@ pub mod exec_log;
 pub(crate) mod finished_ids;
 pub mod heartbeat;
 pub(crate) mod jobs;
+pub(crate) mod kvm_cpuid;
 pub(crate) mod logging;
 pub mod metrics;
 pub(crate) mod metrics_memory;
