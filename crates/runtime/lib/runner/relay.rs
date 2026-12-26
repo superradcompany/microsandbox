@@ -841,11 +841,8 @@ impl ControlWriter {
     /// Queue `core.shutdown` directly on the relay control lane without
     /// allocating an agent-relay client slot, preserving `ShutdownFence`
     /// ordering with in-flight bulk writes and notifying the runtime's drain
-    /// observer.
+    /// observer only after channel admission is guaranteed.
     pub(crate) async fn request_guest_shutdown(&self, timeout: Duration) -> Result<(), String> {
-        if self.tx.is_closed() {
-            return Err("agent relay control writer is closed".into());
-        }
         let msg = Message::with_payload(MessageType::Shutdown, 0, &())
             .map_err(|error| format!("encode guest shutdown: {error}"))?;
         let mut frame = Vec::new();
@@ -853,23 +850,52 @@ impl ControlWriter {
             .map_err(|error| format!("encode guest shutdown frame: {error}"))?;
         let mut write = ControlWrite::ordinary(Bytes::from(frame), 0, false);
         write.classify_message_order(0, None, Some(&msg));
+        let Ok(bytes) = u32::try_from(write.data.len()) else {
+            return Err("guest shutdown frame exceeds control budget".into());
+        };
+        let (byte_budget, frame_budget) = self.budgets(&write);
 
-        // Notify the runtime drain observer before handing the frame to the
-        // ring writer so EXIT_REASON_SHUTDOWN_REQUESTED cannot race guest
-        // poweroff, matching the relay client reader's core.shutdown path.
+        // Reserve control-class permits and channel capacity before mutating
+        // `stopping` or notifying `drain_tx`. Once reserved, `permit.send` is
+        // synchronous and infallible, so a timed-out or closed send can never
+        // leave `stopping = true` on a still-running sandbox.
+        let reserve = async {
+            let frame_permit = Arc::clone(frame_budget).acquire_owned().await.ok()?;
+            let byte_permit = Arc::clone(byte_budget)
+                .acquire_many_owned(bytes)
+                .await
+                .ok()?;
+            let channel_permit = self.tx.reserve().await.ok()?;
+            Some((
+                ControlAdmission {
+                    _bytes: byte_permit,
+                    _frame: frame_permit,
+                },
+                channel_permit,
+            ))
+        };
+        let reserved = tokio::time::timeout(timeout, async {
+            tokio::select! {
+                biased;
+                _ = self.tx.closed() => None,
+                reserved = reserve => reserved,
+            }
+        })
+        .await
+        .map_err(|_| "timed out queueing guest shutdown".to_string())?;
+
+        let Some((admission, channel_permit)) = reserved else {
+            return Err("agent relay control writer is closed".into());
+        };
+
+        write.admission = Some(admission);
         if let Some(drain_tx) = &self.drain_tx {
             let _ = drain_tx.try_send(());
         }
         self.exec_controls.stopping.store(true, Ordering::Release);
-
-        match tokio::time::timeout(timeout, self.send(write)).await {
-            Ok(Ok(())) => {
-                tracing::info!("agent relay: host control queued core.shutdown");
-                Ok(())
-            }
-            Ok(Err(_)) => Err("agent relay control writer is closed".into()),
-            Err(_) => Err("timed out queueing guest shutdown".into()),
-        }
+        channel_permit.send(write);
+        tracing::info!("agent relay: host control queued core.shutdown");
+        Ok(())
     }
 
     fn try_send(
@@ -12824,5 +12850,62 @@ mod tests {
         let decoded = decode_frame(&queued.data).expect("valid shutdown frame");
         assert_eq!(decoded.t, MessageType::Shutdown);
         assert_eq!(decoded.id, 0);
+    }
+
+    #[tokio::test]
+    async fn control_writer_guest_shutdown_timeout_leaves_stopping_and_drain_untouched() {
+        let (mut writer, _guest) = ControlWriter::new();
+        let (drain_tx, mut drain_rx) = mpsc::channel(1);
+        writer.drain_tx = Some(drain_tx);
+
+        // Exhaust all control frame permits so reservation times out.
+        let _exhausted = writer
+            .control_frames
+            .acquire_many(AGENT_WRITE_CONTROL_FRAMES as u32)
+            .await
+            .unwrap();
+
+        let err = writer
+            .request_guest_shutdown(Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            !writer.exec_controls.stopping.load(Ordering::Acquire),
+            "timed-out shutdown must not set stopping"
+        );
+        assert!(
+            drain_rx.try_recv().is_err(),
+            "timed-out shutdown must not notify drain"
+        );
+    }
+
+    #[tokio::test]
+    async fn workload_control_wait_for_ordinary_writer_waits_for_startup_registration() {
+        let workload = WorkloadControl::new();
+        let workload_bg = Arc::clone(&workload);
+        let (writer, _guest) = ControlWriter::new();
+        let expected_writer = writer.clone();
+
+        let waiter = tokio::spawn(async move {
+            workload
+                .wait_for_ordinary_writer(Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "waiter should block until startup completes"
+        );
+
+        workload_bg.install_ready(13, microsandbox_protocol::core::Ready::default(), false);
+        workload_bg.register_ordinary_writer(expected_writer);
+        let _rx = workload_bg.start();
+
+        let resolved = waiter
+            .await
+            .expect("waiter task")
+            .expect("writer should resolve once startup registers it");
+        assert!(!resolved.tx.is_closed());
     }
 }

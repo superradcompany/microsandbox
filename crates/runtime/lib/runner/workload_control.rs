@@ -119,19 +119,56 @@ impl WorkloadControl {
         state.ready = Some((version, ready));
         state.dual_port = dual_port;
         state.bulk_parked = !dual_port;
+        drop(state);
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn start(&self) -> mpsc::Receiver<LifecycleWrite> {
         self.state.lock().unwrap().active = true;
-        self.rx
+        let rx = self
+            .rx
             .lock()
             .unwrap()
             .take()
-            .expect("one lifecycle writer")
+            .expect("one lifecycle writer");
+        self.changed.notify_waiters();
+        rx
     }
 
     pub(crate) fn register_ordinary_writer(&self, writer: super::relay::ControlWriter) {
         self.state.lock().unwrap().ordinary_writer = Some(writer);
+        self.changed.notify_waiters();
+    }
+
+    /// Wait for the relay's ordinary control writer to become active during startup,
+    /// returning immediately once ready or when the transport closes.
+    pub(crate) async fn wait_for_ordinary_writer(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<super::relay::ControlWriter, String> {
+        let wait = async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                {
+                    let state = self.state.lock().unwrap();
+                    if state.closed {
+                        return Err("workload transport closed".into());
+                    }
+                    if state.ready.is_some()
+                        && state.active
+                        && let Some(writer) = state.ordinary_writer.clone()
+                    {
+                        return Ok(writer);
+                    }
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(timeout, wait)
+            .await
+            .map_err(|_| "timed out waiting for guest transport readiness".to_string())?
     }
 
     /// Bootstrap may write directly before Ready. Every later ordinary write joins the same FIFO.

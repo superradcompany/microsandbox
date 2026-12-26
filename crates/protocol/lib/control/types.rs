@@ -70,9 +70,6 @@ pub struct RuntimeCapabilities {
     /// Resident pause and resume are available.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pause_resume: bool,
-    /// Host-control graceful guest shutdown is available without an agent relay slot.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub guest_shutdown: bool,
     /// Explicit disk compaction is available.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_compact: bool,

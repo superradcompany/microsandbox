@@ -165,7 +165,7 @@ impl ControlOperation {
                 envelope.payload::<Empty>()?;
                 Self::PauseState
             }
-            "control.shutdown" if generation >= 2 => {
+            "control.shutdown" if generation >= 3 => {
                 envelope.payload::<Empty>()?;
                 Self::GuestShutdown
             }
@@ -196,6 +196,9 @@ impl ControlOperation {
 ///
 /// Unknown extension names remain caller-owned and therefore return `None`.
 pub fn control_message_min_generation(name: &str) -> Option<u8> {
+    if matches!(name, "control.shutdown" | "control.shutdown.result") {
+        return Some(3);
+    }
     if matches!(
         name,
         "control.jobs"
@@ -204,8 +207,6 @@ pub fn control_message_min_generation(name: &str) -> Option<u8> {
             | "control.resize.result"
             | "control.labels"
             | "control.labels.result"
-            | "control.shutdown"
-            | "control.shutdown.result"
     ) {
         return Some(2);
     }

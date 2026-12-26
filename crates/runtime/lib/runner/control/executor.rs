@@ -204,9 +204,6 @@ impl RuntimeControlExecutor {
         if matches!(command, ControlRequest::PauseState) {
             return self.pause_observation.read().unwrap().clone();
         }
-        if matches!(command, ControlRequest::GuestShutdown) {
-            return self.guest_shutdown();
-        }
         let mut state = self.state.lock().unwrap();
         let response = self.execute_locked(&mut state, command, None);
         *self.pause_observation.write().unwrap() = pause_response(&state);
@@ -504,32 +501,38 @@ impl RuntimeControlExecutor {
 
     /// Queue `core.shutdown` through the relay's ordinary control writer without
     /// consuming one of the 128 agent-relay client slots.
-    pub(crate) fn guest_shutdown(&self) -> ControlResponse {
+    ///
+    /// Waits up to the shutdown budget for the relay writer to come online during
+    /// fresh boot (`Starting`) so early stop calls do not fail prematurely.
+    pub(crate) fn guest_shutdown(&self) -> Result<(), FramedControlError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         if self
             .resident_paused
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            return control_error(
+            return Err(FramedControlError::rejected(
                 "runtime_paused",
                 "cannot gracefully stop paused sandbox; resume it first or explicitly kill it",
-            );
+            ));
         }
-        let writer = match self.signal_workload.ordinary_writer() {
-            Ok(Some(writer)) => writer,
-            _ => {
-                return control_error("runtime_closed", "guest transport is unavailable");
-            }
-        };
-        match self
+        let wait_budget = deadline.saturating_duration_since(std::time::Instant::now());
+        let writer = self
             .signal_runtime
-            .block_on(writer.request_guest_shutdown(std::time::Duration::from_secs(5)))
+            .block_on(self.signal_workload.wait_for_ordinary_writer(wait_budget))
+            .map_err(|error| FramedControlError::rejected("runtime_closed", error))?;
+        if self
+            .resident_paused
+            .load(std::sync::atomic::Ordering::Acquire)
         {
-            Ok(()) => ControlResponse {
-                ok: true,
-                ..Default::default()
-            },
-            Err(error) => control_error("guest_shutdown_failed", error),
+            return Err(FramedControlError::rejected(
+                "runtime_paused",
+                "cannot gracefully stop paused sandbox; resume it first or explicitly kill it",
+            ));
         }
+        let send_budget = deadline.saturating_duration_since(std::time::Instant::now());
+        self.signal_runtime
+            .block_on(writer.request_guest_shutdown(send_budget))
+            .map_err(|error| FramedControlError::rejected("guest_shutdown_failed", error))
     }
 
     fn execute_locked(
@@ -1196,7 +1199,6 @@ impl RuntimeControlExecutor {
                     disk_compact_owned: true,
                     root_disk_grow: true,
                     pause_resume: self.vm.clock_sync_supported(),
-                    guest_shutdown: true,
                 }),
                 ..Default::default()
             },
@@ -1215,7 +1217,6 @@ impl RuntimeControlExecutor {
             }
             ControlRequest::CpuState => cpu(self.vm.cpu_state()),
             ControlRequest::SecretsUpdate { changes } => self.handle_secrets_update(changes),
-            ControlRequest::GuestShutdown => self.guest_shutdown(),
             ControlRequest::CheckpointCreate { .. }
             | ControlRequest::DiskCheckpointCreate { .. }
             | ControlRequest::BranchCreate { .. }

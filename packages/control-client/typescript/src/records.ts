@@ -3,7 +3,7 @@ import {
 } from "@microsandbox/protocol-client";
 
 export const MIN_CONTROL_GENERATION = 1;
-export const CONTROL_GENERATION = 2;
+export const CONTROL_GENERATION = 3;
 /** Hello and welcome envelopes keep their generation-one bootstrap encoding. */
 export const CONTROL_HANDSHAKE_GENERATION = 1;
 export const CONTROL_PROTOCOL = "msb.control";
@@ -18,6 +18,10 @@ export const CONTROL_GENERATION_TWO_MESSAGES = [
   "control.branch.create", "control.branch.result", "control.pause", "control.resume",
   "control.pause.state", "control.root-disk.grow", "control.root-disk.state",
   "control.disk.compact", "control.disk.compact.result",
+] as const;
+/** Application messages introduced by framed control generation three. */
+export const CONTROL_GENERATION_THREE_MESSAGES = [
+  "control.shutdown", "control.shutdown.result",
 ] as const;
 
 export type ControlHello = {
@@ -35,7 +39,7 @@ export type RuntimeCapabilities = Capabilities & {
   configuration_freeze_resources?: boolean;
   configuration_storage?: boolean;
   guest_flush_policy?: boolean; optional_disk_integrity?: boolean; branch_create?: boolean;
-  branch_memfd?: boolean; pause_resume?: boolean; guest_shutdown?: boolean; disk_compact?: boolean;
+  branch_memfd?: boolean; pause_resume?: boolean; disk_compact?: boolean;
   disk_compact_owned?: boolean; checkpoint_create?: boolean; disk_checkpoint_create?: boolean;
 };
 /** Every memory observation is bigint, including zero and small values. */
@@ -180,7 +184,6 @@ export function decodeRuntimeCapabilities(bytes: Uint8Array): RuntimeCapabilitie
     root_disk_grow: optional("root_disk_grow"), guest_flush_policy: optional("guest_flush_policy"),
     optional_disk_integrity: optional("optional_disk_integrity"), branch_create: optional("branch_create"),
     branch_memfd: optional("branch_memfd"), pause_resume: optional("pause_resume"),
-    guest_shutdown: optional("guest_shutdown"),
     disk_compact: optional("disk_compact"), disk_compact_owned: optional("disk_compact_owned"),
     cpu_resize: readBool(required(fields, "cpu_resize")), memory_resize: readBool(required(fields, "memory_resize")),
     secrets_update: readBool(required(fields, "secrets_update")), checkpoint_create: optional("checkpoint_create"),

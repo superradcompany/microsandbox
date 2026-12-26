@@ -788,12 +788,11 @@ impl LocalContext {
         // Verify identity before probing the name-addressed control endpoint.
         self.sandbox_handle_state(name, Some(expected_id)).await?;
 
-        // Prefer the host control socket when supported so graceful shutdown
+        // Prefer the host control socket (generation 3+) so graceful shutdown
         // still succeeds when all 128 agent-relay client slots are occupied.
         match self.control_session_while_starting(name).await {
             Ok(Some(session))
-                if session.matches_sandbox(expected_id)
-                    && session.capabilities().guest_shutdown =>
+                if session.matches_sandbox(expected_id) && session.supports_guest_shutdown() =>
             {
                 self.sandbox_handle_state(name, Some(expected_id)).await?;
                 session

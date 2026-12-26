@@ -167,6 +167,14 @@ impl ControlConnection {
         }
     }
 
+    /// Negotiated framed control generation, or `None` when using legacy JSON.
+    pub fn generation(&self) -> Option<u8> {
+        match &self.inner.selected {
+            Selected::Framed(client) => Some(client.ready().welcome.generation),
+            Selected::Json(_) => None,
+        }
+    }
+
     /// Capability snapshot validated during discovery. Reading it performs no
     /// I/O; use GetCapabilities to explicitly request a fresh observation.
     pub fn capabilities(&self) -> &crate::Capabilities {

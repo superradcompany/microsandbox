@@ -321,7 +321,7 @@ fn neutral_envelope_preserves_existing_agent_encoding() {
         assert_eq!(agent_bytes, neutral_bytes, "agent generation {generation}");
     }
     assert_eq!(
-        CONTROL_GENERATION, 2,
+        CONTROL_GENERATION, 3,
         "agent observations must not bump control generation"
     );
 }
@@ -454,7 +454,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
             welcome.max_frame_size,
             welcome.max_in_flight
         ),
-        (2, 8192, 4)
+        (3, 8192, 4)
     );
     welcome.validate_for(&hello).unwrap();
     let mut bad = welcome.clone();
@@ -466,7 +466,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
     bad = welcome;
     bad.generation = 8;
     assert!(bad.validate_for(&hello).is_err());
-    hello.min_generation = 3;
+    hello.min_generation = 4;
     assert_eq!(
         ControlWelcome::negotiate(&hello, 64).unwrap_err().code,
         "unsupported_generation"
@@ -654,18 +654,28 @@ fn generation_two_inventory_and_requests_are_additive() {
             },
         )
         .unwrap(),
-        Envelope::new(2, "control.shutdown", &Empty {}).unwrap(),
     ];
-    assert_eq!(control_message_min_generation("control.shutdown"), Some(2));
-    assert_eq!(
-        control_message_min_generation("control.shutdown.result"),
-        Some(2)
-    );
     for request in requests {
         assert!(ControlOperation::from_envelope(&request, 2).is_ok());
         let mut generation_one = request;
         generation_one.v = 1;
         assert!(ControlOperation::from_envelope(&generation_one, 1).is_err());
+    }
+
+    assert_eq!(control_message_min_generation("control.shutdown"), Some(3));
+    assert_eq!(
+        control_message_min_generation("control.shutdown.result"),
+        Some(3)
+    );
+    let shutdown = Envelope::new(3, "control.shutdown", &Empty {}).unwrap();
+    assert!(matches!(
+        ControlOperation::from_envelope(&shutdown, 3),
+        Ok(ControlOperation::GuestShutdown)
+    ));
+    for older in [1u8, 2u8] {
+        let mut rejected = shutdown.clone();
+        rejected.v = older;
+        assert!(ControlOperation::from_envelope(&rejected, older).is_err());
     }
 }
 

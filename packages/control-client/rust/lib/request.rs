@@ -396,7 +396,7 @@ impl Request<ControlProtocol> for ShutdownGuest {
     }
 
     fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
-        checked(response, 2, "control.shutdown.result")
+        checked(response, 3, "control.shutdown.result")
     }
 }
 
@@ -571,13 +571,13 @@ impl CompatibleControlRequest for GetPauseState {
 
 impl CompatibleControlRequest for ShutdownGuest {
     fn min_generation(&self) -> u8 {
-        2
+        3
     }
     fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
-        json_operation("guest_shutdown")
+        Err(ControlClientError::UnsupportedMode)
     }
-    fn decode_compatibility_json(&self, reply: JsonReply) -> ControlClientResult<Self::Response> {
-        reply.checked(|_| Some(Empty {}))
+    fn decode_compatibility_json(&self, _reply: JsonReply) -> ControlClientResult<Self::Response> {
+        Err(ControlClientError::UnsupportedMode)
     }
 }
 

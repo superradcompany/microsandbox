@@ -223,6 +223,21 @@ impl Handler for ControlContext {
     }
 
     fn handle(&self, request: ControlOperation, generation: u8) -> Response {
+        if matches!(request, ControlOperation::GuestShutdown) {
+            return match self.executor.guest_shutdown() {
+                Ok(()) => Response {
+                    json: JsonControlResponse {
+                        ok: true,
+                        ..Default::default()
+                    },
+                    framed: Reply::GuestShutdown,
+                },
+                Err(error) => {
+                    let legacy = error.message.clone();
+                    Response::error(error, legacy)
+                }
+            };
+        }
         // Both transports enter the release's executor. Framed traffic cannot
         // bypass a checkpoint, resident pause, or revision ownership fence.
         let mutation = !matches!(
@@ -233,7 +248,6 @@ impl Handler for ControlContext {
                     | ControlRequest::CpuState
             ) | ControlOperation::PauseState
         );
-        let is_guest_shutdown = matches!(request, ControlOperation::GuestShutdown);
         let command = match operation_to_legacy(request) {
             Ok(command) => command,
             Err(error) => return Response::error(error, "invalid control request payload"),
@@ -289,7 +303,6 @@ impl Handler for ControlContext {
                 branch_create: caps.branch_create,
                 branch_memfd: caps.branch_memfd,
                 pause_resume: caps.pause_resume,
-                guest_shutdown: caps.guest_shutdown,
                 disk_compact: caps.disk_compact,
                 disk_compact_owned: caps.disk_compact_owned,
                 cpu_resize: caps.cpu_resize,
@@ -343,8 +356,6 @@ impl Handler for ControlContext {
             })
         } else if let Some(result) = result.compaction {
             Reply::DiskCompact(result)
-        } else if is_guest_shutdown {
-            Reply::GuestShutdown
         } else {
             Reply::Error(ControlError::rejected(
                 "invalid_response",
@@ -430,7 +441,12 @@ fn operation_to_legacy(
         },
         ControlOperation::Resume => Legacy::Resume,
         ControlOperation::PauseState => Legacy::PauseState,
-        ControlOperation::GuestShutdown => Legacy::GuestShutdown,
+        ControlOperation::GuestShutdown => {
+            return Err(ControlError::rejected(
+                "unsupported_operation",
+                "guest shutdown requires framed control generation 3",
+            ));
+        }
         ControlOperation::RootDiskGrow(request) => Legacy::RootDiskGrow {
             size_bytes: request.size_bytes,
         },
