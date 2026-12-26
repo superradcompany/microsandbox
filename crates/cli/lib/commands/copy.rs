@@ -712,9 +712,46 @@ async fn sandbox_destination(
 
 /// Resolve a local destination using cp-style "existing directory means copy into it" behavior.
 async fn local_destination(dst: &Path, basename: &str) -> anyhow::Result<PathBuf> {
+    let trailing_separator = has_trailing_separator(dst);
     match tokio::fs::symlink_metadata(dst).await {
         Ok(metadata) if metadata.is_dir() => Ok(dst.join(basename)),
-        _ => Ok(dst.to_path_buf()),
+        Ok(_) if trailing_separator => {
+            anyhow::bail!("copy destination {} is not a directory", dst.display())
+        }
+        Ok(_) => Ok(dst.to_path_buf()),
+        Err(error) if trailing_separator => {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow::bail!(
+                    "copy destination directory {} does not exist",
+                    dst.display()
+                );
+            }
+            if error.kind() == std::io::ErrorKind::NotADirectory {
+                anyhow::bail!("copy destination {} is not a directory", dst.display());
+            }
+            Err(error).with_context(|| format!("inspect copy destination {}", dst.display()))
+        }
+        Err(_) => Ok(dst.to_path_buf()),
+    }
+}
+
+fn has_trailing_separator(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().ends_with(b"/")
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .last()
+            .is_some_and(|unit| unit == u16::from(b'/') || unit == u16::from(b'\\'))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.as_os_str().to_string_lossy().ends_with('/')
     }
 }
 
