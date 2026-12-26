@@ -137,22 +137,42 @@ impl GlobalConfigPatch {
         if let Some(retention) = raw.get("events") {
             saved["events"] = retention.clone();
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
+        let serialized = format!("{}\n", serde_json::to_string_pretty(&saved)?);
+        let tmp_path = path.with_file_name(format!(
+            ".{}.tmp.{:032x}",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("config"),
+            rand::random::<u128>()
+        ));
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            microsandbox_utils::private_file::create_private_dir_all(parent).map_err(|error| {
                 MicrosandboxError::Custom(format!(
                     "failed to create config directory `{}`: {error}",
                     parent.display()
                 ))
             })?;
         }
-        fs::write(path, format!("{}\n", serde_json::to_string_pretty(&saved)?)).map_err(
-            |error| {
-                MicrosandboxError::Custom(format!(
-                    "failed to write config `{}`: {error}",
-                    path.display()
-                ))
-            },
-        )?;
+
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+
+            let mut file = microsandbox_utils::private_file::create_new(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(MicrosandboxError::Custom(format!(
+                "failed to write config `{}`: {error}",
+                path.display()
+            )));
+        }
         Ok(())
     }
 
@@ -477,6 +497,57 @@ mod tests {
         fs::write(&path, format!(r#"{{"overrides":{flat}}}"#)).unwrap();
         let error = ManagedConfig::load(Some(&path)).err().unwrap();
         assert!(error.to_string().contains("sandbox_defaults.events.record"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_user_config_is_private_and_atomically_replaces_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("nested");
+        fs::create_dir(&config_dir).unwrap();
+        let path = config_dir.join("config.json");
+        fs::write(&path, r#"{"version":1,"sandbox_defaults":{"cpus":2}}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let patch = GlobalConfigPatch::load_from(&path).unwrap();
+        patch.save_to(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(&config_dir).unwrap().count(), 1);
+
+        let fresh_dir = dir.path().join("fresh");
+        let fresh = fresh_dir.join("config.json");
+        GlobalConfigPatch::default().save_to(&fresh).unwrap();
+        assert_eq!(
+            fs::metadata(&fresh_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let target = dir.path().join("target.json");
+        fs::write(&target, r#"{"version":1}"#).unwrap();
+        let link = dir.path().join("linked.json");
+        symlink(&target, &link).unwrap();
+        GlobalConfigPatch::default().save_to(&link).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"version":1}"#);
+        assert!(
+            !fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            GlobalConfigPatch::read_json(&link).unwrap(),
+            serde_json::json!({"version":1})
+        );
     }
 
     #[cfg(unix)]
