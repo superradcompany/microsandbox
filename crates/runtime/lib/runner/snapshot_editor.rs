@@ -63,9 +63,19 @@ pub fn enter_snapshot_editor(
         false,
         microsandbox_protocol::FS_STATE_LIMIT_DEFAULT_MIB as usize * 1024 * 1024,
     )?;
+    let editor_cmdline = snapshot_editor_kernel_cmdline(
+        crate::runner::kvm_cpuid::host_has_inconsistent_xtile_cpuid(),
+    );
     let mut vm = VmBuilder::new()
         .machine(|m| m.vcpus(1).memory_mib(256))
-        .kernel(|k| k.krunfw_path(firmware))
+        .kernel(|k| {
+            let k = k.krunfw_path(firmware);
+            if let Some(cmdline) = editor_cmdline {
+                k.cmdline(cmdline)
+            } else {
+                k
+            }
+        })
         .fs(|f| f.tag("/dev/root").custom(Box::new(fs)))
         .exec(|e| e.args([microsandbox_protocol::snapshot_patch::BOOT_ARG]));
     #[cfg(windows)]
@@ -95,5 +105,24 @@ pub fn enter_snapshot_editor(
     match vm.enter() {
         Ok(never) => match never {},
         Err(e) => Err(RuntimeError::Custom(format!("enter editor VM: {e}"))),
+    }
+}
+
+/// Optional kernel command-line override for the snapshot editor microVM.
+fn snapshot_editor_kernel_cmdline(disable_amx: bool) -> Option<&'static str> {
+    disable_amx.then_some(crate::runner::kvm_cpuid::DISABLE_AMX_KERNEL_CMDLINE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snapshot_editor_kernel_cmdline;
+
+    #[test]
+    fn snapshot_editor_disables_amx_only_when_requested() {
+        assert_eq!(snapshot_editor_kernel_cmdline(false), None);
+        assert_eq!(
+            snapshot_editor_kernel_cmdline(true),
+            Some(crate::runner::kvm_cpuid::DISABLE_AMX_KERNEL_CMDLINE)
+        );
     }
 }

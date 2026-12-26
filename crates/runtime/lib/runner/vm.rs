@@ -2195,7 +2195,8 @@ fn build_vm(
     #[cfg(windows)]
     let bind_identity_map = BindIdentityMapRegistration::new();
 
-    let kernel_cmdline = agent_kernel_cmdline(vm.thp, config.agent_transport);
+    let disable_amx = super::kvm_cpuid::host_has_inconsistent_xtile_cpuid();
+    let kernel_cmdline = agent_kernel_cmdline(vm.thp, config.agent_transport, disable_amx);
     let device_state_limits =
         msb_krun::DeviceStateLimits::default().with_fs_state_limit(vm.fs_state_limit());
     let mut builder = VmBuilder::new()
@@ -4257,11 +4258,16 @@ fn thp_kernel_cmdline(policy: microsandbox_types::TransparentHugePagePolicy) -> 
 fn agent_kernel_cmdline(
     thp: microsandbox_types::TransparentHugePagePolicy,
     transport: AgentTransportProfile,
+    disable_amx: bool,
 ) -> String {
     let mut cmdline = thp_kernel_cmdline(thp);
     if transport.offers_dual_port() {
         cmdline.push(' ');
         cmdline.push_str(microsandbox_protocol::AGENT_TRANSPORT_DUAL_PORT_CMDLINE);
+    }
+    if disable_amx {
+        cmdline.push(' ');
+        cmdline.push_str(super::kvm_cpuid::DISABLE_AMX_KERNEL_CMDLINE);
     }
     cmdline
 }
@@ -4608,13 +4614,24 @@ mod tests {
         let auto = agent_kernel_cmdline(
             TransparentHugePagePolicy::Madvise,
             AgentTransportProfile::Auto,
+            false,
         );
         let forced_combined = agent_kernel_cmdline(
             TransparentHugePagePolicy::Madvise,
             AgentTransportProfile::Combined,
+            false,
         );
         assert!(auto.contains(microsandbox_protocol::AGENT_TRANSPORT_DUAL_PORT_CMDLINE));
         assert!(!forced_combined.contains("microsandbox.agent_transport="));
+        assert!(!auto.contains("clearcpuid="));
+
+        let amx_disabled = agent_kernel_cmdline(
+            TransparentHugePagePolicy::Madvise,
+            AgentTransportProfile::Auto,
+            true,
+        );
+        assert!(amx_disabled.contains(crate::runner::kvm_cpuid::DISABLE_AMX_KERNEL_CMDLINE));
+        assert!(amx_disabled.contains(microsandbox_protocol::AGENT_TRANSPORT_DUAL_PORT_CMDLINE));
     }
 
     #[test]
