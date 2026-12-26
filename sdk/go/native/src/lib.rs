@@ -1528,8 +1528,11 @@ fn apply_network(
         bulk_deny.push(Rule::deny_egress(Destination::Domain(domain)));
     }
     for s in &net.deny_domain_suffixes {
-        let suffix = s
+        let suffix: microsandbox_network::policy::DomainName = s
             .parse()
+            .map_err(|e| FfiError::invalid_argument(format!("deny_domain_suffixes[{s:?}]: {e}")))?;
+        let suffix = suffix
+            .try_into_suffix()
             .map_err(|e| FfiError::invalid_argument(format!("deny_domain_suffixes[{s:?}]: {e}")))?;
         bulk_deny.push(Rule::deny_egress(Destination::DomainSuffix(suffix)));
     }
@@ -1800,7 +1803,10 @@ fn parse_destination(
         Some("multicast") => Destination::Group(DestinationGroup::Multicast),
         Some("host") => Destination::Group(DestinationGroup::Host),
         Some(s) if s.starts_with('.') => {
-            let name = s.parse().map_err(|e| {
+            let name: microsandbox_network::policy::DomainName = s.parse().map_err(|e| {
+                FfiError::invalid_argument(format!("invalid domain suffix {s:?}: {e}"))
+            })?;
+            let name = name.try_into_suffix().map_err(|e| {
                 FfiError::invalid_argument(format!("invalid domain suffix {s:?}: {e}"))
             })?;
             Destination::DomainSuffix(name)
@@ -8956,6 +8962,19 @@ mod tests {
                 assert_eq!(cidr.to_string(), "2001:4860:4860::8888/128");
             }
             other => panic!("expected CIDR destination, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_destination_suffix_rejects_single_label() {
+        assert!(parse_destination(Some(".local")).is_err());
+        let destination =
+            parse_destination(Some(".example.com")).unwrap_or_else(|e| panic!("{}", e.message));
+        match destination {
+            microsandbox_network::policy::Destination::DomainSuffix(name) => {
+                assert_eq!(name.as_str(), "example.com");
+            }
+            other => panic!("expected domain suffix destination, got {other:?}"),
         }
     }
 

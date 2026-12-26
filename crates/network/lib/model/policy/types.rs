@@ -176,7 +176,6 @@ pub enum Destination {
     Group(DestinationGroup),
 }
 
-/// Pre-defined destination groups.
 ///
 /// Categories are disjoint with one exception: `Metadata` is a single IP
 /// (`169.254.169.254`) that also falls inside the `LinkLocal` range.
@@ -915,7 +914,7 @@ impl NetworkPolicy {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.prepend_egress_rules(names, |d| Rule::deny_egress(Destination::Domain(d)))
+        self.prepend_egress_rules(names, false, |d| Rule::deny_egress(Destination::Domain(d)))
     }
 
     /// Prepend `allow Domain(name)` egress rules.
@@ -924,7 +923,7 @@ impl NetworkPolicy {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.prepend_egress_rules(names, |d| Rule::allow_egress(Destination::Domain(d)))
+        self.prepend_egress_rules(names, false, |d| Rule::allow_egress(Destination::Domain(d)))
     }
 
     /// Prepend `deny DomainSuffix(suffix)` egress rules. Suffixes
@@ -934,7 +933,7 @@ impl NetworkPolicy {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.prepend_egress_rules(suffixes, |d| {
+        self.prepend_egress_rules(suffixes, true, |d| {
             Rule::deny_egress(Destination::DomainSuffix(d))
         })
     }
@@ -945,7 +944,7 @@ impl NetworkPolicy {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.prepend_egress_rules(suffixes, |d| {
+        self.prepend_egress_rules(suffixes, true, |d| {
             Rule::allow_egress(Destination::DomainSuffix(d))
         })
     }
@@ -953,6 +952,7 @@ impl NetworkPolicy {
     fn prepend_egress_rules<I, S, F>(
         mut self,
         names: I,
+        require_suffix: bool,
         mk_rule: F,
     ) -> Result<Self, DomainNameError>
     where
@@ -963,6 +963,11 @@ impl NetworkPolicy {
         let mut new_rules = Vec::new();
         for name in names {
             let domain: DomainName = name.as_ref().parse()?;
+            let domain = if require_suffix {
+                domain.try_into_suffix()?
+            } else {
+                domain
+            };
             new_rules.push(mk_rule(domain));
         }
         new_rules.extend(std::mem::take(&mut self.rules));
@@ -1386,6 +1391,39 @@ mod tests {
         assert!(matches!(
             policy.rules[1].destination,
             Destination::Group(DestinationGroup::Public)
+        ));
+    }
+
+    #[test]
+    fn domain_suffix_helpers_reject_single_label_without_breaking_legacy_decode() {
+        for raw in ["com", "internal", "local."] {
+            let error = NetworkPolicy::none().allow_domain_suffix(raw).unwrap_err();
+            assert!(
+                matches!(error, DomainNameError::SuffixTooBroad { .. }),
+                "{raw}: {error}"
+            );
+            assert!(NetworkPolicy::none().deny_domain_suffix(raw).is_err());
+            // Existing saved sandboxes and older SDK launch configs may still
+            // carry a single-label suffix; decoding must keep working.
+            let decoded =
+                serde_json::from_str::<Destination>(&format!(r#"{{"domain_suffix":"{raw}"}}"#))
+                    .unwrap();
+            assert!(matches!(
+                decoded,
+                Destination::DomainSuffix(name) if name.as_str() == raw.trim_end_matches('.')
+            ));
+        }
+
+        assert!(
+            NetworkPolicy::none()
+                .allow_domain_suffix("example.com")
+                .is_ok()
+        );
+        let suffix =
+            serde_json::from_str::<Destination>(r#"{"domain_suffix":"example.com"}"#).unwrap();
+        assert!(matches!(
+            suffix,
+            Destination::DomainSuffix(name) if name.as_str() == "example.com"
         ));
     }
 
