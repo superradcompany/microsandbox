@@ -1793,7 +1793,10 @@ fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolic
     }
     if let Some(suffixes) = extract_opt::<Vec<String>>(net, "deny_domain_suffixes")? {
         for s in suffixes {
-            let suffix = s.parse().map_err(|e| {
+            let suffix: microsandbox_network::policy::DomainName = s.parse().map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("deny_domain_suffixes[{s:?}]: {e}"))
+            })?;
+            let suffix = suffix.try_into_suffix().map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!("deny_domain_suffixes[{s:?}]: {e}"))
             })?;
             bulk_deny_rules.push(microsandbox_network::policy::Rule::deny_egress(
@@ -2774,7 +2777,10 @@ fn parse_domain_destination(raw: &str) -> PyResult<microsandbox_network::policy:
 fn parse_domain_suffix_destination(
     raw: &str,
 ) -> PyResult<microsandbox_network::policy::Destination> {
-    let name = raw.parse().map_err(|e| {
+    let name: microsandbox_network::policy::DomainName = raw.parse().map_err(|e| {
+        pyo3::exceptions::PyValueError::new_err(format!("invalid domain suffix {raw:?}: {e}"))
+    })?;
+    let name = name.try_into_suffix().map_err(|e| {
         pyo3::exceptions::PyValueError::new_err(format!("invalid domain suffix {raw:?}: {e}"))
     })?;
     Ok(microsandbox_network::policy::Destination::DomainSuffix(
@@ -3220,6 +3226,28 @@ pub(crate) mod tests {
             for value in ["", "typo", "65536", "-1", "1.5", "9000-8000", "1-2-3"] {
                 assert!(parse_policy_port(value).is_err(), "{value}");
             }
+        });
+    }
+
+    #[test]
+    fn single_label_domain_suffixes_are_rejected_at_parse_time() {
+        let _guard = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            for suffix in ["com", ".local", "internal."] {
+                assert!(parse_domain_suffix_destination(suffix).is_err(), "{suffix}");
+            }
+            assert!(parse_domain_suffix_destination("example.com").is_ok());
+
+            let network = PyDict::new(py);
+            network
+                .set_item("deny_domain_suffixes", vec!["local".to_string()])
+                .unwrap();
+            let error = match parse_network_policy(&network) {
+                Err(error) => error,
+                Ok(_) => panic!("single-label suffix must be rejected"),
+            };
+            assert!(error.to_string().contains("single DNS label"), "{error}");
         });
     }
 
