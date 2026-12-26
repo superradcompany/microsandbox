@@ -88,6 +88,10 @@ impl ControlSession {
         *self.connection.runtime_capabilities()
     }
 
+    pub(crate) fn matches_sandbox(&self, sandbox_id: i32) -> bool {
+        self.entry.key.sandbox_id == sandbox_id
+    }
+
     /// Read-only capability selection; never treat a mutation failure as a fallback signal.
     pub(crate) async fn label_update_owner(&self) -> Result<Option<LabelUpdateOwner>, SharedError> {
         if self.connection.mode() == ControlMode::Json {

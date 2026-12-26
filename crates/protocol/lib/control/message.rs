@@ -105,6 +105,8 @@ pub enum ControlOperation {
     Resume,
     /// Inspect resident pause state.
     PauseState,
+    /// Request graceful guest poweroff without consuming an agent relay slot.
+    GuestShutdown,
     /// Grow the root disk and filesystem.
     RootDiskGrow(RootDiskGrow),
     /// Compact selected owned disk chains.
@@ -163,6 +165,10 @@ impl ControlOperation {
                 envelope.payload::<Empty>()?;
                 Self::PauseState
             }
+            "control.shutdown" if generation >= 2 => {
+                envelope.payload::<Empty>()?;
+                Self::GuestShutdown
+            }
             "control.root-disk.grow" if generation >= 2 => Self::RootDiskGrow(envelope.payload()?),
             "control.disk.compact" if generation >= 2 => {
                 // The selector is itself a tagged record. Validate it before serde can collapse
@@ -198,6 +204,8 @@ pub fn control_message_min_generation(name: &str) -> Option<u8> {
             | "control.resize.result"
             | "control.labels"
             | "control.labels.result"
+            | "control.shutdown"
+            | "control.shutdown.result"
     ) {
         return Some(2);
     }

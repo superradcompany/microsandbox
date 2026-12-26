@@ -70,6 +70,9 @@ pub struct ResumeRuntime;
 /// Inspect resident pause state.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GetPauseState;
+/// Request graceful guest poweroff without consuming an agent relay slot.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShutdownGuest;
 /// Grow the owned root disk and filesystem.
 #[derive(Debug, Clone, Copy)]
 pub struct GrowRootDisk(pub RootDiskGrow);
@@ -384,6 +387,19 @@ impl Request<ControlProtocol> for GetPauseState {
     }
 }
 
+impl Request<ControlProtocol> for ShutdownGuest {
+    type Response = Empty;
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared("control.shutdown", &Empty {})
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        checked(response, 2, "control.shutdown.result")
+    }
+}
+
 macro_rules! compatible_v2 {
     ($request:ty, $json:expr, $decode:expr $(, $configuration:expr, $storage:expr, $block:expr, $exec_limits:expr, $freeze:expr)?) => {
         impl CompatibleControlRequest for $request {
@@ -550,6 +566,18 @@ impl CompatibleControlRequest for GetPauseState {
     }
     fn decode_compatibility_json(&self, reply: JsonReply) -> ControlClientResult<Self::Response> {
         decode_json_field(reply, "pause")
+    }
+}
+
+impl CompatibleControlRequest for ShutdownGuest {
+    fn min_generation(&self) -> u8 {
+        2
+    }
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        json_operation("guest_shutdown")
+    }
+    fn decode_compatibility_json(&self, reply: JsonReply) -> ControlClientResult<Self::Response> {
+        reply.checked(|_| Some(Empty {}))
     }
 }
 

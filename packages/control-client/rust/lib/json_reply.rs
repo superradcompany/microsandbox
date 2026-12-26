@@ -140,6 +140,7 @@ pub(crate) fn capabilities(value: &JsonValue) -> Option<RuntimeCapabilities> {
         branch_create: optional("branch_create")?,
         branch_memfd: optional("branch_memfd")?,
         pause_resume: optional("pause_resume")?,
+        guest_shutdown: optional("guest_shutdown")?,
         disk_compact: optional("disk_compact")?,
         disk_compact_owned: optional("disk_compact_owned")?,
         cpu_resize: value.get("cpu_resize")?.as_bool()?,

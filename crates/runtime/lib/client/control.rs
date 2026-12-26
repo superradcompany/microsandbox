@@ -104,6 +104,8 @@ pub enum ControlRequest {
     Resume,
     /// Inspect user pause and full-capture availability without entering the guest.
     PauseState,
+    /// Request graceful guest poweroff without consuming an agent relay slot.
+    GuestShutdown,
     /// Grow the owned root disk and mounted ext4 filesystem without rebooting.
     RootDiskGrow {
         /// Target capacity in bytes.
@@ -364,6 +366,9 @@ pub struct ControlCapabilities {
     /// Resident pause/resume with identity-preserving clock correction.
     #[serde(default)]
     pub pause_resume: bool,
+    /// Host-control graceful guest shutdown without consuming an agent relay slot.
+    #[serde(default)]
+    pub guest_shutdown: bool,
     /// Host control supports root growth; guest capability is checked before mutation.
     #[serde(default)]
     pub root_disk_grow: bool,
@@ -584,6 +589,7 @@ mod tests {
                 branch_create: true,
                 branch_memfd: false,
                 pause_resume: true,
+                guest_shutdown: true,
                 disk_compact: true,
                 disk_compact_owned: true,
             }),

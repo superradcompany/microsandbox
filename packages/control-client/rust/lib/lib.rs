@@ -33,5 +33,5 @@ pub use request::{
     CompactDisks, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint, GetCapabilities,
     GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities, GrowRootDisk, ManageJob,
     ManageLabels, ManageResize, PauseRuntime, ResumeRuntime, SetCpuTarget, SetMemoryTarget,
-    UpdateSecrets,
+    ShutdownGuest, UpdateSecrets,
 };

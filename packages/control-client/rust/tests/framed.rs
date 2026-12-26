@@ -588,3 +588,35 @@ fn resize_extension_is_opt_in_and_has_no_legacy_mutation_fallback() {
     let decoded: ResizeRequest = wire::decode_record(&request.message().unwrap().payload).unwrap();
     assert_eq!(decoded, request.0);
 }
+
+#[test]
+fn shutdown_guest_round_trips_framed_and_json_and_capability_defaults_off() {
+    let legacy: RuntimeCapabilities =
+        serde_json::from_str(r#"{"cpu_resize":true,"memory_resize":true,"secrets_update":false}"#)
+            .unwrap();
+    assert!(!legacy.guest_shutdown);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("guest_shutdown")
+            .is_none()
+    );
+
+    let encoded = ShutdownGuest.message().unwrap();
+    assert_eq!(encoded.message_type, "control.shutdown");
+    assert_eq!(
+        ShutdownGuest
+            .decode(message_at(2, "control.shutdown.result", &Empty {}))
+            .unwrap(),
+        Empty {}
+    );
+    assert_eq!(
+        String::from_utf8(ShutdownGuest.compatibility_json_bytes().unwrap().to_vec()).unwrap(),
+        r#"{"op":"guest_shutdown"}"#
+    );
+    let json_reply = JsonReply::parse(br#"{"ok":true}"#.to_vec()).unwrap();
+    assert_eq!(
+        ShutdownGuest.decode_compatibility_json(json_reply).unwrap(),
+        Empty {}
+    );
+}

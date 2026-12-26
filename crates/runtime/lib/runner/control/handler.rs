@@ -107,6 +107,7 @@ pub(crate) enum Reply {
     DiskCheckpoint(DiskCheckpointState),
     Branch(BranchResult),
     Pause(PauseState),
+    GuestShutdown,
     RootDisk(RootDiskState),
     DiskCompact(DiskCompactionResult),
     Error(ControlError),
@@ -167,6 +168,7 @@ impl Reply {
             }
             Self::Branch(value) => Envelope::new(generation, "control.branch.result", value),
             Self::Pause(value) => Envelope::new(generation, "control.pause.state", value),
+            Self::GuestShutdown => Envelope::new(generation, "control.shutdown.result", &Empty {}),
             Self::RootDisk(value) => Envelope::new(generation, "control.root-disk.state", value),
             Self::DiskCompact(value) => {
                 Envelope::new(generation, "control.disk.compact.result", value)
@@ -231,6 +233,7 @@ impl Handler for ControlContext {
                     | ControlRequest::CpuState
             ) | ControlOperation::PauseState
         );
+        let is_guest_shutdown = matches!(request, ControlOperation::GuestShutdown);
         let command = match operation_to_legacy(request) {
             Ok(command) => command,
             Err(error) => return Response::error(error, "invalid control request payload"),
@@ -286,6 +289,7 @@ impl Handler for ControlContext {
                 branch_create: caps.branch_create,
                 branch_memfd: caps.branch_memfd,
                 pause_resume: caps.pause_resume,
+                guest_shutdown: caps.guest_shutdown,
                 disk_compact: caps.disk_compact,
                 disk_compact_owned: caps.disk_compact_owned,
                 cpu_resize: caps.cpu_resize,
@@ -339,6 +343,8 @@ impl Handler for ControlContext {
             })
         } else if let Some(result) = result.compaction {
             Reply::DiskCompact(result)
+        } else if is_guest_shutdown {
+            Reply::GuestShutdown
         } else {
             Reply::Error(ControlError::rejected(
                 "invalid_response",
@@ -424,6 +430,7 @@ fn operation_to_legacy(
         },
         ControlOperation::Resume => Legacy::Resume,
         ControlOperation::PauseState => Legacy::PauseState,
+        ControlOperation::GuestShutdown => Legacy::GuestShutdown,
         ControlOperation::RootDiskGrow(request) => Legacy::RootDiskGrow {
             size_bytes: request.size_bytes,
         },

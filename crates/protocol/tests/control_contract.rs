@@ -654,7 +654,13 @@ fn generation_two_inventory_and_requests_are_additive() {
             },
         )
         .unwrap(),
+        Envelope::new(2, "control.shutdown", &Empty {}).unwrap(),
     ];
+    assert_eq!(control_message_min_generation("control.shutdown"), Some(2));
+    assert_eq!(
+        control_message_min_generation("control.shutdown.result"),
+        Some(2)
+    );
     for request in requests {
         assert!(ControlOperation::from_envelope(&request, 2).is_ok());
         let mut generation_one = request;

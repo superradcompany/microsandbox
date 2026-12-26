@@ -439,8 +439,9 @@ impl LocalContext {
                 "cannot gracefully stop paused sandbox {name:?}; resume it first or explicitly kill it"
             )));
         }
+        let shutdown_result = self.request_agent_shutdown(name, model.id).await;
         self.invalidate_control_session(model.id);
-        self.request_agent_shutdown(name, model.id).await?;
+        shutdown_result?;
         if model.status == SandboxStatus::Running {
             Self::mark_sandbox_draining_if_running(self.db().await?.write(), model.id).await?;
         }
@@ -782,8 +783,44 @@ impl LocalContext {
         Ok((out, next_cursor))
     }
 
-    /// Connect to the named sandbox's agent endpoint and send `core.shutdown`.
+    /// Connect to the named sandbox's host-control or agent endpoint and send `core.shutdown`.
     async fn request_agent_shutdown(&self, name: &str, expected_id: i32) -> MicrosandboxResult<()> {
+        // Verify identity before probing the name-addressed control endpoint.
+        self.sandbox_handle_state(name, Some(expected_id)).await?;
+
+        // Prefer the host control socket when supported so graceful shutdown
+        // still succeeds when all 128 agent-relay client slots are occupied.
+        match self.control_session_while_starting(name).await {
+            Ok(Some(session))
+                if session.matches_sandbox(expected_id)
+                    && session.capabilities().guest_shutdown =>
+            {
+                self.sandbox_handle_state(name, Some(expected_id)).await?;
+                session
+                    .request(&microsandbox_control_client::ShutdownGuest)
+                    .await
+                    .map_err(crate::MicrosandboxError::ControlClient)?;
+                self.invalidate_control_session(expected_id);
+                return Ok(());
+            }
+            Ok(Some(session)) if !session.matches_sandbox(expected_id) => {
+                // Re-check DB state to surface the canonical SandboxReplaced error.
+                self.sandbox_handle_state(name, Some(expected_id)).await?;
+            }
+            Ok(Some(_)) | Ok(None) => {}
+            Err(error @ crate::MicrosandboxError::SandboxNotFound(_))
+            | Err(error @ crate::MicrosandboxError::SandboxReplaced { .. }) => {
+                return Err(error);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    sandbox = name,
+                    %error,
+                    "control socket unavailable for guest shutdown; falling back to agent relay"
+                );
+            }
+        }
+
         #[cfg(windows)]
         let owner = Self::load_latest_run(self.db().await?.read(), expected_id)
             .await?

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 #[cfg(unix)]
@@ -292,6 +292,7 @@ pub(crate) struct ControlWriter {
     pub(crate) exec_controls: Arc<ExecControlRegistry>,
     /// Sandbox-wide execution admission, accounting, and pending stdin routing.
     execution_tracker: Arc<ExecutionTracker>,
+    drain_tx: Option<mpsc::Sender<()>>,
     tx: mpsc::Sender<ControlWrite>,
     data_bytes: Arc<Semaphore>,
     data_frames: Arc<Semaphore>,
@@ -785,6 +786,7 @@ impl ControlWriter {
             exec_defaults_pending: Arc::default(),
             exec_controls: Arc::new(ExecControlRegistry::default()),
             execution_tracker: Arc::new(ExecutionTracker::default()),
+            drain_tx: None,
             data_bytes: Arc::new(Semaphore::new(AGENT_WRITE_DATA_BYTES)),
             data_frames: Arc::new(Semaphore::new(AGENT_WRITE_CLASS_FRAMES)),
             control_bytes: Arc::new(Semaphore::new(AGENT_WRITE_CONTROL_BYTES)),
@@ -834,6 +836,40 @@ impl ControlWriter {
             error.0.admission.take();
             error
         })
+    }
+
+    /// Queue `core.shutdown` directly on the relay control lane without
+    /// allocating an agent-relay client slot, preserving `ShutdownFence`
+    /// ordering with in-flight bulk writes and notifying the runtime's drain
+    /// observer.
+    pub(crate) async fn request_guest_shutdown(&self, timeout: Duration) -> Result<(), String> {
+        if self.tx.is_closed() {
+            return Err("agent relay control writer is closed".into());
+        }
+        let msg = Message::with_payload(MessageType::Shutdown, 0, &())
+            .map_err(|error| format!("encode guest shutdown: {error}"))?;
+        let mut frame = Vec::new();
+        codec::encode_to_buf(&msg, &mut frame)
+            .map_err(|error| format!("encode guest shutdown frame: {error}"))?;
+        let mut write = ControlWrite::ordinary(Bytes::from(frame), 0, false);
+        write.classify_message_order(0, None, Some(&msg));
+
+        // Notify the runtime drain observer before handing the frame to the
+        // ring writer so EXIT_REASON_SHUTDOWN_REQUESTED cannot race guest
+        // poweroff, matching the relay client reader's core.shutdown path.
+        if let Some(drain_tx) = &self.drain_tx {
+            let _ = drain_tx.try_send(());
+        }
+        self.exec_controls.stopping.store(true, Ordering::Release);
+
+        match tokio::time::timeout(timeout, self.send(write)).await {
+            Ok(Ok(())) => {
+                tracing::info!("agent relay: host control queued core.shutdown");
+                Ok(())
+            }
+            Ok(Err(_)) => Err("agent relay control writer is closed".into()),
+            Err(_) => Err("timed out queueing guest shutdown".into()),
+        }
     }
 
     fn try_send(
@@ -2098,6 +2134,7 @@ impl AgentRelay {
             .exec_controls
             .enabled
             .store(exec_control_supported, Ordering::Release);
+        agent_tx.drain_tx = Some(drain_tx.clone());
         self.shared
             .workload_control
             .register_ordinary_writer(agent_tx.clone());
@@ -12765,5 +12802,27 @@ mod tests {
         })
         .await
         .expect("guarded relay test stalled");
+    }
+
+    #[tokio::test]
+    async fn control_writer_guest_shutdown_queues_fenced_shutdown_and_notifies_drain() {
+        let (mut writer, mut guest) = ControlWriter::new();
+        let (drain_tx, mut drain_rx) = mpsc::channel(1);
+        writer.drain_tx = Some(drain_tx);
+
+        writer
+            .request_guest_shutdown(Duration::from_secs(1))
+            .await
+            .expect("host control shutdown should queue without a client slot");
+
+        assert!(writer.exec_controls.stopping.load(Ordering::Acquire));
+        assert_eq!(drain_rx.try_recv(), Ok(()));
+
+        let queued = guest.recv().await.expect("shutdown frame should be queued");
+        assert!(matches!(queued.order, ControlOrder::ShutdownFence));
+        assert!(!queued.uses_data_credit);
+        let decoded = decode_frame(&queued.data).expect("valid shutdown frame");
+        assert_eq!(decoded.t, MessageType::Shutdown);
+        assert_eq!(decoded.id, 0);
     }
 }

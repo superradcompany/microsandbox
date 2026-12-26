@@ -156,6 +156,7 @@ fn capabilities_response_serializes_flags() {
             disk_compact_owned: true,
             branch_create: true,
             pause_resume: true,
+            guest_shutdown: true,
             root_disk_grow: true,
             disk_compact: true,
             cpu_resize: true,
