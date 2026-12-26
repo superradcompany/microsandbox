@@ -15,12 +15,18 @@ use crate::{
 };
 
 //--------------------------------------------------------------------------------------------------
-// Functions
+// Constants
 //--------------------------------------------------------------------------------------------------
 
+/// Linux `RENAME_NOREPLACE` flag: fail if the destination exists.
+#[cfg(target_os = "macos")]
+const LINUX_RENAME_NOREPLACE: u32 = 1;
 /// Linux `RENAME_EXCHANGE` flag: atomically swap source and destination.
-#[cfg(target_os = "linux")]
-const RENAME_EXCHANGE: u32 = 2;
+const LINUX_RENAME_EXCHANGE: u32 = 2;
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
 
 /// Remove a file.
 ///
@@ -316,7 +322,7 @@ pub(crate) fn do_rename(
         let mut inodes = fs.inodes.write().unwrap();
         let source_data = inodes.get_alt(&source_key).cloned();
 
-        if flags & RENAME_EXCHANGE != 0 {
+        if flags & LINUX_RENAME_EXCHANGE != 0 {
             if let Some((fd, target_key)) = target_probe.as_ref()
                 && *target_key == source_key
             {
@@ -378,17 +384,9 @@ pub(crate) fn do_rename(
             }
         } else {
             // macOS uses renamex_np for RENAME_SWAP and RENAME_EXCL.
-            // Map Linux flags to macOS equivalents.
-            let mut macos_flags: libc::c_uint = 0;
-
-            // Linux RENAME_NOREPLACE = 1, macOS RENAME_EXCL = 0x00000004
-            if flags & 1 != 0 {
-                macos_flags |= 0x00000004; // RENAME_EXCL
-            }
-            // Linux RENAME_EXCHANGE = 2, macOS RENAME_SWAP = 0x00000002
-            if flags & 2 != 0 {
-                macos_flags |= 0x00000002; // RENAME_SWAP
-            }
+            // Map Linux flags to macOS equivalents and reject flags that
+            // would otherwise silently degrade into a plain rename.
+            let macos_flags = translate_rename_flags(flags)?;
 
             let ret = unsafe {
                 libc::renameatx_np(
@@ -406,4 +404,22 @@ pub(crate) fn do_rename(
     }
 
     Ok(())
+}
+
+/// Map Linux `renameat2(2)` flags to macOS `renamex_np(2)` flags.
+#[cfg(target_os = "macos")]
+fn translate_rename_flags(flags: u32) -> io::Result<libc::c_uint> {
+    let supported = LINUX_RENAME_NOREPLACE | LINUX_RENAME_EXCHANGE;
+    if flags & !supported != 0 {
+        return Err(platform::einval());
+    }
+
+    let mut macos_flags: libc::c_uint = 0;
+    if flags & LINUX_RENAME_NOREPLACE != 0 {
+        macos_flags |= 0x0000_0004; // RENAME_EXCL
+    }
+    if flags & LINUX_RENAME_EXCHANGE != 0 {
+        macos_flags |= 0x0000_0002; // RENAME_SWAP
+    }
+    Ok(macos_flags)
 }
