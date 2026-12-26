@@ -165,13 +165,71 @@ pub fn sparse_copy(src: &Path, dst: &Path) -> io::Result<u64> {
 fn sparse_copy_impl(src: &Path, dst: &Path, sync_destination: bool) -> io::Result<u64> {
     let src_file = File::open(src)?;
 
+    // Open without truncating until the destination is proven to be a
+    // different file. Otherwise dst == src, a hard link, or a symlink resolves
+    // to the source inode and destroys the source before its length is read.
     let dst_file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .open(dst)?;
+    reject_same_file(&src_file, &dst_file)?;
+    dst_file.set_len(0)?;
     sparse_copy_files(&src_file, &dst_file, sync_destination)
+}
+
+/// Reject copying a file onto an alias of itself before mutating the destination.
+fn reject_same_file(source: &File, destination: &File) -> io::Result<()> {
+    if same_file(source, destination)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "copy source and destination are the same file",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_file(left: &File, right: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let left = left.metadata()?;
+    let right = right.metadata()?;
+    Ok(left.dev() == right.dev() && left.ino() == right.ino())
+}
+
+#[cfg(windows)]
+fn same_file(left: &File, right: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    fn identify(file: &File) -> io::Result<(u32, u32, u32)> {
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // Both handles remain owned for the duration of this identity check.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let info = unsafe { info.assume_init() };
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+
+    Ok(identify(left)? == identify(right)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file(_left: &File, _right: &File) -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "copy source identity is unavailable on this platform",
+    ))
 }
 
 /// Copy between already acquired distinct regular files without reopening either pathname.
@@ -360,8 +418,10 @@ fn sparse_copy_impl(src: &Path, dst: &Path, sync_destination: bool) -> io::Resul
         .read(true)
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .open(dst)?;
+    reject_same_file(&src_file, &dst_file)?;
+    dst_file.set_len(0)?;
     dst_file.set_len(len)?;
     mark_sparse(&dst_file)?;
 
@@ -822,6 +882,37 @@ mod tests {
         let n = fast_copy(&src, &dst).unwrap();
         assert_eq!(n, 11);
         assert_eq!(std::fs::read(&dst).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn sparse_copy_rejects_same_path_without_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("important.bin");
+        std::fs::write(&path, b"important contents").unwrap();
+
+        let error = sparse_copy(&path, &path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).unwrap(), b"important contents");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_copy_rejects_hardlink_and_symlink_aliases_without_truncating() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.bin");
+        std::fs::write(&source, b"important contents").unwrap();
+        let hardlink = dir.path().join("hardlink.bin");
+        std::fs::hard_link(&source, &hardlink).unwrap();
+        let link = dir.path().join("symlink.bin");
+        symlink(&source, &link).unwrap();
+
+        for destination in [hardlink, link] {
+            let error = sparse_copy(&source, &destination).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read(&source).unwrap(), b"important contents");
+        }
     }
 
     #[test]
