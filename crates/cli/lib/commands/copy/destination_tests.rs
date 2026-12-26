@@ -226,7 +226,109 @@ async fn copy_destination_child() {
     let backend = Arc::new(CopyBackend(local));
     let fs = SandboxFsOps::with_backend(backend, "copy-fixture");
 
-    copy_sandbox_to_local(&fs, &source, Path::new(&destination))
-        .await
-        .unwrap();
+    let result = copy_sandbox_to_local(&fs, &source, Path::new(&destination)).await;
+    if let Ok(expected) = env::var("MSB_TEST_COPY_EXPECT_ERROR") {
+        let error = result.expect_err("copy should fail").to_string();
+        assert!(error.contains(&expected), "unexpected error: {error}");
+    } else {
+        result.unwrap();
+    }
+}
+
+fn copy_child_output(source: &str, destination: &str, cwd: &Path, extra_env: &[(&str, &str)]) {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "commands::copy::destination_tests::copy_destination_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("MSB_TEST_COPY_SOURCE", source)
+        .env("MSB_TEST_COPY_DESTINATION", destination)
+        .current_dir(cwd);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "copy {source} to {destination} failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn copy_destination_trailing_slash_preserves_regular_file_and_rejects_missing_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("outdir");
+    fs::write(&file, b"existing host file").unwrap();
+
+    copy_child_output(
+        "/fixture/file.txt",
+        "./outdir/",
+        temp.path(),
+        &[("MSB_TEST_COPY_EXPECT_ERROR", "is not a directory")],
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"existing host file");
+
+    copy_child_output(
+        "/fixture/file.txt",
+        "./missing/",
+        temp.path(),
+        &[("MSB_TEST_COPY_EXPECT_ERROR", "does not exist")],
+    );
+    assert!(!temp.path().join("missing").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_destination_trailing_slash_handles_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let target_dir = temp.path().join("target-dir");
+    fs::create_dir(&target_dir).unwrap();
+    let dir_link = temp.path().join("dir-link");
+    symlink(&target_dir, &dir_link).unwrap();
+
+    copy_child_output("/fixture/file.txt", "./dir-link/", temp.path(), &[]);
+    assert_eq!(fs::read(target_dir.join("file.txt")).unwrap(), COPY_CONTENT);
+    assert!(
+        fs::symlink_metadata(&dir_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let target_file = temp.path().join("target-file");
+    fs::write(&target_file, b"existing host file").unwrap();
+    let file_link = temp.path().join("file-link");
+    symlink(&target_file, &file_link).unwrap();
+
+    copy_child_output(
+        "/fixture/file.txt",
+        "./file-link/",
+        temp.path(),
+        &[("MSB_TEST_COPY_EXPECT_ERROR", "is not a directory")],
+    );
+    assert_eq!(fs::read(&target_file).unwrap(), b"existing host file");
+    assert!(
+        fs::symlink_metadata(&file_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn copy_destination_trailing_slash_existing_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("outdir")).unwrap();
+    copy_child_output("/fixture/file.txt", "./outdir/", temp.path(), &[]);
+    assert_eq!(
+        fs::read(temp.path().join("outdir/file.txt")).unwrap(),
+        COPY_CONTENT
+    );
 }
