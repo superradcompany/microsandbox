@@ -877,9 +877,10 @@ fn parse_key_value(entry: &str, flag: &str) -> anyhow::Result<(String, String)> 
 
 fn restart_commands(args: &ModifyArgs) -> [String; 2] {
     let replayed = replayed_args(args);
+    let name = common::hint_quote(&args.name);
     [
-        format!("msb modify {} {replayed}--restart", args.name),
-        format!("msb modify {} {replayed}--next-start", args.name),
+        format!("msb modify {name} {replayed}--restart"),
+        format!("msb modify {name} {replayed}--next-start"),
     ]
 }
 
@@ -893,31 +894,31 @@ fn replayed_args(args: &ModifyArgs) -> String {
         rendered.push(format!("--max-cpus {max_cpus}"));
     }
     if let Some(memory) = &args.memory {
-        rendered.push(format!("--memory {memory}"));
+        rendered.push(format!("--memory {}", common::hint_quote(memory)));
     }
     if let Some(max_memory) = &args.max_memory {
-        rendered.push(format!("--max-memory {max_memory}"));
+        rendered.push(format!("--max-memory {}", common::hint_quote(max_memory)));
     }
     if let Some(size) = &args.root_disk {
-        rendered.push(format!("--root-disk {size}"));
+        rendered.push(format!("--root-disk {}", common::hint_quote(size)));
     }
     if let Some(size) = &args.oci_upper_size {
-        rendered.push(format!("--oci-upper-size {size}"));
+        rendered.push(format!("--oci-upper-size {}", common::hint_quote(size)));
     }
     for entry in &args.env {
-        rendered.push(format!("--env {entry}"));
+        rendered.push(format!("--env {}", common::hint_quote(entry)));
     }
     for key in &args.env_remove {
-        rendered.push(format!("--env-rm {key}"));
+        rendered.push(format!("--env-rm {}", common::hint_quote(key)));
     }
     for entry in &args.labels {
-        rendered.push(format!("--label {entry}"));
+        rendered.push(format!("--label {}", common::hint_quote(entry)));
     }
     for key in &args.label_remove {
-        rendered.push(format!("--label-rm {key}"));
+        rendered.push(format!("--label-rm {}", common::hint_quote(key)));
     }
     if let Some(workdir) = &args.workdir {
-        rendered.push(format!("--workdir {workdir}"));
+        rendered.push(format!("--workdir {}", common::hint_quote(workdir)));
     }
     for entry in &args.volume {
         rendered.push(format!("--volume {}", common::hint_quote(entry)));
@@ -934,14 +935,14 @@ fn replayed_args(args: &ModifyArgs) -> String {
         rendered.push(format!("--secret {sanitized}"));
     }
     for secret in &args.secret_remove {
-        rendered.push(format!("--secret-rm {secret}"));
+        rendered.push(format!("--secret-rm {}", common::hint_quote(secret)));
     }
 
     for port in &args.ports {
-        rendered.push(format!("--port {port}"));
+        rendered.push(format!("--port {}", common::hint_quote(port)));
     }
     for port in &args.ports_remove {
-        rendered.push(format!("--port-rm {port}"));
+        rendered.push(format!("--port-rm {}", common::hint_quote(port)));
     }
 
     if rendered.is_empty() {
@@ -1425,6 +1426,61 @@ mod tests {
             "{hints:?}"
         );
         assert!(hints.iter().all(|hint| !hint.contains("secret-value")));
+    }
+
+    #[test]
+    fn restart_hint_quotes_all_user_values() {
+        let env = "HOOK=$(touch /tmp/pwned)";
+        let label = "note=hello; rm -rf /";
+        let workdir = "/tmp/work dir";
+        let env_remove = "OLD KEY";
+        let label_remove = "old-label";
+        let port = "127.0.0.1:8080:80";
+        let args = parse_modify_args(&[
+            "api",
+            "--env",
+            env,
+            "--env-rm",
+            env_remove,
+            "--label",
+            label,
+            "--label-rm",
+            label_remove,
+            "--workdir",
+            workdir,
+            "--port",
+            port,
+            "--port-rm",
+            port,
+        ]);
+        let blocker = apply_blocker(&args, &restart_blocked_plan()).unwrap();
+        let hints: Vec<_> = blocker
+            .lines
+            .into_iter()
+            .filter(|line| matches!(line.kind, BlockerLineKind::Hint))
+            .map(|line| line.text)
+            .collect();
+
+        let command = format!(
+            "run `msb modify api --env {} --env-rm {} --label {} --label-rm {} --workdir {} --port {} --port-rm {} --restart` to apply now",
+            common::hint_quote(env),
+            common::hint_quote(env_remove),
+            common::hint_quote(label),
+            common::hint_quote(label_remove),
+            common::hint_quote(workdir),
+            common::hint_quote(port),
+            common::hint_quote(port),
+        );
+        assert!(
+            hints.iter().any(|hint| hint.contains(&command)),
+            "missing quoted replay command: {hints:?}"
+        );
+        assert!(
+            hints
+                .iter()
+                .all(|hint| !hint.contains("--env HOOK=$(touch /tmp/pwned)")),
+            "hint leaked an unquoted shell substitution: {hints:?}"
+        );
     }
 
     fn resize_entry(
