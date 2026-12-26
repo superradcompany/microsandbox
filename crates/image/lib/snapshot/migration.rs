@@ -626,7 +626,10 @@ fn validate_digest(value: &str, field: &str) -> ImageResult<()> {
 
 fn validate_filename(value: &str) -> ImageResult<()> {
     let mut components = Path::new(value).components();
-    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+    let Some(Component::Normal(name)) = components.next() else {
+        return legacy_error("legacy_descriptor_malformed: upper.file is not confined");
+    };
+    if components.next().is_some() || name.to_str() != Some(value) {
         return legacy_error("legacy_descriptor_malformed: upper.file is not confined");
     }
     if matches!(
@@ -821,6 +824,18 @@ mod tests {
             parse_v066(&reversed.target_bytes).unwrap().upper.integrity,
             legacy
         );
+    }
+
+    #[test]
+    fn trailing_separator_does_not_bypass_reserved_upper_filename() {
+        let legacy = String::from_utf8(LEGACY.to_vec()).unwrap();
+        for spelling in ["upper.ext4/", "snapshot.json/", "snapshot.json/."] {
+            let candidate = legacy.replace("\"upper.ext4\"", &format!("\"{spelling}\""));
+            assert!(
+                parse_v066(candidate.as_bytes()).is_err(),
+                "{spelling} must be rejected"
+            );
+        }
     }
 
     #[test]
