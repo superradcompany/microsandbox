@@ -2,6 +2,64 @@ use super::*;
 use crate::backends::passthroughfs::StatVirtualization;
 use crate::backends::shared::stat_override::OVERRIDE_XATTR_KEY;
 
+const LINUX_XATTR_CREATE: u32 = 0x1;
+const LINUX_XATTR_REPLACE: u32 = 0x2;
+
+#[test]
+fn test_setxattr_create_flag_respects_existence() {
+    let sb = TestSandbox::new();
+    let (entry, _handle) = sb.fuse_create_root("xattr-create.txt").unwrap();
+    let key = TestSandbox::cstr("user.flags");
+
+    sb.fs
+        .setxattr(sb.ctx(), entry.inode, &key, b"first", LINUX_XATTR_CREATE)
+        .unwrap();
+    TestSandbox::assert_errno(
+        sb.fs
+            .setxattr(sb.ctx(), entry.inode, &key, b"second", LINUX_XATTR_CREATE),
+        LINUX_EEXIST,
+    );
+    match sb.fs.getxattr(sb.ctx(), entry.inode, &key, 64).unwrap() {
+        GetxattrReply::Value(value) => assert_eq!(value, b"first"),
+        GetxattrReply::Count(_) => panic!("expected Value, got Count"),
+    }
+}
+
+#[test]
+fn test_setxattr_replace_flag_requires_existing() {
+    let sb = TestSandbox::new();
+    let (entry, _handle) = sb.fuse_create_root("xattr-replace.txt").unwrap();
+    let key = TestSandbox::cstr("user.flags");
+
+    TestSandbox::assert_errno(
+        sb.fs
+            .setxattr(sb.ctx(), entry.inode, &key, b"value", LINUX_XATTR_REPLACE),
+        LINUX_ENODATA,
+    );
+    sb.fs
+        .setxattr(sb.ctx(), entry.inode, &key, b"first", 0)
+        .unwrap();
+    sb.fs
+        .setxattr(sb.ctx(), entry.inode, &key, b"second", LINUX_XATTR_REPLACE)
+        .unwrap();
+    match sb.fs.getxattr(sb.ctx(), entry.inode, &key, 64).unwrap() {
+        GetxattrReply::Value(value) => assert_eq!(value, b"second"),
+        GetxattrReply::Count(_) => panic!("expected Value, got Count"),
+    }
+}
+
+#[test]
+fn test_setxattr_rejects_unknown_flags() {
+    let sb = TestSandbox::new();
+    let (entry, _handle) = sb.fuse_create_root("xattr-invalid-flags.txt").unwrap();
+    let key = TestSandbox::cstr("user.flags");
+
+    TestSandbox::assert_errno(
+        sb.fs.setxattr(sb.ctx(), entry.inode, &key, b"value", 0x4),
+        LINUX_EINVAL,
+    );
+}
+
 #[test]
 fn test_setxattr_getxattr_roundtrip() {
     let sb = TestSandbox::new();

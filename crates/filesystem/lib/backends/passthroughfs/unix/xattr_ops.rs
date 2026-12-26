@@ -38,6 +38,13 @@ const OVERLAYFS_XATTR_NAMESPACE: &[u8] = b"user.overlay";
 const OVERLAYFS_XATTR_PREFIX: &[u8] = b"user.overlay.";
 const MAX_XATTR_LIST_ATTEMPTS: usize = 3;
 
+/// Linux `XATTR_CREATE` flag carried over virtio-fs.
+#[cfg(target_os = "macos")]
+const LINUX_XATTR_CREATE: u32 = 0x1;
+/// Linux `XATTR_REPLACE` flag carried over virtio-fs.
+#[cfg(target_os = "macos")]
+const LINUX_XATTR_REPLACE: u32 = 0x2;
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -83,6 +90,10 @@ pub(crate) fn do_setxattr(
 
         #[cfg(target_os = "macos")]
         {
+            // virtio-fs carries Linux flag values. Passing them straight to
+            // fsetxattr maps XATTR_CREATE to XATTR_NOFOLLOW and XATTR_REPLACE
+            // to XATTR_CREATE, so translate and validate them first.
+            let options = macos_xattr_options(flags)?;
             let ret = unsafe {
                 libc::fsetxattr(
                     fd,
@@ -90,7 +101,7 @@ pub(crate) fn do_setxattr(
                     value.as_ptr() as *const libc::c_void,
                     value.len(),
                     0,
-                    flags as i32,
+                    options,
                 )
             };
             if ret < 0 {
@@ -263,6 +274,24 @@ pub(crate) fn do_removexattr(
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+/// Translate Linux `XATTR_CREATE`/`XATTR_REPLACE` flags to macOS options.
+#[cfg(target_os = "macos")]
+fn macos_xattr_options(flags: u32) -> io::Result<libc::c_int> {
+    let known = LINUX_XATTR_CREATE | LINUX_XATTR_REPLACE;
+    if flags & !known != 0 {
+        return Err(platform::einval());
+    }
+
+    let mut options = 0;
+    if flags & LINUX_XATTR_CREATE != 0 {
+        options |= libc::XATTR_CREATE;
+    }
+    if flags & LINUX_XATTR_REPLACE != 0 {
+        options |= libc::XATTR_REPLACE;
+    }
+    Ok(options)
+}
 
 /// Whether a host xattr name is visible and mutable from the guest.
 fn guest_xattr_name_allowed(name: &[u8]) -> bool {
