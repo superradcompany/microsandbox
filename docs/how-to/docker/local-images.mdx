@@ -86,7 +86,7 @@ msb run app:local
 
 `msb load` is the short top-level form of `msb image load`.
 
-`msb load` can also import OCI Image Layout archives produced by tools such as BuildKit, Skopeo, or ORAS. If the OCI layout does not include an `org.opencontainers.image.ref.name` annotation, pass `--tag` to name the imported image locally.
+`msb load` can also import OCI Image Layout archives produced by tools such as BuildKit, Skopeo, or ORAS. If the OCI layout has neither an `io.containerd.image.name` nor an `org.opencontainers.image.ref.name` annotation, pass `--tag` to name the imported image locally.
 
 ## Local registry alternative
 
