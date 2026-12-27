@@ -206,6 +206,8 @@ sb, err := m.CreateSandbox(ctx, "app", m.WithImage("alpine"),
 
 Disk-only snapshots capture owned data too. Full snapshots and forks retain it along with execution state. Restoring or forking creates private copies automatically; no mount mapping or inheritance flag is needed, and child writes never change the source's data. Use a named volume instead when data should outlive or be shared between sandboxes.
 
+An owned disk can grow later without recreating the sandbox; see [Grow a private disk volume](/sandboxes/tuning#owned-volume-growth).
+
 Owned-directory snapshots retain platform-specific filesystem metadata and cannot move between Unix (macOS/Linux) and Windows. Owned disks do not have this directory-format restriction; full snapshots still require a compatible execution-state restore target.
 
 ## Named volumes

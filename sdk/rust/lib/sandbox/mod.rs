@@ -275,7 +275,7 @@ pub use modify::{
     ModificationPolicy, ModificationWarning, PlannedChange, PublishedPortKey,
     ResourceConvergenceState, ResourceKind, ResourceResizeStatus, SandboxModificationBuilder,
     SandboxModificationPatch, SandboxModificationPlan, SecretChangeKind, SecretModificationPatch,
-    SecretPatchBuilder, SecretPlannedChange, SecretSource,
+    SecretPatchBuilder, SecretPlannedChange, SecretSource, VolumeSizePatch,
 };
 #[cfg(not(feature = "local"))]
 pub use remote_only::DEFAULT_RESIZE_READ_TIMEOUT;

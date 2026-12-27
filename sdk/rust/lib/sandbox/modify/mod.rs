@@ -19,5 +19,5 @@ pub use microsandbox_types::modify::{
     ModificationPolicy, ModificationWarning, PlannedChange, PublishedPortKey,
     ResourceConvergenceState, ResourceKind, ResourceResizeStatus, SandboxModificationPatch,
     SandboxModificationPlan, SecretChangeKind, SecretModificationPatch, SecretPlannedChange,
-    SecretSource,
+    SecretSource, VolumeSizePatch,
 };

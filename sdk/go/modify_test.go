@@ -407,6 +407,30 @@ func TestModifyRequestJSONOmitsEmptyMounts(t *testing.T) {
 	}
 }
 
+func TestModifyRequestJSONVolumeSizesAreSortedByGuest(t *testing.T) {
+	out := marshalModifyRequest(t, ModifyOptions{
+		VolumeSizesMiB: map[string]uint32{"/work": 4096, "/data": 20480},
+	})
+	patch := out["patch"].(map[string]any)
+	sizes := patch["volume_sizes"].([]any)
+	if len(sizes) != 2 {
+		t.Fatalf("volume_sizes = %v", sizes)
+	}
+	first := sizes[0].(map[string]any)
+	second := sizes[1].(map[string]any)
+	if first["guest"] != "/data" || first["size_mib"] != float64(20480) {
+		t.Fatalf("first volume size = %v", first)
+	}
+	if second["guest"] != "/work" || second["size_mib"] != float64(4096) {
+		t.Fatalf("second volume size = %v", second)
+	}
+
+	empty := marshalModifyRequest(t, ModifyOptions{VolumeSizesMiB: map[string]uint32{}})
+	if _, present := empty["patch"].(map[string]any)["volume_sizes"]; present {
+		t.Fatalf("expected volume_sizes omitted; got %v", empty["patch"])
+	}
+}
+
 func TestModifyRequestRejectsEmptyOrAmbiguousSources(t *testing.T) {
 	for _, tc := range []struct {
 		mount MountConfig

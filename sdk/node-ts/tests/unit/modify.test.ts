@@ -5,6 +5,7 @@ const native = vi.hoisted(
     ({}) as {
       supportsSecretPolicyModification?: () => boolean;
       supportsModifyMounts?: () => boolean;
+      supportsVolumeSizeModification?: () => boolean;
     },
 );
 vi.mock("../../dist/internal/napi.js", () => ({ napi: native }));
@@ -197,6 +198,49 @@ describe("secret policy capability gate", () => {
       await target.modify({ secrets: { API_KEY: { env: "HOST_KEY", allowPlaceholderFor: [] } } });
     }
     expect(modify).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("volume size capability gate", () => {
+  const plan = JSON.stringify({ sandbox: "api", status: "stopped", applied: true });
+
+  afterEach(() => {
+    delete native.supportsVolumeSizeModification;
+  });
+
+  it("refuses volume sizes before dispatch on an older native addon", async () => {
+    const modify = vi.fn(async () => plan);
+    const modifyWithResizeTracking = vi.fn();
+    const sandbox = new Sandbox({ modify, modifyWithResizeTracking } as unknown as NapiSandbox, "api");
+    const handle = new Sandbox({ modify } as unknown as NapiSandbox);
+    const growth = { env: { A: "1" }, volumeSizes: { "/data": 20480 } };
+
+    for (const call of [
+      () => sandbox.modify(growth),
+      () => handle.modify(growth),
+      () => sandbox.modifyWithResizeTracking(growth),
+    ]) {
+      await expect(call()).rejects.toThrow(
+        "owned volume size modification requires an updated native library",
+      );
+    }
+    expect(modify).not.toHaveBeenCalled();
+    expect(modifyWithResizeTracking).not.toHaveBeenCalled();
+  });
+
+  it("forwards volume sizes when the capability is present", async () => {
+    const modify = vi.fn(async () => plan);
+    const sandbox = new Sandbox({ modify } as unknown as NapiSandbox, "api");
+
+    await sandbox.modify({ env: { A: "1" }, volumeSizes: {} });
+    expect(modify).toHaveBeenCalledTimes(1);
+
+    native.supportsVolumeSizeModification = () => true;
+    await sandbox.modify({ volumeSizes: { "/data": 20480 }, policy: "restart" });
+    expect(modify).toHaveBeenCalledTimes(2);
+    expect(modify.mock.calls[1]).toEqual([
+      expect.objectContaining({ volumeSizesMib: { "/data": 20480 }, policy: "restart" }),
+    ]);
   });
 });
 

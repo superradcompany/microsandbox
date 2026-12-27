@@ -517,6 +517,7 @@ fn project_secrets(
         workdir,
         mounts,
         mounts_remove,
+        volume_sizes,
         secrets,
         secrets_remove,
     } = patch;
@@ -562,6 +563,9 @@ fn project_secrets(
     }
     if !mounts_remove.is_empty() {
         return unsupported("mounts_remove");
+    }
+    if !volume_sizes.is_empty() {
+        return unsupported("volume_sizes");
     }
 
     let secrets = secrets
@@ -695,7 +699,7 @@ mod tests {
     use crate::domain::{
         EnvVar, MAX_SECRET_PLACEHOLDER_BYTES, PublishedPortSpec, SecretViolationAction,
     };
-    use crate::modify::PublishedPortKey;
+    use crate::modify::{PublishedPortKey, VolumeSizePatch};
 
     const MATERIAL: &str = "sk-live-do-not-log-me-0123456789abcdef";
     const SOURCE_VAR: &str = "MSB_TEST_ROTATION_SOURCE_VAR";
@@ -1294,6 +1298,16 @@ mod tests {
                 "workdir",
                 SandboxModificationPatch {
                     workdir: Some("/srv".into()),
+                    ..base()
+                },
+            ),
+            (
+                "volume_sizes",
+                SandboxModificationPatch {
+                    volume_sizes: vec![VolumeSizePatch {
+                        guest: "/data".into(),
+                        size_mib: 2048,
+                    }],
                     ..base()
                 },
             ),
