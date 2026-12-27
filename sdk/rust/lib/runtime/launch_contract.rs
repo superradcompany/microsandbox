@@ -2489,6 +2489,7 @@ mod tests {
             "required_restore_backing": true,
             "tcp_accept_queue_size": true,
             "tcp_nagle": true,
+            "dns_expiry_grace": true,
             "http_deny_message": true,
             "http_deny_json": true,
             "guest_clock": true,
@@ -2570,6 +2571,10 @@ mod tests {
                 require_tcp_accept_queue_size(&path).await.is_ok(),
             );
             check("require_tcp_nagle", require_tcp_nagle(&path).await.is_ok());
+            check(
+                "select_dns_expiry_grace",
+                select_dns_expiry_grace(&path, None).await == Some(DEFAULT_DNS_EXPIRY_GRACE_SECS),
+            );
 
             config.spec.network.enabled = true;
             config.spec.network.http.deny_response = true;
