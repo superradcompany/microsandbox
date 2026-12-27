@@ -22,6 +22,7 @@ use hickory_net::udp::UdpClientStream;
 use rustls::ClientConfig;
 #[cfg(windows)]
 use rustls_platform_verifier::BuilderVerifierExt;
+use tokio::task::JoinHandle;
 
 use super::common::transport::Transport;
 
@@ -55,7 +56,13 @@ pub(super) async fn build_udp_client(addr: SocketAddr, timeout: Duration) -> Opt
 
 /// Build a hickory TCP client connected to `addr` with the given
 /// connect+query timeout. Logs and returns `None` on connect error.
-pub(super) async fn build_tcp_client(addr: SocketAddr, timeout: Duration) -> Option<Client> {
+///
+/// The returned task ends when the connection closes. hickory does not
+/// reconnect, so the client is unusable from then on.
+pub(super) async fn build_tcp_client(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Option<(Client, JoinHandle<()>)> {
     let (stream_future, sender) =
         TcpClientStream::new(addr, None, Some(timeout), TokioRuntimeProvider::new());
     let stream = match stream_future.await {
@@ -69,8 +76,7 @@ pub(super) async fn build_tcp_client(addr: SocketAddr, timeout: Duration) -> Opt
     // configured `query_timeout`; `Client::new` silently falls back to
     // hickory's 5s default, unlike the UDP/DoT builders above/below.
     let (client, bg) = Client::with_timeout(stream, sender, timeout);
-    tokio::spawn(bg);
-    Some(client)
+    Some((client, tokio::spawn(bg)))
 }
 
 /// Build a hickory DoT (DNS over TLS) client connected to `addr`.
@@ -129,7 +135,9 @@ pub(super) async fn build_direct_client(
 ) -> Option<Client> {
     match transport {
         Transport::Udp => build_udp_client(addr, timeout).await,
-        Transport::Tcp => build_tcp_client(addr, timeout).await,
+        Transport::Tcp => build_tcp_client(addr, timeout)
+            .await
+            .map(|(client, _)| client),
         Transport::Dot => {
             let sni = sni
                 .map(|s| s.to_string())
@@ -341,7 +349,7 @@ mod tests {
         assert_upstream_honors_timeout(
             "TCP",
             addr,
-            build_tcp_client(addr, Duration::from_millis(500)),
+            build_direct_client(addr, Transport::Tcp, None, Duration::from_millis(500)),
         )
         .await;
     }

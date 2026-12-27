@@ -37,7 +37,8 @@ use hickory_net::proto::rr::rdata::{A, AAAA, CNAME};
 use hickory_net::proto::rr::{Name, RData, Record, RecordType};
 use hickory_net::proto::serialize::binary::{BinDecodable, BinEncodable};
 use hickory_net::xfer::DnsHandle;
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 
 use super::client::{Client, build_direct_client, build_tcp_client, build_udp_client};
 use super::common::config::NormalizedDnsConfig;
@@ -153,8 +154,9 @@ struct ConfiguredUpstream {
     udp: Client,
     /// Lazy TCP client. Built on first TCP query that reaches this
     /// upstream; many sandboxes never use TCP DNS at all, so we don't
-    /// pay the handshake cost up front.
-    tcp: OnceCell<Client>,
+    /// pay the handshake cost up front. The task ends when the resolver
+    /// closes the connection, and the next query then builds a new client.
+    tcp: Mutex<Option<(Client, JoinHandle<()>)>>,
 }
 
 /// Backend for queries addressed to the sandbox gateway.
@@ -726,8 +728,9 @@ impl DnsForwarder {
     }
 
     /// Get the client for one configured upstream on `transport`. UDP
-    /// is shared (pre-connected at startup); TCP is built on first use
-    /// and cached per upstream. DoT guests reuse the TCP client — the
+    /// is shared (pre-connected at startup); TCP is built on first use,
+    /// cached per upstream and rebuilt once its connection has closed.
+    /// DoT guests reuse the TCP client — the
     /// configured upstream is typically on the host's loopback or
     /// internal network and serves plain DNS, so re-TLSing there is
     /// overkill.
@@ -742,16 +745,14 @@ impl DnsForwarder {
         match transport {
             Transport::Udp => Some(upstream.udp.clone()),
             Transport::Tcp | Transport::Dot => {
-                let timeout = self.config.query_timeout;
-                let addr = upstream.addr;
-                upstream
-                    .tcp
-                    .get_or_try_init(
-                        || async move { build_tcp_client(addr, timeout).await.ok_or(()) },
-                    )
-                    .await
-                    .ok()
-                    .cloned()
+                let mut cached = upstream.tcp.lock().await;
+                if cached
+                    .as_ref()
+                    .is_none_or(|(_, connection)| connection.is_finished())
+                {
+                    *cached = build_tcp_client(upstream.addr, self.config.query_timeout).await;
+                }
+                cached.as_ref().map(|(client, _)| client.clone())
             }
         }
     }
@@ -976,7 +977,7 @@ impl DnsForwarder {
             configured.push(ConfiguredUpstream {
                 addr,
                 udp,
-                tcp: OnceCell::new(),
+                tcp: Mutex::default(),
             });
         }
         if configured.is_empty() {
@@ -1029,7 +1030,7 @@ impl DnsForwarder {
             configured: ConfiguredResolver::Direct(vec![ConfiguredUpstream {
                 addr: upstream,
                 udp,
-                tcp: OnceCell::new(),
+                tcp: Mutex::default(),
             }]),
             gateway_ips,
             network_policy: Arc::new(NetworkPolicy::allow_all()),
@@ -1398,7 +1399,7 @@ mod tests {
                 udp: build_udp_client(*addr, config.query_timeout)
                     .await
                     .expect("udp client"),
-                tcp: OnceCell::new(),
+                tcp: Mutex::default(),
             });
         }
         let gateway_ip: IpAddr = "10.0.0.1".parse().unwrap();
@@ -2324,6 +2325,47 @@ mod tests {
                     .shared
                     .any_resolved_hostname(answer.into(), |h| h == "example.com")
             );
+        }
+    }
+
+    /// Resolvers close idle TCP connections. The next lookup must open a
+    /// new one instead of failing on the cached client forever.
+    #[tokio::test]
+    async fn configured_tcp_upstream_reconnects_after_the_server_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Answer one query per connection, then close it.
+            loop {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let len = stream.read_u16().await.unwrap();
+                let mut raw = vec![0; usize::from(len)];
+                stream.read_exact(&mut raw).await.unwrap();
+                let response = make_response(&Message::from_bytes(&raw).unwrap());
+                let raw = response.to_bytes().unwrap();
+                stream.write_u16(raw.len() as u16).await.unwrap();
+                stream.write_all(&raw).await.unwrap();
+            }
+        });
+        let forwarder = forwarder_over(&[address]).await;
+        let query = make_query("example.com.", RecordType::A)
+            .to_bytes()
+            .unwrap();
+        let gateway: IpAddr = "10.0.0.1".parse().unwrap();
+
+        for lookup in 1..=3 {
+            let response = forwarder
+                .forward(&query, Some(gateway), Transport::Tcp, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                response_code(&response),
+                ResponseCode::NoError,
+                "lookup {lookup}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
