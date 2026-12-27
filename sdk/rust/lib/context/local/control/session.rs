@@ -21,6 +21,7 @@ use super::registry::{Entry, SharedError};
 // Capture copies and syncs RAM/disks and can exceed the short control deadline under load.
 // Match the bounded cloud snapshot wait without retrying an ambiguously delivered mutation.
 const CAPTURE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(super) const LIVE_DISK_COMPACT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -32,10 +33,46 @@ pub(crate) struct ControlSession {
     connection: ControlConnection,
 }
 
+enum LabelUpdateProtocol {
+    Full,
+    Delta {
+        caller_overrides: bool,
+        exec_defaults: bool,
+        guest_exec_defaults: bool,
+    },
+}
+
 pub(crate) struct LabelUpdateOwner {
     boot_id: String,
-    config_delta: bool,
-    caller_overrides_delta: bool,
+    protocol: LabelUpdateProtocol,
+}
+
+pub(crate) struct ActiveSpecPatch {
+    pub(crate) labels_set: BTreeMap<String, String>,
+    pub(crate) labels_remove: Vec<String>,
+    pub(crate) exec_defaults: Option<microsandbox_protocol::labels::ExecDefaultsUpdate>,
+}
+
+impl LabelUpdateOwner {
+    pub(crate) fn supports_exec_defaults(&self) -> bool {
+        matches!(
+            self.protocol,
+            LabelUpdateProtocol::Delta {
+                exec_defaults: true,
+                ..
+            }
+        )
+    }
+    pub(crate) fn supports_guest_exec_defaults(&self) -> bool {
+        matches!(
+            self.protocol,
+            LabelUpdateProtocol::Delta {
+                exec_defaults: true,
+                guest_exec_defaults: true,
+                ..
+            }
+        )
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -61,11 +98,21 @@ impl ControlSession {
                 runtime_boot_id,
                 config_delta,
                 caller_overrides_delta,
+                exec_defaults,
+                guest_exec_defaults,
             }) if !runtime_boot_id.is_empty() && runtime_boot_id.len() <= 128 => {
+                let protocol = if config_delta {
+                    LabelUpdateProtocol::Delta {
+                        caller_overrides: caller_overrides_delta,
+                        exec_defaults,
+                        guest_exec_defaults,
+                    }
+                } else {
+                    LabelUpdateProtocol::Full
+                };
                 Ok(Some(LabelUpdateOwner {
                     boot_id: runtime_boot_id,
-                    config_delta,
-                    caller_overrides_delta,
+                    protocol,
                 }))
             }
             Ok(_) => Err(Arc::new(ControlClientError::RuntimeChanged)),
@@ -90,9 +137,17 @@ impl ControlSession {
         expected_active: &str,
         stored: &crate::context::SandboxRecordLocalState,
         config: &crate::SandboxConfig,
-        set: BTreeMap<String, String>,
-        remove: Vec<String>,
+        patch: ActiveSpecPatch,
     ) -> Result<(), SharedError> {
+        let ActiveSpecPatch {
+            labels_set: set,
+            labels_remove: remove,
+            exec_defaults,
+        } = patch;
+        let exec_defaults = exec_defaults.filter(|update| !update.is_empty());
+        if exec_defaults.is_some() && !owner.supports_exec_defaults() {
+            return Err(Arc::new(ControlClientError::UnsupportedMode));
+        }
         let runtime_boot_id = owner.boot_id;
         let invalid = || {
             Arc::new(ControlClientError::Wire(
@@ -102,57 +157,65 @@ impl ControlSession {
         let expected_desired = &stored.config_json;
         let desired_config_json = serde_json::to_string(config).map_err(|_| invalid())?;
         let expected_active_sha256 = hex::encode(Sha256::digest(expected_active.as_bytes()));
-        let request = if owner.config_delta {
-            let desired_delta_json = microsandbox_protocol::labels_delta::between(
-                expected_desired,
-                &desired_config_json,
-            )
-            .map_err(|_| {
-                Arc::new(ControlClientError::Wire(
-                    microsandbox_protocol::wire::WireError::InvalidRecord,
-                ))
-            })?;
-            let caller_overrides = if owner.caller_overrides_delta {
-                // The runtime stores the reconstructed JSON. Bind the evidence to those
-                // exact bytes, including object order, rather than SDK serialization.
-                let reconstructed = microsandbox_protocol::labels_delta::apply(
+        let request = match owner.protocol {
+            LabelUpdateProtocol::Delta {
+                caller_overrides: caller_overrides_delta,
+                ..
+            } => {
+                let desired_delta_json = microsandbox_protocol::labels_delta::between(
                     expected_desired,
-                    &desired_delta_json,
+                    &desired_config_json,
                 )
-                .map_err(|_| invalid())?;
-                let next = config
-                    .caller_config_overrides_json(&reconstructed)
-                    .map_err(|_| invalid())?
-                    .ok_or_else(invalid)?;
-                let prior = stored.caller_config_overrides_json.as_deref();
-                Some(microsandbox_protocol::labels::CallerOverridesDelta {
-                    expected_sha256: prior.map(|json| hex::encode(Sha256::digest(json.as_bytes()))),
-                    delta_json: microsandbox_protocol::labels_delta::between(
-                        prior.unwrap_or("{}"),
-                        &next,
+                .map_err(|_| {
+                    Arc::new(ControlClientError::Wire(
+                        microsandbox_protocol::wire::WireError::InvalidRecord,
+                    ))
+                })?;
+                let caller_overrides = if caller_overrides_delta {
+                    // The runtime stores the reconstructed JSON. Bind the evidence to those
+                    // exact bytes, including object order, rather than SDK serialization.
+                    let reconstructed = microsandbox_protocol::labels_delta::apply(
+                        expected_desired,
+                        &desired_delta_json,
                     )
-                    .map_err(|_| invalid())?,
-                })
-            } else {
-                None
-            };
-            LabelsRequest::UpdateDelta {
-                caller_overrides,
-                runtime_boot_id: runtime_boot_id.clone(),
-                expected_active_sha256,
-                expected_desired_sha256: hex::encode(Sha256::digest(expected_desired.as_bytes())),
-                desired_delta_json,
-                set,
-                remove,
+                    .map_err(|_| invalid())?;
+                    let next = config
+                        .caller_config_overrides_json(&reconstructed)
+                        .map_err(|_| invalid())?
+                        .ok_or_else(invalid)?;
+                    let prior = stored.caller_config_overrides_json.as_deref();
+                    Some(microsandbox_protocol::labels::CallerOverridesDelta {
+                        expected_sha256: prior
+                            .map(|json| hex::encode(Sha256::digest(json.as_bytes()))),
+                        delta_json: microsandbox_protocol::labels_delta::between(
+                            prior.unwrap_or("{}"),
+                            &next,
+                        )
+                        .map_err(|_| invalid())?,
+                    })
+                } else {
+                    None
+                };
+                LabelsRequest::UpdateDelta {
+                    caller_overrides,
+                    exec_defaults,
+                    runtime_boot_id: runtime_boot_id.clone(),
+                    expected_active_sha256,
+                    expected_desired_sha256: hex::encode(Sha256::digest(
+                        expected_desired.as_bytes(),
+                    )),
+                    desired_delta_json,
+                    set,
+                    remove,
+                }
             }
-        } else {
-            LabelsRequest::Update {
+            LabelUpdateProtocol::Full => LabelsRequest::Update {
                 runtime_boot_id: runtime_boot_id.clone(),
                 expected_active_sha256,
                 desired_config_json,
                 set,
                 remove,
-            }
+            },
         };
         match self.request(&ManageLabels(request)).await? {
             LabelsResponse::Updated {
@@ -221,11 +284,17 @@ impl ControlSession {
         &self,
         request: &R,
     ) -> Result<R::Response, SharedError> {
-        self.request_with_options(
-            request,
-            RequestOptions::default().request_timeout(CAPTURE_REQUEST_TIMEOUT),
-        )
-        .await
+        self.request_with_timeout(request, CAPTURE_REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn request_with_timeout<R: CompatibleControlRequest>(
+        &self,
+        request: &R,
+        timeout: Duration,
+    ) -> Result<R::Response, SharedError> {
+        self.request_with_options(request, RequestOptions::default().request_timeout(timeout))
+            .await
     }
 
     async fn request_with_options<R: CompatibleControlRequest>(

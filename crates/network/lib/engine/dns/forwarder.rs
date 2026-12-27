@@ -43,19 +43,28 @@ use super::client::{Client, build_direct_client, build_tcp_client, build_udp_cli
 use super::common::config::NormalizedDnsConfig;
 use super::common::transport::Transport;
 use super::name_policy::NamePolicy;
-#[cfg(not(windows))]
-use super::nameserver::read_host_dns_servers;
+#[cfg(not(any(windows, target_os = "linux")))]
+use super::nameserver::read_host_dns_config;
 use super::nameserver::resolve_nameservers;
+#[cfg(target_os = "macos")]
+use super::nameserver::{HostDnsConfig, HostDnsWatch};
 use super::response_policy::filter_response;
 #[cfg(windows)]
 use super::windows_resolver::WindowsSystemResolver;
 use super::wire_names::expand_names;
 use crate::addr::normalize_ip_addr;
+use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::{
     poll::GatewayIps,
     shared::{ResolvedHostnameFamily, SharedState},
 };
 use crate::policy::{Action, DomainName, NetworkPolicy};
+
+#[cfg(target_os = "linux")]
+mod linux_resolver;
+
+#[cfg(target_os = "linux")]
+use self::linux_resolver::LinuxHostResolver;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -75,12 +84,20 @@ const RESOLVED_HOSTNAME_MIN_TTL_SECS: u32 = 1;
 /// the forwarder on each connection.
 const HOST_ALIAS_TTL_SECS: u32 = 60;
 
+/// Retry interval when a watcher or resolver configuration is temporarily unavailable.
+#[cfg(target_os = "macos")]
+const HOST_DNS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The dynamic store does not report changes to the fallback resolver file.
+#[cfg(target_os = "macos")]
+const HOST_DNS_FILE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
-/// Shared handle to the DNS forwarder, populated once the configured
-/// upstream connection succeeds. Both the UDP interceptor's per-query
+/// Shared handle to the DNS forwarder, populated once upstream selection
+/// is ready. Both the UDP interceptor's per-query
 /// tasks and the TCP/53 proxy clone this handle and `await` the
 /// forwarder before serving any query.
 ///
@@ -142,9 +159,13 @@ struct ConfiguredUpstream {
 
 /// Backend for queries addressed to the sandbox gateway.
 enum ConfiguredResolver {
-    /// Direct upstreams, tried in order. This covers operator-configured nameservers on every host
-    /// and host-discovered nameservers on Unix.
+    /// Direct upstreams, tried in order. Explicit nameservers always use this variant.
     Direct(Vec<ConfiguredUpstream>),
+    /// The latest host-discovered upstreams. Each query holds its own snapshot.
+    #[cfg(target_os = "macos")]
+    Host(watch::Receiver<Arc<[ConfiguredUpstream]>>),
+    #[cfg(target_os = "linux")]
+    LinuxHost(LinuxHostResolver),
     /// Native Windows DNS Client used only when no nameserver was explicitly configured.
     #[cfg(windows)]
     WindowsSystem(WindowsSystemResolver),
@@ -243,7 +264,9 @@ impl DnsForwarder {
             response = complete;
         }
 
-        let Some((addresses, ttl)) = extract_addrs_and_ttl(&response, family, hostname) else {
+        let Some((addresses, ttl)) =
+            extract_addrs_and_ttl(&response, family, query.queries[0].name())
+        else {
             return false;
         };
         if addresses
@@ -351,8 +374,10 @@ impl DnsForwarder {
             .await
             .ok_or_else(|| io::Error::other("proxy relay DNS query failed"))?;
 
-        Ok(extract_addrs_and_ttl(&response, family, domain)
-            .map_or_else(Vec::new, |(addresses, _)| addresses))
+        Ok(
+            extract_addrs_and_ttl(&response, family, query.queries[0].name())
+                .map_or_else(Vec::new, |(addresses, _)| addresses),
+        )
     }
 
     /// Build an address lookup. The caller chooses how to send it and which
@@ -389,15 +414,28 @@ impl DnsForwarder {
             Err(rcode) => return build_status_response(&query_msg, rcode),
         };
         let query_type = question.query_type();
-        let domain = question.name().to_string();
-        let domain = domain.trim_end_matches('.').to_owned();
+        let query_name = question.name().to_string();
+        // A decoded DNS name has one wire root. Keep the original spelling
+        // when passing the name to the cache so it removes that root only once.
+        let domain = query_name.strip_suffix('.').unwrap_or(&query_name);
+        let protocol = match transport {
+            Transport::Udp => "udp",
+            Transport::Tcp => "tcp",
+            Transport::Dot => "dot",
+        };
+        let record_decision = |reason| {
+            if matches!(purpose, DnsQueryPurpose::GuestLookup) {
+                POLICY_EVENTS.dns(domain, protocol, reason);
+            }
+        };
 
         // Refuse queries denied by the network policy. DNS is evaluated
         // as egress over the guest-facing DNS transport, so deny-by-
         // default policies fail closed unless a rule allows the name or
         // the DNS protocol/port.
-        if decide_dns_action(&self.network_policy, &domain, transport).is_deny() {
+        if decide_dns_action(&self.network_policy, domain, transport).is_deny() {
             tracing::debug!(domain = %domain, "DNS query denied by network policy");
+            record_decision(Some("query_policy"));
             // NXDOMAIN, not REFUSED: stub resolvers (e.g. glibc) don't
             // fail-fast on REFUSED, so a denied lookup hangs the guest in a
             // deny-by-default sandbox. NXDOMAIN is a synthetic negative that
@@ -412,16 +450,18 @@ impl DnsForwarder {
                 ?family,
                 "DNS query family is inactive for this sandbox",
             );
-            self.shared.clear_resolved_hostname(&domain, family);
+            self.shared.clear_resolved_hostname(&query_name, family);
+            record_decision(None);
             return build_status_response(&query_msg, ResponseCode::NoError);
         }
 
         // Locally synthesize answers for the host alias; MX / TXT / etc.
         // fall through to upstream.
-        if is_host_alias_query(&domain)
+        if domain.eq_ignore_ascii_case(crate::HOST_ALIAS)
             && let Some(response) =
                 synthesize_host_alias_response(&query_msg, self.gateway, query_type)
         {
+            record_decision(None);
             return Some(response);
         }
 
@@ -441,6 +481,7 @@ impl DnsForwarder {
             .allows_name(question.name())
         {
             tracing::debug!(domain = %domain, "local-network DNS name refused by network policy");
+            record_decision(Some("local_name_policy"));
             return build_status_response(&query_msg, ResponseCode::NXDomain);
         }
 
@@ -451,6 +492,7 @@ impl DnsForwarder {
         // only nameserver, so it cannot retry elsewhere itself.
         let response = match self.select_upstream(original_dst, transport, sni).await {
             UpstreamChoice::PolicyDenied => {
+                record_decision(Some("resolver_policy"));
                 tracing::debug!(
                     domain = %domain,
                     ?original_dst,
@@ -459,13 +501,14 @@ impl DnsForwarder {
                 return build_status_response(&query_msg, ResponseCode::NXDomain);
             }
             UpstreamChoice::ServFail => None,
-            UpstreamChoice::Direct(client) => self.send_query(&client, &query_msg, &domain).await,
+            UpstreamChoice::Direct(client) => self.send_query(&client, &query_msg, domain).await,
             UpstreamChoice::Configured => {
-                self.forward_to_configured(raw_query, &query_msg, &domain, transport)
+                self.forward_to_configured(raw_query, &query_msg, domain, transport)
                     .await
             }
         };
         let Some(mut response_msg) = response else {
+            record_decision(None);
             return build_status_response(&query_msg, ResponseCode::ServFail);
         };
 
@@ -484,17 +527,22 @@ impl DnsForwarder {
                 || !filter_response(&name_policy, &query_msg, &mut response_msg, to_gateway))
         {
             tracing::debug!(domain = %domain, "DNS response refused by network policy");
+            record_decision(Some("response_policy"));
             return build_status_response(&query_msg, ResponseCode::NXDomain);
         }
+
+        record_decision(None);
 
         // Cache the resolved addresses so policy `Domain` /
         // `DomainSuffix` rules can later match when the guest connects
         // to one of them.
         if let Some(family) = family_for_query_type(query_type) {
-            if let Some((addrs, ttl)) = extract_addrs_and_ttl(&response_msg, family, &domain) {
+            if let Some((addrs, ttl)) =
+                extract_addrs_and_ttl(&response_msg, family, question.name())
+            {
                 if !self
                     .shared
-                    .cache_resolved_hostname(&domain, family, addrs, ttl)
+                    .cache_resolved_hostname(&query_name, family, addrs, ttl)
                 {
                     tracing::debug!(domain = %domain, "DNS binding capacity exceeded");
                     return build_status_response(&query_msg, ResponseCode::ServFail);
@@ -502,7 +550,7 @@ impl DnsForwarder {
             } else if matches!(purpose, DnsQueryPurpose::GuestLookup) {
                 // Guest lookups keep their existing invalidation behavior.
                 // Reconnect failures must leave other valid answers alone.
-                self.shared.clear_resolved_hostname(&domain, family);
+                self.shared.clear_resolved_hostname(&query_name, family);
             }
         }
 
@@ -574,23 +622,33 @@ impl DnsForwarder {
     ) -> Option<Message> {
         match &self.configured {
             ConfiguredResolver::Direct(upstreams) => {
-                let total = upstreams.len();
-                for (index, upstream) in upstreams.iter().enumerate() {
-                    let Some(client) = self.client_for(upstream, transport).await else {
-                        continue;
-                    };
-                    if let Some(response) = self.send_query(&client, query_msg, domain).await {
-                        return Some(response);
-                    }
-                    if index + 1 < total {
-                        tracing::debug!(
-                            domain = %domain,
-                            upstream = %upstream.addr,
-                            "upstream DNS unusable, trying next configured nameserver",
-                        );
-                    }
+                self.query_upstreams(upstreams, query_msg, domain, transport)
+                    .await
+            }
+            #[cfg(target_os = "macos")]
+            ConfiguredResolver::Host(upstreams) => {
+                let upstreams = Arc::clone(&upstreams.borrow());
+                self.query_upstreams(&upstreams, query_msg, domain, transport)
+                    .await
+            }
+            #[cfg(target_os = "linux")]
+            ConfiguredResolver::LinuxHost(resolver) => {
+                let upstreams = resolver.upstreams(self.config.query_timeout).await;
+                if upstreams.is_empty() {
+                    return None;
                 }
-                None
+                if let Some(response) = self
+                    .query_upstreams(&upstreams, query_msg, domain, transport)
+                    .await
+                {
+                    return Some(response);
+                }
+
+                let refreshed = resolver
+                    .after_transport_failure(&upstreams, transport, self.config.query_timeout)
+                    .await?;
+                self.query_upstreams(&refreshed, query_msg, domain, transport)
+                    .await
             }
             #[cfg(windows)]
             ConfiguredResolver::WindowsSystem(resolver) => {
@@ -620,6 +678,32 @@ impl DnsForwarder {
                 }
             }
         }
+    }
+
+    /// Walk the configured list until an upstream returns a response.
+    async fn query_upstreams(
+        &self,
+        upstreams: &[ConfiguredUpstream],
+        query_msg: &Message,
+        domain: &str,
+        transport: Transport,
+    ) -> Option<Message> {
+        for (index, upstream) in upstreams.iter().enumerate() {
+            let Some(client) = self.client_for(upstream, transport).await else {
+                continue;
+            };
+            if let Some(response) = self.send_query(&client, query_msg, domain).await {
+                return Some(response);
+            }
+            if index + 1 < upstreams.len() {
+                tracing::debug!(
+                    domain = %domain,
+                    upstream = %upstream.addr,
+                    "upstream DNS unusable, trying next configured nameserver",
+                );
+            }
+        }
+        None
     }
 
     /// Send one query to one upstream. `None` means this upstream did
@@ -726,9 +810,8 @@ impl DnsForwarder {
         forwarder_rx
     }
 
-    /// Build the forwarder with its configured upstream connected.
-    /// Returns `None` and logs on any failure (no nameservers, none
-    /// resolvable, connect error).
+    /// Build the forwarder. An invalid explicit resolver configuration fails
+    /// initialization. Host-discovered resolvers can become available later.
     async fn build(
         config: Arc<NormalizedDnsConfig>,
         gateway_ips: Arc<HashSet<IpAddr>>,
@@ -751,18 +834,23 @@ impl DnsForwarder {
                     return None;
                 }
             }
-        } else if cfg!(windows) {
+        } else {
             #[cfg(windows)]
             {
                 ConfiguredResolver::WindowsSystem(WindowsSystemResolver::new(config.query_timeout))
             }
-            #[cfg(not(windows))]
-            unreachable!()
-        } else {
-            #[cfg(not(windows))]
-            match read_host_dns_servers().await {
-                Ok(upstreams) if !upstreams.is_empty() => ConfiguredResolver::Direct(
-                    Self::build_direct_upstreams(upstreams, config.query_timeout).await?,
+            #[cfg(target_os = "macos")]
+            {
+                ConfiguredResolver::Host(Self::watch_host_upstreams(config.query_timeout).await)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                ConfiguredResolver::LinuxHost(LinuxHostResolver::new())
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            match read_host_dns_config().await {
+                Ok(host) if !host.addresses.is_empty() => ConfiguredResolver::Direct(
+                    Self::build_direct_upstreams(host.addresses, config.query_timeout).await?,
                 ),
                 Ok(_) => {
                     tracing::error!("no upstream DNS servers discovered from host");
@@ -773,8 +861,6 @@ impl DnsForwarder {
                     return None;
                 }
             }
-            #[cfg(windows)]
-            unreachable!()
         };
 
         Some(Arc::new(Self {
@@ -786,6 +872,108 @@ impl DnsForwarder {
             gateway,
             config,
         }))
+    }
+
+    /// Subscribe before the first read so a change during startup is queued for a second read.
+    #[cfg(target_os = "macos")]
+    async fn watch_host_upstreams(
+        query_timeout: Duration,
+    ) -> watch::Receiver<Arc<[ConfiguredUpstream]>> {
+        let mut watcher = HostDnsWatch::new().inspect_err(|error| {
+            tracing::warn!(%error, "host DNS notifications unavailable; retrying in background");
+        }).ok();
+        let (initial, mut recheck_interval) = match Self::read_host_config().await {
+            Ok(host) => (
+                Self::build_host_upstreams(host.addresses, query_timeout).await,
+                host.file_backed.then_some(HOST_DNS_FILE_RECHECK_INTERVAL),
+            ),
+            Err(_) => (Arc::default(), Some(HOST_DNS_RETRY_INTERVAL)),
+        };
+        let (updates, upstreams) = watch::channel(initial);
+
+        tokio::spawn(async move {
+            loop {
+                let delay = if watcher.is_none() {
+                    Some(HOST_DNS_RETRY_INTERVAL)
+                } else {
+                    recheck_interval
+                };
+                let changed = tokio::select! {
+                    _ = updates.closed() => break,
+                    result = async { watcher.as_mut().expect("watcher available").changed().await }, if watcher.is_some() => {
+                        match result {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::warn!(%error, "host DNS watcher stopped; retrying in background");
+                                watcher = None;
+                                false
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some() => {
+                        if watcher.is_none() {
+                            watcher = HostDnsWatch::new().ok();
+                        }
+                        false
+                    }
+                };
+
+                match Self::read_host_config().await {
+                    Ok(next) => {
+                        recheck_interval =
+                            next.file_backed.then_some(HOST_DNS_FILE_RECHECK_INTERVAL);
+                        let different = !updates
+                            .borrow()
+                            .iter()
+                            .map(|upstream| upstream.addr)
+                            .eq(next.addresses.iter().copied());
+                        if changed || different {
+                            // A network change can invalidate an open TCP connection even when
+                            // the new network uses the same resolver address.
+                            let upstreams =
+                                Self::build_host_upstreams(next.addresses, query_timeout).await;
+                            tracing::debug!(
+                                count = upstreams.len(),
+                                "refreshed host DNS upstreams"
+                            );
+                            updates.send_replace(upstreams);
+                        }
+                    }
+                    Err(_) => recheck_interval = Some(HOST_DNS_RETRY_INTERVAL),
+                }
+            }
+        });
+
+        upstreams
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn read_host_config() -> io::Result<HostDnsConfig> {
+        match read_host_dns_config().await {
+            Ok(host) => Ok(host),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(HostDnsConfig {
+                addresses: Vec::new(),
+                file_backed: true,
+            }),
+            Err(error) => {
+                tracing::debug!(%error, "could not read host DNS configuration");
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn build_host_upstreams(
+        addresses: Vec<SocketAddr>,
+        query_timeout: Duration,
+    ) -> Arc<[ConfiguredUpstream]> {
+        if addresses.is_empty() {
+            return Arc::default();
+        }
+        Self::build_direct_upstreams(addresses, query_timeout)
+            .await
+            .unwrap_or_default()
+            .into()
     }
 
     /// Build every direct upstream so the gateway path can fall over when one is unreachable.
@@ -1024,13 +1212,13 @@ fn inactive_query_family(
 fn extract_addrs_and_ttl(
     response: &Message,
     family: ResolvedHostnameFamily,
-    query_name: &str,
+    query_name: &Name,
 ) -> Option<(Vec<IpAddr>, Duration)> {
     if response.metadata.response_code != ResponseCode::NoError {
         return None;
     }
 
-    let mut eligible_names = HashSet::from([normalize_dns_name(query_name)]);
+    let mut eligible_names = HashSet::from([dns_owner_key(query_name)]);
     let mut ttl: Option<Duration> = None;
 
     // CNAME answers are allowed only when they start from the queried owner.
@@ -1039,7 +1227,7 @@ fn extract_addrs_and_ttl(
     while changed {
         changed = false;
         for record in &response.answers {
-            let owner = normalize_dns_name(&record.name.to_string());
+            let owner = dns_owner_key(&record.name);
             if !eligible_names.contains(&owner) {
                 continue;
             }
@@ -1047,7 +1235,7 @@ fn extract_addrs_and_ttl(
             if let RData::CNAME(CNAME(canonical)) = &record.data {
                 let record_ttl = dns_record_ttl(record.ttl);
                 ttl = Some(ttl.map_or(record_ttl, |current| current.min(record_ttl)));
-                changed |= eligible_names.insert(normalize_dns_name(&canonical.to_string()));
+                changed |= eligible_names.insert(dns_owner_key(canonical));
             }
         }
     }
@@ -1055,7 +1243,7 @@ fn extract_addrs_and_ttl(
     let mut addrs = Vec::new();
 
     for record in &response.answers {
-        if !eligible_names.contains(&normalize_dns_name(&record.name.to_string())) {
+        if !eligible_names.contains(&dns_owner_key(&record.name)) {
             continue;
         }
 
@@ -1076,19 +1264,16 @@ fn extract_addrs_and_ttl(
     }
 }
 
+fn dns_owner_key(name: &Name) -> Name {
+    // Name equality is case-insensitive but includes the root flag. Match
+    // owner labels directly so literal periods in a label keep their identity.
+    let mut name = name.clone();
+    name.set_fqdn(true);
+    name
+}
+
 fn dns_record_ttl(ttl: u32) -> Duration {
     Duration::from_secs(u64::from(ttl.max(RESOLVED_HOSTNAME_MIN_TTL_SECS)))
-}
-
-fn normalize_dns_name(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// Case-insensitive match against [`crate::HOST_ALIAS`] with trailing-dot tolerance.
-fn is_host_alias_query(query_name: &str) -> bool {
-    query_name
-        .trim_end_matches('.')
-        .eq_ignore_ascii_case(crate::HOST_ALIAS)
 }
 
 /// Synthesize an A/AAAA response for `host.microsandbox.internal`. Returns
@@ -1687,8 +1872,11 @@ mod tests {
                 }
                 inner.network_policy = Arc::new(policy.clone());
                 if outcome == "changed-after-grace" {
-                    inner.shared =
-                        Arc::new(SharedState::new(4).with_revalidation_grace(Duration::ZERO));
+                    inner.shared = Arc::new(
+                        SharedState::builder(4)
+                            .revalidation_grace(Duration::ZERO)
+                            .build(),
+                    );
                 }
                 inner.config = Arc::new(NormalizedDnsConfig {
                     rebind_protection: outcome == "rebind",
@@ -1718,7 +1906,7 @@ mod tests {
                             policy
                                 .evaluate_tcp_egress(dst, &forwarder.shared, source, &handle)
                                 .await,
-                            EgressEvaluation::Allow
+                            (EgressEvaluation::Allow, true)
                         );
                         assert_eq!(
                             hits.load(Ordering::SeqCst),
@@ -1764,7 +1952,7 @@ mod tests {
                     "a missing DNS binding cannot authorize by itself"
                 );
 
-                let result = policy
+                let (result, allowed_by_hostname) = policy
                     .evaluate_tcp_egress(dst, &forwarder.shared, source, &handle)
                     .await;
                 let has_sni = matches!(source, HostnameSource::Sni(_));
@@ -1783,6 +1971,7 @@ mod tests {
                     "source={}, outcome={outcome}",
                     source.label()
                 );
+                assert_eq!(allowed_by_hostname, allowed, "revalidated rule provenance");
                 // No SNI means there is no hostname to revalidate. Explicit
                 // IP denies must also remain final without asking DNS.
                 if !has_sni || matches!(outcome, "explicit-deny" | "wrong-sni") {
@@ -1795,7 +1984,7 @@ mod tests {
                         policy
                             .evaluate_tcp_egress(dst, &forwarder.shared, source, &handle)
                             .await,
-                        EgressEvaluation::Deny
+                        (EgressEvaluation::Deny, false)
                     );
                     assert_eq!(
                         hits.load(Ordering::SeqCst),
@@ -1871,7 +2060,7 @@ mod tests {
 
         assert_eq!(
             reconnect().await,
-            EgressEvaluation::Allow,
+            (EgressEvaluation::Allow, true),
             "an address from an earlier answer stays usable while the name resolves"
         );
         for protocol in [Protocol::Tcp, Protocol::Udp] {
@@ -1910,7 +2099,7 @@ mod tests {
         assert_eq!(resolve_via_gateway(&forwarder).await, None);
         assert_eq!(
             reconnect().await,
-            EgressEvaluation::Deny,
+            (EgressEvaluation::Deny, false),
             "a guest lookup without addresses ends the grace period"
         );
         server.await.unwrap();
@@ -2020,7 +2209,7 @@ mod tests {
         assert!(
             results
                 .into_iter()
-                .all(|result| result == EgressEvaluation::Allow)
+                .all(|result| result == (EgressEvaluation::Allow, true))
         );
         let dns_queries = hits.load(Ordering::SeqCst);
         assert!((1..=8).contains(&dns_queries));
@@ -2075,7 +2264,7 @@ mod tests {
                         &handle
                     )
                     .await,
-                EgressEvaluation::Allow
+                (EgressEvaluation::Allow, true)
             );
             server.await.unwrap();
         }
@@ -2135,7 +2324,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result, EgressEvaluation::Allow);
+        assert_eq!(result, (EgressEvaluation::Allow, true));
         server.await.unwrap();
     }
 
@@ -2564,8 +2753,9 @@ mod tests {
             RData::A(A::from(std::net::Ipv4Addr::new(198, 51, 100, 7))),
         ));
 
+        let relative = Name::from_ascii("Example.COM").unwrap();
         let (addrs, ttl) =
-            extract_addrs_and_ttl(&response, ResolvedHostnameFamily::Ipv4, "example.com").unwrap();
+            extract_addrs_and_ttl(&response, ResolvedHostnameFamily::Ipv4, &relative).unwrap();
 
         assert_eq!(
             addrs,
@@ -2594,8 +2784,12 @@ mod tests {
             RData::A(A::from(std::net::Ipv4Addr::new(203, 0, 113, 11))),
         ));
 
-        let (addrs, ttl) =
-            extract_addrs_and_ttl(&response, ResolvedHostnameFamily::Ipv4, "example.com").unwrap();
+        let (addrs, ttl) = extract_addrs_and_ttl(
+            &response,
+            ResolvedHostnameFamily::Ipv4,
+            query.queries[0].name(),
+        )
+        .unwrap();
 
         assert_eq!(
             addrs,
@@ -2616,8 +2810,32 @@ mod tests {
         ));
 
         assert!(
-            extract_addrs_and_ttl(&response, ResolvedHostnameFamily::Ipv4, "example.com").is_none()
+            extract_addrs_and_ttl(
+                &response,
+                ResolvedHostnameFamily::Ipv4,
+                query.queries[0].name(),
+            )
+            .is_none()
         );
+    }
+
+    #[test]
+    fn extract_addrs_and_ttl_preserves_literal_periods_in_dns_labels() {
+        let query = make_query("example.com.", RecordType::A);
+        let mut response = make_response(&query);
+        let literal_dot = Name::from_labels([b"example".as_slice(), b"com."]).unwrap();
+        let addr = Ipv4Addr::new(192, 0, 2, 1);
+        response.add_answer(Record::from_rdata(
+            literal_dot.clone(),
+            30,
+            RData::A(A::from(addr)),
+        ));
+
+        let ordinary = query.queries[0].name();
+        assert!(extract_addrs_and_ttl(&response, ResolvedHostnameFamily::Ipv4, ordinary).is_none());
+        let (addrs, _) =
+            extract_addrs_and_ttl(&response, ResolvedHostnameFamily::Ipv4, &literal_dot).unwrap();
+        assert_eq!(addrs, [IpAddr::V4(addr)]);
     }
 
     fn gateway_set() -> HashSet<IpAddr> {

@@ -17,7 +17,8 @@ export type { DeploymentProfile } from "./deployment-profile.js";
 
 // Sandbox lifecycle and execution
 export { PullProgressCreate, Sandbox, SandboxListBuilder } from "./sandbox.js";
-export type { CommandArgs, RestoreBuilder } from "./sandbox.js";
+export type { CommandArgs, RestoreBuilder, RestoreNetworkBuilder } from "./sandbox.js";
+export type { NapiSecretsBuilder as SecretsBuilder } from "./internal/napi.js";
 import { Sandbox as _Sandbox, type SandboxBuilder as _SBT } from "./sandbox.js";
 /**
  * Native fluent builder for a sandbox. `new SandboxBuilder(name)` is
@@ -166,7 +167,8 @@ export type {
 } from "./image.js";
 
 // Logs
-export { LogEntry, LogStream } from "./logs.js";
+export { LogEntry, LogStream, EventStream } from "./logs.js";
+export type { EventCategory, EventRecordingSelector, NetworkEventFilter, SandboxEvent, EventStreamOptions } from "./logs.js";
 export type {
   LogReadOptions,
   LogReadSource,
@@ -465,7 +467,7 @@ export type { StorageSelection, StorageDiagnosticStatus, StorageCandidate, Stora
 
 export type { StorageRecovery, StorageRecoveryOptions, StorageRecoverySelection } from "./storage-recovery.js";
 
-export { Context, LocalContext, RemoteContext, LocalContextBuilder, RemoteContextBuilder, Sandboxes, Volumes, Snapshots, Checkpoints } from "./context.js";
-export type { ComputeType, LocalContextOptions, RemoteContextOptions } from "./context.js";
+export { configuredContext, Context, LocalContext, RemoteContext, LocalContextBuilder, RemoteContextBuilder, Sandboxes, Volumes, Snapshots, Checkpoints } from "./context.js";
+export type { ContextInfo, ComputeType, LocalContextOptions, RemoteContextOptions } from "./context.js";
 
 export type { SandboxConfigInspection, SandboxRuntimeInspection, RemoteSandboxInspection, LocalSandboxInspection, RemoteMountInspection, RemoteSecretInspection } from "./config-inspection.js";

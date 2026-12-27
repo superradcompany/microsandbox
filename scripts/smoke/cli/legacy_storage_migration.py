@@ -26,7 +26,7 @@ import time
 
 SCHEMA = "microsandbox.legacy-storage-smoke/1"
 MARKER_TIME = 1577934245
-IMAGE = "mirror.gcr.io/library/alpine:3.20"
+IMAGE = "ghcr.io/superradcompany/ci/alpine:3.20"
 
 
 def digest(path: Path) -> str:

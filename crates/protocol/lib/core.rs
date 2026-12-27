@@ -83,6 +83,12 @@ pub struct Ready {
     /// Runtime-authorized sandbox execution policy, absent on released older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_limits: Option<ExecLimits>,
+
+    /// Maximum byte payload accepted by generation-12 single-RPC inline filesystem
+    /// operations (`core.fs.read_file` and `core.fs.write_file`). Absent on older
+    /// agents that require handle-based streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_inline_max_bytes: Option<u32>,
 }
 
 /// Payload for `core.clock.sync` messages.
@@ -413,6 +419,7 @@ mod tests {
         };
         let current = Ready {
             exec_limits: None,
+            fs_inline_max_bytes: None,
             boot_time_ns: legacy.boot_time_ns,
             init_time_ns: legacy.init_time_ns,
             ready_time_ns: legacy.ready_time_ns,
@@ -434,6 +441,7 @@ mod tests {
         assert!(decoded.local_transport.is_none());
         assert!(decoded.workload_transport_barrier_version.is_none());
         assert!(decoded.exec_limits.is_none());
+        assert!(decoded.fs_inline_max_bytes.is_none());
 
         let advertised = Ready {
             exec_limits: Some(ExecLimits::default()),
@@ -447,6 +455,24 @@ mod tests {
             legacy_decoded, legacy,
             "older clients must ignore the new policy field"
         );
+    }
+
+    #[test]
+    fn fs_inline_capability_is_additive() {
+        let limit = crate::fs::FS_INLINE_MAX_BYTES as u32;
+        let current = Ready {
+            boot_time_ns: 11,
+            fs_inline_max_bytes: Some(limit),
+            ..Ready::default()
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&current, &mut bytes).unwrap();
+
+        let legacy: LegacyReady = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(legacy.boot_time_ns, 11);
+
+        let decoded: Ready = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.fs_inline_max_bytes, Some(limit));
     }
 
     #[test]

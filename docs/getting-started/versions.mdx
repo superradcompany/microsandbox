@@ -22,11 +22,13 @@ finally { Remove-Item Env:MSB_INSTALL_VERSION }
 ```
 </CodeGroup>
 
-Replace `0.7.13` with the version you want. The same commands accept an exact release candidate such as `0.8.0-rc.1`, once published. The release must include a bundle for your platform. Do not combine an exact version with a channel selection.
+Replace `0.7.13` with any published version that has a bundle for your platform. Use either an exact version or a channel.
 
 A downloaded PowerShell script also accepts `./install.ps1 -Version 0.7.13` or `./install.ps1 -Channel rc`.
 
-## Install a release candidate
+<span id="install-a-release-candidate" />
+
+## Release candidates
 
 To try the newest active release candidate, select the `rc` channel:
 
@@ -41,6 +43,8 @@ try { irm https://install.microsandbox.dev/windows | iex }
 finally { Remove-Item Env:MSB_INSTALL_CHANNEL }
 ```
 </CodeGroup>
+
+See the [release notes on GitHub](https://github.com/superradcompany/microsandbox/releases) for what's new in each candidate.
 
 ## Selection behavior
 

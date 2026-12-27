@@ -1,5 +1,6 @@
 //! Signal the runtime selected under the sandbox transition guard.
 
+use std::path::Path;
 use std::time::Duration;
 
 use microsandbox_runtime::ipc::{
@@ -19,12 +20,12 @@ impl LocalContext {
     pub(super) async fn signal_runtime(
         &self,
         model: &sandbox_entity::Model,
-        pid: Option<i32>,
+        run: Option<&run_entity::Model>,
         signal: libc::c_int,
     ) -> MicrosandboxResult<Option<RuntimeExit>> {
         let name = &model.name;
         let run_dir = self.config().run_dir();
-        let observer = match RuntimeExit::capture(pid, &lifecycle_lock_path(&run_dir, name)) {
+        let observer = match capture_run_exit(run, &lifecycle_lock_path(&run_dir, name)) {
             // A recycled PID may belong to another user. Authorize reconciliation
             // only through the independent ownership checks below.
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
@@ -71,6 +72,21 @@ impl LocalContext {
         .ok_or_else(uncertain)?;
         let pools = self.db().await?;
         let active = Self::load_active_run(pools.read(), model.id).await?;
+        // Preserve last-active provenance while lifecycle ownership is still held,
+        // before mark_sandbox_runtime_stale clears active_config.
+        if let Some(active_run) = &active
+            && let Err(error) = microsandbox_runtime::retention::seal_terminal(
+                pools.write(),
+                &sandboxes.join(name),
+                model.id,
+                active_run.id,
+                None,
+                microsandbox_runtime::retention::RetentionTerminalOrigin::ReconciledDeath,
+            )
+            .await
+        {
+            tracing::warn!(sandbox = %name, %error, "stale kill configuration evidence unavailable");
+        }
         let (status, reason) = if signal == libc::SIGKILL {
             (
                 SandboxStatus::Stopped,
@@ -88,5 +104,24 @@ impl LocalContext {
         )
         .await?;
         Ok(None)
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+pub(super) fn capture_run_exit(
+    run: Option<&run_entity::Model>,
+    lifecycle: &Path,
+) -> std::io::Result<Option<RuntimeExit>> {
+    let pid = run.and_then(|run| run.pid);
+    #[cfg(target_os = "linux")]
+    {
+        RuntimeExit::capture_for_run(pid, lifecycle, run.map(|run| run.id))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        RuntimeExit::capture(pid, lifecycle)
     }
 }

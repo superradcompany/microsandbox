@@ -148,6 +148,7 @@ pub mod cloud_manifest;
 /// Pure disk generation descriptors.
 pub mod disk;
 mod external_mounts;
+mod group_rules;
 mod guest_clock;
 /// Existing legacy descriptor identity and cloud projection rules.
 pub mod legacy;
@@ -161,6 +162,11 @@ mod restore_defaults;
 pub mod saved_config;
 
 pub use external_mounts::EXTERNAL_MOUNTS_EXTENSION;
+pub use group_rules::{
+    MAX_SNAPSHOT_NAME_BYTES, parse_snapshot_group_member, validate_cloud_snapshot_group_name,
+    validate_cloud_snapshot_member_name, validate_snapshot_group_name,
+    validate_snapshot_member_name, validate_snapshot_selector_name,
+};
 pub use guest_clock::GUEST_CLOCK_EXTENSION;
 pub use manifest::*;
 pub use owned::{

@@ -44,6 +44,7 @@ import {
   type NapiSandboxBuilderSetters,
   type NapiRestoreBuilderSetters,
   type NapiRestoreBuilder,
+  type NapiRestoreNetworkBuilderSetters,
   type NapiSandboxConfig,
   type NapiSandboxListOptions,
   type NapiSandboxPage,
@@ -54,6 +55,8 @@ import { SandboxFsOps } from "./fs.js";
 import {
   LogEntry,
   LogStream,
+  EventStream,
+  type EventStreamOptions,
   type LogReadOptions,
   type LogStreamOptions,
   logEntryFromNapi,
@@ -106,6 +109,9 @@ export interface SandboxBuilder extends NapiSandboxBuilderSetters {
   /** Image preparation, snapshot backing and activation progress. Await the result for success. */
   createWithProgress(): Promise<CreationProgressCreate>;
 }
+
+/** The destination network settings a restore can change, passed to `RestoreBuilder.network()`. */
+export type RestoreNetworkBuilder = NapiRestoreNetworkBuilderSetters;
 
 /** Restore a snapshot or archive as a detached sandbox with explicit host bindings. */
 export interface RestoreBuilder extends NapiRestoreBuilderSetters {
@@ -320,7 +326,7 @@ export class Sandbox implements AsyncDisposable {
     if (typeof builder.guestClock !== "function") {
       builder.guestClock = () => { throw new UnsupportedError("guest clock selection requires an updated native SDK"); };
     }
-    for (const option of ["init", "initWith", "hostname", "maxCpus", "maxMemory", "label", "labels", "workdir", "shell", "entrypoint", "cmd", "env", "envs", "proxy", "pullPolicy"] as const) {
+    for (const option of ["init", "initWith", "hostname", "maxCpus", "maxMemory", "label", "labels", "workdir", "shell", "entrypoint", "cmd", "env", "envs", "proxy", "pullPolicy", "network"] as const) {
       if (typeof builder[option] !== "function") {
         builder[option] = () => { throw new UnsupportedError(`${option} selection requires an updated native SDK`); };
       }
@@ -388,6 +394,9 @@ export class Sandbox implements AsyncDisposable {
 
   /** @internal Wrap native terminals without changing the builder's destination. */
   static fromNativeBuilder(name: string, nb: InstanceType<typeof napi.SandboxBuilder>): SandboxBuilder {
+    if (typeof nb.secrets !== "function") {
+      nb.secrets = () => { throw new UnsupportedError("sandbox-wide secret defaults require an updated native SDK"); };
+    }
     const origCreate = nb.create.bind(nb);
     const origConnectOrCreate = nb.connectOrCreate.bind(nb);
     const origCreateWithPP = nb.createWithPullProgress.bind(nb);
@@ -686,6 +695,18 @@ export class Sandbox implements AsyncDisposable {
     return new LogStream(raw);
   }
 
+  /** Stream structured policy events recorded by a local sandbox. */
+  async eventStream(opts?: EventStreamOptions): Promise<EventStream> {
+    const open = this.inner.eventStream;
+    if (!open) {
+      throw new Error("Sandbox event streams require a newer Microsandbox native SDK.");
+    }
+    const raw = await withMappedErrors(() =>
+      open.call(this.inner, logStreamOptionsToNapi(opts), opts?.categories),
+    );
+    return new EventStream(raw);
+  }
+
   // -- metrics ------------------------------------------------------------
 
   async metrics(): Promise<SandboxMetrics> {
@@ -724,7 +745,7 @@ export class Sandbox implements AsyncDisposable {
     if (typeof this.inner.modifyWithResizeTracking !== "function") {
       throw new Error("resize operation tracking requires an updated native library");
     }
-    requireModifyCapabilities(opts);
+    requireModifyCapabilities(opts, bindingFor(this.inner, napi));
     return modificationResultFromJson(await withMappedErrors(() =>
       this.inner.modifyWithResizeTracking!(modifyOptionsToNapi(opts)),
     ));
@@ -892,9 +913,11 @@ export class Sandbox implements AsyncDisposable {
    * Stop and start this exact persisted sandbox.
    *
    * Graceful shutdown and a ten-second convergence timeout are the defaults.
-   * A created, stopped, or crashed sandbox starts directly.
+   * A created, stopped, or crashed sandbox starts directly. `timeoutMs` must
+   * be an integer from 0 to 4294967295; other values reject with `RangeError`.
    */
   async restart(options?: RestartOptions): Promise<Sandbox> {
+    if (options?.timeoutMs !== undefined) validateTimeoutMs(options.timeoutMs, "restart");
     const raw = await withMappedErrors(() => this.inner.restart(options));
     return new Sandbox(raw, this.name);
   }
@@ -903,9 +926,12 @@ export class Sandbox implements AsyncDisposable {
    * Stop and remove this exact persisted sandbox.
    *
    * Graceful shutdown and a ten-second convergence timeout are the defaults.
-   * The identity check refuses to remove a same-name replacement.
+   * The identity check refuses to remove a same-name replacement. `timeoutMs`
+   * must be an integer from 0 to 4294967295; other values reject with
+   * `RangeError`.
    */
   async destroy(options?: DestroyOptions): Promise<void> {
+    if (options?.timeoutMs !== undefined) validateTimeoutMs(options.timeoutMs, "destroy");
     await withMappedErrors(() => this.inner.destroy(options));
   }
 

@@ -1,0 +1,28 @@
+name = "msb-install-edge"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[rules]]
+type = "Text"
+globs = ["**/*.sh", "**/*.ps1"]
+fallthrough = true
+
+[[analytics_engine_datasets]]
+binding = "INSTALL_METRICS"
+dataset = "msb_install_edge"
+
+[observability]
+enabled = true
+
+[env.production]
+name = "msb-install-edge"
+workers_dev = true
+routes = [{ pattern = "install.microsandbox.dev", custom_domain = true }]
+
+[env.production.observability]
+enabled = true
+
+[[env.production.analytics_engine_datasets]]
+binding = "INSTALL_METRICS"
+dataset = "msb_install_edge"

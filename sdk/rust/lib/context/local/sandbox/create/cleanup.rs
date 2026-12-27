@@ -78,8 +78,17 @@ impl CreationCleanup {
         &mut self,
         error: crate::MicrosandboxError,
     ) -> crate::MicrosandboxError {
+        self.finish_failure_with_timeout(error, LIFECYCLE_GUARD_TIMEOUT)
+            .await
+    }
+
+    async fn finish_failure_with_timeout(
+        &mut self,
+        error: crate::MicrosandboxError,
+        lifecycle_timeout: Duration,
+    ) -> crate::MicrosandboxError {
         if let Some(state) = &self.state {
-            if let Err(cleanup) = state.cleanup().await {
+            if let Err(cleanup) = state.cleanup_with_timeout(lifecycle_timeout).await {
                 return crate::MicrosandboxError::Runtime(format!("{error}; {cleanup}"));
             }
             self.disarm();
@@ -88,8 +97,17 @@ impl CreationCleanup {
     }
 }
 
+const LIFECYCLE_GUARD_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl CleanupState {
     async fn cleanup(&self) -> crate::MicrosandboxResult<()> {
+        self.cleanup_with_timeout(LIFECYCLE_GUARD_TIMEOUT).await
+    }
+
+    async fn cleanup_with_timeout(
+        &self,
+        lifecycle_timeout: Duration,
+    ) -> crate::MicrosandboxResult<()> {
         let local = self.backend.as_local().ok_or_else(|| {
             crate::MicrosandboxError::Runtime("local creation cleanup lost its backend".into())
         })?;
@@ -116,7 +134,7 @@ impl CleanupState {
         let guard = crate::runtime::acquire_sandbox_lifecycle_guard(
             &local.config().run_dir(),
             &self.name,
-            Duration::from_secs(10),
+            lifecycle_timeout,
         )
         .await?;
         let model = sandbox_entity::Entity::find()
@@ -562,13 +580,15 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        // Let the real ten-second cleanup deadline expire. A test-only outer timeout
-        // would only prove cancellation, not the error returned to a waiting caller.
+        assert_eq!(LIFECYCLE_GUARD_TIMEOUT, Duration::from_secs(10));
         let error = tokio::time::timeout(
-            Duration::from_secs(15),
-            cleanup.finish_failure(crate::MicrosandboxError::Runtime(
-                "configuration confirmation failed; termination was not confirmed".into(),
-            )),
+            Duration::from_secs(3),
+            cleanup.finish_failure_with_timeout(
+                crate::MicrosandboxError::Runtime(
+                    "configuration confirmation failed; termination was not confirmed".into(),
+                ),
+                Duration::from_millis(80),
+            ),
         )
         .await
         .expect("cleanup exceeded its own bounded ownership wait");

@@ -1,0 +1,64 @@
+{
+  "instructions": "Enforce strict wire-protocol stability across the guest agentd protocol, host control protocol, and local supervisor protocol. Flag any breaking or unbumped wire shape change as a blocking issue.",
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "customContext": {
+    "rules": [
+      {
+        "scope": [
+          "crates/protocol/**",
+          "crates/agentd/**",
+          "crates/runtime/**",
+          "packages/agent-client/**",
+          "packages/control-client/**",
+          "packages/protocol-client/**",
+          "packages/microsandbox-types/**"
+        ],
+        "rule": "BLOCKING PROTOCOL ALARM: Never allow deleting, renaming, retyping, or redefining fields, enum variants, wire names, flag bits, or outer frame layouts on shipped agentd, control, or supervisor protocols. Always check whether a removed or altered field already shipped in ANY v* or v*-rc.* release-candidate tag (not just stable tags on main) before accepting an 'unreleased' claim."
+      },
+      {
+        "scope": [
+          "crates/protocol/**",
+          "crates/agentd/**",
+          "crates/runtime/**"
+        ],
+        "rule": "Protocol evolution must be additive and generation-bumped. Flag any PR that bolts new fields or cross-cutting flags onto existing core payloads (such as ExecRequest, Ready, GuestBootstrap, control requests/responses, or supervisor payloads) without bumping the protocol generation and capability-gating the sender."
+      },
+      {
+        "scope": [
+          "crates/protocol/schema/**",
+          "crates/protocol/tests/**"
+        ],
+        "rule": "Prior-generation schema and payload snapshots (gen-<N>.json and payloads-gen-<N>.json) are immutable once shipped. Flag any diff that edits a prior-generation snapshot or removes entries from the current snapshot."
+      }
+    ],
+    "files": [
+      {
+        "scope": ["**/*"],
+        "path": "AGENTS.md",
+        "description": "Repository operating rules including the Protocol Shape Freeze (Hard Rule) and Backward Compatibility Review."
+      },
+      {
+        "scope": [
+          "crates/protocol/**",
+          "crates/agentd/**",
+          "crates/runtime/**",
+          "packages/**"
+        ],
+        "path": "crates/protocol/VERSIONING.md",
+        "description": "Agent and control protocol versioning, generation-gating, and evolution rules."
+      },
+      {
+        "scope": [
+          "crates/protocol/**",
+          "crates/agentd/**",
+          "crates/runtime/**",
+          "sdk/**",
+          "packages/**"
+        ],
+        "path": "COMPATIBILITY.md",
+        "description": "Cross-version compatibility boundaries and evolution contracts."
+      }
+    ]
+  }
+}

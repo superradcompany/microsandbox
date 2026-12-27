@@ -6,15 +6,16 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha256};
 
 use crate::{
-    CachedImageMetadata, CachedLayerMetadata, Digest, GlobalCache, ImageConfig, ImageError,
-    ImageResult, Platform, Reference, Registry,
+    CacheAuthProvenance, CachedImageMetadata, CachedLayerMetadata, Digest, GlobalCache,
+    ImageConfig, ImageError, ImageResult, Platform, Reference, Registry, RootfsMaterialization,
+    cache::lock::CacheLockGuard,
     erofs::{ErofsEntryKind, ErofsReader},
     path_bytes::{os_str_bytes, os_string_from_vec, path_bytes},
     tar::Compression,
@@ -38,6 +39,7 @@ const ARCHIVE_LAYER_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const ARCHIVE_MAX_ENTRY_COUNT: u64 = 1_000_000;
 const OCI_INDEX_MAX_DEPTH: usize = 32;
 const OCI_INDEX_MAX_COUNT: usize = 1_024;
+const CANCELLABLE_LAYER_WORK_PREFIX: &str = "load-layer-";
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 //--------------------------------------------------------------------------------------------------
@@ -115,6 +117,7 @@ pub struct ImageSaveLayer {
 
 #[derive(Debug)]
 struct PreparedLoadedImage {
+    warm: bool,
     reference: String,
     metadata: CachedImageMetadata,
 }
@@ -353,6 +356,49 @@ pub async fn load_archive_with<F, Fut>(
     cache: &GlobalCache,
     input: &Path,
     options: ImageLoadOptions,
+    publish: F,
+) -> ImageResult<Vec<LoadedImage>>
+where
+    F: FnMut(LoadedImage) -> Fut,
+    Fut: std::future::Future<Output = ImageResult<()>>,
+{
+    load_archive_with_materialization(
+        cache,
+        input,
+        options,
+        RootfsMaterialization::Layered,
+        publish,
+    )
+    .await
+}
+
+/// Import an archive and prepare the requested rootfs representations before publishing each reference.
+/// Uses the same per-reference cache protection as [`load_archive_with`].
+pub async fn load_archive_with_materialization<F, Fut>(
+    cache: &GlobalCache,
+    input: &Path,
+    options: ImageLoadOptions,
+    materialization: RootfsMaterialization,
+    publish: F,
+) -> ImageResult<Vec<LoadedImage>>
+where
+    F: FnMut(LoadedImage) -> Fut,
+    Fut: std::future::Future<Output = ImageResult<()>>,
+{
+    load_archive_with_cancellation(cache, input, options, materialization, None, publish).await
+}
+
+/// Import an archive with an optional cancellation flag and a per-image publication callback.
+///
+/// Setting the flag stops staging at the next layer read and cancels queued layer work.
+/// References already published remain installed. A blocking write that has started may finish
+/// after cancellation, holding its layer lock until its temporary files are cleaned up.
+pub async fn load_archive_with_cancellation<F, Fut>(
+    cache: &GlobalCache,
+    input: &Path,
+    options: ImageLoadOptions,
+    materialization: RootfsMaterialization,
+    cancel: Option<Arc<AtomicBool>>,
     mut publish: F,
 ) -> ImageResult<Vec<LoadedImage>>
 where
@@ -366,11 +412,20 @@ where
         .to_path_buf();
     let input = input.to_path_buf();
     let progress = options.progress.clone();
+    let worker_cache = cache.clone();
     let worker_dir = cache_dir.clone();
     let worker_input = input.clone();
     let worker_options = options.clone();
+    let worker_cancel = cancel.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        load_archive_blocking(&worker_dir, &worker_input, worker_options)
+        sweep_stale_load_files(&worker_cache);
+        prepare_archive(
+            &worker_dir,
+            &worker_input,
+            worker_options,
+            true,
+            worker_cancel.as_deref(),
+        )
     })
     .await
     .map_err(std::io::Error::other)??;
@@ -384,6 +439,7 @@ where
         let operation = cache.operation_or_new();
         if let Some(metadata) = refreshed.remove(&image.reference) {
             image.metadata = metadata;
+            image.warm = false;
         }
         let reference: Reference = image.reference.parse().map_err(|error| {
             ImageError::ManifestParse(format!("invalid image reference: {error}"))
@@ -404,8 +460,15 @@ where
             let directory = cache_dir.clone();
             let source = input.clone();
             let retry_options = options.clone();
+            let retry_cancel = cancel.clone();
             let prepared = tokio::task::spawn_blocking(move || {
-                prepare_archive(&directory, &source, retry_options, false)
+                prepare_archive(
+                    &directory,
+                    &source,
+                    retry_options,
+                    false,
+                    retry_cancel.as_deref(),
+                )
             })
             .await
             .map_err(std::io::Error::other)??;
@@ -415,6 +478,7 @@ where
                 .into_iter()
                 .map(|image| (image.reference, image.metadata))
                 .collect();
+            image.warm = false;
             image.metadata = refreshed
                 .remove(&image.reference)
                 .ok_or_else(|| ImageError::ManifestParse("archive changed during import".into()))?;
@@ -424,17 +488,25 @@ where
         }
         let registry = Registry::new(Platform::host_linux(), operation.clone())?;
         registry
-            .materialize_cached_layers_from_paths(
+            .materialize_cached_rootfs(
                 &reference,
                 &image.metadata,
                 false,
-                staged_layers.clone(),
+                materialization,
+                Some(staged_layers.clone()),
                 progress.clone(),
+                cancel.clone(),
             )
             .await?;
-        operation
-            .write_image_metadata_async(&reference, &image.metadata)
-            .await?;
+        if !image.warm {
+            operation
+                .write_image_metadata_with_provenance_async(
+                    &reference,
+                    &image.metadata,
+                    CacheAuthProvenance::LocalArchive,
+                )
+                .await?;
+        }
         let image = LoadedImage {
             reference: image.reference,
             metadata: image.metadata,
@@ -689,12 +761,13 @@ fn save_oci_archive_inner(
     Ok(())
 }
 
+#[cfg(test)]
 fn load_archive_blocking(
     cache_dir: &Path,
     input: &Path,
     options: ImageLoadOptions,
 ) -> ImageResult<PreparedArchiveLoad> {
-    prepare_archive(cache_dir, input, options, true)
+    prepare_archive(cache_dir, input, options, true, None)
 }
 
 fn prepare_archive(
@@ -702,17 +775,18 @@ fn prepare_archive(
     input: &Path,
     options: ImageLoadOptions,
     use_cache: bool,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<PreparedArchiveLoad> {
     // A `docker save` archive carries a `manifest.json` (and often an `oci-layout` compat shim). Prefer the Docker path when `manifest.json` is present: it derives the image
     // name from `RepoTags` and handles the layer layout that `docker save` actually writes. The OCI path is for archives that ship only an OCI layout.
     if let Some(manifest_json) = read_archive_entry(input, "manifest.json")? {
         let manifest: Vec<DockerManifestEntry> = serde_json::from_slice(&manifest_json)
             .map_err(|e| ImageError::ManifestParse(format!("docker manifest.json: {e}")))?;
-        return prepare_docker_archive(cache_dir, input, options, manifest, use_cache);
+        return prepare_docker_archive(cache_dir, input, options, manifest, use_cache, cancel);
     }
 
     if read_archive_entry(input, "oci-layout")?.is_some() {
-        return prepare_oci_archive(cache_dir, input, options, use_cache);
+        return prepare_oci_archive(cache_dir, input, options, use_cache, cancel);
     }
 
     Err(ImageError::ManifestParse(
@@ -726,6 +800,7 @@ fn prepare_docker_archive(
     options: ImageLoadOptions,
     manifest: Vec<DockerManifestEntry>,
     use_cache: bool,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<PreparedArchiveLoad> {
     let cache = GlobalCache::new(cache_dir)?;
     if manifest.is_empty() {
@@ -743,10 +818,8 @@ fn prepare_docker_archive(
         .flat_map(|image| image.layers.iter().cloned())
         .collect::<HashSet<_>>();
 
-    // Early cache gate: when this exact image is already materialized, skip staging (and re-hashing) every layer blob. `docker save` names images via RepoTags, so we look up
-    // the cached metadata by reference, confirm the archive's content still matches it (diff_ids -- guards against a rebuilt tag reusing the name), and verify the EROFS/VMDK
-    // artifacts survive. On a hit the cached metadata is reused verbatim, which also keys fsmeta/VMDK by the manifest digest recorded at materialization time -- so a `pull`
-    // followed by a `load` of the same image still hits. Only the small config blob is read (seekably, via `read_archive_entries`); layer bytes are never touched.
+    // A known reference with matching config and ordered diff IDs can reuse its verified
+    // EROFS layers. The materializer builds any missing outputs for the requested layout.
     'early_gate: {
         if !use_cache {
             break 'early_gate;
@@ -779,33 +852,40 @@ fn prepare_docker_archive(
                 break 'early_gate;
             }
 
-            // Cached metadata under any of this image's refs whose recorded content (diff_ids) still equals the archive's.
-            let mut cached = None;
+            // Every target must already be reusable and describe the same image.
+            let mut cached = Vec::<PreparedLoadedImage>::new();
             for reference in &refs {
                 let Ok(parsed) = reference.parse::<Reference>() else {
                     break 'early_gate;
                 };
-                if let Some(metadata) = cache.read_image_metadata(&parsed)? {
-                    let cached_diff_ids = metadata
+                let Some(metadata) = cache.read_image_entry(&parsed)? else {
+                    break 'early_gate;
+                };
+                if !metadata.pull_auth.allows_unauthenticated_cache_hit()
+                    || metadata.metadata.config_digest != config_digest
+                    || !metadata
+                        .metadata
                         .layers
                         .iter()
-                        .map(|layer| layer.diff_id.clone())
-                        .collect::<Vec<_>>();
-                    if metadata.config_digest == config_digest && cached_diff_ids == diff_ids {
-                        cached = Some(metadata);
-                        break;
-                    }
+                        .map(|layer| &layer.diff_id)
+                        .eq(&diff_ids)
+                    || cached.first().is_some_and(|first| {
+                        first.metadata.manifest_digest != metadata.metadata.manifest_digest
+                    })
+                {
+                    break 'early_gate;
                 }
+                cached.push(PreparedLoadedImage {
+                    reference: reference.clone(),
+                    metadata: metadata.metadata,
+                    warm: true,
+                });
             }
-            let Some(metadata) = cached else {
-                break 'early_gate;
-            };
-
-            let Ok(manifest_digest) = metadata.manifest_digest.parse::<crate::Digest>() else {
-                break 'early_gate;
-            };
-            if !crate::cache::is_valid_erofs_artifact(&cache.fsmeta_erofs_path(&manifest_digest))
-                || !cache.vmdk_path(&manifest_digest).exists()
+            if cached[0]
+                .metadata
+                .manifest_digest
+                .parse::<Digest>()
+                .is_err()
             {
                 break 'early_gate;
             }
@@ -824,12 +904,7 @@ fn prepare_docker_archive(
                 break 'early_gate;
             }
 
-            for reference in refs {
-                early_images.push(PreparedLoadedImage {
-                    reference,
-                    metadata: metadata.clone(),
-                });
-            }
+            early_images.extend(cached);
         }
         if !archive_contains_entries(input, &required_layers)? {
             break 'early_gate;
@@ -864,7 +939,7 @@ fn prepare_docker_archive(
         }
 
         if required_layers.contains(&path) {
-            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter)?;
+            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter, cancel)?;
             temp_counter += 1;
             info.path = staged_layers.track(info.digest.clone(), info.path);
             verify_docker_layer_path_digest(&path, &info.digest)?;
@@ -959,6 +1034,7 @@ fn prepare_docker_archive(
             loaded.push(PreparedLoadedImage {
                 reference,
                 metadata: metadata.clone(),
+                warm: false,
             });
         }
     }
@@ -975,7 +1051,7 @@ fn load_oci_archive_blocking(
     input: &Path,
     options: ImageLoadOptions,
 ) -> ImageResult<PreparedArchiveLoad> {
-    prepare_oci_archive(cache_dir, input, options, true)
+    prepare_oci_archive(cache_dir, input, options, true, None)
 }
 
 fn prepare_oci_archive(
@@ -983,6 +1059,7 @@ fn prepare_oci_archive(
     input: &Path,
     options: ImageLoadOptions,
     use_cache: bool,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<PreparedArchiveLoad> {
     let cache = GlobalCache::new(cache_dir)?;
     let layout_json = read_archive_entry(input, "oci-layout")?
@@ -1027,15 +1104,11 @@ fn prepare_oci_archive(
         manifests.push((candidate, manifest, manifest_bytes.clone()));
     }
 
-    // Fast path: skip re-importing an image that is already fully materialized.
+    // Skip staging layer blobs when the verified EROFS inputs are already cached.
     //
-    // A `CachedImageMetadata` is fully determined by the small manifest and config blobs — `manifest_digest` is `sha256(manifest_bytes)`; each layer's digest, media type, and
-    // size come from the manifest descriptors; the diff_ids come from the config. So the whole record can be built without opening a single layer blob. When the fsmeta, VMDK,
-    // and every layer EROFS are already cached, return here and never stage (and re-SHA-256) the layer blobs — the work that otherwise dominates a warm-cache load. Any miss
-    // breaks out to the full staging path below.
-    //
-    // Only the small config/manifest blobs are read, seekably (`read_archive_entries` uses `entries_with_seek`), so a hit skips both the ~16 s of layer hashing and the
-    // streaming of layer bytes -- it is truly sub-second.
+    // A warm load only reuses already accessible references. Check the small
+    // manifest and config blobs and leave existing metadata and provenance intact.
+    // A new reference or any cache miss requires the full archive payload.
     'early_gate: {
         if !use_cache {
             break 'early_gate;
@@ -1048,45 +1121,19 @@ fn prepare_oci_archive(
                 break 'early_gate;
             };
             verify_descriptor_blob(manifest.config(), config_bytes)?;
-            let (config, diff_ids) = ImageConfig::parse(config_bytes)?;
+            let (_, diff_ids) = ImageConfig::parse(config_bytes)?;
             if diff_ids.len() != manifest.layers().len() {
                 break 'early_gate;
             }
             let manifest_digest_str = format!("sha256:{}", sha256_hex(manifest_bytes));
-            let Ok(manifest_digest) = manifest_digest_str.parse::<crate::Digest>() else {
-                break 'early_gate;
-            };
-            if !crate::cache::is_valid_erofs_artifact(&cache.fsmeta_erofs_path(&manifest_digest))
-                || !cache.vmdk_path(&manifest_digest).exists()
-            {
-                break 'early_gate;
-            }
-
-            let mut layer_metadata = Vec::with_capacity(manifest.layers().len());
-            for (position, layer_descriptor) in manifest.layers().iter().enumerate() {
-                let diff_id_str = diff_ids[position].clone();
-                let Ok(diff_id) = diff_id_str.parse::<crate::Digest>() else {
+            for diff_id in diff_ids {
+                let Ok(diff_id) = diff_id.parse::<Digest>() else {
                     break 'early_gate;
                 };
-                if !crate::cache::is_valid_erofs_artifact(&cache.layer_erofs_path(&diff_id)) {
+                if !cache.is_layer_materialized(&diff_id) {
                     break 'early_gate;
                 }
-                layer_metadata.push(CachedLayerMetadata {
-                    digest: layer_descriptor.digest().to_string(),
-                    media_type: Some(layer_descriptor.media_type().to_string()),
-                    size_bytes: Some(layer_descriptor.size()),
-                    diff_id: diff_id_str,
-                });
             }
-
-            let metadata = CachedImageMetadata {
-                manifest_digest: manifest_digest_str,
-                config_digest: manifest.config().digest().to_string(),
-                raw_manifest_json: json_bytes_to_string(manifest_bytes, "OCI manifest")?,
-                raw_config_json: json_bytes_to_string(config_bytes, "OCI config")?,
-                config,
-                layers: layer_metadata,
-            };
 
             let mut refs = candidate.reference.clone().into_iter().collect::<Vec<_>>();
             if image_index == 0 {
@@ -1098,12 +1145,21 @@ fn prepare_oci_archive(
                 break 'early_gate;
             }
             for reference in refs {
-                if reference.parse::<Reference>().is_err() {
+                let Ok(parsed_ref) = reference.parse::<Reference>() else {
+                    break 'early_gate;
+                };
+                let Some(metadata) = cache.read_image_entry(&parsed_ref)? else {
+                    break 'early_gate;
+                };
+                if metadata.metadata.manifest_digest != manifest_digest_str
+                    || !metadata.pull_auth.allows_unauthenticated_cache_hit()
+                {
                     break 'early_gate;
                 }
                 early_images.push(PreparedLoadedImage {
                     reference,
-                    metadata: metadata.clone(),
+                    metadata: metadata.metadata,
+                    warm: true,
                 });
             }
         }
@@ -1142,7 +1198,7 @@ fn prepare_oci_archive(
         }
 
         if required_layers.contains(&path) {
-            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter)?;
+            let mut info = extract_layer_blob(&cache, &path, &mut entry, temp_counter, cancel)?;
             temp_counter += 1;
             info.path = staged_layers.track(info.digest.clone(), info.path);
             layers.insert(path, info);
@@ -1213,6 +1269,7 @@ fn prepare_oci_archive(
             loaded.push(PreparedLoadedImage {
                 reference,
                 metadata: metadata.clone(),
+                warm: false,
             });
         }
     }
@@ -1550,11 +1607,86 @@ fn create_unique_temp_file(dir: &Path, prefix: &str, suffix: &str) -> ImageResul
     })
 }
 
+/// Extract the owning pid from a `load-<n>-<pid>-<id>.blob` staging file name.
+fn load_blob_owner_pid(name: &str) -> Option<i32> {
+    let stem = name.strip_prefix("load-")?.strip_suffix(".blob")?;
+    let mut parts = stem.split('-');
+    let _counter: u64 = parts.next()?.parse().ok()?;
+    let pid: i32 = parts.next()?.parse().ok()?;
+    let _id: u64 = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some(pid)
+}
+
+/// Keep recoverable layer work distinct from older writers' scratch files. Some older
+/// writers keep the lock in the async caller, which can drop it before the write completes.
+pub(crate) fn cancellable_layer_work_path(
+    tmp_dir: &Path,
+    diff_id: &Digest,
+    suffix: &str,
+) -> PathBuf {
+    tmp_dir.join(format!(
+        "{CANCELLABLE_LAYER_WORK_PREFIX}{}@{}.{suffix}",
+        diff_id.algorithm(),
+        diff_id.hex()
+    ))
+}
+
+fn cancellable_layer_work_digest(name: &str) -> Option<Digest> {
+    let stem = name.strip_prefix(CANCELLABLE_LAYER_WORK_PREFIX)?;
+    let digest = stem
+        .strip_suffix(".spool")
+        .or_else(|| stem.strip_suffix(".erofs.part"))?;
+    let (algorithm, encoded) = digest.split_once('@')?;
+
+    format!("{algorithm}:{encoded}").parse().ok()
+}
+
+fn sweep_stale_load_files(cache: &GlobalCache) {
+    let Ok(entries) = std::fs::read_dir(cache.tmp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+
+        if let Some(pid) = load_blob_owner_pid(name) {
+            if !microsandbox_utils::process::pid_is_alive(pid) {
+                remove_stale_load_file(&entry.path());
+            }
+        } else if let Some(diff_id) = cancellable_layer_work_digest(name) {
+            let lock_path = cache.layer_erofs_lock_path(&diff_id);
+            match CacheLockGuard::try_acquire(&lock_path) {
+                Ok(Some(_guard)) => remove_stale_load_file(&entry.path()),
+                Ok(None) => {}
+                Err(error) => tracing::debug!(
+                    path = %lock_path.display(), %error, "could not check load scratch ownership"
+                ),
+            }
+        }
+    }
+}
+
+fn remove_stale_load_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => tracing::debug!(path = %path.display(), "removed stale load file"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "failed to remove stale load file")
+        }
+    }
+}
+
 fn extract_layer_blob(
     cache: &GlobalCache,
     path: &str,
     entry: &mut tar::Entry<'_, File>,
     counter: u64,
+    cancel: Option<&AtomicBool>,
 ) -> ImageResult<LayerBlobInfo> {
     let declared_size = entry.header().size().map_err(ImageError::Io)?;
     if declared_size > ARCHIVE_LAYER_MAX_BYTES {
@@ -1572,6 +1704,12 @@ fn extract_layer_blob(
         let mut buf = [0u8; 64 * 1024];
 
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(ImageError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "image load cancelled",
+                )));
+            }
             let read = entry.read(&mut buf).map_err(ImageError::Io)?;
             if read == 0 {
                 break;
@@ -2012,6 +2150,160 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn sweep_removes_only_blobs_of_dead_processes() {
+        let dir = tempdir().unwrap();
+        let cache = GlobalCache::new(dir.path()).unwrap();
+        let tmp = cache.tmp_dir();
+        let live = std::process::id();
+        let dead = i32::MAX; // far above any real pid_max
+        let stale = tmp.join(format!("load-0-{dead}-0.blob"));
+        let mine = tmp.join(format!("load-1-{live}-1.blob"));
+        let other = tmp.join("save-1-2147483647-3.layer.tar");
+        let odd = tmp.join("load-x-y.blob");
+        for p in [&stale, &mine, &other, &odd] {
+            std::fs::write(p, b"x").unwrap();
+        }
+
+        sweep_stale_load_files(&cache);
+
+        assert!(!stale.exists());
+        assert!(mine.exists());
+        assert!(other.exists());
+        assert!(odd.exists());
+    }
+
+    #[test]
+    fn sweep_preserves_layer_work_until_its_writer_releases_the_lock() {
+        let dir = tempdir().unwrap();
+        let cache = GlobalCache::new(dir.path()).unwrap();
+        let diff_id = Digest::new("sha256", "a".repeat(64));
+        let spool = cancellable_layer_work_path(cache.tmp_dir(), &diff_id, "spool");
+        let part = cancellable_layer_work_path(cache.tmp_dir(), &diff_id, "erofs.part");
+        let legacy_spool = cache
+            .tmp_dir()
+            .join(format!("{}.spool", diff_id.to_path_safe()));
+        let complete = cache.layer_erofs_path(&diff_id);
+        let lock_path = cache.layer_erofs_lock_path(&diff_id);
+        let writer = CacheLockGuard::acquire(&lock_path).unwrap();
+        for path in [&spool, &part, &legacy_spool, &complete] {
+            std::fs::write(path, b"data").unwrap();
+        }
+
+        sweep_stale_load_files(&cache);
+
+        assert!(spool.exists());
+        assert!(part.exists());
+        drop(writer);
+
+        sweep_stale_load_files(&cache);
+
+        assert!(!spool.exists());
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(legacy_spool).unwrap(), b"data");
+        assert_eq!(std::fs::read(complete).unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn cancelled_load_leaves_no_staging_files() {
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("image.tar");
+        write_test_docker_archive(&input, "cancel:dev");
+        let directory = tempdir().unwrap();
+        let cache = GlobalCache::new(directory.path()).unwrap();
+
+        let result = load_archive_with_cancellation(
+            &cache,
+            &input,
+            ImageLoadOptions::default(),
+            RootfsMaterialization::Layered,
+            Some(Arc::new(AtomicBool::new(true))),
+            |_| async { Ok(()) },
+        )
+        .await;
+
+        match result {
+            Err(ImageError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
+            other => panic!("expected interrupted error, got {other:?}"),
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(cache.tmp_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging files: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_load_prepares_requested_roots_for_offline_use() {
+        use crate::RootfsMaterialization::{All, Flat, Layered};
+        use crate::{PullOptions, PullPolicy};
+
+        let temp = tempdir().unwrap();
+        let tag = "flatrepro:dev";
+        let reference: Reference = tag.parse().unwrap();
+        for format in [ImageArchiveFormat::Docker, ImageArchiveFormat::Oci] {
+            let input = temp.path().join("image.tar");
+            match format {
+                ImageArchiveFormat::Docker => write_test_docker_archive(&input, tag),
+                ImageArchiveFormat::Oci => {
+                    write_test_oci_archive_from_layer(&input, tag, simple_layer_tar());
+                }
+            }
+
+            for first_mode in [Layered, Flat, All] {
+                let directory = tempdir().unwrap();
+                let cache = GlobalCache::new(directory.path()).unwrap();
+                let registry = Registry::new(Platform::host_linux(), cache.clone()).unwrap();
+                // A second load can add the missing layout using only the same archive and cache.
+                for mode in [first_mode, All] {
+                    load_archive_with_materialization(
+                        &cache,
+                        &input,
+                        ImageLoadOptions::default(),
+                        mode,
+                        |_| async { Ok(()) },
+                    )
+                    .await
+                    .unwrap();
+
+                    for (layout, expected) in [
+                        (Flat, mode.includes_flat()),
+                        (Layered, mode.includes_layered()),
+                    ] {
+                        let result = registry
+                            .pull(
+                                &reference,
+                                &PullOptions {
+                                    materialization: layout,
+                                    pull_policy: PullPolicy::Never,
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                        if expected {
+                            assert!(result.unwrap().cached);
+                        } else {
+                            assert!(matches!(result, Err(ImageError::NotCached { .. })));
+                        }
+                    }
+
+                    // Flat-only loads have no fsmeta/VMDK, but still have reusable EROFS inputs.
+                    let prepared = load_archive_blocking(
+                        directory.path(),
+                        &input,
+                        ImageLoadOptions::default(),
+                    )
+                    .unwrap();
+                    assert!(prepared.staged_layers.is_empty());
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn warm_import_restages_evicted_layers_from_the_archive() {
@@ -2543,6 +2835,93 @@ mod tests {
         assert_eq!(saved_config["history"][0]["comment"], "keep me");
     }
 
+    #[tokio::test]
+    async fn warm_archives_must_verify_payloads_for_new_or_unknown_tags() {
+        let temp = tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let cache = GlobalCache::new(&cache_dir).unwrap();
+        let original = temp.path().join("valid.tar");
+        let invalid = temp.path().join("invalid.tar");
+        let layer = simple_layer_tar();
+        let corrupted = vec![0x7a; layer.len()];
+
+        for (reference, oci) in [("warm-oci:latest", true), ("warm-docker:latest", false)] {
+            if oci {
+                write_test_oci_archive_from_layer(&original, reference, layer.clone());
+            } else {
+                write_test_docker_archive_from_layer(&original, reference, layer.clone());
+            }
+            let loaded = load_archive(&cache_dir, &original, ImageLoadOptions::default())
+                .await
+                .unwrap();
+            let mut reader = tar::Archive::new(File::open(&original).unwrap());
+            let mut writer = tar::Builder::new(File::create(&invalid).unwrap());
+            for entry in reader.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                if bytes == layer {
+                    bytes.clone_from(&corrupted);
+                }
+                append_bytes(&mut writer, entry.path().unwrap().to_str().unwrap(), &bytes).unwrap();
+            }
+            writer.into_inner().unwrap();
+
+            let existing: Reference = reference.parse().unwrap();
+            let new_tag = format!("{reference}-new");
+            let result = load_archive(
+                &cache_dir,
+                &invalid,
+                ImageLoadOptions {
+                    tags: vec![new_tag.clone()],
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(result.is_err(), "unverified new tag {new_tag}");
+            assert!(
+                cache
+                    .read_image_metadata(&new_tag.parse().unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+
+            cache
+                .write_image_metadata_async(&existing, &loaded[0].metadata)
+                .await
+                .unwrap();
+            let result = load_archive(&cache_dir, &invalid, ImageLoadOptions::default()).await;
+            assert!(result.is_err(), "unverified legacy tag {reference}");
+            let entry = cache.read_image_entry(&existing).unwrap().unwrap();
+            assert_eq!(entry.pull_auth, CacheAuthProvenance::Unknown);
+        }
+    }
+
+    #[tokio::test]
+    async fn oci_archive_verifies_diff_id_before_reusing_an_erofs_layer() {
+        let temp = tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let valid = temp.path().join("valid.tar");
+        let invalid = temp.path().join("invalid.tar");
+        let layer = simple_layer_tar();
+        let diff_id = format!("sha256:{}", sha256_hex(&layer));
+        write_test_oci_archive_from_layer(&valid, "cached:latest", layer);
+        load_archive(&cache_dir, &valid, ImageLoadOptions::default())
+            .await
+            .unwrap();
+
+        // This blob matches the OCI manifest's compressed digest and size. Its
+        // decompressed bytes do not match the diff ID recorded in the config.
+        let different_tar = vec![0; 1024];
+        write_test_oci_archive_with_diff_id(&invalid, "different:latest", different_tar, &diff_id);
+        let error = load_archive(&cache_dir, &invalid, ImageLoadOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ImageError::DigestMismatch { expected, .. } if expected == diff_id)
+        );
+    }
+
     #[test]
     fn oci_load_hits_early_cache_gate_when_materialized() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3039,7 +3418,16 @@ mod tests {
 
     fn write_test_oci_archive_from_layer(path: &Path, reference: &str, layer_bytes: Vec<u8>) {
         let diff_id = format!("sha256:{}", sha256_hex(&layer_bytes));
-        let config_bytes = test_config_bytes(&diff_id);
+        write_test_oci_archive_with_diff_id(path, reference, layer_bytes, &diff_id);
+    }
+
+    fn write_test_oci_archive_with_diff_id(
+        path: &Path,
+        reference: &str,
+        layer_bytes: Vec<u8>,
+        diff_id: &str,
+    ) {
+        let config_bytes = test_config_bytes(diff_id);
         let config_hex = sha256_hex(&config_bytes);
         let layer_hex = sha256_hex(&layer_bytes);
         let manifest_bytes = serde_json::to_vec(&serde_json::json!({

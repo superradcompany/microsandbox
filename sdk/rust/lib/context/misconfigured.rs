@@ -11,7 +11,10 @@ use microsandbox_types::{CloudCreateServiceRequest, CloudUpdateServiceRequest};
 
 use super::sandbox::{LogStream, MetricsStream};
 use super::{Context, ContextKind, SandboxOps, ServiceOps, SnapshotOps, VolumeOps};
-use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
+use crate::logs::{
+    BootError, EventStream, EventStreamOptions, EventStreamScope, LogEntry, LogOptions,
+    LogStreamOptions,
+};
 use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{Sandbox, SandboxConfig, SandboxListBuilder, SandboxRecord};
 use crate::service::{Service, ServiceListBuilder, ServicePage};
@@ -29,7 +32,7 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 /// Context sentinel that preserves a configuration error instead of silently
 /// running local workloads after explicit Cloud selection fails.
 #[derive(Clone)]
-pub(super) struct ConfigurationErrorBackend {
+pub(crate) struct ConfigurationErrorBackend {
     message: String,
 }
 
@@ -39,7 +42,7 @@ pub(super) struct ConfigurationErrorBackend {
 
 impl ConfigurationErrorBackend {
     /// Preserve the resolver error text for every subsequent operation.
-    pub(super) fn new(error: MicrosandboxError) -> Self {
+    pub(crate) fn new(error: MicrosandboxError) -> Self {
         let message = match error {
             MicrosandboxError::InvalidConfig(message) => message,
             error => error.to_string(),
@@ -212,6 +215,14 @@ impl SandboxOps for ConfigurationErrorBackend {
         _name: &'a str,
         _opts: &'a LogStreamOptions,
     ) -> BoxFuture<'a, MicrosandboxResult<LogStream>> {
+        self.fail()
+    }
+
+    fn event_stream<'a>(
+        &'a self,
+        _scope: EventStreamScope<'a>,
+        _opts: &'a EventStreamOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<EventStream>> {
         self.fail()
     }
 

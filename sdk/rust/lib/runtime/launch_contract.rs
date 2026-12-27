@@ -10,7 +10,7 @@ use std::{
     io::Read as _,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -32,7 +32,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
 
-use crate::runtime::launch_input::{legacy_env, unsupported};
+use crate::runtime::launch_input::{legacy_cwd, legacy_env, unsupported};
 use crate::{MicrosandboxError, MicrosandboxResult, SandboxConfig, config::GlobalConfig};
 
 //--------------------------------------------------------------------------------------------------
@@ -43,6 +43,7 @@ static CONTRACTS: LazyLock<Mutex<HashMap<PathBuf, CachedContract>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static CAPABILITIES: LazyLock<Mutex<HashMap<PathBuf, CachedCapabilities>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static OWN_RUNTIME: OnceLock<OwnRuntime> = OnceLock::new();
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_VERSION_OUTPUT: u64 = 4096;
 
@@ -83,6 +84,15 @@ struct CachedCapabilities {
     _file: File,
 }
 
+/// The running executable, captured at registration: launch checks of a
+/// runtime that is this very file read its advertisement in-process.
+struct OwnRuntime {
+    path: PathBuf,
+    identity: FileIdentity,
+    advertise: fn() -> LaunchCapabilities,
+    _file: File,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
@@ -111,6 +121,10 @@ impl LaunchContract {
 
         if self.machine && network.dns_expiry_grace_secs.is_some() {
             require_dns_expiry_grace(msb_path).await?;
+        }
+
+        if self.machine && network.tcp_nagle == Some(true) {
+            require_tcp_nagle(msb_path).await?;
         }
 
         if self.machine
@@ -200,6 +214,9 @@ impl LaunchContract {
         }
         if network.dns_expiry_grace_secs.is_some() {
             return unsupported("DNS revalidation grace period");
+        }
+        if network.tcp_nagle == Some(true) {
+            return unsupported("network.tcp_nagle");
         }
         if let Some(limit) = network.max_tcp_connections {
             let Some(cap) = limit.cap() else {
@@ -339,6 +356,10 @@ impl LaunchContract {
         if launch.fs_state_limit_bytes.is_some() {
             return unsupported("filesystem state budget");
         }
+        #[cfg(feature = "net")]
+        if !launch.multi_tenant.is_default() {
+            return unsupported("multi-tenant configuration");
+        }
         if !launch.owned_volumes.is_empty() {
             return unsupported("sandbox-owned volumes");
         }
@@ -426,6 +447,7 @@ impl LaunchContract {
                 fields.remove("max_udp_connections");
                 fields.remove("tcp_accept_queue_size");
                 fields.remove("dns_expiry_grace_secs");
+                fields.remove("tcp_nagle");
             }
             // Pin the previous default at the boundary; omission on the current contract
             // intentionally has a different meaning and must not broaden an old launch.
@@ -448,6 +470,13 @@ impl LaunchContract {
     /// Whether guest settings use the previous environment transport.
     pub(crate) fn legacy_env(self) -> bool {
         self.patch < 10
+    }
+    /// Check a workdir the way this contract's launch encoder will.
+    pub(crate) fn validate_workdir(self, workdir: &str) -> MicrosandboxResult<()> {
+        if self.machine || !self.legacy_env() {
+            return Ok(());
+        }
+        legacy_cwd(workdir)
     }
     /// Whether network settings use a resolved envelope.
     pub(crate) fn resolved_network(self) -> bool {
@@ -669,6 +698,50 @@ impl FileIdentity {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Register the running executable's launch advertisement. A launch check of
+/// a runtime that is this same file (same canonical path and identity as now)
+/// is then answered without spawning `msb __launch-protocol`. The identity is
+/// captured here, so call it as early as possible; a file replaced afterwards
+/// is probed as usual. Only the first registration counts. For the msb CLI:
+/// the advertisement must be what this executable prints to that probe.
+#[doc(hidden)]
+pub fn register_own_runtime(advertise: fn() -> LaunchCapabilities) -> std::io::Result<()> {
+    register_runtime_at(&std::env::current_exe()?, advertise)
+}
+
+// Process-wide and first-wins, so at most one test may register a runtime.
+fn register_runtime_at(path: &Path, advertise: fn() -> LaunchCapabilities) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path)?;
+    let file = File::open(&path)?;
+    let identity = FileIdentity::capture(&file)?;
+    let _ = OWN_RUNTIME.set(OwnRuntime {
+        path,
+        identity,
+        advertise,
+        _file: file,
+    });
+    Ok(())
+}
+
+// Bounded like a probe: the advertisement asks the host hypervisor. A
+// detached thread, not `spawn_blocking`: dropping a Tokio runtime waits for
+// its blocking tasks, so a stalled query would hang the CLI after the timeout.
+async fn bounded_advertise(
+    advertise: fn() -> LaunchCapabilities,
+    timeout: Duration,
+) -> MicrosandboxResult<LaunchCapabilities> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("msb-launch-advertise".into())
+        .spawn(move || {
+            let _ = sender.send(advertise());
+        })?;
+    tokio::time::timeout(timeout, receiver)
+        .await
+        .map_err(|_| MicrosandboxError::Runtime("runtime version probe timed out".into()))?
+        .map_err(|_| MicrosandboxError::Runtime("runtime version probe failed".into()))
+}
+
 /// Check launch intent before create can replace an existing sandbox.
 /// Host paths, named volumes and network slots are checked again in the final encoder.
 pub(crate) async fn validate_runtime_config(
@@ -683,11 +756,12 @@ pub(crate) async fn validate_runtime_config(
     })?;
     let needs_bindings = !config.deferred_command_bindings.is_empty();
     let needs_guard = needs_bindings || config.retained_exec_limits().is_some();
+    let needs_feature_probe = needs_guard || config.records_network_policy_events();
     let runtime = match crate::setup::resolve_runtime(global) {
         Ok(runtime) => runtime,
         #[cfg(feature = "embed-binaries")]
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt == Some(true) || needs_guard =>
+            if config.spec.resources.nested_virt == Some(true) || needs_feature_probe =>
         {
             // Keep first-use installation working, but discover host support
             // before replacement can remove the existing sandbox.
@@ -701,7 +775,7 @@ pub(crate) async fn validate_runtime_config(
             .await?
         }
         Err(MicrosandboxError::RuntimeNotInstalled(_))
-            if config.spec.resources.nested_virt != Some(true) && !needs_guard =>
+            if config.spec.resources.nested_virt != Some(true) && !needs_feature_probe =>
         {
             return Ok(());
         }
@@ -709,20 +783,12 @@ pub(crate) async fn validate_runtime_config(
     };
     require_protected_guest_state(&runtime.msb_path).await?;
     if needs_guard {
-        let advertisement: serde_json::Value =
-            serde_json::from_slice(&bounded_probe(&runtime.msb_path, "__launch-protocol").await?)?;
-        if config.retained_exec_limits().is_some()
-            && advertisement["restored_exec_limits"].as_bool() != Some(true)
-        {
-            return Err(MicrosandboxError::Runtime(upgrade_required(
-                "retained execution limits",
-            )));
-        }
-        if needs_bindings && advertisement["deferred_command_bindings"].as_bool() != Some(true) {
-            return Err(MicrosandboxError::Runtime(upgrade_required(
-                "deferred command bindings",
-            )));
-        }
+        let advertisement = capabilities(&runtime.msb_path).await?;
+        require_restore_guard(
+            &advertisement,
+            config.retained_exec_limits().is_some(),
+            needs_bindings,
+        )?;
     }
     let contract = resolve(&runtime.msb_path).await?;
     validate_nested_virt(&runtime.msb_path, config, contract).await?;
@@ -734,10 +800,28 @@ pub(crate) async fn validate_runtime_config(
     contract
         .require_network_capabilities(&runtime.msb_path, &network)
         .await?;
+    validate_network_policy_events(&runtime.msb_path, config.records_network_policy_events())
+        .await?;
     validate_exec_limits(&runtime.msb_path, config).await?;
     validate_guest_clock(&runtime.msb_path, config).await?;
     validate_fs_state_limit(&runtime.msb_path, global).await?;
+    #[cfg(feature = "net")]
+    validate_multi_tenant_config(&runtime.msb_path, config, global).await?;
     Ok(())
+}
+
+/// Check a workdir against the installed runtime's launch contract, as create's
+/// [`validate_runtime_config`] does, without checking the rest of the config.
+pub(crate) async fn validate_runtime_workdir(
+    workdir: &str,
+    global: &GlobalConfig,
+) -> MicrosandboxResult<()> {
+    let runtime = match crate::setup::resolve_runtime(global) {
+        Ok(runtime) => runtime,
+        Err(MicrosandboxError::RuntimeNotInstalled(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    resolve(&runtime.msb_path).await?.validate_workdir(workdir)
 }
 
 pub(crate) async fn resolve(path: &Path) -> MicrosandboxResult<LaunchContract> {
@@ -826,10 +910,7 @@ pub(crate) async fn select_http_deny_response(
     if !config.spec.network.enabled || !config.spec.network.http.deny_response {
         return Ok(http);
     }
-    let capabilities = bounded_probe(path, "__launch-protocol")
-        .await
-        .ok()
-        .and_then(|output| serde_json::from_slice::<LaunchCapabilities>(&output).ok());
+    let capabilities = capabilities(path).await.ok();
     let supported =
         capabilities
             .as_ref()
@@ -928,6 +1009,26 @@ pub(crate) async fn validate_exec_limits(
     require_capability(path, |capabilities| capabilities.exec_limits, "exec").await
 }
 
+/// Refuse opt-in recording when the installed runtime cannot publish records.
+pub(crate) async fn validate_network_policy_events(
+    path: &Path,
+    enabled: bool,
+) -> MicrosandboxResult<()> {
+    if !enabled {
+        return Ok(());
+    }
+
+    let supported = capabilities(path)
+        .await
+        .is_ok_and(|advertisement| advertisement.network_policy_event_filters);
+    if !supported {
+        return Err(MicrosandboxError::Runtime(upgrade_required(
+            "network policy event recording filters",
+        )));
+    }
+    Ok(())
+}
+
 /// Probe guest clock support only when the caller turns host synchronization off.
 /// Runtimes that predate the capability would otherwise reject the launch field late.
 pub(crate) async fn validate_guest_clock(
@@ -943,15 +1044,48 @@ pub(crate) async fn validate_guest_clock(
     {
         return Ok(());
     }
-    let supported = bounded_probe(path, "__launch-protocol")
+    let supported = capabilities(path)
         .await
         .ok()
-        .and_then(|output| serde_json::from_slice::<LaunchCapabilities>(&output).ok())
         .is_some_and(|capabilities| capabilities.guest_clock);
     if !supported {
         return Err(MicrosandboxError::unsupported(
             crate::error::Operation::SandboxStart,
             crate::error::UnsupportedReason::NotAvailable(upgrade_required("runtime.guest_clock")),
+        ));
+    }
+    Ok(())
+}
+
+/// Probe operator resolver support only when a multi-tenant sandbox would send them.
+/// Runtimes that predate the capability would otherwise use the built-in resolvers silently.
+#[cfg(feature = "net")]
+pub(crate) async fn validate_multi_tenant_config(
+    path: &Path,
+    config: &SandboxConfig,
+    global: &GlobalConfig,
+) -> MicrosandboxResult<()> {
+    let profile = global
+        .deployment_profile
+        .unwrap_or(config.spec.deployment_profile);
+    if profile != microsandbox_types::DeploymentProfile::MultiTenant
+        || global.dns.nameservers.is_none()
+    {
+        return Ok(());
+    }
+    if global.dns.nameservers.as_ref().is_some_and(Vec::is_empty) {
+        return Err(MicrosandboxError::InvalidConfig(
+            "dns.nameservers must not be empty in multi-tenant mode".into(),
+        ));
+    }
+
+    let supported = capabilities(path).await.ok().is_some_and(|capabilities| {
+        capabilities.protocols.contains(&2) && capabilities.multi_tenant
+    });
+    if !supported {
+        return Err(MicrosandboxError::unsupported(
+            crate::error::Operation::SandboxStart,
+            crate::error::UnsupportedReason::NotAvailable(upgrade_required("dns.nameservers")),
         ));
     }
     Ok(())
@@ -966,13 +1100,9 @@ pub(crate) async fn validate_fs_state_limit(
     if global.fs_state_limit_override().is_none() {
         return Ok(());
     }
-    let supported = bounded_probe(path, "__launch-protocol")
-        .await
-        .ok()
-        .and_then(|output| serde_json::from_slice::<LaunchCapabilities>(&output).ok())
-        .is_some_and(|capabilities| {
-            capabilities.protocols.contains(&2) && capabilities.fs_state_limit
-        });
+    let supported = capabilities(path).await.ok().is_some_and(|capabilities| {
+        capabilities.protocols.contains(&2) && capabilities.fs_state_limit
+    });
     if !supported {
         return Err(MicrosandboxError::unsupported(
             crate::error::Operation::SandboxStart,
@@ -987,13 +1117,9 @@ pub(crate) async fn validate_fs_state_limit(
 /// Optional evidence support never gates an otherwise-supported operation on an older runtime.
 /// Read the existing side-effect-free probe before dispatch; a failed/old probe means no handoff.
 pub(crate) async fn supports_configuration_retention(path: &Path) -> bool {
-    bounded_probe(path, "__launch-protocol")
-        .await
-        .ok()
-        .and_then(|output| serde_json::from_slice::<LaunchCapabilities>(&output).ok())
-        .is_some_and(|capabilities| {
-            capabilities.protocols.contains(&2) && capabilities.configuration_retention
-        })
+    capabilities(path).await.ok().is_some_and(|capabilities| {
+        capabilities.protocols.contains(&2) && capabilities.configuration_retention
+    })
 }
 
 /// Probe only the new combination. Ordinary starts/restores keep their cached,
@@ -1050,14 +1176,24 @@ async fn require_dns_expiry_grace(path: &Path) -> MicrosandboxResult<()> {
     .await
 }
 
+/// Probe only when Nagle batching is enabled. `machine` runtimes that predate the field decode
+/// network JSON leniently and would ignore it.
+#[cfg(feature = "net")]
+async fn require_tcp_nagle(path: &Path) -> MicrosandboxResult<()> {
+    require_capability(
+        path,
+        |capabilities| capabilities.tcp_nagle,
+        "network.tcp_nagle",
+    )
+    .await
+}
+
 /// This is a security prerequisite for every start, rather than an optional feature.
 /// Probe failures are refusals too: older executables may not recognize the probe command.
 pub(crate) async fn require_protected_guest_state(path: &Path) -> MicrosandboxResult<()> {
-    let result = bounded_probe(path, "__launch-protocol").await;
-    let supported = result.as_ref().ok().is_some_and(|output| {
-        serde_json::from_slice::<LaunchCapabilities>(output).is_ok_and(|capabilities| {
-            capabilities.protocols.contains(&2) && capabilities.protected_guest_state
-        })
+    let result = capabilities(path).await;
+    let supported = result.as_ref().is_ok_and(|capabilities| {
+        capabilities.protocols.contains(&2) && capabilities.protected_guest_state
     });
     if supported {
         return Ok(());
@@ -1115,16 +1251,24 @@ async fn capabilities(path: &Path) -> MicrosandboxResult<Arc<LaunchCapabilities>
             return Ok(entry.capabilities.clone());
         }
     }
-    let capabilities = Arc::new(serde_json::from_slice::<LaunchCapabilities>(
-        &bounded_probe(&path, "__launch-protocol").await?,
-    )?);
-    if FileIdentity::capture(&File::open(&path)?)? != identity
-        || FileIdentity::capture(&file)? != identity
+    let capabilities = if let Some(own) = OWN_RUNTIME
+        .get()
+        .filter(|own| own.path == path && own.identity == identity)
     {
-        return Err(MicrosandboxError::Runtime(
-            "runtime executable changed during capability discovery".into(),
-        ));
-    }
+        Arc::new(bounded_advertise(own.advertise, PROBE_TIMEOUT).await?)
+    } else {
+        let capabilities = Arc::new(serde_json::from_slice::<LaunchCapabilities>(
+            &bounded_probe(&path, "__launch-protocol").await?,
+        )?);
+        if FileIdentity::capture(&File::open(&path)?)? != identity
+            || FileIdentity::capture(&file)? != identity
+        {
+            return Err(MicrosandboxError::Runtime(
+                "runtime executable changed during capability discovery".into(),
+            ));
+        }
+        capabilities
+    };
     let mut cached = CAPABILITIES.lock().await;
     if cached.len() >= 64 {
         cached.clear();
@@ -1145,13 +1289,13 @@ async fn probe(path: &Path) -> MicrosandboxResult<Version> {
 }
 
 async fn bounded_probe(path: &Path, argument: &str) -> MicrosandboxResult<Vec<u8>> {
-    let mut child = Command::new(path)
-        .arg(argument)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut child = super::child_process::spawn_kill_on_drop(
+        Command::new(path)
+            .arg(argument)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )?;
     let output = child.stdout.take().ok_or_else(|| {
         MicrosandboxError::Runtime("runtime version probe has no output pipe".into())
     })?;
@@ -1196,6 +1340,26 @@ fn parse_version(bytes: &[u8]) -> MicrosandboxResult<Version> {
         .and_then(|text| text.trim().strip_prefix("msb "))
         .and_then(|value| Version::parse(value).ok());
     parsed.ok_or_else(|| MicrosandboxError::Runtime("unrecognized runtime version response".into()))
+}
+
+/// Restored execution limits and deferred command bindings are honored only by
+/// runtimes that advertise them; older ones would drop them silently.
+fn require_restore_guard(
+    advertisement: &LaunchCapabilities,
+    needs_limits: bool,
+    needs_bindings: bool,
+) -> MicrosandboxResult<()> {
+    if needs_limits && !advertisement.restored_exec_limits {
+        return Err(MicrosandboxError::Runtime(upgrade_required(
+            "retained execution limits",
+        )));
+    }
+    if needs_bindings && !advertisement.deferred_command_bindings {
+        return Err(MicrosandboxError::Runtime(upgrade_required(
+            "deferred command bindings",
+        )));
+    }
+    Ok(())
 }
 
 /// A consistent, actionable refusal for features that cannot be downgraded.
@@ -1250,6 +1414,40 @@ mod tests {
         }
         .validate_launch_intent(&config)
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workdir_check_matches_the_launch_encoder() {
+        let mut config = crate::test_support::fixtures::decode(include_str!(
+            "../db/fixtures/config-0.6.18.json"
+        ))
+        .unwrap();
+        let mut legacy_checked = false;
+        for (patch, machine) in (0..=18).map(|patch| (patch, false)).chain([(18, true)]) {
+            let contract = LaunchContract {
+                patch,
+                machine,
+                header_fields: false,
+            };
+            config.spec.runtime.workdir = Some("/app".into());
+            if contract.validate_launch_intent(&config).is_err() {
+                continue;
+            }
+            for workdir in ["/app", "/caf\u{e9}", "/a\"b", "/a\tb"] {
+                config.spec.runtime.workdir = Some(workdir.into());
+                assert_eq!(
+                    contract.validate_workdir(workdir).is_ok(),
+                    contract.validate_launch_intent(&config).is_ok(),
+                    "patch {patch}, machine {machine}, {workdir:?}"
+                );
+                if !machine && patch < 10 && workdir != "/app" {
+                    assert!(contract.validate_workdir(workdir).is_err());
+                    legacy_checked = true;
+                }
+            }
+        }
+        assert!(legacy_checked);
     }
 
     #[cfg(feature = "net")]
@@ -2028,6 +2226,142 @@ mod tests {
         validate_guest_clock(&path, &config).await.unwrap();
     }
 
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn multi_tenant_nameservers_require_an_explicit_runtime_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SandboxConfig::default();
+        let mut global = GlobalConfig::default();
+        global.dns.nameservers = Some(vec!["9.9.9.9".parse().unwrap()]);
+        // Single-tenant overrides use the existing sandbox DNS launch fields.
+        validate_multi_tenant_config(&dir.path().join("no-probe"), &config, &global)
+            .await
+            .unwrap();
+        config.spec.deployment_profile = microsandbox_types::DeploymentProfile::MultiTenant;
+        validate_multi_tenant_config(
+            &dir.path().join("no-probe"),
+            &config,
+            &GlobalConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        for response in [
+            "exit 1",
+            r#"printf '%s' '{"protocols":[2,1],"fs_state_limit":true}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"multi_tenant":false}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"multi_tenant_nameservers":true}'"#,
+            r#"printf '%s' '{"protocols":[1],"multi_tenant":true}'"#,
+        ] {
+            let path = script(dir.path(), "unsupported-nameservers", response);
+            let error = validate_multi_tenant_config(&path, &config, &global)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, MicrosandboxError::Unsupported { .. }));
+            assert!(error.to_string().contains("dns.nameservers"));
+        }
+        let path = script(
+            dir.path(),
+            "supports-nameservers",
+            r#"printf '%s' '{"protocols":[2,1],"multi_tenant":true}'"#,
+        );
+        validate_multi_tenant_config(&path, &config, &global)
+            .await
+            .unwrap();
+
+        // A restart preflight must use the current operator profile, not the
+        // profile saved in the running sandbox configuration.
+        config.spec.deployment_profile = microsandbox_types::DeploymentProfile::SingleTenant;
+        global.deployment_profile = Some(microsandbox_types::DeploymentProfile::MultiTenant);
+        let error = validate_multi_tenant_config(&dir.path().join("no-probe"), &config, &global)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("dns.nameservers"));
+
+        validate_multi_tenant_config(&path, &config, &global)
+            .await
+            .unwrap();
+
+        global.dns.nameservers = Some(vec![]);
+        let error = validate_multi_tenant_config(&path, &config, &global)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MicrosandboxError::InvalidConfig(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("dns.nameservers must not be empty")
+        );
+
+        config.spec.deployment_profile = microsandbox_types::DeploymentProfile::SingleTenant;
+        global.deployment_profile = None;
+        validate_multi_tenant_config(&dir.path().join("no-probe"), &config, &global)
+            .await
+            .unwrap();
+
+        config.spec.deployment_profile = microsandbox_types::DeploymentProfile::MultiTenant;
+        global.deployment_profile = Some(microsandbox_types::DeploymentProfile::SingleTenant);
+        validate_multi_tenant_config(&dir.path().join("no-probe"), &config, &global)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn tcp_nagle_requires_an_explicit_runtime_capability() {
+        use microsandbox_network::config::NetworkConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let machine = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        let mut network = NetworkConfig::default();
+        // The default avoids probing, including on an older runtime.
+        machine
+            .require_network_capabilities(&dir.path().join("no-probe"), &network)
+            .await
+            .unwrap();
+
+        network.tcp_nagle = Some(false);
+        machine
+            .require_network_capabilities(&dir.path().join("no-probe"), &network)
+            .await
+            .unwrap();
+
+        network.tcp_nagle = Some(true);
+        let probe_fail = script(dir.path(), "probe-fail-tcp-nagle", "exit 1");
+        assert!(
+            machine
+                .require_network_capabilities(&probe_fail, &network)
+                .await
+                .is_err()
+        );
+        for response in [
+            r#"printf '%s' '{"protocols":[2,1],"multi_tenant":true}'"#,
+            r#"printf '%s' '{"protocols":[2,1],"tcp_nagle":false}'"#,
+            r#"printf '%s' '{"protocols":[1],"tcp_nagle":true}'"#,
+        ] {
+            let path = script(dir.path(), "unsupported-tcp-nagle", response);
+            let error = machine
+                .require_network_capabilities(&path, &network)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("network.tcp_nagle"), "{error}");
+        }
+
+        let path = script(
+            dir.path(),
+            "supports-tcp-nagle",
+            r#"printf '%s' '{"protocols":[2,1],"tcp_nagle":true}'"#,
+        );
+        machine
+            .require_network_capabilities(&path, &network)
+            .await
+            .unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn fs_state_limit_requires_an_explicit_runtime_capability() {
@@ -2091,6 +2425,371 @@ mod tests {
         // Existing strict readers receive no additional property on the unsupported path.
         let value = serde_json::to_value(LaunchConfig::default()).unwrap();
         assert!(value.get("retention_source").is_none());
+    }
+
+    static RELEASE_STALLED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+        (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+    fn stalled_advertisement() -> LaunchCapabilities {
+        let (released, wake) = &RELEASE_STALLED;
+        let _released = wake
+            .wait_while(released.lock().unwrap(), |released| !*released)
+            .unwrap();
+        all_capabilities()
+    }
+
+    /// A stalled advertisement times out, and the CLI's runtime still shuts
+    /// down at once instead of waiting for the stuck query.
+    #[test]
+    fn a_stalled_advertisement_times_out_without_blocking_runtime_shutdown() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(bounded_advertise(
+            stalled_advertisement,
+            Duration::from_millis(50),
+        ));
+        assert!(outcome.unwrap_err().to_string().contains("timed out"));
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            let _ = done.send(());
+        });
+        let shut_down = finished.recv_timeout(Duration::from_secs(5));
+
+        let (released, wake) = &RELEASE_STALLED;
+        *released.lock().unwrap() = true;
+        wake.notify_all();
+        assert!(
+            shut_down.is_ok(),
+            "runtime shutdown waited for the stalled query"
+        );
+    }
+
+    /// Removes a runtime's cached advertisement (and its open handle) on drop,
+    /// so a failed assertion does not leave the global entry behind.
+    struct EvictCapabilities(PathBuf);
+
+    impl Drop for EvictCapabilities {
+        fn drop(&mut self) {
+            if let Ok(mut cached) = CAPABILITIES.try_lock() {
+                cached.remove(&self.0);
+            }
+        }
+    }
+
+    /// An advertisement with every capability the launch checks read.
+    fn all_capabilities() -> LaunchCapabilities {
+        serde_json::from_value(serde_json::json!({
+            "protocols": [2, 1],
+            "protected_guest_state": true,
+            "storage_reader": true,
+            "required_restore_backing": true,
+            "tcp_accept_queue_size": true,
+            "tcp_nagle": true,
+            "http_deny_message": true,
+            "http_deny_json": true,
+            "guest_clock": true,
+            "fs_state_limit": true,
+            "configuration_retention": true,
+            "multi_tenant": true,
+            "deferred_command_bindings": true,
+            "restored_exec_limits": true,
+        }))
+        .unwrap()
+    }
+
+    /// Every launch check reads one cached advertisement per unchanged native runtime.
+    /// The seeded executable cannot run, so any check that spawns its own probe fails.
+    #[tokio::test]
+    async fn launch_checks_reuse_the_cached_advertisement_of_an_unchanged_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(if cfg!(windows) { "msb.exe" } else { "msb" });
+        std::fs::write(&path, b"not an executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        assert!(bounded_probe(&path, "__launch-protocol").await.is_err());
+
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        let _evict = EvictCapabilities(canonical.clone());
+        let file = File::open(&canonical).unwrap();
+        CAPABILITIES.lock().await.insert(
+            canonical.clone(),
+            CachedCapabilities {
+                identity: FileIdentity::capture(&file).unwrap(),
+                capabilities: Arc::new(all_capabilities()),
+                _file: file,
+            },
+        );
+
+        // Collect every check that spawned its own probe, so a regression names each one.
+        let mut probed = Vec::new();
+        let mut check = |name: &'static str, ok: bool| {
+            if !ok {
+                probed.push(name);
+            }
+        };
+        check(
+            "require_protected_guest_state",
+            require_protected_guest_state(&path).await.is_ok(),
+        );
+        check(
+            "require_restore_backing",
+            require_restore_backing(&path).await.is_ok(),
+        );
+        check(
+            "supports_configuration_retention",
+            supports_configuration_retention(&path).await,
+        );
+
+        let mut config = SandboxConfig::default();
+        config.spec.runtime.guest_clock = Some(microsandbox_types::GuestClockPolicy::Off);
+        check(
+            "validate_guest_clock",
+            validate_guest_clock(&path, &config).await.is_ok(),
+        );
+
+        let mut global = GlobalConfig::default();
+        global.snapshots.max_filesystem_state_mib = 64;
+        check(
+            "validate_fs_state_limit",
+            validate_fs_state_limit(&path, &global).await.is_ok(),
+        );
+        #[cfg(feature = "net")]
+        {
+            check(
+                "require_tcp_accept_queue_size",
+                require_tcp_accept_queue_size(&path).await.is_ok(),
+            );
+            check("require_tcp_nagle", require_tcp_nagle(&path).await.is_ok());
+
+            config.spec.network.enabled = true;
+            config.spec.network.http.deny_response = true;
+            config.spec.network.http.deny_response_format = HttpDenyResponseFormat::Json;
+            check(
+                "select_http_deny_response",
+                select_http_deny_response(&path, &config)
+                    .await
+                    .is_ok_and(|http| http.deny_response_format == HttpDenyResponseFormat::Json),
+            );
+
+            config.spec.deployment_profile = microsandbox_types::DeploymentProfile::MultiTenant;
+            global.dns.nameservers = Some(vec!["9.9.9.9".parse().unwrap()]);
+            check(
+                "validate_multi_tenant_config",
+                validate_multi_tenant_config(&path, &config, &global)
+                    .await
+                    .is_ok(),
+            );
+        }
+        assert!(probed.is_empty(), "checks that probed again: {probed:?}");
+
+        require_restore_guard(&capabilities(&path).await.unwrap(), true, true).unwrap();
+
+        // A changed executable is never answered from the old advertisement.
+        std::fs::write(&path, b"still not an executable, but longer").unwrap();
+        let error = require_protected_guest_state(&path).await.unwrap_err();
+        assert!(error.to_string().contains("Probe failed"), "{error}");
+    }
+
+    /// A registered file is answered in-process; the same path after a
+    /// replacement, another name of the same file and a copy are probed. The
+    /// file is not executable, so every probe of it fails the check that made it.
+    #[tokio::test]
+    async fn launch_checks_of_the_registered_running_executable_never_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir
+            .path()
+            .join(if cfg!(windows) { "msb.exe" } else { "msb" });
+        std::fs::write(&own, b"not an executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        assert!(bounded_probe(&own, "__launch-protocol").await.is_err());
+
+        // Linked before registration, so the link cannot change the identity
+        // registered below (a Unix identity includes the inode's ctime).
+        let link = dir.path().join("linked");
+        std::fs::hard_link(&own, &link).unwrap();
+
+        register_runtime_at(&own, all_capabilities).unwrap();
+        let _evict = EvictCapabilities(std::fs::canonicalize(&own).unwrap());
+
+        let mut probed = Vec::new();
+        let mut check = |name: &'static str, ok: bool| {
+            if !ok {
+                probed.push(name);
+            }
+        };
+        check(
+            "require_protected_guest_state",
+            require_protected_guest_state(&own).await.is_ok(),
+        );
+        check(
+            "require_storage_reader",
+            require_storage_reader(&own).await.is_ok(),
+        );
+        check(
+            "require_restore_backing",
+            require_restore_backing(&own).await.is_ok(),
+        );
+        check(
+            "supports_configuration_retention",
+            supports_configuration_retention(&own).await,
+        );
+
+        let mut config = SandboxConfig::default();
+        config.spec.runtime.guest_clock = Some(microsandbox_types::GuestClockPolicy::Off);
+        check(
+            "validate_guest_clock",
+            validate_guest_clock(&own, &config).await.is_ok(),
+        );
+
+        let mut global = GlobalConfig::default();
+        global.snapshots.max_filesystem_state_mib = 64;
+        check(
+            "validate_fs_state_limit",
+            validate_fs_state_limit(&own, &global).await.is_ok(),
+        );
+        check(
+            "require_restore_guard",
+            capabilities(&own)
+                .await
+                .is_ok_and(|caps| require_restore_guard(&caps, true, true).is_ok()),
+        );
+        assert!(probed.is_empty(), "checks that probed: {probed:?}");
+
+        // Another name of the same file is another runtime path: probed.
+        assert!(require_protected_guest_state(&link).await.is_err());
+
+        // So is a byte-identical copy.
+        let copy = dir.path().join("copy");
+        std::fs::copy(&own, &copy).unwrap();
+        assert!(require_protected_guest_state(&copy).await.is_err());
+
+        // A replacement at the registered path is not the registered file.
+        std::fs::remove_file(&link).unwrap();
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, b"not an executable").unwrap();
+        std::fs::rename(&staged, &own).unwrap();
+        let error = require_protected_guest_state(&own).await.unwrap_err();
+        assert!(error.to_string().contains("Probe failed"), "{error}");
+    }
+
+    /// Create and restart admission refuse a restore guard the selected runtime
+    /// does not advertise, before any later launch check runs.
+    #[tokio::test]
+    async fn runtime_admission_refuses_an_unadvertised_restore_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let msb = dir
+            .path()
+            .join(if cfg!(windows) { "msb.exe" } else { "msb" });
+        let library = dir.path().join("libkrunfw");
+        std::fs::write(&msb, b"not an executable").unwrap();
+        std::fs::write(&library, b"not a library").unwrap();
+
+        let canonical = std::fs::canonicalize(&msb).unwrap();
+        let _evict = EvictCapabilities(canonical.clone());
+        let mut global = GlobalConfig::default();
+        global.paths.msb = Some(msb.clone());
+        global.paths.libkrunfw = Some(library);
+
+        let limited = SandboxConfig {
+            restored_exec_limits: Some(microsandbox_types::ExecLimits {
+                max_executions: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut bound = SandboxConfig::default();
+        bound.deferred_command_bindings.cmd.insert("ARGS".into());
+
+        for (field, config, refusal) in [
+            (
+                "restored_exec_limits",
+                &limited,
+                "retained execution limits",
+            ),
+            (
+                "deferred_command_bindings",
+                &bound,
+                "deferred command bindings",
+            ),
+        ] {
+            for advertised in [false, true] {
+                let mut advertisement = serde_json::to_value(all_capabilities()).unwrap();
+                advertisement[field] = advertised.into();
+                let file = File::open(&canonical).unwrap();
+                CAPABILITIES.lock().await.insert(
+                    canonical.clone(),
+                    CachedCapabilities {
+                        identity: FileIdentity::capture(&file).unwrap(),
+                        capabilities: Arc::new(serde_json::from_value(advertisement).unwrap()),
+                        _file: file,
+                    },
+                );
+
+                let result = validate_runtime_config(config, &global).await;
+
+                let refused = result
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains(refusal));
+                assert_eq!(
+                    refused, !advertised,
+                    "{field} advertised {advertised}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restore_guard_requires_each_advertised_field() {
+        for limits in [None, Some(false), Some(true)] {
+            for bindings in [None, Some(false), Some(true)] {
+                let mut advertised = serde_json::json!({"protocols": [2, 1]});
+                if let Some(limits) = limits {
+                    advertised["restored_exec_limits"] = limits.into();
+                }
+                if let Some(bindings) = bindings {
+                    advertised["deferred_command_bindings"] = bindings.into();
+                }
+                let advertised: LaunchCapabilities = serde_json::from_value(advertised).unwrap();
+                for (needs_limits, needs_bindings) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let cell = format!(
+                        "advertised limits {limits:?} bindings {bindings:?}, \
+                         needs limits {needs_limits} bindings {needs_bindings}"
+                    );
+                    let result = require_restore_guard(&advertised, needs_limits, needs_bindings);
+                    let refused_limits = needs_limits && limits != Some(true);
+                    let refused_bindings = needs_bindings && bindings != Some(true);
+                    match result {
+                        Ok(()) => assert!(!refused_limits && !refused_bindings, "{cell}"),
+                        Err(error) => {
+                            let error = error.to_string();
+                            if refused_limits {
+                                assert!(error.contains("retained execution limits"), "{cell}");
+                            } else {
+                                assert!(refused_bindings, "{cell}: {error}");
+                                assert!(error.contains("deferred command bindings"), "{cell}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -3318,6 +4017,85 @@ mod protocol {
                 .as_object()
                 .unwrap()
                 .contains_key("fs_state_limit_bytes")
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn legacy_codec_refuses_multi_tenant_settings() {
+        use microsandbox_network::config::MultiTenantConfig;
+
+        let config = LaunchConfig {
+            multi_tenant: MultiTenantConfig {
+                nameservers: Some(vec!["9.9.9.9".parse().unwrap()]),
+            },
+            ..Default::default()
+        };
+        assert!(
+            encode_bytes(&config, LEGACY)
+                .unwrap_err()
+                .contains("requires a newer runtime launch contract")
+        );
+        let current = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encode_bytes(&config, current).unwrap()).unwrap()["multi_tenant"]
+                ["nameservers"],
+            json!(["9.9.9.9"])
+        );
+        let default = encode_bytes(&LaunchConfig::default(), current).unwrap();
+        assert!(
+            !serde_json::from_slice::<Value>(&default)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("multi_tenant")
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn legacy_codec_refuses_tcp_nagle_settings() {
+        use microsandbox_network::{ResolvedNetworkConfig, config::NetworkConfig};
+
+        let config = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(
+                NetworkConfig {
+                    tcp_nagle: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )),
+            ..Default::default()
+        };
+        assert!(
+            encode_bytes(&config, LEGACY)
+                .unwrap_err()
+                .contains("requires a newer runtime launch contract")
+        );
+        let current = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encode_bytes(&config, current).unwrap()).unwrap()["network"]
+                ["config"]["tcp_nagle"],
+            json!(true)
+        );
+        let default = LaunchConfig {
+            network: Some(ResolvedNetworkConfig::new(NetworkConfig::default(), None)),
+            ..Default::default()
+        };
+        let encoded_default = encode_bytes(&default, current).unwrap();
+        assert!(
+            !serde_json::from_slice::<Value>(&encoded_default).unwrap()["network"]["config"]
+                .as_object()
+                .unwrap()
+                .contains_key("tcp_nagle")
         );
     }
 

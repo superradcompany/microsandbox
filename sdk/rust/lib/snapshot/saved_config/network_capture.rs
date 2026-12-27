@@ -83,6 +83,7 @@ impl RuntimeCaptureSource<'_> {
             max_udp_connections,
             tcp_accept_queue_size,
             dns_expiry_grace_secs,
+            tcp_nagle: _,
             rate_limiter,
             nat64_prefixes,
             trust_host_cas,

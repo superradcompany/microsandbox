@@ -628,6 +628,8 @@ pub enum Operation {
     SandboxStart,
     /// `Sandbox::stop`.
     SandboxStop,
+    /// `Sandbox::restart`.
+    SandboxRestart,
     /// `Sandbox::pause`.
     SandboxPause,
     /// `Sandbox::resume`.
@@ -654,6 +656,8 @@ pub enum Operation {
     SandboxLogs,
     /// `Sandbox::log_stream`.
     SandboxLogStream,
+    /// `Sandbox::event_stream`.
+    SandboxEventStream,
     /// `Sandbox::log_stream` with `follow: false`.
     SandboxLogStreamNoFollow,
     /// `Sandbox::log_stream` with `follow: true`.
@@ -782,6 +786,8 @@ pub enum Operation {
     SnapshotOps,
     /// The free function `config` (ambient local-config accessor).
     Config,
+    /// Context-scoped host secret-store administration.
+    HostSecretStore,
 }
 
 /// Why a backend declined an [`Operation`].
@@ -834,6 +840,7 @@ impl Operation {
             Operation::SandboxCreate => "Sandbox::create",
             Operation::SandboxStart => "Sandbox::start",
             Operation::SandboxStop => "Sandbox::stop",
+            Operation::SandboxRestart => "Sandbox::restart",
             Operation::SandboxPause => "Sandbox::pause",
             Operation::SandboxResume => "Sandbox::resume",
             Operation::SandboxRemove => "Sandbox::remove",
@@ -847,6 +854,7 @@ impl Operation {
             Operation::SandboxWait => "Sandbox::wait",
             Operation::SandboxLogs => "Sandbox::logs",
             Operation::SandboxLogStream => "Sandbox::log_stream",
+            Operation::SandboxEventStream => "Sandbox::event_stream",
             Operation::SandboxLogStreamNoFollow => "Sandbox::log_stream(follow=false)",
             Operation::SandboxLogStreamFollow => "Sandbox::log_stream(follow=true)",
             Operation::SandboxFollowLogs => "Sandbox::follow_logs",
@@ -911,6 +919,7 @@ impl Operation {
             Operation::ImageSave => "Image::save",
             Operation::SnapshotOps => "snapshot operations",
             Operation::Config => "config",
+            Operation::HostSecretStore => "host secret-store administration",
         }
     }
 }
@@ -1085,6 +1094,21 @@ impl std::fmt::Display for SnapshotSourceRecoveryError {
     }
 }
 
+impl MicrosandboxError {
+    /// Whether this error is a definitive `409 sandbox_not_running` rejection from the cloud API.
+    #[cfg(feature = "cloud")]
+    pub(crate) fn is_sandbox_not_running(&self) -> bool {
+        matches!(
+            self,
+            Self::CloudHttp {
+                status: 409,
+                code: Some(code),
+                ..
+            } if code == "sandbox_not_running"
+        )
+    }
+}
+
 impl From<microsandbox_types::TypesError> for MicrosandboxError {
     fn from(value: microsandbox_types::TypesError) -> Self {
         match value {
@@ -1207,6 +1231,12 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Image::prune is not supported by this backend: use a local backend"
+        );
+
+        let err = MicrosandboxError::local_only(Operation::HostSecretStore);
+        assert_eq!(
+            err.to_string(),
+            "host secret-store administration is not supported by this backend: use a local backend"
         );
 
         let err = MicrosandboxError::unsupported(

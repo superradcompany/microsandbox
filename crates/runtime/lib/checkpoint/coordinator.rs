@@ -1765,14 +1765,8 @@ impl CheckpointCoordinator {
                 let bytes = serde_json::to_vec(&state).map_err(CheckpointFailure::resumable)?;
                 // This handoff has no snapshot root or RAM object manifest. Child-owned disk
                 // links and bounded metadata are installed before acknowledging the capture.
-                let branch_path = staging.join("branch.json");
-                let mut branch = microsandbox_utils::private_file::create_new(&branch_path)
+                publish_local_branch(staging, final_path, &bytes)
                     .map_err(CheckpointFailure::resumable)?;
-                branch
-                    .write_all(&bytes)
-                    .and_then(|()| branch.sync_all())
-                    .map_err(CheckpointFailure::resumable)?;
-                std::fs::rename(staging, final_path).map_err(CheckpointFailure::resumable)?;
                 tracing::info!(target: "microsandbox_checkpoint_timing", operation = "local_memory_capture", incremental, reflink, capture_us = timings.memory_capture_us, paused_prepare_us = timings.memory_paused_prepare_us, finish_us = timings.memory_finish_us, guest_bytes_read = stats.guest_bytes_read, unplugged_bytes_skipped = stats.unplugged_bytes_skipped);
                 Ok((memory, stats))
             })();
@@ -2546,6 +2540,22 @@ fn coalesce_extents(extents: Vec<MemoryExtent>) -> Vec<MemoryExtent> {
     output
 }
 
+fn publish_local_branch(staging: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let branch_path = staging.join("branch.json");
+    let mut branch = microsandbox_utils::private_file::create_new(&branch_path)
+        .map_err(|error| format!("create branch metadata: {error}"))?;
+    branch
+        .write_all(bytes)
+        .and_then(|()| branch.sync_all())
+        .map_err(|error| format!("write branch metadata: {error}"))?;
+    // Windows cannot rename a directory while any child file remains open, even with delete
+    // sharing. Close the metadata file before atomically publishing its staging directory.
+    drop(branch);
+    std::fs::rename(staging, final_path)
+        .map_err(|error| format!("publish branch staging directory: {error}"))?;
+    Ok(())
+}
+
 fn publish_root_last(
     staging: &Path,
     final_path: &Path,
@@ -2566,16 +2576,18 @@ fn publish_root_last_with_sync(
         .parent()
         .ok_or_else(|| "checkpoint path has no parent".to_string())?;
     let root = staging.join("checkpoint.json");
-    let mut file =
-        microsandbox_utils::private_file::create_new(&root).map_err(|error| error.to_string())?;
-    use std::io::Write as _;
-    file.write_all(bytes).map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
-    // Windows cannot rename a directory while a child file remains open without delete sharing.
-    // Close the durable root before atomically publishing its staging directory.
+    let mut file = microsandbox_utils::private_file::create_new(&root)
+        .map_err(|error| format!("create checkpoint metadata: {error}"))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("write checkpoint metadata: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("sync checkpoint metadata: {error}"))?;
+    // Windows cannot rename a directory while any child file remains open, even with delete
+    // sharing. Close the durable root before atomically publishing its staging directory.
     drop(file);
-    sync(staging).map_err(|error| error.to_string())?;
-    std::fs::rename(staging, final_path).map_err(|error| error.to_string())?;
+    sync(staging).map_err(|error| format!("sync checkpoint staging directory: {error}"))?;
+    std::fs::rename(staging, final_path)
+        .map_err(|error| format!("publish checkpoint staging directory: {error}"))?;
     // Visibility transfers ownership before durability is confirmed. A parent-sync
     // failure must not delete evidence still needed by the visible checkpoint.
     let configuration = receipt.map(PreparedConfigurationReceipt::publish);
@@ -2722,8 +2734,9 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use super::{
         FrozenWorkload, MemoryObjectSink, PendingDeviceState, WorkloadControl, overlay_extents,
-        persist_device_states, publish_root_last, publish_root_last_with_sync,
-        runtime_owned_fs_bindings, validate_vm_generation_state, validate_workload_reply,
+        persist_device_states, publish_local_branch, publish_root_last,
+        publish_root_last_with_sync, runtime_owned_fs_bindings, validate_vm_generation_state,
+        validate_workload_reply,
     };
     use std::collections::BTreeSet;
 
@@ -3065,6 +3078,38 @@ mod tests {
     }
 
     #[test]
+    fn local_branch_publication_closes_metadata_before_renaming() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join(".branch_test.staging");
+        let published = temp.path().join(".branch-restore");
+        microsandbox_utils::private_file::create_private_directory(&staging).unwrap();
+
+        publish_local_branch(&staging, &published, b"{\"id\":\"branch_test\"}").unwrap();
+
+        assert!(!staging.exists());
+        assert_eq!(
+            std::fs::read(published.join("branch.json")).unwrap(),
+            b"{\"id\":\"branch_test\"}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&published).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(published.join("branch.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
     fn root_last_publication_closes_the_root_before_renaming() {
         let temp = tempfile::tempdir().unwrap();
         let staging = temp.path().join("checkpoint.staging");
@@ -3117,8 +3162,12 @@ mod tests {
             .unwrap();
             let receipt_path = sandbox.join("last-active/captures/checkpoint.json");
             let original = std::fs::read(&receipt_path).unwrap();
+            let blocker = published.join("existing");
             if failure == "rename" {
-                std::fs::write(&published, "existing unrelated file").unwrap();
+                // A non-empty destination directory fails directory rename on both Unix and
+                // Windows, unlike a regular file which Windows rename can overwrite.
+                std::fs::create_dir(&published).unwrap();
+                std::fs::write(&blocker, "existing unrelated file").unwrap();
             }
             let error = publish_root_last_with_sync(
                 &staging,
@@ -3148,10 +3197,8 @@ mod tests {
                 assert!(staging.is_dir());
                 assert!(!receipt_path.exists());
                 if failure == "rename" {
-                    assert_eq!(
-                        std::fs::read(published).unwrap(),
-                        b"existing unrelated file"
-                    );
+                    assert!(error.contains("publish checkpoint staging directory"));
+                    assert_eq!(std::fs::read(&blocker).unwrap(), b"existing unrelated file");
                 }
             }
         }

@@ -129,7 +129,7 @@ Capture a local destination. Construction does not start a VM. Collections and r
 Microsandbox::RemoteContext.new(url: nil, api_key: nil, profile: nil, request_timeout_ms: nil, user_agent: nil, compute_type: nil) # => RemoteContext
 ```
 
-Capture a remote API destination using explicit credentials or a named profile. `request_timeout_ms` must be a nonnegative integer. `compute_type` accepts `"standard"` or `"shared"` for new sandboxes; omission uses the server default. See [compute types](/cloud/pricing#choose-a-compute-type).
+Capture a remote API destination using explicit credentials or a named profile. `request_timeout_ms` must be a nonnegative integer. `compute_type` accepts `"shared"` or `"performance"` for new sandboxes; omission uses the server default. See [compute types](/cloud/pricing#choose-a-compute-type).
 
 #### with_url
 
@@ -145,7 +145,7 @@ Select an explicit compatible remote endpoint. An empty URL is invalid. Key-only
 remote.with(url: nil, api_key: nil, request_timeout_ms: nil, user_agent: nil, compute_type: nil) # => RemoteContext
 ```
 
-Return an independent context using keyword overrides. Nil retains the captured value. Profiles, environment and configuration files are not read again; existing resources keep their destination. Empty URLs/keys and invalid timeouts fail. See [derivation examples](/cloud/connect#deriving-a-remote-context).
+Return an independent context using keyword overrides. Nil retains the captured value. Profiles, environment and configuration files are not read again; existing resources keep their destination. Empty URLs/keys and invalid timeouts fail. See [derivation examples](/cloud/overview#deriving-a-remote-context).
 
 #### from_env / from_profile
 
@@ -166,4 +166,4 @@ context.volumes   # => Volumes
 context.snapshots # => Snapshots
 ```
 
-Return collections bound to this destination. See [context usage](/cloud/connect#sdk-contexts).
+Return collections bound to this destination. See [context usage](/cloud/overview#sdk-contexts).

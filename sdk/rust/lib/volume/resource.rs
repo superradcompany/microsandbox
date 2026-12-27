@@ -85,13 +85,13 @@ impl Volume {
     /// Locally fails with [`MicrosandboxError::VolumeAlreadyExists`] if a
     /// volume with the same name already exists.
     pub async fn create(config: VolumeConfig) -> MicrosandboxResult<Self> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().create(backend.clone(), config).await
     }
 
     /// Look up a unified volume on the configured backend.
     pub async fn get(name: &str) -> MicrosandboxResult<Volume> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().get(backend.clone(), name).await
     }
 
@@ -100,19 +100,19 @@ impl Volume {
     /// The local backend deliberately returns [`MicrosandboxError::Unsupported`]
     /// so a missing cloud credential can never turn this into host filesystem access.
     pub async fn get_default() -> MicrosandboxResult<Volume> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().get_default(backend.clone()).await
     }
 
     /// List unified volumes on the configured backend.
     pub async fn list() -> MicrosandboxResult<Vec<Volume>> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().list(backend.clone()).await
     }
 
     /// Remove the name-selected volume on the configured backend.
     pub async fn remove(name: &str) -> MicrosandboxResult<()> {
-        let backend = crate::context::configured_context();
+        let backend = crate::context::configured_context_async().await;
         backend.volume_ops().remove(backend.clone(), name).await
     }
 }
@@ -722,33 +722,40 @@ fn lock_disk_volume_for_remove(handle: &Volume) -> MicrosandboxResult<Option<Fil
         return Ok(None);
     }
 
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|err| {
-            MicrosandboxError::InvalidConfig(format!(
-                "open disk named volume {} for removal: {err}",
-                handle.name()
-            ))
-        })?;
+    #[cfg(windows)]
+    {
+        crate::runtime::spawn::lock_disk_image_for_removal(&path, handle.name()).map(Some)
+    }
 
     #[cfg(unix)]
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if matches!(err.kind(), std::io::ErrorKind::WouldBlock) {
+    {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| {
+                MicrosandboxError::InvalidConfig(format!(
+                    "open disk named volume {} for removal: {err}",
+                    handle.name()
+                ))
+            })?;
+
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.kind(), std::io::ErrorKind::WouldBlock) {
+                return Err(MicrosandboxError::InvalidConfig(format!(
+                    "volume {:?} is currently attached by a running sandbox",
+                    handle.name()
+                )));
+            }
             return Err(MicrosandboxError::InvalidConfig(format!(
-                "volume {:?} is currently attached by a running sandbox",
+                "lock disk named volume {} for removal: {err}",
                 handle.name()
             )));
         }
-        return Err(MicrosandboxError::InvalidConfig(format!(
-            "lock disk named volume {} for removal: {err}",
-            handle.name()
-        )));
-    }
 
-    Ok(Some(file))
+        Ok(Some(file))
+    }
 }
 
 #[cfg(feature = "local")]
@@ -773,16 +780,26 @@ where
         .await?;
 
     for sandbox in sandboxes {
-        let config: SandboxConfig = serde_json::from_str::<SandboxConfig>(&sandbox.config)?;
-        if config.spec.mounts.iter().any(|mount| {
-            matches!(
-                mount,
-                VolumeMount::Named {
-                    name: mounted_name,
-                    ..
-                } if mounted_name == name
-            )
-        }) {
+        // A running VM keeps the mounts it booted with, even after a modification
+        // has staged a removal in the desired config.
+        let mut configs = vec![serde_json::from_str::<SandboxConfig>(&sandbox.config)?];
+        if let Some(active) = &sandbox.active_config {
+            configs.push(serde_json::from_str::<SandboxConfig>(active)?);
+        }
+
+        let mounts_volume = configs
+            .iter()
+            .flat_map(|config| &config.spec.mounts)
+            .any(|mount| {
+                matches!(
+                    mount,
+                    VolumeMount::Named {
+                        name: mounted_name,
+                        ..
+                    } if mounted_name == name
+                )
+            });
+        if mounts_volume {
             return Err(MicrosandboxError::InvalidConfig(format!(
                 "volume {name:?} is attached to active sandbox {:?}",
                 sandbox.name
@@ -1148,6 +1165,13 @@ mod tests {
 
     #[cfg(feature = "local")]
     async fn exercise_active_named_volume_reference(status: SandboxStatus) {
+        exercise_named_volume_reference(status, false).await;
+    }
+
+    /// With `staged_removal`, the desired config no longer lists the mount that the
+    /// running VM booted with, as after a mount removal saved for the next start.
+    #[cfg(feature = "local")]
+    async fn exercise_named_volume_reference(status: SandboxStatus, staged_removal: bool) {
         let temp = tempfile::tempdir().unwrap();
         let local = Arc::new(
             LocalContext::builder()
@@ -1202,9 +1226,15 @@ mod tests {
                     checkpoint_id: "pending".into(),
                 });
         }
+        let active_config = staged_removal.then(|| serde_json::to_string(&config).unwrap());
+        if staged_removal {
+            config.spec.mounts.clear();
+        }
+
         let sandbox = sandbox_entity::ActiveModel {
             name: Set("active-sandbox".to_string()),
             config: Set(serde_json::to_string(&config).unwrap()),
+            active_config: Set(active_config),
             status: Set(status),
             ephemeral: Set(false),
             created_at: Set(Some(chrono::Utc::now().naive_utc())),
@@ -1245,6 +1275,12 @@ mod tests {
     #[cfg(feature = "local")]
     async fn test_remove_local_rejects_active_named_volume_reference() {
         exercise_active_named_volume_reference(SandboxStatus::Running).await;
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "local")]
+    async fn test_remove_local_rejects_volume_still_mounted_by_running_sandbox() {
+        exercise_named_volume_reference(SandboxStatus::Running, true).await;
     }
 
     #[tokio::test]

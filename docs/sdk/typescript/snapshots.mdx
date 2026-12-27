@@ -5,15 +5,15 @@ description: Create snapshots, fork sandboxes, and restore snapshots with the Ty
 keywords: ["TypeScript SDK", "TypeScript snapshots", "microsandbox snapshots"]
 ---
 
-<Tooltip tip="Cloud supports disk capture from stopped persistent sandboxes, lookup, listing, removal, and restore. Live capture, full snapshots, groups, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud supports disk snapshot groups, live disk capture on persistent sandboxes, lookup, listing, removal, and restore. Full snapshots, archives, verification, and compaction are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 See the [snapshot guide](/sandboxes/snapshots) for workflows and examples.
 
-Use snapshot objects or references on cloud. Local operations also accept a group head, `group:member`, or artifact path.
+Use snapshot objects, group names, `group:member` selectors, or managed IDs on cloud. Local operations also accept artifact paths.
 
 <span id="group-lifecycle-and-08-migration" />
 
-Use `ctx.snapshots.get(name)` for a history and `ctx.checkpoints.get(id)` for one checkpoint. Both collections retain the selected provider. Cloud supports individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID. An explicit host-volume path restore selects the contents currently at that path.
+Use `ctx.snapshots.get(name)` for a history and `ctx.checkpoints.get(id)` for one checkpoint. Both collections retain the selected provider. Cloud supports disk snapshot groups and individual disk checkpoints. Spawning from an exact remote checkpoint requires a managed ID or a `group:member` selector. An explicit host-volume path restore selects the contents currently at that path.
 
 ## Sandbox capture
 
@@ -57,7 +57,7 @@ const reopened = await Snapshot.get("history");
 
 </Accordion>
 
-Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows, where local group operations return unsupported.
+Artifact helpers formerly owned by `Snapshot` are now accessed through `Checkpoint`. Existing `Checkpoint`, builder, archive, ID, and verification type names remain; this public object rename does not rewrite persisted artifact IDs. Retained artifact helpers below also cover supported cloud workflows.
 
 ## Snapshot group methods
 
@@ -78,7 +78,7 @@ Open an existing local history directory, including groups captured or imported 
 static get(name: string): Promise<Snapshot>
 ```
 
-Open a named local history, including a headless group. Group operations on cloud return unsupported.
+Open a named history, including a headless group.
 
 <span id="group-list" />
 
@@ -280,7 +280,7 @@ A successful return confirms publication and catalog completion. Warnings descri
 inspect(): Promise<SnapshotGroupInfo>
 ```
 
-Returns the group's name, backend path, optional head, member count and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpointCount`, `source.recordedName`, `source.currentName`, `source.databaseUuid`, `source.sandboxId`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox` or `different_catalog`. Saved and current names distinguish renames; identity is the catalog UUID plus sandbox row ID, so deleting and recreating the same name does not rebind the group.
+Returns the group's name, optional backend path (`null` on cloud), optional head, member count, and optional saved source binding. Head and count come from one protected metadata read. Field names include `checkpointCount`, `source.recordedName`, `source.currentName`, optional `source.databaseUuid`, and optional `source.sandboxId`. The source is absent for an unbound history; otherwise its status is `available`, `missing_sandbox`, or `different_catalog`. Saved and current names distinguish renames; deleting and recreating a sandbox with the same name does not rebind the group.
 
 Source availability is observed separately from group metadata and is not a guarantee of later capture readiness. Inspection does not change the selected head or create a missing catalog identity. Invalid metadata and database failures remain errors, rather than being reported as unbound. Obtain a member with `getCheckpoint` for its immutable metadata.
 
@@ -654,7 +654,7 @@ Open an existing snapshot artifact by group head, `group:member`, or path. Cheap
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">The opened snapshot.</div>
   </div>
 </div>
@@ -675,7 +675,7 @@ console.log(h.digest, h.createdAt);
 </Accordion>
 
 Look up a snapshot through the active backend and return a lightweight
-[`Checkpoint`](#snapshot).
+[`Checkpoint`](#checkpoint).
 
 <p className="msb-label">Parameters</p>
 
@@ -690,7 +690,7 @@ Look up a snapshot through the active backend and return a lightweight
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">Operational snapshot with metadata loaded on demand.</div>
   </div>
 </div>
@@ -718,7 +718,7 @@ snapshots; host-volume artifacts are opened explicitly by reference.
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint[]&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint[]&gt;</a></div>
     <div className="msb-param-desc">All indexed snapshot resources.</div>
   </div>
 </div>
@@ -747,7 +747,7 @@ snapshot artifacts. Cloud returns `UnsupportedError`.
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint[]&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint[]&gt;</a></div>
     <div className="msb-param-desc">Parsed snapshots found in the directory.</div>
   </div>
 </div>
@@ -884,7 +884,7 @@ Unpack a snapshot archive (`.msb` or `.tar`) into the snapshots directory. Struc
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">Handle to the loaded snapshot.</div>
   </div>
 </div>
@@ -923,7 +923,7 @@ static groupHead(group: string): Promise<string | null>
 static setGroupHead(group: string, id: string): Promise<HeadUpdate>
 ```
 
-Read the selected ID from a local group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
+Read the selected ID from a group, or explicitly set it to an installed member’s stable ID. A headless group returns an absent ID. A missing group or qualified group name raises an error. The write returns the previous and current IDs, reason and change flag. See [group selection](/sandboxes/snapshots#snapshot-groups).
 
 <span id="snapshot-groups" />
 
@@ -947,10 +947,10 @@ With divergent tips, the existing head stays selected; a new group has no head. 
 #### <span className="msb-recv">handle.</span><span className="msb-hn">checkpoint()</span>
 
 ```typescript
-snapshot(name: string): Promise<Checkpoint>
+checkpoint(name: string): Promise<Checkpoint>
 ```
 
-Checkpoint this sandbox into its default group with the given member name. Called on a [`Sandbox`](/sdk/typescript/sandbox#sandbox). Local live disk captures preserve the source's running or paused state. Cloud requires a stopped persistent source. Use the returned artifact path or `sandbox:member` to open it later.
+Checkpoint this sandbox into its default group with the given member name. Called on a [`Sandbox`](/sdk/typescript/sandbox#sandbox). Live disk captures preserve a running source's state. Cloud requires a persistent source sandbox. Use the returned reference or `group:member` to open it later.
 
 <p className="msb-label">Parameters</p>
 
@@ -965,7 +965,7 @@ Checkpoint this sandbox into its default group with the given member name. Calle
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">The created snapshot artifact.</div>
   </div>
 </div>
@@ -1209,7 +1209,7 @@ Set the sandbox to capture. Required; [`.create()`](#create) fails without it.
 <div className="msb-params">
   <div className="msb-param">
     <div className="msb-param-key"><code>sourceSandbox</code><span className="msb-type">string</span></div>
-    <div className="msb-param-desc">Name of the source sandbox. Local disk capture supports running, paused, stopped, and crashed sources. Cloud requires a stopped persistent source.</div>
+    <div className="msb-param-desc">Name of the source sandbox. Local disk capture supports running, paused, stopped, and crashed sources. Cloud supports running or stopped persistent sources.</div>
   </div>
 </div>
 
@@ -1221,7 +1221,7 @@ Set the sandbox to capture. Required; [`.create()`](#create) fails without it.
 group(name: string): this
 ```
 
-Set the local snapshot group. Defaults to the source sandbox’s name. Direct archive capture does not accept a group.
+Local-only: set the snapshot group (defaults to the source sandbox’s name locally; direct archive capture rejects a group). On cloud, omitting `group()` creates a standalone checkpoint; use `sandbox.snapshotWith()` or `group.checkpointWith()` for cloud groups.
 
 #### <span className="msb-recv">.</span><span className="msb-hn">destDir()</span>
 <div className="msb-tags"><span className="msb-tag is-builder">builder</span></div>
@@ -1324,7 +1324,7 @@ Capture the configured snapshot and return the resulting artifact.
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#snapshot">Promise&lt;Checkpoint&gt;</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#checkpoint">Promise&lt;Checkpoint&gt;</a></div>
     <div className="msb-param-desc">The created snapshot artifact.</div>
   </div>
 </div>
@@ -1597,18 +1597,18 @@ security(profile: "default" | "restricted"): this
 
 Guest security profile. Disk boot only, including an explicit default profile.
 
-#### <span className="msb-recv">restore.</span><span className="msb-hn">maxDuration()</span>
+#### <span className="msb-recv">restore.</span><span className="msb-hn">maxDurationSeconds()</span>
 
 ```typescript
-maxDuration(secs: number): this
+maxDurationSeconds(secs: number): this
 ```
 
 Lifetime and idle limits. Omitted means unlimited; zero expires immediately.
 
-#### <span className="msb-recv">restore.</span><span className="msb-hn">idleTimeout()</span>
+#### <span className="msb-recv">restore.</span><span className="msb-hn">idleTimeoutSeconds()</span>
 
 ```typescript
-idleTimeout(secs: number): this
+idleTimeoutSeconds(secs: number): this
 ```
 
 Lifetime and idle limits. Omitted means unlimited; zero expires immediately.
@@ -1706,6 +1706,40 @@ Omitted controls retain destination defaults. Durations are non-negative finite 
 Full capture records the source clock policy; current disk capture does not. An explicit sync policy overrides a saved off policy. The same option is available on group and checkpoint spawn, including progress variants. Clock selection controls guest wall-clock synchronization. Unsupported native SDKs or runtimes refuse unsupported explicit selection before launching the destination.
 
 
+#### <span className="msb-recv">restore.</span><span className="msb-hn">network()</span>
+
+```typescript
+network(configure: (n: RestoreNetworkBuilder) => RestoreNetworkBuilder): this
+```
+
+Set destination network overrides in one scope. `RestoreNetworkBuilder` exposes only the settings a restore can change:
+
+```typescript
+policy(policy: NetworkPolicy | NetworkPolicyBuilder): this
+maxTcpConnections(count: number): this
+maxUdpConnections(count: number): this
+dnsRebindProtection(enabled: boolean): this
+```
+
+`networkPolicy()`, `maxTcpConnections()` and `maxUdpConnections()` on `RestoreBuilder` set the same values.
+
+The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot.
+
+<Accordion title="Example">
+
+```typescript
+import { NetworkPolicy, Sandbox } from "microsandbox";
+
+const child = await Sandbox.restore("api:baseline")
+  .name("api-restored")
+  .network((n) => n
+    .policy(NetworkPolicy.fromProfiles(["public", "private"]))
+    .dnsRebindProtection(false))
+  .restore();
+```
+
+</Accordion>
+
 #### <span className="msb-recv">restore.</span><span className="msb-hn">volume()</span>
 
 ```typescript
@@ -1770,7 +1804,7 @@ Results include aggregate counts and per-disk entries keyed by `guestPath`. `mat
 
 ### SaveOpts <span className="msb-tag is-type">interface</span>
 
-Bundle options for [`Checkpoint.save()`](#snapshot-save) and instance `saveTo()` methods. Boolean fields default to `false`; selective-export fields are omitted by default.
+Bundle options for [`Checkpoint.save()`](#checkpoint-save) and instance `saveTo()` methods. Boolean fields default to `false`; selective-export fields are omitted by default.
 
 <div className="msb-params">
   <div className="msb-param">

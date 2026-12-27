@@ -6,6 +6,8 @@
 #[cfg(doctest)]
 mod api_boundary;
 mod error;
+mod host_file;
+mod secret_store;
 #[cfg(test)]
 mod test_support;
 #[cfg(any(feature = "local", feature = "cloud"))]
@@ -48,7 +50,7 @@ pub use context::{
     ContextInfo, ContextKind, ContextSelectionSource, Profile, ProfileKind, SandboxInner,
     SandboxOps, SandboxRecordCloudState, SandboxRecordInner, SandboxRemoteState, Sandboxes,
     ServiceOps, Snapshots, VolumeInner, VolumeOps, VolumeRemoteState, Volumes, configured_context,
-    default_local_context, resolve_default_backend,
+    default_local_context, resolve_context, resolve_default_backend,
 };
 /// Previous name for [`ComputeType`].
 #[deprecated(note = "use ComputeType instead")]
@@ -63,7 +65,8 @@ pub use context::{
 pub use error::*;
 #[cfg(feature = "local")]
 pub use image::{
-    Image, ImageConfigDetail, ImageDetail, ImageHandle, ImageLayerDetail, ImagePruneReport,
+    Image, ImageConfigDetail, ImageDetail, ImageHandle, ImageLayerDetail, ImagePruneOptions,
+    ImagePruneReport,
 };
 #[cfg(feature = "local")]
 pub use microsandbox_image::ImageArchiveFormat;
@@ -109,6 +112,15 @@ pub use sandbox::{
 pub use sandbox::{
     SandboxMetricsReport, SandboxMetricsState, all_sandbox_metrics, all_sandbox_metrics_local,
     all_sandbox_metrics_reports_local, sandbox_metrics_report_local,
+};
+#[cfg(feature = "local")]
+#[doc(hidden)]
+pub use secret_store::register_runtime_secret_cleaner;
+pub use secret_store::{HostSecretStore, SecretStoreMode, SecretStoreSource, SecretStoreStatus};
+#[cfg(feature = "local")]
+pub use secret_store::{
+    LegacySecretInventory, SandboxSecretMigration, SecretMigrationOptions, SecretMigrationReport,
+    SecretMigrationStatus,
 };
 pub use service::{
     Service, ServiceBuilder, ServiceListBuilder, ServicePage, ServiceStatus, ServiceTarget,

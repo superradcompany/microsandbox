@@ -90,19 +90,25 @@ impl BackendSelection {
         user_path: &Path,
         managed_path: Option<&Path>,
     ) -> MicrosandboxResult<(BackendSelection, ContextSelectionSource, BackendConfig)> {
-        let managed = ManagedConfig::load(managed_path)?.overrides;
+        let managed = ManagedConfig::load(managed_path)?;
+        let (user, events) = GlobalConfigPatch::load_with_events(user_path)?;
         let backend = std::env::var("MSB_BACKEND").ok();
         let profile = std::env::var("MSB_PROFILE").ok();
         let api_key = std::env::var("MSB_API_KEY").ok();
-        Self::resolve_from(
+        let (selection, source, config) = Self::resolve_from(
             user_path,
             managed_path,
-            managed,
+            managed.overrides,
             backend,
             profile,
             api_key.as_deref(),
-            || GlobalConfigPatch::load_from(user_path),
-        )
+            || Ok(user),
+        )?;
+        Ok((
+            selection,
+            source,
+            config.with_event_settings(&events, &managed.event_settings),
+        ))
     }
 
     fn resolve_from(
@@ -170,7 +176,7 @@ impl BackendSelection {
                 overrides.set_backend_mut(None);
             }
             if named || overrides.backend.is_none() {
-                overrides.source_mut(ContextSelectionSource::ActiveProfile);
+                overrides.source_mut(ContextSelectionSource::Managed);
             }
         }
 
@@ -674,7 +680,7 @@ mod tests {
                 selection,
                 BackendSelection::Local { profile: None }
             ));
-            assert_eq!(source, ContextSelectionSource::ActiveProfile);
+            assert_eq!(source, ContextSelectionSource::Managed);
             assert!(
                 BackendSelection::resolve_from(
                     Path::new("config.json"),
@@ -753,7 +759,7 @@ mod tests {
             selection,
             BackendSelection::Local { profile: Some(name) } if name == "work"
         ));
-        assert_eq!(source, ContextSelectionSource::ActiveProfile);
+        assert_eq!(source, ContextSelectionSource::Managed);
         assert_eq!(
             global.resolved_config().profiles["work"].kind,
             ProfileKind::Local

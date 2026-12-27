@@ -31,6 +31,7 @@ type RestoreOptions struct {
 	MaxConnections              *uint                 `json:"max_connections,omitempty"`
 	MaxTCPConnections           *uint                 `json:"max_tcp_connections,omitempty"`
 	MaxUDPConnections           *uint                 `json:"max_udp_connections,omitempty"`
+	DNSRebindProtection         *bool                 `json:"dns_rebind_protection,omitempty"`
 	DisableNetwork              bool                  `json:"disable_network,omitempty"`
 	GuestClock                  string                `json:"guest_clock,omitempty"`
 	SecurityProfile             string                `json:"security_profile,omitempty"`
@@ -42,6 +43,7 @@ type RestoreOptions struct {
 	SnapshotBase                string                `json:"snapshot_base,omitempty"`
 	User                        string                `json:"user,omitempty"`
 	LogLevel                    string                `json:"log_level,omitempty"`
+	RecordEvents                *[]string             `json:"record_events,omitempty"`
 	ExternalMountPolicy         string                `json:"external_mount_policy,omitempty"`
 	DangerouslyInheritResources bool                  `json:"dangerously_inherit_resources,omitempty"`
 	AllowMissingResources       bool                  `json:"allow_missing_resources,omitempty"`
@@ -49,9 +51,11 @@ type RestoreOptions struct {
 	CapturedVolumes             []string              `json:"captured_volumes,omitempty"`
 	Ports                       []PortBindingOptions  `json:"ports,omitempty"`
 	TCPAcceptQueueSize          *uint32               `json:"tcp_accept_queue_size,omitempty"`
-	DNSExpiryGraceSecs    *uint64               `json:"dns_expiry_grace_secs,omitempty"`
+	DNSExpiryGraceSecs          *uint64               `json:"dns_expiry_grace_secs,omitempty"`
 	MaxInboundTCPConnections    *uint                 `json:"max_inbound_tcp_connections,omitempty"`
 	Vsock                       []VsockRouteOptions   `json:"vsock,omitempty"`
+
+	RecordEventFilters *[]EventRecordingFilter `json:"record_event_filters,omitempty"`
 }
 
 // CheckRestoreGuestClock requires acknowledgement only for explicit selection. Older native
@@ -99,12 +103,23 @@ func (library *Library) CheckRestoreBootOptions(ctx context.Context, options Res
 	if err := library.CheckDNSExpiryGrace(ctx, options.DNSExpiryGraceSecs); err != nil {
 		return err
 	}
+	if options.RecordEventFilters != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := library.RequireEventRecordingFilters(); err != nil {
+			return err
+		}
+	}
 	var requested []string
 	if options.PullPolicy != "" {
 		requested = append(requested, "pull_policy")
 	}
 	if options.Proxy != nil {
 		requested = append(requested, "proxy")
+	}
+	if options.DNSRebindProtection != nil {
+		requested = append(requested, "dns_rebind_protection")
 	}
 	if options.Workdir != nil {
 		requested = append(requested, "workdir")
@@ -166,7 +181,7 @@ func (library *Library) CheckRestoreBootOptions(ctx context.Context, options Res
 			}
 		}
 		if !found {
-			return &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support restore option " + option}
+			return &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support restore option " + option + "; update the native SDK"}
 		}
 	}
 	return nil

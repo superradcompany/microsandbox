@@ -124,13 +124,19 @@ Where DNS integrity matters, pair DoT interception with a policy that denies egr
 
 TLS inspection uses an auto-generated CA the guest trusts. A separate option, `trust_host_cas`, additionally ships your host's trusted root CAs into the guest so outbound TLS keeps working behind a corporate MITM proxy. It is **off by default** for a reason: anything in your host trust store becomes trusted inside every sandbox, so a CA an attacker managed to plant on your host would be trusted by your guests too. Leave it off unless you specifically need it. See [TLS inspection](/networking/tls).
 
+## ICMP echo
+
+Guest `ping` uses the `icmpv4` or `icmpv6` egress protocol. Both the sandbox policy and any platform policy must allow the destination before microsandbox sends a host echo request. Linux and macOS use host ping sockets. Windows uses the system ICMP API, which a standard user can call. The host needs a route to the target in the same address family, and the target must answer echo requests.
+
+The sandbox gateway answers echo locally when policy allows the `host` destination. The default public profile denies gateway echo. An `allow@public:icmpv4` rule applies to public IPv4 destinations. To permit gateway echo, use `allow@host:icmpv4` for IPv4 or `allow@host:icmpv6` for IPv6.
+
 ## Out of scope
 
 The network stack does not try to defend against:
 
 - **Kernel exploits inside the guest.** The [microVM boundary](/security/isolation) is what contains a compromised guest.
 - **Raw packet crafting from privileged host processes.** Host-side privileged code is on the trusted side.
-- **Deep ICMP behavior.** Supported ICMP is limited to unprivileged echo, and traceroute-style flows aren't proxied.
+- **Other ICMP traffic.** The external relay supports echo requests and replies only. It does not forward traceroute responses.
 - **Host trust store integrity** once `trust_host_cas` is opted in, as covered above.
 
 ## See also

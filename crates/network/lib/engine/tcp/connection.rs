@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::tcp::deferred_close::DeferredClose;
 use crate::tcp::pending::PendingConnect;
+use crate::tcp::socket::new_guest_socket;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -82,6 +83,7 @@ pub struct TcpConnectionTracker {
     connection_keys: HashSet<(SocketAddr, SocketAddr)>,
     /// Max concurrent connections (from NetworkConfig).
     max_tcp_connections: Option<NonZeroUsize>,
+    tcp_nagle: bool,
     rejected_connections: u64,
 }
 
@@ -243,10 +245,18 @@ impl Default for ProxyConnectState {
 impl TcpConnectionTracker {
     /// Create a new tracker with the given connection limit.
     pub fn new(max_tcp_connections: Option<NonZeroUsize>) -> Self {
+        Self::with_tcp_nagle(max_tcp_connections, false)
+    }
+
+    pub(crate) fn with_tcp_nagle(
+        max_tcp_connections: Option<NonZeroUsize>,
+        tcp_nagle: bool,
+    ) -> Self {
         Self {
             connections: HashMap::new(),
             connection_keys: HashSet::new(),
             max_tcp_connections,
+            tcp_nagle,
             rejected_connections: 0,
         }
     }
@@ -350,10 +360,7 @@ impl TcpConnectionTracker {
             }
         }
 
-        // Create smoltcp TCP socket with buffers.
-        let rx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_SIZE]);
-        let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_SIZE]);
-        let mut socket = tcp::Socket::new(rx_buf, tx_buf);
+        let mut socket = new_guest_socket(TCP_RX_BUF_SIZE, TCP_TX_BUF_SIZE, self.tcp_nagle);
         if pause_synack {
             socket.pause_synack(true);
         }
@@ -665,12 +672,14 @@ fn write_proxy_data(socket: &mut tcp::Socket<'_>, conn: &mut Connection) {
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::{Duration, advance};
+
+    use crate::tcp::test_support::TestNetwork;
+
     use super::*;
 
     #[tokio::test(start_paused = true)]
     async fn exited_proxy_drains_slow_guest_and_times_out_only_when_stalled() {
-        use crate::tcp::test_support::TestNetwork;
-
         for stalled in [false, true] {
             let mut network = TestNetwork::new(true);
             let mut tracker = TcpConnectionTracker::new(None);
@@ -698,6 +707,47 @@ mod tests {
             network
                 .check_drain(|sockets| tracker.relay_data(sockets), &payload, stalled)
                 .await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_relay_honors_nagle_override() {
+        for nagle in [false, true] {
+            // Time stays paused, so the guest's delayed ACK never fires.
+            let mut network = TestNetwork::new(true);
+            let mut tracker = TcpConnectionTracker::with_tcp_nagle(None, nagle);
+            assert!(tracker.create_tcp_socket(
+                "10.0.0.1:12345".parse().unwrap(),
+                "10.0.0.2:8099".parse().unwrap(),
+                &mut network.sockets,
+                TcpAcceptMode::AcceptImmediately,
+            ));
+            for _ in 0..16 {
+                network.poll();
+            }
+            let mut connections = tracker.take_new_connections(&mut network.sockets);
+            assert_eq!(connections.len(), 1);
+            let conn = connections.remove(0);
+            conn.proxy_connect.mark_connected();
+
+            let received_before_ack = if nagle { 5 } else { 11 };
+            for (chunk, received) in [(&b"first"[..], 5), (&b"second"[..], received_before_ack)] {
+                conn.to_smoltcp
+                    .try_send(Bytes::copy_from_slice(chunk))
+                    .unwrap();
+                for _ in 0..16 {
+                    tracker.relay_data(&mut network.sockets);
+                    network.poll();
+                }
+                assert_eq!(network.guest_recv_queue(), received);
+            }
+
+            // Once the guest can send its delayed ACK, either mode delivers the tail.
+            advance(Duration::from_millis(50)).await;
+            for _ in 0..16 {
+                network.poll();
+            }
+            assert_eq!(network.guest_recv_queue(), 11);
         }
     }
 

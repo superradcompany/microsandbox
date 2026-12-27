@@ -386,7 +386,7 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layout", choices=["managed", "flat"], default="managed")
-    parser.add_argument("--image", default="mirror.gcr.io/library/python:3.12-alpine")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/python:3.12-alpine")
     parser.add_argument("--timeout", type=float, default=90)
     parser.add_argument("--suite-timeout", type=float, default=900)
     parser.add_argument("--children", type=int, default=3)

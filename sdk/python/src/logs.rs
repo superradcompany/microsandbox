@@ -2,6 +2,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use microsandbox::logs::{EventStream, SandboxEvent};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use tokio::sync::Mutex;
@@ -107,6 +108,91 @@ impl PyLogStream {
             match guard.next().await {
                 Some(Ok(entry)) => Ok(convert_entry(entry)),
                 Some(Err(e)) => Err(to_py_err(e)),
+                None => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(())),
+            }
+        })
+    }
+}
+
+/// One recorded sandbox policy event.
+#[pyclass(name = "SandboxEvent")]
+pub struct PySandboxEvent(SandboxEvent);
+
+#[pymethods]
+impl PySandboxEvent {
+    #[getter]
+    fn version(&self) -> u8 {
+        self.0.version
+    }
+
+    #[getter]
+    fn category(&self) -> &'static str {
+        self.0.category().as_str()
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+
+    #[getter]
+    fn outcome(&self) -> &'static str {
+        self.0.outcome()
+    }
+
+    #[getter]
+    fn sandbox(&self) -> &str {
+        &self.0.sandbox
+    }
+
+    #[getter]
+    fn run_id(&self) -> Option<i32> {
+        self.0.run_id
+    }
+
+    #[getter]
+    fn details(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::conversion::json_value_to_py(py, self.0.json_details().map_err(to_py_err)?)
+    }
+
+    #[getter]
+    fn cursor(&self) -> String {
+        self.0.cursor.to_string()
+    }
+
+    #[getter]
+    fn timestamp_ms(&self) -> i64 {
+        self.0.timestamp_ms
+    }
+}
+
+/// Async iterator of events recorded by a local sandbox.
+#[pyclass(name = "EventStream")]
+pub struct PyEventStream {
+    stream: Arc<Mutex<EventStream>>,
+}
+
+impl PyEventStream {
+    pub fn new(stream: EventStream) -> Self {
+        Self {
+            stream: Arc::new(Mutex::new(stream)),
+        }
+    }
+}
+
+#[pymethods]
+impl PyEventStream {
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let stream = self.stream.clone();
+        crate::runtime::future_into_py(py, async move {
+            let mut guard = stream.lock().await;
+            match guard.next().await {
+                Some(Ok(event)) => Ok(PySandboxEvent(event)),
+                Some(Err(error)) => Err(to_py_err(error)),
                 None => Err(pyo3::exceptions::PyStopAsyncIteration::new_err(())),
             }
         })
@@ -241,6 +327,40 @@ pub fn parse_log_stream_options(
         until: until_ms.and_then(ms_to_datetime),
         follow,
     })
+}
+
+/// Decode the Python event stream's time and cursor options.
+pub(crate) fn parse_event_stream_options(
+    since_ms: Option<f64>,
+    from_cursor: Option<String>,
+    until_ms: Option<f64>,
+    follow: bool,
+) -> PyResult<microsandbox::logs::EventStreamOptions> {
+    use microsandbox::logs::{EventCursorParseError, EventStreamOptions, EventStreamStart};
+    use pyo3::exceptions::PyValueError;
+
+    if since_ms.is_some() && from_cursor.is_some() {
+        return Err(PyValueError::new_err(
+            "since_ms and from_cursor are mutually exclusive",
+        ));
+    }
+    let start = if let Some(ms) = since_ms {
+        EventStreamStart::Since(
+            ms_to_datetime(ms)
+                .ok_or_else(|| PyValueError::new_err(format!("invalid since_ms value {ms}")))?,
+        )
+    } else if let Some(cursor) = from_cursor {
+        EventStreamStart::From(cursor.parse().map_err(|error: EventCursorParseError| {
+            PyValueError::new_err(format!("invalid from_cursor: {error}"))
+        })?)
+    } else {
+        EventStreamStart::Beginning
+    };
+    Ok(EventStreamOptions::new(
+        start,
+        until_ms.and_then(ms_to_datetime),
+        follow,
+    ))
 }
 
 fn ms_to_datetime(ms: f64) -> Option<chrono::DateTime<chrono::Utc>> {

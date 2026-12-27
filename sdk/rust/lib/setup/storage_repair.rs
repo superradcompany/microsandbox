@@ -40,7 +40,8 @@ impl Sandbox {
     pub async fn stop_storage_repair_blocker(
         blocker: &StorageRepairBlocker,
     ) -> MicrosandboxResult<()> {
-        crate::context::configured_context()
+        crate::context::configured_context_async()
+            .await
             .sandboxes()
             .stop_storage_repair_blocker(blocker)
             .await
@@ -157,7 +158,7 @@ pub(crate) async fn preview_target(
 /// List only catalog names for an explicitly opened repair picker. No sandbox disk is inspected.
 #[doc(hidden)]
 pub async fn storage_repair_targets(options: GlobalConfigPatch) -> MicrosandboxResult<Vec<String>> {
-    let config = inspection_config(options)?;
+    let config = inspection_config(options).await?;
     let mut db = open_catalog(config.resolved_config()).await?;
     // Bound both individual names and the row count before retaining any catalog data.
     let rows = sqlx::query("SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name END AS name FROM sandbox ORDER BY name LIMIT 4097")
@@ -188,7 +189,8 @@ pub async fn storage_repair_blockers(
     options: GlobalConfigPatch,
     name: &str,
 ) -> MicrosandboxResult<Vec<StorageRepairBlocker>> {
-    storage_repair_blockers_in(crate::context::configured_context().as_ref(), options, name).await
+    let backend = crate::context::configured_context_async().await;
+    storage_repair_blockers_in(backend.as_ref(), options, name).await
 }
 
 /// Revalidate repair blockers in the captured destination without changing its catalog.

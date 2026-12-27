@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use microsandbox_types::{GuestClockPolicy, TransparentHugePagePolicy};
 
 #[cfg(feature = "net")]
-use microsandbox_network::ResolvedNetworkConfig;
+use microsandbox_network::{ResolvedNetworkConfig, config::MultiTenantConfig};
 #[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
 
@@ -84,6 +84,10 @@ pub struct LaunchCapabilities {
     /// feature and would silently ignore the field, so the SDK refuses to send it to them.
     #[serde(default)]
     pub dns_expiry_grace: bool,
+    /// Guest-facing TCP relays honor `network.tcp_nagle`. Older runtimes omit this
+    /// feature and would silently ignore the field, so the SDK refuses to send it to them.
+    #[serde(default)]
+    pub tcp_nagle: bool,
 
     /// Inbound TCP connection limits are supported. Older runtimes omit this capability.
     #[serde(default)]
@@ -127,6 +131,30 @@ pub struct LaunchCapabilities {
     /// Sandbox-owned execution policy is installed and enforced by the runtime.
     #[serde(default)]
     pub exec_limits: bool,
+
+    /// The launch field `multi_tenant` is honored by the runtime.
+    /// Older runtimes omit this capability.
+    #[serde(default)]
+    pub multi_tenant: bool,
+
+    /// Deferred command bindings are resolved by the runtime.
+    /// Older runtimes omit this capability.
+    #[serde(default)]
+    pub deferred_command_bindings: bool,
+
+    /// Captured execution limits are restored by the runtime.
+    /// Older runtimes omit this capability.
+    #[serde(default)]
+    pub restored_exec_limits: bool,
+
+    /// The runtime can record network policy events independently of log level.
+    /// Older runtimes omit this capability.
+    #[serde(default)]
+    pub network_policy_events: bool,
+
+    /// The runtime accepts an explicit set of network event recording filters.
+    #[serde(default)]
+    pub network_policy_event_filters: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.
@@ -292,6 +320,12 @@ pub struct LaunchConfig {
     #[cfg(feature = "net")]
     #[serde(default)]
     pub deployment_profile: DeploymentProfile,
+
+    /// Operator-owned multi-tenant settings, separate from sandbox network settings.
+    /// Default settings are omitted so older runtimes keep accepting ordinary launches.
+    #[cfg(feature = "net")]
+    #[serde(default, skip_serializing_if = "MultiTenantConfig::is_default")]
+    pub multi_tenant: MultiTenantConfig,
 
     /// Sandbox slot for deterministic network address derivation.
     #[cfg(feature = "net")]
@@ -509,6 +543,17 @@ impl LaunchConfig {
                 .validate()
                 .map_err(|error| format!("invalid secret configuration: {error}"))?;
         }
+
+        #[cfg(feature = "net")]
+        if config
+            .multi_tenant
+            .nameservers
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+        {
+            return Err("multi-tenant nameserver list must not be empty".into());
+        }
+
         match (config.execution, config.checkpoint_restore.as_ref()) {
             (ExecutionIntent::Boot, None) => {}
             (ExecutionIntent::Restore, Some(restore)) => {
@@ -558,6 +603,26 @@ impl LaunchConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_guard_capabilities_default_off_and_are_always_advertised() {
+        let legacy: LaunchCapabilities =
+            serde_json::from_value(serde_json::json!({"protocols": [2, 1]})).unwrap();
+        assert!(!legacy.deferred_command_bindings && !legacy.restored_exec_limits);
+
+        let current: LaunchCapabilities = serde_json::from_value(serde_json::json!({
+            "protocols": [2, 1],
+            "deferred_command_bindings": true,
+            "restored_exec_limits": true,
+        }))
+        .unwrap();
+        assert!(current.deferred_command_bindings && current.restored_exec_limits);
+
+        // Older SDKs read these keys from the raw JSON, so they are always written.
+        let written = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(written["deferred_command_bindings"], false);
+        assert_eq!(written["restored_exec_limits"], false);
+    }
 
     #[test]
     fn required_backing_is_explicit_and_absent_from_legacy_mount_bindings() {
@@ -756,6 +821,40 @@ mod tests {
             decode(encoded).unwrap().fs_state_limit_bytes,
             Some(64 * 1024 * 1024)
         );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn multi_tenant_settings_are_omitted_by_default_and_survive_the_handoff() {
+        let default = serde_json::to_value(LaunchConfig::default()).unwrap();
+        assert!(default.get("multi_tenant").is_none());
+        assert!(decode(default).unwrap().multi_tenant.is_default());
+
+        let nameservers = vec!["9.9.9.9".parse().unwrap(), "2620:fe::fe".parse().unwrap()];
+        let config = LaunchConfig {
+            multi_tenant: MultiTenantConfig {
+                nameservers: Some(nameservers.clone()),
+            },
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(config).unwrap();
+        assert_eq!(
+            encoded["multi_tenant"]["nameservers"],
+            serde_json::json!(["9.9.9.9", "2620:fe::fe"])
+        );
+        assert_eq!(
+            decode(encoded).unwrap().multi_tenant.nameservers,
+            Some(nameservers)
+        );
+
+        let empty = LaunchConfig {
+            multi_tenant: MultiTenantConfig {
+                nameservers: Some(Vec::new()),
+            },
+            ..Default::default()
+        };
+        let error = decode(serde_json::to_value(empty).unwrap()).unwrap_err();
+        assert!(error.contains("must not be empty"), "{error}");
     }
 
     #[test]

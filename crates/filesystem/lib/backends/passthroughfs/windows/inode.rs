@@ -196,8 +196,11 @@ impl PassthroughFs {
             }
             return Ok(data);
         }
+        // The root never takes another name: after the Host replaced it, its
+        // old directory may come back under the mount as an ordinary one.
         if let Some(identity) = identity
             && let Some(data) = inodes.by_identity.get(&identity).cloned()
+            && data.inode != ROOT_INODE
         {
             // FUSE aliases must share one logical inode, not just equal st_ino values:
             // otherwise the guest can cache conflicting file contents and attributes.
@@ -334,8 +337,21 @@ impl PassthroughFs {
             return Ok(init_entry(self.cfg.entry_timeout, self.cfg.attr_timeout));
         }
 
-        let path = self.child_path(parent, name)?;
-        self.entry_for_path(path)
+        let name = validate_guest_component(name)?;
+        let parent = self.inode(parent)?;
+
+        // These characters are unavailable in Windows filenames. A colon
+        // can also address an NTFS stream, so stop before building a host path.
+        if name.bytes().any(|byte| {
+            matches!(
+                byte,
+                1..=31 | b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*'
+            )
+        }) {
+            return Err(linux_error(LINUX_ENOENT));
+        }
+
+        self.entry_for_path(parent.path().join(name))
     }
 
     pub(super) fn handle(&self, inode: u64, handle: u64) -> io::Result<Arc<HandleData>> {

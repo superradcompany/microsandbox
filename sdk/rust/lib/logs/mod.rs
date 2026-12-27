@@ -18,8 +18,11 @@
 //!   JSON Lines, captured stdout / stderr / pty output written by
 //!   the runtime relay tap. Rotates at 10 MiB per file, retains up
 //!   to four historical files on disk (~40 MiB ceiling).
-//! - `runtime.log`: plain text, runtime diagnostics. Only read when
-//!   `System` is in the requested sources. Does not rotate.
+//! - `runtime.log` + rotated siblings (`runtime.log.1` ...
+//!   `runtime.log.4`): plain text, runtime diagnostics. Only read
+//!   when `System` is in the requested sources. On Linux and macOS
+//!   it rotates at 10 MiB per file and retains up to four
+//!   historical files; on Windows the runtime appends to one file.
 //! - `kernel.log`: plain text, guest kernel console. Only read when
 //!   `System` is in the requested sources. Does not rotate.
 //!
@@ -56,6 +59,13 @@
 //! of the last entry successfully consumed.
 
 mod cursor;
+mod event;
+#[cfg(all(unix, feature = "local"))]
+mod event_all;
+mod event_cursor;
+#[cfg(all(unix, feature = "local"))]
+mod event_journal;
+mod event_recording;
 #[cfg(feature = "local")]
 mod logger;
 mod parser;
@@ -64,11 +74,20 @@ mod types;
 mod watch;
 
 pub use cursor::{LogCursor, LogCursorParseError};
+pub use event::{
+    EventCategory, EventStream, EventStreamOptions, EventStreamScope, EventStreamStart,
+    NetworkDetails, NetworkEventDetails, NetworkEventKind, NetworkEventOutcome, NetworkEventRecord,
+    NetworkEventSecret, SandboxEvent, SandboxEventData,
+};
+pub use event_cursor::{EventCursor, EventCursorParseError};
+pub(crate) use event_recording::NetworkEventRecording;
+pub use event_recording::{EventRecordingFilter, EventRecordingSelector};
 #[cfg(feature = "local")]
 pub use logger::{RegisteredSandboxLogger, SandboxLogger};
 pub use microsandbox_protocol::core::InitFailureReason;
 #[cfg(feature = "local")]
 pub use microsandbox_runtime::boot_error::{BootError, BootErrorStage};
+pub use microsandbox_types::network_event::NetworkEventFilter;
 pub use stream::{LogStreamOptions, LogStreamStart};
 #[cfg(not(feature = "local"))]
 pub use types::{BootError, BootErrorStage};
@@ -81,6 +100,10 @@ use std::path::PathBuf;
 #[cfg(feature = "local")]
 use futures::Stream;
 
+#[cfg(feature = "local")]
+use crate::host_file::HostFilePolicy;
+#[cfg(feature = "local")]
+use logger::default_logger;
 #[cfg(feature = "local")]
 use stream::{LogEngine, LogFileConfig, LogFileFormat};
 
@@ -115,7 +138,11 @@ const LOG_FILES: &[LogFileConfig] = &[
     LogFileConfig {
         filename: "runtime.log",
         format: LogFileFormat::Text,
-        max_rotation_index: 0,
+        // Only Unix runtimes rotate runtime.log. Elsewhere the runtime
+        // appends to one file, and `FileHandle::generation_of_meta`
+        // hashes the file length, so every append would look like a
+        // rotation the walker cannot place.
+        max_rotation_index: if cfg!(unix) { 4 } else { 0 },
         produces: &[LogSource::System],
     },
     LogFileConfig {
@@ -146,10 +173,9 @@ pub struct LogSnapshot {
 /// Compute the on-disk log directory for a sandbox name.
 #[cfg(feature = "local")]
 pub fn log_dir_for(name: &str) -> PathBuf {
-    crate::context::default_local_context()
-        .as_local()
-        .map(|local| log_dir_for_local(local, name))
-        .unwrap_or_else(|| {
+    default_logger(name)
+        .map(|logger| logger.log_dir)
+        .unwrap_or_else(|_| {
             microsandbox_utils::resolve_home()
                 .join(microsandbox_utils::SANDBOXES_SUBDIR)
                 .join(name)
@@ -178,7 +204,7 @@ pub(crate) fn log_dir_for_local(local: &LocalContext, name: &str) -> PathBuf {
 /// stream's per-source ordering doesn't match snapshot's "filter after sort"
 /// contract.
 pub async fn read_logs(name: &str, opts: &LogOptions) -> MicrosandboxResult<Vec<LogEntry>> {
-    let backend = crate::context::configured_context();
+    let backend = crate::context::configured_context_async().await;
     backend
         .sandbox_ops()
         .logs(backend.clone(), name, opts)
@@ -191,7 +217,7 @@ pub async fn read_logs(name: &str, opts: &LogOptions) -> MicrosandboxResult<Vec<
 /// satisfy a requested filter return a typed [`MicrosandboxError::Unsupported`]
 /// error.
 pub async fn follow_logs(name: &str, opts: &LogOptions) -> MicrosandboxResult<LogStream> {
-    let backend = crate::context::configured_context();
+    let backend = crate::context::configured_context_async().await;
     backend
         .sandbox_ops()
         .follow_logs(backend.clone(), name, opts)
@@ -204,7 +230,7 @@ pub async fn follow_logs(name: &str, opts: &LogOptions) -> MicrosandboxResult<Lo
 /// [`MicrosandboxError::BootStart`] during create/start. The cloud backend
 /// currently returns `None` because its API has no boot-error concept yet.
 pub async fn boot_error(name: &str) -> MicrosandboxResult<Option<BootError>> {
-    let backend = crate::context::configured_context();
+    let backend = crate::context::configured_context_async().await;
     backend
         .sandbox_ops()
         .boot_error(backend.clone(), name)
@@ -228,7 +254,9 @@ pub(crate) async fn read_logs_snapshot_local(
     name: &str,
     opts: &LogOptions,
 ) -> MicrosandboxResult<LogSnapshot> {
-    read_logs_snapshot_from_dir(name, log_dir_for_local(local, name), opts).await
+    SandboxLogger::for_local(local, name)
+        .read_snapshot(opts)
+        .await
 }
 
 /// Read all matching local log entries and return the snapshot end cursor.
@@ -238,7 +266,7 @@ pub(crate) async fn read_logs_snapshot_local(
 /// lines written between the snapshot drain and follow startup.
 #[cfg(feature = "local")]
 pub async fn read_logs_snapshot(name: &str, opts: &LogOptions) -> MicrosandboxResult<LogSnapshot> {
-    read_logs_snapshot_from_dir(name, log_dir_for(name), opts).await
+    default_logger(name)?.read_snapshot(opts).await
 }
 
 #[cfg(feature = "local")]
@@ -246,6 +274,7 @@ async fn read_logs_snapshot_from_dir(
     name: &str,
     log_dir: PathBuf,
     opts: &LogOptions,
+    host_file_policy: HostFilePolicy,
 ) -> MicrosandboxResult<LogSnapshot> {
     crate::sandbox::validate_sandbox_name(name)?;
     let stream_opts = LogStreamOptions {
@@ -267,6 +296,7 @@ async fn read_logs_snapshot_from_dir(
         &stream_opts.start,
         stream_opts.until,
         stream_opts.follow,
+        host_file_policy,
     )
     .await?;
     let (mut entries, cursor) = engine.drain_sorted_snapshot().await?;
@@ -286,7 +316,8 @@ pub async fn log_stream(
     name: &str,
     opts: &LogStreamOptions,
 ) -> MicrosandboxResult<impl Stream<Item = MicrosandboxResult<LogEntry>> + Send + 'static + use<>> {
-    log_stream_from_dir(name, log_dir_for(name), opts).await
+    let logger = default_logger(name)?;
+    log_stream_from_dir(name, logger.log_dir, opts, logger.host_file_policy).await
 }
 
 /// Stream log entries through an explicit local backend.
@@ -296,7 +327,8 @@ pub(crate) async fn log_stream_local(
     name: &str,
     opts: &LogStreamOptions,
 ) -> MicrosandboxResult<impl Stream<Item = MicrosandboxResult<LogEntry>> + Send + 'static + use<>> {
-    log_stream_from_dir(name, log_dir_for_local(local, name), opts).await
+    let logger = SandboxLogger::for_local(local, name);
+    log_stream_from_dir(name, logger.log_dir, opts, logger.host_file_policy).await
 }
 
 #[cfg(feature = "local")]
@@ -304,6 +336,7 @@ async fn log_stream_from_dir(
     name: &str,
     log_dir: PathBuf,
     opts: &LogStreamOptions,
+    host_file_policy: HostFilePolicy,
 ) -> MicrosandboxResult<impl Stream<Item = MicrosandboxResult<LogEntry>> + Send + 'static + use<>> {
     crate::sandbox::validate_sandbox_name(name)?;
     if !tokio::fs::try_exists(&log_dir).await.unwrap_or(false) {
@@ -317,6 +350,7 @@ async fn log_stream_from_dir(
         &opts.start,
         opts.until,
         opts.follow,
+        host_file_policy,
     )
     .await?;
     Ok(engine.into_stream())
@@ -332,6 +366,7 @@ pub(crate) async fn log_stream_from_dir_registry(
     log_dir: PathBuf,
     opts: &LogStreamOptions,
     subscription: watch::LogSubscription,
+    host_file_policy: HostFilePolicy,
 ) -> MicrosandboxResult<impl Stream<Item = MicrosandboxResult<LogEntry>> + Send + 'static + use<>> {
     crate::sandbox::validate_sandbox_name(name)?;
     if !tokio::fs::try_exists(&log_dir).await.unwrap_or(false) {
@@ -345,7 +380,15 @@ pub(crate) async fn log_stream_from_dir_registry(
         &opts.start,
         opts.until,
         subscription,
+        host_file_policy,
     )
     .await?;
     Ok(engine.into_stream())
 }
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(all(test, unix, feature = "local"))]
+mod tests;

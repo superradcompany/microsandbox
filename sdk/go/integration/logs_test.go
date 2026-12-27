@@ -12,7 +12,7 @@ import (
 )
 
 func TestSandboxLogs(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	if _, err := sb.Shell(ctx, "echo log-out; echo log-err >&2"); err != nil {
@@ -43,7 +43,7 @@ func TestSandboxLogs(t *testing.T) {
 }
 
 func TestSandboxHandleLogsWithFilters(t *testing.T) {
-	sb := newTestSandbox(t)
+	sb := sharedTestSandbox(t)
 	ctx := integrationCtx(t)
 
 	if _, err := sb.Shell(ctx, "echo old-log-line"); err != nil {

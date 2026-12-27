@@ -19,7 +19,7 @@ root = Path(os.environ["RESTORE_INTENT_OUT"])
 root.mkdir(parents=True, exist_ok=False)
 home = root / "home"
 env = dict(os.environ, MSB_HOME=str(home))
-image = os.environ.get("MSB_TEST_IMAGE", "mirror.gcr.io/library/alpine:latest")
+image = os.environ.get("MSB_TEST_IMAGE", "ghcr.io/superradcompany/ci/alpine:latest")
 layout = os.environ.get("RESTORE_INTENT_LAYOUT", "flat:512M")
 rows = []
 names = []

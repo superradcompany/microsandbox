@@ -20,16 +20,20 @@ from microsandbox import (
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "source_kind",
-    ["member", "group", "id", "directory", "pathlike", "archive", "snapshot", "handle"],
-)
-async def test_snapshot_create_open_list_and_boot(sandbox_name, tmp_path, source_kind):
+async def test_snapshot_create_open_list_and_boot(sandbox_name, tmp_path):
     base_name = sandbox_name("py-sdk-snap-base")
-    fork_name = sandbox_name("py-sdk-snap-fork")
     snapshot_name = sandbox_name("py-sdk-snap")
+    source_kinds = [
+        "member",
+        "group",
+        "id",
+        "directory",
+        "pathlike",
+        "archive",
+        "snapshot",
+        "handle",
+    ]
 
-    await remove_sandbox(fork_name)
     await remove_sandbox(base_name)
     snapshot_selector = f"{snapshot_name}:ready"
     await remove_snapshot(snapshot_selector)
@@ -37,7 +41,7 @@ async def test_snapshot_create_open_list_and_boot(sandbox_name, tmp_path, source
     base = await Sandbox.create(
         base_name, image=Image.oci(IMAGE, root_disk=256), cpus=1, memory=512
     )
-    fork = None
+    fork_names: list[str] = []
     copied_group = None
     group = None
     try:
@@ -81,6 +85,9 @@ async def test_snapshot_create_open_list_and_boot(sandbox_name, tmp_path, source
         snapshots = await Checkpoint.list()
         assert any(item.digest == snapshot.digest for item in snapshots)
 
+        archive = tmp_path / "saved.msb"
+        await snapshot.save(str(archive))
+
         # All public selector forms must reach the same Rust resolver. In particular, a
         # group:member selector is not a literal directory underneath MSB_HOME/snapshots.
         sources = {
@@ -89,23 +96,29 @@ async def test_snapshot_create_open_list_and_boot(sandbox_name, tmp_path, source
             "id": snapshot.id,
             "directory": snapshot.path,
             "pathlike": Path(snapshot.path),
+            "archive": archive,
             "snapshot": snapshot,
             "handle": handle,
         }
-        if source_kind == "archive":
-            archive = tmp_path / "saved.msb"
-            await snapshot.save(str(archive))
-            source = archive
-        else:
-            source = sources[source_kind]
 
-        fork = await Sandbox.restore(source, name=fork_name)
-        out = await fork.shell("cat /etc/alpine-release")
-        assert out.success is True
-        assert out.stdout_text.strip()
-        assert (await fork.shell("cat /root/snapshot-marker")).stdout_text == "restored-user-data"
+        for source_kind in source_kinds:
+            fork_name = sandbox_name(f"py-sdk-snap-fork-{source_kind}")
+            fork_names.append(fork_name)
+            await remove_sandbox(fork_name)
+            fork = await Sandbox.restore(sources[source_kind], name=fork_name)
+            try:
+                out = await fork.shell("cat /etc/alpine-release")
+                assert out.success is True
+                assert out.stdout_text.strip()
+                assert (
+                    await fork.shell("cat /root/snapshot-marker")
+                ).stdout_text == "restored-user-data"
+            finally:
+                with suppress(Exception):
+                    await fork.stop()
+                await remove_sandbox(fork_name)
 
-        # Restore by ID while it still identifies one local artifact. Importing the copy
+        # Restore by ID above while it still identifies one local artifact. Importing the copy
         # below intentionally makes that selector ambiguous.
         copied_archive = tmp_path / "copied.tar.zst"
         await (
@@ -126,10 +139,8 @@ async def test_snapshot_create_open_list_and_boot(sandbox_name, tmp_path, source
     finally:
         if copied_group is not None:
             await copied_group.remove()
-        if fork is not None:
-            with suppress(Exception):
-                await fork.stop()
-        await remove_sandbox(fork_name)
+        for fork_name in fork_names:
+            await remove_sandbox(fork_name)
         await remove_sandbox(base_name)
         if group is not None:
             await group.remove()

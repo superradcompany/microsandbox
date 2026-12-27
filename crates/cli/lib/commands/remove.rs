@@ -72,6 +72,9 @@ pub async fn run(args: RemoveArgs) -> anyhow::Result<()> {
         }
     }
 
+    // `process::exit` on a partial failure bypasses the binary's finalizer.
+    // Drain any memory cleanup scheduled by `--force` kills before exiting.
+    super::finish_stopped_memory_cleanup().await;
     if failed {
         std::process::exit(1);
     }

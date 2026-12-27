@@ -26,7 +26,7 @@ use microsandbox_protocol::{
     ENV_TMPFS, ENV_USER, HANDOFF_INIT_AUTO,
     bootstrap::{
         BootstrapBlockRoot, BootstrapBlockRootUpper, BootstrapEnvVar, BootstrapHandoffInit,
-        BootstrapSecurityProfile, GuestBootstrap,
+        BootstrapSecurityProfile, GuestBootstrap, validate_unique_rlimit_resource,
     },
     exec::ExecRlimit,
 };
@@ -1012,12 +1012,8 @@ fn parse_rlimits(val: &str) -> AgentdResult<Vec<ExecRlimit>> {
                     rlimit.resource
                 )));
             }
-            if seen.iter().any(|name| name == &rlimit.resource) {
-                return Err(AgentdError::Config(format!(
-                    "{ENV_RLIMITS} duplicate resource: {}",
-                    rlimit.resource
-                )));
-            }
+            validate_unique_rlimit_resource(&rlimit.resource, &seen)
+                .map_err(|error| AgentdError::Config(format!("{ENV_RLIMITS} {error}")))?;
             seen.push(rlimit.resource.clone());
             Ok(rlimit)
         })
@@ -1404,12 +1400,8 @@ fn validate_guest_bootstrap(bootstrap: &GuestBootstrap) -> AgentdResult<()> {
                 rlimit.resource
             )));
         }
-        if seen_rlimits.iter().any(|name| name == &rlimit.resource) {
-            return Err(AgentdError::Config(format!(
-                "bootstrap rlimits contains duplicate resource: {}",
-                rlimit.resource
-            )));
-        }
+        validate_unique_rlimit_resource(&rlimit.resource, &seen_rlimits)
+            .map_err(|error| AgentdError::Config(format!("bootstrap rlimits contains {error}")))?;
         seen_rlimits.push(rlimit.resource.clone());
     }
 
@@ -1489,12 +1481,8 @@ fn validate_absolute_guest_path(label: &str, value: &str) -> AgentdResult<()> {
 }
 
 fn validate_nonempty_bootstrap_string(label: &str, value: &str) -> AgentdResult<()> {
-    if value.is_empty() || value.contains('\0') {
-        return Err(AgentdError::Config(format!(
-            "{label} must be non-empty and must not contain NUL"
-        )));
-    }
-    Ok(())
+    microsandbox_protocol::bootstrap::validate_nonempty_bootstrap_string(label, value)
+        .map_err(AgentdError::Config)
 }
 
 fn convert_bootstrap_handoff(handoff: BootstrapHandoffInit) -> AgentdResult<HandoffInit> {

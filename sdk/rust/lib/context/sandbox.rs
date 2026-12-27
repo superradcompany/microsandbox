@@ -18,17 +18,21 @@ use futures::Stream;
 use futures::future::BoxFuture;
 
 use super::Context;
-use crate::MicrosandboxResult;
 use crate::agent::AgentClient;
-use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
+use crate::logs::{
+    BootError, EventStream, EventStreamOptions, EventStreamScope, LogEntry, LogOptions,
+    LogStreamOptions,
+};
 #[cfg(feature = "local")]
 use crate::runtime::ProcessHandle;
 use crate::sandbox::exec::{ExecHandle, ExecOptions, ExecOutput};
 use crate::sandbox::fs::{FsEntry, FsMetadata, FsReadStream, FsWriteSink};
 use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{
-    DEFAULT_STOP_TIMEOUT, Sandbox, SandboxConfig, SandboxListBuilder, SandboxRecord, SandboxStatus,
+    DEFAULT_STOP_TIMEOUT, RestartOptions, Sandbox, SandboxConfig, SandboxListBuilder,
+    SandboxRecord, SandboxStatus,
 };
+use crate::{MicrosandboxError, MicrosandboxResult, Operation, UnsupportedReason};
 
 // Keep the pre-split path `crate::context::sandbox::cloud_status_to_sandbox_status`
 // working for callers like `sandbox/handle.rs`.
@@ -66,6 +70,7 @@ pub struct SandboxRecordPage {
 /// Users never see this enum directly — they get the outer `Sandbox` and reach
 /// variant-specific data through the [`Sandbox::local_state`](crate::sandbox::Sandbox::local_state)
 /// / [`Sandbox::remote_state`](crate::sandbox::Sandbox::remote_state) accessors.
+#[derive(Clone)]
 pub enum SandboxInner {
     /// Local libkrun-backed sandbox state.
     Local(Arc<SandboxLocalState>),
@@ -122,6 +127,7 @@ pub enum SandboxIdentity {
 }
 
 /// Local handle state. Snapshot of the database row + active PID, if any.
+#[derive(Clone)]
 pub struct SandboxRecordLocalState {
     /// SQLite row id for this sandbox.
     pub db_id: i32,
@@ -325,6 +331,21 @@ pub trait SandboxOps: Send + Sync {
         self.kill(backend, name)
     }
 
+    /// Restart the exact persisted sandbox identified by `identity`.
+    ///
+    /// The default stops the sandbox and starts it again.
+    fn restart_identified<'a>(
+        &'a self,
+        backend: Arc<dyn Context>,
+        name: &'a str,
+        identity: SandboxIdentity,
+        options: RestartOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
+        Box::pin(crate::sandbox::restart_by_stop_and_start(
+            backend, name, identity, options,
+        ))
+    }
+
     /// Trigger a graceful drain on a sandbox by name.
     fn drain<'a>(
         &'a self,
@@ -421,6 +442,20 @@ pub trait SandboxOps: Send + Sync {
         name: &'a str,
         opts: &'a LogStreamOptions,
     ) -> BoxFuture<'a, MicrosandboxResult<LogStream>>;
+
+    /// Stream recorded sandbox events from this backend.
+    fn event_stream<'a>(
+        &'a self,
+        _scope: EventStreamScope<'a>,
+        _opts: &'a EventStreamOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<EventStream>> {
+        Box::pin(async {
+            Err(MicrosandboxError::unsupported(
+                Operation::SandboxEventStream,
+                UnsupportedReason::NotAvailable("sandbox events are unavailable".into()),
+            ))
+        })
+    }
 
     /// Replay a filtered snapshot, then follow new log entries.
     ///

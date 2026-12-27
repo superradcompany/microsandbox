@@ -193,6 +193,21 @@ hideMethod(napi.SandboxBuilder, "attachWithBuilder");
     }
     return v;
   };
+  function serializePolicy(policy: unknown): string {
+    // A foreign native policy builder must be serialized by its owning provider.
+    if (
+      policy &&
+      typeof policy === "object" &&
+      nativeOwner(policy) &&
+      "build" in policy &&
+      typeof policy.build === "function"
+    ) {
+      policy = policy.build();
+    }
+
+    return JSON.stringify(remapKeys(policy));
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const proto: any = napi.NetworkBuilder.prototype;
   if (!proto.policy) {
@@ -204,14 +219,11 @@ hideMethod(napi.SandboxBuilder, "attachWithBuilder");
         this.policyFromBuilder(p);
         return this;
       }
-      // Serialize a foreign provider's policy rather than passing its native
-      // pointer into this library's class conversion machinery.
-      if (p && typeof p === "object" && nativeOwner(p) && "build" in p && typeof p.build === "function") p = p.build();
-      this.policyJson(JSON.stringify(remapKeys(p)));
+      this.policyJson(serializePolicy(p));
       return this;
     };
   }
-  // Restore shares policy conversion, but never exposes the broad NetworkBuilder callback.
+  // Restore policy setters share conversion and accept only restore settings.
   const restoreProto = napi.RestoreBuilder.prototype;
   // Keep old fluent calls working, with Node's standard once-per-process warning.
   restoreProto.forked = deprecate(function (this: import("./napi.js").NapiRestoreBuilder) {
@@ -222,11 +234,26 @@ hideMethod(napi.SandboxBuilder, "attachWithBuilder");
       if (p instanceof napi.NetworkPolicyBuilder) {
         this.networkPolicyFromBuilder(p);
       } else {
-        if (p && typeof p === "object" && nativeOwner(p) && "build" in p && typeof p.build === "function") p = p.build();
-        this.networkPolicyJson(JSON.stringify(remapKeys(p)));
+        this.networkPolicyJson(serializePolicy(p));
       }
       return this;
     };
+  }
+  const restoreNetworkBuilder = napi.RestoreNetworkBuilder;
+  if (restoreNetworkBuilder) {
+    hideMethod(restoreNetworkBuilder, "policyJson");
+    hideMethod(restoreNetworkBuilder, "policyFromBuilder");
+    const restoreNetworkProto = restoreNetworkBuilder.prototype;
+    if (!restoreNetworkProto.policy) {
+      restoreNetworkProto.policy = function (p: unknown) {
+        if (p instanceof napi.NetworkPolicyBuilder) {
+          this.policyFromBuilder(p);
+        } else {
+          this.policyJson(serializePolicy(p));
+        }
+        return this;
+      };
+    }
   }
 }
 

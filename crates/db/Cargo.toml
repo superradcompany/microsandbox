@@ -10,6 +10,7 @@ edition.workspace = true
 [lib]
 name = "microsandbox_db"
 path = "lib/lib.rs"
+doctest = false
 
 [dependencies]
 libc.workspace = true

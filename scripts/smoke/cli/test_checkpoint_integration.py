@@ -24,7 +24,7 @@ class CheckpointIntegrationTests(unittest.TestCase):
                          "cancelled_backing_preparation_reaps_and_reconciles")
         for binary, test, _ in HARNESS.CASES:
             command = HARNESS.test_command(Path("/archive"), Path("/workspace"), binary, test)
-            self.assertEqual(command[-1], f"binary(={binary}) & test(={test})")
+            self.assertEqual(command[-1], f"binary(=integration) & test(={binary}::{test})")
             self.assertIn("--run-ignored=only", command)
             self.assertEqual(command[command.index("--no-tests") + 1], "fail")
 
@@ -55,7 +55,17 @@ class CheckpointIntegrationTests(unittest.TestCase):
         suite.run = mock.Mock(side_effect=run)
         with self.assertRaisesRegex(RuntimeError, "fixture cases failed"):
             suite.execute()
-        self.assertEqual(suite.run.call_count, 7)  # shim + all six cases
+        self.assertEqual(suite.run.call_count, 8)  # one extraction + shim + all six cases
+        extraction = suite.run.call_args_list[0]
+        self.assertEqual(extraction.args[0], "extract-tests")
+        command = extraction.args[1]
+        extracted = Path(command[command.index("--extract-to") + 1])
+        for call in suite.run.call_args_list[2:]:
+            command = call.args[1]
+            self.assertNotIn("--archive-file", command)
+            self.assertEqual(command[command.index("--target-dir-remap") + 1],
+                             str(extracted / "target"))
+        self.assertFalse(extracted.exists(), "failed suites must dispose their extracted binaries")
         self.assertEqual(suite.cleanup.call_count, 2)  # failure cleanup and final cleanup
         cancel = suite.run.call_args_list[-2]
         self.assertEqual(cancel.kwargs["env"]["MSB_TEST_EAGER_MODE"], "cancel")
@@ -79,6 +89,38 @@ class CheckpointIntegrationTests(unittest.TestCase):
                 self.assertTrue(popen.call_args.kwargs["start_new_session"])
                 kill.assert_called_once_with(child.pid, HARNESS.signal.SIGTERM)
                 self.assertEqual(child.wait.call_count, 2)
+
+    def test_failed_extraction_cleans_partial_workspace_without_starting_vms(self):
+        suite = object.__new__(HARNESS.Suite)
+        suite.args = SimpleNamespace(workspace=Path("/repo"), archive=Path("/archive"))
+        suite.run = mock.Mock(side_effect=HARNESS.subprocess.CalledProcessError(1, "extract"))
+        suite.execute_cases = mock.Mock()
+        with self.assertRaises(HARNESS.subprocess.CalledProcessError):
+            suite.execute()
+        suite.execute_cases.assert_not_called()
+        command = suite.run.call_args.args[1]
+        extracted = Path(command[command.index("--extract-to") + 1])
+        self.assertFalse(extracted.exists())
+
+    def test_pre_extracted_archive_skips_extraction_and_keeps_caller_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            extracted = Path(directory)
+            suite = object.__new__(HARNESS.Suite)
+            suite.args = SimpleNamespace(workspace=Path("/repo"), archive=None,
+                                         extracted_archive=extracted, image="alpine")
+            suite.output = Path("/output")
+            suite.home = Path("/tmp/cbh-test/home")
+            suite.env = {"MSB_PROGRESS_SNAPSHOT": "ci-progress:baseline"}
+            suite.msb = mock.Mock()
+            suite.cleanup = mock.Mock()
+            suite.run = mock.Mock()
+            suite.execute()
+            self.assertEqual(suite.run.call_count, 7)  # shim + all six cases (zero extraction)
+            for call in suite.run.call_args_list[1:]:
+                command = call.args[1]
+                self.assertNotIn("--archive-file", command)
+                self.assertEqual(command[command.index("--target-dir-remap") + 1], str(extracted / "target"))
+            self.assertTrue(extracted.exists())
 
 
 if __name__ == "__main__":

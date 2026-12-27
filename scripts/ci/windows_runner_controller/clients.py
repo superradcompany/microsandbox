@@ -109,7 +109,9 @@ class GitHub:
                 job.get("name") == "Build Windows CLI (windows-x86_64)"
                 and job.get("status") == "completed" and job.get("conclusion") == "success"
                 and job.get("run_id") == run["id"] and job.get("head_sha") == run["head_sha"]
-                and job.get("runner_id", 0) > 0 and job.get("labels") == ["windows-latest"]
+                and job.get("runner_id", 0) > 0
+                and isinstance(job.get("labels"), list) and len(job["labels"]) == 1
+                and job["labels"][0] in self.cfg.build_runners
                 for job in jobs
             ):
                 # An unapproved fork must not acquire a VM just because a job

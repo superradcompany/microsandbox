@@ -12,7 +12,7 @@ python scripts/smoke/remote-audit/python.py
 ruby scripts/smoke/remote-audit/ruby.rb
 python scripts/smoke/remote-audit/cli.py
 python scripts/smoke/remote-audit/flags.py
-cargo test -p microsandbox --no-default-features --features local,cloud,net --test remote_api_live remote_api_live -- --exact --ignored --nocapture
+cargo test -p microsandbox --no-default-features --features local,cloud,net --test remote_live remote_api_live::remote_api_live -- --exact --ignored --nocapture
 ```
 
 The CLI scripts require `MSB_CLI` pointing to the candidate binary. The Python/Ruby import paths must select the rebuilt candidate bindings. TypeScript imports this checkout's built `sdk/node-ts/dist`. Each invocation needs its own report path; scripts overwrite that report incrementally.
@@ -40,7 +40,7 @@ node scripts/smoke/remote-audit/inspection.mjs setup
 node scripts/smoke/remote-audit/inspection.mjs
 python scripts/smoke/remote-audit/inspection.py
 ruby scripts/smoke/remote-audit/inspection.rb
-cargo test -p microsandbox --no-default-features --features local,cloud,net,ssh --test remote_api_live remote_inspection_live -- --exact --ignored --nocapture
+cargo test -p microsandbox --no-default-features --features local,cloud,net,ssh --test remote_live remote_api_live::remote_inspection_live -- --exact --ignored --nocapture
 # From sdk/go, with MSB_SELECTOR_NATIVE_LIBRARY set:
 go run ../../scripts/smoke/remote-audit/inspection.go
 # Back at the repository root:
@@ -56,7 +56,7 @@ Additional investigations use separate disposable resources and report paths:
 node scripts/smoke/remote-audit/probes.mjs
 node scripts/smoke/remote-audit/capabilities.mjs
 node scripts/smoke/remote-audit/permissions.mjs
-cargo test -p microsandbox --no-default-features --features local,cloud,net --test remote_api_live remote_transport_probe -- --exact --ignored --nocapture
+cargo test -p microsandbox --no-default-features --features local,cloud,net --test remote_live remote_api_live::remote_transport_probe -- --exact --ignored --nocapture
 ```
 
 `probes.mjs` checks byte-transfer sizes, mounted storage, configured execution defaults, explicit execution timeout, SSH client opening, non-starting inspection and stale-identity rejection. `capabilities.mjs` checks progress completion, actual SFTP, following logs, outbound HTTPS, disabled networking and host-specific option boundaries. Provider bind paths are relative to the organization's storage, not the SDK client's host filesystem; the test removes its own empty bind directory. `permissions.mjs` compares API-created/replaced files with guest-created files under strict and relaxed mount presentation. It does not change account policies or suggest weakening production policy. `remote_transport_probe` records the negotiated agent version and direct-transfer sizes.

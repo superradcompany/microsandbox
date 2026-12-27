@@ -10,6 +10,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::LocalContext;
 use crate::sandbox::{SandboxStatus, remove_dir_if_exists};
+use crate::secret_store::ManagedSecretRefs;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -23,6 +24,7 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 pub(crate) struct CreationStorage {
     path: PathBuf,
     owner: StorageOwner,
+    pub(crate) copy_snapshot_files: bool,
 }
 
 #[derive(Clone)]
@@ -72,6 +74,7 @@ impl CreationStorage {
         }
         Ok(Self {
             path: local.sandboxes_dir().join(name),
+            copy_snapshot_files: local.config().copy_snapshot_files(),
             owner: StorageOwner::Reserved {
                 _lock: Arc::new(file),
             },
@@ -83,6 +86,17 @@ impl CreationStorage {
         Self {
             path: path.as_ref().to_path_buf(),
             owner: self.owner.clone(),
+            copy_snapshot_files: self.copy_snapshot_files,
+        }
+    }
+
+    /// The same storage for sources already private to this child, such as its staged
+    /// closure or extracted archive. Those sources stay linked: copying them again only
+    /// costs I/O and loses the inode identity that restore uses to reuse integrity roots.
+    pub(crate) fn for_child_private_sources(&self) -> Self {
+        Self {
+            copy_snapshot_files: false,
+            ..self.clone()
         }
     }
 
@@ -94,6 +108,7 @@ impl CreationStorage {
     pub(crate) fn temporary(directory: Arc<tempfile::TempDir>) -> Self {
         Self {
             path: directory.path().to_path_buf(),
+            copy_snapshot_files: false,
             owner: StorageOwner::Temporary {
                 _directory: directory,
             },
@@ -105,6 +120,7 @@ impl CreationStorage {
         Self {
             path: path.as_ref().to_path_buf(),
             owner: StorageOwner::Fixture,
+            copy_snapshot_files: false,
         }
     }
 }
@@ -174,6 +190,29 @@ impl LocalContext {
             MicrosandboxError::Runtime(format!("creation cleanup worker: {error}"))
         })??;
 
+        let managed_refs = pools
+            .write()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT config, active_config, caller_config_overrides FROM sandbox WHERE id = ? AND name = ?",
+                [id.into(), name.into()],
+            ))
+            .await?
+            .map(|row| {
+                let config = row.try_get::<String>("", "config").ok();
+                let active_config = row.try_get::<Option<String>>("", "active_config").ok().flatten();
+                let caller_config_overrides = row
+                    .try_get::<Option<String>>("", "caller_config_overrides")
+                    .ok()
+                    .flatten();
+                ManagedSecretRefs::from_row(
+                    config.as_deref(),
+                    active_config.as_deref(),
+                    caller_config_overrides.as_deref(),
+                )
+            })
+            .unwrap_or_default();
+
         pools
             .write()
             .transaction(|txn| {
@@ -209,6 +248,8 @@ impl LocalContext {
                 }
             })
             .await?;
+
+        self.managed_secrets().cleanup(managed_refs).await;
 
         Ok(())
     }
@@ -271,7 +312,7 @@ pub(crate) async fn complete(
     id: i32,
     status: SandboxStatus,
 ) -> MicrosandboxResult<()> {
-    db.transaction(|txn| async move {
+    db.transaction_immediate(|txn| async move {
         // Read the current desired configuration in the same transaction as publication.
         let row = txn.query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,

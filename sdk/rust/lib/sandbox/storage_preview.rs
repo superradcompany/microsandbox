@@ -69,7 +69,8 @@ impl Sandbox {
         name: &str,
         options: StorageRecoveryOptions,
     ) -> MicrosandboxResult<StoragePreview> {
-        crate::context::configured_context()
+        crate::context::configured_context_async()
+            .await
             .sandboxes()
             .preview_storage(name, options)
             .await
@@ -106,7 +107,7 @@ impl crate::Sandboxes {
                 parent,
                 layered,
                 manifest: config.manifest_digest.clone(),
-                cache: local.config().cache_dir(),
+                cache: local.image_cache_dir_for(config.image_cache_dir.as_deref()),
                 sources: local.config_sources().clone(),
                 runtime,
             };

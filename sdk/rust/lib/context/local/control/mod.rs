@@ -18,4 +18,4 @@ mod tests;
 mod transport;
 
 pub(super) use registry::ControlSessions;
-pub(crate) use session::ControlSession;
+pub(crate) use session::{ActiveSpecPatch, ControlSession, LabelUpdateOwner};

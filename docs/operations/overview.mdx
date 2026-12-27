@@ -1,0 +1,42 @@
+---
+title: Operations
+sidebarTitle: Overview
+description: Configure, monitor, and tune local Microsandbox hosts and choose how sandboxes run.
+icon: "compass"
+---
+
+Use these guides to configure and maintain Microsandbox on your own hosts. Run your first sandbox with the [Quickstart](/getting-started/quickstart), or see [Versions](/getting-started/versions) to try a release candidate.
+
+## Configure and monitor hosts
+
+<CardGroup cols={3}>
+  <Card title="Configuration" icon="sliders" href="/operations/configuration">
+    Set host defaults and see which settings take precedence.
+  </Card>
+  <Card title="Observability" icon="gauge" href="/observability/msb-metrics">
+    Export sandbox CPU, memory, disk, and network metrics to OpenTelemetry.
+  </Card>
+  <Card title="Performance" icon="bolt" href="/sandboxes/optimization">
+    Measure your workload and tune storage, CPU placement, and memory.
+  </Card>
+</CardGroup>
+
+## Choose how sandboxes run
+
+Local sandboxes use direct mode by default. Opt into supervision for long-lived workloads or add the Linux jailer when you need an extra boundary around each VM process.
+
+<CardGroup cols={3}>
+  <Card title="Sandbox lifecycle" icon="box" href="/sandboxes/lifecycle">
+    Create, stop, restart, and remove sandboxes in direct mode.
+  </Card>
+  <Card title="Supervisor" icon="tower-control" href="/operations/supervisor">
+    Keep sandboxes running across client exits and recover work after a supervisor restart.
+  </Card>
+  <Card title="Jailer" icon="shield-halved" href="/operations/jailer">
+    Set up host-process confinement for supervised sandboxes on Linux.
+  </Card>
+</CardGroup>
+
+## Troubleshoot a host
+
+Run `msb doctor` to check host capabilities and runtime setup. For platform-specific fixes, see [Linux](/troubleshooting/linux), [macOS](/troubleshooting/macos), or [Windows](/troubleshooting/windows). To investigate a running sandbox, see [Logs](/sandboxes/logs).

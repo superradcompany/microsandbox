@@ -11,12 +11,6 @@ Install the gem:
 gem install microsandbox
 ```
 
-> [!NOTE]
-> Platform gems are currently built and validated in CI but not yet published
-> to RubyGems — every `gem install microsandbox` still compiles the source gem
-> and needs a Rust toolchain. This section describes the state once the release
-> wiring ships them.
-
 Precompiled platform gems carry the native extension, so these combinations
 install without a Rust toolchain:
 
@@ -289,6 +283,11 @@ wrongly typed values keep raising Ruby's `ArgumentError` and `TypeError`
 before any operation runs.
 
 ## Development
+
+Release publishing for the source gem and precompiled platform gems runs from
+`.github/workflows/release.yml` using RubyGems trusted publishing. See
+[RubyGems publishing](../../DEVELOPMENT.md#rubygems-publishing) for details on
+validation, OIDC configuration, and retries.
 
 The gem, native extension, and published Rust SDK must use the same version.
 `rake version_check` verifies their versions, the exact SDK pin, and the

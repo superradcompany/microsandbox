@@ -58,6 +58,12 @@ async def test_exec_kwargs_and_options_dict(sandbox_factory):
     with pytest.raises(TypeError, match="args must be a list of strings"):
         await sandbox.exec("true", FakeExecOptions())
 
+    with pytest.raises(TypeError, match="rlimit must be Rlimit"):
+        await sandbox.exec(
+            "true",
+            rlimits=[{"resource": "cpu", "soft": 1, "hard": 1}],
+        )
+
 
 @pytest.mark.asyncio
 async def test_shell_timeout_and_user_env_overrides(sandbox_factory):
@@ -220,30 +226,22 @@ async def test_empty_stdin_write_keeps_stdin_open(sandbox_factory):
 
 
 @pytest.mark.asyncio
-async def test_rlimits_reject_raw_dicts(sandbox_factory):
-    sandbox = await sandbox_factory("py-sdk-rlimit-types")
-
-    with pytest.raises(TypeError, match="rlimit must be Rlimit"):
-        await sandbox.exec(
-            "true",
-            rlimits=[{"resource": "cpu", "soft": 1, "hard": 1}],
-        )
-
-
-@pytest.mark.asyncio
 async def test_exec_stream_backpressure_preserves_output(sandbox_factory):
     sandbox = await sandbox_factory("py-sdk-backpressure")
+    # Default ExecLimits output_limit is 4 MiB; 8 MiB per stream exceeds the
+    # credit window by 4x without transferring 32 MiB on debug builds.
+    output_bytes = 8 * 1024 * 1024
     command = (
-        "head -c 16777216 /dev/zero; "
-        "head -c 16777216 /dev/zero >&2; touch /tmp/output-complete"
+        f"head -c {output_bytes} /dev/zero; "
+        f"head -c {output_bytes} /dev/zero >&2; touch /tmp/output-complete"
     )
     handle = await sandbox.exec_stream("sh", ["-c", command])
     started = await asyncio.wait_for(handle.recv(), 5)
     assert started.event_type is ExecEventType.STARTED
 
-    # Leave enough time for this finite producer to finish without backpressure.
-    # It must instead remain alive and wait for the reader.
-    await asyncio.sleep(5)
+    # Leave enough time for this finite producer to fill its output credit window.
+    # It must remain alive and wait for the reader.
+    await asyncio.sleep(1.0)
     probe = await sandbox.exec(
         "sh", ["-c", f"test -d /proc/{started.pid} && test ! -e /tmp/output-complete"], timeout=3
     )
@@ -261,26 +259,31 @@ async def test_exec_stream_backpressure_preserves_output(sandbox_factory):
         return sizes, codes
 
     sizes, codes = await asyncio.wait_for(consume(), 30)
-    assert sizes == {ExecEventType.STDOUT: 16777216, ExecEventType.STDERR: 16777216}
+    assert sizes == {ExecEventType.STDOUT: output_bytes, ExecEventType.STDERR: output_bytes}
     assert codes == [0]
     assert (await sandbox.exec("test", ["-e", "/tmp/output-complete"])).exit_code == 0
 
     # A large pending stdin write must not trap the output credits behind it.
+    # Default input_limit (1 MiB) + output_limit (4 MiB) = 5 MiB; 16 MiB exceeds
+    # both windows combined so the writer must block until the reader consumes.
     handle = await sandbox.exec_stream("cat", stdin=Stdin.pipe())
     assert (await asyncio.wait_for(handle.recv(), 5)).event_type is ExecEventType.STARTED
     sink = handle.take_stdin()
+    stdin_chunks = 256
+    chunk_size = 65536
 
     async def write():
-        for _ in range(1024):
-            await sink.write(bytes(65536))
+        chunk = bytes(chunk_size)
+        for _ in range(stdin_chunks):
+            await sink.write(chunk)
         await sink.close()
 
     writer = asyncio.create_task(write())
     try:
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.3)
         assert not writer.done()
         (sizes, codes), _ = await asyncio.wait_for(asyncio.gather(consume(), writer), 60)
-        assert sizes == {ExecEventType.STDOUT: 67108864, ExecEventType.STDERR: 0}
+        assert sizes == {ExecEventType.STDOUT: stdin_chunks * chunk_size, ExecEventType.STDERR: 0}
         assert codes == [0]
     finally:
         writer.cancel()

@@ -403,4 +403,4 @@ Options for connecting to an agent relay.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| timeoutMs | `number` | Handshake timeout in milliseconds. Defaults to `10_000`. |
+| timeoutMs | `number` | Handshake timeout in milliseconds. Defaults to `10_000`. Must be an integer from 0 to 4294967295; other values reject with `RangeError` before calling native. |

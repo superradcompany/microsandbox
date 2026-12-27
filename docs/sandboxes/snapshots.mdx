@@ -4,7 +4,7 @@ description: Save files or running workloads and restore them into new sandboxes
 icon: "code-branch"
 ---
 
-<Tooltip tip="Cloud supports disk snapshots from stopped persistent sandboxes and disk restore. Full snapshots, forking, groups, and local archives are not yet available on cloud."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Cloud supports disk snapshot groups, live disk capture on persistent sandboxes, and disk restore. Full snapshots, forking, and local archives are local-only."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 Save a prepared sandbox and reuse it as a starting point. A `Snapshot` is a history of immutable checkpoints. Spawn from the group to use its current head, or select a `Checkpoint` to start from that exact capture. Each child gets its own sandbox. On the CLI, use `msb create --from-snapshot` or `msb run --from-snapshot`.
 
@@ -44,7 +44,7 @@ Older runtimes that cannot enforce disabled nesting require an upgrade. On Intel
 
 ## Disk snapshots
 
-Use disk snapshots for installed dependencies, prepared workspaces, and saved files. The walkthrough uses a local snapshot group. On cloud, capture a stopped persistent sandbox and use the individual checkpoint. See [guest flushing](#guest-flushing) for how microsandbox handles pending writes.
+Use disk snapshots for installed dependencies, prepared workspaces, and saved files. Both local and persistent cloud sandboxes support disk snapshot groups. See [guest flushing](#guest-flushing) for how microsandbox handles pending writes.
 
 <Steps>
 <Step title="Prepare">
@@ -165,6 +165,8 @@ msb snap create baseline --sandbox baseline --name ready
 
 Restore into `worker`. Its disk writes are independent of the source.
 
+When restoring a local disk snapshot, the new sandbox uses the destination host's CPU and memory defaults. Configure them in [`sandbox_defaults`](/configuration#sandbox_defaults), or pass `--cpus` and `--memory` to `msb create --from-snapshot`. The built-in defaults are 1 vCPU and 512 MiB.
+
 <CodeGroup>
 ```typescript TypeScript
 const worker = await snapshot.spawnSandboxWith(destination => destination.name("worker"));
@@ -198,7 +200,18 @@ msb exec worker -- python -c "import requests; print(requests.__version__)"
 </Step>
 </Steps>
 
-On the local CLI, `--from-snapshot baseline` selects the group head. Add `--checkpoint ready` to select that member even after the head changes. Cloud exposes individual disk checkpoints through the provider’s checkpoint collection.
+On the CLI, `--from-snapshot baseline` selects the group head. Add `--checkpoint ready` to select that member even after the head changes.
+
+## Capture and restore on cloud
+
+Use a cloud disk snapshot to save a persistent sandbox's root disk and boot another sandbox from that copy. Running processes and data on separately mounted volumes need their own recovery plan.
+
+1. Stop the persistent sandbox and wait until its status is **Stopped**.
+2. In [Snapshots](https://dashboard.microsandbox.dev/snapshots), select **New Snapshot**. Choose the stopped sandbox, give the snapshot a name, leave the destination set to **managed**, and select **Create snapshot**.
+3. Wait for the capture to succeed. It runs in the background, so you can check its progress in **Snapshots** if you close the dialog.
+4. Select **Restore to new sandbox** in the dialog or **Restore** in the snapshot list. Review the configuration, attach any volumes your workload needs, and create and start the new sandbox. Check that your files and tools are present before deleting the source or snapshot.
+
+For automation, see [Create a snapshot](/api-reference/endpoints/snapshots/create-a-snapshot) and [Get a snapshot operation](/api-reference/endpoints/snapshots/get-a-snapshot-operation). See [cloud storage charges](/cloud/pricing#stopped-sandboxes) when deciding what to keep.
 
 ## Full snapshots
 
@@ -887,7 +900,7 @@ External files deleted while still open, and special files, can prevent capture.
 
 ## Manage snapshots
 
-These operations apply to disk and full snapshots. Cloud supports basic disk snapshot management; groups, archives, verification, and disk maintenance below are local-only.
+These operations apply to disk and full snapshots. Cloud supports disk snapshot groups and checkpoint management; archives, verification, and disk maintenance below are local-only.
 
 ### Restore progress
 
@@ -1660,7 +1673,7 @@ msb fork worker --name child --integrity
 
 | Problem | What to check |
 | --- | --- |
-| Cloud capture is rejected | Stop the source and use disk mode. Full snapshots and local archive options are unsupported. |
+| Cloud capture is rejected | Use a persistent sandbox in disk mode (running or stopped). Ephemeral sandboxes, full snapshots, and local archive options are unsupported. |
 | Full restore rejects resource settings | Keep the captured CPU and memory settings, or restore with `--disk-only`. A full snapshot with a tmpfs root must resume execution. |
 | A restored app loses its connection | Reconnect clients and retry application connections; live host connections are not captured. |
 | Capture fails after saving a snapshot | Inspect the saved snapshot before retrying. The error may mean capture succeeded but the source could not resume. |

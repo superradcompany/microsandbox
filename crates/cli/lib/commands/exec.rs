@@ -211,9 +211,9 @@ async fn run_started(
     // Resolve the command with exec semantics: an explicit command runs
     // directly, while omitted commands can still fall back to the sandbox's
     // configured image command/default shell.
-    // An explicit command does not use the image defaults. Avoid a remote
-    // config request here, but keep execution's identity/status revalidation
-    // in prepare_runtime: skipping that check could target a replaced sandbox.
+    // An explicit command does not use the image defaults, so avoid an extra
+    // remote config request; the captured sandbox UUID stays bound on the agent
+    // route and 409 sandbox_not_running triggers a live status recheck.
     let inherited = args.command.is_empty();
     let resolved = if inherited {
         super::common::resolve_exec_command(
@@ -244,10 +244,7 @@ async fn run_started(
             &rlimits,
         );
         if args.no_stdin {
-            let mut handle = sandbox
-                .exec_stream_with(cmd, |_| options.stdin_bytes(Vec::new()))
-                .await?;
-            return drive_stream(&mut handle, timeout, args.stream).await;
+            return run_stream_no_stdin(sandbox, cmd, options, timeout, args.stream).await;
         }
         return run_piped(sandbox, cmd, options, timeout, args.stream, args.tty).await;
     }
@@ -328,6 +325,20 @@ fn apply_common_exec_opts(
         e = e.rlimit_range(resource, soft, hard);
     }
     e
+}
+
+/// Stream a command with empty stdin (EOF) without touching host stdin.
+pub(super) async fn run_stream_no_stdin(
+    sandbox: &Sandbox,
+    cmd: String,
+    options: ExecOptionsBuilder,
+    timeout: Option<Duration>,
+    stream_output: bool,
+) -> anyhow::Result<i32> {
+    let mut handle = sandbox
+        .exec_stream_with(cmd, |_| options.stdin_bytes(Vec::new()))
+        .await?;
+    drive_stream(&mut handle, timeout, stream_output).await
 }
 
 /// Forward piped input while running the command, independently of output buffering.

@@ -400,6 +400,13 @@ struct ExecErrorPipe {
     write_end: OwnedFd,
 }
 
+#[repr(i32)]
+enum PtyExecErrorStage {
+    // Keep the existing "execvp" label for exec and cgroup placement errors.
+    Spawn,
+    Chdir,
+}
+
 /// A piped process whose exit status is observed by [`ProcessManager`].
 struct PipedProcess {
     stdin: Option<tokio::process::ChildStdin>,
@@ -928,9 +935,13 @@ impl ExecSession {
     ///
     /// If `req.tty` is true, uses a PTY. Otherwise, uses piped stdin/stdout/stderr.
     /// A background task is spawned to read output and send events via `tx`.
+    /// The child does not inherit the variables named in `removed_env`; the
+    /// request's own entries and `HOME` are set afterwards.
+    #[allow(clippy::too_many_arguments)] // Forwards every launch input to the selected spawn mode.
     pub(crate) fn spawn(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -942,6 +953,7 @@ impl ExecSession {
             Self::spawn_pty(
                 id,
                 req,
+                removed_env,
                 tx,
                 default_user,
                 security_profile,
@@ -953,6 +965,7 @@ impl ExecSession {
             Self::spawn_pipe(
                 id,
                 req,
+                removed_env,
                 tx,
                 default_user,
                 security_profile,
@@ -1245,6 +1258,7 @@ impl ExecSession {
     fn spawn_pty(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -1291,7 +1305,11 @@ impl ExecSession {
             .chain(iter::once(ptr::null()))
             .collect();
 
-        // Pre-parse environment variables into CStrings.
+        // Pre-build the inherited variables to drop, then the ones to set.
+        let c_removed_env: Vec<CString> = removed_env
+            .iter()
+            .filter_map(|key| CString::new(key.as_str()).ok())
+            .collect();
         let c_env: Vec<(CString, CString)> = req
             .env
             .iter()
@@ -1342,13 +1360,14 @@ impl ExecSession {
             // Child process — only async-signal-safe operations from here.
             drop(pty.master);
             drop(err_pipe.read_end);
+            let err_fd = err_pipe.write_end.as_raw_fd();
 
             // Join the workload cgroup before any user code can execute. This
             // closes the post-spawn PID-assignment race with checkpoint freeze.
             if let Some(ref placement) = workload_placement
                 && placement.place_current().is_err()
             {
-                write_exec_error_and_exit(err_pipe.write_end.as_raw_fd());
+                write_exec_error_and_exit(err_fd, PtyExecErrorStage::Spawn);
             }
 
             // Create new session.
@@ -1377,7 +1396,12 @@ impl ExecSession {
                 }
             }
 
-            // Set environment variables using pre-built CStrings.
+            // Drop and set environment variables using pre-built CStrings.
+            for key in &c_removed_env {
+                unsafe {
+                    libc::unsetenv(key.as_ptr());
+                }
+            }
             for (key, val) in &c_env {
                 unsafe {
                     libc::setenv(key.as_ptr(), val.as_ptr(), 1);
@@ -1385,10 +1409,10 @@ impl ExecSession {
             }
 
             // Set working directory.
-            if let Some(ref dir) = c_cwd {
-                unsafe {
-                    libc::chdir(dir.as_ptr());
-                }
+            if let Some(ref dir) = c_cwd
+                && unsafe { libc::chdir(dir.as_ptr()) } != 0
+            {
+                write_exec_error_and_exit(err_fd, PtyExecErrorStage::Chdir);
             }
 
             if apply_exec_security_profile(security_profile).is_err() {
@@ -1427,7 +1451,7 @@ impl ExecSession {
             }
 
             // If execvp returns, it failed.
-            write_exec_error_and_exit(err_pipe.write_end.as_raw_fd());
+            write_exec_error_and_exit(err_fd, PtyExecErrorStage::Spawn);
         }
 
         // Parent process.
@@ -1437,13 +1461,21 @@ impl ExecSession {
         let process_identity = exit_watcher.identity();
 
         match read_exec_error(err_pipe.read_end.as_raw_fd()) {
-            Ok(Some(exec_errno)) => {
+            Ok(Some((errno, stage))) => {
                 drop(exit_watcher);
                 process_manager.release(process_identity);
-                let io_err = std::io::Error::from_raw_os_error(exec_errno);
-                return Err(AgentdError::ExecSpawnFailed(exec_failed_from_io_error(
-                    &io_err, &req.cmd, "execvp",
-                )));
+
+                let io_err = std::io::Error::from_raw_os_error(errno);
+                let failure = match stage {
+                    PtyExecErrorStage::Spawn => {
+                        exec_failed_from_io_error(&io_err, &req.cmd, "execvp")
+                    }
+                    PtyExecErrorStage::Chdir => ExecFailed {
+                        kind: ExecFailureKind::BadCwd,
+                        ..exec_failed_from_io_error(&io_err, &req.cmd, "chdir")
+                    },
+                };
+                return Err(AgentdError::ExecSpawnFailed(failure));
             }
             Ok(None) => {}
             Err(error) => {
@@ -1503,6 +1535,7 @@ impl ExecSession {
     fn spawn_pipe(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -1517,6 +1550,9 @@ impl ExecSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        for key in removed_env {
+            cmd.env_remove(key);
+        }
         for var in &req.env {
             if let Some((key, val)) = var.split_once('=') {
                 cmd.env(key, val);
@@ -1725,29 +1761,41 @@ fn new_exec_error_pipe() -> AgentdResult<ExecErrorPipe> {
     })
 }
 
-fn write_exec_error_and_exit(err_fd: RawFd) -> ! {
+fn write_exec_error_and_exit(err_fd: RawFd, stage: PtyExecErrorStage) -> ! {
     let errno = unsafe { *libc::__errno_location() };
-    let bytes = errno.to_ne_bytes();
-    let _ = unsafe { libc::write(err_fd, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
+    let report = [errno, stage as i32];
+    let _ = unsafe { libc::write(err_fd, report.as_ptr().cast(), mem::size_of_val(&report)) };
     unsafe { libc::_exit(127) }
 }
 
-fn read_exec_error(err_fd: RawFd) -> AgentdResult<Option<i32>> {
-    let mut buf = [0u8; mem::size_of::<i32>()];
-    let n = unsafe { libc::read(err_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+fn read_exec_error(err_fd: RawFd) -> AgentdResult<Option<(i32, PtyExecErrorStage)>> {
+    let mut report = [0i32; 2];
+    let report_size = mem::size_of_val(&report);
+    let n = unsafe { libc::read(err_fd, report.as_mut_ptr().cast(), report_size) };
     if n < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     if n == 0 {
         return Ok(None);
     }
-    if n as usize != buf.len() {
+    if n as usize != report_size {
         return Err(AgentdError::ExecSession(format!(
-            "short exec error report: expected {} bytes, got {n}",
-            buf.len()
+            "short exec error report: expected {report_size} bytes, got {n}"
         )));
     }
-    Ok(Some(i32::from_ne_bytes(buf)))
+
+    let [errno, stage] = report;
+    let stage = match stage {
+        value if value == PtyExecErrorStage::Spawn as i32 => PtyExecErrorStage::Spawn,
+        value if value == PtyExecErrorStage::Chdir as i32 => PtyExecErrorStage::Chdir,
+        _ => {
+            return Err(AgentdError::ExecSession(format!(
+                "unknown exec error stage: {stage}"
+            )));
+        }
+    };
+
+    Ok(Some((errno, stage)))
 }
 
 fn apply_exec_security_profile(profile: SecurityProfile) -> AgentdResult<()> {
@@ -2100,7 +2148,8 @@ fn default_home_dir(
     Ok(resolve_user_spec(DEFAULT_USER_SPEC)?.home_dir)
 }
 
-fn env_contains_key(env: &[String], key: &str) -> bool {
+/// Whether `env`, a list of `KEY=VALUE` entries, sets `key`.
+pub(crate) fn env_contains_key(env: &[String], key: &str) -> bool {
     env.iter().any(|entry| {
         entry
             .split_once('=')
@@ -2564,8 +2613,17 @@ mod tests {
             rlimits: Vec::new(),
         };
 
-        let session = ExecSession::spawn(17, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn background descendant session");
+        let session = ExecSession::spawn(
+            17,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn background descendant session");
         let leader_pid = session.pid() as i32;
         let mut stdout = Vec::new();
         time::timeout(Duration::from_secs(10), async {
@@ -2710,6 +2768,7 @@ mod tests {
                 ExecSession::spawn(
                     100 + offset,
                     &req,
+                    &[],
                     tx,
                     None,
                     SecurityProfile::Default,
@@ -2804,8 +2863,17 @@ mod tests {
             cols: 80,
             rlimits: Vec::new(),
         };
-        let _session = ExecSession::spawn(id, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn session on replacement runtime");
+        let _session = ExecSession::spawn(
+            id,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn session on replacement runtime");
 
         let actual = time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2985,7 +3053,7 @@ mod tests {
                         },
                     ],
                 };
-                let session = ExecSession::spawn(7, &req, tx, None, profile, None, None)
+                let session = ExecSession::spawn(7, &req, &[], tx, None, profile, None, None)
                     .expect("spawn non-root command with raised memlock and nofile=0");
                 let result = time::timeout(Duration::from_secs(10), async {
                     let mut output = Vec::new();
@@ -3023,6 +3091,164 @@ mod tests {
         );
     }
 
+    /// Run `/usr/bin/env` and return its output.
+    async fn spawned_env(tty: bool, env: Vec<String>, removed_env: &[String]) -> String {
+        let (tx, mut rx) = SessionOutputSender::channel();
+        let req = ExecRequest {
+            cmd: "/usr/bin/env".to_string(),
+            args: Vec::new(),
+            env,
+            cwd: None,
+            user: None,
+            tty,
+            rows: 24,
+            cols: 80,
+            rlimits: Vec::new(),
+        };
+        let session = ExecSession::spawn(
+            7,
+            &req,
+            removed_env,
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn env session");
+        let result = time::timeout(Duration::from_secs(10), async {
+            let mut output = Vec::new();
+            while let Some(envelope) = rx.recv().await {
+                match envelope.output {
+                    SessionOutput::Exited(code) => return (code, output),
+                    SessionOutput::Stdout(data) | SessionOutput::Stderr(data) => {
+                        output.extend(data)
+                    }
+                    SessionOutput::Raw(_) | SessionOutput::Bulk(_) => {}
+                }
+            }
+            panic!("session closed without an exit status");
+        })
+        .await;
+        if result.is_err() {
+            let _ = session.send_signal(libc::SIGKILL);
+        }
+        let (code, output) = result.expect("env session timed out");
+        let output = String::from_utf8_lossy(&output).replace('\r', "");
+        assert_eq!(code, 0, "{output}");
+        output
+    }
+
+    #[tokio::test]
+    async fn test_spawn_drops_removed_env_and_keeps_request_env() {
+        // The test process always has PATH, so the child inherits it unless dropped.
+        assert!(std::env::var_os("PATH").is_some());
+        for tty in [false, true] {
+            let kept = spawned_env(tty, vec!["KEPT=1".to_string()], &[]).await;
+            assert!(kept.lines().any(|line| line.starts_with("PATH=")), "{kept}");
+
+            let dropped = spawned_env(
+                tty,
+                vec!["KEPT=1".to_string()],
+                &["PATH".to_string(), "KEPT".to_string()],
+            )
+            .await;
+            assert!(
+                !dropped.lines().any(|line| line.starts_with("PATH=")),
+                "tty={tty}: {dropped}"
+            );
+            // Request entries are set after the drop, so they win.
+            assert!(
+                dropped.lines().any(|line| line == "KEPT=1"),
+                "tty={tty}: {dropped}"
+            );
+            // HOME is set per exec after the drop when the request has none.
+            assert!(
+                dropped.lines().any(|line| line.starts_with("HOME=")),
+                "tty={tty}: {dropped}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_a_regular_file_as_cwd() {
+        assert_exec_refuses_invalid_cwd("/etc/passwd", libc::ENOTDIR).await;
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_a_missing_directory_as_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+
+        assert_exec_refuses_invalid_cwd(missing.to_str().unwrap(), libc::ENOENT).await;
+    }
+
+    async fn assert_exec_refuses_invalid_cwd(cwd: &str, errno: i32) {
+        for tty in [false, true] {
+            let mut request: ExecRequest = serde_json::from_value(serde_json::json!({
+                "cmd": "/bin/pwd",
+                "cwd": "/usr",
+                "tty": tty,
+            }))
+            .unwrap();
+
+            let (tx, mut rx) = SessionOutputSender::channel();
+            let _session = ExecSession::spawn(
+                7,
+                &request,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                None,
+            )
+            .expect("spawn pwd in /usr");
+
+            let (code, output) = time::timeout(Duration::from_secs(5), async {
+                let mut output = Vec::new();
+                while let Some(envelope) = rx.recv().await {
+                    match envelope.output {
+                        SessionOutput::Stdout(data) => output.extend(data),
+                        SessionOutput::Exited(code) => return (code, output),
+                        _ => {}
+                    }
+                }
+                panic!("pwd session closed without an exit status");
+            })
+            .await
+            .expect("pwd session timed out");
+
+            assert_eq!(code, 0, "tty={tty}");
+            let output = String::from_utf8_lossy(&output).replace('\r', "");
+            assert_eq!(output, "/usr\n", "tty={tty}");
+
+            request.cwd = Some(cwd.to_owned());
+            let (tx, _rx) = SessionOutputSender::channel();
+            let result = ExecSession::spawn(
+                8,
+                &request,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                None,
+            );
+
+            let Err(AgentdError::ExecSpawnFailed(failure)) = result else {
+                panic!("expected spawn failure for tty={tty} cwd={cwd}, got {result:?}");
+            };
+            assert_eq!(failure.errno, Some(errno), "tty={tty} cwd={cwd}");
+            if tty {
+                assert_eq!(failure.stage.as_deref(), Some("chdir"));
+                assert_eq!(failure.kind, ExecFailureKind::BadCwd);
+            } else {
+                assert_eq!(failure.stage.as_deref(), Some("Command::spawn"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn stdin_acknowledgements_require_runtime_policy() {
         for tty in [false, true] {
@@ -3034,9 +3260,17 @@ mod tests {
                     "tty": tty,
                 }))
                 .unwrap();
-                let mut session =
-                    ExecSession::spawn(19, &req, tx, None, SecurityProfile::Default, None, policy)
-                        .expect("spawn stdin credit session");
+                let mut session = ExecSession::spawn(
+                    19,
+                    &req,
+                    &[],
+                    tx,
+                    None,
+                    SecurityProfile::Default,
+                    None,
+                    policy,
+                )
+                .expect("spawn stdin credit session");
                 assert_eq!(session.take_stdin_ack(), None);
                 session.enqueue_stdin(b"hello\n".to_vec(), None).unwrap();
                 assert_eq!(session.take_stdin_ack(), policy.map(|_| 6));
@@ -3135,9 +3369,17 @@ mod tests {
                 ..ExecLimits::default()
             });
             let (tx, mut rx) = SessionOutputSender::channel();
-            let mut session =
-                ExecSession::spawn(71, &req, tx, None, SecurityProfile::Default, None, policy)
-                    .unwrap();
+            let mut session = ExecSession::spawn(
+                71,
+                &req,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                policy,
+            )
+            .unwrap();
             let child = time::timeout(Duration::from_secs(3), async {
                 loop {
                     if let Ok(pid) = std::fs::read_to_string(&pidfile)
@@ -3216,8 +3458,17 @@ mod tests {
         }))
         .unwrap();
         let (tx, mut rx) = SessionOutputSender::channel();
-        let session =
-            ExecSession::spawn(73, &req, tx, None, SecurityProfile::Default, None, None).unwrap();
+        let session = ExecSession::spawn(
+            73,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
         let child = time::timeout(Duration::from_secs(3), async {
             loop {
                 if let Ok(pid) = std::fs::read_to_string(&pidfile)
@@ -3250,8 +3501,17 @@ mod tests {
         let req: ExecRequest = serde_json::from_value(serde_json::json!({
             "cmd": "/bin/sh", "args": ["-c", "exec </dev/null >/dev/null 2>&1; sleep .3; exit 9"], "tty": true,
         })).unwrap();
-        let _session =
-            ExecSession::spawn(72, &req, tx, None, SecurityProfile::Default, None, None).unwrap();
+        let _session = ExecSession::spawn(
+            72,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(
             time::timeout(Duration::from_millis(50), rx.recv())
                 .await
@@ -3283,8 +3543,9 @@ mod tests {
             rlimits: Vec::new(),
         };
 
-        let session = ExecSession::spawn(7, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn pty session");
+        let session =
+            ExecSession::spawn(7, &req, &[], tx, None, SecurityProfile::Default, None, None)
+                .expect("spawn pty session");
         let mut stdout = Vec::new();
         let mut exit = None;
 
@@ -3500,6 +3761,7 @@ mod tests {
         let err = ExecSession::spawn_pipe(
             9,
             &req,
+            &[],
             tx,
             None,
             SecurityProfile::Default,

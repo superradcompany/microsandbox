@@ -55,8 +55,9 @@ mod unix {
     use std::time::Duration;
 
     use microsandbox_control_client::{
-        ControlClientError, ControlClientResult, ControlWelcome, Delivery, ErrorKind,
-        GetCapabilities, VerifiedControlConnector,
+        ControlClientError, ControlClientResult, ControlMode, ControlWelcome,
+        DEFAULT_REQUEST_TIMEOUT, Delivery, ErrorKind, GetCapabilities, GetCpuState,
+        VerifiedControlConnector,
     };
     use microsandbox_db::entity::{run, sandbox};
     use microsandbox_protocol::{codec, wire::Envelope};
@@ -69,6 +70,7 @@ mod unix {
 
     use super::super::identity::{ProcessIdentity, ProcessStart};
     use super::super::registry::{ControlSessions, RuntimeKey};
+    use super::super::session::LIVE_DISK_COMPACT_REQUEST_TIMEOUT;
     use crate::context::LocalContext;
 
     //--------------------------------------------------------------------------------------------------
@@ -311,6 +313,8 @@ mod unix {
                                             runtime_boot_id: "labels-boot".into(),
                                             config_delta: mode >= 5,
                                             caller_overrides_delta: false,
+                                            guest_exec_defaults: false,
+                                            exec_defaults: mode == 9,
                                         },
                                     )
                                     .unwrap(),
@@ -323,13 +327,22 @@ mod unix {
                                             matches!(decoded, LabelsRequest::UpdateDelta { .. }),
                                             mode >= 5
                                         );
+                                        if mode == 9 {
+                                            assert!(matches!(
+                                                decoded,
+                                                LabelsRequest::UpdateDelta {
+                                                    exec_defaults: Some(_),
+                                                    ..
+                                                }
+                                            ));
+                                        }
                                         label_updates.fetch_add(1, Ordering::SeqCst);
                                         // Losing the reply after dispatch must not replay through
                                         // the catalog path or open a fresh mutation connection.
                                         if mode == 4 || mode == 8 {
                                             break;
                                         }
-                                        if mode == 1 || mode == 5 {
+                                        if mode == 1 || mode == 5 || mode == 9 {
                                             Envelope::new(
                                                 2,
                                                 LABELS_RESPONSE,
@@ -496,6 +509,74 @@ mod unix {
             assert_eq!(fixture.label_updates.load(Ordering::SeqCst), 1);
             assert_eq!(fixture.probes.load(Ordering::SeqCst), 1);
         }
+    }
+
+    const LABEL_MODE_DELTA_ONLY: usize = 5;
+    const LABEL_MODE_DELTA_WITH_EXEC_DEFAULTS: usize = 9;
+
+    #[tokio::test]
+    async fn live_env_and_mixed_updates_route_through_runtime_when_exec_defaults_supported() {
+        let fixture = fixture(false, false).await;
+        fixture
+            .label_mode
+            .store(LABEL_MODE_DELTA_WITH_EXEC_DEFAULTS, Ordering::SeqCst);
+        let before = sandbox::Entity::find_by_id(fixture.sandbox_id)
+            .one(fixture.backend.db().await.unwrap().read())
+            .await
+            .unwrap()
+            .unwrap();
+        crate::sandbox::SandboxModificationBuilder::new(fixture.backend.clone(), "control-fixture")
+            .env("MODE", "live")
+            .apply()
+            .await
+            .unwrap();
+        crate::sandbox::SandboxModificationBuilder::new(fixture.backend.clone(), "control-fixture")
+            .label("team", "core")
+            .env("MIXED", "ok")
+            .apply()
+            .await
+            .unwrap();
+        assert_eq!(fixture.label_updates.load(Ordering::SeqCst), 2);
+        let after = sandbox::Entity::find_by_id(fixture.sandbox_id)
+            .one(fixture.backend.db().await.unwrap().read())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.active_config, after.active_config);
+
+        let legacy = fixture_without_exec_defaults().await;
+        crate::sandbox::SandboxModificationBuilder::new(legacy.backend.clone(), "control-fixture")
+            .label("team", "core")
+            .env("MIXED", "ok")
+            .apply()
+            .await
+            .unwrap();
+        assert_eq!(legacy.label_updates.load(Ordering::SeqCst), 0);
+        let after = sandbox::Entity::find_by_id(legacy.sandbox_id)
+            .one(legacy.backend.db().await.unwrap().read())
+            .await
+            .unwrap()
+            .unwrap();
+        let active: crate::SandboxConfig =
+            serde_json::from_str(after.active_config.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            active.spec.labels.get("team").map(String::as_str),
+            Some("core")
+        );
+        assert!(
+            active
+                .spec
+                .env
+                .contains(&microsandbox_types::EnvVar::new("MIXED", "ok"))
+        );
+    }
+
+    async fn fixture_without_exec_defaults() -> Fixture {
+        let fixture = fixture(false, false).await;
+        fixture
+            .label_mode
+            .store(LABEL_MODE_DELTA_ONLY, Ordering::SeqCst);
+        fixture
     }
 
     #[tokio::test]
@@ -1351,5 +1432,363 @@ mod unix {
             result.unwrap().unwrap();
         }
         .await;
+    }
+
+    async fn seed_compaction_endpoint(
+        legacy: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<LocalContext>,
+        tokio::net::UnixListener,
+    ) {
+        let root = tempfile::Builder::new()
+            .prefix("msb-compact-to-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let backend = Arc::new(crate::test_support::local_backend(
+            crate::config::GlobalConfig {
+                home: Some(root.path().to_path_buf()),
+                ..Default::default()
+            },
+        ));
+        let pools = backend.db().await.unwrap();
+        let mut config = crate::SandboxConfig::default();
+        config.spec.name = "compact-timeout".into();
+        let config = serde_json::to_string(&config).unwrap();
+        let sandbox = sandbox::ActiveModel {
+            name: Set("compact-timeout".into()),
+            config: Set(config.clone()),
+            active_config: Set(Some(config)),
+            status: Set(sandbox::SandboxStatus::Running),
+            ephemeral: Set(false),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        run::ActiveModel {
+            sandbox_id: Set(sandbox.id),
+            pid: Set(Some(std::process::id() as i32)),
+            status: Set(run::RunStatus::Running),
+            ..Default::default()
+        }
+        .insert(pools.write())
+        .await
+        .unwrap();
+        let paths = RuntimeSocketPaths::new(&backend.config().run_dir(), "compact-timeout");
+        let endpoint = if legacy {
+            paths.legacy_control
+        } else {
+            paths.control
+        };
+        std::fs::create_dir_all(endpoint.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(endpoint).unwrap();
+        (root, backend, listener)
+    }
+
+    #[tokio::test]
+    async fn compact_disks_outlasts_default_request_timeout_while_ordinary_rpcs_keep_it() {
+        use microsandbox_types::{DiskCompactionResult, DiskCompactionTarget};
+
+        let (_root, backend, listener) = seed_compaction_endpoint(false).await;
+        let server = tokio::spawn(async move {
+            let (caps_stream, _) = listener.accept().await.unwrap();
+            let mut caps_stream = BufReader::new(caps_stream);
+            let mut line = String::new();
+            caps_stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "{\"op\":\"capabilities\"}\n");
+            caps_stream
+                .get_mut()
+                .write_all(
+                    br#"{"ok":true,"capabilities":{"disk_compact_owned":true,"cpu_resize":true,"memory_resize":false,"secrets_update":false},"control_protocols":["json","cbor"]}
+"#,
+                )
+                .await
+                .unwrap();
+
+            let (mut framed, _) = listener.accept().await.unwrap();
+            let hello = codec::read_raw_frame(&mut framed).await.unwrap();
+            let hello = Envelope::decode(&hello.body).unwrap().payload().unwrap();
+            let welcome = ControlWelcome::negotiate(&hello, 64).unwrap();
+            codec::write_raw_frame(
+                &mut framed,
+                &Envelope::new(1, "control.welcome", &welcome)
+                    .unwrap()
+                    .frame(0, 1)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let compact_frame = codec::read_raw_frame(&mut framed).await.unwrap();
+            let compact_request = Envelope::decode(&compact_frame.body).unwrap();
+            assert_eq!(compact_request.t, "control.disk.compact");
+            tokio::time::pause();
+            tokio::time::sleep(DEFAULT_REQUEST_TIMEOUT + Duration::from_secs(60)).await;
+            tokio::time::resume();
+            let reply = DiskCompactionResult {
+                total_us: 42,
+                ..Default::default()
+            };
+            codec::write_raw_frame(
+                &mut framed,
+                &Envelope::new(2, "control.disk.compact.result", &reply)
+                    .unwrap()
+                    .frame(compact_frame.id, 1)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let cpu_frame = codec::read_raw_frame(&mut framed).await.unwrap();
+            let cpu_request = Envelope::decode(&cpu_frame.body).unwrap();
+            assert_eq!(cpu_request.t, "control.cpu.state");
+            tokio::time::pause();
+            std::future::pending::<()>().await;
+        });
+
+        let session = backend
+            .require_control_session("compact-timeout")
+            .await
+            .unwrap();
+        assert_eq!(session.mode(), ControlMode::Framed);
+
+        let result = session
+            .compact_disks(DiskCompactionTarget::All, None, false)
+            .await
+            .unwrap();
+        assert_eq!(result.total_us, 42);
+
+        let ordinary_started = Instant::now();
+        let error = session.request(&GetCpuState).await.unwrap_err();
+        let ordinary_elapsed = ordinary_started.elapsed();
+        tokio::time::resume();
+        server.abort();
+        let _ = server.await;
+
+        assert!(
+            matches!(
+                error.as_ref(),
+                ControlClientError::Client(client)
+                    if client.kind == ErrorKind::Timeout && client.delivery == Delivery::Unknown
+            ),
+            "expected Timeout/Unknown for ordinary RPC, got {error:?}"
+        );
+        assert!(
+            ordinary_elapsed >= DEFAULT_REQUEST_TIMEOUT
+                && ordinary_elapsed < DEFAULT_REQUEST_TIMEOUT + Duration::from_secs(5),
+            "ordinary RPC should keep DEFAULT_REQUEST_TIMEOUT, elapsed {ordinary_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_disks_outlasts_default_request_timeout_over_legacy_json() {
+        use microsandbox_types::{DiskCompactionResult, DiskCompactionTarget};
+
+        let (_root, backend, listener) = seed_compaction_endpoint(true).await;
+        let server = tokio::spawn(async move {
+            for request_index in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let response = if request_index == 0 {
+                    assert_eq!(request["op"], "capabilities");
+                    serde_json::json!({
+                        "ok": true,
+                        "capabilities": {
+                            "disk_compact_owned": true,
+                            "cpu_resize": false,
+                            "memory_resize": false,
+                            "secrets_update": false
+                        }
+                    })
+                } else {
+                    assert_eq!(request["op"], "disk_compact");
+                    tokio::time::pause();
+                    tokio::time::sleep(DEFAULT_REQUEST_TIMEOUT + Duration::from_secs(60)).await;
+                    tokio::time::resume();
+                    serde_json::json!({
+                        "ok": true,
+                        "compaction": DiskCompactionResult {
+                            total_us: 77,
+                            ..Default::default()
+                        }
+                    })
+                };
+                stream
+                    .get_mut()
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let session = backend
+            .require_control_session("compact-timeout")
+            .await
+            .unwrap();
+        assert_eq!(session.mode(), ControlMode::Json);
+
+        let result = session
+            .compact_disks(DiskCompactionTarget::Root, Some(3), false)
+            .await
+            .unwrap();
+        assert_eq!(result.total_us, 77);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compact_disks_times_out_at_dedicated_compaction_deadline_without_retry() {
+        use microsandbox_types::DiskCompactionTarget;
+
+        let (_root, backend, listener) = seed_compaction_endpoint(false).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = attempts.clone();
+        let server = tokio::spawn(async move {
+            let (caps_stream, _) = listener.accept().await.unwrap();
+            let mut caps_stream = BufReader::new(caps_stream);
+            let mut line = String::new();
+            caps_stream.read_line(&mut line).await.unwrap();
+            caps_stream
+                .get_mut()
+                .write_all(
+                    br#"{"ok":true,"capabilities":{"disk_compact_owned":true,"cpu_resize":false,"memory_resize":false,"secrets_update":false},"control_protocols":["json","cbor"]}
+"#,
+                )
+                .await
+                .unwrap();
+
+            let (mut framed, _) = listener.accept().await.unwrap();
+            let hello = codec::read_raw_frame(&mut framed).await.unwrap();
+            let hello = Envelope::decode(&hello.body).unwrap().payload().unwrap();
+            let welcome = ControlWelcome::negotiate(&hello, 64).unwrap();
+            codec::write_raw_frame(
+                &mut framed,
+                &Envelope::new(1, "control.welcome", &welcome)
+                    .unwrap()
+                    .frame(0, 1)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let compact_frame = codec::read_raw_frame(&mut framed).await.unwrap();
+            let compact_request = Envelope::decode(&compact_frame.body).unwrap();
+            assert_eq!(compact_request.t, "control.disk.compact");
+            server_attempts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::pause();
+            std::future::pending::<()>().await;
+        });
+
+        let session = backend
+            .require_control_session("compact-timeout")
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let error = session
+            .compact_disks(DiskCompactionTarget::All, None, false)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        tokio::time::resume();
+        server.abort();
+        let _ = server.await;
+
+        assert!(
+            matches!(
+                &error,
+                crate::MicrosandboxError::ControlClient(client)
+                    if matches!(
+                        client.as_ref(),
+                        ControlClientError::Client(inner)
+                            if inner.kind == ErrorKind::Timeout && inner.delivery == Delivery::Unknown
+                    )
+            ),
+            "expected Timeout/Unknown after compaction deadline, got {error:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed >= LIVE_DISK_COMPACT_REQUEST_TIMEOUT
+                && elapsed < LIVE_DISK_COMPACT_REQUEST_TIMEOUT + Duration::from_secs(5),
+            "compaction should wait for its dedicated deadline, elapsed {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_disks_dry_run_keeps_default_request_timeout() {
+        use microsandbox_types::DiskCompactionTarget;
+
+        let (_root, backend, listener) = seed_compaction_endpoint(false).await;
+        let server = tokio::spawn(async move {
+            let (caps_stream, _) = listener.accept().await.unwrap();
+            let mut caps_stream = BufReader::new(caps_stream);
+            let mut line = String::new();
+            caps_stream.read_line(&mut line).await.unwrap();
+            caps_stream
+                .get_mut()
+                .write_all(
+                    br#"{"ok":true,"capabilities":{"disk_compact_owned":true,"cpu_resize":false,"memory_resize":false,"secrets_update":false},"control_protocols":["json","cbor"]}
+"#,
+                )
+                .await
+                .unwrap();
+
+            let (mut framed, _) = listener.accept().await.unwrap();
+            let hello = codec::read_raw_frame(&mut framed).await.unwrap();
+            let hello = Envelope::decode(&hello.body).unwrap().payload().unwrap();
+            let welcome = ControlWelcome::negotiate(&hello, 64).unwrap();
+            codec::write_raw_frame(
+                &mut framed,
+                &Envelope::new(1, "control.welcome", &welcome)
+                    .unwrap()
+                    .frame(0, 1)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let compact_frame = codec::read_raw_frame(&mut framed).await.unwrap();
+            let compact_request = Envelope::decode(&compact_frame.body).unwrap();
+            assert_eq!(compact_request.t, "control.disk.compact");
+            let payload: microsandbox_protocol::control::DiskCompact =
+                compact_request.payload().unwrap();
+            assert!(payload.dry_run);
+            tokio::time::pause();
+            std::future::pending::<()>().await;
+        });
+
+        let session = backend
+            .require_control_session("compact-timeout")
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let error = session
+            .compact_disks(DiskCompactionTarget::All, None, true)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        tokio::time::resume();
+        server.abort();
+        let _ = server.await;
+
+        assert!(
+            matches!(
+                &error,
+                crate::MicrosandboxError::ControlClient(client)
+                    if matches!(
+                        client.as_ref(),
+                        ControlClientError::Client(inner)
+                            if inner.kind == ErrorKind::Timeout && inner.delivery == Delivery::Unknown
+                    )
+            ),
+            "expected Timeout/Unknown for dry-run compaction, got {error:?}"
+        );
+        assert!(
+            elapsed >= DEFAULT_REQUEST_TIMEOUT
+                && elapsed < DEFAULT_REQUEST_TIMEOUT + Duration::from_secs(5),
+            "dry-run compaction should keep DEFAULT_REQUEST_TIMEOUT, elapsed {elapsed:?}"
+        );
     }
 }

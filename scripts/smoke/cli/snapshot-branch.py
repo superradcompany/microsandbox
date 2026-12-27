@@ -389,7 +389,7 @@ def main():
                         default=REPOSITORY / "build" / ("msb.exe" if os.name == "nt" else "msb"))
     parser.add_argument("--output", type=Path, help="New directory for an isolated home and logs")
     parser.add_argument("--layout", choices=("managed", "flat"), default="managed")
-    parser.add_argument("--image", default="mirror.gcr.io/library/alpine:3.20")
+    parser.add_argument("--image", default="ghcr.io/superradcompany/ci/alpine:3.20")
     parser.add_argument("--timeout", type=positive_seconds, default=30,
                         help="Per-operation timeout in seconds (default: 30)")
     parser.add_argument("--suite-timeout", type=positive_seconds, default=120,

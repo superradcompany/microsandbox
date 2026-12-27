@@ -19,7 +19,7 @@ use microsandbox_utils::ttl_reverse_index::TtlReverseIndex;
 pub use microsandbox_utils::wake_pipe::WakePipe;
 use parking_lot::RwLock;
 
-use crate::addr::normalize_ip_addr;
+use crate::addr::{normalize_ip_addr, strip_fqdn_dot};
 use crate::engine::http_deny::{
     DEFAULT_HTTP_DENY_MESSAGE, http_forbidden_response, json_http_forbidden_response,
     render_http_deny_message,
@@ -129,6 +129,16 @@ pub struct SharedState {
 
     /// HTTP denial settings installed before the network starts.
     http: OnceLock<HttpConfig>,
+
+    /// Whether guest-facing TCP relay sockets enable Nagle batching.
+    pub(crate) tcp_nagle: bool,
+}
+
+/// Builder for [`SharedState`].
+pub struct SharedStateBuilder {
+    queue_capacity: usize,
+    revalidation_grace: Duration,
+    tcp_nagle: bool,
 }
 
 /// Aggregate network counters shared with the runtime metrics sampler.
@@ -164,34 +174,16 @@ struct ResolvedHostnameKey {
 impl SharedState {
     /// Create shared state with the given queue capacity.
     pub fn new(queue_capacity: usize) -> Self {
-        Self {
-            tx_ring: ArrayQueue::new(queue_capacity),
-            rx_ring: ArrayQueue::new(queue_capacity),
-            rx_wake: WakePipe::new(),
-            tx_wake: WakePipe::new(),
-            proxy_wake: WakePipe::new(),
-            termination_hook: Mutex::new(None),
-            resolved_hostnames: RwLock::new(TtlReverseIndex::default()),
-            recent_hostnames: RwLock::new(TtlReverseIndex::default()),
-            revalidation_grace: REVALIDATION_GRACE,
-            sni_renewed_hostnames: RwLock::new(TtlReverseIndex::default()),
-            gateway_ipv4: OnceLock::new(),
-            gateway_ipv6: OnceLock::new(),
-            host_ipv4: OnceLock::new(),
-            host_ipv4_networks: OnceLock::new(),
-            host_ipv6: OnceLock::new(),
-            host_ipv6_networks: OnceLock::new(),
-            nat64_prefixes: OnceLock::new(),
-            metrics: NetworkMetrics::default(),
-            http: OnceLock::new(),
-        }
+        Self::builder(queue_capacity).build()
     }
 
-    /// Set the SNI revalidation grace period. Called once at boot, before the
-    /// state is shared.
-    pub(crate) fn with_revalidation_grace(mut self, grace: Duration) -> Self {
-        self.revalidation_grace = grace;
-        self
+    /// Create a builder for shared state with the given queue capacity.
+    pub fn builder(queue_capacity: usize) -> SharedStateBuilder {
+        SharedStateBuilder {
+            queue_capacity,
+            revalidation_grace: REVALIDATION_GRACE,
+            tcp_nagle: false,
+        }
     }
 
     /// Set the per-sandbox gateway IPs. Called once at boot. Each family is
@@ -577,6 +569,46 @@ impl SharedState {
     }
 }
 
+impl SharedStateBuilder {
+    /// Set how long an address stays eligible for SNI revalidation after its DNS answer expires.
+    pub(crate) fn revalidation_grace(mut self, grace: Duration) -> Self {
+        self.revalidation_grace = grace;
+        self
+    }
+
+    /// Enable or disable Nagle batching on guest-facing TCP relay sockets.
+    pub fn tcp_nagle(mut self, enabled: bool) -> Self {
+        self.tcp_nagle = enabled;
+        self
+    }
+
+    /// Build the configured [`SharedState`].
+    pub fn build(self) -> SharedState {
+        SharedState {
+            tx_ring: ArrayQueue::new(self.queue_capacity),
+            rx_ring: ArrayQueue::new(self.queue_capacity),
+            rx_wake: WakePipe::new(),
+            tx_wake: WakePipe::new(),
+            proxy_wake: WakePipe::new(),
+            termination_hook: Mutex::new(None),
+            resolved_hostnames: RwLock::new(TtlReverseIndex::default()),
+            recent_hostnames: RwLock::new(TtlReverseIndex::default()),
+            revalidation_grace: self.revalidation_grace,
+            sni_renewed_hostnames: RwLock::new(TtlReverseIndex::default()),
+            gateway_ipv4: OnceLock::new(),
+            gateway_ipv6: OnceLock::new(),
+            host_ipv4: OnceLock::new(),
+            host_ipv4_networks: OnceLock::new(),
+            host_ipv6: OnceLock::new(),
+            host_ipv6_networks: OnceLock::new(),
+            nat64_prefixes: OnceLock::new(),
+            metrics: NetworkMetrics::default(),
+            http: OnceLock::new(),
+            tcp_nagle: self.tcp_nagle,
+        }
+    }
+}
+
 impl Default for NetworkMetrics {
     fn default() -> Self {
         Self {
@@ -593,8 +625,10 @@ impl Default for NetworkMetrics {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-pub(crate) fn normalize_hostname(domain: &str) -> String {
-    domain.trim_end_matches('.').to_ascii_lowercase()
+fn normalize_hostname(domain: &str) -> String {
+    strip_fqdn_dot(domain)
+        .unwrap_or(domain)
+        .to_ascii_lowercase()
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -604,6 +638,12 @@ pub(crate) fn normalize_hostname(domain: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostname_cache_keys_preserve_malformed_suffixes() {
+        assert_eq!(normalize_hostname("Example.COM."), "example.com");
+        assert_eq!(normalize_hostname("Example.COM.."), "example.com..");
+    }
 
     #[test]
     fn explicit_text_format_preserves_legacy_body_and_host_substitution() {
@@ -777,7 +817,9 @@ mod tests {
 
     #[test]
     fn recent_bindings_expire_after_the_grace_period() {
-        let state = SharedState::new(4).with_revalidation_grace(Duration::ZERO);
+        let state = SharedState::builder(4)
+            .revalidation_grace(Duration::ZERO)
+            .build();
         let bound: IpAddr = "198.51.100.23".parse().unwrap();
 
         state.cache_resolved_hostname(
@@ -798,7 +840,7 @@ mod tests {
     #[test]
     fn renewals_end_with_the_original_grace_period() {
         let grace = Duration::from_millis(50);
-        let state = SharedState::new(4).with_revalidation_grace(grace);
+        let state = SharedState::builder(4).revalidation_grace(grace).build();
         let bound: IpAddr = "198.51.100.23".parse().unwrap();
 
         state.cache_resolved_hostname(

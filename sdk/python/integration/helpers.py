@@ -11,7 +11,7 @@ from typing import Any
 
 from microsandbox import Checkpoint, Sandbox, Volume
 
-IMAGE = os.environ.get("MICROSANDBOX_PYTHON_INTEGRATION_IMAGE", "mirror.gcr.io/library/alpine")
+IMAGE = os.environ.get("MICROSANDBOX_PYTHON_INTEGRATION_IMAGE", "ghcr.io/superradcompany/ci/alpine")
 
 
 def unique_name(prefix: str) -> str:

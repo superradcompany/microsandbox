@@ -106,7 +106,7 @@ sdk=importlib.import_module(os.environ['MSB_TEST_PACKAGE'])
 from microsandbox_core.jobs import JobExit, JobInfo, JobOutputSource, JobPage, JobState
 async def main():
     name='review-jobs-'+uuid.uuid4().hex[:8]
-    sb=await sdk.Sandbox.create(name, image='mirror.gcr.io/library/alpine', memory=512, cpus=1)
+    sb=await sdk.Sandbox.create(name, image='ghcr.io/superradcompany/ci/alpine', memory=512, cpus=1)
     try:
         job=await sb.exec_detached('sh', args=['-c','printf job-output; exit 7'])
         outcome=await job.wait()

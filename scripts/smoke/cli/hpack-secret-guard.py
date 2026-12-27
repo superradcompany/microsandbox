@@ -16,7 +16,7 @@ import uuid
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[3]
 MSB_BIN = pathlib.Path(os.environ.get("MSB_BIN", ROOT_DIR / "build" / "msb"))
-IMAGE = os.environ.get("MSB_CLI_SMOKE_PYTHON_IMAGE", "mirror.gcr.io/library/python:3.12-alpine")
+IMAGE = os.environ.get("MSB_CLI_SMOKE_PYTHON_IMAGE", "ghcr.io/superradcompany/ci/python:3.12-alpine")
 HOST = os.environ.get("MSB_CLI_SMOKE_HPACK_HOST", "host.microsandbox.internal")
 SECRET_ENV = "MSB_CLI_SMOKE_HPACK_SECRET"
 BAD_BLOCKS = ("ff", "67", "7fc5", "342242")
@@ -297,6 +297,8 @@ def generate_certificate(root, command_log):
 def run_mode(root, home, env, command_log, name, tls):
     sink = UpstreamSink(root, tls)
     try:
+        # Exercise the secret guard explicitly in both modes. Default-allowed
+        # TCP traffic without secrets may correctly bypass HTTP inspection.
         args = [
             "create",
             IMAGE,
@@ -312,6 +314,8 @@ def run_mode(root, home, env, command_log, name, tls):
             "allow",
             "--net-rule",
             f"allow@{HOST}",
+            "--secret",
+            f"{SECRET_ENV}@{HOST}",
         ]
         if tls:
             args.extend(
@@ -321,8 +325,6 @@ def run_mode(root, home, env, command_log, name, tls):
                     str(sink.port),
                     "--tls-no-verify-upstream-for",
                     HOST,
-                    "--secret",
-                    f"{SECRET_ENV}@{HOST}",
                 ]
             )
 

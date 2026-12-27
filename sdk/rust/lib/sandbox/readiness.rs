@@ -1,5 +1,7 @@
 //! Lookup and prepare an existing sandbox without recreating a missing resource.
 
+#[cfg(feature = "local")]
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::{
@@ -9,8 +11,60 @@ use super::{
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// Prepared runtime session plus whether it came from a cached cloud readiness state.
+pub(super) struct PreparedRuntime {
+    pub(super) session: Arc<RuntimeSession>,
+    #[cfg(feature = "cloud")]
+    pub(super) cached: bool,
+}
+
+//--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "local")]
+impl RuntimeSession {
+    // Retain the selected connection and boot settings. Full-memory restore can
+    // supply different exec defaults from the ones captured in the guest.
+    fn config_with_exec_defaults(
+        &self,
+        record: &SandboxRecord,
+    ) -> MicrosandboxResult<Cow<'_, super::SandboxConfig>> {
+        if let Some(active) = record.active_config()?
+            && (self.config.spec.env != active.spec.env
+                || self.config.spec.runtime.workdir != active.spec.runtime.workdir)
+        {
+            let mut config = self.config.clone();
+            config.spec.env = active.spec.env;
+            config.spec.runtime.workdir = active.spec.runtime.workdir;
+            return Ok(Cow::Owned(config));
+        }
+        Ok(Cow::Borrowed(&self.config))
+    }
+
+    /// A reusable SSH endpoint stays pinned to its original run.
+    #[cfg(feature = "ssh")]
+    pub(super) async fn ssh_exec_config(
+        &self,
+        sandbox: &Sandbox,
+    ) -> MicrosandboxResult<Cow<'_, super::SandboxConfig>> {
+        if matches!(&self.inner, crate::context::SandboxInner::Local(_)) {
+            let record = sandbox.refresh_handle().await?;
+            if !matches!(
+                record.status_snapshot(),
+                SandboxStatus::Running | SandboxStatus::Draining
+            ) || !sandbox.session_is_current(self).await?
+            {
+                return Err(MicrosandboxError::SandboxNotRunning(sandbox.name.clone()));
+            }
+            return self.config_with_exec_defaults(&record);
+        }
+        Ok(Cow::Borrowed(&self.config))
+    }
+}
 
 impl Sandbox {
     /// Prepare this resource for guest operations, retaining any local run it starts.
@@ -19,7 +73,7 @@ impl Sandbox {
     /// resource connects without acquiring ownership of an already running VM.
     /// This never recreates a missing resource or starts a same-name replacement.
     pub async fn ensure_running(&self) -> MicrosandboxResult<()> {
-        self.prepare_runtime().await.map(|_| ())
+        self.refresh_runtime().await.map(|_| ())
     }
 
     /// Prepare and return a local agent connection bound to the selected run.
@@ -74,7 +128,66 @@ impl Sandbox {
     }
 
     pub(crate) async fn prepare_runtime(&self) -> MicrosandboxResult<Arc<RuntimeSession>> {
+        self.prepare_runtime_tracked()
+            .await
+            .map(|prepared| prepared.session)
+    }
+
+    /// Return a prepared runtime session plus whether it came from a cached cloud session.
+    pub(super) async fn prepare_runtime_tracked(&self) -> MicrosandboxResult<PreparedRuntime> {
+        #[cfg(feature = "cloud")]
+        if let Some(session) = self.binding.confirmed_cloud_session() {
+            return Ok(PreparedRuntime {
+                session,
+                cached: true,
+            });
+        }
+
         let _preparing = self.binding.preparation.lock().await;
+
+        #[cfg(feature = "cloud")]
+        if let Some(session) = self.binding.confirmed_cloud_session() {
+            return Ok(PreparedRuntime {
+                session,
+                cached: true,
+            });
+        }
+
+        let session = self.prepare_runtime_locked().await?;
+        Ok(PreparedRuntime {
+            session,
+            #[cfg(feature = "cloud")]
+            cached: false,
+        })
+    }
+
+    /// Verify live status with the provider and prepare or start the sandbox.
+    pub(crate) async fn refresh_runtime(&self) -> MicrosandboxResult<Arc<RuntimeSession>> {
+        let _preparing = self.binding.preparation.lock().await;
+        self.prepare_runtime_locked().await
+    }
+
+    /// Re-verify and start a cloud sandbox after a cached session was rejected as not running.
+    #[cfg(feature = "cloud")]
+    pub(super) async fn recover_cloud_runtime(
+        &self,
+        stale: &Arc<RuntimeSession>,
+    ) -> MicrosandboxResult<Arc<RuntimeSession>> {
+        let _preparing = self.binding.preparation.lock().await;
+
+        // Another concurrent operation may already have recovered this binding.
+        if let Some(current) = self.binding.confirmed_cloud_session()
+            && !Arc::ptr_eq(&current, stale)
+        {
+            return Ok(current);
+        }
+
+        stale.invalidate_cloud_running();
+
+        self.prepare_runtime_locked().await
+    }
+
+    async fn prepare_runtime_locked(&self) -> MicrosandboxResult<Arc<RuntimeSession>> {
         loop {
             let record = self.refresh_handle().await?;
             match record.status_snapshot() {
@@ -82,6 +195,15 @@ impl Sandbox {
                     if let Some(session) = self.binding.current()
                         && self.session_is_current(&session).await?
                     {
+                        #[cfg(feature = "local")]
+                        if matches!(&session.inner, crate::context::SandboxInner::Local(_))
+                            && let Cow::Owned(config) =
+                                session.config_with_exec_defaults(&record)?
+                        {
+                            let refreshed = Arc::new(session.with_config(config));
+                            self.binding.publish(refreshed.clone());
+                            return Ok(refreshed);
+                        }
                         return Ok(session);
                     }
                     let connected = record
@@ -147,6 +269,9 @@ impl Sandbox {
                         .await?;
                 Ok(local.run_id.is_some() && local.run_id == run.map(|run| run.id))
             }
+            #[cfg(feature = "cloud")]
+            crate::context::SandboxInner::Cloud(_) => Ok(session.is_cloud_confirmed_running()),
+            #[cfg(not(feature = "cloud"))]
             crate::context::SandboxInner::Cloud(_) => Ok(true),
             #[cfg(not(feature = "local"))]
             _ => Ok(false),
@@ -182,7 +307,7 @@ impl Sandbox {
     /// Connecting to an existing run acquires no lifecycle ownership; remote
     /// runtimes are independent of this object's lifetime.
     pub async fn get_running(name: &str) -> MicrosandboxResult<Self> {
-        let context = crate::context::configured_context();
+        let context = crate::context::configured_context_async().await;
         Self::ctx(context.as_ref()).get_running(name).await
     }
 }

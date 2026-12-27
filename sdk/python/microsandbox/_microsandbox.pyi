@@ -6,16 +6,18 @@ import builtins
 import os
 from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from microsandbox.inspection import SandboxConfigInspection
 from microsandbox.jobs import JobEvent, JobExit, JobInfo, JobLogEntry, JobOutputSource, JobPage
 from microsandbox.types import (
+    ContextInfo,
     ContextKind,
     CpuPlacement,
     DeploymentProfile,
     DiskCompactionResult,
     DiskImageFormat,
+    EventRecordingSelector,
     ExecEventType,
     ExecOptions,
     FsEntryKind,
@@ -32,6 +34,7 @@ from microsandbox.types import (
     MountConfig,
     NamedVolumeMode,
     Network,
+    NetworkEventOutcome,
     NetworkPolicy,
     OutboundProxy,
     PatchConfig,
@@ -42,12 +45,14 @@ from microsandbox.types import (
     RegistryAuth,
     ResizeOperation,
     ResourceResizeStatus,
+    RestoreNetwork,
     Rlimit,
     RootDiskConfig,
     SandboxInfo,
     SandboxModificationPlan,
     SandboxModificationResult,
     SandboxStatus,
+    SecretDefaults,
     SecretEntry,
     SecretModifySpec,
     SecurityProfile,
@@ -179,6 +184,7 @@ class Sandbox:
         init: str | InitConfig | Mapping[str, Any] | None = None,
         hostname: str | None = None,
         network_policy: NetworkPolicy | None = None,
+        network: RestoreNetwork | None = None,
         pull_policy: PullPolicy | None = None,
         proxy: OutboundProxy | None = None,
         max_connections: int | None = None,
@@ -195,6 +201,8 @@ class Sandbox:
         snapshot_base: str | None = None,
         user: str | None = None,
         log_level: LogLevel | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         volumes: Mapping[str, MountConfig] | None = None,
         captured_volumes: Sequence[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
@@ -224,6 +232,7 @@ class Sandbox:
         init: str | InitConfig | Mapping[str, Any] | None = None,
         hostname: str | None = None,
         network_policy: NetworkPolicy | None = None,
+        network: RestoreNetwork | None = None,
         pull_policy: PullPolicy | None = None,
         proxy: OutboundProxy | None = None,
         max_connections: int | None = None,
@@ -240,6 +249,8 @@ class Sandbox:
         snapshot_base: str | None = None,
         user: str | None = None,
         log_level: LogLevel | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         volumes: Mapping[str, MountConfig] | None = None,
         captured_volumes: Sequence[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
@@ -283,6 +294,8 @@ class Sandbox:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -294,6 +307,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -329,6 +343,8 @@ class Sandbox:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -340,6 +356,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -397,6 +414,8 @@ class Sandbox:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: builtins.list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -408,6 +427,7 @@ class Sandbox:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> PullSession: ...
@@ -550,6 +570,8 @@ class Sandbox:
         workdir: str | None = None,
         secrets: Mapping[str, SecretModifySpec] | None = None,
         secrets_rm: builtins.list[str] | None = None,
+        mounts: Mapping[str, MountConfig] | None = None,
+        mounts_rm: builtins.list[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
         ports_rm: Sequence[PortEndpoint] | None = None,
         policy: ModificationPolicy | None = None,
@@ -570,6 +592,8 @@ class Sandbox:
         workdir: str | None = None,
         secrets: Mapping[str, SecretModifySpec] | None = None,
         secrets_rm: builtins.list[str] | None = None,
+        mounts: Mapping[str, MountConfig] | None = None,
+        mounts_rm: builtins.list[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
         ports_rm: Sequence[PortEndpoint] | None = None,
         policy: ModificationPolicy | None = None,
@@ -599,6 +623,15 @@ class Sandbox:
         until_ms: float | None = None,
         follow: bool = False,
     ) -> LogStream: ...
+    async def event_stream(
+        self,
+        *,
+        categories: Sequence[Literal["network"]] | None = None,
+        since_ms: float | None = None,
+        from_cursor: str | None = None,
+        until_ms: float | None = None,
+        follow: bool = False,
+    ) -> EventStream: ...
     async def restore_warnings(self) -> builtins.list[ExternalMountWarning]: ...
     async def stop(self, timeout: float | timedelta | None = None) -> None: ...
     async def stop_with_timeout(self, timeout: float | timedelta) -> None: ...
@@ -861,6 +894,37 @@ class LogEntry:
 class LogStream:
     def __aiter__(self) -> AsyncIterator[LogEntry]: ...
     async def __anext__(self) -> LogEntry: ...
+
+class _NetworkDetailsRequired(TypedDict):
+    destination: str
+    direction: Literal["ingress", "egress", "any"]
+    protocol: str
+
+class NetworkEventDetails(_NetworkDetailsRequired, total=False):
+    reason: str
+    peer: str
+    guest_dst: str
+    secret_env_var: str
+    location: str
+    field: str
+    method: str
+    path: str
+    http2_stream_id: int
+
+class SandboxEvent:
+    version: int
+    category: Literal["network"]
+    kind: Literal["dns", "connection", "secret"]
+    outcome: NetworkEventOutcome
+    sandbox: str
+    run_id: int | None
+    details: NetworkEventDetails
+    cursor: str
+    timestamp_ms: int
+
+class EventStream:
+    def __aiter__(self) -> AsyncIterator[SandboxEvent]: ...
+    async def __anext__(self) -> SandboxEvent: ...
 
 class Volume:
     @staticmethod
@@ -1151,7 +1215,11 @@ class Image:
     @staticmethod
     async def remove(reference: str, *, force: bool = False) -> None: ...
     @staticmethod
-    async def prune() -> ImagePruneReport: ...
+    async def prune(
+        *,
+        dangling_only: bool = False,
+        cache_dir: str | os.PathLike[str] | None = None,
+    ) -> ImagePruneReport: ...
     @staticmethod
     async def load(input_path: str, *, tag: str | None = None) -> builtins.list[ImageHandle]: ...
     @staticmethod
@@ -1236,6 +1304,10 @@ class ImagePruneReport:
     @property
     def vmdk_removed(self) -> int: ...
     @property
+    def flat_refs_removed(self) -> int: ...
+    @property
+    def flat_blobs_removed(self) -> int: ...
+    @property
     def bytes_reclaimed(self) -> int | None: ...
 
 class ExternalMountWarning:
@@ -1247,9 +1319,21 @@ class ExternalMountWarning:
     def stale_inodes(self) -> list[int]: ...
 
 class Snapshot:
-    async def spawn_sandbox(self, *, name: str | None = None, **kwargs: Any) -> Sandbox: ...
+    async def spawn_sandbox(
+        self,
+        *,
+        name: str | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        **kwargs: Any,
+    ) -> Sandbox: ...
     async def spawn_sandbox_with_progress(
-        self, *, name: str | None = None, **kwargs: Any
+        self,
+        *,
+        name: str | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        **kwargs: Any,
     ) -> PullSession: ...
     async def save(
         self,
@@ -1550,9 +1634,21 @@ class SnapshotGroup:
         set_head: bool = False,
         maximum_disk_bytes: int | None = None,
     ) -> SnapshotImportResult: ...
-    async def spawn_sandbox(self, *, name: str | None = None, **kwargs: Any) -> Sandbox: ...
+    async def spawn_sandbox(
+        self,
+        *,
+        name: str | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        **kwargs: Any,
+    ) -> Sandbox: ...
     async def spawn_sandbox_with_progress(
-        self, *, name: str | None = None, **kwargs: Any
+        self,
+        *,
+        name: str | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        **kwargs: Any,
     ) -> PullSession: ...
     """Named checkpoint history; a cleared head does not remove its members."""
     @staticmethod
@@ -1630,10 +1726,14 @@ class SnapshotRemoveResult:
 
 async def diagnose_storage(config_json: str, selection_json: str) -> str: ...
 
+def configured_context() -> Context: ...
+
 class Context:
     def __new__(cls, options_json: str, base: Context | None = None) -> Context: ...
     @property
     def kind(self) -> ContextKind: ...
+    @property
+    def info(self) -> ContextInfo: ...
     @property
     def sandboxes(self) -> Sandboxes: ...
     @property
@@ -1682,6 +1782,8 @@ class Sandboxes:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: builtins.list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -1693,6 +1795,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> PullSession: ...
@@ -1730,6 +1833,8 @@ class Sandboxes:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -1741,6 +1846,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...
@@ -1776,6 +1882,8 @@ class Sandboxes:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
+        record_events: Sequence[Literal["network"]] | None = None,
+        record_event_filters: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -1787,6 +1895,7 @@ class Sandboxes:
         intercept_tls: bool = False,
         proxy: OutboundProxy | None = None,
         secrets: Sequence[SecretEntry] | None = None,
+        secret_defaults: SecretDefaults | None = None,
         secret_violation_action: ViolationAction | None = None,
         detached: bool = False,
     ) -> Sandbox: ...

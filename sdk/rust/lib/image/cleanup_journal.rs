@@ -12,6 +12,10 @@ use microsandbox_image::{
 use microsandbox_utils::process_lock;
 use sea_orm::EntityTrait;
 
+use super::cleanup::{
+    IsolatedOwners, digest_from_path_safe_stem, flat_blob_is_referenced_on_disk,
+    is_reparse_or_symlink, isolated_cache_manifest_layers_on_disk, validate_cache_layout,
+};
 use crate::MicrosandboxResult;
 use crate::context::LocalContext;
 use crate::db::{
@@ -35,13 +39,16 @@ pub(super) struct Journal {
 //--------------------------------------------------------------------------------------------------
 
 impl Journal {
-    /// Recover abandoned unlink intents while preserving current owners and replacements.
+    /// Recover abandoned unlink intents in the default cache while preserving current owners.
     pub(super) async fn recover(local: &LocalContext) -> MicrosandboxResult<()> {
-        let cache = GlobalCache::new(&local.cache_dir())?;
-        let root = local.cache_dir();
+        Self::recover_at(local, &local.cache_dir()).await
+    }
+
+    /// Recover abandoned unlink intents in `root` while preserving current owners and replacements.
+    pub(super) async fn recover_at(local: &LocalContext, root: &Path) -> MicrosandboxResult<()> {
         let directory = root.join(".image-deletions");
         match std::fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(metadata) if metadata.is_dir() && !is_reparse_or_symlink(&metadata) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
             Ok(_) => {
@@ -51,14 +58,19 @@ impl Journal {
                 .into());
             }
         }
+        validate_cache_layout(root)?;
+        let cache = GlobalCache::new(root)?;
+        let is_default_cache = local.is_default_image_cache_dir(Some(root));
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         for entry in entries {
-            if let Some(journal) = Self::open_abandoned(&root, &directory, &entry?)? {
-                journal.recover_files(local, &cache).await?;
+            if let Some(journal) = Self::open_abandoned(root, &directory, &entry?)? {
+                journal
+                    .recover_files(local, &cache, is_default_cache)
+                    .await?;
             }
         }
         Ok(())
@@ -130,12 +142,20 @@ impl Journal {
         self,
         local: &LocalContext,
         cache: &GlobalCache,
+        is_default_cache: bool,
     ) -> MicrosandboxResult<()> {
         let pools = local.db().await?;
         let mut busy = false;
         for (index, relative) in self.files.iter().enumerate() {
             if !self
-                .recover_file(pools.read(), cache, index, relative)
+                .recover_file(
+                    local,
+                    pools.read(),
+                    cache,
+                    is_default_cache,
+                    index,
+                    relative,
+                )
                 .await?
             {
                 busy = true;
@@ -155,19 +175,39 @@ impl Journal {
     /// Hold one exclusive claim through ownership revalidation and exact-inode unlink.
     async fn recover_file(
         &self,
+        local: &LocalContext,
         db: &DbReadConnection,
         cache: &GlobalCache,
+        is_default_cache: bool,
         index: usize,
         relative: &Path,
     ) -> MicrosandboxResult<bool> {
         let path = self.root.join(relative);
         let pinned = self.path.join(index.to_string());
+        validate_contained_target(&self.root, relative)?;
         let Some(_lease) = StorageLease::try_exclusive(&path)? else {
             return Ok(false);
         };
+        let _gate_lease = if !is_default_cache
+            && let Some(gate_path) = isolated_gate_path(cache, relative, &path, &pinned)
+            && gate_path != path
+        {
+            let Some(gate) = StorageLease::try_exclusive(&gate_path)? else {
+                return Ok(false);
+            };
+            Some(gate)
+        } else {
+            None
+        };
 
-        let owned = Self::file_is_owned(db, cache, relative, &path, &pinned).await?;
+        let owned = if is_default_cache {
+            Self::file_is_owned_default(db, cache, relative, &path, &pinned).await?
+        } else {
+            Self::file_is_owned_isolated(local, db, cache, &self.root, relative, &path, &pinned)
+                .await?
+        };
         if !owned {
+            validate_contained_target(&self.root, relative)?;
             match same_file(&path, &pinned) {
                 Ok(true) => {
                     std::fs::remove_file(&path)?;
@@ -184,36 +224,114 @@ impl Journal {
     }
 
     /// Query owners only after entry admission, never from an earlier catalog snapshot.
-    async fn file_is_owned(
+    async fn file_is_owned_default(
         db: &DbReadConnection,
         cache: &GlobalCache,
         relative: &Path,
         path: &Path,
         pinned: &Path,
     ) -> MicrosandboxResult<bool> {
-        let owned = match relative
+        let components = relative
             .components()
-            .next()
-            .and_then(|part| part.as_os_str().to_str())
-        {
-            Some("manifests") => Self::metadata_is_owned(db, cache, path, pinned).await?,
-            Some("layers") => layer::Entity::find().all(db).await?.into_iter().any(|row| {
+            .filter_map(|part| part.as_os_str().to_str())
+            .collect::<Vec<_>>();
+        let owned = match components.as_slice() {
+            ["manifests", _] => Self::metadata_is_owned(db, cache, path, pinned).await?,
+            ["layers", _] => layer::Entity::find().all(db).await?.into_iter().any(|row| {
                 row.diff_id
                     .parse()
                     .ok()
                     .is_some_and(|digest| cache.layer_erofs_path(&digest) == path)
             }),
-            _ => manifest::Entity::find()
+            ["flat", "blobs", _] => flat_blob_is_referenced_on_disk(cache, path, &[])?,
+            ["flat", "refs", _] | ["fsmeta", _] | ["vmdk", _] => manifest::Entity::find()
                 .all(db)
                 .await?
                 .into_iter()
                 .any(|row| {
                     row.digest.parse().ok().is_some_and(|digest| {
-                        cache.fsmeta_erofs_path(&digest) == path || cache.vmdk_path(&digest) == path
+                        cache.fsmeta_erofs_path(&digest) == path
+                            || cache.vmdk_path(&digest) == path
+                            || cache.flat_ref_path(&digest) == path
                     })
                 }),
+            _ => true,
         };
 
+        Ok(owned)
+    }
+
+    /// Query isolated-cache owners from durable sandbox/snapshot pins and surviving cache files.
+    async fn file_is_owned_isolated(
+        local: &LocalContext,
+        db: &DbReadConnection,
+        cache: &GlobalCache,
+        root: &Path,
+        relative: &Path,
+        path: &Path,
+        pinned: &Path,
+    ) -> MicrosandboxResult<bool> {
+        let owners = IsolatedOwners::load(local, db, cache, root).await?;
+        if owners.incomplete_sandbox_pins {
+            return Ok(true);
+        }
+        let components = relative
+            .components()
+            .filter_map(|part| part.as_os_str().to_str())
+            .collect::<Vec<_>>();
+        let owned = match components.as_slice() {
+            ["manifests", _] => {
+                if owners.pinned_metadata_paths.contains(path) {
+                    return Ok(true);
+                }
+                let bytes = match std::fs::read(pinned) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(error.into()),
+                };
+                match serde_json::from_slice::<CachedImageMetadata>(&bytes) {
+                    Ok(metadata) => owners.pinned_digests.contains(&metadata.manifest_digest),
+                    // Fail closed if the journaled manifest metadata cannot be parsed.
+                    Err(_) => true,
+                }
+            }
+            ["flat", "blobs", _] => flat_blob_is_referenced_on_disk(cache, path, &[])?,
+            ["flat", "refs", _] | ["fsmeta", _] | ["vmdk", _] => {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    return Ok(true);
+                };
+                let Some(digest) = digest_from_path_safe_stem(stem) else {
+                    return Ok(true);
+                };
+                let digest_str = digest.to_string();
+                if owners.pinned_digests.contains(&digest_str) {
+                    return Ok(true);
+                }
+                let (manifest_digests, _, any_unreadable) =
+                    isolated_cache_manifest_layers_on_disk(cache)?;
+                any_unreadable || manifest_digests.contains(&digest_str)
+            }
+            ["layers", _] => {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    return Ok(true);
+                };
+                let Some(digest) = digest_from_path_safe_stem(stem) else {
+                    return Ok(true);
+                };
+                let (manifest_digests, layer_digests, any_unreadable) =
+                    isolated_cache_manifest_layers_on_disk(cache)?;
+                if any_unreadable
+                    || owners
+                        .pinned_digests
+                        .iter()
+                        .any(|pinned| !manifest_digests.contains(pinned))
+                {
+                    return Ok(true);
+                }
+                layer_digests.contains(&digest.to_string())
+            }
+            _ => true,
+        };
         Ok(owned)
     }
 
@@ -294,8 +412,9 @@ impl Journal {
                 .strip_prefix(root)
                 .map_err(|_| std::io::Error::other("cleanup path is outside cache"))?;
             validate_relative(relative)?;
+            validate_contained_target(root, relative)?;
             match std::fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.file_type().is_file() => {}
+                Ok(metadata) if metadata.is_file() && !is_reparse_or_symlink(&metadata) => {}
                 Ok(_) => {
                     return Err(std::io::Error::other(
                         "cache cleanup target is not a regular file",
@@ -347,6 +466,7 @@ impl Journal {
             }
 
             let pinned = self.path.join(index.to_string());
+            validate_contained_target(&self.root, relative)?;
             match same_file(&path, &pinned) {
                 Ok(true) => {
                     let size = std::fs::metadata(&pinned)?.len();
@@ -425,30 +545,92 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
 
 fn validate_relative(path: &Path) -> MicrosandboxResult<()> {
     let components = path.components().collect::<Vec<_>>();
-    if components.len() != 2
-        || !components
-            .iter()
-            .all(|part| matches!(part, Component::Normal(_)))
-        || !matches!(
-            components[0].as_os_str().to_str(),
-            Some("manifests" | "layers" | "fsmeta" | "vmdk")
-        )
+    if !components
+        .iter()
+        .all(|part| matches!(part, Component::Normal(_)))
     {
         return Err(std::io::Error::other("invalid cache deletion journal path").into());
     }
-    let extension = path.extension().and_then(|part| part.to_str());
-    let expected = match components[0].as_os_str().to_str() {
-        Some("manifests") => "json",
-        Some("layers" | "fsmeta") => "erofs",
-        Some("vmdk") => "vmdk",
-        _ => unreachable!("validated above"),
+    let expected = match components
+        .iter()
+        .map(|part| part.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [Some("manifests"), Some(_)] => "json",
+        [Some("layers" | "fsmeta"), Some(_)] => "erofs",
+        [Some("vmdk"), Some(_)] => "vmdk",
+        [Some("flat"), Some("refs"), Some(_)] => "json",
+        [Some("flat"), Some("blobs"), Some(_)] => "raw",
+        _ => {
+            return Err(std::io::Error::other("invalid cache deletion journal path").into());
+        }
     };
+    let extension = path.extension().and_then(|part| part.to_str());
     if extension != Some(expected) {
         return Err(
             std::io::Error::other("deletion journal cannot target coordination files").into(),
         );
     }
     Ok(())
+}
+
+fn validate_contained_target(root: &Path, relative: &Path) -> MicrosandboxResult<()> {
+    validate_relative(relative)?;
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    for (idx, component) in components.iter().enumerate() {
+        current.push(component);
+        let is_leaf = idx + 1 == components.len();
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if is_leaf => {
+                if !metadata.is_file() || is_reparse_or_symlink(&metadata) {
+                    return Err(std::io::Error::other(
+                        "cache cleanup target is not a regular file inside cache",
+                    )
+                    .into());
+                }
+            }
+            Ok(metadata) => {
+                if !metadata.is_dir() || is_reparse_or_symlink(&metadata) {
+                    return Err(std::io::Error::other(
+                        "cache cleanup directory is a symlink or reparse point",
+                    )
+                    .into());
+                }
+            }
+            Err(error) if is_leaf && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Return the common manifest fsmeta admission-gate path for an isolated cache journal entry.
+fn isolated_gate_path(
+    cache: &GlobalCache,
+    relative: &Path,
+    path: &Path,
+    pinned: &Path,
+) -> Option<PathBuf> {
+    let components = relative
+        .components()
+        .filter_map(|part| part.as_os_str().to_str())
+        .collect::<Vec<_>>();
+    match components.as_slice() {
+        ["manifests", _] => {
+            let bytes = std::fs::read(pinned).ok()?;
+            let metadata = serde_json::from_slice::<CachedImageMetadata>(&bytes).ok()?;
+            let digest = metadata.manifest_digest.parse().ok()?;
+            Some(cache.fsmeta_erofs_path(&digest))
+        }
+        ["vmdk", _] | ["flat", "refs", _] => {
+            let stem = path.file_stem()?.to_str()?;
+            let digest = digest_from_path_safe_stem(stem)?;
+            Some(cache.fsmeta_erofs_path(&digest))
+        }
+        _ => None,
+    }
 }
 
 fn sync_dir(path: &Path) -> std::io::Result<()> {

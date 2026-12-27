@@ -1,19 +1,31 @@
 //! `msb image` command — manage OCI images.
 
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
 use console::style;
 use microsandbox::config::RegistryOptions;
-use microsandbox::image::Image;
+use microsandbox::image::{Image, ImagePruneOptions};
 use microsandbox_image::{ImageArchiveFormat, ImageLoadOptions, Registry};
+use tempfile::NamedTempFile;
+use tokio::io::AsyncWriteExt;
 
 use crate::ui::{self, OutputFormat};
 
 use super::pull;
+
+//--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const LOAD_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -84,6 +96,13 @@ pub struct ImageLoadArgs {
     #[arg(short, long, value_name = "PATH")]
     pub input: Option<PathBuf>,
 
+    /// Rootfs representations to prepare from the archive.
+    ///
+    /// When omitted, a configured flat OCI root disk selects flat materialization.
+    /// Otherwise the default is layered.
+    #[arg(long, value_enum)]
+    pub materialize: Option<pull::PullMaterialization>,
+
     /// Add a local image reference to the first imported image.
     #[arg(short, long, value_name = "REF")]
     pub tag: Vec<String>,
@@ -145,6 +164,19 @@ pub struct ImagePruneArgs {
     #[arg(short = 'y', long)]
     pub yes: bool,
 
+    /// Path to a file listing OCI image references to exclude from pruning (one per line).
+    /// Can be specified multiple times.
+    #[arg(long = "exclude-from", value_name = "PATH")]
+    pub exclude_from: Vec<PathBuf>,
+
+    /// Remove only dangling image manifests that no image reference points to.
+    #[arg(long)]
+    pub dangling_only: bool,
+
+    /// Prune an isolated OCI image cache directory instead of the default global cache.
+    #[arg(long = "cache-dir", value_name = "PATH")]
+    pub cache_dir: Option<PathBuf>,
+
     /// Output format (json).
     #[arg(long, value_name = "FORMAT", value_enum)]
     pub format: Option<OutputFormat>,
@@ -159,6 +191,54 @@ pub struct ImagePruneArgs {
 struct PullOverrides {
     materialization: Option<pull::PullMaterialization>,
     explicit_auth: Option<microsandbox_image::RegistryAuth>,
+}
+
+/// SIGINT/SIGTERM listeners for long-running image operations.
+struct TerminationSignals {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    interrupt: tokio::signal::windows::CtrlC,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+impl TerminationSignals {
+    /// Register synchronously so a signal arriving before the first await is not missed.
+    #[cfg(unix)]
+    fn register() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    #[cfg(windows)]
+    fn register() -> io::Result<Self> {
+        Ok(Self {
+            interrupt: tokio::signal::windows::ctrl_c()?,
+        })
+    }
+
+    /// Wait for a signal and return the conventional `128 + signo` exit code.
+    #[cfg(unix)]
+    async fn recv(&mut self) -> i32 {
+        tokio::select! {
+            _ = self.interrupt.recv() => 130,
+            _ = self.terminate.recv() => 143,
+        }
+    }
+
+    #[cfg(windows)]
+    async fn recv(&mut self) -> i32 {
+        self.interrupt.recv().await;
+        130
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -229,7 +309,7 @@ async fn run_pull_inner(
     let backend = crate::commands::common::local_backend_ref(&backend)?;
     let backend_config = backend.config();
     let oci_defaults = &backend_config.sandbox_defaults.oci;
-    let materialization = resolve_pull_materialization(materialization, oci_defaults)?;
+    let materialization = resolve_materialization(materialization, oci_defaults)?;
     let cache = microsandbox_image::GlobalCache::new(&backend.cache_dir())?.operation();
     let platform = microsandbox_image::Platform::host_linux();
     let image_ref: microsandbox_image::Reference = reference
@@ -242,8 +322,13 @@ async fn run_pull_inner(
         materialization: materialization.image_materialization(),
     };
 
-    if let Some((result, metadata)) =
-        microsandbox_image::Registry::pull_cached_async(&cache, &image_ref, &options).await?
+    let has_explicit_auth = explicit_auth
+        .as_ref()
+        .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
+
+    if !has_explicit_auth
+        && let Some((result, metadata)) =
+            microsandbox_image::Registry::pull_cached_async(&cache, &image_ref, &options).await?
     {
         Image::persist(backend, &reference, metadata).await?;
 
@@ -300,19 +385,15 @@ async fn run_pull_inner(
         .add_insecure_registries(config.insecure_registries)
         .build()?;
 
-    let task = registry.pull_with_sender(&image_ref, &options, sender);
-
-    let result = match task.await {
-        Ok(Ok(result)) => result,
-        Ok(Err(e)) => {
+    let pulled = registry
+        .pull_with_metadata(&image_ref, &options, Some(sender))
+        .await;
+    let (result, metadata) = match pulled {
+        Ok(pulled) => pulled,
+        Err(error) => {
             let _ = display_thread.join();
             pull_failure_line(quiet, &reference);
-            return Err(e.into());
-        }
-        Err(e) => {
-            let _ = display_thread.join();
-            pull_failure_line(quiet, &reference);
-            return Err(anyhow::anyhow!("pull task panicked: {e}"));
+            return Err(error.into());
         }
     };
 
@@ -326,12 +407,7 @@ async fn run_pull_inner(
         }
     }
 
-    // Persist before the registry's operation scope releases the published artifacts.
-    let cache = microsandbox_image::GlobalCache::new(&backend.cache_dir())?.operation();
-    let metadata = cache
-        .read_image_metadata_async(&image_ref)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("image metadata missing after pull: {reference}"))?;
+    // Keep the image operation alive while indexing the exact admitted generation.
     Image::persist(backend, &reference, metadata).await?;
 
     if !quiet {
@@ -370,6 +446,86 @@ pub(crate) async fn pull_if_missing(
     pull_if_missing_with_auth(reference, quiet, materialization, None).await
 }
 
+/// Repair the immutable layered backing for a stopped local sandbox.
+pub(crate) async fn repair_pinned_root(
+    reference: &str,
+    digest: &str,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    let backend = crate::commands::common::resolve_local_backend()?;
+    let local = crate::commands::common::local_backend_ref(&backend)?;
+    let cache = microsandbox_image::GlobalCache::new(&local.cache_dir())?.operation();
+    let original: microsandbox_image::Reference = reference.parse()?;
+    let manifest: microsandbox_image::Digest = digest.parse()?;
+    let pinned = microsandbox_image::Reference::with_digest(
+        original.registry().to_owned(),
+        original.repository().to_owned(),
+        digest.to_owned(),
+    );
+    cache
+        .lease_paths_async(vec![cache.fsmeta_erofs_path(&manifest)])
+        .await?;
+    let mut found_pinned_metadata = false;
+    for reference in [&pinned, &original] {
+        if let Some(metadata) = cache.read_image_metadata_async(reference).await?
+            && metadata.manifest_digest == digest
+        {
+            found_pinned_metadata = true;
+            let diff_ids = metadata
+                .layers
+                .iter()
+                .map(|layer| layer.diff_id.parse())
+                .collect::<Result<Vec<_>, _>>()?;
+            if cache.is_vmdk_complete_for_layers(&manifest, &diff_ids) {
+                return Ok(());
+            }
+            if cache.is_fsmeta_materialized(&manifest) && cache.all_layers_materialized(&diff_ids) {
+                cache.rewrite_vmdk_async(&manifest, &diff_ids).await?;
+                return Ok(());
+            }
+        }
+    }
+    if !found_pinned_metadata && cache.is_vmdk_complete(&manifest) {
+        return Ok(());
+    }
+
+    // Query the exact upstream manifest if any backing layer needs to be recovered.
+    run_pull_inner(
+        pinned.whole(),
+        false,
+        quiet,
+        false,
+        None,
+        microsandbox_image::PullPolicy::Always,
+        PullOverrides {
+            materialization: Some(pull::PullMaterialization::Layered),
+            explicit_auth: None,
+        },
+    )
+    .await?;
+    let metadata = cache
+        .read_image_metadata_async(&pinned)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("pinned image metadata missing after pull: {pinned}"))?;
+    anyhow::ensure!(
+        metadata.manifest_digest == digest,
+        "registry returned a different manifest for {pinned}"
+    );
+    let layers = metadata
+        .layers
+        .iter()
+        .map(|layer| layer.diff_id.parse())
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cache.is_vmdk_complete_for_layers(&manifest, &layers) {
+        cache.rewrite_vmdk_async(&manifest, &layers).await?;
+    }
+    anyhow::ensure!(
+        cache.is_vmdk_complete_for_layers(&manifest, &layers),
+        "incomplete OCI backing for {pinned}"
+    );
+    Ok(())
+}
+
 /// Pull an image if missing, honoring an explicit per-sandbox registry credential.
 pub(crate) async fn pull_if_missing_with_auth(
     reference: &str,
@@ -394,8 +550,13 @@ pub(crate) async fn pull_if_missing_with_auth(
         materialization: materialization.image_materialization(),
     };
 
-    if let Some((_, metadata)) =
-        microsandbox_image::Registry::pull_cached_async(&cache, &image_ref, &options).await?
+    let has_explicit_auth = explicit_auth
+        .as_ref()
+        .is_some_and(|auth| !matches!(auth, microsandbox_image::RegistryAuth::Anonymous));
+
+    if !has_explicit_auth
+        && let Some((_, metadata)) =
+            microsandbox_image::Registry::pull_cached_async(&cache, &image_ref, &options).await?
     {
         Image::persist(local, reference, metadata).await?;
         return Ok(());
@@ -605,7 +766,10 @@ pub async fn run_inspect(args: ImageInspectArgs) -> anyhow::Result<()> {
 pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
     let backend = crate::commands::common::resolve_local_backend()?;
     let local = crate::commands::common::local_backend_ref(&backend)?;
+    let materialization =
+        resolve_materialization(args.materialize, &local.config().sandbox_defaults.oci)?;
     let cache_dir = local.cache_dir();
+    let mut signals = TerminationSignals::register()?;
     // Start the progress display before reading the archive, so a piped
     // `docker save | msb load` shows activity while stdin is consumed.
     let quiet = args.quiet;
@@ -622,6 +786,7 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| "archive".to_string());
     let (progress, sender) = microsandbox_image::progress_channel();
     let (display_ready_tx, display_ready_rx) = mpsc::sync_channel(1);
+    let (display_done_tx, display_done_rx) = mpsc::sync_channel(1);
     let display_thread = std::thread::spawn(move || -> anyhow::Result<()> {
         let mut display = ui::PullProgressDisplay::load(&label, quiet);
         let _ = display_ready_tx.send(());
@@ -630,38 +795,62 @@ pub async fn run_load(args: ImageLoadArgs) -> anyhow::Result<()> {
             display.handle_event(event);
         }
         display.finish();
+        let _ = display_done_tx.send(());
         Ok(())
     });
     let _ = display_ready_rx.recv();
 
-    let temp_input;
-    let input_path = if let Some(path) = args.input.as_ref() {
-        path
-    } else {
-        temp_input = tempfile::NamedTempFile::new()?;
-        let mut input = io::stdin().lock();
-        let mut output = temp_input.reopen()?;
-        io::copy(&mut input, &mut output)?;
-        output.flush()?;
-        temp_input.path()
+    let (input_path, temp_input) = match args.input {
+        Some(path) => (path, None),
+        None => {
+            let temp = NamedTempFile::new()?;
+            tokio::select! {
+                biased;
+                code = signals.recv() => {
+                    drop(sender);
+                    exit_interrupted_load(code, Some(temp), &display_done_rx, LOAD_SHUTDOWN_GRACE);
+                }
+                result = copy_load_stdin(&temp) => result?,
+            }
+            (temp.path().to_path_buf(), Some(temp))
+        }
     };
 
     let cache_operation = microsandbox_image::GlobalCache::new(&cache_dir)?;
-    let loaded = microsandbox_image::load_archive_with(
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut load = Box::pin(microsandbox_image::load_archive_with_cancellation(
         &cache_operation,
-        input_path,
+        &input_path,
         ImageLoadOptions {
             tags: args.tag.clone(),
             progress: Some(sender),
         },
+        materialization.image_materialization(),
+        Some(cancel.clone()),
         |image| async move {
             Image::persist(local, &image.reference, image.metadata)
                 .await
                 .map(|_| ())
                 .map_err(|error| microsandbox_image::ImageError::Io(std::io::Error::other(error)))
         },
-    )
-    .await;
+    ));
+
+    let loaded = tokio::select! {
+        biased;
+        code = signals.recv() => {
+            let deadline = Instant::now() + LOAD_SHUTDOWN_GRACE;
+            cancel.store(true, Ordering::Relaxed);
+            let _ = tokio::time::timeout_at(deadline.into(), &mut load).await;
+            drop(load);
+
+            // Blocking writers hold progress senders until cleanup completes. If a writer
+            // is still blocked at the deadline, the next load can recover its scratch files.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            exit_interrupted_load(code, temp_input, &display_done_rx, remaining);
+        }
+        result = &mut load => result,
+    };
+    drop(load);
 
     match display_thread.join() {
         Ok(Ok(())) => {}
@@ -746,6 +935,9 @@ pub async fn run_remove(args: ImageRemoveArgs) -> anyhow::Result<()> {
 
 /// Execute `msb image prune`.
 pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
+    validate_prune_filters(args.dangling_only, &args.exclude_from)?;
+    let cache_dir = resolve_prune_cache_dir(args.cache_dir.as_deref())?;
+    let excluded_refs = load_exclude_from_files(&args.exclude_from)?;
     let backend = crate::commands::common::resolve_local_backend()?;
     let local = crate::commands::common::local_backend_ref(&backend)?;
 
@@ -754,7 +946,7 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
             anyhow::bail!("non-interactive terminal; use --yes to prune cached images");
         }
 
-        eprint!("Remove all cached images not used by sandboxes? [y/N] ");
+        eprint!("{}", prune_confirmation_prompt(args.dangling_only));
         io::stderr().flush()?;
 
         let mut input = String::new();
@@ -767,7 +959,12 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
         }
     }
 
-    let report = Image::prune_local(local).await?;
+    let options = ImagePruneOptions {
+        dangling_only: args.dangling_only,
+        keep_references: excluded_refs,
+        cache_dir,
+    };
+    let report = Image::prune_local_with_options(local, &options).await?;
 
     if args.format == Some(OutputFormat::Json) {
         let json = serde_json::json!({
@@ -776,6 +973,8 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
             "layers_removed": report.layers_removed,
             "fsmeta_removed": report.fsmeta_removed,
             "vmdk_removed": report.vmdk_removed,
+            "flat_refs_removed": report.flat_refs_removed,
+            "flat_blobs_removed": report.flat_blobs_removed,
             "bytes_reclaimed": report.bytes_reclaimed,
             "skipped_in_use": report.skipped_in_use,
         });
@@ -792,6 +991,8 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
         && report.layers_removed == 0
         && report.fsmeta_removed == 0
         && report.vmdk_removed == 0
+        && report.flat_refs_removed == 0
+        && report.flat_blobs_removed == 0
     {
         if report.skipped_in_use > 0 {
             eprintln!(
@@ -818,6 +1019,14 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
         ui::detail_kv_indent("VMDK", &report.vmdk_removed.to_string());
     }
 
+    if report.flat_refs_removed > 0 {
+        ui::detail_kv_indent("Flat refs", &report.flat_refs_removed.to_string());
+    }
+
+    if report.flat_blobs_removed > 0 {
+        ui::detail_kv_indent("Flat blobs", &report.flat_blobs_removed.to_string());
+    }
+
     if let Some(bytes) = report.bytes_reclaimed {
         ui::detail_kv_indent("Reclaimed", &format_bytes_u64(bytes));
     }
@@ -828,6 +1037,28 @@ pub async fn run_prune(args: ImagePruneArgs) -> anyhow::Result<()> {
 //--------------------------------------------------------------------------------------------------
 // Functions: Helpers
 //--------------------------------------------------------------------------------------------------
+
+async fn copy_load_stdin(temp: &NamedTempFile) -> io::Result<()> {
+    let mut input = tokio::io::stdin();
+    let mut output = tokio::fs::File::from_std(temp.reopen()?);
+    tokio::io::copy(&mut input, &mut output).await?;
+    output.flush().await
+}
+
+fn exit_interrupted_load(
+    code: i32,
+    temp_input: Option<NamedTempFile>,
+    display_done: &mpsc::Receiver<()>,
+    remaining: Duration,
+) -> ! {
+    if let Some(temp) = temp_input
+        && let Err(error) = temp.close()
+    {
+        tracing::warn!(%error, "could not remove temporary stdin archive");
+    }
+    let _ = display_done.recv_timeout(remaining);
+    std::process::exit(code);
+}
 
 /// Format bytes as a human-readable string.
 fn format_bytes(bytes: i64) -> String {
@@ -846,7 +1077,7 @@ fn pull_failure_line(quiet: bool, reference: &str) {
     }
 }
 
-fn resolve_pull_materialization(
+fn resolve_materialization(
     requested: Option<pull::PullMaterialization>,
     defaults: &microsandbox::config::OciSandboxDefaults,
 ) -> anyhow::Result<pull::PullMaterialization> {
@@ -876,6 +1107,77 @@ fn resolve_pull_materialization(
     }))
 }
 
+/// Reject filter combinations that cannot affect a dangling-only prune.
+fn validate_prune_filters(dangling_only: bool, exclude_from: &[PathBuf]) -> anyhow::Result<()> {
+    if dangling_only && !exclude_from.is_empty() {
+        anyhow::bail!(
+            "--exclude-from has no effect with --dangling-only because no image references are removed"
+        );
+    }
+    Ok(())
+}
+
+/// Confirmation prompt for `msb image prune`.
+fn prune_confirmation_prompt(dangling_only: bool) -> &'static str {
+    if dangling_only {
+        "Remove dangling cached images? [y/N] "
+    } else {
+        "Remove all cached images not used by sandboxes? [y/N] "
+    }
+}
+
+/// Load and validate OCI image references from one or more `--exclude-from` files.
+/// Resolve `--cache-dir` once against the process working directory without collapsing symlinks.
+fn resolve_prune_cache_dir(cache_dir: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    let Some(dir) = cache_dir else {
+        return Ok(None);
+    };
+    if dir.as_os_str().is_empty() {
+        anyhow::bail!("--cache-dir must not be empty");
+    }
+    if dir.is_absolute() {
+        Ok(Some(dir.to_path_buf()))
+    } else {
+        Ok(Some(std::env::current_dir()?.join(dir)))
+    }
+}
+
+fn load_exclude_from_files(paths: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+    let mut excluded_refs = Vec::new();
+    for path in paths {
+        let content = std::fs::read_to_string(path).map_err(|error| {
+            anyhow::anyhow!(
+                "failed to read --exclude-from file '{}': {error}",
+                path.display()
+            )
+        })?;
+        excluded_refs.extend(parse_exclude_from_file(&content, path)?);
+    }
+    Ok(excluded_refs)
+}
+
+/// Parse a line-oriented `--exclude-from` file, ignoring blank lines and `#`
+/// comments, and normalizing each entry with the OCI reference parser.
+fn parse_exclude_from_file(content: &str, path: &Path) -> anyhow::Result<Vec<String>> {
+    let mut refs = Vec::new();
+    for (index, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parsed: microsandbox_image::Reference = line.parse().map_err(|error| {
+            anyhow::anyhow!(
+                "invalid image reference in --exclude-from file '{}' at line {}: '{}': {error}",
+                path.display(),
+                index + 1,
+                line
+            )
+        })?;
+        refs.push(parsed.to_string());
+    }
+    Ok(refs)
+}
+
 /// Truncate a digest to a short form (first 12 hex chars after algorithm prefix).
 fn truncate_digest(digest: &str) -> String {
     if let Some(hex) = digest.strip_prefix("sha256:") {
@@ -894,7 +1196,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pull_materialization_inherits_flat_only_when_not_explicit() {
+    fn materialization_inherits_flat_only_when_not_explicit() {
         let defaults = microsandbox::config::OciSandboxDefaults {
             upper_size_mib: None,
             root_disk: Some(microsandbox::sandbox::RootDisk::Flat {
@@ -905,13 +1207,126 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_pull_materialization(None, &defaults).unwrap(),
+            resolve_materialization(None, &defaults).unwrap(),
             pull::PullMaterialization::Flat
         );
         assert_eq!(
-            resolve_pull_materialization(Some(pull::PullMaterialization::Layered), &defaults)
-                .unwrap(),
+            resolve_materialization(Some(pull::PullMaterialization::Layered), &defaults).unwrap(),
             pull::PullMaterialization::Layered
+        );
+    }
+
+    #[test]
+    fn parse_exclude_from_file_ignores_blank_lines_comments_and_whitespace() {
+        let content = "\
+            # Pre-warmed images\n\
+            \n\
+               \t  \n\
+              alpine:3.20  \n\
+              # Indented comment\n\
+            \tpython:3.12-slim\r\n\
+            ghcr.io/microsandbox/node:22\n\
+        ";
+
+        let parsed = parse_exclude_from_file(content, Path::new("exclude.txt")).unwrap();
+
+        assert_eq!(
+            parsed,
+            vec![
+                "docker.io/library/alpine:3.20",
+                "docker.io/library/python:3.12-slim",
+                "ghcr.io/microsandbox/node:22",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_exclude_from_file_rejects_invalid_reference_with_line_number() {
+        let content = "alpine:3.20\n\nINVALID:::REF!!!\n";
+        let err = parse_exclude_from_file(content, Path::new("exclude.txt")).unwrap_err();
+        let message = err.to_string();
+
+        assert!(message.contains("exclude.txt"), "{message}");
+        assert!(message.contains("line 3"), "{message}");
+    }
+
+    #[test]
+    fn load_exclude_from_files_fails_on_missing_or_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.txt");
+
+        let err = load_exclude_from_files(std::slice::from_ref(&missing)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to read --exclude-from file")
+        );
+
+        let dir_err = load_exclude_from_files(&[dir.path().to_path_buf()]).unwrap_err();
+        assert!(
+            dir_err
+                .to_string()
+                .contains("failed to read --exclude-from file")
+        );
+    }
+
+    #[test]
+    fn dangling_only_rejects_exclude_from() {
+        let error = validate_prune_filters(true, &[PathBuf::from("keep.txt")]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--exclude-from has no effect with --dangling-only")
+        );
+        validate_prune_filters(true, &[]).unwrap();
+        validate_prune_filters(false, &[PathBuf::from("keep.txt")]).unwrap();
+    }
+
+    #[test]
+    fn confirmation_prompt_distinguishes_dangling_only() {
+        assert_eq!(
+            prune_confirmation_prompt(true),
+            "Remove dangling cached images? [y/N] "
+        );
+        assert_eq!(
+            prune_confirmation_prompt(false),
+            "Remove all cached images not used by sandboxes? [y/N] "
+        );
+    }
+
+    #[test]
+    fn load_exclude_from_files_combines_multiple_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, "alpine:3.20\n").unwrap();
+        std::fs::write(&second, "python:3.12-slim\n").unwrap();
+
+        let loaded = load_exclude_from_files(&[first, second]).unwrap();
+        assert_eq!(
+            loaded,
+            vec![
+                "docker.io/library/alpine:3.20",
+                "docker.io/library/python:3.12-slim",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_prune_cache_dir_resolves_relative_and_rejects_empty() {
+        assert_eq!(resolve_prune_cache_dir(None).unwrap(), None);
+        assert!(resolve_prune_cache_dir(Some(Path::new(""))).is_err());
+
+        let cwd = std::env::current_dir().unwrap();
+        let relative = Path::new("orgs/org-a");
+        assert_eq!(
+            resolve_prune_cache_dir(Some(relative)).unwrap(),
+            Some(cwd.join(relative))
+        );
+
+        let absolute = cwd.join("abs-cache");
+        assert_eq!(
+            resolve_prune_cache_dir(Some(&absolute)).unwrap(),
+            Some(absolute)
         );
     }
 }

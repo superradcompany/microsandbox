@@ -24,6 +24,9 @@ if ((values["local-binding"] || values["remote-binding"]) && !values.target) thr
 const source = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
 const out = resolve(values.out);
 const version = source.version;
+function platformDependencies(prefix) {
+  return Object.fromEntries(Object.keys(targets).map(target => [`${prefix}-${target}`, version]));
+}
 async function manifest(directory, value) {
   await mkdir(directory, { recursive: true });
   await writeFile(resolve(directory, "package.json"), JSON.stringify({ version, license: source.license,
@@ -40,6 +43,8 @@ if (values.full) {
   const directory = resolve(out, "full");
   await manifest(directory, { ...source, workspaces: undefined, scripts: undefined, devDependencies: undefined,
     dependencies: { "@microsandbox/core": version },
+    // Native builds prune unpublished packages before npm ci. Consumers need all targets again.
+    optionalDependencies: { ...source.optionalDependencies, ...platformDependencies(source.napi.packageName) },
     files: ["dist", "native/index.cjs", "native/index.d.ts", "bin/microsandbox.cjs", "README.md"] });
   await mkdir(resolve(directory, "dist"), { recursive: true });
   await mkdir(resolve(directory, "native"), { recursive: true });
@@ -64,12 +69,12 @@ registerFullProvider(() => {
 }
 for (const kind of ["local", "remote"]) {
   const directory = resolve(out, kind);
-  const platformName = target => `@microsandbox/${kind}-${target}`;
-  await manifest(directory, { name: `@microsandbox/${kind}`, type: "module",
+  const packageName = `@microsandbox/${kind}`;
+  await manifest(directory, { name: packageName, type: "module",
     main: "./index.js", types: "./index.d.ts", files: ["index.js", "index.d.ts"],
     exports: { ".": { types: "./index.d.ts", import: "./index.js" } },
     dependencies: { "@microsandbox/core": version },
-    optionalDependencies: Object.fromEntries(Object.keys(targets).map(target => [platformName(target), version])) });
+    optionalDependencies: platformDependencies(packageName) });
   await writeFile(resolve(directory, "index.js"), `import { createRequire } from 'node:module';
 import { registerProvider } from '@microsandbox/core/provider';
 export * from '@microsandbox/core';
@@ -87,7 +92,7 @@ registerProvider(${JSON.stringify(kind)}, () => {
     const target = values.target;
     const platform = resolve(out, `${kind}-${target}`);
     const [os, cpu] = targets[target];
-    await manifest(platform, { name: platformName(target), main: `./microsandbox-${kind}.node`,
+    await manifest(platform, { name: `${packageName}-${target}`, main: `./microsandbox-${kind}.node`,
       os: [os], cpu: [cpu], ...(os === "linux" ? { libc: ["glibc"] } : {}),
       files: [`microsandbox-${kind}.node`] });
     await cp(resolve(artifact), resolve(platform, `microsandbox-${kind}.node`));

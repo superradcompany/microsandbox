@@ -1598,26 +1598,38 @@ mod tests {
         let mut file = File::open(path).unwrap();
         let img = parse_and_validate(&mut file).unwrap();
         let resize_inode_table_block = img.geometry().group_inode_table_block(0);
+        let resize_inode_block = img.resize_inode_block().unwrap();
+        let block_size = EXT4_BLOCK_SIZE as usize;
+        // Read 1 MiB (256 blocks) sequentially instead of 65,536 individual seek + 4 KiB reads.
+        const CHUNK_BLOCKS: u64 = 256;
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; EXT4_BLOCK_SIZE as usize];
-        for block in 0..blocks {
-            let group = (block / EXT4_BLOCKS_PER_GROUP as u64) as u32;
-            let offset_in_group = block % EXT4_BLOCKS_PER_GROUP as u64;
-            let has_super = group == 0 || sparse_super_group(group);
-            if has_super && offset_in_group < 1 + gdt_span as u64 {
-                continue;
+        let mut chunk = vec![0u8; CHUNK_BLOCKS as usize * block_size];
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let mut block = 0u64;
+        while block < blocks {
+            let count = (blocks - block).min(CHUNK_BLOCKS);
+            let bytes = count as usize * block_size;
+            file.read_exact(&mut chunk[..bytes]).unwrap();
+            for offset in 0..count {
+                let current = block + offset;
+                let group = (current / EXT4_BLOCKS_PER_GROUP as u64) as u32;
+                let offset_in_group = current % EXT4_BLOCKS_PER_GROUP as u64;
+                let has_super = group == 0 || sparse_super_group(group);
+                if has_super && offset_in_group < 1 + gdt_span as u64 {
+                    continue;
+                }
+                // A grow legitimately refreshes inode 7 and its double-indirect block so that the
+                // reserved-GDT ownership graph includes newly created sparse-super backups.
+                if resize_inode_block.is_some_and(|inode_block| {
+                    current == resize_inode_table_block || current == inode_block
+                }) {
+                    continue;
+                }
+                let start = offset as usize * block_size;
+                hasher.update(&chunk[start..start + block_size]);
             }
-            // A grow legitimately refreshes inode 7 and its double-indirect block so that the
-            // reserved-GDT ownership graph includes newly created sparse-super backups.
-            if let Some(resize_inode_block) = img.resize_inode_block().unwrap()
-                && (block == resize_inode_table_block || block == resize_inode_block)
-            {
-                continue;
-            }
-            file.seek(SeekFrom::Start(block * EXT4_BLOCK_SIZE as u64))
-                .unwrap();
-            file.read_exact(&mut buf).unwrap();
-            hasher.update(&buf);
+            block += count;
         }
         hasher.finalize().into()
     }

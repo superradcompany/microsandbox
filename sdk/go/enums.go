@@ -29,7 +29,7 @@ const (
 	ServiceStatusUnknown  ServiceStatus = "unknown"
 )
 
-// FsEntryKind classifies a directory listing entry.
+// FsEntryKind classifies a filesystem entry.
 type FsEntryKind string
 
 const (

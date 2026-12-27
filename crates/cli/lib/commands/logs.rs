@@ -516,7 +516,7 @@ fn grep_matches(re: Option<&Regex>, body: &str) -> bool {
 // Functions: Helpers — time parsing
 //--------------------------------------------------------------------------------------------------
 
-fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> {
+pub(super) fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> {
     let Some(raw) = input else {
         return Ok(None);
     };
@@ -528,20 +528,27 @@ fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> 
     let dur = parse_duration(raw).with_context(|| {
         format!("could not parse time {raw:?} (expected RFC 3339 or `5m` etc.)")
     })?;
-    Ok(Some(Utc::now() - chrono::Duration::from_std(dur)?))
+    let delta = chrono::Duration::from_std(dur)
+        .with_context(|| format!("relative time {raw:?} is out of range"))?;
+    let ts = Utc::now()
+        .checked_sub_signed(delta)
+        .with_context(|| format!("relative time {raw:?} is out of range"))?;
+    Ok(Some(ts))
 }
 
 fn parse_duration(raw: &str) -> Option<Duration> {
     if raw.is_empty() {
         return None;
     }
-    let (num_str, unit) = raw.split_at(raw.len() - 1);
-    let n: u64 = num_str.parse().ok()?;
+    // Split on the last char boundary so a multibyte suffix returns None
+    // instead of panicking.
+    let (idx, unit) = raw.char_indices().next_back()?;
+    let n: u64 = raw[..idx].parse().ok()?;
     let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 60 * 60,
-        "d" => n * 60 * 60 * 24,
+        's' => n,
+        'm' => n.checked_mul(60)?,
+        'h' => n.checked_mul(60 * 60)?,
+        'd' => n.checked_mul(60 * 60 * 24)?,
         _ => return None,
     };
     Some(Duration::from_secs(secs))
@@ -869,6 +876,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_duration_rejects_multibyte_suffix_and_overflow() {
+        assert_eq!(parse_duration("5分"), None);
+        assert_eq!(parse_duration("5é"), None);
+        assert_eq!(parse_duration("分"), None);
+        assert_eq!(parse_duration("18446744073709551615d"), None);
+        assert_eq!(
+            parse_duration("18446744073709551615s"),
+            Some(Duration::from_secs(u64::MAX))
+        );
+    }
+
+    #[test]
     fn parse_time_accepts_rfc3339() {
         let parsed = parse_time_arg(Some("2026-04-30T20:32:59.690Z"))
             .unwrap()
@@ -886,6 +905,13 @@ mod tests {
         let now = Utc::now();
         let diff = (now - parsed).num_seconds();
         assert!((290..=310).contains(&diff), "diff was {diff}");
+    }
+
+    #[test]
+    fn parse_time_rejects_out_of_range_relative() {
+        assert!(parse_time_arg(Some("100000000d")).is_err());
+        assert!(parse_time_arg(Some("18446744073709551615s")).is_err());
+        assert!(parse_time_arg(Some("5分")).is_err());
     }
 
     #[test]

@@ -521,6 +521,22 @@ impl RuntimeControlExecutor {
                 "resize generation cannot advance",
             );
         }
+        if self.signal_workload.exec_defaults_pending()
+            && matches!(
+                request,
+                ControlRequest::CheckpointCreate { .. }
+                    | ControlRequest::DiskCheckpointCreate { .. }
+                    | ControlRequest::BranchCreate { .. }
+                    | ControlRequest::BranchCreateMemfd { .. }
+                    | ControlRequest::Pause
+                    | ControlRequest::PauseWithGuestFlush { .. }
+            )
+        {
+            return control_error(
+                "runtime_busy",
+                "sandbox exec defaults are still being applied",
+            );
+        }
         // Capturing an active job without its host ownership would restore an unattachable
         // process. Gate every full-capture entry point, including legacy and descriptor forms.
         if matches!(
@@ -717,6 +733,12 @@ impl RuntimeControlExecutor {
                         }
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            checkpoint_id = %checkpoint_id,
+                            keep_paused = error.keep_paused,
+                            error = %error,
+                            "disk checkpoint control request failed"
+                        );
                         if error.keep_paused {
                             state.user_pause = None;
                         }
@@ -856,6 +878,13 @@ impl RuntimeControlExecutor {
                         }
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            branch_id = %branch_id,
+                            child = %child_name,
+                            keep_paused = error.keep_paused,
+                            error = %error,
+                            "branch control request failed"
+                        );
                         if error.keep_paused {
                             state.user_pause = None;
                         }
@@ -948,6 +977,12 @@ impl RuntimeControlExecutor {
                         checkpoint_response(Some(result), true, None, None)
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            checkpoint_id = %checkpoint_id,
+                            keep_paused = error.keep_paused,
+                            error = %error,
+                            "checkpoint control request failed"
+                        );
                         // A failed rebind can invalidate the user's original pause authority.
                         // Recovery-owned suspension must never be released by ordinary resume.
                         if error.keep_paused {

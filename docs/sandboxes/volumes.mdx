@@ -15,6 +15,14 @@ Choose bind mounts, named volumes, disk-image volumes, or tmpfs. Local sandboxes
 
 Ruby can create, inspect, list, and remove named volumes, but does not expose sandbox mount configuration, default-volume lookup, or volume filesystem operations. See the [Ruby volume reference](/sdk/ruby/volumes).
 
+## Choose cloud storage
+
+For a build worker that you use over several days, keep installed tools on the persistent sandbox's root disk. Use a managed volume for build outputs that a replacement worker should be able to read. Take a [disk snapshot](/sandboxes/snapshots#capture-and-restore-on-cloud) when you want a point-in-time copy of the worker's root disk that you can restore into a new sandbox.
+
+In the cloud dashboard, open **Volumes → New Volume** and create the volume before mounting it. Attach it when you create the sandbox, for example at `/artifacts`. To use those files from a replacement sandbox, attach the same volume to it. Keep a separate backup of volume data you need to recover.
+
+Stopping the sandbox ends compute charges. The retained root disk, volumes, and snapshots continue to incur [storage charges](/cloud/pricing#stopped-sandboxes). After verifying anything you need to keep, remove the sandbox to release its root disk and delete any volumes or snapshots you no longer need.
+
 ## Temporary files
 
 For OCI sandboxes with a disk-backed root, `/tmp` uses the root disk unless you

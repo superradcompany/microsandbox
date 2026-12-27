@@ -1,0 +1,43 @@
+{
+  "registry": "ghcr.io",
+  "namespace": "superradcompany/ci",
+  "platforms": [
+    "linux/amd64",
+    "linux/arm64"
+  ],
+  "images": [
+    {
+      "name": "alpine",
+      "source": "docker.io/library/alpine",
+      "tags": [
+        "latest",
+        "3.20",
+        "3.21",
+        "3.22"
+      ]
+    },
+    {
+      "name": "curl",
+      "source": "quay.io/curl/curl",
+      "tags": [
+        "latest"
+      ]
+    },
+    {
+      "name": "node",
+      "source": "docker.io/library/node",
+      "tags": [
+        "alpine"
+      ]
+    },
+    {
+      "name": "python",
+      "source": "docker.io/library/python",
+      "tags": [
+        "3.12-alpine",
+        "3.13-alpine",
+        "3.13-alpine3.22"
+      ]
+    }
+  ]
+}

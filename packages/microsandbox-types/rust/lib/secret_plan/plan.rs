@@ -11,7 +11,7 @@ use crate::domain::SecretSubstitution;
 use crate::modify::{
     ChangeKind, ConfigPlannedChange, ModificationConflict, ModificationDisposition,
     ModificationPolicy, ModificationWarning, PlannedChange, SandboxModificationPlan,
-    SecretChangeKind, SecretPlannedChange, SecretSource,
+    SecretChangeKind, SecretPlannedChange,
 };
 
 //--------------------------------------------------------------------------------------------------
@@ -354,11 +354,6 @@ fn push_secret_conflicts(input: &SecretPlanInput<'_>, conflicts: &mut Vec<Modifi
         if matches!(spec.material, DesiredMaterial::ValueAndSource(_)) {
             conflict(format!(
                 "secret {name}: value and source are mutually exclusive"
-            ));
-        }
-        if matches!(spec.material.source(), Some(SecretSource::Store { .. })) {
-            conflict(format!(
-                "secret {name}: store-backed secret sources are not supported yet"
             ));
         }
 
@@ -732,6 +727,7 @@ fn unsupported_reason(status: SecretPlanStatus) -> Option<String> {
 mod tests {
     use super::*;
     use crate::domain::SecretViolationAction;
+    use crate::modify::SecretSource;
 
     const LOCAL: SecretPlanCapability = SecretPlanCapability {
         supported: true,

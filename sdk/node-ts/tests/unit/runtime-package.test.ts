@@ -3,7 +3,7 @@ import { constants, copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, unlink
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
 let entry: string;
 let nativeEntry: string;
@@ -21,11 +21,11 @@ function pair(home: string) {
   writeFileSync(join(home, "bin", executable), "older runtime: do not execute");
   writeFileSync(join(home, "lib", library), "matching firmware");
 }
-beforeEach(() => {
+beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "msb-package-"));
   // Discovery starts at the SDK's own location before consulting cwd. Copy the
-  // real SDK into the fixture so an installed CI platform package cannot leak
-  // into tests that deliberately remove their packaged runtime.
+  // real SDK once into the shared fixture so an installed CI platform package
+  // cannot leak into tests that deliberately remove their packaged runtime.
   const sdkRoot = join(root, "node_modules", "microsandbox");
   cpSync(resolve("dist"), join(sdkRoot, "dist"), { recursive: true });
   // Reproduce the runtime dependency installed alongside the published SDK.
@@ -40,6 +40,19 @@ beforeEach(() => {
   entry = pathToFileURL(join(sdkRoot, "dist/index.js")).href;
   nativeEntry = join(sdkRoot, "native/index.cjs");
   packageRoot = join(root, "node_modules", "@superradcompany", `microsandbox-${triple}`);
+});
+beforeEach(() => {
+  for (const rel of [
+    ".microsandbox",
+    "custom",
+    "chosen",
+    "destination",
+    "source",
+    "absent-custom-home",
+  ]) {
+    rmSync(join(root, rel), { recursive: true, force: true });
+  }
+  rmSync(packageRoot, { recursive: true, force: true });
   pair(packageRoot);
   writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: `@superradcompany/microsandbox-${triple}` }));
   env = { ...process.env, HOME: root, USERPROFILE: root };
@@ -48,7 +61,7 @@ beforeEach(() => {
   // Select an isolated home explicitly so the user's real install cannot leak in.
   if (process.platform === "win32") env.MSB_HOME = join(root, ".microsandbox");
 });
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
 function installed(before = "") {
   // Import the real JS layer and native addon in a fresh process so automatic
   // registration, set-once overrides, and environment reads are all exercised.

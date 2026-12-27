@@ -52,7 +52,7 @@ This example enforces **two vCPUs and 1 GiB of memory** for new local and cloud 
   | Other maps | Merge by key; replace each supplied entry |
   | Array or tagged value | Replace the whole value |
 
-  Tagged values need their discriminator, such as `kind`, `mode`, or `protocol`. See [registry rules](/configuration#auth-resolution-order) and [backend selection](/cloud/connect#precedence) for their specific behavior.
+  Tagged values need their discriminator, such as `kind`, `mode`, or `protocol`. See [registry rules](/configuration#auth-resolution-order) and [backend selection](/cloud/overview#precedence) for their specific behavior.
 </Accordion>
 
 ## Understand policy coverage
@@ -68,16 +68,71 @@ Supported CLI and SDK backends apply managed settings on the employee device. Th
 | Allowed backends | Construction of local and cloud CLI/SDK backends |
 | Sandbox defaults, such as CPU and memory | Local creation and outgoing cloud create requests; unsupported cloud options fail |
 | Outbound proxy | Local sandboxes; cloud creation fails while a proxy is enforced |
+| Event recording | New launches of local Linux and macOS sandboxes, including restarts |
 | Registry settings | Host image pulls; cloud pulls use explicit or cloud-stored credentials |
 | Runtime and data paths | The local backend |
+| Host secret store (`secrets.store`) | `msb secret`, `HostSecretStore`, and local sandbox/proxy secret resolution; overrides `config.json` and `MSB_SECRET_STORE` |
 | SSH inactivity timeout | New CLI/SDK SSH sessions, including connections to cloud sandboxes |
 | DNS, destination rules, guest CA trust, published ports | Per-sandbox configuration, rather than individual managed overrides |
 
 An enforced `multi-tenant` [deployment profile](/networking/overview#deployment-profiles) restricts several network settings together. Snapshot restores reject policy that conflicts with the captured root-disk layout or full-checkpoint CPU and memory geometry.
 
+### Require network policy event recording
+
+```json
+{
+  "version": 1,
+  "overrides": {
+    "sandbox_defaults": {
+      "events": {
+        "record": [
+          {"category": "network", "kind": "dns", "outcomes": ["denied"]},
+          {"category": "network", "kind": "secret", "outcomes": ["blocked_and_terminated", "passthrough"]}
+        ]
+      }
+    }
+  }
+}
+```
+
+This example records DNS denials, secret blocks that trigger sandbox termination,
+and observed secret passthrough. Use `["network"]` to record network denials
+and logged or terminating secret blocks. The managed list replaces sandbox YAML,
+CLI, and SDK options. A new CLI invocation or SDK context reads the managed
+file. Existing sandboxes pick up the setting when restarted through that CLI
+or context.
+Deploy CLI and SDK versions that support this setting before relying on it.
+A supporting CLI or SDK checks runtime support before starting a sandbox or
+stopping it for restart.
+
+Use `msb events --category network --follow --json` to collect
+recorded events from the selected local home. See [Network policy events](/sandboxes/events#network-policy-events).
+
+### Limit event journal retention
+
+```json
+{
+  "version": 1,
+  "overrides": {
+    "events": {
+      "max_age": "7d",
+      "max_bytes": 1073741824
+    }
+  }
+}
+```
+
+Each supplied field overrides the corresponding user setting. The next recording
+launch applies the resolved limits to the home. Running recorders keep their
+existing file reservations. After a decrease, new recorders can join when
+their reservations fit within the new budget.
+See the [event journal configuration reference](/configuration#events).
+
 ### Keep credentials separate
 
 Employees can read `managed.json`. Distribute credential references rather than passwords or tokens, and provision the credentials separately. For registries, omit `auth` to preserve employee credentials, supply it to enforce an authentication configuration, or set it to `null` to require anonymous access. See the [registry example](/enterprise/corporate-networking#connect-to-private-registries).
+
+Use [`msb secret set`](/cli/secret-commands) to provision credentials in each employee's OS credential store. Remote profiles can refer to them with `keyring:dev.microsandbox.secret:<name>`; local sandbox secrets and proxy passwords use store references. Provision entries for the employee account that runs microsandbox, not the device manager's administrator account.
 
 ## Protect the policy file
 
