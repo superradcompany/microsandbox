@@ -56,6 +56,15 @@ struct State {
     ordinary_writer: Option<super::relay::ControlWriter>,
 }
 
+/// Failure while waiting for the relay's ordinary control writer to come online.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OrdinaryWriterWaitError {
+    /// Transport closed before or during wait.
+    Closed,
+    /// Startup did not finish registering the writer before the deadline.
+    TimedOut,
+}
+
 /// Shared by the trusted coordinator and relay, never exposed through the SDK socket.
 pub(crate) struct WorkloadControl {
     state: Mutex<State>,
@@ -145,7 +154,7 @@ impl WorkloadControl {
     pub(crate) async fn wait_for_ordinary_writer(
         &self,
         timeout: std::time::Duration,
-    ) -> Result<super::relay::ControlWriter, String> {
+    ) -> Result<super::relay::ControlWriter, OrdinaryWriterWaitError> {
         let wait = async {
             loop {
                 let changed = self.changed.notified();
@@ -154,7 +163,7 @@ impl WorkloadControl {
                 {
                     let state = self.state.lock().unwrap();
                     if state.closed {
-                        return Err("workload transport closed".into());
+                        return Err(OrdinaryWriterWaitError::Closed);
                     }
                     if state.ready.is_some()
                         && state.active
@@ -168,7 +177,7 @@ impl WorkloadControl {
         };
         tokio::time::timeout(timeout, wait)
             .await
-            .map_err(|_| "timed out waiting for guest transport readiness".to_string())?
+            .map_err(|_| OrdinaryWriterWaitError::TimedOut)?
     }
 
     /// Bootstrap may write directly before Ready. Every later ordinary write joins the same FIFO.

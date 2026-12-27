@@ -22,6 +22,7 @@
 use std::time::Duration;
 
 use microsandbox::{Sandbox, sandbox::SandboxStatus};
+use microsandbox_protocol::AGENT_RELAY_MAX_CLIENTS;
 use test_utils::msb_test;
 
 const IMAGE: &str = "ghcr.io/superradcompany/ci/alpine";
@@ -125,25 +126,31 @@ async fn graceful_stop_succeeds_when_agent_relay_is_full() {
         }
     }
 
+    let saturation_err = saturation_err.unwrap_or_else(|| {
+        panic!(
+            "expected agent relay to saturate at AGENT_RELAY_MAX_CLIENTS (held {})",
+            held.len()
+        )
+    });
     assert!(
-        saturation_err.is_some(),
-        "expected agent relay to saturate at AGENT_RELAY_MAX_CLIENTS (held {})",
-        held.len()
+        saturation_err.to_string().contains("early eof"),
+        "expected relay capacity exhaustion handshake error, got: {saturation_err}"
     );
     assert!(
-        held.len() >= 127,
-        "expected creator + 127 receivers to fill 128 relay slots, got {}",
+        held.len() >= AGENT_RELAY_MAX_CLIENTS as usize - 1,
+        "expected creator + {} receivers to fill {} relay slots, got {}",
+        AGENT_RELAY_MAX_CLIENTS - 1,
+        AGENT_RELAY_MAX_CLIENTS,
         held.len()
     );
 
     // A separate handle with no existing relay connection must still be able
-    // to gracefully stop the sandbox while all 128 relay slots are held.
+    // to gracefully stop the sandbox while all relay slots are held.
     let stopper = Sandbox::get(name).await.expect("get handle for stop");
     let stop_result = stopper.stop_with_timeout(Duration::from_secs(30)).await;
-    let status_after = Sandbox::get(name).await.ok().map(|s| s);
-    let observed_status = match status_after {
-        Some(s) => s.status().await.ok(),
-        None => None,
+    let observed_status = match Sandbox::get(name).await {
+        Ok(s) => s.status().await.ok(),
+        Err(_) => None,
     };
 
     drop(held);

@@ -6,7 +6,8 @@ import {
 import {
   CompactDisks, ControlClientError, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint,
   GetCapabilities, GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities,
-  GrowRootDisk, PauseRuntime, ResumeRuntime, SetCpuTarget, SetMemoryTarget, UpdateSecrets,
+  GrowRootDisk, PauseRuntime, ResumeRuntime, SetCpuTarget, SetMemoryTarget, ShutdownGuest,
+  UpdateSecrets,
   MiB, GiB, KiB, decodeCapabilities, decodeControlError, decodeCpuState, decodeHello,
   decodeMemoryState, decodeSecretsResult, decodeSecretsUpdate, decodeWelcome,
 } from "../src/index.js";
@@ -169,6 +170,13 @@ it("covers every generation-two operation with stable names and typed results", 
   expect(new GetRuntimeCapabilities().decode(
     frame("control.capabilities.result", capabilities, 1, 2),
   )).toMatchObject(capabilities);
+
+  const shutdown = new ShutdownGuest();
+  expect(shutdown.minGeneration).toBe(3);
+  expect(shutdown.message().type).toBe("control.shutdown");
+  expect(shutdown.decode(frame("control.shutdown.result", {}, 1, 3))).toEqual({});
+  expect(() => shutdown.decode(frame("control.shutdown.result", {}, 1, 2))).toThrow(ControlClientError);
+  expect(() => shutdown.jsonRequest()).toThrow(ControlClientError);
 });
 
 it("rejects malformed generation-two requests before transport admission", () => {

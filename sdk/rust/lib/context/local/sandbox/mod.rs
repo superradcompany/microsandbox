@@ -439,9 +439,8 @@ impl LocalContext {
                 "cannot gracefully stop paused sandbox {name:?}; resume it first or explicitly kill it"
             )));
         }
-        let shutdown_result = self.request_agent_shutdown(name, model.id).await;
+        self.request_agent_shutdown(name, model.id).await?;
         self.invalidate_control_session(model.id);
-        shutdown_result?;
         if model.status == SandboxStatus::Running {
             Self::mark_sandbox_draining_if_running(self.db().await?.write(), model.id).await?;
         }

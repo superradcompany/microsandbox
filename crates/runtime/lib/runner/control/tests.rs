@@ -44,6 +44,16 @@ struct FakeHost {
 
 impl Handler for FakeHost {
     fn handle(&self, request: ControlOperation, _generation: u8) -> Response {
+        if matches!(&request, ControlOperation::GuestShutdown) {
+            self.calls.lock().unwrap().push(u32::MAX - 1);
+            return Response {
+                json: JsonControlResponse {
+                    ok: true,
+                    ..Default::default()
+                },
+                framed: Reply::GuestShutdown,
+            };
+        }
         if matches!(&request, ControlOperation::Pause(_)) {
             self.calls.lock().unwrap().push(u32::MAX);
             return Response {
@@ -532,6 +542,29 @@ async fn generation_two_dispatches_typed_operations_and_generation_one_refuses_t
     drop(old);
     old_server.await.unwrap().unwrap();
     assert_eq!(*host.calls.lock().unwrap(), [u32::MAX]);
+}
+
+#[tokio::test]
+async fn generation_three_dispatches_shutdown_and_generation_two_refuses_it() {
+    let (host, dispatcher) = dispatcher(true);
+    let (mut current, current_server) = connection(&dispatcher);
+    assert_eq!(handshake_generation(&mut current, 64, 3).await, 3);
+    request_at(&mut current, 3, 1, 0, "control.shutdown", &Empty {}).await;
+    let reply = response(&mut current).await;
+    assert_eq!((reply.v, reply.t.as_str()), (3, "control.shutdown.result"));
+    let _: Empty = reply.payload().unwrap();
+    drop(current);
+    current_server.await.unwrap().unwrap();
+
+    let (mut old, old_server) = connection(&dispatcher);
+    assert_eq!(handshake_generation(&mut old, 64, 2).await, 2);
+    request_at(&mut old, 2, 1, 0, "control.shutdown", &Empty {}).await;
+    let refusal: ControlError = response(&mut old).await.payload().unwrap();
+    assert_eq!(refusal.code, "unsupported_operation");
+    assert_eq!(refusal.effect, ErrorEffect::None);
+    drop(old);
+    old_server.await.unwrap().unwrap();
+    assert_eq!(*host.calls.lock().unwrap(), [u32::MAX - 1]);
 }
 
 #[tokio::test]
