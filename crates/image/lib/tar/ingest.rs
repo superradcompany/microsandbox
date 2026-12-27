@@ -760,6 +760,14 @@ fn handle_hardlink(
                 String::from_utf8_lossy(target_path)
             )));
         }
+        // A whiteout marks a deleted file. A copy of it would delete a second one.
+        Some(TreeNode::CharDevice(dev))
+            if dev.major == WHITEOUT_MAJOR && dev.minor == WHITEOUT_MINOR =>
+        {
+            return Err(IngestError::HardlinkTarget(
+                String::from_utf8_lossy(target_path).into_owned(),
+            ));
+        }
         // Layer tars also hard link symlinks and special files.
         Some(node) => node.clone(),
         None => {
@@ -1409,6 +1417,32 @@ mod tests {
                 _ => panic!("expected symlink"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ingest_hardlink_to_whiteout() {
+        // A whiteout deletes a file of a lower layer, so there is nothing to link to.
+        let data = build_tar(|b| {
+            for (path, entry_type, link_name) in [
+                (".wh.gone.txt", sync_tar::EntryType::Regular, None),
+                ("link.txt", sync_tar::EntryType::Link, Some("gone.txt")),
+            ] {
+                let mut header = sync_tar::Header::new_gnu();
+                header.set_path(path).unwrap();
+                header.set_size(0);
+                header.set_entry_type(entry_type);
+                if let Some(name) = link_name {
+                    header.set_link_name(name).unwrap();
+                }
+                header.set_mode(0o644);
+                header.set_cksum();
+                b.append(&header, &[] as &[u8]).unwrap();
+            }
+        });
+
+        let limits = ResourceLimits::default();
+        let result = ingest_tar(std::io::Cursor::new(data), &limits, None).await;
+        assert!(matches!(result, Err(IngestError::HardlinkTarget(_))));
     }
 
     #[tokio::test]
