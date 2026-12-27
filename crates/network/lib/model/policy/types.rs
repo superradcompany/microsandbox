@@ -245,8 +245,9 @@ pub struct PortRange {
 pub enum HostnameSource<'a> {
     /// Hostname the client sent in its TLS handshake, normalized for matching.
     Sni(&'a str),
-    /// Authority of a plain-HTTP request. Matches like [`Self::Sni`], but an
-    /// address accepted only by SNI revalidation does not count for it.
+    /// Authority of a plain-HTTP request. Matches like [`Self::Sni`], but only an
+    /// unexpired DNS answer binds an address to it, never an SNI revalidation
+    /// within the grace period.
     HttpAuthority(&'a str),
     /// The client supplied no hostname; use only unexpired DNS answers.
     CacheOnly,
@@ -256,7 +257,7 @@ pub enum HostnameSource<'a> {
 }
 
 impl HostnameSource<'_> {
-    /// Short label for tracing tags (`"sni"`, `"cache"`, `"deferred"`).
+    /// Short label for tracing tags (`"sni"`, `"http-authority"`, `"cache"`, `"deferred"`).
     pub fn label(&self) -> &'static str {
         match self {
             HostnameSource::Sni(_) => "sni",
@@ -744,7 +745,9 @@ impl NetworkPolicy {
     ///
     /// An app may keep using an IP after its DNS answer expires. If the client
     /// sends an allowed hostname in SNI, look it up again and check the rules
-    /// with the fresh answer. Without SNI, only unexpired DNS answers can help.
+    /// with the fresh answer. A plain-HTTP authority is looked up the same way, but
+    /// the DNS revalidation grace period does not apply to it. Without either name,
+    /// only unexpired DNS answers can help.
     ///
     /// Capture the winning rule together with the decision, including after DNS
     /// revalidation. A second lookup could see an expired or replaced DNS pin.
@@ -772,7 +775,8 @@ impl NetworkPolicy {
             return evaluation;
         }
 
-        let HostnameSource::Sni(hostname) = source else {
+        let (HostnameSource::Sni(hostname) | HostnameSource::HttpAuthority(hostname)) = source
+        else {
             return evaluation;
         };
 
@@ -794,7 +798,14 @@ impl NetworkPolicy {
             let Some(forwarder) = DnsForwarder::wait(forwarder.clone()).await else {
                 return evaluate();
             };
-            if !forwarder.revalidate_hostname(hostname, dst.ip()).await {
+            let revalidated = if matches!(source, HostnameSource::HttpAuthority(_)) {
+                forwarder
+                    .revalidate_http_authority(hostname, dst.ip())
+                    .await
+            } else {
+                forwarder.revalidate_hostname(hostname, dst.ip()).await
+            };
+            if !revalidated {
                 return (EgressEvaluation::Deny, false);
             }
             evaluate()

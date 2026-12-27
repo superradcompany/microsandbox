@@ -142,6 +142,19 @@ enum DnsQueryPurpose {
     Revalidation,
 }
 
+/// Outcome of refreshing the DNS binding between a hostname and an address.
+enum BindingRevalidation {
+    /// An unexpired DNS answer binds the address to the hostname.
+    Bound,
+    /// The hostname resolved within policy, but only to other addresses.
+    OtherAddresses {
+        family: ResolvedHostnameFamily,
+        ttl: Duration,
+    },
+    /// The lookup failed, was blocked, or its answer could not be used.
+    Failed,
+}
+
 /// One configured upstream and its per-transport clients.
 struct ConfiguredUpstream {
     /// SocketAddr of this upstream — needed to build `tcp` on demand
@@ -209,26 +222,62 @@ impl DnsForwarder {
     /// the lookup fails or the answer is blocked. An answer without `addr`
     /// still succeeds if an earlier filtered answer bound `addr` to `hostname`
     /// within the revalidation grace period.
+    ///
+    /// Only for names from TLS SNI; plain HTTP uses
+    /// [`Self::revalidate_http_authority`].
     pub(crate) async fn revalidate_hostname(&self, hostname: &str, addr: IpAddr) -> bool {
         let addr = normalize_ip_addr(addr);
+        if self.shared.sni_renewed_hostname(addr, hostname) {
+            return true;
+        }
+
+        match self.revalidate_binding(hostname, addr).await {
+            BindingRevalidation::Bound => true,
+            // Load-balancing resolvers may answer with another member of the same
+            // pool while the client still uses the address it cached. The name
+            // still resolves and is still allowed, so accept an address an earlier
+            // filtered answer bound to it within the revalidation grace period.
+            BindingRevalidation::OtherAddresses { family, ttl } => self
+                .shared
+                .renew_recent_resolved_hostname(hostname, family, addr, ttl),
+            BindingRevalidation::Failed => false,
+        }
+    }
+
+    /// Check whether a plain-HTTP authority still resolves to `addr`.
+    ///
+    /// Like [`Self::revalidate_hostname`], but the fresh answer must contain
+    /// `addr`: the grace period and earlier SNI revalidations do not count,
+    /// because no TLS handshake proves the server's identity.
+    pub(crate) async fn revalidate_http_authority(&self, hostname: &str, addr: IpAddr) -> bool {
+        matches!(
+            self.revalidate_binding(hostname, normalize_ip_addr(addr))
+                .await,
+            BindingRevalidation::Bound
+        )
+    }
+
+    /// Look for an ordinary DNS binding of `addr` to `hostname`, refreshing it
+    /// through the policy-filtered resolver when it is missing.
+    async fn revalidate_binding(&self, hostname: &str, addr: IpAddr) -> BindingRevalidation {
         let Ok(name) = Name::from_ascii(hostname) else {
-            return false;
+            return BindingRevalidation::Failed;
         };
         let family = match addr {
             IpAddr::V4(_) => ResolvedHostnameFamily::Ipv4,
             IpAddr::V6(_) => ResolvedHostnameFamily::Ipv6,
         };
-        if self
-            .shared
-            .any_resolved_hostname(addr, |candidate| candidate == hostname)
-            || self.shared.sni_renewed_hostname(addr, hostname)
-        {
-            return true;
+        let is_bound = || {
+            self.shared
+                .any_resolved_hostname(addr, |candidate| candidate == hostname)
+        };
+        if is_bound() {
+            return BindingRevalidation::Bound;
         }
 
         let query = Self::build_address_query(name, family);
         let Ok(raw) = query.to_bytes() else {
-            return false;
+            return BindingRevalidation::Failed;
         };
         let Some(response) = self
             .forward_query(
@@ -240,10 +289,10 @@ impl DnsForwarder {
             )
             .await
         else {
-            return false;
+            return BindingRevalidation::Failed;
         };
         let Ok(mut response) = Message::from_bytes(&response) else {
-            return false;
+            return BindingRevalidation::Failed;
         };
         if response.metadata.truncation {
             let Some(bytes) = self
@@ -256,10 +305,10 @@ impl DnsForwarder {
                 )
                 .await
             else {
-                return false;
+                return BindingRevalidation::Failed;
             };
             let Ok(complete) = Message::from_bytes(&bytes) else {
-                return false;
+                return BindingRevalidation::Failed;
             };
             response = complete;
         }
@@ -267,23 +316,20 @@ impl DnsForwarder {
         let Some((addresses, ttl)) =
             extract_addrs_and_ttl(&response, family, query.queries[0].name())
         else {
-            return false;
+            return BindingRevalidation::Failed;
         };
-        if addresses
+        if !addresses
             .into_iter()
             .any(|ip| normalize_ip_addr(ip) == addr)
         {
-            return self
-                .shared
-                .any_resolved_hostname(addr, |candidate| candidate == hostname);
+            return BindingRevalidation::OtherAddresses { family, ttl };
         }
 
-        // Load-balancing resolvers may answer with another member of the same
-        // pool while the client still uses the address it cached. The name
-        // still resolves and is still allowed, so accept an address an earlier
-        // filtered answer bound to it within the revalidation grace period.
-        self.shared
-            .renew_recent_resolved_hostname(hostname, family, addr, ttl)
+        if is_bound() {
+            BindingRevalidation::Bound
+        } else {
+            BindingRevalidation::Failed
+        }
     }
 
     /// Process a single raw DNS query: parse, apply block list, select
@@ -2101,6 +2147,74 @@ mod tests {
             reconnect().await,
             (EgressEvaluation::Deny, false),
             "a guest lookup without addresses ends the grace period"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_authority_revalidation_requires_the_address_in_the_fresh_answer() {
+        use crate::policy::{EgressEvaluation, HostnameSource};
+
+        let cached = Ipv4Addr::new(198, 51, 100, 23);
+        let rotated = Ipv4Addr::new(198, 51, 100, 24);
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = socket.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0; 4096];
+            // Plain HTTP, TLS reconnect, plain HTTP twice.
+            for answer in [rotated, rotated, rotated, cached] {
+                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let query = Message::from_bytes(&buf[..len]).unwrap();
+                let mut response = make_response(&query);
+                response.add_answer(Record::from_rdata(
+                    query.queries[0].name().clone(),
+                    60,
+                    RData::A(A::from(answer)),
+                ));
+                socket
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let forwarder = forwarder_over(&[upstream]).await;
+        let policy = NetworkPolicy::none().allow_domain("example.com").unwrap();
+        let (_sender, handle) = watch::channel(Some(forwarder.clone()));
+        let connect = |port, source| {
+            let dst = SocketAddr::new(cached.into(), port);
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                policy.evaluate_tcp_egress(dst, &forwarder.shared, source, &handle),
+            )
+        };
+        let http = HostnameSource::HttpAuthority("example.com");
+        let tls = HostnameSource::Sni("example.com");
+        assert!(forwarder.shared.cache_resolved_hostname(
+            "example.com",
+            ResolvedHostnameFamily::Ipv4,
+            [cached.into()],
+            Duration::ZERO,
+        ));
+
+        assert_eq!(
+            connect(80, http).await.unwrap(),
+            (EgressEvaluation::Deny, false),
+            "the grace period must not authorize plain HTTP"
+        );
+        assert_eq!(
+            connect(443, tls).await.unwrap(),
+            (EgressEvaluation::Allow, true),
+            "the grace period still covers TLS"
+        );
+        assert_eq!(
+            connect(80, http).await.unwrap(),
+            (EgressEvaluation::Deny, false),
+            "plain HTTP must not borrow the TLS renewal"
+        );
+        assert_eq!(
+            connect(80, http).await.unwrap(),
+            (EgressEvaluation::Allow, true),
+            "a fresh answer containing the address authorizes plain HTTP"
         );
         server.await.unwrap();
     }
