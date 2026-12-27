@@ -23,6 +23,8 @@ use microsandbox::sandbox::{
 use microsandbox::{SandboxConfig, SandboxConfigPatch};
 use microsandbox_image::RegistryAuth;
 use microsandbox_types::HttpDenyResponseFormat;
+#[cfg(feature = "net")]
+use microsandbox_types::MAX_DNS_EXPIRY_GRACE_SECS;
 use microsandbox_types_macros::ConfigPatch;
 use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -445,6 +447,7 @@ struct NetworkConfigInput {
     max_tcp_connections: Option<usize>,
     max_udp_connections: Option<usize>,
     tcp_accept_queue_size: Option<u32>,
+    dns_expiry_grace_secs: Option<u64>,
     max_inbound_tcp_connections: Option<usize>,
     #[config_patch(nested)]
     http: Option<HttpInput>,
@@ -2192,6 +2195,14 @@ fn materialize_network_patch(
         microsandbox_network::config::TcpAcceptQueueSize::try_from(size)?;
         patch = patch.tcp_accept_queue_size(size);
     }
+    if let Some(secs) = input.dns_expiry_grace_secs {
+        if secs > MAX_DNS_EXPIRY_GRACE_SECS {
+            anyhow::bail!(
+                "network.dns_expiry_grace_secs must be between 0 and {MAX_DNS_EXPIRY_GRACE_SECS}"
+            );
+        }
+        patch = patch.dns_expiry_grace_secs(secs);
+    }
     if let Some(http) = input.http {
         let mut value = HttpConfigPatch::new();
         if let Some(enabled) = http.deny_response {
@@ -2559,6 +2570,28 @@ mod tests {
                 serde_json::from_value::<NetworkInput>(serde_json::json!({"proxy":value})).is_err()
             );
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn network_config_dns_expiry_grace_keeps_zero_and_rejects_values_above_the_maximum() {
+        let input = |value: u64| -> NetworkInput {
+            serde_json::from_value(serde_json::json!({ "dns_expiry_grace_secs": value })).unwrap()
+        };
+
+        for valid in [0, 3600] {
+            let mut network = microsandbox_types::NetworkSpec::default();
+            materialize_network_patch(Some(&input(valid)), None, None)
+                .unwrap()
+                .apply_to(&mut network);
+            assert_eq!(network.dns_expiry_grace_secs, Some(valid));
+        }
+
+        let error = materialize_network_patch(Some(&input(3601)), None, None).unwrap_err();
+        assert!(
+            error.to_string().contains("dns_expiry_grace_secs"),
+            "{error}"
+        );
     }
 
     #[cfg(feature = "net")]
