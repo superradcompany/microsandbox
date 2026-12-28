@@ -251,19 +251,26 @@ All mount kinds accept `readonly`, `noexec`, `nosuid`, and `nodev`. `stat_virtua
 
 Every `target` must be an absolute guest path, such as `/root/project`. microsandbox does not expand `~`.
 
-Named mounts in a Sandboxfile do not accept `kind`, `size`, or `quota`. To mount a disk-backed named volume, create it first with [`msb volume create`](/cli/volume-commands#msb-volume-create), then reference it by name:
+A named mount uses an existing volume unless `create` says otherwise. Set `create: ensure-exists` to create a missing volume, or `create: create` to fail when the volume already exists. Both accept storage options:
 
 <CodeGroup>
-```bash Shell
-msb volume create docker-data --kind disk --size 20G
-```
-
 ```yaml YAML
 mounts:
   - named: docker-data
     target: "/var/lib/docker"
+    create: ensure-exists
+    kind: disk
+    size: "20G"
+  - named: package-cache
+    target: "/var/cache/packages"
+    create: ensure-exists
+    quota: "2G"
 ```
 </CodeGroup>
+
+`kind` is `dir` (the default) or `disk`. A disk volume requires `size`. A directory volume accepts `quota` instead.
+
+With `ensure-exists`, an existing volume must match the requested `kind`, `size`, and `quota`. microsandbox reports a mismatch and does not resize the volume.
 
 ### Rootfs patches
 
