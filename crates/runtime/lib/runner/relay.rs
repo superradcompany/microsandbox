@@ -8144,7 +8144,7 @@ mod tests {
 
         let id = 53;
         let max_records = (BULK_WRITE_FLOW_CAPACITY / PAYLOAD.len()) as u64;
-        let budget = Arc::new(Semaphore::new(BULK_WRITE_FLOW_CAPACITY + PAYLOAD.len()));
+        let budget = Arc::new(Semaphore::new(BULK_WRITE_FLOW_CAPACITY + 2 * PAYLOAD.len()));
         let mut merger = GuestFrameMerger::default();
         merger.register(TEST_INCARNATION, id).unwrap();
         for record in 0..max_records {
