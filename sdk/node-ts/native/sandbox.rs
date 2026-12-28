@@ -1907,7 +1907,7 @@ mod tests {
     #[test]
     fn log_date_filters_preserve_pre_epoch_milliseconds_and_reject_invalid_dates() {
         assert_eq!(
-            ms_to_datetime(-1),
+            ms_to_datetime(-1.0),
             chrono::DateTime::from_timestamp_millis(-1)
         );
         assert!(ms_to_datetime(f64::NAN).is_none());
