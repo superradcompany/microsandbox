@@ -22,8 +22,7 @@ use microsandbox_protocol::bootstrap::GuestBootstrap;
 use microsandbox_protocol::bulk::{
     BULK_HEADER_SIZE, BULK_PROTOCOL_VERSION, BulkCancel, BulkCancelReason, BulkCredit, BulkFinish,
     BulkFlow, BulkKind, BulkRecord, DEFAULT_BULK_WINDOW, DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
-    DEFAULT_FILESYSTEM_BULK_WINDOW, MAX_BULK_RECORD_PAYLOAD, MAX_BULK_WINDOW,
-    MIN_BULK_RECORD_PAYLOAD,
+    DEFAULT_FILESYSTEM_BULK_WINDOW, MAX_BULK_RECORD_PAYLOAD, MIN_BULK_RECORD_PAYLOAD,
 };
 use microsandbox_protocol::codec::{self, DecodedFrame, MAX_FRAME_SIZE};
 use microsandbox_protocol::core::{
@@ -118,7 +117,7 @@ const BULK_SCHEDULER_QUANTUM: usize = 256 * 1024;
 const BULK_SCHEDULER_MAX_BURST: usize = MAX_BULK_RECORD_PAYLOAD as usize;
 
 /// Maximum bytes queued for one correlation outside the console backend.
-const BULK_SCHEDULER_FLOW_CAPACITY: usize = MAX_BULK_WINDOW as usize;
+const BULK_SCHEDULER_FLOW_CAPACITY: usize = DEFAULT_FILESYSTEM_BULK_WINDOW as usize;
 
 /// Maximum active bulk correlations owned by one relay client.
 const BULK_SCHEDULER_MAX_FLOWS_PER_CLIENT: usize = 64;

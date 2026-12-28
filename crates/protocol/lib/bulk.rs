@@ -38,11 +38,11 @@ pub const DEFAULT_BULK_WINDOW: u64 = 8 * 1024 * 1024;
 
 /// Default receive window granted to one filesystem bulk flow.
 ///
-/// Uses the full generation-8 window so streaming file transfers keep high
-/// bandwidth-delay-product links (e.g. WAN cloud relays) saturated without
-/// stalling on credit refills. TCP retains [`DEFAULT_BULK_WINDOW`] for
+/// Doubles [`DEFAULT_BULK_WINDOW`] to keep high bandwidth-delay-product links
+/// (e.g. WAN cloud relays) saturated without letting one flow occupy the entire
+/// 32 MiB aggregate lane budget. TCP retains [`DEFAULT_BULK_WINDOW`] for
 /// interactive latency and fairness.
-pub const DEFAULT_FILESYSTEM_BULK_WINDOW: u64 = MAX_BULK_WINDOW;
+pub const DEFAULT_FILESYSTEM_BULK_WINDOW: u64 = 16 * 1024 * 1024;
 
 /// Largest receive window generation 8 permits.
 pub const MAX_BULK_WINDOW: u64 = 32 * 1024 * 1024;
