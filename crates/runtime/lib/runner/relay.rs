@@ -183,7 +183,7 @@ const AGENT_WRITE_CONTROL_BYTES: usize = 8 * 1024 * 1024;
 const BULK_WRITE_BYTE_CAPACITY: usize = 32 * 1024 * 1024;
 
 /// Maximum bytes queued for one bulk correlation.
-const BULK_WRITE_FLOW_CAPACITY: usize = 8 * 1024 * 1024;
+const BULK_WRITE_FLOW_CAPACITY: usize = MAX_BULK_WINDOW as usize;
 
 /// Per-correlation deficit increment for the bulk lane.
 const BULK_WRITE_QUANTUM: usize = 256 * 1024;

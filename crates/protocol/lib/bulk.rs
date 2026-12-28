@@ -36,6 +36,14 @@ pub const MAX_BULK_RECORD_PAYLOAD: u32 = DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD;
 /// Default receive window granted to one bulk flow.
 pub const DEFAULT_BULK_WINDOW: u64 = 8 * 1024 * 1024;
 
+/// Default receive window granted to one filesystem bulk flow.
+///
+/// Uses the full generation-8 window so streaming file transfers keep high
+/// bandwidth-delay-product links (e.g. WAN cloud relays) saturated without
+/// stalling on credit refills. TCP retains [`DEFAULT_BULK_WINDOW`] for
+/// interactive latency and fairness.
+pub const DEFAULT_FILESYSTEM_BULK_WINDOW: u64 = MAX_BULK_WINDOW;
+
 /// Largest receive window generation 8 permits.
 pub const MAX_BULK_WINDOW: u64 = 32 * 1024 * 1024;
 
@@ -313,7 +321,10 @@ impl BulkFlow {
 impl BulkOffer {
     /// Build the default offer for a filesystem read.
     pub fn filesystem_read() -> Self {
-        Self::new(DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD, DEFAULT_BULK_WINDOW)
+        Self::new(
+            DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
+            DEFAULT_FILESYSTEM_BULK_WINDOW,
+        )
     }
 
     /// Build the default offer for a filesystem write.
@@ -713,12 +724,20 @@ mod tests {
             DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD
         );
         assert_eq!(
+            BulkOffer::filesystem_read().guest_to_host_credit_limit,
+            DEFAULT_FILESYSTEM_BULK_WINDOW
+        );
+        assert_eq!(
             BulkOffer::filesystem_write().max_record_payload,
             DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD
         );
         assert_eq!(
             BulkOffer::tcp().max_record_payload,
             DEFAULT_BULK_RECORD_PAYLOAD
+        );
+        assert_eq!(
+            BulkOffer::tcp().guest_to_host_credit_limit,
+            DEFAULT_BULK_WINDOW
         );
     }
 

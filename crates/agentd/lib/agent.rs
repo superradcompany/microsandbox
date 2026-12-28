@@ -22,7 +22,8 @@ use microsandbox_protocol::bootstrap::GuestBootstrap;
 use microsandbox_protocol::bulk::{
     BULK_HEADER_SIZE, BULK_PROTOCOL_VERSION, BulkCancel, BulkCancelReason, BulkCredit, BulkFinish,
     BulkFlow, BulkKind, BulkRecord, DEFAULT_BULK_WINDOW, DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
-    MAX_BULK_RECORD_PAYLOAD, MIN_BULK_RECORD_PAYLOAD,
+    DEFAULT_FILESYSTEM_BULK_WINDOW, MAX_BULK_RECORD_PAYLOAD, MAX_BULK_WINDOW,
+    MIN_BULK_RECORD_PAYLOAD,
 };
 use microsandbox_protocol::codec::{self, DecodedFrame, MAX_FRAME_SIZE};
 use microsandbox_protocol::core::{
@@ -117,7 +118,7 @@ const BULK_SCHEDULER_QUANTUM: usize = 256 * 1024;
 const BULK_SCHEDULER_MAX_BURST: usize = MAX_BULK_RECORD_PAYLOAD as usize;
 
 /// Maximum bytes queued for one correlation outside the console backend.
-const BULK_SCHEDULER_FLOW_CAPACITY: usize = 8 * 1024 * 1024;
+const BULK_SCHEDULER_FLOW_CAPACITY: usize = MAX_BULK_WINDOW as usize;
 
 /// Maximum active bulk correlations owned by one relay client.
 const BULK_SCHEDULER_MAX_FLOWS_PER_CLIENT: usize = 64;
@@ -128,9 +129,9 @@ const BULK_READER_MAX_RECORDS_PER_TURN: usize = 64;
 /// Payload bytes processed before the bulk reader yields on a one-vCPU guest.
 const BULK_READER_MAX_BYTES_PER_TURN: usize = 1024 * 1024;
 
-/// Enough data slots for the default byte window at the smallest negotiated record size.
+/// Enough data slots for the default filesystem byte window at the smallest negotiated record size.
 const FS_BULK_INPUT_ITEM_CAPACITY: usize =
-    DEFAULT_BULK_WINDOW as usize / MIN_BULK_RECORD_PAYLOAD as usize;
+    DEFAULT_FILESYSTEM_BULK_WINDOW as usize / MIN_BULK_RECORD_PAYLOAD as usize;
 
 /// Aggregate host-to-guest payload retained across every relay client and bulk destination.
 const BULK_INPUT_BYTE_CAPACITY: usize = 32 * 1024 * 1024;
