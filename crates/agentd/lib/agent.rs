@@ -21,7 +21,7 @@ use microsandbox_protocol::AGENT_TRANSPORT_DUAL_PORT_CMDLINE;
 use microsandbox_protocol::bootstrap::GuestBootstrap;
 use microsandbox_protocol::bulk::{
     BULK_HEADER_SIZE, BULK_PROTOCOL_VERSION, BulkCancel, BulkCancelReason, BulkCredit, BulkFinish,
-    BulkFlow, BulkKind, BulkRecord, DEFAULT_BULK_WINDOW, DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
+    BulkFlow, BulkKind, BulkRecord, DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
     DEFAULT_FILESYSTEM_BULK_WINDOW, MAX_BULK_RECORD_PAYLOAD, MIN_BULK_RECORD_PAYLOAD,
 };
 use microsandbox_protocol::codec::{self, DecodedFrame, MAX_FRAME_SIZE};
@@ -4601,7 +4601,7 @@ mod tests {
     use std::os::fd::OwnedFd;
 
     use bytes::Bytes;
-    use microsandbox_protocol::bulk::BulkOffer;
+    use microsandbox_protocol::bulk::{BulkOffer, DEFAULT_BULK_WINDOW};
     use microsandbox_protocol::fs::{FsOp, FsOpenOptions, FsResponseData};
     use microsandbox_protocol::transport::relay_client_id_range;
     use microsandbox_protocol::{exec::ExecLimits, message::PROTOCOL_VERSION};
