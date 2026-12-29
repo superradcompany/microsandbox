@@ -831,6 +831,24 @@ describe("NetworkBuilder secret passthrough", () => {
   );
 });
 
+describe("NetworkBuilder.build() field names", () => {
+  it("returns the fields its declared type names", () => {
+    const cfg = new NetworkBuilder()
+      .trustHostCAs(true)
+      .secretViolationAction("block-and-terminate")
+      .tls((t) => t.blockQuic(false).interceptCaCert("ca.pem").interceptCaKey("ca.key"))
+      .build();
+
+    expect(cfg.trustHostCas).toBe(true);
+    expect(cfg).not.toHaveProperty("trustHostCAs");
+    expect(cfg.secrets.violationAction).toBe("block-and-terminate");
+    expect(cfg).not.toHaveProperty("secretViolationAction");
+    expect(cfg.tls?.blockQuicOnIntercept).toBe(false);
+    expect(cfg.tls?.interceptCa.certPath).toBe("ca.pem");
+    expect(cfg.tls).not.toHaveProperty("blockQuic");
+  });
+});
+
 describe("NetworkBuilder ports", () => {
   it("keeps loopback default and supports explicit bind addresses", () => {
     const cfg = new NetworkBuilder()

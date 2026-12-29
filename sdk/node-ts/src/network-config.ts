@@ -30,15 +30,16 @@ export interface ScopedVerifyUpstream {
 
 /** TLS interception configuration. */
 export interface TlsConfig {
+  readonly enabled: boolean;
   readonly bypass: readonly string[];
   readonly verifyUpstream: boolean | null;
   readonly interceptedPorts: readonly number[];
-  readonly blockQuic: boolean | null;
-  readonly upstreamCaCertPaths: readonly string[];
-  readonly scopedUpstreamCaCerts: readonly ScopedUpstreamCaCert[];
+  readonly blockQuicOnIntercept: boolean;
+  readonly upstreamCaCert: readonly string[];
+  readonly scopedUpstreamCaCert: readonly ScopedUpstreamCaCert[];
   readonly scopedVerifyUpstream: readonly ScopedVerifyUpstream[];
-  readonly interceptCaCertPath: string | null;
-  readonly interceptCaKeyPath: string | null;
+  readonly interceptCa: { readonly certPath: string | null; readonly keyPath: string | null };
+  readonly cache: { readonly capacity: number; readonly validityHours: number };
 }
 
 /** One token bucket of a rate limiter: starts full, refills continuously. */
@@ -95,11 +96,11 @@ export const SecretSource = {
 export interface SecretEntry {
   readonly envVar: string;
   readonly value: string;
-  readonly placeholder: string | null;
-  readonly allowedHosts: readonly string[];
-  readonly allowedHostPatterns: readonly string[];
-  readonly allowAnyHost: boolean;
-  readonly passthroughHosts: readonly string[];
+  readonly source?: SecretSource;
+  readonly placeholder: string;
+  readonly allowedHosts: readonly ("any" | { readonly exact: string } | { readonly wildcard: string })[];
+  readonly passthroughHosts: SecretEntry["allowedHosts"];
+  readonly violationAction?: ViolationAction;
   readonly requireTlsIdentity: boolean;
   readonly substitution: SecretSubstitution;
 }
@@ -135,8 +136,10 @@ export interface NetworkConfig {
   readonly policy: NetworkPolicy | null;
   readonly dns: DnsConfig | null;
   readonly tls: TlsConfig | null;
-  readonly secrets: readonly SecretEntry[];
-  readonly secretViolationAction: ViolationAction | null;
+  readonly secrets: {
+    readonly secrets: readonly SecretEntry[];
+    readonly violationAction: ViolationAction;
+  };
   /** @deprecated Use maxTcpConnections instead. */
   readonly maxConnections: number | null;
   readonly maxTcpConnections: number | null;
@@ -156,7 +159,7 @@ export interface NetworkConfig {
     readonly mtu?: number | null;
   };
   readonly nat64Prefixes: readonly string[];
-  readonly trustHostCAs: boolean;
+  readonly trustHostCas: boolean;
   /** Canonical proxy configuration for outbound connections. */
   readonly outboundProxy: OutboundProxy | null;
   /**
