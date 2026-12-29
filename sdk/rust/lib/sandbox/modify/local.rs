@@ -14,6 +14,7 @@ use microsandbox_control_client::{
 };
 use microsandbox_protocol::resize::ResizeTarget;
 use microsandbox_runtime::control::{SecretLiveChange, SecretValue};
+use microsandbox_types::network_event::EventRecordingSelector;
 use microsandbox_types::secret_plan::{
     self, DesiredSecret, RunningSecret, SecretPlanCapability, SecretPlanInput, SecretPlanStatus,
     SecretSettings,
@@ -473,7 +474,7 @@ pub(super) async fn dry_run(
     } else {
         false
     };
-    let mut plan = build_plan(
+    let mut plan = build_plan_with_recording_policy(
         builder.name.clone(),
         status,
         &config,
@@ -482,6 +483,10 @@ pub(super) async fn dry_run(
         env_removal,
         builder.patch.clone(),
         builder.policy,
+        builder
+            .backend
+            .as_local()
+            .and_then(LocalContext::managed_event_selectors),
     );
     let restart_required =
         preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
@@ -644,7 +649,7 @@ pub(super) async fn apply(
     let env_removal = label_owner
         .as_ref()
         .is_some_and(LabelUpdateOwner::supports_guest_exec_defaults);
-    let mut plan = build_plan(
+    let mut plan = build_plan_with_recording_policy(
         builder.name.clone(),
         status,
         &config,
@@ -653,6 +658,10 @@ pub(super) async fn apply(
         env_removal,
         builder.patch.clone(),
         builder.policy,
+        builder
+            .backend
+            .as_local()
+            .and_then(LocalContext::managed_event_selectors),
     );
     let restart_required =
         preflight_mount_changes(&mut builder, &mut plan, status, &config, active.as_ref()).await?;
@@ -1309,8 +1318,7 @@ async fn reload_session_config(
     Some(SandboxConfig::running_or_saved(active, saved))
 }
 
-/// Classify requested changes as live, deferred, or conflicting without applying them.
-/// Uses both desired and running settings, plus the runtime's available controls.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_plan(
     name: String,
@@ -1321,6 +1329,33 @@ fn build_plan(
     live_env_removal: bool,
     patch: SandboxModificationPatch,
     policy: ModificationPolicy,
+) -> SandboxModificationPlan {
+    build_plan_with_recording_policy(
+        name,
+        status,
+        config,
+        active,
+        live,
+        live_env_removal,
+        patch,
+        policy,
+        None,
+    )
+}
+
+/// Classify requested changes as live, deferred, or conflicting without applying them.
+/// Uses desired and running settings, the runtime's available controls, and managed recording.
+#[allow(clippy::too_many_arguments)]
+fn build_plan_with_recording_policy(
+    name: String,
+    status: SandboxStatus,
+    config: &SandboxConfig,
+    active: Option<&SandboxConfig>,
+    live: LiveControl,
+    live_env_removal: bool,
+    patch: SandboxModificationPatch,
+    policy: ModificationPolicy,
+    managed_recording: Option<&[EventRecordingSelector]>,
 ) -> SandboxModificationPlan {
     let mut changes = Vec::new();
     let mut conflicts = Vec::new();
@@ -1361,6 +1396,7 @@ fn build_plan(
         live_env_removal,
         &patch,
         policy,
+        managed_recording,
         &mut changes,
         &mut warnings,
     );
@@ -2938,6 +2974,7 @@ fn push_spec_changes(
     live_env_removal: bool,
     patch: &SandboxModificationPatch,
     policy: ModificationPolicy,
+    managed_recording: Option<&[EventRecordingSelector]>,
     changes: &mut Vec<PlannedChange>,
     warnings: &mut Vec<ModificationWarning>,
 ) {
@@ -2949,11 +2986,13 @@ fn push_spec_changes(
     if let Some(selectors) = patch.events.record.as_deref() {
         let saved = config.spec.events.record.as_deref();
         let running = reconcile.and_then(|config| config.spec.events.record.as_deref());
-        let running_stale = reconcile.is_some() && running.unwrap_or_default() != selectors;
+        let effective = managed_recording.unwrap_or(selectors);
+        let running_stale = reconcile.is_some() && running.unwrap_or_default() != effective;
         if saved != Some(selectors) || running_stale {
             let previous = if running_stale { running } else { saved };
+            let next = if running_stale { effective } else { selectors };
             let before = previous.and_then(|selectors| serde_json::to_string(selectors).ok());
-            let after = serde_json::to_string(selectors).ok();
+            let after = serde_json::to_string(next).ok();
             let mut change = spec_change(
                 "events.record",
                 change_kind_for(previous.is_some()),

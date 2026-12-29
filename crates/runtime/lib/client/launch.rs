@@ -152,6 +152,7 @@ pub struct LaunchCapabilities {
     pub network_policy_events: bool,
 
     /// The runtime applies the host's label recording policy to structured logs and policy events.
+    /// This also identifies support for the structured `recording` launch handoff.
     #[serde(default)]
     pub label_recording_policy: bool,
 }

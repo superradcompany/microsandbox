@@ -1032,10 +1032,12 @@ pub(crate) async fn validate_event_capabilities(
     }
 
     let advertisement = capabilities(path).await;
+    // The earlier recording advertisement used a different launch payload.
+    // The label capability also identifies support for the structured handoff.
     if network_events
-        && !advertisement
-            .as_ref()
-            .is_ok_and(|capabilities| capabilities.network_policy_events)
+        && !advertisement.as_ref().is_ok_and(|capabilities| {
+            capabilities.network_policy_events && capabilities.label_recording_policy
+        })
     {
         return Err(MicrosandboxError::Runtime(upgrade_required(
             "network policy event recording",
@@ -2717,6 +2719,7 @@ mod tests {
         ] {
             for advertised in [false, true] {
                 let mut advertisement = serde_json::to_value(all_capabilities()).unwrap();
+                advertisement["nested_virt"] = false.into();
                 advertisement[field] = advertised.into();
                 let file = File::open(&canonical).unwrap();
                 CAPABILITIES.lock().await.insert(
@@ -2808,9 +2811,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("network policy event recording"));
-        validate_event_capabilities(&previous, true, false, false)
+        let error = validate_event_capabilities(&previous, true, false, false)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(error.to_string().contains("network policy event recording"));
         validate_event_capabilities(&dir.path().join("missing-runtime"), false, false, false)
             .await
             .unwrap();
@@ -2822,7 +2826,7 @@ mod tests {
         let error = validate_event_capabilities(&previous, true, true, false)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("managed label recording policy"));
+        assert!(error.to_string().contains("network policy event recording"));
         let error = validate_event_capabilities(&previous, false, false, true)
             .await
             .unwrap_err();
@@ -2831,6 +2835,9 @@ mod tests {
             .await
             .unwrap();
         validate_event_capabilities(&current, false, true, false)
+            .await
+            .unwrap();
+        validate_event_capabilities(&current, true, false, false)
             .await
             .unwrap();
         validate_event_capabilities(&current, true, true, false)

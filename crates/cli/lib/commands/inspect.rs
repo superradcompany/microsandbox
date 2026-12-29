@@ -2,6 +2,7 @@
 
 use clap::Args;
 use console::style;
+use microsandbox::logs::EventRecordingSelector;
 use microsandbox::sandbox::{
     DeploymentProfile, HostPermissions, MountOptions, SandboxConfig, SandboxStatus,
     SecurityProfile, StatVirtualization, VolumeMount,
@@ -94,9 +95,16 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
         return super::jobs::inspect(&args.name, job, args.format == Some(OutputFormat::Json))
             .await;
     }
-    let handle = crate::commands::common::sandbox_record(&args.name).await?;
+    let context = crate::commands::common::selected_context()?;
+    let handle = context
+        .sandbox_ops()
+        .get(context.clone(), &args.name)
+        .await?;
     let desired_config = handle.config().ok();
     let active_config = handle.active_config().ok().flatten();
+    let managed_selectors = context
+        .as_local()
+        .and_then(|local| local.managed_event_selectors());
     let pause_state = if matches!(
         handle.status_snapshot(),
         SandboxStatus::Running | SandboxStatus::Paused
@@ -112,6 +120,7 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
         handle.status_snapshot(),
         desired_config.as_ref(),
         active_config.as_ref(),
+        managed_selectors,
     );
     let storage = handle.storage_usage().await;
 
@@ -261,10 +270,11 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
         };
         ui::detail_kv("Deployment Profile", deployment_profile);
         let event_change = change_for("events.record");
-        if config.spec.events.record.is_some() || event_change.is_some() {
+        let selectors = managed_selectors.or(config.spec.events.record.as_deref());
+        if selectors.is_some() || event_change.is_some() {
             ui::detail_kv(
                 "Event Recording",
-                &resource_value(&event_recording_value(&config), event_change),
+                &resource_value(&event_recording_value(selectors), event_change),
             );
         }
 
@@ -430,6 +440,7 @@ fn pending_config_changes(
     status: SandboxStatus,
     desired: Option<&SandboxConfig>,
     active: Option<&SandboxConfig>,
+    managed_selectors: Option<&[EventRecordingSelector]>,
 ) -> Vec<PendingConfigChange> {
     if !status_has_active_config(status) {
         return Vec::new();
@@ -440,14 +451,14 @@ fn pending_config_changes(
     };
 
     let mut changes = Vec::new();
-    let desired_selectors = desired.spec.events.record.as_deref().unwrap_or_default();
-    let active_selectors = active.spec.events.record.as_deref().unwrap_or_default();
-    if desired_selectors != active_selectors {
+    let desired_selectors = managed_selectors.or(desired.spec.events.record.as_deref());
+    let active_selectors = active.spec.events.record.as_deref();
+    if desired_selectors.unwrap_or_default() != active_selectors.unwrap_or_default() {
         changes.push(PendingConfigChange {
             field: "events.record",
             key: None,
-            active: event_recording_value(active),
-            desired: event_recording_value(desired),
+            active: event_recording_value(active_selectors),
+            desired: event_recording_value(desired_selectors),
             effect: "requires restart",
         });
     }
@@ -537,12 +548,8 @@ fn env_value(config: &SandboxConfig, key: &str) -> String {
     }
 }
 
-fn event_recording_value(config: &SandboxConfig) -> String {
-    config
-        .spec
-        .events
-        .record
-        .as_ref()
+fn event_recording_value(selectors: Option<&[EventRecordingSelector]>) -> String {
+    selectors
         .and_then(|selectors| serde_json::to_string(selectors).ok())
         .unwrap_or_else(|| "off".to_owned())
 }
@@ -601,7 +608,8 @@ mod tests {
         let desired = config(4, 4096);
         let active = config(2, 1024);
 
-        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+        let changes =
+            pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active), None);
 
         assert_eq!(changes.len(), 4);
         assert_eq!(changes[0].field, "cpus");
@@ -624,18 +632,41 @@ mod tests {
         let mut desired = active.clone();
         desired.spec.events.record = Some(Vec::new());
 
-        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+        let changes =
+            pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active), None);
 
         assert!(changes.is_empty());
 
         active.spec.events.record = Some(vec![EventCategory::Network.into()]);
 
-        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+        let changes =
+            pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active), None);
 
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].field, "events.record");
         assert_eq!(changes[0].active, r#"["network"]"#);
         assert_eq!(changes[0].desired, "[]");
+        assert_eq!(changes[0].effect, "requires restart");
+
+        let managed = [EventCategory::Network.into()];
+        let changes = pending_config_changes(
+            SandboxStatus::Running,
+            Some(&desired),
+            Some(&active),
+            Some(&managed),
+        );
+        assert!(changes.is_empty());
+
+        active.spec.events.record = Some(Vec::new());
+        let changes = pending_config_changes(
+            SandboxStatus::Running,
+            Some(&desired),
+            Some(&active),
+            Some(&managed),
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].active, "[]");
+        assert_eq!(changes[0].desired, r#"["network"]"#);
         assert_eq!(changes[0].effect, "requires restart");
     }
 
@@ -674,7 +705,8 @@ mod tests {
         ];
         desired.spec.runtime.workdir = Some("/srv".to_string());
 
-        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+        let changes =
+            pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active), None);
 
         let rows: Vec<_> = changes
             .iter()
@@ -705,7 +737,8 @@ mod tests {
         let mut desired = active.clone();
         desired.spec.env = vec![EnvVar::new("KEY", "first"), EnvVar::new("KEY", "third")];
 
-        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+        let changes =
+            pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active), None);
 
         let rows: Vec<_> = changes
             .iter()
@@ -719,7 +752,8 @@ mod tests {
         let desired = config(4, 4096);
         let active = config(2, 1024);
 
-        let changes = pending_config_changes(SandboxStatus::Stopped, Some(&desired), Some(&active));
+        let changes =
+            pending_config_changes(SandboxStatus::Stopped, Some(&desired), Some(&active), None);
 
         assert!(changes.is_empty());
     }

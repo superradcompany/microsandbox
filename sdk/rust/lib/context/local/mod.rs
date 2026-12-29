@@ -221,6 +221,11 @@ impl LocalContext {
         self.inner.config.resolved_config()
     }
 
+    /// Return the managed recording selectors, including an explicit empty selection.
+    pub fn managed_event_selectors(&self) -> Option<&[crate::logs::EventRecordingSelector]> {
+        self.config_sources().managed_event_selectors()
+    }
+
     /// Borrow the captured settings to obtain operation layers with managed policy included.
     pub(crate) fn config_sources(&self) -> &BackendConfig {
         &self.inner.config
@@ -2061,6 +2066,29 @@ mod tests {
                     serde_json::from_str(edited.active_config_json().unwrap()).unwrap();
                 let retained = journal.current(&journal.owner).unwrap();
                 assert!(retained.source.as_ref() == Some(&active_json));
+
+                // A saved setting overridden by managed policy can be edited without rebooting.
+                edited
+                    .modify()
+                    .record_events([crate::logs::EventCategory::Network])
+                    .apply()
+                    .await
+                    .unwrap();
+                edited
+                    .modify()
+                    .disable_event_recording()
+                    .restart()
+                    .apply()
+                    .await
+                    .unwrap();
+                let disabled = edited.refresh().await.unwrap();
+                assert_eq!(
+                    disabled.config().unwrap().spec.events.record.as_deref(),
+                    Some(&[][..])
+                );
+                assert!(disabled.active_config_json() == edited.active_config_json());
+                let after_edit = RetentionJournal::read(&directory).unwrap().unwrap();
+                assert_eq!(after_edit.owner.run_id, journal.owner.run_id);
 
                 if let Some(older) = std::env::var_os("MSB_TEST_OLDER_EVENT_RUNTIME") {
                     std::fs::write(

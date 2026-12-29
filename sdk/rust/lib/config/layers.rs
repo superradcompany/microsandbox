@@ -455,12 +455,13 @@ impl BackendConfig {
         &'a self,
         config: &'a crate::SandboxConfig,
     ) -> Option<&'a [EventRecordingSelector]> {
-        self.managed
-            .sandbox_defaults
-            .events
-            .record
-            .as_deref()
+        self.managed_event_selectors()
             .or(config.spec.events.record.as_deref())
+    }
+
+    #[cfg(feature = "local")]
+    pub(crate) fn managed_event_selectors(&self) -> Option<&[EventRecordingSelector]> {
+        self.managed.sandbox_defaults.events.record.as_deref()
     }
 
     /// Local recording defaults do not apply to remote launches.

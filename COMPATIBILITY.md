@@ -594,6 +594,15 @@ advertised by the runtime. Legacy launch encoders reject explicit recording
 rather than dropping it. The guest, control, and supervisor message shapes
 are unaffected.
 
+The earlier `network_policy_event_filters` capability and the hidden
+`--network-policy-events` and `--network-policy-event-filters` flags appeared
+after the v0.9.0-rc.2 tag. None of the upstream `v*` tags at the time of this
+change contain those flags or capabilities. A launcher requires both
+`network_policy_events` and `label_recording_policy` before sending network
+selectors in the structured `recording` handoff. If an older runtime advertises
+only the previous network capability, the launcher returns an upgrade-required
+error before starting it.
+
 The active catalog and retained launch configuration include the effective
 managed recording selectors. A restart preserves the saved sandbox configuration.
 
