@@ -129,8 +129,9 @@ pub struct RegistryConfig {
     pub ca_certs: Vec<Vec<u8>>,
     /// Registry hosts that use plain HTTP.
     pub insecure_registries: Vec<String>,
-    /// Additional HTTPS token server origins for the selected registry.
-    pub trusted_token_origins: Vec<String>,
+    /// Explicit HTTPS token server origins for the selected registry.
+    /// An omitted list defers to image-client defaults.
+    pub trusted_token_origins: Option<Vec<String>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -360,14 +361,7 @@ impl RegistrySettings {
             .registries
             .hosts
             .get(hostname)
-            .and_then(|host| host.trusted_token_origins.clone())
-            .unwrap_or_else(|| {
-                if hostname == "registry.gitlab.com" && !self.insecure {
-                    vec!["https://gitlab.com".to_owned()]
-                } else {
-                    Vec::new()
-                }
-            });
+            .and_then(|host| host.trusted_token_origins.clone());
         Ok(RegistryConfig {
             auth,
             ca_certs,
@@ -1210,17 +1204,17 @@ mod tests {
         .unwrap();
         let managed: GlobalConfigPatch = serde_json::from_value(serde_json::json!({
             "registries": {"hosts": {
-                "registry.gitlab.com": {"insecure": false},
-                "registry.example": {"trusted_token_origins": []}
+                "registry.gitlab.com": {"trusted_token_origins": []},
+                "registry.example": {"insecure": false}
             }}
         }))
         .unwrap();
         let backend = BackendConfig::new(user, managed);
 
         for (host, expected) in [
-            ("registry.gitlab.com", vec!["https://gitlab.com"]),
-            ("registry.example", vec![]),
-            ("another.example", vec![]),
+            ("registry.gitlab.com", Some(vec![])),
+            ("registry.example", Some(vec!["https://auth.example"])),
+            ("another.example", None),
         ] {
             let config = backend
                 .registry_layers(host)
@@ -1234,49 +1228,11 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(config.trusted_token_origins, expected, "{host}");
-        }
-    }
-
-    #[tokio::test]
-    async fn gitlab_token_origin_defaults_to_the_official_https_registry() {
-        let gitlab = "registry.gitlab.com";
-        let approved: &[&str] = &["https://gitlab.com"];
-        let empty = GlobalConfigPatch::new;
-        let mut disabled = GlobalConfigPatch::new();
-        disabled.registries.get_hosts_mut().insert(
-            gitlab.into(),
-            super::RegistryEntryPatch::new().trusted_token_origins(Vec::new()),
-        );
-        let mut tls_only = GlobalConfigPatch::new();
-        tls_only.registries.get_hosts_mut().insert(
-            gitlab.into(),
-            super::RegistryEntryPatch::new().insecure(false),
-        );
-
-        for (user, managed, host, insecure, expected) in [
-            (empty(), empty(), gitlab, false, approved),
-            (tls_only, empty(), gitlab, false, approved),
-            (empty(), empty(), "registry.gitlab.com.example", false, &[]),
-            (empty(), empty(), gitlab, true, &[]),
-            (disabled.clone(), empty(), gitlab, false, &[]),
-            (empty(), disabled, gitlab, false, &[]),
-        ] {
-            let backend = BackendConfig::new(user, managed);
-            let config = backend
-                .registry_layers(host)
-                .options(RegistrySettingsPatch::from_options(RegistryOptions {
-                    auth: Some(RegistryAuth::Anonymous),
-                    insecure,
-                    ..Default::default()
-                }))
-                .build()
-                .into_config()
-                .resolve(host, backend.resolved_config())
-                .await
-                .unwrap();
-
-            assert_eq!(config.trusted_token_origins, expected, "{host}");
+            assert_eq!(
+                config.trusted_token_origins,
+                expected.map(|origins| origins.into_iter().map(str::to_owned).collect()),
+                "{host}"
+            );
         }
     }
 

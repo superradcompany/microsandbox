@@ -18,6 +18,13 @@ use crate::{
 use super::client::{Registry, resolve_platform_digest};
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const GITLAB_REGISTRY: &str = "registry.gitlab.com";
+const GITLAB_TOKEN_ORIGIN: &str = "https://gitlab.com";
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -78,10 +85,11 @@ impl RegistryBuilder {
 
     /// Set the additional HTTPS origins allowed to receive credentials for a registry.
     ///
-    /// This replaces the builder's token-origin approval. Use the registry key
-    /// returned by `Reference::resolve_registry()`.
-    pub fn trusted_token_origins(mut self, registry: &str, origins: Vec<String>) -> Self {
-        self.trusted_token_origins = (!origins.is_empty()).then(|| TrustedTokenOrigins {
+    /// Use the registry key returned by `Reference::resolve_registry()`. An
+    /// empty list clears that registry's Microsandbox default. `None` uses
+    /// the default.
+    pub fn trusted_token_origins(mut self, registry: &str, origins: Option<Vec<String>>) -> Self {
+        self.trusted_token_origins = origins.map(|origins| TrustedTokenOrigins {
             registry: registry.to_owned(),
             origins,
         });
@@ -94,6 +102,7 @@ impl RegistryBuilder {
     /// `extra_ca_certs` cannot be parsed as valid certificates.
     /// Returns [`ImageError::InvalidTokenOrigin`] for invalid token origins.
     pub fn build(self) -> ImageResult<Registry> {
+        let trusted_token_origins = self.configured_token_origins()?;
         let protocol = if self.insecure_registries.is_empty() {
             ClientProtocol::Https
         } else {
@@ -122,23 +131,6 @@ impl RegistryBuilder {
             }
         }
 
-        let trusted_token_origins =
-            if let Some(TrustedTokenOrigins { registry, origins }) = self.trusted_token_origins {
-                let urls = origins
-                    .iter()
-                    .enumerate()
-                    .map(|(index, origin)| {
-                        parse_token_origin(origin).ok_or_else(|| ImageError::InvalidTokenOrigin {
-                            registry: registry.clone(),
-                            index,
-                        })
-                    })
-                    .collect::<ImageResult<_>>()?;
-                HashMap::from([(registry, urls)])
-            } else {
-                HashMap::new()
-            };
-
         let platform = self.platform.clone();
         let client = Client::try_from(ClientConfig {
             protocol,
@@ -156,6 +148,34 @@ impl RegistryBuilder {
             platform: self.platform,
             cache: self.cache,
         })
+    }
+
+    fn configured_token_origins(&self) -> ImageResult<HashMap<String, Vec<Url>>> {
+        let mut policy = HashMap::new();
+        if !self
+            .insecure_registries
+            .iter()
+            .any(|host| host == GITLAB_REGISTRY)
+        {
+            let origin = Url::parse(GITLAB_TOKEN_ORIGIN).expect("valid GitLab token origin");
+            policy.insert(GITLAB_REGISTRY.to_owned(), vec![origin]);
+        }
+
+        if let Some(TrustedTokenOrigins { registry, origins }) = &self.trusted_token_origins {
+            let urls = origins
+                .iter()
+                .enumerate()
+                .map(|(index, origin)| {
+                    parse_token_origin(origin).ok_or_else(|| ImageError::InvalidTokenOrigin {
+                        registry: registry.clone(),
+                        index,
+                    })
+                })
+                .collect::<ImageResult<_>>()?;
+            policy.insert(registry.clone(), urls);
+        }
+
+        Ok(policy)
     }
 }
 
@@ -185,6 +205,34 @@ fn parse_token_origin(value: &str) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gitlab_token_origin_defaults_to_the_official_https_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = GlobalCache::new(dir.path()).unwrap();
+        let builder = || RegistryBuilder::new(Platform::host_linux(), cache.clone());
+
+        let default = builder().configured_token_origins().unwrap();
+        assert_eq!(
+            default,
+            HashMap::from([(
+                "registry.gitlab.com".to_owned(),
+                vec![Url::parse("https://gitlab.com").unwrap()],
+            )])
+        );
+
+        let insecure = builder()
+            .add_insecure_registries(vec!["registry.gitlab.com".into()])
+            .configured_token_origins()
+            .unwrap();
+        assert!(insecure.is_empty());
+
+        let disabled = builder()
+            .trusted_token_origins("registry.gitlab.com", Some(Vec::new()))
+            .configured_token_origins()
+            .unwrap();
+        assert!(disabled["registry.gitlab.com"].is_empty());
+    }
 
     #[test]
     fn token_origins_require_https_authorities() {

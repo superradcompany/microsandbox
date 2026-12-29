@@ -4027,10 +4027,13 @@ mod tests {
         let cache = GlobalCache::new(temp.path()).unwrap();
         let registry = super::Registry::builder(Platform::host_linux(), cache)
             .add_insecure_registries(vec![server.host()])
-            .trusted_token_origins(&server.host(), vec!["https://auth.example.test".into()])
+            .trusted_token_origins(
+                &server.host(),
+                Some(vec!["https://auth.example.test".into()]),
+            )
             .trusted_token_origins(
                 "other.example.test",
-                vec!["https://auth.example.test".into()],
+                Some(vec!["https://auth.example.test".into()]),
             )
             .build()
             .unwrap();

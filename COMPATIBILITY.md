@@ -360,6 +360,14 @@ Unix FUSE initialization preserves the runtime process umask. Guest creation mod
 
 The optional SDK setting `snapshots.copy_files` (also enabled automatically when `deployment_profile` is `"multi-tenant"`) changes host materialization only: files that new capture, restore, and local-branch results keep receive independent inodes, with copies requested by this setting made owner-only on Unix. Transient local-branch handoff closures stay hardlinked because runtime disk receipts bind exact inodes, and files already private to a restoring child are not copied again. The default keeps hardlinks. Reflinks may still share copy-on-write extents. Descriptors, payload bytes, launch requests, and runtime/guest protocols are unchanged; existing stored artifacts are not rewritten. Downgrade aliases within one artifact retain their existing behavior.
 
+### Registry token origins
+
+In configuration schema version 1, `config.json` and `managed.json` accept an optional `registries.hosts.<host>.trusted_token_origins` list for local OCI pulls. A user list replaces the Microsandbox default for its registry, and a managed list takes precedence over both. An explicit empty list clears the Microsandbox approval. The official HTTPS GitLab registry has a built-in approval for `https://gitlab.com`. Docker Hub uses the approval supplied by `oci-client`.
+
+Older CLIs and SDKs ignore this field and can discard it when they rewrite `config.json`. That can remove a custom approval or restore the GitLab default on the next pull with a newer client. Rules in administrator-managed `managed.json` survive user-config rewrites and are applied by newer clients.
+
+Exhaustive Rust struct literals for `RegistryEntry` and `RegistryConfig` must supply the new field. Exhaustive matches on `ImageError` must account for `InvalidTokenOrigin`.
+
 ## 8. Disk and Filesystem Image Formats
 
 Disk-image bytes outlive the binary that produced them. ext4 compatibility includes superblock feature flags, group descriptors, checksums, inode size and reserved inodes, 64-bit layouts, JBD2 journal state, resize-inode behavior, clean/dirty state, and replay requirements. EROFS and VMDK constants, descriptors, block sizes, extents, device tables, adapters, and alignment rules are likewise durable formats.
