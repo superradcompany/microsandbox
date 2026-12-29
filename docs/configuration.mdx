@@ -469,7 +469,7 @@ See the [performance guide](/sandboxes/optimization) for choosing and measuring 
 
 ### `registries.hosts`
 
-A map of registry hostnames to settings. Each host entry can mark the registry as insecure (plain HTTP) and can include an `auth` entry. Each auth entry specifies a username and exactly **one** credential source.
+A map of registry hosts to connection and authentication settings. Include the port in the key if it appears in the image reference.
 
 <CodeGroup>
 ```json JSON
@@ -481,6 +481,9 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
           "username": "octocat",
           "store": "keyring"
         }
+      },
+      "registry.example.com": {
+        "trusted_token_origins": ["https://login.example.com"]
       },
       "localhost:5050": {
         "insecure": true,
@@ -501,8 +504,15 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 |-------|----------|-------------|
 | `insecure` | No | Use plain HTTP instead of HTTPS for this registry |
 | `auth` | No | Authentication entry for this registry |
+| `trusted_token_origins` | No | Additional HTTPS origins allowed to receive this registry's credentials during token requests. A configured list replaces the Microsandbox default for that registry. |
+
+Microsandbox allows the official HTTPS registry `registry.gitlab.com` to use `https://gitlab.com` for token requests by default. Docker Hub can use `https://auth.docker.io` by default, and registries can use their own origin.
+
+For a registry with a separate token server, specify each approved origin as `https://host` or `https://host:port`.
 
 #### Auth entry fields
+
+Each auth entry specifies a username and exactly **one** credential source.
 
 | Field | Required | Description |
 |-------|----------|-------------|
@@ -517,9 +527,11 @@ A map of registry hostnames to settings. Each host entry can mark the registry a
 
 ### Auth resolution order
 
-<Accordion title="Managed registry credentials and certificates">
+<Accordion title="Managed registry settings">
 
 Managed registry hosts merge by field. Setting `insecure: false` enforces TLS while preserving employee credentials. Omitted `auth` keeps the normal credential lookup and CLI/SDK credentials; explicit `auth: null` forces anonymous access. A managed `auth` object replaces credentials, including explicit CLI/SDK credentials. A managed `registries.ca_certs` path replaces user and per-call certificates; `null` clears them. Without a managed certificate setting, per-call certificates append to user certificates.
+
+A managed `trusted_token_origins` list takes precedence over the user list and the Microsandbox default for that registry. Set it to `[]` to clear those approvals.
 
 </Accordion>
 

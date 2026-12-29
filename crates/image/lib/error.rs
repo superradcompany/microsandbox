@@ -82,6 +82,17 @@ pub enum ImageError {
     #[error("invalid PEM certificate: {0}")]
     InvalidCertificate(String),
 
+    /// A configured token server is not an HTTPS origin.
+    #[error(
+        "invalid trusted_token_origins entry {index} for registry {registry}: expected an HTTPS origin (scheme, host, and optional port)"
+    )]
+    InvalidTokenOrigin {
+        /// Registry whose configuration contains the invalid entry.
+        registry: String,
+        /// Zero-based position in the configured list.
+        index: usize,
+    },
+
     /// General I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
