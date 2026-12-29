@@ -1547,7 +1547,10 @@ pub(crate) mod agent {
     }
 
     fn filesystem_bulk_read_window(client: &AgentClient) -> u64 {
-        let advertised = client.ready().ok().and_then(|ready| ready.fs_bulk_window);
+        let advertised = client
+            .ready()
+            .ok()
+            .and_then(|ready| ready.fs_stream_buffer_bytes);
         resolve_filesystem_bulk_read_window(advertised)
     }
 

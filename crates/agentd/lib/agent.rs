@@ -668,7 +668,7 @@ pub async fn run(
                 workload_transport_barrier_version: Some(WORKLOAD_TRANSPORT_BARRIER_VERSION),
                 exec_limits: config.exec_limits,
                 fs_inline_max_bytes: Some(FS_INLINE_MAX_BYTES as u32),
-                fs_bulk_window: Some(DEFAULT_FILESYSTEM_BULK_WINDOW),
+                fs_stream_buffer_bytes: Some(DEFAULT_FILESYSTEM_BULK_WINDOW),
             },
             applied_security_profile: Some(match config.security_profile {
                 crate::config::SecurityProfile::Default => {

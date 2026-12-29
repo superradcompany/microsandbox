@@ -1239,7 +1239,7 @@ async fn filesystem_bulk_read_window_tracks_ready_capability() {
         ),
     ] {
         let hello = Ready {
-            fs_bulk_window: advertised,
+            fs_stream_buffer_bytes: advertised,
             ..Default::default()
         };
         let gateway = FakeGateway::start_with_version(hello, Some(version)).await;

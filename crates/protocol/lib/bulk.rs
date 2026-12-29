@@ -323,7 +323,7 @@ impl BulkOffer {
     ///
     /// Uses [`DEFAULT_BULK_WINDOW`] so callers stay compatible with older peers
     /// whose per-flow queues are bounded to 8 MiB. Callers that negotiated a
-    /// larger window via `Ready.fs_bulk_window` should use
+    /// larger window via `Ready.fs_stream_buffer_bytes` should use
     /// [`Self::filesystem_read_with_window`].
     pub fn filesystem_read() -> Self {
         Self::new(DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD, DEFAULT_BULK_WINDOW)

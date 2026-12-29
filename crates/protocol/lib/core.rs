@@ -90,11 +90,11 @@ pub struct Ready {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_inline_max_bytes: Option<u32>,
 
-    /// Per-flow receive window (in bytes) supported by the guest and runtime for
+    /// Per-flow receive buffer (in bytes) supported by the guest and runtime for
     /// filesystem bulk read streams. Absent on older peers capped at
     /// `DEFAULT_BULK_WINDOW` (8 MiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fs_bulk_window: Option<u64>,
+    pub fs_stream_buffer_bytes: Option<u64>,
 }
 
 /// Payload for `core.clock.sync` messages.
@@ -426,7 +426,7 @@ mod tests {
         let current = Ready {
             exec_limits: None,
             fs_inline_max_bytes: None,
-            fs_bulk_window: None,
+            fs_stream_buffer_bytes: None,
             boot_time_ns: legacy.boot_time_ns,
             init_time_ns: legacy.init_time_ns,
             ready_time_ns: legacy.ready_time_ns,
@@ -449,7 +449,7 @@ mod tests {
         assert!(decoded.workload_transport_barrier_version.is_none());
         assert!(decoded.exec_limits.is_none());
         assert!(decoded.fs_inline_max_bytes.is_none());
-        assert!(decoded.fs_bulk_window.is_none());
+        assert!(decoded.fs_stream_buffer_bytes.is_none());
 
         let advertised = Ready {
             exec_limits: Some(ExecLimits::default()),
@@ -484,11 +484,11 @@ mod tests {
     }
 
     #[test]
-    fn fs_bulk_window_capability_is_additive() {
+    fn fs_stream_buffer_bytes_capability_is_additive() {
         let window = crate::bulk::DEFAULT_FILESYSTEM_BULK_WINDOW;
         let current = Ready {
             boot_time_ns: 11,
-            fs_bulk_window: Some(window),
+            fs_stream_buffer_bytes: Some(window),
             ..Ready::default()
         };
         let mut bytes = Vec::new();
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(legacy.boot_time_ns, 11);
 
         let decoded: Ready = ciborium::from_reader(bytes.as_slice()).unwrap();
-        assert_eq!(decoded.fs_bulk_window, Some(window));
+        assert_eq!(decoded.fs_stream_buffer_bytes, Some(window));
     }
 
     #[test]

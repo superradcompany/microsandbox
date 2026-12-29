@@ -106,7 +106,7 @@ Generation 12 adds `core.fs.read_file` and `core.fs.write_file` with `FLAG_SESSI
 
 ### Negotiated filesystem bulk read window
 
-Generation 14 adds the optional `Ready.fs_bulk_window` field so `agentd` can advertise its per-flow receive window (`16 MiB`) for filesystem bulk streams. Newer SDKs offer up to `min(Ready.fs_bulk_window, DEFAULT_FILESYSTEM_BULK_WINDOW)` on filesystem bulk reads and fall back to `DEFAULT_BULK_WINDOW` (`8 MiB`) when talking to older guests or restored older full-memory snapshots where `fs_bulk_window` is absent. Older SDKs ignore the optional `Ready` field and continue requesting `8 MiB` reads while accepting `16 MiB` write grants within generation-8 `MAX_BULK_WINDOW` (`32 MiB`).
+Generation 14 adds the optional `Ready.fs_stream_buffer_bytes` field so `agentd` can advertise its per-flow receive buffer (`16 MiB`) for filesystem bulk streams. Newer SDKs offer up to `min(Ready.fs_stream_buffer_bytes, DEFAULT_FILESYSTEM_BULK_WINDOW)` on filesystem bulk reads and fall back to `DEFAULT_BULK_WINDOW` (`8 MiB`) when talking to older guests or restored older full-memory snapshots where `fs_stream_buffer_bytes` is absent. Older SDKs ignore the optional `Ready` field and continue requesting `8 MiB` reads while accepting `16 MiB` write grants within generation-8 `MAX_BULK_WINDOW` (`32 MiB`).
 
 ## 2. Bootstrap, Init, and Guest Runtime Contract
 

@@ -263,8 +263,8 @@
         "output_limit": "number",
         "stdin_chunk_size": "number"
       },
-      "fs_bulk_window": "number",
       "fs_inline_max_bytes": "number",
+      "fs_stream_buffer_bytes": "number",
       "init_time_ns": "number",
       "local_transport": {
         "max_format": "number"
