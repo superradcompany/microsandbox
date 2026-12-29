@@ -2403,10 +2403,10 @@ impl fmt::Debug for VolumeMount {
 }
 
 /// Case-insensitive string to [`RlimitResource`] conversion.
-impl TryFrom<&str> for RlimitResource {
-    type Error = String;
+impl FromStr for RlimitResource {
+    type Err = String;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "cpu" => Ok(Self::Cpu),
             "fsize" => Ok(Self::Fsize),
@@ -2426,6 +2426,14 @@ impl TryFrom<&str> for RlimitResource {
             "rttime" => Ok(Self::Rttime),
             _ => Err(format!("unknown rlimit resource: {s}")),
         }
+    }
+}
+
+impl TryFrom<&str> for RlimitResource {
+    type Error = String;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        s.parse()
     }
 }
 
@@ -3784,10 +3792,17 @@ mod tests {
     #[test]
     fn rlimit_resource_parses_case_insensitively() {
         assert_eq!(
+            "NOFILE".parse::<RlimitResource>().unwrap(),
+            RlimitResource::Nofile
+        );
+        assert_eq!(
             RlimitResource::try_from("NOFILE").unwrap(),
             RlimitResource::Nofile
         );
-        assert!(RlimitResource::try_from("bogus").is_err());
+        assert_eq!(
+            RlimitResource::try_from("bogus").unwrap_err(),
+            "unknown rlimit resource: bogus"
+        );
     }
 
     #[test]
