@@ -1912,8 +1912,8 @@ impl LocalContext {
 
     /// Resolve a fresh create by tag, but restore a snapshot by its captured
     /// manifest digest so a moved tag cannot change the snapshot's base.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(test), allow(dead_code))]
     async fn resolve_oci_image_for_create(
         &self,
         reference: &str,
@@ -1989,8 +1989,8 @@ impl LocalContext {
     }
 
     /// Resolve the immutable image backing a snapshot from cache or registry.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(test), allow(dead_code))]
     async fn resolve_snapshot_oci_image(
         &self,
         reference: &str,
@@ -3035,7 +3035,7 @@ fn expected_guest_arch(vm_backend: Option<&str>) -> &'static str {
 
 /// Historical file checkpoints can carry architecture only in the pinned OCI config.
 /// Without recognizable source evidence, preserve their existing launch behavior.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn validate_snapshot_image_architecture(raw_config: &str) -> MicrosandboxResult<()> {
     validate_snapshot_image_architecture_for(raw_config, env::consts::ARCH)
 }

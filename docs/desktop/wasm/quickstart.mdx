@@ -45,7 +45,7 @@ msb doctor
 To use Wasm only for the current shell instead of changing the default, export `MSB_BACKEND=local` and `MSB_RUNTIME=wasm` (or pass `--wasm` / `.runtime("wasm")` per sandbox; see [runtime selection](/desktop/wasm/sandboxes/vm-backends#select-a-runtime)).
 
 <Accordion title="Build the worker from source">
-  For a source build, use Node.js 24 or later and the [Wasm preview branch](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd). Run these commands from the repository root in Bash or Zsh.
+  For a source build, use Node.js 24 or later and clone the [microsandbox repository](https://github.com/superradcompany/microsandbox). Run these commands from the repository root in Bash or Zsh.
 
   Place a static arm64 Linux guest agent from the same build at `build/agentd`. Confirm with `file build/agentd` that it is a statically linked aarch64 ELF binary.
 

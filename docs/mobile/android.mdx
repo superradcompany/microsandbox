@@ -77,7 +77,7 @@ Under the hood, `AndroidWebViewEngine` configures the headless `WebView` with:
 
 ## Custom Android `WebView` page
 
-If your app hosts its own HTML page inside an Android `WebView`, add [MsbWebViewBridge.kt](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/android/MsbWebViewBridge.kt) to your app. Place your built web bundle and [prepared assets](/mobile/quickstart#prepare-the-assets) under `src/main/assets/msb-web/`, and pass an app-private directory inside `context.filesDir` as `workspaceDir`.
+If your app hosts its own HTML page inside an Android `WebView`, add [MsbWebViewBridge.kt](https://github.com/superradcompany/microsandbox/blob/main/examples/mobile-wasm/android/MsbWebViewBridge.kt) to your app. Place your built web bundle and [prepared assets](/mobile/quickstart#prepare-the-assets) under `src/main/assets/msb-web/`, and pass an app-private directory inside `context.filesDir` as `workspaceDir`.
 
 ### Serve isolated assets and attach the bridge
 

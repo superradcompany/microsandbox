@@ -14,7 +14,7 @@ Use the [Swift SDK (`WKWebViewEngine`)](#swift-sdk-wkwebviewengine) for managed 
 
 ### Add the SwiftPM dependency
 
-Add `sdk/swift` from the [preview source tree](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd) to your `Package.swift` or Xcode project. The iOS target requires `MicrosandboxFFI.xcframework` with an iOS slice (`ios-arm64` / `ios-arm64_x86_64-simulator`) in `sdk/swift`.
+Add `sdk/swift` from the [microsandbox repository](https://github.com/superradcompany/microsandbox) to your `Package.swift` or Xcode project. The iOS target requires `MicrosandboxFFI.xcframework` with an iOS slice (`ios-arm64` / `ios-arm64_x86_64-simulator`) in `sdk/swift`.
 
 ```swift Package.swift
 dependencies: [
@@ -85,7 +85,7 @@ attachWindowWebViewHost({
 
 ## Custom `WKWebView` page
 
-If your app displays its own HTML page inside a `WKWebView` instead of using the headless Swift SDK engine, add [MsbWebViewBridge.swift](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/ios/MsbWebViewBridge.swift) to your target.
+If your app displays its own HTML page inside a `WKWebView` instead of using the headless Swift SDK engine, add [MsbWebViewBridge.swift](https://github.com/superradcompany/microsandbox/blob/main/examples/mobile-wasm/ios/MsbWebViewBridge.swift) to your target.
 
 Set `bundledWebURL` to the directory containing your web entry point and [prepared assets](/mobile/quickstart#prepare-the-assets), and set `workspaceURL` to an app-writable directory:
 

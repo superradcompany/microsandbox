@@ -3546,16 +3546,6 @@ function validateWasmVolumeMount(
   throw new UnsupportedError(`volume mount kind "${vol.kind}" is not supported on wasm runtime`);
 }
 
-function isSnapshotStore(value: unknown): value is SnapshotStore {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as SnapshotStore).save === "function" &&
-    typeof (value as SnapshotStore).load === "function" &&
-    typeof (value as SnapshotStore).remove === "function"
-  );
-}
-
 registerCatalogHooks({
   redactConfig: redactSandboxConfig,
   createPersistedSandbox: (rec) => Sandbox.fromPersistedRecord(rec),

@@ -371,7 +371,7 @@ impl SharedState {
     /// Snapshot live hostname bindings for a DNS range authorization decision.
     /// Holding one read lock prevents a concurrent DNS answer from introducing
     /// an unsampled hostname-policy exception halfway through that decision.
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) fn resolved_hostname_snapshot(&self) -> HashMap<IpAddr, Vec<String>> {
         let mut result: HashMap<IpAddr, Vec<String>> = HashMap::new();
         let index = self.resolved_hostnames.read();

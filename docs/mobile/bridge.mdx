@@ -102,7 +102,7 @@ Outbound calls sent with `dir: "host"` invoke three native host subsystems:
 
 When `enableNativeHostShares` is `true` (the default for `WebViewRuntimeHost`), bind mounts resolve through `createNativeBridgeShare`, serving an app-owned directory to Linux over 9P via `fs.*` host calls. Choose a dedicated directory for the sandbox session and enforce strict path containment on the native host so guest requests cannot traverse outside the share root.
 
-In a standalone web page such as the [sample page](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/web/src/main.ts), wrap the platform message handler in `NativeBridgeClient` and call `createNativeBridgeShare`. If no native bridge is present, the sample falls back to `MemoryShare` and changes disappear when the page closes.
+In a standalone web page such as the [sample page](https://github.com/superradcompany/microsandbox/blob/main/examples/mobile-wasm/web/src/main.ts), wrap the platform message handler in `NativeBridgeClient` and call `createNativeBridgeShare`. If no native bridge is present, the sample falls back to `MemoryShare` and changes disappear when the page closes.
 
 ## Network
 

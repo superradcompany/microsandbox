@@ -204,7 +204,7 @@ try {
 
 Check for `step 2` in the WebView console. When you finish testing, remove the snapshot group with `await (await Snapshot.get("lesson-1")).remove()`.
 
-The [mobile example](https://github.com/superradcompany/microsandbox/blob/feat/unkernel-wasm-agentd/examples/mobile-wasm/web/src/main.ts) uses `attachPageLifecycle` to request a save when the page leaves the foreground. Mobile operating systems can interrupt that save. Keep important files in the [native workspace](/mobile/files#keep-files-in-the-app) as you go.
+The [mobile example](https://github.com/superradcompany/microsandbox/blob/main/examples/mobile-wasm/web/src/main.ts) uses `attachPageLifecycle` to request a save when the page leaves the foreground. Mobile operating systems can interrupt that save. Keep important files in the [native workspace](/mobile/files#keep-files-in-the-app) as you go.
 
 If OPFS is unavailable, `MemorySnapshotStore` keeps a snapshot only while the page is alive. Test a complete app restart on a real device.
 

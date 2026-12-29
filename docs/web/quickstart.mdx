@@ -24,9 +24,9 @@ Linux runs on the visitor’s device. The SDK starts a Linux VM in a Web Worker.
 Use Node.js 24 or later to build the package. The guest needs a static Linux arm64 build of `agentd`, the program that receives commands in the VM.
 
 <Accordion title="Build from the source tree">
-  Use the [Wasm preview branch](https://github.com/superradcompany/microsandbox/tree/feat/unkernel-wasm-agentd). Run these commands from the repository root in Bash or Zsh.
+  Clone the [microsandbox repository](https://github.com/superradcompany/microsandbox) and run these commands from the repository root in Bash or Zsh.
 
-  Use a static arm64 Linux guest agent from the same preview build. Put it in `build/agentd`. Check the architecture with `file build/agentd`. The output should identify a statically linked aarch64 ELF binary.
+  Use a static arm64 Linux guest agent from the same build. Put it in `build/agentd`. Check the architecture with `file build/agentd`. The output should identify a statically linked aarch64 ELF binary.
 
   Build the shared clients first. When you install the SDK dependencies, npm also installs Wakrun, the Wasm runtime.
 
