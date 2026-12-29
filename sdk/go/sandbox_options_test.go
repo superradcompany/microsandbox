@@ -1184,12 +1184,59 @@ func TestFFIWireShape_EmptyConfigOmitsOptionalFields(t *testing.T) {
 		"thp", "nested_virt",
 		"hostname", "user", "replace", "detached", "env", "scripts",
 		"ports", "ports_udp", "vsock", "network", "secrets", "patches", "volumes",
-		"proxy", "init", "registry_auth", "registry_anonymous", "registry_insecure", "registry_ca_certs", "root_disk",
+		"disable_network", "proxy", "init", "registry_auth", "registry_anonymous", "registry_insecure", "registry_ca_certs", "root_disk",
 	} {
 		if _, present := got[key]; present {
 			body, _ := json.Marshal(got)
 			t.Errorf("empty config emitted key %q; payload = %s", key, body)
 		}
+	}
+}
+
+func TestFFIWireShape_DisableNetwork(t *testing.T) {
+	got := marshalCreateOptions(t, WithImage("alpine"), WithDisableNetwork())
+	if got["disable_network"] != true {
+		t.Fatalf("disable_network = %v, want true", got["disable_network"])
+	}
+	if _, present := got["network"]; present {
+		t.Fatalf("disabled network also sent a configuration: %v", got["network"])
+	}
+}
+
+func TestDisableNetworkRejectsNetworkSettings(t *testing.T) {
+	conflicts := map[string]SandboxOption{
+		"network":       WithNetwork(NetworkPolicy.None()),
+		"intercept TLS": WithInterceptTLS(),
+		"TCP ports":     WithPorts(map[uint16]uint16{8080: 80}),
+		"UDP ports":     WithPortsUDP(map[uint16]uint16{5353: 53}),
+		"port bindings": WithPortBindings(PortBinding{Bind: "0.0.0.0", HostPort: 8080, GuestPort: 80}),
+	}
+	for name, conflict := range conflicts {
+		for order, opts := range map[string][]SandboxOption{
+			"disable first": {WithDisableNetwork(), conflict},
+			"disable last":  {conflict, WithDisableNetwork()},
+		} {
+			t.Run(name+"/"+order, func(t *testing.T) {
+				config := SandboxConfig{}
+				for _, opt := range opts {
+					opt(&config)
+				}
+
+				if err := prepareSandboxCreateConfig(&config); !IsKind(err, ErrInvalidConfig) {
+					t.Fatalf("err = %v, want ErrInvalidConfig", err)
+				}
+			})
+		}
+	}
+}
+
+func TestDisableNetworkAllowsVsock(t *testing.T) {
+	config := SandboxConfig{}
+	WithDisableNetwork()(&config)
+	WithVsock(VsockRoute{HostSocket: "/run/host.sock", Port: 5000})(&config)
+
+	if err := prepareSandboxCreateConfig(&config); err != nil {
+		t.Fatalf("vsock with a disabled network: %v", err)
 	}
 }
 

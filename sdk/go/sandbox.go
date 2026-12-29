@@ -176,7 +176,31 @@ func prepareSandboxCreateConfig(config *SandboxConfig) error {
 	if err := validateOwnedMounts(config.Volumes); err != nil {
 		return err
 	}
+	if err := validateDisableNetwork(*config); err != nil {
+		return err
+	}
 	return validateHTTPConfig(config.Network)
+}
+
+// validateDisableNetwork rejects network settings that would have no effect on
+// a sandbox without a network device.
+func validateDisableNetwork(config SandboxConfig) error {
+	if !config.DisableNetwork {
+		return nil
+	}
+	if config.Network != nil {
+		return &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "disable network and network configuration are mutually exclusive",
+		}
+	}
+	if len(config.Ports) > 0 || len(config.PortsUDP) > 0 || len(config.PortBindings) > 0 {
+		return &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "disable network and published ports are mutually exclusive",
+		}
+	}
+	return nil
 }
 
 // validateMetricsSampleOptions enforces the whole-millisecond create contract.
@@ -347,6 +371,7 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 	if o.Network != nil {
 		ffiOpts.Network = buildFFINetwork(o.Network)
 	}
+	ffiOpts.DisableNetwork = o.DisableNetwork
 	if o.secretDefaults.ViolationAction != ViolationActionDefault {
 		if ffiOpts.Network == nil {
 			ffiOpts.Network = &ffi.NetworkOptions{}

@@ -2081,6 +2081,25 @@ Configure the network stack: profiles, custom rules, DNS, and TLS interception. 
   </div>
 </div>
 
+#### <span className="msb-recv"></span><span className="msb-hn">WithDisableNetwork()</span>
+
+```go
+func WithDisableNetwork() SandboxOption
+```
+
+<Accordion title="Example">
+
+```go
+sb, err := m.CreateSandbox(ctx, "isolated",
+    m.WithImage("python"),
+    m.WithDisableNetwork(),
+)
+```
+
+</Accordion>
+
+Create the sandbox without a network device. `Exec`, `FS`, and vsock routes keep working because they do not use the network. Creation fails if this is combined with [`WithNetwork`](#withnetwork) or published ports, or if the native library predates the option. [`ConnectOrCreateSandbox`](#m-connectorcreatesandbox) does not change the network of an existing sandbox. To keep the device and block its traffic, use [`NetworkPolicy.None()`](/sdk/go/networking#networkpolicy-none).
+
 #### <span className="msb-recv"></span><span className="msb-hn">WithProxy()</span>
 
 ```go

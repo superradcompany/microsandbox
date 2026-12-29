@@ -698,6 +698,81 @@ func TestNetworkPolicyNone(t *testing.T) {
 	}
 }
 
+// TestDisableNetworkRemovesDevice verifies that the guest has no network device
+// or route, that this survives a restart, and that options which configure the
+// network stack do not bring the device back. NetworkPolicy.None keeps the device.
+func TestDisableNetworkRemovesDevice(t *testing.T) {
+	ctx := integrationCtx(t)
+	const probe = "ls -d /sys/class/net/*/device 2>/dev/null; tail -n +2 /proc/net/route"
+
+	probeGuest := func(sb *microsandbox.Sandbox) string {
+		t.Helper()
+		out, err := sb.Shell(ctx, probe)
+		if err != nil {
+			t.Fatalf("Shell: %v", err)
+		}
+		return strings.TrimSpace(out.Stdout())
+	}
+	create := func(t *testing.T, name string, opts ...microsandbox.SandboxOption) *microsandbox.Sandbox {
+		t.Helper()
+		sb, err := createSandbox(t, ctx, name, append(opts, microsandbox.WithImage(goIntegrationImage))...)
+		if err != nil {
+			t.Fatalf("CreateSandbox %s: %v", name, err)
+		}
+		t.Cleanup(func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = sb.Stop(stopCtx)
+			_ = sb.Close()
+		})
+		return sb
+	}
+
+	denied := create(t, "go-sdk-net-denied", microsandbox.WithNetwork(microsandbox.NetworkPolicy.None()))
+	if got := probeGuest(denied); got == "" {
+		t.Fatal("probe found no device with NetworkPolicy.None; it cannot detect one")
+	}
+
+	for name, opts := range map[string][]microsandbox.SandboxOption{
+		"alone": nil,
+		"with-secret-and-proxy": {
+			microsandbox.WithSecrets(microsandbox.Secret.Env("API_KEY", "value", microsandbox.SecretEnvOptions{
+				Allow: []string{"api.example.com"},
+			})),
+			microsandbox.WithSecretDefaults(microsandbox.SecretDefaults{
+				AllowPlaceholdersFor: []string{"api.example.com"},
+				ViolationAction:      microsandbox.ViolationActionBlock,
+			}),
+			microsandbox.WithProxy(microsandbox.SOCKS5Proxy("127.0.0.1:1080")),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			name := "go-sdk-net-disabled-" + name
+			disabled := create(t, name, append(opts, microsandbox.WithDisableNetwork())...)
+			if got := probeGuest(disabled); got != "" {
+				t.Fatalf("network device or route present after create: %q", got)
+			}
+
+			if err := disabled.Stop(ctx); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			restarted, err := microsandbox.StartSandbox(ctx, name)
+			if err != nil {
+				t.Fatalf("StartSandbox: %v", err)
+			}
+			t.Cleanup(func() {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_ = restarted.Stop(stopCtx)
+				_ = restarted.Close()
+			})
+			if got := probeGuest(restarted); got != "" {
+				t.Fatalf("network device or route present after restart: %q", got)
+			}
+		})
+	}
+}
+
 // TestNetworkPolicyAllowAll verifies that allow-all policy lets the sandbox
 // reach the network. Uses wget over TCP rather than ping to avoid
 // CI-environment ICMP restrictions.
