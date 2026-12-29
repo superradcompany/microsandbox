@@ -3134,6 +3134,9 @@ async fn handle_message_with_charge(
             let Some(mut req) = decode_payload_or_core_error::<ExecRequest>(&msg, out_buf)? else {
                 return Ok(());
             };
+            if state.sessions.contains_key(&msg.id) {
+                return Ok(());
+            }
             // Released peers do not acknowledge execution output. Preserve their legacy path.
             let policy = (msg.v >= 10).then_some(config.exec_limits).flatten();
             if let Some(policy) = policy
@@ -6885,6 +6888,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn exec_request_reusing_a_live_id_is_ignored_without_disturbing_the_session() {
+        struct GroupKillGuard(i32);
+        impl Drop for GroupKillGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::kill(-self.0, libc::SIGKILL);
+                }
+            }
+        }
+
+        let mut state = AgentState::default();
+        let (mut sender, _output) = SessionOutputSender::channel();
+        let mut activity = ActivityTracker::new();
+        let heartbeat = heartbeat::HeartbeatControl::default();
+        let config = AgentdConfig {
+            exec_limits: None,
+            user: None,
+            security_profile: Default::default(),
+            default_cwd: None,
+            default_env: Vec::new(),
+        };
+        let mut workload = crate::workload::tests::fake_latch();
+        let original = ExecRequest {
+            cmd: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec sleep 30".into()],
+            env: vec![],
+            cwd: None,
+            user: None,
+            tty: false,
+            rows: 24,
+            cols: 80,
+            rlimits: vec![],
+        };
+        let session = ExecSession::spawn(
+            1,
+            &original,
+            &[],
+            sender.clone(),
+            None,
+            crate::config::SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        let original_pid = session.pid();
+        let _cleanup = GroupKillGuard(original_pid as i32);
+        state.sessions.insert(1, session);
+
+        let duplicate = ExecRequest {
+            cmd: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec sleep 60".into()],
+            ..original
+        };
+        let mut out = Vec::new();
+        handle_message(
+            Message::with_payload(MessageType::ExecRequest, 1, &duplicate).unwrap(),
+            &mut state,
+            &mut activity,
+            &mut sender,
+            &mut out,
+            &config,
+            &mut workload,
+            &heartbeat,
+        )
+        .await
+        .unwrap();
+
+        assert!(out.is_empty());
+        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.sessions[&1].pid(), original_pid);
     }
 
     #[tokio::test]
