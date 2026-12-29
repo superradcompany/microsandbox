@@ -87,7 +87,7 @@ type SandboxConfig struct {
 	Vsock               []VsockRoute      // host local IPC → guest host-CID port
 	Network             *NetworkConfig
 	// DisableNetwork creates the sandbox without a network device. It cannot be
-	// combined with Network or published ports.
+	// combined with Network or published ports, or used with connect-or-create.
 	DisableNetwork bool
 	Proxy          *OutboundProxy
 	Secrets        []SecretEntry
@@ -1129,8 +1129,8 @@ func WithNetwork(net *NetworkConfig) SandboxOption {
 
 // WithDisableNetwork creates the sandbox without a network device. Exec, file
 // access and vsock routes keep working. CreateSandbox fails if it is combined
-// with WithNetwork or published ports. ConnectOrCreateSandbox does not change
-// the network of an existing sandbox.
+// with WithNetwork or published ports. ConnectOrCreateSandbox rejects it, because
+// an existing sandbox would keep its network device.
 func WithDisableNetwork() SandboxOption {
 	return func(o *SandboxConfig) { o.DisableNetwork = true }
 }

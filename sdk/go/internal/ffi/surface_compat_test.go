@@ -128,8 +128,16 @@ func TestDisableNetworkRefusesOlderNativeLibrary(t *testing.T) {
 	opts := CreateOptions{DisableNetwork: true}
 	_, err := CreateSandbox(context.Background(), "disable-network-compat", opts)
 	expectUnsupported(t, err)
-	_, err = ConnectOrCreateSandbox(context.Background(), "disable-network-compat", opts)
-	expectUnsupported(t, err)
+}
+
+func TestDisableNetworkConnectOrCreateRejectedBeforeMarker(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	opts := CreateOptions{DisableNetwork: true}
+	_, err := ConnectOrCreateSandbox(context.Background(), "disable-network-compat", opts)
+	var nativeError *Error
+	if !errors.As(err, &nativeError) || nativeError.Kind != KindInvalidConfig {
+		t.Fatalf("err = %v, want KindInvalidConfig before the marker", err)
+	}
 }
 
 func TestSandboxRlimitsConnectOrCreateRejectedBeforeMarker(t *testing.T) {

@@ -131,6 +131,9 @@ func createSandboxWithMode(ctx context.Context, name string, connectOrCreate boo
 	if err := validateConnectOrCreateRlimits(connectOrCreate, config.Rlimits); err != nil {
 		return nil, err
 	}
+	if err := validateConnectOrCreateDisableNetwork(connectOrCreate, config.DisableNetwork); err != nil {
+		return nil, err
+	}
 	if err := prepareSandboxCreateConfig(&config); err != nil {
 		return nil, err
 	}
@@ -154,6 +157,18 @@ func validateConnectOrCreateRlimits(connectOrCreate bool, limits []Rlimit) error
 		return &Error{
 			Kind:    ErrInvalidConfig,
 			Message: "sandbox-wide rlimits cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
+		}
+	}
+	return nil
+}
+
+// validateConnectOrCreateDisableNetwork rejects the option when the connect
+// branch could return an existing sandbox that still has a network device.
+func validateConnectOrCreateDisableNetwork(connectOrCreate, disableNetwork bool) error {
+	if connectOrCreate && disableNetwork {
+		return &Error{
+			Kind:    ErrInvalidConfig,
+			Message: "disabling the network device cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
 		}
 	}
 	return nil

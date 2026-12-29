@@ -854,7 +854,7 @@ Every option that requires a marker is checked against it:
 - Attach rlimits (`AttachOptions.Rlimits` across attach and attach-default) require `msb_supports_attach_rlimits`.
 - Per-exec rlimits (`ExecOptions.Rlimits` across exec, exec-default, exec-stream, and exec-default-stream) require `msb_supports_exec_rlimits`.
 - Sandbox-wide rlimits (`CreateOptions.Rlimits`) require `msb_supports_sandbox_rlimits` on create. Connect-or-create refuses them earlier as an invalid configuration, before the marker is consulted, because an existing sandbox cannot adopt new limits. Creation-progress helpers probe the same marker before opening a progress handle.
-- Creating a sandbox without a network device (`CreateOptions.DisableNetwork`) requires `msb_supports_disable_network` on create and connect-or-create. Creation-progress helpers probe the same marker before opening a progress handle.
+- Creating a sandbox without a network device (`CreateOptions.DisableNetwork`) requires `msb_supports_disable_network` on create. Connect-or-create refuses it earlier as an invalid configuration, before the marker is consulted, because an existing sandbox keeps its network device. Creation-progress helpers probe the same marker before opening a progress handle.
 - Published-port modification (port and port-removal entries in a modify patch, including tracked resize operations) requires `msb_supports_port_modification`.
 - Secret policy modification requires `msb_supports_secret_policy_modification`.
 - Snapshot import budget admission (a maximum import size on load, including group and retained-receiver load paths) requires `msb_supports_snapshot_import_budget`.

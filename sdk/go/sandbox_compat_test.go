@@ -78,6 +78,18 @@ func TestSandboxesConnectOrCreateRejectsSandboxRlimits(t *testing.T) {
 	}
 }
 
+func TestSandboxesConnectOrCreateRejectsDisableNetwork(t *testing.T) {
+	requireOlderSandboxLibrary(t)
+	local, err := NewLocalContext(LocalOptions{Home: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = local.Sandboxes().ConnectOrCreate(context.Background(), "disable-network-compat", WithDisableNetwork())
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("err = %v, want ErrInvalidConfig", err)
+	}
+}
+
 func TestSandboxesCreateWithProgressRefusesBeforeProgress(t *testing.T) {
 	requireOlderSandboxLibrary(t)
 	local, err := NewLocalContext(LocalOptions{Home: t.TempDir()})

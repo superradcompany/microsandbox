@@ -5995,6 +5995,12 @@ func (library *Library) createSandbox(ctx context.Context, name string, opts Cre
 			Message: "sandbox-wide rlimits cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
 		}
 	}
+	if connectOrCreate && opts.DisableNetwork {
+		return nil, &Error{
+			Kind:    KindInvalidConfig,
+			Message: "disabling the network device cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
+		}
+	}
 	if len(opts.Rlimits) > 0 {
 		if err := library.requireSandboxRlimits(); err != nil {
 			return nil, err

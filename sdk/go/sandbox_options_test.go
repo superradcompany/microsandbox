@@ -1525,3 +1525,18 @@ func TestConnectOrCreateRlimitsRejectedBeforeDispatch(t *testing.T) {
 		t.Fatalf("Sandboxes.ConnectOrCreate error did not come from the rlimit guard: %v", err)
 	}
 }
+
+func TestConnectOrCreateDisableNetworkRejectedBeforeDispatch(t *testing.T) {
+	_, err := ConnectOrCreateSandbox(context.Background(), "disable-network", WithDisableNetwork())
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("ConnectOrCreateSandbox err = %v, want ErrInvalidConfig", err)
+	}
+
+	_, err = SandboxCtx(&LocalContext{}).ConnectOrCreate(context.Background(), "disable-network", WithDisableNetwork())
+	if !IsKind(err, ErrInvalidConfig) {
+		t.Fatalf("Sandboxes.ConnectOrCreate err = %v, want ErrInvalidConfig", err)
+	}
+	if !strings.Contains(err.Error(), "disabling the network device") {
+		t.Fatalf("Sandboxes.ConnectOrCreate error did not come from the network guard: %v", err)
+	}
+}
