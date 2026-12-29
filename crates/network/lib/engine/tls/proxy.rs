@@ -25,7 +25,9 @@ use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::SecretViolationAction;
 use crate::secrets::handler::SecretsHandler;
-use crate::tcp::{connection::ProxyConnectState, upstream::UpstreamTcpTarget};
+use crate::tcp::{
+    connection::ProxyConnectState, proxy::HALF_CLOSED_IDLE_TIMEOUT, upstream::UpstreamTcpTarget,
+};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -467,6 +469,11 @@ async fn bypass_relay(
                     }
                 }
             }
+            // The guest is gone and the server neither sends nor closes.
+            _ = tokio::time::sleep(HALF_CLOSED_IDLE_TIMEOUT), if guest_eof => {
+                tracing::debug!("closing half-closed connection: server went silent");
+                break;
+            }
             result = server_rx.read(&mut buf) => {
                 match result {
                     Ok(0) => break,
@@ -619,6 +626,12 @@ pub(crate) async fn intercept_relay(
                         return Err(error);
                     }
                 }
+            }
+
+            // The guest is gone and the server neither sends nor closes.
+            _ = tokio::time::sleep(HALF_CLOSED_IDLE_TIMEOUT), if guest_eof => {
+                tracing::debug!("closing half-closed connection: server went silent");
+                break;
             }
 
             // Server → guest: read plaintext, encrypt, send via channel.
@@ -2217,6 +2230,32 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(5), check_http2)
             .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bypass_relay_gives_up_on_silent_server_after_guest_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let _server = listener.accept().await.unwrap();
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(4);
+        let (to_tx, _to_rx) = mpsc::channel::<Bytes>(4);
+        drop(from_tx);
+
+        let relay = bypass_relay(
+            UpstreamTcpTarget::direct(addr),
+            b"hello".to_vec(),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            Arc::new(ProxyConnectState::new()),
+            Some(stream),
+            None,
+        );
+        tokio::time::timeout(HALF_CLOSED_IDLE_TIMEOUT * 2, relay)
+            .await
+            .expect("the connection should not outlive the idle limit")
             .unwrap();
     }
 }
