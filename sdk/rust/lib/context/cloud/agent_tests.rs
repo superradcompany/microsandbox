@@ -13,6 +13,7 @@ use futures::StreamExt;
 use microsandbox_protocol::{
     bulk::{
         BULK_FLOW_MASK_GUEST_TO_HOST, BulkAccepted, BulkFinish, BulkFlow, BulkKind, BulkRecord,
+        DEFAULT_BULK_WINDOW, DEFAULT_FILESYSTEM_BULK_WINDOW, MAX_BULK_WINDOW,
     },
     codec,
     core::Ready,
@@ -46,6 +47,7 @@ struct FakeGateway {
     upgrades: Arc<AtomicUsize>,
     control_requests: Arc<AtomicUsize>,
     fs_ops: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    fs_read_bulk_windows: Arc<std::sync::Mutex<Vec<u64>>>,
     stopped: Arc<AtomicBool>,
     /// Signals active guest connections to disconnect (simulating an external stop).
     disconnect_tx: broadcast::Sender<()>,
@@ -72,6 +74,7 @@ impl FakeGateway {
         let upgrades = Arc::new(AtomicUsize::new(0));
         let control_requests = Arc::new(AtomicUsize::new(0));
         let fs_ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fs_read_bulk_windows = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stopped = Arc::new(AtomicBool::new(false));
         let (disconnect_tx, _) = broadcast::channel(8);
         let (close_tx, closes) = mpsc::unbounded_channel();
@@ -80,6 +83,7 @@ impl FakeGateway {
         let counted = Arc::clone(&upgrades);
         let control_counted = Arc::clone(&control_requests);
         let recorded_fs_ops = Arc::clone(&fs_ops);
+        let recorded_fs_read_bulk_windows = Arc::clone(&fs_read_bulk_windows);
         let stopped_state = Arc::clone(&stopped);
         let disconnect = disconnect_tx.clone();
         tokio::spawn(async move {
@@ -87,6 +91,7 @@ impl FakeGateway {
                 let counted = Arc::clone(&counted);
                 let control_counted = Arc::clone(&control_counted);
                 let recorded_fs_ops = Arc::clone(&recorded_fs_ops);
+                let recorded_fs_read_bulk_windows = Arc::clone(&recorded_fs_read_bulk_windows);
                 let stopped_state = Arc::clone(&stopped_state);
                 let hello = hello.clone();
                 let close_tx = close_tx.clone();
@@ -139,7 +144,7 @@ impl FakeGateway {
                         };
                         counted.fetch_add(1, Ordering::SeqCst);
                         tokio::select! {
-                            () = play_guest(WsByteStream::new(socket), hello, version, signal_tx, recorded_fs_ops) => {}
+                            () = play_guest(WsByteStream::new(socket), hello, version, signal_tx, recorded_fs_ops, recorded_fs_read_bulk_windows) => {}
                             _ = disconnect_rx.recv() => {}
                         }
                         let _ = close_tx.send(());
@@ -156,6 +161,7 @@ impl FakeGateway {
             upgrades,
             control_requests,
             fs_ops,
+            fs_read_bulk_windows,
             stopped,
             disconnect_tx,
             closes,
@@ -173,6 +179,10 @@ impl FakeGateway {
 
     fn take_fs_ops(&self) -> Vec<&'static str> {
         std::mem::take(&mut *self.fs_ops.lock().unwrap())
+    }
+
+    fn take_fs_read_bulk_windows(&self) -> Vec<u64> {
+        std::mem::take(&mut *self.fs_read_bulk_windows.lock().unwrap())
     }
 
     /// Simulate an external stop: mark stopped and close active agent WebSockets.
@@ -291,6 +301,7 @@ async fn play_guest<S>(
     version: Option<u8>,
     signals: mpsc::UnboundedSender<(u32, i32)>,
     fs_ops: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    fs_read_bulk_windows: Arc<std::sync::Mutex<Vec<u64>>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -353,6 +364,10 @@ async fn play_guest<S>(
                     FsOp::Read { .. } => {
                         fs_ops.lock().unwrap().push("read");
                         if let Some(offer) = request.bulk {
+                            fs_read_bulk_windows
+                                .lock()
+                                .unwrap()
+                                .push(offer.guest_to_host_credit_limit);
                             let accepted = BulkAccepted {
                                 kind: BulkKind::Filesystem,
                                 flows: BULK_FLOW_MASK_GUEST_TO_HOST,
@@ -1206,4 +1221,32 @@ async fn inline_fs_falls_back_to_streaming_on_gen_11_peer_even_with_cap_advertis
         ]
     );
     assert_eq!(gateway.upgrades(), 1);
+}
+
+#[tokio::test]
+async fn filesystem_bulk_read_window_tracks_ready_capability() {
+    for (version, advertised, expected) in [
+        (13, None, DEFAULT_BULK_WINDOW),
+        (
+            PROTOCOL_VERSION,
+            Some(DEFAULT_FILESYSTEM_BULK_WINDOW),
+            DEFAULT_FILESYSTEM_BULK_WINDOW,
+        ),
+        (
+            PROTOCOL_VERSION,
+            Some(MAX_BULK_WINDOW),
+            DEFAULT_FILESYSTEM_BULK_WINDOW,
+        ),
+    ] {
+        let hello = Ready {
+            fs_bulk_window: advertised,
+            ..Default::default()
+        };
+        let gateway = FakeGateway::start_with_version(hello, Some(version)).await;
+        let sandbox = gateway.sandbox();
+
+        let data = sandbox.fs().read("/work/a.txt").await.unwrap();
+        assert_eq!(data.as_ref(), b"file-contents");
+        assert_eq!(gateway.take_fs_read_bulk_windows(), [expected]);
+    }
 }

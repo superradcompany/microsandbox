@@ -26,7 +26,7 @@ use microsandbox_protocol::{
         BootstrapMountFlags, BootstrapNetwork, BootstrapSecurityProfile, BootstrapTmpfsMount,
         GuestBootstrap,
     },
-    bulk::BulkOffer,
+    bulk::{BulkOffer, DEFAULT_FILESYSTEM_BULK_WINDOW},
     control::{CONTROL_PROTOCOL, ControlHello, ControlWelcome},
     core::{ClockSync, CoreError, CoreErrorKind, Ready},
     exec::{
@@ -118,6 +118,7 @@ fn render_payload_shapes() -> String {
         workload_transport_barrier_version: Some(2),
         exec_limits: Some(sample_exec_limits()),
         fs_inline_max_bytes: Some(256 * 1024),
+        fs_bulk_window: Some(DEFAULT_FILESYSTEM_BULK_WINDOW),
     };
 
     let bootstrap = GuestBootstrap {

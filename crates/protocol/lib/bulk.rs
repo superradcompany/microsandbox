@@ -320,10 +320,20 @@ impl BulkFlow {
 
 impl BulkOffer {
     /// Build the default offer for a filesystem read.
+    ///
+    /// Uses [`DEFAULT_BULK_WINDOW`] so callers stay compatible with older peers
+    /// whose per-flow queues are bounded to 8 MiB. Callers that negotiated a
+    /// larger window via `Ready.fs_bulk_window` should use
+    /// [`Self::filesystem_read_with_window`].
     pub fn filesystem_read() -> Self {
+        Self::new(DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD, DEFAULT_BULK_WINDOW)
+    }
+
+    /// Build a filesystem read offer with an explicit initial receive window.
+    pub fn filesystem_read_with_window(guest_to_host_credit_limit: u64) -> Self {
         Self::new(
             DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
-            DEFAULT_FILESYSTEM_BULK_WINDOW,
+            guest_to_host_credit_limit,
         )
     }
 
@@ -725,6 +735,11 @@ mod tests {
         );
         assert_eq!(
             BulkOffer::filesystem_read().guest_to_host_credit_limit,
+            DEFAULT_BULK_WINDOW
+        );
+        assert_eq!(
+            BulkOffer::filesystem_read_with_window(DEFAULT_FILESYSTEM_BULK_WINDOW)
+                .guest_to_host_credit_limit,
             DEFAULT_FILESYSTEM_BULK_WINDOW
         );
         assert_eq!(

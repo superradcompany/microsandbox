@@ -1407,7 +1407,8 @@ pub(crate) mod agent {
     use microsandbox_protocol::{
         bulk::{
             BULK_FLOW_MASK_GUEST_TO_HOST, BULK_FLOW_MASK_HOST_TO_GUEST, BulkFlow, BulkKind,
-            BulkOffer, BulkReceiveState, BulkSendState,
+            BulkOffer, BulkReceiveState, BulkSendState, DEFAULT_BULK_WINDOW,
+            DEFAULT_FILESYSTEM_BULK_WINDOW,
         },
         fs::{
             FS_CHUNK_SIZE, FS_INLINE_MAX_BYTES, FsOp, FsOpenOptions, FsReadFileRequest, FsRequest,
@@ -1539,6 +1540,17 @@ pub(crate) mod agent {
         .await
     }
 
+    pub(super) fn resolve_filesystem_bulk_read_window(advertised: Option<u64>) -> u64 {
+        advertised.map_or(DEFAULT_BULK_WINDOW, |window| {
+            window.clamp(DEFAULT_BULK_WINDOW, DEFAULT_FILESYSTEM_BULK_WINDOW)
+        })
+    }
+
+    fn filesystem_bulk_read_window(client: &AgentClient) -> u64 {
+        let advertised = client.ready().ok().and_then(|ready| ready.fs_bulk_window);
+        resolve_filesystem_bulk_read_window(advertised)
+    }
+
     pub(crate) async fn read_handle_stream_on(
         client: Arc<AgentConnection>,
         handle: AgentFsHandle,
@@ -1552,9 +1564,9 @@ pub(crate) mod agent {
                 offset,
                 len,
             },
-            bulk: client
-                .supports(MessageType::BulkAccepted)
-                .then(BulkOffer::filesystem_read),
+            bulk: client.supports(MessageType::BulkAccepted).then(|| {
+                BulkOffer::filesystem_read_with_window(filesystem_bulk_read_window(&client))
+            }),
         };
         let (id, mut rx) = client.stream_frames(MessageType::FsRequest, &req).await?;
         let bulk = match req.bulk {
@@ -2660,6 +2672,34 @@ mod tests {
             false,
             Some(FS_INLINE_WRITE_MAX)
         ));
+    }
+
+    #[test]
+    fn filesystem_bulk_read_window_negotiates_and_clamps() {
+        use microsandbox_protocol::bulk::{
+            DEFAULT_BULK_WINDOW, DEFAULT_FILESYSTEM_BULK_WINDOW, MAX_BULK_WINDOW,
+        };
+
+        assert_eq!(
+            agent::resolve_filesystem_bulk_read_window(None),
+            DEFAULT_BULK_WINDOW
+        );
+        assert_eq!(
+            agent::resolve_filesystem_bulk_read_window(Some(0)),
+            DEFAULT_BULK_WINDOW
+        );
+        assert_eq!(
+            agent::resolve_filesystem_bulk_read_window(Some(DEFAULT_BULK_WINDOW - 1)),
+            DEFAULT_BULK_WINDOW
+        );
+        assert_eq!(
+            agent::resolve_filesystem_bulk_read_window(Some(DEFAULT_FILESYSTEM_BULK_WINDOW)),
+            DEFAULT_FILESYSTEM_BULK_WINDOW
+        );
+        assert_eq!(
+            agent::resolve_filesystem_bulk_read_window(Some(MAX_BULK_WINDOW)),
+            DEFAULT_FILESYSTEM_BULK_WINDOW
+        );
     }
 
     #[tokio::test]

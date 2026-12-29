@@ -89,6 +89,12 @@ pub struct Ready {
     /// agents that require handle-based streaming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_inline_max_bytes: Option<u32>,
+
+    /// Per-flow receive window (in bytes) supported by the guest and runtime for
+    /// filesystem bulk read streams. Absent on older peers capped at
+    /// `DEFAULT_BULK_WINDOW` (8 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_bulk_window: Option<u64>,
 }
 
 /// Payload for `core.clock.sync` messages.
@@ -420,6 +426,7 @@ mod tests {
         let current = Ready {
             exec_limits: None,
             fs_inline_max_bytes: None,
+            fs_bulk_window: None,
             boot_time_ns: legacy.boot_time_ns,
             init_time_ns: legacy.init_time_ns,
             ready_time_ns: legacy.ready_time_ns,
@@ -442,6 +449,7 @@ mod tests {
         assert!(decoded.workload_transport_barrier_version.is_none());
         assert!(decoded.exec_limits.is_none());
         assert!(decoded.fs_inline_max_bytes.is_none());
+        assert!(decoded.fs_bulk_window.is_none());
 
         let advertised = Ready {
             exec_limits: Some(ExecLimits::default()),
@@ -473,6 +481,24 @@ mod tests {
 
         let decoded: Ready = ciborium::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(decoded.fs_inline_max_bytes, Some(limit));
+    }
+
+    #[test]
+    fn fs_bulk_window_capability_is_additive() {
+        let window = crate::bulk::DEFAULT_FILESYSTEM_BULK_WINDOW;
+        let current = Ready {
+            boot_time_ns: 11,
+            fs_bulk_window: Some(window),
+            ..Ready::default()
+        };
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&current, &mut bytes).unwrap();
+
+        let legacy: LegacyReady = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(legacy.boot_time_ns, 11);
+
+        let decoded: Ready = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.fs_bulk_window, Some(window));
     }
 
     #[test]
