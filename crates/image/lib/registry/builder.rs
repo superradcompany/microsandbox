@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+
 use oci_client::{
     Client,
     client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol},
 };
 use rustls_pki_types::{CertificateDer, pem::PemObject};
+use url::Url;
 
 use microsandbox_types::RegistryAuth;
 
@@ -25,6 +28,7 @@ pub struct RegistryBuilder {
     pub(super) auth: oci_client::secrets::RegistryAuth,
     pub(super) insecure_registries: Vec<String>,
     pub(super) extra_ca_certs: Vec<Vec<u8>>,
+    trusted_token_origins: HashMap<String, Vec<String>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -40,6 +44,7 @@ impl RegistryBuilder {
             auth: oci_client::secrets::RegistryAuth::Anonymous,
             insecure_registries: Vec::new(),
             extra_ca_certs: Vec::new(),
+            trusted_token_origins: HashMap::new(),
         }
     }
 
@@ -66,10 +71,24 @@ impl RegistryBuilder {
         self
     }
 
+    /// Set the additional HTTPS origins allowed to receive credentials for a registry.
+    ///
+    /// Use the registry key returned by `Reference::resolve_registry()`.
+    pub fn trusted_token_origins(mut self, registry: &str, origins: Vec<String>) -> Self {
+        if origins.is_empty() {
+            self.trusted_token_origins.remove(registry);
+        } else {
+            self.trusted_token_origins
+                .insert(registry.to_owned(), origins);
+        }
+        self
+    }
+
     /// Build the registry client.
     ///
     /// Returns [`ImageError::InvalidCertificate`] if any PEM data in
     /// `extra_ca_certs` cannot be parsed as valid certificates.
+    /// Returns [`ImageError::InvalidTokenOrigin`] for invalid token origins.
     pub fn build(self) -> ImageResult<Registry> {
         let protocol = if self.insecure_registries.is_empty() {
             ClientProtocol::Https
@@ -99,15 +118,31 @@ impl RegistryBuilder {
             }
         }
 
+        let mut trusted_token_origins = HashMap::new();
+        for (registry, origins) in self.trusted_token_origins {
+            let urls = origins
+                .iter()
+                .enumerate()
+                .map(|(index, origin)| {
+                    parse_token_origin(origin).ok_or_else(|| ImageError::InvalidTokenOrigin {
+                        registry: registry.clone(),
+                        index,
+                    })
+                })
+                .collect::<ImageResult<_>>()?;
+            trusted_token_origins.insert(registry, urls);
+        }
+
         let platform = self.platform.clone();
-        let client = Client::new(ClientConfig {
+        let client = Client::try_from(ClientConfig {
             protocol,
             extra_root_certificates,
+            trusted_token_origins,
             platform_resolver: Some(Box::new(move |manifests| {
                 resolve_platform_digest(manifests, &platform)
             })),
             ..Default::default()
-        });
+        })?;
 
         Ok(Registry {
             client,
@@ -115,5 +150,59 @@ impl RegistryBuilder {
             platform: self.platform,
             cache: self.cache,
         })
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+fn parse_token_origin(value: &str) -> Option<Url> {
+    let (scheme, authority) = value.split_once("://")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if !scheme.eq_ignore_ascii_case("https")
+        || authority.is_empty()
+        || authority.contains(['/', '?', '#', '@', '\\', '*', '%'])
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Url::parse(value).ok()
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_origins_require_https_authorities() {
+        for origin in [
+            "https://gitlab.com",
+            "https://auth.example:8443/",
+            "https://[::1]:8443",
+        ] {
+            assert!(parse_token_origin(origin).is_some(), "{origin}");
+        }
+
+        for invalid in [
+            "gitlab.com",
+            "http://gitlab.com",
+            "https:///gitlab.com",
+            "https://*.gitlab.com",
+            "https://%2a.gitlab.com",
+            "https://user:secret@gitlab.com",
+            "https://gitlab.com/token/..",
+            "https://gitlab.com?scope=repository",
+            "https://gitlab.com#token",
+            "https://gitlab.com:invalid",
+        ] {
+            assert!(parse_token_origin(invalid).is_none(), "{invalid}");
+        }
     }
 }

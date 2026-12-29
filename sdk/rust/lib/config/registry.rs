@@ -77,6 +77,10 @@ pub struct RegistryEntry {
     /// Access this registry over plain HTTP instead of HTTPS.
     #[serde(default)]
     pub insecure: bool,
+
+    /// Additional HTTPS origins allowed to receive credentials for this registry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_token_origins: Vec<String>,
 }
 
 /// Authentication credentials for a registry entry.
@@ -124,6 +128,8 @@ pub struct RegistryConfig {
     pub ca_certs: Vec<Vec<u8>>,
     /// Registry hosts that use plain HTTP.
     pub insecure_registries: Vec<String>,
+    /// Additional HTTPS token server origins for the selected registry.
+    pub trusted_token_origins: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -349,10 +355,17 @@ impl RegistrySettings {
         if self.insecure {
             insecure_registries.push(hostname.to_owned());
         }
+        let trusted_token_origins = config
+            .registries
+            .hosts
+            .get(hostname)
+            .map(|host| host.trusted_token_origins.clone())
+            .unwrap_or_default();
         Ok(RegistryConfig {
             auth,
             ca_certs,
             insecure_registries,
+            trusted_token_origins,
         })
     }
 }
@@ -1175,6 +1188,47 @@ mod tests {
         let entry = cfg.registries.hosts.get("localhost:5050").unwrap();
         assert!(entry.insecure);
         assert!(entry.auth.is_none());
+        assert!(entry.trusted_token_origins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trusted_token_origins_resolve_per_registry_with_managed_precedence() {
+        let user: GlobalConfigPatch = serde_json::from_value(serde_json::json!({
+            "registries": {"hosts": {
+                "registry.gitlab.com": {"trusted_token_origins": ["https://gitlab.com"]},
+                "registry.example": {"trusted_token_origins": ["https://auth.example"]},
+                "another.example": {}
+            }}
+        }))
+        .unwrap();
+        let managed: GlobalConfigPatch = serde_json::from_value(serde_json::json!({
+            "registries": {"hosts": {
+                "registry.gitlab.com": {"insecure": false},
+                "registry.example": {"trusted_token_origins": []}
+            }}
+        }))
+        .unwrap();
+        let backend = BackendConfig::new(user, managed);
+
+        for (host, expected) in [
+            ("registry.gitlab.com", vec!["https://gitlab.com"]),
+            ("registry.example", vec![]),
+            ("another.example", vec![]),
+        ] {
+            let config = backend
+                .registry_layers(host)
+                .options(RegistrySettingsPatch::from_options(RegistryOptions {
+                    auth: Some(RegistryAuth::Anonymous),
+                    ..Default::default()
+                }))
+                .build()
+                .into_config()
+                .resolve(host, backend.resolved_config())
+                .await
+                .unwrap();
+
+            assert_eq!(config.trusted_token_origins, expected, "{host}");
+        }
     }
 
     #[test]
