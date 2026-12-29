@@ -14,6 +14,7 @@ path = "lib/lib.rs"
 http-client = ["dep:ureq"]
 
 [dependencies]
+humantime = "2"
 ureq = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

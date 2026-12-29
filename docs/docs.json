@@ -83,6 +83,7 @@
                       "desktop/native/sandboxes/tuning",
                       "desktop/native/sandboxes/ssh",
                       "desktop/native/sandboxes/logs",
+                      "desktop/native/sandboxes/events",
                       "desktop/native/sandboxes/metrics",
                       "desktop/native/sandboxes/labels",
                       "desktop/native/sandboxes/bootstrap"

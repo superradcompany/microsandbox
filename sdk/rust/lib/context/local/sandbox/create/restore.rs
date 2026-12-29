@@ -534,7 +534,7 @@ mod tests {
         assert_eq!(
             entries,
             vec![std::ffi::OsString::from("replaceable")],
-            "staging must be reclaimed"
+            "staging must be reclaimed after rejection: {error}"
         );
         if let Some(owner) = owner.as_mut() {
             assert!(

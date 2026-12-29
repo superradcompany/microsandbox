@@ -13,6 +13,7 @@ pub mod netstack;
 #[cfg(feature = "engine")]
 pub mod network;
 pub(crate) mod policy;
+pub(crate) mod policy_event;
 #[cfg(feature = "engine")]
 pub mod ports;
 pub mod rate_limit;

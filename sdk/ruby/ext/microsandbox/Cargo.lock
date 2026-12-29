@@ -5484,9 +5484,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "saa"
-version = "5.6.5"
+version = "5.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50e6b0aa893a6b8f9706cf731a65c4400dd6e7362e3849579398d41b8cf32c32"
+checksum = "a71bd000984e8b9c044c7051f5a4bd104f30ef915b3e4cc9e5b6e63b2776ea94"
 
 [[package]]
 name = "salsa20"

@@ -223,6 +223,8 @@ fn destination(ruby: &Ruby, args: &[Value], local: bool) -> Result<RestoreBuilde
             "disk_only",
             "snapshot_base",
             "log_level",
+            "record_events",
+            "record_event_filters",
             "user",
             "volumes",
             "captured_volumes",
@@ -239,6 +241,9 @@ fn destination(ruby: &Ruby, args: &[Value], local: bool) -> Result<RestoreBuilde
         ],
     )?;
     let mut builder = Sandbox::restore_ref(SnapshotReference::auto(""));
+    if let Some(filters) = super::events::recording_option(ruby, options)? {
+        builder = builder.record_event_filters(filters);
+    }
     if let Some(v) = keyword::<String>(options, "name")? {
         builder = builder.name(v);
     }

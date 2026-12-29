@@ -2,6 +2,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod copy;
+pub mod event_retention;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod extent;
 pub mod format;

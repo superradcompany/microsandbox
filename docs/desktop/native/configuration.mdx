@@ -150,6 +150,7 @@ Administrators can enforce these same fields via a protected `managed.json` file
 | `registries` | [reference](#registries) | Container registry auth and CA certificates |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
+| `events` | [reference](#events) | Local sandbox event journal retention |
 | `snapshots` | [reference](#snapshots) | Snapshot state limits and copy behavior |
 | `dns` | [reference](#dns) | Multi-tenant DNS resolvers |
 | `network` | [reference](#network) | Host-owned TCP relay settings |
@@ -447,6 +448,26 @@ Managed host entries merge per field: `insecure: false` enforces TLS while keepi
 | Field | Default | Description |
 |-------|---------|-------------|
 | `capacity` | `0` | Shared-memory metrics registry slots (`0` uses built-in default; stop all sandboxes for this home before changing) |
+
+## `events`
+
+These settings apply to the event journal for the whole local Microsandbox home on Linux and macOS. Set `sandbox_defaults.events.record` to choose which events to record; see [Network policy events](/desktop/native/sandboxes/events#network-policy-events).
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `max_age` | `"7d"` | Maximum age of the newest entry in a closed file. Accepts duration strings such as `"12h"`. |
+| `max_bytes` | `1073741824` (1 GiB) | Total budget in bytes for retained files, metadata, and the space reserved for open files. Minimum `131072` (128 KiB). |
+
+```json
+{
+  "events": {
+    "max_age": "7d",
+    "max_bytes": 1073741824
+  }
+}
+```
+
+Put the same `events` object under `overrides` in [`managed.json`](/enterprise/managed-configuration#limit-event-journal-retention) to enforce either setting.
 
 ## `snapshots`
 

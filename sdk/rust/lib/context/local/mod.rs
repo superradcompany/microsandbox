@@ -1772,6 +1772,12 @@ mod tests {
     #[test_utils::msb_test]
     async fn live_managed_files_control_creation_and_preserve_existing_sandboxes() {
         use futures::FutureExt;
+        #[cfg(all(unix, feature = "net"))]
+        use futures::StreamExt;
+        #[cfg(all(unix, feature = "net"))]
+        use microsandbox_network::policy::{Action, NetworkPolicy};
+
+        let supports_events = cfg!(all(unix, feature = "net"));
 
         let binary =
             PathBuf::from(std::env::var_os("MSB_PATH").expect("explicit candidate runtime"));
@@ -1794,19 +1800,27 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({
                 "paths": {"msb": binary, "libkrunfw": firmware},
                 "runtime": {"block_writeback": {"mode": "off"}},
-                "sandbox_defaults": {"cpus": 3, "memory_mib": 512, "workdir": "/"}
+                "sandbox_defaults": {"cpus": 3, "memory_mib": 512, "workdir": "/",
+                    "events": {"record": if supports_events { vec!["network"] } else { vec![] }}}
             }))
             .unwrap(),
         )
         .unwrap();
-        let policy = |cpus, memory| {
+        let policy = |cpus, memory, require_recording| {
+            let mut defaults = serde_json::json!({
+                "cpus": cpus, "memory_mib": memory, "workdir": "/tmp"
+            });
+            if supports_events && require_recording {
+                defaults["events"]["record"] = serde_json::json!([
+                    {"category": "network", "kind": "dns", "outcomes": ["allowed"], "directions": ["egress"]},
+                    {"category": "network", "kind": "secret", "outcomes": ["blocked"]},
+                ]);
+            }
             std::fs::write(
                 &managed,
                 serde_json::to_vec(&serde_json::json!({
                     "version": 1,
-                    "overrides": {"sandbox_defaults": {
-                        "cpus": cpus, "memory_mib": memory, "workdir": "/tmp"
-                    }}
+                    "overrides": {"sandbox_defaults": defaults}
                 }))
                 .unwrap(),
             )
@@ -1824,16 +1838,78 @@ mod tests {
             )
         };
         let request = |context: &dyn crate::Context, name| {
-            context
+            let builder = context
                 .sandboxes()
                 .builder(name)
                 .image("ghcr.io/superradcompany/ci/alpine")
                 .cpus(8)
                 .memory(768u32)
                 .workdir("/")
-                .max_duration(std::time::Duration::from_secs(120))
+                .record_events([])
+                .max_duration(std::time::Duration::from_secs(120));
+            #[cfg(all(unix, feature = "net"))]
+            let builder = builder
+                .network(|network| {
+                    let policy = NetworkPolicy::builder()
+                        .default_egress(Action::Allow)
+                        .build()
+                        .unwrap();
+                    network.policy(policy)
+                })
+                .secret(|secret| {
+                    secret
+                        .env("MANAGED_POLICY_TOKEN")
+                        .placeholder("$MANAGED_POLICY_TOKEN")
+                        .value("managed-policy-test-value")
+                        .allow("other.invalid")
+                        .require_tls_identity(false)
+                        .violation_action(microsandbox_types::SecretViolationAction::Block)
+                });
+            builder
         };
-        policy(1, 256);
+        #[cfg(all(unix, feature = "net"))]
+        async fn recorded_policy_events(sandbox: &crate::Sandbox) -> (bool, bool) {
+            let name = "host.microsandbox.internal";
+            let lookup = sandbox.exec("nslookup", ["-type=A", name]).await.unwrap();
+            assert!(lookup.status().success, "{lookup:?}");
+
+            let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{name}:{}/", origin.local_addr().unwrap().port());
+            let request = sandbox
+                .exec(
+                    "wget",
+                    [
+                        "-T",
+                        "3",
+                        "-qO-",
+                        "--header",
+                        "Authorization: Bearer $MANAGED_POLICY_TOKEN",
+                        &url,
+                    ],
+                )
+                .await
+                .unwrap();
+            assert!(!request.status().success, "{request:?}");
+
+            let options = crate::logs::EventStreamOptions::default();
+            let mut events = sandbox.event_stream(&options).await.unwrap();
+            let mut dns = false;
+            let mut secret = false;
+            while let Some(event) = events.next().await {
+                let event = event.unwrap();
+                let details = event.json_details().unwrap();
+                match (event.kind(), event.outcome()) {
+                    ("dns", "allowed") => dns |= details["destination"] == name,
+                    ("secret", "blocked") => {
+                        secret |= details["secret_env_var"] == "MANAGED_POLICY_TOKEN"
+                    }
+                    decision => panic!("unexpected managed policy event: {decision:?}"),
+                }
+            }
+            (dns, secret)
+        }
+
+        policy(1, 256, false);
         let captured = build();
         let result = std::panic::AssertUnwindSafe(async {
             let first = async {
@@ -1867,9 +1943,11 @@ mod tests {
             let output = first.exec("sh", ["-c", "nproc; pwd"]).await.unwrap();
             assert!(output.status().success);
             assert_eq!(output.stdout().unwrap().trim(), "1\n/tmp");
+            #[cfg(all(unix, feature = "net"))]
+            assert_eq!(recorded_policy_events(&first).await, (false, false));
             first.stop().await.unwrap();
 
-            policy(2, 384);
+            policy(2, 384, true);
             let retained = async {
                 let destination: std::sync::Arc<dyn crate::Context> = captured.clone();
                 request(destination.as_ref(), "policy-retained")
@@ -1920,6 +1998,8 @@ mod tests {
                     .memory_mib,
                 384
             );
+            #[cfg(all(unix, feature = "net"))]
+            assert_eq!(recorded_policy_events(&fresh).await, (true, true));
             fresh.stop().await.unwrap();
 
             // New policy governs new creates. Restart keeps the existing
@@ -1941,6 +2021,66 @@ mod tests {
                 .unwrap();
             assert!(output.status().success);
             assert_eq!(output.stdout().unwrap().trim(), "1");
+            #[cfg(all(unix, feature = "net"))]
+            {
+                assert!(!handle.config().unwrap().records_network_policy_events());
+                assert_eq!(recorded_policy_events(&restarted).await, (true, true));
+
+                if let Some(older) = std::env::var_os("MSB_TEST_OLDER_EVENT_RUNTIME") {
+                    std::fs::write(
+                        &managed,
+                        serde_json::to_vec(&serde_json::json!({
+                            "overrides": {
+                                "paths": {"msb": PathBuf::from(older), "libkrunfw": firmware},
+                                "sandbox_defaults": {"events": {"record": ["network"]}}
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    let older = build();
+                    let existing = older
+                        .sandbox_ops()
+                        .get(older.clone(), "policy-first")
+                        .await
+                        .unwrap();
+                    let error = existing
+                        .modify()
+                        .max_cpus(2)
+                        .restart()
+                        .apply()
+                        .await
+                        .expect_err("a restart-backed modification requires recording support");
+                    assert!(
+                        error.to_string().contains("network policy event recording"),
+                        "{error}"
+                    );
+                    assert_eq!(
+                        restarted.status().await.unwrap(),
+                        crate::sandbox::SandboxStatus::Running
+                    );
+                    let result = restarted
+                        .exec("true", std::iter::empty::<&str>())
+                        .await
+                        .unwrap();
+                    assert!(result.status().success);
+
+                    let error = existing
+                        .restart()
+                        .await
+                        .err()
+                        .expect("the older runtime cannot record events");
+                    assert!(
+                        error.to_string().contains("network policy event recording"),
+                        "{error}"
+                    );
+                    let result = restarted
+                        .exec("true", std::iter::empty::<&str>())
+                        .await
+                        .unwrap();
+                    assert!(result.status().success);
+                }
+            }
             restarted.stop().await.unwrap();
         })
         .catch_unwind()

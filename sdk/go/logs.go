@@ -167,7 +167,7 @@ func (h *LogStreamHandle) Recv(ctx context.Context) (*LogEntry, error) {
 	return &entry, nil
 }
 
-// Close stops the stream and releases Rust-side resources.
+// Close stops the stream and releases Rust-side resources. A blocked Recv returns nil, nil.
 func (h *LogStreamHandle) Close() error {
 	return wrapFFI(h.inner.Close())
 }

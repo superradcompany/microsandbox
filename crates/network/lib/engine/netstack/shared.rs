@@ -25,7 +25,7 @@ use parking_lot::RwLock;
 #[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
-use crate::addr::normalize_ip_addr;
+use crate::addr::{normalize_ip_addr, strip_fqdn_dot};
 use crate::engine::http_deny::{
     DEFAULT_HTTP_DENY_MESSAGE, http_forbidden_response, json_http_forbidden_response,
     render_http_deny_message,
@@ -529,8 +529,10 @@ impl Default for NetworkMetrics {
     }
 }
 
-pub(crate) fn normalize_hostname(domain: &str) -> String {
-    domain.trim_end_matches('.').to_ascii_lowercase()
+fn normalize_hostname(domain: &str) -> String {
+    strip_fqdn_dot(domain)
+        .unwrap_or(domain)
+        .to_ascii_lowercase()
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -540,6 +542,12 @@ pub(crate) fn normalize_hostname(domain: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hostname_cache_keys_preserve_malformed_suffixes() {
+        assert_eq!(normalize_hostname("Example.COM."), "example.com");
+        assert_eq!(normalize_hostname("Example.COM.."), "example.com..");
+    }
 
     #[test]
     fn explicit_text_format_preserves_legacy_body_and_host_substitution() {
