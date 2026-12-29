@@ -757,6 +757,7 @@ impl FsReadStream {
             return Ok(());
         }
         self.finished = true;
+        self.discard_unread_frames();
         let bulk = self.bulk.take().is_some();
         let close_handle = self.close_handle.take();
         let client = self.client.take();
@@ -895,6 +896,7 @@ impl FsReadStream {
     }
 
     fn schedule_cleanup(&mut self) {
+        self.discard_unread_frames();
         if self.close_handle.is_none() && self.bulk.is_none() {
             self.runtime.take();
             self.file.take();
@@ -935,9 +937,17 @@ impl FsReadStream {
 
     async fn fail(&mut self, message: &str) -> MicrosandboxResult<Option<Bytes>> {
         self.finished = true;
+        self.discard_unread_frames();
         let _retained = (self.runtime.take(), self.file.take());
         let _ = self.close_owned_handle().await;
         Err(MicrosandboxError::SandboxFsOps(message.into()))
+    }
+
+    fn discard_unread_frames(&mut self) {
+        // Wake the decoder so a full stream queue cannot block the shared reader
+        // from delivering the close reply. Release buffers held by queued frames.
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
     }
 }
 
@@ -2908,6 +2918,57 @@ mod tests {
         let (resized, ()) = tokio::join!(resize, guest);
         resized.unwrap();
         handle.transfer_close();
+    }
+
+    #[tokio::test]
+    async fn read_stream_close_releases_legacy_backpressure_before_waiting_for_handle_close() {
+        use microsandbox_protocol::{
+            bulk::BULK_PROTOCOL_VERSION,
+            codec,
+            fs::{FsData, FsOp, FsRequest},
+        };
+
+        let generation = BULK_PROTOCOL_VERSION - 1;
+        let (client, mut peer) =
+            crate::test_support::agent_client_pair_with_generation(generation).await;
+        let client = Arc::new(AgentConnection::shared(Arc::new(client)));
+        let open = agent::read_handle_stream_on(client, 73, 0, None, Some(73));
+        let (stream, read) = tokio::join!(open, codec::read_message(&mut peer));
+        let mut stream = stream.unwrap();
+        let read = read.unwrap();
+        assert!(read.payload::<FsRequest>().unwrap().bulk.is_none());
+
+        let chunk = FsData { data: vec![1; 16] };
+        let mut message = Message::with_payload(MessageType::FsData, read.id, &chunk).unwrap();
+        message.v = generation;
+        // Queue more chunks than the agent reader and typed stream can buffer.
+        for _ in 0..32 {
+            codec::write_message(&mut peer, &message).await.unwrap();
+        }
+
+        let guest = async {
+            let close = codec::read_message(&mut peer).await.unwrap();
+            assert!(matches!(
+                close.payload::<FsRequest>().unwrap().op,
+                FsOp::CloseHandle { handle: 73 }
+            ));
+            let response = FsResponse {
+                ok: true,
+                error: None,
+                data: None,
+            };
+            let mut reply =
+                Message::with_payload(MessageType::FsResponse, close.id, &response).unwrap();
+            reply.v = generation;
+            codec::write_message(&mut peer, &reply).await.unwrap();
+        };
+        let (closed, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(stream.close(), guest)
+        })
+        .await
+        .expect("unread legacy chunks must not block the close reply");
+        closed.unwrap();
+        assert!(stream.rx.is_empty());
     }
 
     #[tokio::test]

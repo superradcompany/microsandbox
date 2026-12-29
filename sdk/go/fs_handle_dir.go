@@ -32,7 +32,7 @@ func (h *FsHandle) ReadDir(ctx context.Context, limit *uint32) ([]FsEntry, error
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, wrapFFI(err)
 	}
 	raw, err := h.inner.ReadDir(ctx, limit)
 	if err != nil {

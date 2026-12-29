@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/superradcompany/microsandbox/sdk/go/internal/ffi"
 )
@@ -36,6 +37,26 @@ func TestFsHandleReadDirNotesCancellation(t *testing.T) {
 			h.noteDirReadError(test.err)
 			if got := h.dirCursorUncertain.Load(); got != test.want {
 				t.Fatalf("uncertain = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestFsHandleReadDirRecognizesCancellationBeforeDispatch(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stop()
+
+	for _, ctx := range []context.Context{cancelled, expired} {
+		t.Run(ctx.Err().Error(), func(t *testing.T) {
+			h := FsHandle{inner: new(ffi.FsHandleHandle)}
+			_, err := h.ReadDir(ctx, nil)
+			if !IsKind(err, ErrCancelled) || !errors.Is(err, ctx.Err()) {
+				t.Fatalf("ReadDir = %v, want ErrCancelled wrapping %v", err, ctx.Err())
+			}
+			if h.dirCursorUncertain.Load() {
+				t.Fatal("cancellation before dispatch must leave the cursor usable")
 			}
 		})
 	}
