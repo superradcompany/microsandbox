@@ -17,7 +17,8 @@ use bytes::Bytes;
 use microsandbox_protocol::bulk::{
     BULK_FLOW_MASK_GUEST_TO_HOST, BULK_FLOW_MASK_HOST_TO_GUEST, BULK_PROTOCOL_VERSION,
     BulkAccepted, BulkCredit, BulkFinish, BulkFlow, BulkKind, BulkOffer, BulkReceiveState,
-    BulkRecord, BulkSendState, DEFAULT_BULK_WINDOW, DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
+    BulkRecord, BulkSendState, DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
+    DEFAULT_FILESYSTEM_BULK_WINDOW,
 };
 use microsandbox_protocol::codec;
 use microsandbox_protocol::fs::{
@@ -518,7 +519,7 @@ pub async fn handle_fs_request(
                                 BulkFlow::HostToGuest,
                                 accepted.max_record_payload,
                                 accepted.host_to_guest_credit_limit,
-                                DEFAULT_BULK_WINDOW,
+                                DEFAULT_FILESYSTEM_BULK_WINDOW,
                             )
                             .map_err(|error| format!("accept write bulk state: {error}"))?,
                         )
@@ -1396,7 +1397,7 @@ fn accept_fs_write_offer(offer: BulkOffer) -> Result<BulkAccepted, String> {
         max_record_payload: offer
             .max_record_payload
             .min(DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD),
-        host_to_guest_credit_limit: DEFAULT_BULK_WINDOW,
+        host_to_guest_credit_limit: DEFAULT_FILESYSTEM_BULK_WINDOW,
         guest_to_host_credit_limit: 0,
     })
 }
@@ -1997,6 +1998,10 @@ mod tests {
             accepted.max_record_payload,
             microsandbox_protocol::bulk::DEFAULT_BULK_RECORD_PAYLOAD
         );
+        assert_eq!(
+            accepted.host_to_guest_credit_limit,
+            DEFAULT_FILESYSTEM_BULK_WINDOW
+        );
     }
 
     #[tokio::test]
@@ -2016,8 +2021,8 @@ mod tests {
                     BulkKind::Filesystem,
                     BulkFlow::HostToGuest,
                     microsandbox_protocol::bulk::DEFAULT_BULK_RECORD_PAYLOAD,
-                    DEFAULT_BULK_WINDOW,
-                    DEFAULT_BULK_WINDOW,
+                    DEFAULT_FILESYSTEM_BULK_WINDOW,
+                    DEFAULT_FILESYSTEM_BULK_WINDOW,
                 )
                 .unwrap(),
             ),
@@ -2085,7 +2090,7 @@ mod tests {
             BulkKind::Filesystem,
             BulkFlow::GuestToHost,
             microsandbox_protocol::bulk::DEFAULT_BULK_RECORD_PAYLOAD,
-            DEFAULT_BULK_WINDOW,
+            DEFAULT_FILESYSTEM_BULK_WINDOW,
         )
         .unwrap();
         let (_credit_tx, credit_rx) = watch::channel(None);
