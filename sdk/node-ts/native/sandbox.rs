@@ -1133,7 +1133,13 @@ impl Sandbox {
                 log_stream_sources(opts.sources).map_err(napi::Error::from_reason)?;
                 (
                     start,
-                    opts.until_ms.and_then(ms_to_datetime),
+                    opts.until_ms
+                        .map(|ms| {
+                            ms_to_datetime(ms).ok_or_else(|| {
+                                napi::Error::from_reason(format!("invalid untilMs value {ms}"))
+                            })
+                        })
+                        .transpose()?,
                     opts.follow.unwrap_or(false),
                 )
             }
@@ -1410,8 +1416,14 @@ pub fn log_options_from_js(
     };
     let mut out = microsandbox::logs::LogOptions {
         tail: o.tail.map(|n| n as usize),
-        since: o.since_ms.and_then(ms_to_datetime),
-        until: o.until_ms.and_then(ms_to_datetime),
+        since: o
+            .since_ms
+            .map(|ms| ms_to_datetime(ms).ok_or_else(|| format!("invalid sinceMs value {ms}")))
+            .transpose()?,
+        until: o
+            .until_ms
+            .map(|ms| ms_to_datetime(ms).ok_or_else(|| format!("invalid untilMs value {ms}")))
+            .transpose()?,
         sources: Vec::new(),
     };
     if let Some(srcs) = o.sources {
@@ -1463,7 +1475,10 @@ pub fn log_stream_options_from_js(
     Ok(microsandbox::logs::LogStreamOptions {
         sources,
         start,
-        until: o.until_ms.and_then(ms_to_datetime),
+        until: o
+            .until_ms
+            .map(|ms| ms_to_datetime(ms).ok_or_else(|| format!("invalid untilMs value {ms}")))
+            .transpose()?,
         follow: o.follow.unwrap_or(false),
     })
 }
@@ -1495,9 +1510,11 @@ fn log_stream_sources(
 }
 
 fn ms_to_datetime(ms: f64) -> Option<chrono::DateTime<chrono::Utc>> {
-    let secs = (ms / 1000.0).trunc() as i64;
-    let nsecs = ((ms - secs as f64 * 1000.0) * 1_000_000.0).round() as u32;
-    chrono::DateTime::from_timestamp(secs, nsecs)
+    if !ms.is_finite() || ms.fract() != 0.0 {
+        return None;
+    }
+
+    chrono::DateTime::from_timestamp_millis(ms as i64)
 }
 
 pub fn metrics_to_js(m: &microsandbox::sandbox::SandboxMetrics) -> SandboxMetrics {
@@ -1886,6 +1903,33 @@ mod tests {
     use microsandbox::sandbox::{SecretSource, SecretSubstitution, SecretViolationAction};
 
     use super::*;
+
+    #[test]
+    fn log_date_filters_preserve_pre_epoch_milliseconds_and_reject_invalid_dates() {
+        assert_eq!(
+            ms_to_datetime(-1.0),
+            chrono::DateTime::from_timestamp_millis(-1)
+        );
+        assert!(ms_to_datetime(f64::NAN).is_none());
+        assert!(ms_to_datetime(f64::INFINITY).is_none());
+
+        let read = LogOptions {
+            tail: None,
+            since_ms: Some(f64::NAN),
+            until_ms: None,
+            sources: None,
+        };
+        assert!(log_options_from_js(Some(read)).is_err());
+
+        let stream = LogStreamOptions {
+            sources: None,
+            since_ms: None,
+            from_cursor: None,
+            until_ms: Some(f64::NAN),
+            follow: None,
+        };
+        assert!(log_stream_options_from_js(Some(stream)).is_err());
+    }
 
     fn spec() -> SecretModifySpec {
         SecretModifySpec::default()
