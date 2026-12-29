@@ -45,6 +45,7 @@ use crate::config::layers::BackendConfig;
 #[cfg(feature = "local")]
 use crate::config::{GlobalConfig, GlobalConfigPatch};
 use crate::context::configured_context;
+use crate::logs::EventRecordingSelector;
 #[cfg(feature = "local")]
 use crate::runtime::SpawnMode;
 #[cfg(feature = "local")]
@@ -738,31 +739,21 @@ impl SandboxBuilder {
         self
     }
 
-    /// Record the default events for these categories on a local sandbox.
+    /// Record events matching any selector. Pass categories, filters, or explicit selectors.
     ///
-    /// Recording is off by default and independent of runtime log verbosity.
-    /// Selecting the network category records denials.
+    /// A category selects its default decisions. Call [`Self::disable_event_recording`] to
+    /// turn off recording. Managed configuration can override either choice.
     pub fn record_events(
-        self,
-        categories: impl IntoIterator<Item = crate::logs::EventCategory>,
+        mut self,
+        selectors: impl IntoIterator<Item = impl Into<EventRecordingSelector>>,
     ) -> Self {
-        self.record_event_filters(
-            categories
-                .into_iter()
-                .map(crate::logs::EventRecordingSelector::Category),
-        )
+        self.config.spec.events.record = Some(selectors.into_iter().map(Into::into).collect());
+        self
     }
 
-    /// Record events matching any of the selectors on a local sandbox.
-    ///
-    /// An empty list disables recording. Managed settings can override this selection.
-    pub fn record_event_filters(
-        mut self,
-        selectors: impl IntoIterator<Item = crate::logs::EventRecordingSelector>,
-    ) -> Self {
-        self.config.network_event_recording = Some(
-            crate::logs::NetworkEventRecording::from_selectors(selectors),
-        );
+    /// Disable event recording for this sandbox unless managed configuration requires it.
+    pub fn disable_event_recording(mut self) -> Self {
+        self.config.spec.events.record = Some(Vec::new());
         self
     }
 
@@ -1912,12 +1903,7 @@ impl SandboxBuilder {
         normalize_options(&mut options);
 
         let mut sandbox = SandboxConfig::default();
-        let requested_recording = options.network_event_recording.clone();
         sandbox.apply_layers(backend_config, options, image_defaults)?;
-        if self.context.kind() == crate::context::ContextKind::Remote {
-            sandbox.network_event_recording = requested_recording.unwrap_or_default();
-        }
-
         if let Some(captured) = captured_root
             && sandbox.spec.image.oci_root_disk().is_none_or(|effective| {
                 std::mem::discriminant(effective) != std::mem::discriminant(&captured)
@@ -3414,11 +3400,37 @@ mod tests {
         SandboxConfigPatch, SecurityProfile, checkpoint_network_override_conflicts,
     };
     use crate::config::GlobalConfigPatch;
+    use crate::logs::{
+        EventCategory, EventRecordingFilter, EventRecordingSelector, NetworkEventFilter,
+    };
     #[cfg(feature = "local")]
     use crate::sandbox::{GuestClockPolicy, require_recorded_mounts};
     use crate::sandbox::{MAX_HOSTNAME_BYTES, MAX_SANDBOX_NAME_BYTES, RlimitResource};
     use crate::{LogLevel, MicrosandboxError, MicrosandboxResult, RestoreKind};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn event_recording_builder_converts_items_and_preserves_explicit_disable() {
+        let category = EventCategory::Network;
+        let filter = EventRecordingFilter::Network(NetworkEventFilter::new());
+        let builder = SandboxBuilder::new("event-recording").image("alpine");
+        assert!(builder.config.spec.events.record.is_none());
+
+        let builder = builder.record_events([category]);
+        assert_eq!(
+            builder.config.spec.events.record,
+            Some(vec![EventRecordingSelector::Category(category)])
+        );
+
+        let builder = builder.record_events([filter.clone()]);
+        assert_eq!(
+            builder.config.spec.events.record,
+            Some(vec![EventRecordingSelector::Filter(filter)])
+        );
+
+        let builder = builder.disable_event_recording();
+        assert_eq!(builder.config.spec.events.record, Some(Vec::new()));
+    }
 
     #[test]
     fn rebuild_preserves_resolved_init_and_honors_new_init_edits() {

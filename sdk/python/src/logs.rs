@@ -151,6 +151,11 @@ impl PySandboxEvent {
     }
 
     #[getter]
+    fn labels(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        self.0.labels.as_deref().cloned()
+    }
+
+    #[getter]
     fn details(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         crate::conversion::json_value_to_py(py, self.0.json_details().map_err(to_py_err)?)
     }

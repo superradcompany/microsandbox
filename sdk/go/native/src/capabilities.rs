@@ -59,7 +59,7 @@ pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
 
 /// Capability marker for explicit event recording filters in the Go bindings.
 #[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_event_recording_filters() -> bool {
+pub extern "C" fn msb_supports_event_recording() -> bool {
     true
 }
 

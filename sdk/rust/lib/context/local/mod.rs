@@ -874,6 +874,8 @@ fn reject_symlinks_in_existing_components(path: &Path) -> MicrosandboxResult<()>
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "net"))]
+    use microsandbox_runtime::retention::RetentionJournal;
     use microsandbox_types::snapshot::Manifest;
     use microsandbox_types::{
         CpuPlacement, MemoryPlacement, NumaPlacement, PlacementProfile, SandboxResourcesPatch,
@@ -1845,7 +1847,7 @@ mod tests {
                 .cpus(8)
                 .memory(768u32)
                 .workdir("/")
-                .record_events([])
+                .disable_event_recording()
                 .max_duration(std::time::Duration::from_secs(120));
             #[cfg(all(unix, feature = "net"))]
             let builder = builder
@@ -2002,10 +2004,9 @@ mod tests {
             assert_eq!(recorded_policy_events(&fresh).await, (true, true));
             fresh.stop().await.unwrap();
 
-            // New policy governs new creates. Restart keeps the existing
-            // sandbox's persisted resources, as documented before this change.
+            // Restart keeps the saved resources and applies the managed recording policy.
             let handle = async {
-                let destination: std::sync::Arc<dyn crate::Context> = updated;
+                let destination: std::sync::Arc<dyn crate::Context> = updated.clone();
                 destination
                     .sandbox_ops()
                     .get(destination.clone(), "policy-first")
@@ -2023,8 +2024,43 @@ mod tests {
             assert_eq!(output.stdout().unwrap().trim(), "1");
             #[cfg(all(unix, feature = "net"))]
             {
-                assert!(!handle.config().unwrap().records_network_policy_events());
+                let local = updated.as_local().unwrap();
+                let running = handle.refresh().await.unwrap();
+                let saved = running.config().unwrap();
+                let active = running.active_config().unwrap().unwrap();
+                let selectors = local.config_sources().event_selectors(&saved).unwrap();
+                assert_eq!(saved.spec.events.record.as_deref(), Some(&[][..]));
+                assert_eq!(active.spec.events.record.as_deref(), Some(selectors));
+
+                let directory = local.sandboxes_dir().join(running.name());
+                let journal = RetentionJournal::read(&directory).unwrap().unwrap();
+                let active_json =
+                    serde_json::from_str(running.active_config_json().unwrap()).unwrap();
+                let retained = journal.current(&journal.owner).unwrap();
+                assert!(retained.source.as_ref() == Some(&active_json));
                 assert_eq!(recorded_policy_events(&restarted).await, (true, true));
+
+                running
+                    .modify()
+                    .label("team", "platform")
+                    .apply()
+                    .await
+                    .unwrap();
+                let edited = running.refresh().await.unwrap();
+                let active = edited.active_config().unwrap().unwrap();
+                let saved = edited.config().unwrap();
+                assert_eq!(
+                    active.spec.labels.get("team").map(String::as_str),
+                    Some("platform")
+                );
+                assert_eq!(saved.spec.events.record.as_deref(), Some(&[][..]));
+                assert_eq!(active.spec.events.record.as_deref(), Some(selectors));
+
+                let journal = RetentionJournal::read(&directory).unwrap().unwrap();
+                let active_json =
+                    serde_json::from_str(edited.active_config_json().unwrap()).unwrap();
+                let retained = journal.current(&journal.owner).unwrap();
+                assert!(retained.source.as_ref() == Some(&active_json));
 
                 if let Some(older) = std::env::var_os("MSB_TEST_OLDER_EVENT_RUNTIME") {
                     std::fs::write(
@@ -2285,6 +2321,7 @@ mod tests {
                 thp: microsandbox_types::TransparentHugePagePolicy::Always,
                 nested_virt: None,
                 oci: crate::config::OciSandboxDefaults::default(),
+                events: Default::default(),
                 shell: "/bin/zsh".into(),
                 workdir: Some("/work".into()),
                 outbound_proxy: None,

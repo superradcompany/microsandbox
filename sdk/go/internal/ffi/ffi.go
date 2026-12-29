@@ -229,7 +229,8 @@ typedef char *(*msb_sandbox_handle_metrics_fn)(uint64_t cancel_id, const char *n
 typedef char *(*msb_sandbox_logs_fn)(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_handle_logs_fn)(uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_sandbox_log_stream_fn)(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len);
-typedef msb_sandbox_log_stream_fn msb_sandbox_event_stream_fn;
+typedef char *(*msb_sandbox_event_stream_fn)(uint64_t, uint64_t, const char *, uint8_t *, size_t);
+typedef char *(*msb_context_event_stream_fn)(uint64_t, uint64_t, const char *, const char *, uint8_t *, size_t);
 typedef char *(*msb_sandbox_handle_log_stream_fn)(uint64_t cancel_id, const char *name, const char *opts_json, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_log_recv_fn)(uint64_t cancel_id, uint64_t stream_handle, uint8_t *buf, size_t buf_len);
 typedef char *(*msb_log_close_fn)(uint64_t stream_handle, uint8_t *buf, size_t buf_len);
@@ -448,7 +449,8 @@ struct msb_library {
     msb_sandbox_logs_fn ptr_msb_sandbox_logs;
     msb_sandbox_handle_logs_fn ptr_msb_sandbox_handle_logs;
     msb_sandbox_log_stream_fn ptr_msb_sandbox_log_stream;
-    msb_sandbox_log_stream_fn ptr_msb_sandbox_event_stream;
+    msb_sandbox_event_stream_fn ptr_msb_sandbox_event_stream;
+    msb_context_event_stream_fn ptr_msb_context_event_stream;
     msb_sandbox_handle_log_stream_fn ptr_msb_sandbox_handle_log_stream;
     msb_log_recv_fn ptr_msb_log_recv;
     msb_log_close_fn ptr_msb_log_close;
@@ -763,6 +765,7 @@ const char * provider_load_microsandbox(msb_library *library, const char *path) 
 	RESOLVE(msb_sandbox_handle_logs);
 	RESOLVE(msb_sandbox_log_stream);
 	RESOLVE_OPTIONAL(msb_sandbox_event_stream);
+	RESOLVE_OPTIONAL(msb_context_event_stream);
 	RESOLVE(msb_sandbox_handle_log_stream);
 	RESOLVE(msb_log_recv);
 	RESOLVE(msb_log_close);
@@ -1375,10 +1378,14 @@ char * provider_call_msb_sandbox_log_stream(msb_library *library, uint64_t cance
 	return library->ptr_msb_sandbox_log_stream ? library->ptr_msb_sandbox_log_stream(cancel_id, handle, opts_json, buf, buf_len) : NULL;
 }
 char * call_msb_sandbox_log_stream(uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) { return provider_call_msb_sandbox_log_stream(&default_library, cancel_id, handle, opts_json, buf, buf_len); }
-bool provider_has_event_recording_filters(msb_library *library) {
-    return library->handle && dlsym(library->handle, "msb_supports_event_recording_filters") != NULL;
+bool provider_has_event_recording(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_event_recording") != NULL;
 }
 bool provider_has_event_stream(msb_library *library) { return library->ptr_msb_sandbox_event_stream != NULL; }
+bool provider_has_context_event_stream(msb_library *library) { return library->ptr_msb_context_event_stream != NULL; }
+char *provider_call_msb_context_event_stream(msb_library *library, uint64_t cancel_id, uint64_t context, const char *name, const char *opts, uint8_t *buf, size_t len) {
+    return library->ptr_msb_context_event_stream(cancel_id, context, name, opts, buf, len);
+}
 char * provider_call_msb_sandbox_event_stream(msb_library *library, uint64_t cancel_id, uint64_t handle, const char *opts_json, uint8_t *buf, size_t buf_len) {
 	return library->ptr_msb_sandbox_event_stream(cancel_id, handle, opts_json, buf, buf_len);
 }
@@ -1699,6 +1706,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2279,7 +2287,7 @@ type CreateOptions struct {
 	Cmd                     *[]string            `json:"cmd,omitempty"`
 	Init                    *InitOptions         `json:"init,omitempty"`
 	LogLevel                string               `json:"log_level,omitempty"`
-	RecordEvents            *[]string            `json:"record_events,omitempty"`
+	RecordEvents            *[]any               `json:"record_events,omitempty"`
 	QuietLogs               bool                 `json:"quiet_logs,omitempty"`
 	Scripts                 map[string]string    `json:"scripts,omitempty"`
 	PullPolicy              string               `json:"pull_policy,omitempty"`
@@ -2307,8 +2315,7 @@ type CreateOptions struct {
 	Patches         []PatchOptions        `json:"patches,omitempty"`
 	Volumes         map[string]MountSpec  `json:"volumes,omitempty"`
 
-	RecordEventFilters         *[]EventRecordingFilter `json:"record_event_filters,omitempty"`
-	AllowSecretPlaceholdersFor []string                `json:"allow_secret_placeholders_for,omitempty"`
+	AllowSecretPlaceholdersFor []string `json:"allow_secret_placeholders_for,omitempty"`
 }
 
 // InitOptions describes a guest PID-1 init handoff.
@@ -2696,7 +2703,6 @@ type LogEntry struct {
 // LogStreamOptions configures a live log stream. `SinceMs` and
 // `FromCursor` are mutually exclusive.
 type LogStreamOptions struct {
-	Categories []string `json:"categories,omitempty"`
 	Sources    []string `json:"sources,omitempty"`
 	SinceMs    *int64   `json:"since_ms,omitempty"`
 	FromCursor *string  `json:"from_cursor,omitempty"`
@@ -4333,41 +4339,105 @@ type LogStreamHandle struct {
 // LogStream starts a log stream against a live sandbox handle. Caller must
 // Close the returned handle to release Rust-side resources.
 func (s *Sandbox) LogStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error) {
-	return s.openLogStream(ctx, opts, false)
-}
-
-func (s *Sandbox) EventStream(ctx context.Context, opts LogStreamOptions) (*LogStreamHandle, error) {
-	return s.openLogStream(ctx, opts, true)
-}
-
-func (s *Sandbox) openLogStream(ctx context.Context, opts LogStreamOptions, events bool) (*LogStreamHandle, error) {
 	if err := s.lib().ensureLoaded(); err != nil {
 		return nil, err
-	}
-	if events && !bool(C.provider_has_event_stream(s.lib().table)) {
-		return nil, &Error{Kind: KindUnsupportedOperation, Message: "sandbox events require a newer native SDK library"}
 	}
 	cOpts, err := logStreamOptionsJSON(opts)
 	if err != nil {
 		return nil, err
 	}
 	defer C.free(unsafe.Pointer(cOpts))
-	out, err := s.lib().call(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
-		if events {
-			return C.provider_call_msb_sandbox_event_stream(s.lib().table, cancelID, s.h(), cOpts, buf, bufLen)
-		}
+	return s.lib().openStream(ctx, func(cancelID C.uint64_t, buf *C.uint8_t, bufLen C.size_t) *C.char {
 		return C.provider_call_msb_sandbox_log_stream(s.lib().table, cancelID, s.h(), cOpts, buf, bufLen)
+	})
+}
+
+// EventStreamOptions configures policy replay without ordinary log filters.
+type EventStreamOptions struct {
+	Categories []string `json:"categories,omitempty"`
+	SinceMs    *int64   `json:"since_ms,omitempty"`
+	FromCursor *string  `json:"from_cursor,omitempty"`
+	UntilMs    *int64   `json:"until_ms,omitempty"`
+	Follow     bool     `json:"follow,omitempty"`
+}
+
+// EventStreamHandle shares the native stream lifetime and cancellation machinery.
+type EventStreamHandle struct{ stream *LogStreamHandle }
+
+func (s *Sandbox) EventStream(ctx context.Context, opts EventStreamOptions) (*EventStreamHandle, error) {
+	if err := s.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if !bool(C.provider_has_event_stream(s.lib().table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "sandbox events require a newer native SDK library"}
+	}
+	if err := s.lib().RequireEventRecording(); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(opts)
+	if err != nil {
+		return nil, err
+	}
+	cOpts := C.CString(string(encoded))
+	defer C.free(unsafe.Pointer(cOpts))
+	stream, err := s.lib().openStream(ctx, func(id C.uint64_t, buf *C.uint8_t, size C.size_t) *C.char {
+		return C.provider_call_msb_sandbox_event_stream(s.lib().table, id, s.h(), cOpts, buf, size)
 	})
 	if err != nil {
 		return nil, err
 	}
+	return &EventStreamHandle{stream}, nil
+}
+
+func (c *Context) EventStream(ctx context.Context, name string, opts EventStreamOptions) (*EventStreamHandle, error) {
+	if err := c.lib().ensureLoaded(); err != nil {
+		return nil, err
+	}
+	if !bool(C.provider_has_context_event_stream(c.lib().table)) {
+		return nil, &Error{Kind: KindUnsupportedOperation, Message: "retained sandbox events require a newer native SDK library"}
+	}
+
+	var cName *C.char
+	if name != "" {
+		cName = C.CString(name)
+		defer C.free(unsafe.Pointer(cName))
+	}
+	encoded, err := json.Marshal(opts)
+	if err != nil {
+		return nil, err
+	}
+	cOpts := C.CString(string(encoded))
+	defer C.free(unsafe.Pointer(cOpts))
+	stream, err := c.lib().openStream(ctx, func(id C.uint64_t, buf *C.uint8_t, size C.size_t) *C.char {
+		return C.provider_call_msb_context_event_stream(c.lib().table, id, C.uint64_t(c.handle), cName, cOpts, buf, size)
+	})
+	runtime.KeepAlive(c)
+	if err != nil {
+		return nil, err
+	}
+	return &EventStreamHandle{stream}, nil
+}
+
+func (library *Library) openStream(ctx context.Context, call func(C.uint64_t, *C.uint8_t, C.size_t) *C.char) (*LogStreamHandle, error) {
+	out, err := library.callBufWithAbandonedResult(ctx, defaultBufSize, call, func(out string) {
+		if handle, err := library.decodeStream(out); err == nil {
+			_ = handle.Close()
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return library.decodeStream(out)
+}
+
+func (library *Library) decodeStream(out string) (*LogStreamHandle, error) {
 	var resp struct {
 		StreamHandle uint64 `json:"stream_handle"`
 	}
 	if err := json.Unmarshal([]byte(out), &resp); err != nil {
-		return nil, fmt.Errorf("parse log_stream response: %w", err)
+		return nil, fmt.Errorf("parse stream response: %w", err)
 	}
-	return &LogStreamHandle{library: s.lib(), handle: C.uint64_t(resp.StreamHandle)}, nil
+	return &LogStreamHandle{library: library, handle: C.uint64_t(resp.StreamHandle)}, nil
 }
 
 // SandboxHandleLogStream starts a log stream identified by name without
@@ -4392,8 +4462,12 @@ func (h *LogStreamHandle) Recv(ctx context.Context) (*LogEntry, error) {
 	return &entry, nil
 }
 
-func (h *LogStreamHandle) RecvEvent(ctx context.Context, event any) (bool, error) {
-	return h.receive(ctx, event)
+func (h *EventStreamHandle) Recv(ctx context.Context, event any) (bool, error) {
+	return h.stream.receive(ctx, event)
+}
+
+func (h *EventStreamHandle) Close() error {
+	return h.stream.Close()
 }
 
 func (h *LogStreamHandle) receive(ctx context.Context, entry any) (bool, error) {
@@ -5922,12 +5996,12 @@ func (library *Library) RequireSandboxRlimits() error {
 	return library.requireSandboxRlimits()
 }
 
-// RequireEventRecordingFilters refuses requested filters on an older native library.
-func (library *Library) RequireEventRecordingFilters() error {
+// RequireEventRecording refuses requested filters on an older native library.
+func (library *Library) RequireEventRecording() error {
 	if err := library.ensureLoaded(); err != nil {
 		return err
 	}
-	if !bool(C.provider_has_event_recording_filters(library.table)) {
+	if !bool(C.provider_has_event_recording(library.table)) {
 		return &Error{Kind: KindUnsupportedOperation, Message: "event recording filters require a newer native SDK library"}
 	}
 	return nil
@@ -5954,13 +6028,10 @@ func (library *Library) createSandbox(ctx context.Context, name string, opts Cre
 	if err := library.ensureLoaded(); err != nil {
 		return nil, err
 	}
-	if opts.RecordEventFilters != nil {
-		if err := library.RequireEventRecordingFilters(); err != nil {
+	if opts.RecordEvents != nil {
+		if err := library.RequireEventRecording(); err != nil {
 			return nil, err
 		}
-	}
-	if opts.RecordEvents != nil && !bool(C.provider_has_event_stream(library.table)) {
-		return nil, &Error{Kind: KindUnsupportedOperation, Message: "recording events requires a newer native SDK library"}
 	}
 	if err := library.CheckSandboxSecretPassthrough(opts.AllowSecretPlaceholdersFor); err != nil {
 		return nil, err
@@ -6028,9 +6099,6 @@ func (library *Library) RestoreSandbox(ctx context.Context, name string, opts Re
 	}
 	if !bool(C.provider_has_sandbox_restore(library.table)) {
 		return nil, &Error{Kind: KindUnsupportedOperation, Message: "native SDK does not support Sandbox restore; update the native SDK"}
-	}
-	if opts.RecordEvents != nil && !bool(C.provider_has_event_stream(library.table)) {
-		return nil, &Error{Kind: KindUnsupportedOperation, Message: "recording events requires a newer native SDK library"}
 	}
 
 	optsJSON, err := json.Marshal(opts)

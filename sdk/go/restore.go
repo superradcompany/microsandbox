@@ -74,8 +74,7 @@ type RestoreConfig struct {
 	User             string
 	LogLevel         LogLevel
 	// Nil inherits the recording default. An empty list disables recording.
-	RecordEvents                []EventCategory
-	recordEventFilters          []ffi.EventRecordingFilter
+	RecordEvents                []EventRecordingSelector
 	ExternalMountPolicy         ExternalMountRestorePolicy
 	DangerouslyInheritResources bool
 	AllowMissingResources       bool
@@ -303,21 +302,11 @@ func WithRestoreGuestClock(policy GuestClockPolicy) RestoreOption {
 	return func(o *RestoreConfig) { o.GuestClock = policy }
 }
 
-// WithRestoreRecordEventFilters sets the event filters recorded after restore.
-func WithRestoreRecordEventFilters(filters ...EventRecordingFilter) RestoreOption {
-	requested := eventFiltersToFFI(filters)
-	return func(config *RestoreConfig) {
-		config.RecordEvents = nil
-		config.recordEventFilters = requested
-	}
-}
-
-// WithRestoreRecordEvents sets the event categories recorded after restore.
-func WithRestoreRecordEvents(categories ...EventCategory) RestoreOption {
-	requested := append([]EventCategory{}, categories...)
+// WithRestoreRecordEvents sets the recording selectors for the restored sandbox.
+func WithRestoreRecordEvents(selectors ...EventRecordingSelector) RestoreOption {
+	requested := append([]EventRecordingSelector{}, selectors...)
 	return func(config *RestoreConfig) {
 		config.RecordEvents = requested
-		config.recordEventFilters = nil
 	}
 }
 
@@ -381,15 +370,12 @@ func buildFFIRestoreOptions[T SnapshotSeed](snapshot T, config RestoreConfig) ff
 		value := uint64(*duration / time.Second)
 		return &value
 	}
-	var recordEvents *[]string
+	var recordEvents *[]any
 	if config.RecordEvents != nil {
-		categories := eventCategoryNames(config.RecordEvents)
-		recordEvents = &categories
+		selectors := eventSelectorsToFFI(config.RecordEvents)
+		recordEvents = &selectors
 	}
-	var recordEventFilters *[]ffi.EventRecordingFilter
-	if config.recordEventFilters != nil {
-		recordEventFilters = &config.recordEventFilters
-	}
+
 	return ffi.RestoreOptions{
 		Snapshot: reference, SnapshotReferenceKind: referenceKind, PullPolicy: string(config.PullPolicy),
 		CPUs: config.CPUs, MemoryMiB: config.MemoryMiB, NetworkPolicy: policy,
@@ -408,8 +394,8 @@ func buildFFIRestoreOptions[T SnapshotSeed](snapshot T, config RestoreConfig) ff
 		// Keep the native wire spelling stable across SDK/runtime versions.
 		Forked: config.CowMemory || config.Forked, DiskOnly: config.SnapshotDiskOnly,
 		SnapshotBase: config.SnapshotBase, User: config.User, LogLevel: string(config.LogLevel),
-		RecordEvents:                recordEvents,
-		RecordEventFilters:          recordEventFilters,
+		RecordEvents: recordEvents,
+
 		ExternalMountPolicy:         string(config.ExternalMountPolicy),
 		DangerouslyInheritResources: config.DangerouslyInheritResources,
 		AllowMissingResources:       config.AllowMissingResources,

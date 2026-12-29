@@ -604,6 +604,16 @@ char *msb_sandbox_event_stream(uint64_t cancel_id,
                                uintptr_t buf_len);
 
 /**
+ * Stream events by name or across every journal in this context.
+ */
+char *msb_context_event_stream(uint64_t cancel_id,
+                               Handle context_handle,
+                               const char *name,
+                               const char *opts_json,
+                               unsigned char *buf,
+                               uintptr_t buf_len);
+
+/**
  * Block for the next log entry on this stream. Returns a single log-entry
  * JSON object, or `{"done":true}` when the stream has ended.
  */
@@ -1124,7 +1134,7 @@ bool msb_supports_sandbox_rlimits(void);
 /**
  * Capability marker for explicit event recording filters in the Go bindings.
  */
-bool msb_supports_event_recording_filters(void);
+bool msb_supports_event_recording(void);
 
 /**
  * Advertise enforcement of the snapshot import byte limit.

@@ -4552,6 +4552,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -4563,6 +4564,7 @@ dependencies = [
  "chrono",
  "dprint-plugin-typescript",
  "hex",
+ "humantime",
  "ipnetwork",
  "microsandbox-types-macros",
  "microsandbox-utils",
@@ -4591,7 +4593,6 @@ name = "microsandbox-utils"
 version = "0.8.7"
 dependencies = [
  "dirs",
- "humantime",
  "libc",
  "reflink-copy",
  "tempfile",

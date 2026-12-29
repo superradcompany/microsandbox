@@ -41,7 +41,7 @@ use crate::db::entity::{
 };
 use crate::error::{Operation, UnsupportedReason};
 use crate::runtime::SpawnMode;
-use crate::runtime::launch_contract::{validate_runtime_config, validate_runtime_workdir};
+use crate::runtime::launch_contract::validate_runtime_workdir;
 use crate::runtime::spawn::{
     DiskReservations, probe_added_disks, reserve_added_disks, validate_disk_attachments,
 };
@@ -209,6 +209,7 @@ impl SandboxConfig {
         patch: &SandboxModificationPatch,
     ) -> crate::sandbox::SandboxConfigPatch {
         let SandboxModificationPatch {
+            events,
             cpus,
             max_cpus,
             memory_mib,
@@ -231,6 +232,7 @@ impl SandboxConfig {
 
         let mut result = crate::sandbox::SandboxConfigPatch::new();
         let spec = &mut result.spec;
+        spec.events.record.clone_from(&events.record);
         spec.resources.cpus = *cpus;
         spec.resources.memory_mib = *memory_mib;
         spec.runtime.workdir = workdir.clone().map(Some);
@@ -1824,16 +1826,7 @@ async fn validate_prospective_runtime(
         return Ok(());
     }
 
-    let recording = local.launch_network_event_recording(prospective);
-    let mut launch_config;
-    let config = if restart_required && recording != &prospective.network_event_recording {
-        launch_config = prospective.clone();
-        launch_config.network_event_recording = recording.clone();
-        &launch_config
-    } else {
-        prospective
-    };
-    validate_runtime_config(config, local.config()).await
+    local.validate_runtime_config(prospective).await
 }
 
 fn plan_requires_restart(plan: &SandboxModificationPlan) -> bool {
@@ -2952,6 +2945,35 @@ fn push_spec_changes(
     // present for a running sandbox unless the policy is `next_start`.
     let reconcile =
         active.filter(|_| running_status(status) && policy != ModificationPolicy::NextStart);
+
+    if let Some(selectors) = patch.events.record.as_deref() {
+        let saved = config.spec.events.record.as_deref();
+        let running = reconcile.and_then(|config| config.spec.events.record.as_deref());
+        let running_stale = reconcile.is_some() && running.unwrap_or_default() != selectors;
+        if saved != Some(selectors) || running_stale {
+            let previous = if running_stale { running } else { saved };
+            let before = previous.and_then(|selectors| serde_json::to_string(selectors).ok());
+            let after = serde_json::to_string(selectors).ok();
+            let mut change = spec_change(
+                "events.record",
+                change_kind_for(previous.is_some()),
+                before,
+                after,
+                status,
+                policy,
+                "recording selectors apply at sandbox launch",
+            );
+            // When the runtime already has these selectors, only update the saved config.
+            if reconcile.is_some()
+                && !running_stale
+                && let PlannedChange::Config(change) = &mut change
+            {
+                change.disposition = ModificationDisposition::Live;
+                change.reason = None;
+            }
+            changes.push(change);
+        }
+    }
 
     for var in patched_env(patch) {
         let saved = env_entry(config, &var.key);
@@ -4337,6 +4359,7 @@ mod tests {
     use crate::config::{GlobalConfig, PathsConfig};
     use crate::context::LocalContext;
     use crate::db::entity::run;
+    use crate::logs::EventCategory;
     use crate::sandbox::types::NamedVolumeBuilder;
     use crate::sandbox::{MountBuilder, SandboxBuilder, SandboxConfigPatch};
     use crate::size::SizeExt;
@@ -7521,6 +7544,117 @@ mod tests {
         let saved = config.caller_config_overrides.unwrap();
         assert_eq!(saved.spec.resources.max_cpus, Some(8));
         assert_eq!(saved.spec.resources.max_memory_mib, Some(8192));
+    }
+
+    #[test]
+    fn saving_active_event_selectors_does_not_require_restart() {
+        let saved = SandboxBuilder::new("api")
+            .image("alpine")
+            .disable_event_recording()
+            .finish(None, None)
+            .unwrap();
+        let mut active = saved.clone();
+        active.spec.events.record = Some(vec![EventCategory::Network.into()]);
+        let mut patch = SandboxModificationPatch::default();
+        patch.events.record.clone_from(&active.spec.events.record);
+
+        let plan = build_plan(
+            "api".to_string(),
+            SandboxStatus::Running,
+            &saved,
+            Some(&active),
+            LiveControl::default(),
+            false,
+            patch.clone(),
+            ModificationPolicy::NoRestart,
+        );
+
+        assert_eq!(plan.changes.len(), 1);
+        let change = field_changes(&plan, "events.record").next().unwrap();
+        assert_eq!(change.before.as_deref(), Some("[]"));
+        assert_eq!(change.after.as_deref(), Some(r#"["network"]"#));
+        assert_eq!(change.disposition, ModificationDisposition::Live);
+        assert!(validate_apply_supported(&plan).is_ok());
+        assert!(!has_live_spec_change(&plan));
+
+        let plan = build_plan(
+            "api".to_string(),
+            SandboxStatus::Running,
+            &saved,
+            Some(&saved),
+            LiveControl::default(),
+            false,
+            patch.clone(),
+            ModificationPolicy::NoRestart,
+        );
+
+        assert!(plan_requires_restart(&plan));
+        assert!(validate_apply_supported(&plan).is_err());
+
+        let persisted = prospective_config(&saved, &patch).unwrap();
+        let resolved = serde_json::to_string(&persisted).unwrap();
+        let overrides = persisted.caller_config_overrides_json(&resolved).unwrap();
+        let restored = SandboxConfig::from_stored(&resolved, overrides.as_deref()).unwrap();
+        let rebuilt = SandboxBuilder::from(restored).finish(None, None).unwrap();
+
+        assert_eq!(rebuilt.spec.events.record, active.spec.events.record);
+    }
+
+    #[test]
+    fn disabling_inactive_event_recording_saves_an_explicit_override_without_restart() {
+        let active = SandboxBuilder::new("event-recording")
+            .image("alpine")
+            .finish(None, None)
+            .unwrap();
+        let mut patch = SandboxModificationPatch::default();
+        patch.events.record = Some(Vec::new());
+        assert!(active.spec.events.record.is_none());
+
+        let plan = build_plan(
+            "event-recording".to_string(),
+            SandboxStatus::Running,
+            &active,
+            Some(&active),
+            LiveControl::default(),
+            false,
+            patch.clone(),
+            ModificationPolicy::NoRestart,
+        );
+
+        let change = field_changes(&plan, "events.record").next().unwrap();
+        assert_eq!(change.before, None);
+        assert_eq!(change.after.as_deref(), Some("[]"));
+        assert_eq!(change.disposition, ModificationDisposition::Live);
+        assert!(validate_apply_supported(&plan).is_ok());
+        assert!(!has_live_spec_change(&plan));
+
+        let persisted = prospective_config(&active, &patch).unwrap();
+        let resolved = serde_json::to_string(&persisted).unwrap();
+        let overrides = persisted.caller_config_overrides_json(&resolved).unwrap();
+        let restored = SandboxConfig::from_stored(&resolved, overrides.as_deref()).unwrap();
+        let rebuilt = SandboxBuilder::from(restored).finish(None, None).unwrap();
+
+        assert_eq!(rebuilt.spec.events.record, Some(Vec::new()));
+    }
+
+    #[test]
+    fn event_recording_disable_survives_rebuild_from_saved_overrides() {
+        let mut config = SandboxBuilder::new("event-recording")
+            .image("alpine")
+            .record_events([EventCategory::Network])
+            .finish(None, None)
+            .unwrap();
+        assert!(config.records_network_policy_events());
+
+        let mut patch = SandboxModificationPatch::default();
+        patch.events.record = Some(Vec::new());
+        config.apply_modification(&patch);
+        let resolved = serde_json::to_string(&config).unwrap();
+        let stored = config.caller_config_overrides_json(&resolved).unwrap();
+        let config = SandboxConfig::from_stored(&resolved, stored.as_deref()).unwrap();
+        let rebuilt = SandboxBuilder::from(config).finish(None, None).unwrap();
+
+        assert_eq!(rebuilt.spec.events.record, Some(Vec::new()));
     }
 
     fn oci_config_with_upper(upper_mib: u32) -> SandboxConfig {

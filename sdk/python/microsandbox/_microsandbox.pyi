@@ -201,8 +201,7 @@ class Sandbox:
         snapshot_base: str | None = None,
         user: str | None = None,
         log_level: LogLevel | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         volumes: Mapping[str, MountConfig] | None = None,
         captured_volumes: Sequence[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
@@ -248,8 +247,7 @@ class Sandbox:
         snapshot_base: str | None = None,
         user: str | None = None,
         log_level: LogLevel | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         volumes: Mapping[str, MountConfig] | None = None,
         captured_volumes: Sequence[str] | None = None,
         ports: Mapping[int, int] | Sequence[PortBinding] | None = None,
@@ -292,8 +290,7 @@ class Sandbox:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -341,8 +338,7 @@ class Sandbox:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -412,8 +408,7 @@ class Sandbox:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: builtins.list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -916,6 +911,7 @@ class SandboxEvent:
     outcome: NetworkEventOutcome
     sandbox: str
     run_id: int | None
+    labels: dict[str, str] | None
     details: NetworkEventDetails
     cursor: str
     timestamp_ms: int
@@ -1321,16 +1317,14 @@ class Snapshot:
         self,
         *,
         name: str | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         **kwargs: Any,
     ) -> Sandbox: ...
     async def spawn_sandbox_with_progress(
         self,
         *,
         name: str | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         **kwargs: Any,
     ) -> PullSession: ...
     async def save(
@@ -1636,16 +1630,14 @@ class SnapshotGroup:
         self,
         *,
         name: str | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         **kwargs: Any,
     ) -> Sandbox: ...
     async def spawn_sandbox_with_progress(
         self,
         *,
         name: str | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         **kwargs: Any,
     ) -> PullSession: ...
     """Named checkpoint history; a cleared head does not remove its members."""
@@ -1742,6 +1734,17 @@ class Context:
     def checkpoints(self) -> Checkpoints: ...
 
 class Sandboxes:
+    async def event_stream(
+        self,
+        name: str | None = None,
+        *,
+        categories: Sequence[str] | None = None,
+        since_ms: int | None = None,
+        until_ms: int | None = None,
+        from_cursor: str | None = None,
+        follow: bool = False,
+    ) -> EventStream: ...
+
     async def restore(
         self, snapshot: Snapshot | str | os.PathLike[str], *, name: str, **kwargs: Any
     ) -> Sandbox: ...
@@ -1780,8 +1783,7 @@ class Sandboxes:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: builtins.list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -1831,8 +1833,7 @@ class Sandboxes:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,
@@ -1880,8 +1881,7 @@ class Sandboxes:
         scripts: Mapping[str, str] | None = None,
         pull_policy: PullPolicy | None = None,
         log_level: LogLevel | None = None,
-        record_events: Sequence[Literal["network"]] | None = None,
-        record_event_filters: Sequence[EventRecordingSelector] | None = None,
+        record_events: Sequence[EventRecordingSelector] | None = None,
         registry_auth: RegistryAuth | None = None,
         registry_insecure: bool = False,
         registry_ca_certs: list[bytes | bytearray | str | os.PathLike[str]] | None = None,

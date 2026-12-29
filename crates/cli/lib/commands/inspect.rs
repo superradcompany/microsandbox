@@ -260,6 +260,13 @@ pub async fn run(args: InspectArgs) -> anyhow::Result<()> {
             DeploymentProfile::MultiTenant => "multi-tenant",
         };
         ui::detail_kv("Deployment Profile", deployment_profile);
+        let event_change = change_for("events.record");
+        if config.spec.events.record.is_some() || event_change.is_some() {
+            ui::detail_kv(
+                "Event Recording",
+                &resource_value(&event_recording_value(&config), event_change),
+            );
+        }
 
         let workdir_change = change_for("workdir");
         if config.spec.runtime.workdir.is_some() || workdir_change.is_some() {
@@ -433,6 +440,18 @@ fn pending_config_changes(
     };
 
     let mut changes = Vec::new();
+    let desired_selectors = desired.spec.events.record.as_deref().unwrap_or_default();
+    let active_selectors = active.spec.events.record.as_deref().unwrap_or_default();
+    if desired_selectors != active_selectors {
+        changes.push(PendingConfigChange {
+            field: "events.record",
+            key: None,
+            active: event_recording_value(active),
+            desired: event_recording_value(desired),
+            effect: "requires restart",
+        });
+    }
+
     if desired.spec.resources.cpus != active.spec.resources.cpus {
         changes.push(PendingConfigChange {
             field: "cpus",
@@ -518,6 +537,16 @@ fn env_value(config: &SandboxConfig, key: &str) -> String {
     }
 }
 
+fn event_recording_value(config: &SandboxConfig) -> String {
+    config
+        .spec
+        .events
+        .record
+        .as_ref()
+        .and_then(|selectors| serde_json::to_string(selectors).ok())
+        .unwrap_or_else(|| "off".to_owned())
+}
+
 fn status_has_active_config(status: SandboxStatus) -> bool {
     matches!(
         status,
@@ -553,6 +582,7 @@ fn resource_value(plain: &str, change: Option<&PendingConfigChange>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use microsandbox::logs::EventCategory;
     use microsandbox::sandbox::EnvVar;
 
     use super::*;
@@ -586,6 +616,27 @@ mod tests {
         assert_eq!(changes[3].field, "max_memory");
         assert_eq!(changes[3].active, "1 GiB");
         assert_eq!(changes[3].desired, "4 GiB");
+    }
+
+    #[test]
+    fn pending_event_recording_changes_compare_effective_selectors() {
+        let mut active = config(2, 1024);
+        let mut desired = active.clone();
+        desired.spec.events.record = Some(Vec::new());
+
+        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+
+        assert!(changes.is_empty());
+
+        active.spec.events.record = Some(vec![EventCategory::Network.into()]);
+
+        let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].field, "events.record");
+        assert_eq!(changes[0].active, r#"["network"]"#);
+        assert_eq!(changes[0].desired, "[]");
+        assert_eq!(changes[0].effect, "requires restart");
     }
 
     #[test]

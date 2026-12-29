@@ -975,7 +975,7 @@ esac
         let error = LocalContext::insert_starting_sandbox_record(
             pools.write(),
             &config,
-            Some(backend.config()),
+            Some(backend.as_ref()),
         )
         .await
         .unwrap_err();

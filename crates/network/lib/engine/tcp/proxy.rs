@@ -23,7 +23,6 @@ use super::upstream::UpstreamTcpTarget;
 use crate::engine::addr::strip_fqdn_dot;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
-use crate::engine::policy_event::POLICY_EVENTS;
 use crate::engine::secrets::config::SecretsConfigExt;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
@@ -247,7 +246,12 @@ impl TcpProxy {
         let sni = match raw_sni.as_deref().map(sni::canonical_hostname).transpose() {
             Ok(sni) => sni,
             Err(error) => {
-                POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, None, Some("domain_policy"));
+                shared.policy_events().connection(
+                    guest_dst,
+                    Protocol::Tcp,
+                    None,
+                    Some("domain_policy"),
+                );
                 proxy_connect.mark_policy_denied();
                 shared.proxy_wake.wake();
                 return Err(error);
@@ -278,7 +282,7 @@ impl TcpProxy {
                             dst = %guest_dst,
                             "TCP egress denied by strict hostname policy",
                         );
-                        POLICY_EVENTS.connection(
+                        shared.policy_events().connection(
                             guest_dst,
                             Protocol::Tcp,
                             sni.as_deref(),
@@ -291,7 +295,7 @@ impl TcpProxy {
                     require_http
                 }
                 EgressEvaluation::Deny => {
-                    POLICY_EVENTS.connection(
+                    shared.policy_events().connection(
                         guest_dst,
                         Protocol::Tcp,
                         sni.as_deref(),
@@ -322,7 +326,7 @@ impl TcpProxy {
                     .await;
                 }
                 EgressEvaluation::DeferUntilHostname => {
-                    POLICY_EVENTS.connection(
+                    shared.policy_events().connection(
                         guest_dst,
                         Protocol::Tcp,
                         sni.as_deref(),
@@ -379,7 +383,9 @@ impl TcpProxy {
         }
 
         if upstream.is_none() {
-            POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, sni.as_deref(), None);
+            shared
+                .policy_events()
+                .connection(guest_dst, Protocol::Tcp, sni.as_deref(), None);
         }
 
         // Connect upstream *before* finishing the secrets-side classification. A
@@ -509,9 +515,8 @@ impl TcpProxy {
                     SecretsHandler::new_plain_http(&secrets, &host, guest_dst.ip(), &shared)
                         .with_guest_dst(guest_dst)
                 }
-                None => {
-                    SecretsHandler::new_plain_http_invalid_host(&secrets).with_guest_dst(guest_dst)
-                }
+                None => SecretsHandler::invalid_host(&secrets, shared.policy_events().clone())
+                    .with_guest_dst(guest_dst),
             })
         } else {
             None
@@ -787,16 +792,19 @@ async fn handle_connect_tunnel(
     let connect_req =
         parse_connect_request(buffer_connect_request(initial_buf, &mut from_smoltcp).await?)?;
 
-    let connect_headers =
-        match sanitize_connect_headers(connect_req.header_bytes(), &tls_state.secrets.load()) {
-            Ok(headers) => headers,
-            Err(action) => {
-                if matches!(action, SecretViolationAction::BlockAndTerminate) {
-                    shared.trigger_termination();
-                }
-                return Ok(());
+    let connect_headers = match sanitize_connect_headers(
+        connect_req.header_bytes(),
+        &tls_state.secrets.load(),
+        shared.policy_events().clone(),
+    ) {
+        Ok(headers) => headers,
+        Err(action) => {
+            if matches!(action, SecretViolationAction::BlockAndTerminate) {
+                shared.trigger_termination();
             }
-        };
+            return Ok(());
+        }
+    };
 
     // Dial the proxy and forward the CONNECT request so it opens the tunnel.
     let mut proxy_stream = match preconnected_proxy {
@@ -819,7 +827,7 @@ async fn handle_connect_tunnel(
                 HostnameSource::Sni(expected_sni),
             )
         {
-            POLICY_EVENTS.connection(
+            shared.policy_events().connection(
                 tunnel_dst,
                 Protocol::Tcp,
                 Some(expected_sni),
@@ -834,7 +842,7 @@ async fn handle_connect_tunnel(
             shared.proxy_wake.wake();
             return Ok(());
         }
-        POLICY_EVENTS.connection(
+        shared.policy_events().connection(
             tunnel_dst,
             Protocol::Tcp,
             connect_req.target.expected_sni.as_deref(),
@@ -1059,12 +1067,13 @@ async fn read_connect_response_headers(stream: &mut TcpStream) -> io::Result<(Ve
 fn sanitize_connect_headers<'a>(
     header_bytes: &'a [u8],
     secrets: &SecretsConfig,
+    policy_events: crate::PolicyEventPublisher,
 ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
     if secrets.secrets.is_empty() {
         return Ok(Cow::Borrowed(header_bytes));
     }
 
-    let mut handler = SecretsHandler::new_plain_http_untrusted_metadata(secrets);
+    let mut handler = SecretsHandler::new_plain_http_untrusted_metadata(secrets, policy_events);
     handler.substitute(header_bytes)
 }
 
@@ -2403,7 +2412,7 @@ mod tests {
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\nUser-Agent: curl\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets),
+            sanitize_connect_headers(headers, &secrets, Default::default()),
             Err(SecretViolationAction::BlockAndLog)
         );
     }
@@ -2415,7 +2424,7 @@ mod tests {
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets),
+            sanitize_connect_headers(headers, &secrets, Default::default()),
             Err(SecretViolationAction::BlockAndTerminate)
         );
     }
@@ -2426,7 +2435,7 @@ mod tests {
         secrets.secrets[0].passthrough_hosts = vec![HostPattern::Any];
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\n\r\n";
 
-        let sanitized = sanitize_connect_headers(headers, &secrets).unwrap();
+        let sanitized = sanitize_connect_headers(headers, &secrets, Default::default()).unwrap();
 
         assert_eq!(sanitized.as_ref(), headers);
         assert!(
@@ -2441,7 +2450,7 @@ mod tests {
         let headers =
             b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nUser-Agent: curl\r\n\r\n";
 
-        let sanitized = sanitize_connect_headers(headers, &secrets).unwrap();
+        let sanitized = sanitize_connect_headers(headers, &secrets, Default::default()).unwrap();
 
         assert_eq!(sanitized.as_ref(), headers);
     }
@@ -2452,7 +2461,7 @@ mod tests {
         let headers = b"CONNECT $MSB_KEY:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets),
+            sanitize_connect_headers(headers, &secrets, Default::default()),
             Err(SecretViolationAction::BlockAndLog)
         );
     }

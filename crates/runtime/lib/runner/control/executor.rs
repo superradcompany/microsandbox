@@ -16,6 +16,7 @@ use super::resize::ResizeTracker;
 use super::resize_observer::ResizeObserver;
 use crate::checkpoint::{CheckpointCoordinator, CheckpointResult, UserPause};
 use crate::control::*;
+use crate::logging::capture::ActiveLabels;
 use crate::metrics::ConfirmedMemoryLimit;
 use crate::relay::RelayIdleState;
 use crate::runner::jobs::JobManager;
@@ -53,6 +54,7 @@ pub struct RuntimeControlExecutor {
     runtime_script_root: Option<std::fs::File>,
     mounted_filesystems: crate::retention::MountedStorageEvidence,
     managed_block_mounts: BTreeMap<String, String>,
+    active_labels: Option<Arc<ActiveLabels>>,
 }
 
 pub(super) struct ExecutorState {
@@ -135,6 +137,7 @@ impl RuntimeControlExecutor {
                 guest_bootstrap,
             ),
             runtime_script_root,
+            active_labels: None,
             retention_db,
             signal_runtime: runtime.clone(),
             signal_workload: std::sync::Arc::clone(&workload_control),
@@ -170,6 +173,14 @@ impl RuntimeControlExecutor {
                 retention,
             }),
         })
+    }
+
+    pub(in crate::runner) fn with_active_labels(
+        mut self,
+        active_labels: Option<Arc<ActiveLabels>>,
+    ) -> Self {
+        self.active_labels = active_labels;
+        self
     }
 
     /// Confirm activation under the same authority used by both legacy and framed mutations.

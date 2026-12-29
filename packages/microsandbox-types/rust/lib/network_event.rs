@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 
+use microsandbox_types_macros::ConfigPatch;
 use serde::{Deserialize, Serialize};
 
 use crate::Direction;
@@ -10,18 +11,54 @@ use crate::Direction;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// Dedicated tracing target for policy events.
-pub const TARGET: &str = "microsandbox_network::policy_event";
-
-/// Prefix followed by a single JSON record in the runtime log.
-pub const RECORD_PREFIX: &str = "DEBUG microsandbox_network::policy_event: ";
-
 /// Current structured record version.
 pub const VERSION: u8 = 1;
 
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Category of sandbox events to record or read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum EventCategory {
+    /// Network policy decisions, including DNS, connections, and secrets.
+    Network,
+}
+
+/// One entry in the `events.record` list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(untagged)]
+pub enum EventRecordingSelector {
+    /// Record the category's default events.
+    Category(EventCategory),
+    /// Record events matching the explicit filter.
+    Filter(EventRecordingFilter),
+}
+
+/// Recording filter with fields specific to an event category.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(tag = "category", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EventRecordingFilter {
+    /// Match network policy events.
+    Network(NetworkEventFilter),
+}
+
+/// Sandbox event recording options.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigPatch)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(default)]
+#[config_patch(serde_lossless)]
+pub struct SandboxEvents {
+    /// Select decisions to record. An empty list disables recording.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<Vec<EventRecordingSelector>>,
+}
 
 /// A policy decision logged by the sandbox runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +95,7 @@ pub struct NetworkEventRecord {
 
 /// Policy decision category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkEventKind {
@@ -71,6 +109,7 @@ pub enum NetworkEventKind {
 
 /// Result of a policy decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkEventOutcome {
@@ -92,6 +131,7 @@ pub enum NetworkEventOutcome {
 
 /// Fields to match before publishing a network event.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct NetworkEventFilter {
@@ -133,6 +173,64 @@ pub struct NetworkEventSecret {
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl SandboxEvents {
+    /// Whether recording was omitted from the configuration.
+    pub fn is_unset(&self) -> bool {
+        self.record.is_none()
+    }
+
+    /// Whether any decisions are selected.
+    pub fn is_enabled(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|selectors| !selectors.is_empty())
+    }
+}
+
+impl EventCategory {
+    /// Stable configuration and output spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+        }
+    }
+}
+
+impl EventRecordingSelector {
+    /// Resolve the network filter selected by this entry.
+    pub fn network_filter(&self) -> NetworkEventFilter {
+        match self {
+            Self::Category(EventCategory::Network) => NetworkEventFilter::default(),
+            Self::Filter(EventRecordingFilter::Network(filter)) => filter.clone(),
+        }
+    }
+}
+
+impl std::str::FromStr for EventCategory {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "network" => Ok(Self::Network),
+            _ => Err(format!(
+                "unknown event category {value:?}; expected network"
+            )),
+        }
+    }
+}
+
+impl From<EventCategory> for EventRecordingSelector {
+    fn from(category: EventCategory) -> Self {
+        Self::Category(category)
+    }
+}
+
+impl From<EventRecordingFilter> for EventRecordingSelector {
+    fn from(filter: EventRecordingFilter) -> Self {
+        Self::Filter(filter)
+    }
+}
 
 impl NetworkEventRecord {
     /// Construct a record with its common attribution fields.

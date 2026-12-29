@@ -27,7 +27,6 @@ use crate::config::{
     GlobalConfigPatch, OciSandboxDefaultsPatch, SandboxDefaultsPatch,
     layers::{BackendConfig, ConfigLayers, Overlay},
 };
-use crate::logs::NetworkEventRecording;
 
 use super::command_provenance::CommandProvenance;
 use super::environment_provenance::EnvironmentProvenance;
@@ -208,14 +207,6 @@ pub struct SandboxConfig {
     #[cfg(feature = "local")]
     #[serde(skip)]
     pub(crate) creation_progress: Option<tokio::sync::mpsc::WeakSender<crate::CreationProgress>>,
-    /// Record structured network policy events for this local sandbox.
-    #[serde(
-        default,
-        alias = "network_policy_events",
-        skip_serializing_if = "NetworkEventRecording::is_disabled"
-    )]
-    pub(crate) network_event_recording: NetworkEventRecording,
-
     /// Context-neutral sandbox task description shared across SDKs and services.
     #[serde(flatten)]
     #[config_patch(nested)]
@@ -478,6 +469,7 @@ impl SandboxConfigPatch {
             outbound_proxy,
             metrics_sample_interval_ms,
             disable_metrics_sample,
+            events,
             // Resolved by OciSandboxDefaultsPatch::from_managed() and SandboxConfig::apply_rootfs_defaults().
             oci: _,
         } = sandbox_defaults;
@@ -531,7 +523,7 @@ impl SandboxConfigPatch {
         if let Some(deployment_profile) = deployment_profile.flatten() {
             spec.deployment_profile_mut(deployment_profile);
         }
-        SandboxConfigPatch::new().spec(spec)
+        Self::new().spec(spec.events(events.clone()))
     }
 
     /// Resolve the rootfs choice needed before pulling an image.
@@ -646,7 +638,7 @@ impl OciSandboxDefaultsPatch {
 impl SandboxConfig {
     /// Whether the sandbox is configured to record network policy events.
     pub fn records_network_policy_events(&self) -> bool {
-        !self.network_event_recording.is_disabled()
+        self.spec.events.is_enabled()
     }
 
     /// Return the resolved OCI manifest digest pinned at sandbox creation, if any.
@@ -1555,7 +1547,6 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             http_defaults_implicit: None,
-            network_event_recording: NetworkEventRecording::default(),
             init_provenance: None,
             deferred_command_bindings: Default::default(),
             restored_exec_limits: None,
@@ -3303,6 +3294,8 @@ mod layering_tests {
             dns: _,
             network: _,
             secrets: _,
+            events: _,
+            logs: _,
         } = crate::config::GlobalConfig::default();
         // Every global field is mapped here, excluded below, or handled separately.
         // Each mapped field has its own null semantics; omission always stays sparse.
@@ -3373,6 +3366,12 @@ mod layering_tests {
                 json!(false),
                 false,
             ),
+            (
+                "sandbox_defaults.events.record",
+                "spec.events.record",
+                json!(["network"]),
+                false,
+            ),
             ("log_level", "spec.runtime.log_level", json!("debug"), true),
             (
                 "deployment_profile",
@@ -3438,6 +3437,7 @@ mod layering_tests {
             json!({"dns":{"nameservers":["9.9.9.9"]}}),
             json!({"network":{"tcp":{"nagle":true}}}),
             json!({"secrets":{"store":"file"}}),
+            json!({"events":{"max_age":"12h"}}),
             json!({"sandbox_defaults":{"oci":{"root_disk":{"kind":"tmpfs"},"upper_size_mib":null}}}),
         ] {
             let global: GlobalConfigPatch = serde_json::from_value(input.clone()).unwrap();
@@ -3559,6 +3559,7 @@ mod layering_tests {
             "spec.runtime.log_level" => value(&patch.spec.runtime.log_level),
             "spec.network.outbound_proxy" => value(&patch.spec.network.outbound_proxy),
             "spec.deployment_profile" => value(&patch.spec.deployment_profile),
+            "spec.events.record" => value(&patch.spec.events.record),
             _ => panic!("unclassified field {path}"),
         }
     }

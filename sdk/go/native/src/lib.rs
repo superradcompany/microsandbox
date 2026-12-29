@@ -1124,8 +1124,8 @@ struct SandboxCreateOpts {
     init: Option<InitOpts>,
     /// Sandbox log level: trace/debug/info/warn/error.
     log_level: Option<String>,
-    record_events: Option<Vec<microsandbox::logs::EventCategory>>,
-    record_event_filters: Option<Vec<microsandbox::logs::EventRecordingSelector>>,
+    record_events: Option<Vec<microsandbox::logs::EventRecordingSelector>>,
+
     #[serde(default)]
     quiet_logs: bool,
     /// Named scripts that can be invoked via the agent.
@@ -1224,8 +1224,6 @@ struct LogReadOpts {
 #[derive(serde::Deserialize, Default)]
 struct LogStreamOpts {
     #[serde(default)]
-    categories: Vec<microsandbox::logs::EventCategory>,
-    #[serde(default)]
     sources: Vec<String>,
     since_ms: Option<i64>,
     from_cursor: Option<String>,
@@ -1251,6 +1249,16 @@ impl LogStreamOpts {
             .map(|source| parse_log_source(source))
             .collect()
     }
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct EventStreamOpts {
+    categories: Vec<microsandbox::logs::EventCategory>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    from_cursor: Option<String>,
+    follow: bool,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -2524,11 +2532,6 @@ pub unsafe extern "C" fn msb_sandbox_create(
         let opts_raw = unsafe { cstr(opts_json) }?;
         let mut opts: SandboxCreateOpts = serde_json::from_str(&opts_raw)
             .map_err(|e| FfiError::invalid_argument(format!("invalid opts JSON: {e}")))?;
-        if opts.record_events.is_some() && opts.record_event_filters.is_some() {
-            return Err(FfiError::invalid_argument(
-                "record_events and record_event_filters are mutually exclusive",
-            ));
-        }
         let rlimits = decode_go_rlimits(std::mem::take(&mut opts.rlimits))?;
 
         let context = match opts.context_handle {
@@ -2659,11 +2662,8 @@ pub unsafe extern "C" fn msb_sandbox_create(
             if let Some(level) = log_level {
                 builder = builder.log_level(level);
             }
-            if let Some(categories) = opts.record_events {
-                builder = builder.record_events(categories);
-            }
-            if let Some(filters) = opts.record_event_filters {
-                builder = builder.record_event_filters(filters);
+            if let Some(selectors) = opts.record_events {
+                builder = builder.record_events(selectors);
             }
             if opts.quiet_logs {
                 builder = builder.quiet_logs();
@@ -4239,7 +4239,19 @@ fn parse_event_stream_options(
 ) -> Result<microsandbox::logs::EventStreamOptions, FfiError> {
     use microsandbox::logs::{EventCursorParseError, EventStreamOptions, EventStreamStart};
 
-    let opts = parse_stream_options_json(opts_json)?;
+    let opts: EventStreamOpts = if opts_json.is_null() {
+        EventStreamOpts::default()
+    } else {
+        let raw = unsafe { cstr(opts_json) }?;
+        serde_json::from_str(&raw).map_err(|error| {
+            FfiError::invalid_argument(format!("invalid event stream options: {error}"))
+        })?
+    };
+    if opts.since_ms.is_some() && opts.from_cursor.is_some() {
+        return Err(FfiError::invalid_argument(
+            "since_ms and from_cursor are mutually exclusive",
+        ));
+    }
     let start = if let Some(ms) = opts.since_ms {
         EventStreamStart::Since(chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
             FfiError::invalid_argument(format!("invalid since_ms timestamp: {ms}"))
@@ -4251,8 +4263,14 @@ fn parse_event_stream_options(
     } else {
         EventStreamStart::Beginning
     };
-    let until = opts.until()?;
-    opts.log_sources()?;
+    let until = opts
+        .until_ms
+        .map(|ms| {
+            chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
+                FfiError::invalid_argument(format!("invalid until_ms timestamp: {ms}"))
+            })
+        })
+        .transpose()?;
     Ok(EventStreamOptions::new(start, until, opts.follow).categories(opts.categories))
 }
 
@@ -5641,6 +5659,47 @@ pub unsafe extern "C" fn msb_sandbox_event_stream(
     })
 }
 
+/// Stream events by name or across every journal in this context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn msb_context_event_stream(
+    cancel_id: u64,
+    context_handle: Handle,
+    name: *const c_char,
+    opts_json: *const c_char,
+    buf: *mut c_uchar,
+    buf_len: usize,
+) -> *mut c_char {
+    let published = Arc::new(AtomicU64::new(0));
+    let publication = Arc::clone(&published);
+    let result = run_c(cancel_id, buf, buf_len, || {
+        let name = if name.is_null() {
+            None
+        } else {
+            Some(unsafe { cstr(name) }?)
+        };
+        let context = context::get(context_handle)?;
+        let opts = parse_event_stream_options(opts_json)?;
+        Ok(Box::pin(async move {
+            let stream = context
+                .sandboxes()
+                .event_stream(name.as_deref(), &opts)
+                .await?;
+            let handle = start_log_stream_from_stream(stream, |event| {
+                LogStreamRecord::Event(Box::new(event))
+            })?;
+            publication.store(handle, Ordering::Release);
+            Ok(format!(r#"{{"stream_handle":{handle}}}"#))
+        }))
+    });
+    if !result.is_null() {
+        let handle = published.load(Ordering::Acquire);
+        if handle != 0 {
+            let _ = close_log_stream(handle);
+        }
+    }
+    result
+}
+
 /// Block for the next log entry on this stream. Returns a single log-entry
 /// JSON object, or `{"done":true}` when the stream has ended.
 #[unsafe(no_mangle)]
@@ -5682,6 +5741,17 @@ pub unsafe extern "C" fn msb_log_recv(
     }
 }
 
+fn close_log_stream(handle: Handle) -> Result<(), FfiError> {
+    let entry = log_stream_registry()
+        .write()
+        .map_err(|_| FfiError::internal("log stream registry lock poisoned"))?
+        .remove(&handle);
+    if let Some(entry) = entry {
+        entry.closed.cancel();
+    }
+    Ok(())
+}
+
 /// Close a log stream, waking a pending read and stopping its driver task.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_log_close(
@@ -5690,13 +5760,7 @@ pub unsafe extern "C" fn msb_log_close(
     buf_len: usize,
 ) -> *mut c_char {
     run(buf, buf_len, || {
-        let entry = log_stream_registry()
-            .write()
-            .map_err(|_| FfiError::internal("log stream registry lock poisoned"))?
-            .remove(&stream_handle);
-        if let Some(entry) = entry {
-            entry.closed.cancel();
-        }
+        close_log_stream(stream_handle)?;
         Ok(r#"{"ok":true}"#.into())
     })
 }
