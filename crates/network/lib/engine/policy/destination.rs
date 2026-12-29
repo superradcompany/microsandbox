@@ -49,12 +49,12 @@ fn addr_classify(addr: IpAddr, shared: &SharedState) -> Option<DestinationGroup>
         Some(DestinationGroup::Metadata)
     } else if is_loopback(addr) {
         Some(DestinationGroup::Loopback)
-    } else if is_private(addr, shared) {
-        Some(DestinationGroup::Private)
     } else if is_link_local(addr) {
         Some(DestinationGroup::LinkLocal)
     } else if is_multicast(addr) {
         Some(DestinationGroup::Multicast)
+    } else if is_private(addr, shared) {
+        Some(DestinationGroup::Private)
     } else {
         Some(DestinationGroup::Public)
     }
@@ -283,6 +283,43 @@ mod tests {
         assert!(!matches_group(
             DestinationGroup::Public,
             IpAddr::V6("2001:db8:1:2::10".parse().unwrap()),
+            &s,
+        ));
+    }
+
+    #[test]
+    fn host_link_local_networks_do_not_override_link_local_group() {
+        let s = SharedState::new(4);
+        s.set_host_networks(
+            vec!["169.254.1.10".parse().unwrap()],
+            vec!["169.254.0.0/16".parse().unwrap()],
+            vec!["fe80::1".parse().unwrap()],
+            vec!["fe80::/64".parse().unwrap()],
+        );
+
+        assert!(matches_group(
+            DestinationGroup::LinkLocal,
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+            &s,
+        ));
+        assert!(!matches_group(
+            DestinationGroup::Private,
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+            &s,
+        ));
+        assert!(matches_group(
+            DestinationGroup::LinkLocal,
+            IpAddr::V6("fe80::2".parse().unwrap()),
+            &s,
+        ));
+        assert!(!matches_group(
+            DestinationGroup::Private,
+            IpAddr::V6("fe80::2".parse().unwrap()),
+            &s,
+        ));
+        assert!(matches_group(
+            DestinationGroup::Metadata,
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
             &s,
         ));
     }
