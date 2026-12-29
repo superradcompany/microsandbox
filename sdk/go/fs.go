@@ -2,6 +2,7 @@ package microsandbox
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"time"
 
@@ -148,12 +149,20 @@ func (fs *SandboxFSOps) Stat(ctx context.Context, path string) (*FsStat, error) 
 
 // CopyFromHost copies a host file into the sandbox.
 func (fs *SandboxFSOps) CopyFromHost(ctx context.Context, hostPath, guestPath string) error {
-	return wrapFFI(fs.sandbox.inner.FsCopyFromHost(ctx, hostPath, guestPath))
+	resolved, err := anchorLocalHostPath(hostPath)
+	if err != nil {
+		return fmt.Errorf("microsandbox: resolve host copy path %q: %w", hostPath, err)
+	}
+	return wrapFFI(fs.sandbox.inner.FsCopyFromHost(ctx, resolved, guestPath))
 }
 
 // CopyToHost copies a sandbox file to the host.
 func (fs *SandboxFSOps) CopyToHost(ctx context.Context, guestPath, hostPath string) error {
-	return wrapFFI(fs.sandbox.inner.FsCopyToHost(ctx, guestPath, hostPath))
+	resolved, err := anchorLocalHostPath(hostPath)
+	if err != nil {
+		return fmt.Errorf("microsandbox: resolve host copy path %q: %w", hostPath, err)
+	}
+	return wrapFFI(fs.sandbox.inner.FsCopyToHost(ctx, guestPath, resolved))
 }
 
 // Mkdir creates a directory (and any missing parents) inside the sandbox.

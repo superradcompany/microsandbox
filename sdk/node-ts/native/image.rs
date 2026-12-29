@@ -290,65 +290,79 @@ pub async fn image_prune(
 /// Layout) into the image cache. `tag` applies an extra reference to the
 /// first image in the archive.
 #[napi(js_name = "imageLoad")]
-pub async fn image_load(input_path: String, tag: Option<String>) -> Result<Vec<ImageInfo>> {
+pub fn image_load<'env>(
+    env: &'env Env,
+    input_path: String,
+    tag: Option<String>,
+) -> Result<PromiseRaw<'env, Vec<ImageInfo>>> {
     #[cfg(not(feature = "local"))]
     {
-        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
-            microsandbox::Operation::ImageLoad,
-        )))
+        let _ = (input_path, tag);
+        env.spawn_future(async move {
+            Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageLoad,
+            )))
+        })
     }
     #[cfg(feature = "local")]
     {
-        let backend = resolve_local()?;
-        let local = backend.as_local().expect("checked above");
+        let input_path = crate::path::anchor_local_host_path(&input_path);
         let tags: Vec<String> = tag.into_iter().collect();
-        let handles = msb_image::Image::load_local(local, std::path::Path::new(&input_path), tags)
-            .await
-            .map_err(to_napi_error)?;
-        Ok(handles.iter().map(image_handle_to_info).collect())
+        env.spawn_future(async move {
+            let input_path = input_path?;
+            let backend = resolve_local()?;
+            let local = backend.as_local().expect("checked above");
+            let handles = msb_image::Image::load_local(local, &input_path, tags)
+                .await
+                .map_err(to_napi_error)?;
+            Ok(handles.iter().map(image_handle_to_info).collect())
+        })
     }
 }
 
 /// Save cached images to an archive file. `format` selects the layout:
 /// `"docker"` (default, loadable with `docker load`) or `"oci"`.
 #[napi(js_name = "imageSave")]
-pub async fn image_save(
+pub fn image_save<'env>(
+    env: &'env Env,
     references: Vec<String>,
     output_path: String,
     format: Option<String>,
-) -> Result<()> {
+) -> Result<PromiseRaw<'env, ()>> {
     #[cfg(not(feature = "local"))]
     {
-        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
-            microsandbox::Operation::ImageSave,
-        )))
+        let _ = (references, output_path, format);
+        env.spawn_future(async move {
+            Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageSave,
+            )))
+        })
     }
     #[cfg(feature = "local")]
     {
-        let format = match format.as_deref().unwrap_or("docker") {
-            "docker" => microsandbox::ImageArchiveFormat::Docker,
-            "oci" => microsandbox::ImageArchiveFormat::Oci,
-            other => {
-                return Err(napi::Error::from_reason(format!(
-                    "invalid archive format '{other}': expected 'docker' or 'oci'"
-                )));
+        let output_path = crate::path::anchor_local_host_path(&output_path);
+        env.spawn_future(async move {
+            let output_path = output_path?;
+            let format = match format.as_deref().unwrap_or("docker") {
+                "docker" => microsandbox::ImageArchiveFormat::Docker,
+                "oci" => microsandbox::ImageArchiveFormat::Oci,
+                other => {
+                    return Err(napi::Error::from_reason(format!(
+                        "invalid archive format '{other}': expected 'docker' or 'oci'"
+                    )));
+                }
+            };
+            if references.is_empty() {
+                return Err(napi::Error::from_reason(
+                    "at least one image reference is required".to_string(),
+                ));
             }
-        };
-        if references.is_empty() {
-            return Err(napi::Error::from_reason(
-                "at least one image reference is required".to_string(),
-            ));
-        }
-        let backend = resolve_local()?;
-        let local = backend.as_local().expect("checked above");
-        msb_image::Image::save_local(
-            local,
-            &references,
-            std::path::Path::new(&output_path),
-            format,
-        )
-        .await
-        .map_err(to_napi_error)
+            let backend = resolve_local()?;
+            let local = backend.as_local().expect("checked above");
+            msb_image::Image::save_local(local, &references, &output_path, format)
+                .await
+                .map_err(to_napi_error)
+        })
     }
 }
 

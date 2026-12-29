@@ -29,6 +29,29 @@ try {
   await checkpoint.saveTo(join(first, "delta.tar"), { plainTar: true, since: join(first, "base.tar") });
   await Snapshot.load("base-group", ["base.tar"]);
 
+  // Archive exports and directory walks retain the caller's directory even
+  // when the process changes cwd before the scheduled work runs.
+  const exports = [
+    ["relative-save.tar", () => checkpoint.saveTo("relative-save.tar", { plainTar: true })],
+    ["relative-copy.tar", () => checkpoint.copyTo("relative-copy.tar").recordIntegrity(true).save()],
+  ];
+  for (const [filename, start] of exports) {
+    process.chdir(first);
+    const pending = start();
+    assert.ok(pending instanceof Promise);
+    process.chdir(second);
+    await pending;
+    assert.ok(existsSync(join(first, filename)), filename);
+    assert.ok(!existsSync(join(second, filename)), filename);
+  }
+  process.chdir(first);
+  const listing = Checkpoint.listDir("source");
+  assert.ok(listing instanceof Promise);
+  process.chdir(second);
+  const listed = await listing;
+  assert.equal(listed.length, 1);
+  assert.ok(resolve(listed[0].path).startsWith(resolve(first, "source") + "/"));
+
   // This child owns cwd and provider-home changes. Each API must resolve its omitted payload
   // from the original base, even after a same-named file shadows that group name.
   const imports = [

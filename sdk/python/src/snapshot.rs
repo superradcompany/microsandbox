@@ -203,6 +203,7 @@ impl PySnapshot {
         plain_tar: bool,
         guest_flush: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let archive = crate::helpers::anchor_host_path(archive)?;
         crate::runtime::future_into_py(py, async move {
             let mut builder = RustSnapshot::builder(name)
                 .from_sandbox(from_sandbox)
@@ -315,6 +316,7 @@ impl PySnapshot {
         last_layers: Option<usize>,
         compatibility: String,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let out = crate::helpers::anchor_host_path(out)?;
         crate::runtime::future_into_py(py, async move {
             let opts = RustSaveOpts {
                 compatibility: compatibility.parse().map_err(to_py_err)?,
@@ -546,6 +548,7 @@ impl PySnapshot {
     /// Raises `UnsupportedError` when artifact-file access is unavailable.
     #[staticmethod]
     fn list_dir<'py>(py: Python<'py>, dir: PathBuf) -> PyResult<Bound<'py, PyAny>> {
+        let dir = crate::helpers::anchor_host_path(dir)?;
         crate::runtime::future_into_py(py, async move {
             let snapshots = RustSnapshot::list_dir(&dir).await.map_err(to_py_err)?;
             Ok(snapshots
@@ -560,6 +563,7 @@ impl PySnapshot {
     #[staticmethod]
     #[pyo3(signature = (dir = None))]
     fn reindex<'py>(py: Python<'py>, dir: Option<PathBuf>) -> PyResult<Bound<'py, PyAny>> {
+        let dir = dir.map(crate::helpers::anchor_host_path).transpose()?;
         crate::runtime::future_into_py(py, async move {
             match dir {
                 Some(dir) => RustSnapshot::reindex(dir).await,
@@ -640,6 +644,7 @@ impl PySnapshot {
         last_layers: Option<usize>,
         compatibility: String,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let out = crate::helpers::anchor_host_path(out)?;
         let snapshot = self.inner.clone();
         crate::runtime::future_into_py(py, async move {
             snapshot
@@ -682,6 +687,7 @@ impl PySnapshot {
         last_layers: Option<usize>,
         compatibility: String,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let out = crate::helpers::anchor_host_path(out)?;
         let snapshot = self.inner.clone();
         crate::runtime::future_into_py(py, async move {
             snapshot
@@ -704,13 +710,14 @@ impl PySnapshot {
     /// Configure a new archive containing this snapshot's disk data and
     /// replacement labels and integrity metadata.
     /// Raises `UnsupportedError` when artifact archives are unavailable.
-    fn copy_to(&self, output_archive_path: PathBuf) -> PySnapshotCopyBuilder {
-        PySnapshotCopyBuilder {
+    fn copy_to(&self, output_archive_path: PathBuf) -> PyResult<PySnapshotCopyBuilder> {
+        let output_archive_path = crate::helpers::anchor_host_path(output_archive_path)?;
+        Ok(PySnapshotCopyBuilder {
             snapshot: self.inner.clone(),
             output_archive_path,
             labels: BTreeMap::new(),
             record_integrity: false,
-        }
+        })
     }
 
     /// Verify this snapshot's recorded payload integrity.
@@ -1008,6 +1015,11 @@ pub(crate) fn create_in<'py>(
     full: bool,
     guest_flush: Option<String>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let dest_dir = if context.kind() == microsandbox::context::ContextKind::Local {
+        dest_dir.map(crate::helpers::anchor_host_path).transpose()?
+    } else {
+        dest_dir
+    };
     crate::runtime::future_into_py(py, async move {
         let mut builder = RustSnapshot::ctx(context.as_ref())
             .builder(name)

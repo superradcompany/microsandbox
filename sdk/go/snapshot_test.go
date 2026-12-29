@@ -3,6 +3,8 @@ package microsandbox
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -62,6 +64,35 @@ func TestSnapshotCopyBuilderCopiesMutableInput(t *testing.T) {
 	}
 	if builder.outputArchivePath != "/tmp/copied.tar.zst" {
 		t.Fatalf("builder output path = %q", builder.outputArchivePath)
+	}
+}
+
+func TestSnapshotCopyBuilderAnchorsRelativeOutputPath(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative := "relative/../copy.tar.zst"
+	want, err := anchorLocalHostPath(relative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := &Checkpoint{reference: "/snapshots/example", referenceKind: "path"}
+	builder := snapshot.CopyTo(relative)
+	if builder.outputArchivePathErr != nil {
+		t.Fatal(builder.outputArchivePathErr)
+	}
+	if builder.outputArchivePath == relative {
+		t.Fatal("relative snapshot copy path was not anchored")
+	}
+	if builder.outputArchivePath != want {
+		t.Fatalf("builder output path = %q, want %q", builder.outputArchivePath, want)
+	}
+	if !filepath.IsAbs(builder.outputArchivePath) {
+		t.Fatalf("builder output path = %q, want absolute", builder.outputArchivePath)
+	}
+	if !strings.HasPrefix(builder.outputArchivePath, cwd+string(os.PathSeparator)) {
+		t.Fatalf("builder output path = %q, want under %q", builder.outputArchivePath, cwd)
 	}
 }
 

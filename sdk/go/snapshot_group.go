@@ -384,7 +384,8 @@ func prepareGroupImportPaths(files []string, opts SnapshotImportOptions) ([]stri
 
 // Anchor before a native future can run on another goroutine. On Unix a symlink
 // followed by .. must be resolved by the filesystem, so preserve its spelling.
-func anchorSnapshotDirectory(path string) (string, error) {
+// Empty and absolute paths are returned unchanged.
+func anchorLocalHostPath(path string) (string, error) {
 	if path == "" || filepath.IsAbs(path) {
 		return path, nil
 	}
@@ -396,6 +397,10 @@ func anchorSnapshotDirectory(path string) (string, error) {
 		return "", err
 	}
 	return strings.TrimRight(cwd, string(os.PathSeparator)) + string(os.PathSeparator) + path, nil
+}
+
+func anchorSnapshotDirectory(path string) (string, error) {
+	return anchorLocalHostPath(path)
 }
 
 // Open reopens an explicit local history directory without default-store lookup.

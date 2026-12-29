@@ -39,6 +39,7 @@ pub struct JsSnapshotLabel {
 pub struct JsSnapshotBuilder {
     guest_flush: String,
     inner: Option<RustSnapshotBuilder>,
+    local: bool,
     name: String,
     group: Option<String>,
     source_sandbox: Option<String>,
@@ -58,17 +59,25 @@ impl JsSnapshotBuilder {
     #[napi(constructor)]
     pub fn new(name: String) -> Self {
         let builder = RustSnapshot::builder(&name);
-        Self::from_builder(name, builder)
+        let local = microsandbox::context::configured_provider_kind()
+            .map(|kind| kind == microsandbox::context::ContextKind::Local)
+            .unwrap_or(false);
+        Self::from_builder(name, builder, local)
     }
 
     /// Create the artifact under this parent directory instead of the
     /// default snapshots store. The snapshot group is created under this root.
     #[napi(js_name = "destDir")]
-    pub fn dest_dir(&mut self, dest_dir: String) -> &Self {
+    pub fn dest_dir(&mut self, dest_dir: String) -> Result<&Self> {
+        let dest_dir = if self.local {
+            crate::path::anchor_local_host_path_string(&dest_dir)?
+        } else {
+            dest_dir
+        };
         let prev = self.take_inner();
         self.inner = Some(prev.dest_dir(&dest_dir));
         self.dest_dir = Some(dest_dir);
-        self
+        Ok(self)
     }
 
     /// Install the snapshot in this group (defaults to the source sandbox's name).
@@ -180,20 +189,25 @@ impl JsSnapshotBuilder {
 
     /// Capture directly to an archive without installing a snapshot artifact.
     #[napi(js_name = "createArchive")]
-    pub async unsafe fn create_archive(
+    pub fn create_archive<'env>(
         &mut self,
+        env: &'env Env,
         out: String,
         plain_tar: Option<bool>,
-    ) -> Result<JsSnapshotArchive> {
+    ) -> Result<PromiseRaw<'env, JsSnapshotArchive>> {
+        let out = crate::path::anchor_local_host_path(&out);
         let builder = self
             .inner
             .take()
             .ok_or_else(|| napi::Error::from_reason("SnapshotBuilder already consumed"))?;
-        let archive = builder
-            .create_archive(out, plain_tar.unwrap_or(false))
-            .await
-            .map_err(to_napi_error)?;
-        Ok(JsSnapshotArchive::from_rust(archive))
+        env.spawn_future(async move {
+            let out = out?;
+            let archive = builder
+                .create_archive(&out, plain_tar.unwrap_or(false))
+                .await
+                .map_err(to_napi_error)?;
+            Ok(JsSnapshotArchive::from_rust(archive))
+        })
     }
 }
 
@@ -220,10 +234,15 @@ pub(crate) fn guest_flush_policy(
 }
 
 impl JsSnapshotBuilder {
-    pub(crate) fn from_builder(name: String, builder: microsandbox::SnapshotBuilder) -> Self {
+    pub(crate) fn from_builder(
+        name: String,
+        builder: microsandbox::SnapshotBuilder,
+        local: bool,
+    ) -> Self {
         Self {
             guest_flush: "auto".into(),
             inner: Some(builder),
+            local,
             name,
             group: None,
             source_sandbox: None,
