@@ -79,8 +79,9 @@ pub struct RegistryEntry {
     pub insecure: bool,
 
     /// Additional HTTPS origins allowed to receive credentials for this registry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trusted_token_origins: Vec<String>,
+    /// An empty list disables the Microsandbox default for this registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_token_origins: Option<Vec<String>>,
 }
 
 /// Authentication credentials for a registry entry.
@@ -359,8 +360,14 @@ impl RegistrySettings {
             .registries
             .hosts
             .get(hostname)
-            .map(|host| host.trusted_token_origins.clone())
-            .unwrap_or_default();
+            .and_then(|host| host.trusted_token_origins.clone())
+            .unwrap_or_else(|| {
+                if hostname == "registry.gitlab.com" && !self.insecure {
+                    vec!["https://gitlab.com".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            });
         Ok(RegistryConfig {
             auth,
             ca_certs,
@@ -1188,7 +1195,7 @@ mod tests {
         let entry = cfg.registries.hosts.get("localhost:5050").unwrap();
         assert!(entry.insecure);
         assert!(entry.auth.is_none());
-        assert!(entry.trusted_token_origins.is_empty());
+        assert!(entry.trusted_token_origins.is_none());
     }
 
     #[tokio::test]
@@ -1219,6 +1226,48 @@ mod tests {
                 .registry_layers(host)
                 .options(RegistrySettingsPatch::from_options(RegistryOptions {
                     auth: Some(RegistryAuth::Anonymous),
+                    ..Default::default()
+                }))
+                .build()
+                .into_config()
+                .resolve(host, backend.resolved_config())
+                .await
+                .unwrap();
+
+            assert_eq!(config.trusted_token_origins, expected, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gitlab_token_origin_defaults_to_the_official_https_registry() {
+        let gitlab = "registry.gitlab.com";
+        let approved: &[&str] = &["https://gitlab.com"];
+        let empty = GlobalConfigPatch::new;
+        let mut disabled = GlobalConfigPatch::new();
+        disabled.registries.get_hosts_mut().insert(
+            gitlab.into(),
+            super::RegistryEntryPatch::new().trusted_token_origins(Vec::new()),
+        );
+        let mut tls_only = GlobalConfigPatch::new();
+        tls_only.registries.get_hosts_mut().insert(
+            gitlab.into(),
+            super::RegistryEntryPatch::new().insecure(false),
+        );
+
+        for (user, managed, host, insecure, expected) in [
+            (empty(), empty(), gitlab, false, approved),
+            (tls_only, empty(), gitlab, false, approved),
+            (empty(), empty(), "registry.gitlab.com.example", false, &[]),
+            (empty(), empty(), gitlab, true, &[]),
+            (disabled.clone(), empty(), gitlab, false, &[]),
+            (empty(), disabled, gitlab, false, &[]),
+        ] {
+            let backend = BackendConfig::new(user, managed);
+            let config = backend
+                .registry_layers(host)
+                .options(RegistrySettingsPatch::from_options(RegistryOptions {
+                    auth: Some(RegistryAuth::Anonymous),
+                    insecure,
                     ..Default::default()
                 }))
                 .build()

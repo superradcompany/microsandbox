@@ -28,7 +28,12 @@ pub struct RegistryBuilder {
     pub(super) auth: oci_client::secrets::RegistryAuth,
     pub(super) insecure_registries: Vec<String>,
     pub(super) extra_ca_certs: Vec<Vec<u8>>,
-    trusted_token_origins: HashMap<String, Vec<String>>,
+    trusted_token_origins: Option<TrustedTokenOrigins>,
+}
+
+struct TrustedTokenOrigins {
+    registry: String,
+    origins: Vec<String>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -44,7 +49,7 @@ impl RegistryBuilder {
             auth: oci_client::secrets::RegistryAuth::Anonymous,
             insecure_registries: Vec::new(),
             extra_ca_certs: Vec::new(),
-            trusted_token_origins: HashMap::new(),
+            trusted_token_origins: None,
         }
     }
 
@@ -73,14 +78,13 @@ impl RegistryBuilder {
 
     /// Set the additional HTTPS origins allowed to receive credentials for a registry.
     ///
-    /// Use the registry key returned by `Reference::resolve_registry()`.
+    /// This replaces the builder's token-origin approval. Use the registry key
+    /// returned by `Reference::resolve_registry()`.
     pub fn trusted_token_origins(mut self, registry: &str, origins: Vec<String>) -> Self {
-        if origins.is_empty() {
-            self.trusted_token_origins.remove(registry);
-        } else {
-            self.trusted_token_origins
-                .insert(registry.to_owned(), origins);
-        }
+        self.trusted_token_origins = (!origins.is_empty()).then(|| TrustedTokenOrigins {
+            registry: registry.to_owned(),
+            origins,
+        });
         self
     }
 
@@ -118,20 +122,22 @@ impl RegistryBuilder {
             }
         }
 
-        let mut trusted_token_origins = HashMap::new();
-        for (registry, origins) in self.trusted_token_origins {
-            let urls = origins
-                .iter()
-                .enumerate()
-                .map(|(index, origin)| {
-                    parse_token_origin(origin).ok_or_else(|| ImageError::InvalidTokenOrigin {
-                        registry: registry.clone(),
-                        index,
+        let trusted_token_origins =
+            if let Some(TrustedTokenOrigins { registry, origins }) = self.trusted_token_origins {
+                let urls = origins
+                    .iter()
+                    .enumerate()
+                    .map(|(index, origin)| {
+                        parse_token_origin(origin).ok_or_else(|| ImageError::InvalidTokenOrigin {
+                            registry: registry.clone(),
+                            index,
+                        })
                     })
-                })
-                .collect::<ImageResult<_>>()?;
-            trusted_token_origins.insert(registry, urls);
-        }
+                    .collect::<ImageResult<_>>()?;
+                HashMap::from([(registry, urls)])
+            } else {
+                HashMap::new()
+            };
 
         let platform = self.platform.clone();
         let client = Client::try_from(ClientConfig {

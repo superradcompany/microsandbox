@@ -482,8 +482,8 @@ A map of registry hosts to connection and authentication settings. Include the p
           "store": "keyring"
         }
       },
-      "registry.gitlab.com": {
-        "trusted_token_origins": ["https://gitlab.com"]
+      "registry.example.com": {
+        "trusted_token_origins": ["https://login.example.com"]
       },
       "localhost:5050": {
         "insecure": true,
@@ -504,9 +504,11 @@ A map of registry hosts to connection and authentication settings. Include the p
 |-------|----------|-------------|
 | `insecure` | No | Use plain HTTP instead of HTTPS for this registry |
 | `auth` | No | Authentication entry for this registry |
-| `trusted_token_origins` | No | Additional HTTPS origins allowed to receive this registry's credentials during token requests. Defaults to `[]`. |
+| `trusted_token_origins` | No | Additional HTTPS origins allowed to receive this registry's credentials during token requests. A configured list replaces the Microsandbox default for that registry. |
 
-GitLab's registry serves images at `registry.gitlab.com` and issues tokens at `gitlab.com`. The example approves that token server for GitLab pulls, including public pulls that require an anonymous token. Specify each origin as `https://host` or `https://host:port`. The registry's own origin is trusted by default, and Docker Hub can use `https://auth.docker.io` by default.
+Microsandbox allows the official HTTPS registry `registry.gitlab.com` to use `https://gitlab.com` for token requests by default. Docker Hub can use `https://auth.docker.io` by default, and registries can use their own origin.
+
+For a registry with a separate token server, specify each approved origin as `https://host` or `https://host:port`.
 
 #### Auth entry fields
 
@@ -529,7 +531,7 @@ Each auth entry specifies a username and exactly **one** credential source.
 
 Managed registry hosts merge by field. Setting `insecure: false` enforces TLS while preserving employee credentials. Omitted `auth` keeps the normal credential lookup and CLI/SDK credentials; explicit `auth: null` forces anonymous access. A managed `auth` object replaces credentials, including explicit CLI/SDK credentials. A managed `registries.ca_certs` path replaces user and per-call certificates; `null` clears them. Without a managed certificate setting, per-call certificates append to user certificates.
 
-A managed `trusted_token_origins` list replaces the user list for that registry. Set it to `[]` to clear user-approved origins.
+A managed `trusted_token_origins` list takes precedence over the user list and the Microsandbox default for that registry. Set it to `[]` to clear those approvals.
 
 </Accordion>
 

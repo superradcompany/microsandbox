@@ -4014,7 +4014,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_origin_approval_does_not_apply_to_other_registries() {
+    async fn token_origin_approval_is_replaced_and_scoped_to_one_registry() {
         let server = MockOciRegistry::start_with_manifests(
             Some("Bearer test-token"),
             MockManifestOptions {
@@ -4027,6 +4027,7 @@ mod tests {
         let cache = GlobalCache::new(temp.path()).unwrap();
         let registry = super::Registry::builder(Platform::host_linux(), cache)
             .add_insecure_registries(vec![server.host()])
+            .trusted_token_origins(&server.host(), vec!["https://auth.example.test".into()])
             .trusted_token_origins(
                 "other.example.test",
                 vec!["https://auth.example.test".into()],
