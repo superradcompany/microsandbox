@@ -269,6 +269,7 @@ async fn run_new(
     };
 
     common::display_restore_warnings(&sandbox).await;
+    common::display_blocked_https_warning(&sandbox).await;
 
     // Detach mode: just print the name and exit.
     if args.detach {
