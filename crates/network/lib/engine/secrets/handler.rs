@@ -70,6 +70,7 @@ const HTTP2_OUTBOUND_FRAME_PAYLOAD_BYTES: usize = 16 * 1024;
 
 const HTTP2_FRAME_DATA: u8 = 0x0;
 const HTTP2_FRAME_HEADERS: u8 = 0x1;
+const HTTP2_FRAME_RST_STREAM: u8 = 0x3;
 const HTTP2_FRAME_PUSH_PROMISE: u8 = 0x5;
 const HTTP2_FRAME_CONTINUATION: u8 = 0x9;
 
@@ -2411,6 +2412,7 @@ impl Http2State {
             HTTP2_FRAME_HEADERS => self.process_headers_frame(handler, frame, output),
             HTTP2_FRAME_CONTINUATION => self.process_continuation_frame(handler, frame, output),
             HTTP2_FRAME_DATA => self.process_data_frame(handler, frame, output),
+            HTTP2_FRAME_RST_STREAM => self.process_rst_stream_frame(frame, output),
             HTTP2_FRAME_PUSH_PROMISE => Err(SecretViolationAction::Block),
             _ => {
                 output.extend_from_slice(frame.raw);
@@ -2514,6 +2516,20 @@ impl Http2State {
             handler.max_detection_window_len.saturating_sub(1),
         );
         if frame.flags & HTTP2_FLAG_END_STREAM != 0 {
+            self.data_tails.remove(&frame.stream_id);
+            self.open_request_streams.remove(&frame.stream_id);
+            self.request_summaries.remove(&frame.stream_id);
+        }
+        output.extend_from_slice(frame.raw);
+        Ok(())
+    }
+
+    fn process_rst_stream_frame(
+        &mut self,
+        frame: Http2Frame<'_>,
+        output: &mut Vec<u8>,
+    ) -> Result<(), SecretViolationAction> {
+        if frame.stream_id != 0 {
             self.data_tails.remove(&frame.stream_id);
             self.open_request_streams.remove(&frame.stream_id);
             self.request_summaries.remove(&frame.stream_id);
@@ -7749,6 +7765,43 @@ mod tests {
                 ],
                 true,
             );
+        }
+
+        assert!(handler.substitute(&request).is_ok());
+    }
+
+    #[test]
+    fn tls_intercepted_http2_rst_stream_releases_tracking_state() {
+        let ip = Ipv4Addr::new(203, 0, 113, 46);
+        let shared = SharedState::new(16);
+        cache_host(&shared, "api.openai.com", ip);
+        let config = make_config(vec![make_secret("$KEY", "real-secret", "api.openai.com")]);
+        let mut handler =
+            SecretsHandler::new_tls_intercepted(&config, "api.openai.com", IpAddr::V4(ip), &shared);
+
+        let mut request = HTTP2_PREFACE.to_vec();
+        append_http2_frame(&mut request, 0x4, 0, 0, &[]).unwrap();
+        for i in 0..=MAX_HTTP2_TRACKED_STREAMS {
+            let stream_id = 1 + (i as u32 * 2);
+            append_h2_headers(
+                &mut request,
+                stream_id,
+                &[
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"api.openai.com"),
+                    (b":path", b"/"),
+                ],
+                false,
+            );
+            append_http2_frame(
+                &mut request,
+                HTTP2_FRAME_RST_STREAM,
+                0,
+                stream_id,
+                &[0, 0, 0, 8],
+            )
+            .unwrap();
         }
 
         assert!(handler.substitute(&request).is_ok());
