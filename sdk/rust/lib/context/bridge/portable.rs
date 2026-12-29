@@ -169,6 +169,24 @@ pub fn sandbox_config_to_portable_json(config: &SandboxConfig) -> MicrosandboxRe
     if let Some(secs) = spec.lifecycle.idle_timeout_secs {
         out.insert("idleTimeoutSeconds".into(), json!(secs));
     }
+    if config.records_network_policy_events() {
+        let filters = serde_json::to_value(&config.network_event_recording).map_err(|err| {
+            MicrosandboxError::InvalidConfig(format!("failed to serialize recordEvents: {err}"))
+        })?;
+        if let Value::Array(items) = filters {
+            let selectors: Vec<Value> = items
+                .into_iter()
+                .map(|mut item| {
+                    if let Value::Object(ref mut map) = item {
+                        map.entry("category".to_owned())
+                            .or_insert_with(|| Value::String("network".to_owned()));
+                    }
+                    item
+                })
+                .collect();
+            out.insert("recordEvents".into(), Value::Array(selectors));
+        }
+    }
     out.insert("replace".into(), json!(config.replace_existing));
     if config.replace_existing {
         out.insert(

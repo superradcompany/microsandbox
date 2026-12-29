@@ -1,5 +1,8 @@
 package dev.microsandbox
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -40,7 +43,28 @@ interface SandboxEngine : Closeable {
     suspend fun sandboxStatus(sandboxId: String): SandboxStatus
     suspend fun sandboxConfig(sandboxId: String): JsonObject
     suspend fun sandboxMetrics(sandboxId: String): SandboxMetrics
+    fun sandboxMetricsStream(sandboxId: String, intervalMs: Long = 1000L): Flow<SandboxMetrics> = flow {
+        val clampedMs = intervalMs.coerceAtLeast(10L)
+        while (true) {
+            emit(sandboxMetrics(sandboxId))
+            delay(clampedMs)
+        }
+    }
     suspend fun sandboxLogs(sandboxId: String, options: LogReadOptions = LogReadOptions()): List<LogEntry>
+    fun sandboxLogStream(sandboxId: String, options: LogStreamOptions = LogStreamOptions()): Flow<LogEntry> = flow {
+        val entries = sandboxLogs(
+            sandboxId,
+            LogReadOptions(since = options.since, until = options.until, sources = options.sources),
+        )
+        for (entry in entries) {
+            emit(entry)
+        }
+    }
+    fun sandboxEventStream(sandboxId: String, options: EventStreamOptions = EventStreamOptions()): Flow<SandboxEvent> = flow {
+        throw UnsupportedOperationMicrosandboxException(
+            "Sandbox eventStream requires a local Linux or macOS native runtime.",
+        )
+    }
     suspend fun sandboxPing(sandboxId: String): SandboxPingResult
     suspend fun sandboxTouch(sandboxId: String): SandboxTouchResult
     suspend fun sandboxModify(sandboxId: String, options: ModifyOptions): SandboxModificationPlan

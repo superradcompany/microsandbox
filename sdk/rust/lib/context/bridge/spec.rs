@@ -24,6 +24,7 @@ use serde_json::Value;
 use super::network::parse_portable_network_config;
 use crate::config::AGENT_BACKEND_AUTO;
 use crate::context::Context;
+use crate::logs::EventRecordingSelector;
 use crate::sandbox::exec::Rlimit;
 use crate::sandbox::{
     MountBuilder, PatchBuilder, PullPolicy, RootDiskBuilder, SandboxBuilder, SandboxConfig,
@@ -793,6 +794,13 @@ pub async fn build_portable_sandbox_config(
     }
     if let Some(secs) = spec.get("idleTimeoutSeconds").and_then(Value::as_u64) {
         builder = builder.idle_timeout(Duration::from_secs(secs));
+    }
+    if let Some(raw_events) = spec.get("recordEvents").filter(|v| !v.is_null()) {
+        let selectors: Vec<EventRecordingSelector> = serde_json::from_value(raw_events.clone())
+            .map_err(|err| {
+                MicrosandboxError::InvalidConfig(format!("invalid recordEvents: {err}"))
+            })?;
+        builder = builder.record_event_filters(selectors);
     }
 
     #[cfg(feature = "net")]

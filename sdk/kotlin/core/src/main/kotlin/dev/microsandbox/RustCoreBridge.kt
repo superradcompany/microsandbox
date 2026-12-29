@@ -477,6 +477,12 @@ class RustBackedSandboxEngine(
     override suspend fun sandboxLogs(sandboxId: String, options: LogReadOptions): List<LogEntry> =
         underlying.sandboxLogs(sandboxId, options)
 
+    override fun sandboxLogStream(sandboxId: String, options: LogStreamOptions) =
+        underlying.sandboxLogStream(sandboxId, options)
+
+    override fun sandboxMetricsStream(sandboxId: String, intervalMs: Long) =
+        underlying.sandboxMetricsStream(sandboxId, intervalMs)
+
     override suspend fun sandboxPing(sandboxId: String): SandboxPingResult = underlying.sandboxPing(sandboxId)
     override suspend fun sandboxTouch(sandboxId: String): SandboxTouchResult = underlying.sandboxTouch(sandboxId)
     override suspend fun sandboxModify(sandboxId: String, options: ModifyOptions): SandboxModificationPlan =

@@ -25,7 +25,73 @@ class _MockChannel extends WebViewRpcChannel {
       case 'msb.sandbox.resume':
       case 'msb.sandbox.kill':
       case 'msb.sandbox.modify':
+      case 'msb.sandbox.logStreamCancel':
+      case 'msb.sandbox.metricsStreamCancel':
         return {};
+      case 'msb.sandbox.info':
+        return {'id': 'sbx-dart-1', 'name': params['sandboxId'], 'status': 'running', 'cpus': 2, 'memoryMib': 256};
+      case 'msb.sandbox.status':
+        return {'status': 'running'};
+      case 'msb.sandbox.config':
+        return {'name': 'dart-full', 'cpus': 2};
+      case 'msb.sandbox.ping':
+        return {'name': 'dart-full', 'latencyMs': 1.5};
+      case 'msb.sandbox.touch':
+        return {'name': 'dart-full', 'activitySeq': 2};
+      case 'msb.sandbox.logs':
+        return {
+          'entries': [
+            {'timestamp': 1000, 'source': 'stdout', 'line': 'hello-log\n', 'cursor': 'c1'},
+          ],
+        };
+      case 'msb.sandbox.logStreamStart':
+        Future.microtask(() {
+          _events.add(const WebViewRpcEvent(
+            event: 'msb.log.event',
+            payload: {
+              'streamId': 'log-1',
+              'kind': 'entry',
+              'entry': {'timestamp': 1001, 'source': 'stdout', 'line': 'stream-log\n', 'cursor': 'c2'},
+            },
+          ));
+          _events.add(const WebViewRpcEvent(
+            event: 'msb.log.event',
+            payload: {'streamId': 'log-1', 'kind': 'end'},
+          ));
+        });
+        return {'streamId': 'log-1'};
+      case 'msb.sandbox.metricsStreamStart':
+        Future.microtask(() {
+          _events.add(const WebViewRpcEvent(
+            event: 'msb.metrics.event',
+            payload: {
+              'streamId': 'metrics-1',
+              'kind': 'sample',
+              'metrics': {'cpuPercent': 12.5, 'memoryBytes': 1024, 'memoryLimitBytes': 4096, 'uptimeMs': 500},
+            },
+          ));
+          _events.add(const WebViewRpcEvent(
+            event: 'msb.metrics.event',
+            payload: {'streamId': 'metrics-1', 'kind': 'end'},
+          ));
+        });
+        return {'streamId': 'metrics-1'};
+      case 'msb.job.start':
+        return {'info': {'id': 'job-1', 'state': 'running'}};
+      case 'msb.job.inspect':
+        return {'id': params['jobId'], 'state': 'exited', 'exitCode': 0};
+      case 'msb.job.list':
+        return {
+          'jobs': [
+            {'id': 'job-1', 'state': 'exited', 'exitCode': 0},
+          ],
+        };
+      case 'msb.job.logs':
+        return {
+          'entries': [
+            {'stream': 'stdout', 'timestamp': 1000, 'line': 'job-out\n'},
+          ],
+        };
       case 'msb.snapshot.restore':
         return {'sandboxId': 'sbx-dart-restored', 'name': params['name'] ?? params['snapshot']};
       case 'msb.exec.run':
@@ -314,5 +380,113 @@ void main() {
       core: rust,
     );
     cloud.close();
+  });
+
+  test('Dart SDK extended builders, observability streams, jobs, fs transfers, and events parity', () async {
+    final cfg = Sandbox.builder('dart-full')
+        .imageWith((i) => i.oci('alpine:3.20').rootDisk((r) => r.tmpfs(Size.mib(64))))
+        .cpus(2)
+        .memory(Size.mib(256))
+        .envs({'A': '1'})
+        .labels({'team': 'core'})
+        .rlimit('nofile', 1024)
+        .initWith('/sbin/init', (i) => i.arg('--quiet').env('INIT', '1'))
+        .scripts({'run.sh': 'echo hi'})
+        .patch((p) => p.text('/etc/motd', 'hi').mkdir('/opt/app'))
+        .volume('/data', (m) => m.owned(quota: Size.mib(32)).noexec().nodev())
+        .interceptTls()
+        .proxy((p) => p.socks5('127.0.0.1:1080', (s) => s.credentials('u', 'p')))
+        .portBind('127.0.0.1', 8080, 80)
+        .portUdp(5353, 5353)
+        .secret((s) => s.env('API_KEY').value('sk-123').allowHost('api.example.com'))
+        .network((n) => n
+            .dns((d) => d.nameserver('1.1.1.1').rebindProtection(true))
+            .http((h) => h.denyResponse('json'))
+            .interface((i) => i.mtu(1400))
+            .rateLimiter((r) => r.rx((b) => b.bytesPerSec(1024 * 1024)))
+            .nat64Prefix('2001:db8:64::/96'))
+        .registry((r) => r.auth('user', 'pass').insecure())
+        .pullPolicy('if-missing')
+        .logLevel('info')
+        .metricsSampleIntervalMs(500)
+        .replaceWithTimeout(2000)
+        .maxDurationSeconds(60)
+        .idleTimeoutSeconds(30)
+        .recordEventFilters([
+          const EventRecordingSelector.category(EventCategory.network),
+          const EventRecordingSelector.filter(
+            NetworkEventFilter(
+              kind: NetworkEventKind.dns,
+              outcomes: [NetworkEventOutcome.denied],
+              directions: [NetworkEventDirection.egress],
+            ),
+          ),
+        ])
+        .build();
+
+    final wire = cfg.toJson();
+    expect(wire['rlimits'], hasLength(1));
+    expect((wire['init'] as Map)['cmd'], equals('/sbin/init'));
+    expect(wire['patches'], hasLength(2));
+    expect((wire['network'] as Map)['proxy']['protocol'], equals('socks5'));
+    expect((wire['network'] as Map)['http']['denyResponse'], equals('json'));
+    expect((wire['network'] as Map)['nat64Prefix'], equals('2001:db8:64::/96'));
+    expect((wire['env'] as Map)['API_KEY'], equals(r'$MSB_API_KEY'));
+    expect(wire['pullPolicy'], equals('if-missing'));
+    expect(wire['logLevel'], equals('info'));
+    expect(wire['metricsSampleIntervalMs'], equals(500));
+    expect(wire['maxDurationSeconds'], equals(60));
+    expect(wire['idleTimeoutSeconds'], equals(30));
+    expect(wire['recordEvents'], hasLength(2));
+
+    final channel = _MockChannel();
+    final engine = WebViewBridgeEngine(channel);
+    try {
+      final sb = await Sandbox.builder('dart-full').image('alpine').connectOrCreate(engine);
+      expect(await Sandbox.getRunning('dart-full', engine), isNotNull);
+      expect(await sb.status(), equals(SandboxStatus.running));
+      expect((await sb.ping()).latencyMs, equals(1.5));
+      expect((await sb.touch()).activitySeq, equals(2));
+
+      final logs = await sb.logs(const LogReadOptions(tail: 10, sources: [LogSource.stdout]));
+      expect(logs.single.line, equals('hello-log\n'));
+
+      final streamedLogs = await (await sb.logStream(const LogStreamOptions(follow: true))).toList();
+      expect(streamedLogs.single.line, equals('stream-log\n'));
+
+      final streamedMetrics = await (await sb.metricsStream(intervalMs: 100)).toList();
+      expect(streamedMetrics.single.cpuPercent, equals(12.5));
+
+      expect(
+        () => sb.eventStream(),
+        throwsA(
+          isA<MicrosandboxException>().having(
+            (e) => e.code,
+            'code',
+            MicrosandboxErrorCode.unsupportedOperation,
+          ),
+        ),
+      );
+
+      final job = await sb.execDetachedWith('sleep', (e) => e.arg('1').rlimit('nofile', 64));
+      expect((await sb.getJob(job.id)).id, equals('job-1'));
+      expect((await sb.listJobsWith((j) => j.all().limit(10))).jobs, hasLength(1));
+      expect((await job.logs()).single.line, equals('job-out\n'));
+
+      final tmpDir = Directory.systemTemp.createTempSync('msb-dart-fs-');
+      try {
+        final hostSrc = File('${tmpDir.path}/src.txt')..writeAsStringSync('host-data');
+        final hostDst = File('${tmpDir.path}/dst.txt');
+        await sb.fs().copyFromHost(hostSrc.path, '/tmp/src.txt');
+        await sb.fs().copyToHost('/tmp/src.txt', hostDst.path);
+        expect(hostDst.readAsStringSync(), equals('content'));
+        final readChunks = await sb.fs().readStream('/tmp/src.txt', chunkSize: 4).toList();
+        expect(readChunks.expand((c) => c).toList(), equals(utf8.encode('content')));
+      } finally {
+        tmpDir.deleteSync(recursive: true);
+      }
+    } finally {
+      await channel.close();
+    }
   });
 }

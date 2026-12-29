@@ -2145,6 +2145,131 @@ public enum PullPolicy: String, Sendable, Codable, Hashable {
     case never
 }
 
+/// Structured event category supported by `recordEvents(...)` / `eventStream(...)`.
+public enum EventCategory: String, Sendable, Codable, Hashable {
+    case network
+}
+
+/// Network policy event kind.
+public enum NetworkEventKind: String, Sendable, Codable, Hashable {
+    case dns
+    case connection
+    case secret
+}
+
+/// Network policy decision outcome.
+public enum NetworkEventOutcome: String, Sendable, Codable, Hashable {
+    case allowed
+    case denied
+    case substituted
+    case blockedAndTerminated = "blocked_and_terminated"
+    case blockedAndLogged = "blocked_and_logged"
+    case passthrough
+}
+
+/// Network policy event direction.
+public enum NetworkEventDirection: String, Sendable, Codable, Hashable {
+    case ingress
+    case egress
+    case any
+}
+
+/// Explicit filter for recording network policy events.
+public struct NetworkEventFilter: Sendable, Codable, Equatable {
+    public var category: EventCategory
+    public var kind: NetworkEventKind?
+    public var outcomes: [NetworkEventOutcome]?
+    public var directions: [NetworkEventDirection]?
+
+    public init(
+        kind: NetworkEventKind? = nil,
+        outcomes: [NetworkEventOutcome]? = nil,
+        directions: [NetworkEventDirection]? = nil
+    ) {
+        self.category = .network
+        self.kind = kind
+        self.outcomes = outcomes
+        self.directions = directions
+    }
+}
+
+/// Selector entry accepted by `SandboxBuilder.recordEventFilters(...)`.
+public enum EventRecordingSelector: Sendable, Equatable, Codable {
+    case category(EventCategory)
+    case filter(NetworkEventFilter)
+
+    public init(from decoder: any Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let cat = try? single.decode(EventCategory.self) {
+            self = .category(cat)
+            return
+        }
+        self = .filter(try NetworkEventFilter(from: decoder))
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        switch self {
+        case .category(let cat):
+            var container = encoder.singleValueContainer()
+            try container.encode(cat)
+        case .filter(let filter):
+            try filter.encode(to: encoder)
+        }
+    }
+}
+
+/// Options for streaming structured sandbox events.
+public struct EventStreamOptions: Sendable, Codable, Equatable {
+    public var categories: [EventCategory]?
+    public var since: Int64?
+    public var fromCursor: String?
+    public var until: Int64?
+    public var follow: Bool
+
+    public init(
+        categories: [EventCategory]? = nil,
+        since: Int64? = nil,
+        fromCursor: String? = nil,
+        until: Int64? = nil,
+        follow: Bool = false
+    ) {
+        self.categories = categories
+        self.since = since
+        self.fromCursor = fromCursor
+        self.until = until
+        self.follow = follow
+    }
+}
+
+/// Structured policy event emitted by a local sandbox runtime.
+public struct SandboxEvent: Sendable, Codable, Equatable {
+    public let timestampMs: Int64
+    public let sandbox: String
+    public let category: EventCategory
+    public let kind: NetworkEventKind
+    public let outcome: NetworkEventOutcome
+    public let direction: NetworkEventDirection
+    public let cursor: String
+
+    public init(
+        timestampMs: Int64,
+        sandbox: String,
+        category: EventCategory,
+        kind: NetworkEventKind,
+        outcome: NetworkEventOutcome,
+        direction: NetworkEventDirection,
+        cursor: String
+    ) {
+        self.timestampMs = timestampMs
+        self.sandbox = sandbox
+        self.category = category
+        self.kind = kind
+        self.outcome = outcome
+        self.direction = direction
+        self.cursor = cursor
+    }
+}
+
 /// Complete wire-serializable `msb.v1` sandbox configuration matching `SandboxConfig` in `builders.ts`.
 public struct SandboxConfig: Sendable, Equatable, Codable {
     public let name: String
@@ -2185,6 +2310,7 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
     public let replaceTimeoutMs: Int?
     public let maxDurationSeconds: Int?
     public let idleTimeoutSeconds: Int?
+    public let recordEvents: [EventRecordingSelector]?
 
     public init(
         name: String,
@@ -2222,7 +2348,8 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
         replace: Bool = false,
         replaceTimeoutMs: Int? = nil,
         maxDurationSeconds: Int? = nil,
-        idleTimeoutSeconds: Int? = nil
+        idleTimeoutSeconds: Int? = nil,
+        recordEvents: [EventRecordingSelector]? = nil
     ) {
         self.name = name
         self.image = image
@@ -2260,6 +2387,7 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
         self.replaceTimeoutMs = replaceTimeoutMs
         self.maxDurationSeconds = maxDurationSeconds
         self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.recordEvents = recordEvents
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2298,6 +2426,7 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
         case replaceTimeoutMs
         case maxDurationSeconds
         case idleTimeoutSeconds
+        case recordEvents
     }
 
     public init(from decoder: any Decoder) throws {
@@ -2349,6 +2478,7 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
         self.replaceTimeoutMs = try c.decodeIfPresent(Int.self, forKey: .replaceTimeoutMs)
         self.maxDurationSeconds = try c.decodeIfPresent(Int.self, forKey: .maxDurationSeconds)
         self.idleTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
+        self.recordEvents = try c.decodeIfPresent([EventRecordingSelector].self, forKey: .recordEvents)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -2392,6 +2522,9 @@ public struct SandboxConfig: Sendable, Equatable, Codable {
         try c.encodeIfPresent(replaceTimeoutMs, forKey: .replaceTimeoutMs)
         try c.encodeIfPresent(maxDurationSeconds, forKey: .maxDurationSeconds)
         try c.encodeIfPresent(idleTimeoutSeconds, forKey: .idleTimeoutSeconds)
+        if let recordEvents, !recordEvents.isEmpty {
+            try c.encode(recordEvents, forKey: .recordEvents)
+        }
     }
 }
 
@@ -2435,6 +2568,7 @@ public final class SandboxBuilder: @unchecked Sendable {
     private var _replaceTimeoutMs: Int?
     private var _maxDurationSeconds: Int?
     private var _idleTimeoutSeconds: Int?
+    private var _recordEvents: [EventRecordingSelector]?
     private var _engine: (any SandboxEngine)?
 
     public init(_ name: String = "sandbox") {
@@ -2789,6 +2923,20 @@ public final class SandboxBuilder: @unchecked Sendable {
         return self
     }
 
+    /// Record structured sandbox events for the specified categories (local Linux/macOS runtimes).
+    @discardableResult
+    public func recordEvents(_ categories: [EventCategory]) -> Self {
+        withLock { _recordEvents = categories.map { .category($0) } }
+        return self
+    }
+
+    /// Record structured sandbox events matching explicit selectors or filters.
+    @discardableResult
+    public func recordEventFilters(_ filters: [EventRecordingSelector]) -> Self {
+        withLock { _recordEvents = filters }
+        return self
+    }
+
     /// Build the immutable, wire-serializable ``SandboxConfig`` without starting the sandbox.
     public func build() -> SandboxConfig {
         withLock {
@@ -2835,7 +2983,8 @@ public final class SandboxBuilder: @unchecked Sendable {
                 replace: _replace,
                 replaceTimeoutMs: _replaceTimeoutMs,
                 maxDurationSeconds: _maxDurationSeconds,
-                idleTimeoutSeconds: _idleTimeoutSeconds
+                idleTimeoutSeconds: _idleTimeoutSeconds,
+                recordEvents: _recordEvents
             )
         }
     }

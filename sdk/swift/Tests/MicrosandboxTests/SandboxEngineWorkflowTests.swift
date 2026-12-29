@@ -293,4 +293,44 @@ struct SandboxEngineWorkflowTests {
         #expect(try await Sandbox.list().items.count == 1)
         try await sb.destroy()
     }
+
+    @Test("Sandbox logStream, metricsStream, recordEvents, and eventStream unsupported check")
+    func observabilityStreamsAndEvents() async throws {
+        let engine = MockSandboxEngine()
+        let sb = try await Sandbox.builder("obs-swift")
+            .engine(engine)
+            .image("alpine")
+            .recordEvents([.network])
+            .recordEventFilters([
+                .category(.network),
+                .filter(NetworkEventFilter(kind: .dns, outcomes: [.denied], directions: [.egress])),
+            ])
+            .create()
+
+        let cfg = try await sb.config()
+        #expect(cfg.recordEvents?.count == 2)
+
+        _ = try await sb.exec("echo", args: ["hello-stream"])
+        var logEntries: [LogEntry] = []
+        for try await entry in try await sb.logStream(LogStreamOptions(follow: false)) {
+            logEntries.append(entry)
+        }
+        #expect(!logEntries.isEmpty)
+
+        var firstMetric: SandboxMetrics?
+        for try await sample in try await sb.metricsStream(intervalMs: 10) {
+            firstMetric = sample
+            break
+        }
+        #expect(firstMetric != nil)
+
+        do {
+            _ = try await sb.eventStream()
+            Issue.record("expected unsupportedOperation error for eventStream")
+        } catch let err as MicrosandboxError {
+            #expect(err.code == .unsupportedOperation)
+        }
+
+        try await sb.destroy()
+    }
 }

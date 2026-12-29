@@ -40,6 +40,8 @@ import {
   Volume,
   type Job,
   type LogReadSource,
+  type LogStream,
+  type MetricsStream,
   type RedactedSandboxConfig,
 } from "./resources.js";
 import { CatalogStore } from "./catalog.js";
@@ -401,6 +403,9 @@ function normalizeConfig(rawInput: Record<string, unknown>): SandboxConfig {
     ...(typeof spec.replaceTimeoutMs === "number" ? { replaceTimeoutMs: spec.replaceTimeoutMs } : {}),
     ...(typeof spec.maxDurationSeconds === "number" ? { maxDurationSeconds: spec.maxDurationSeconds } : {}),
     ...(typeof spec.idleTimeoutSeconds === "number" ? { idleTimeoutSeconds: spec.idleTimeoutSeconds } : {}),
+    ...(Array.isArray(spec.recordEvents) && spec.recordEvents.length > 0
+      ? { recordEvents: spec.recordEvents as SandboxConfig["recordEvents"] }
+      : {}),
   };
 }
 
@@ -412,6 +417,8 @@ export class WebViewRuntimeHost {
   private readonly sandboxes = new Map<string, Sandbox>();
   private readonly sandboxesByName = new Map<string, string>();
   private readonly streams = new Map<string, { handle: ExecHandle; stdin: ExecSink | null }>();
+  private readonly logStreams = new Map<string, LogStream>();
+  private readonly metricsStreams = new Map<string, MetricsStream>();
   private readonly jobs = new Map<string, Job>();
   private readonly nativeBridge: NativeBridgeClient;
   private readonly snapshotStore: SnapshotStore;
@@ -667,6 +674,57 @@ export class WebViewRuntimeHost {
         return { ...m, timestamp: m.timestamp.toISOString(), timestampMs: m.timestamp.getTime() };
       }
 
+      case "msb.sandbox.metricsStreamStart": {
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        const rawInterval = params.intervalMs;
+        const intervalMs =
+          typeof rawInterval === "number" && Number.isFinite(rawInterval) && rawInterval > 0
+            ? rawInterval
+            : 1000;
+        const stream = await sb.metricsStream(intervalMs);
+        const streamId = `metrics-${this.streamSeq++}`;
+        this.metricsStreams.set(streamId, stream);
+
+        queueMicrotask(() => {
+          void (async () => {
+            try {
+              for await (const m of stream) {
+                this.emit("msb.metrics.event", {
+                  streamId,
+                  kind: "sample",
+                  metrics: {
+                    ...m,
+                    timestamp: m.timestamp.toISOString(),
+                    timestampMs: m.timestamp.getTime(),
+                  },
+                });
+              }
+              this.emit("msb.metrics.event", { streamId, kind: "end" });
+            } catch (err) {
+              this.emit("msb.metrics.event", {
+                streamId,
+                kind: "error",
+                message: err instanceof Error ? err.message : String(err),
+              });
+            } finally {
+              this.metricsStreams.delete(streamId);
+            }
+          })();
+        });
+
+        return { streamId };
+      }
+
+      case "msb.sandbox.metricsStreamCancel": {
+        const streamId = String(params.streamId ?? "");
+        const stream = this.metricsStreams.get(streamId);
+        if (stream) {
+          this.metricsStreams.delete(streamId);
+          stream.close();
+        }
+        return {};
+      }
+
       case "msb.sandbox.logs": {
         const rawSources = Array.isArray(params.sources)
           ? (params.sources.map(String) as LogReadSource[])
@@ -698,6 +756,79 @@ export class WebViewRuntimeHost {
           })),
         };
       }
+
+      case "msb.sandbox.logStreamStart": {
+        const sb = await this.resolveSandbox(params.sandboxId, params.name);
+        const rawSources = Array.isArray(params.sources)
+          ? (params.sources.map(String) as LogReadSource[])
+          : undefined;
+        const stream = await sb.logStream({
+          sources: rawSources,
+          since:
+            typeof params.since === "number"
+              ? new Date(params.since)
+              : typeof params.since === "string"
+                ? new Date(params.since)
+                : undefined,
+          fromCursor: typeof params.fromCursor === "string" ? params.fromCursor : undefined,
+          until:
+            typeof params.until === "number"
+              ? new Date(params.until)
+              : typeof params.until === "string"
+                ? new Date(params.until)
+                : undefined,
+          follow: Boolean(params.follow),
+        });
+        const streamId = `log-${this.streamSeq++}`;
+        this.logStreams.set(streamId, stream);
+
+        queueMicrotask(() => {
+          void (async () => {
+            try {
+              for await (const e of stream) {
+                this.emit("msb.log.event", {
+                  streamId,
+                  kind: "entry",
+                  entry: {
+                    timestamp: e.timestamp.getTime(),
+                    source: e.source,
+                    sessionId: e.sessionId,
+                    cursor: e.cursor,
+                    line: e.text(),
+                    text: e.text(),
+                  },
+                });
+              }
+              this.emit("msb.log.event", { streamId, kind: "end" });
+            } catch (err) {
+              this.emit("msb.log.event", {
+                streamId,
+                kind: "error",
+                message: err instanceof Error ? err.message : String(err),
+              });
+            } finally {
+              this.logStreams.delete(streamId);
+            }
+          })();
+        });
+
+        return { streamId };
+      }
+
+      case "msb.sandbox.logStreamCancel": {
+        const streamId = String(params.streamId ?? "");
+        const stream = this.logStreams.get(streamId);
+        if (stream) {
+          this.logStreams.delete(streamId);
+          stream.close();
+        }
+        return {};
+      }
+
+      case "msb.sandbox.eventStream":
+        throw new UnsupportedOperationError(
+          "eventStream is only supported on local Linux and macOS native runtimes",
+        );
 
       case "msb.sandbox.ping":
         return (await this.resolveSandbox(params.sandboxId)).ping();
@@ -1237,6 +1368,10 @@ export class WebViewRuntimeHost {
     for (const sb of this.sandboxes.values()) {
       void sb.destroy().catch(() => {});
     }
+    for (const stream of this.logStreams.values()) stream.close();
+    this.logStreams.clear();
+    for (const stream of this.metricsStreams.values()) stream.close();
+    this.metricsStreams.clear();
     this.sandboxes.clear();
     this.sandboxesByName.clear();
     this.jobs.clear();

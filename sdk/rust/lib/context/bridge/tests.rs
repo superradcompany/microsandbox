@@ -399,6 +399,24 @@ async fn portable_sandbox_serialization_preserves_execution_mounts_and_secrets()
     let existing_wire = super::portable::sandbox_config_to_portable_json(&existing_named).unwrap();
     assert_eq!(existing_wire["volumes"][0]["namedMode"], "existing");
 
+    let recorded_events = super::build_portable_sandbox_config(
+        Arc::clone(&ctx),
+        &json!({
+            "name": "portable-events",
+            "image": "alpine",
+            "recordEvents": [
+                "network",
+                { "category": "network", "kind": "dns", "outcomes": ["denied"] }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(recorded_events.records_network_policy_events());
+    let recorded_wire = super::portable::sandbox_config_to_portable_json(&recorded_events).unwrap();
+    assert_eq!(recorded_wire["recordEvents"].as_array().unwrap().len(), 2);
+    assert_eq!(recorded_wire["recordEvents"][1]["kind"], "dns");
+
     // Custom nat64Prefix and sandbox-wide secretPassthroughHosts round-trip through portable JSON,
     // and unrepresentable multi-prefix / empty nat64_prefixes fail explicitly.
     let net_custom = super::build_portable_sandbox_config(

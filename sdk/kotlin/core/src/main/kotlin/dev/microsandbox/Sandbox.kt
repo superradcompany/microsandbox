@@ -1,5 +1,6 @@
 package dev.microsandbox
 
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.runBlocking
 import java.io.Closeable
 
@@ -133,7 +134,16 @@ class Sandbox internal constructor(
     suspend fun logs(options: LogReadOptions = LogReadOptions()): List<LogEntry> =
         engine.sandboxLogs(id, options)
 
+    fun logStream(options: LogStreamOptions = LogStreamOptions()): Flow<LogEntry> =
+        engine.sandboxLogStream(id, options)
+
     suspend fun metrics(): SandboxMetrics = engine.sandboxMetrics(id)
+
+    fun metricsStream(intervalMs: Long = 1000L): Flow<SandboxMetrics> =
+        engine.sandboxMetricsStream(id, intervalMs)
+
+    fun eventStream(options: EventStreamOptions = EventStreamOptions()): Flow<SandboxEvent> =
+        engine.sandboxEventStream(id, options)
 
     suspend fun ping(): SandboxPingResult = engine.sandboxPing(id)
 

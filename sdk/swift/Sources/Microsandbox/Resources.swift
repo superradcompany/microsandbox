@@ -730,6 +730,7 @@ public enum LogSource: String, Sendable, Codable, Hashable {
     case console
     case stdout
     case stderr
+    case output
     case system
 }
 
@@ -738,11 +739,21 @@ public struct LogEntry: Sendable, Codable, Equatable {
     public let timestamp: Int64
     public let source: LogSource
     public let line: String
+    public let sessionId: Int?
+    public let cursor: String?
 
-    public init(timestamp: Int64, source: LogSource, line: String) {
+    public init(
+        timestamp: Int64,
+        source: LogSource,
+        line: String,
+        sessionId: Int? = nil,
+        cursor: String? = nil
+    ) {
         self.timestamp = timestamp
         self.source = source
         self.line = line
+        self.sessionId = sessionId
+        self.cursor = cursor
     }
 }
 
@@ -750,12 +761,42 @@ public struct LogEntry: Sendable, Codable, Equatable {
 public struct LogReadOptions: Sendable, Codable, Equatable {
     public var tail: Int?
     public var since: Int64?
+    public var until: Int64?
     public var sources: [LogSource]?
 
-    public init(tail: Int? = nil, since: Int64? = nil, sources: [LogSource]? = nil) {
+    public init(
+        tail: Int? = nil,
+        since: Int64? = nil,
+        until: Int64? = nil,
+        sources: [LogSource]? = nil
+    ) {
         self.tail = tail
         self.since = since
+        self.until = until
         self.sources = sources
+    }
+}
+
+/// Options for streaming sandbox logs.
+public struct LogStreamOptions: Sendable, Codable, Equatable {
+    public var sources: [LogSource]?
+    public var since: Int64?
+    public var fromCursor: String?
+    public var until: Int64?
+    public var follow: Bool
+
+    public init(
+        sources: [LogSource]? = nil,
+        since: Int64? = nil,
+        fromCursor: String? = nil,
+        until: Int64? = nil,
+        follow: Bool = false
+    ) {
+        self.sources = sources
+        self.since = since
+        self.fromCursor = fromCursor
+        self.until = until
+        self.follow = follow
     }
 }
 

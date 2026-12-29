@@ -63,7 +63,10 @@ public protocol SandboxEngine: Sendable {
     func sandboxStatus(sandboxId: String) async throws -> SandboxStatus
     func sandboxConfig(sandboxId: String) async throws -> SandboxConfig
     func sandboxMetrics(sandboxId: String) async throws -> SandboxMetrics
+    func sandboxMetricsStream(sandboxId: String, intervalMs: Int) async throws -> AsyncThrowingStream<SandboxMetrics, any Error>
     func sandboxLogs(sandboxId: String, options: LogReadOptions) async throws -> [LogEntry]
+    func sandboxLogStream(sandboxId: String, options: LogStreamOptions) async throws -> AsyncThrowingStream<LogEntry, any Error>
+    func sandboxEventStream(sandboxId: String, options: EventStreamOptions) async throws -> AsyncThrowingStream<SandboxEvent, any Error>
     func sandboxPing(sandboxId: String) async throws -> SandboxPingResult
     func sandboxTouch(sandboxId: String) async throws -> SandboxTouchResult
     func sandboxModify(sandboxId: String, options: ModifyOptions) async throws -> SandboxModificationPlan
@@ -154,6 +157,52 @@ public extension SandboxEngine {
         try await removeSnapshot(name: id)
     }
 
+    func sandboxLogStream(
+        sandboxId: String,
+        options: LogStreamOptions
+    ) async throws -> AsyncThrowingStream<LogEntry, any Error> {
+        let initial = try await sandboxLogs(
+            sandboxId: sandboxId,
+            options: LogReadOptions(
+                since: options.since,
+                until: options.until,
+                sources: options.sources
+            )
+        )
+        return AsyncThrowingStream { continuation in
+            for entry in initial {
+                continuation.yield(entry)
+            }
+            continuation.finish()
+        }
+    }
+
+    func sandboxMetricsStream(
+        sandboxId: String,
+        intervalMs: Int
+    ) async throws -> AsyncThrowingStream<SandboxMetrics, any Error> {
+        let clampedMs = max(10, intervalMs)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    while !Task.isCancelled {
+                        let sample = try await self.sandboxMetrics(sandboxId: sandboxId)
+                        continuation.yield(sample)
+                        try await Task.sleep(nanoseconds: UInt64(clampedMs) * 1_000_000)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
     func sshExec(
         sandboxId: String,
         command: String,
@@ -161,6 +210,15 @@ public extension SandboxEngine {
     ) async throws -> ExecOutput {
         throw MicrosandboxError.unsupportedOperation(
             "Native SSH sessions require a desktop (macOS/Linux) or Cloud runtime."
+        )
+    }
+
+    func sandboxEventStream(
+        sandboxId: String,
+        options: EventStreamOptions
+    ) async throws -> AsyncThrowingStream<SandboxEvent, any Error> {
+        throw MicrosandboxError.unsupportedOperation(
+            "Sandbox eventStream requires a local Linux or macOS native runtime."
         )
     }
 

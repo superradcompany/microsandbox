@@ -612,6 +612,20 @@ public final class RustBackedSandboxEngine: SandboxEngine, @unchecked Sendable {
         try await underlying.sandboxLogs(sandboxId: sandboxId, options: options)
     }
 
+    public func sandboxLogStream(
+        sandboxId: String,
+        options: LogStreamOptions
+    ) async throws -> AsyncThrowingStream<LogEntry, any Error> {
+        try await underlying.sandboxLogStream(sandboxId: sandboxId, options: options)
+    }
+
+    public func sandboxMetricsStream(
+        sandboxId: String,
+        intervalMs: Int
+    ) async throws -> AsyncThrowingStream<SandboxMetrics, any Error> {
+        try await underlying.sandboxMetricsStream(sandboxId: sandboxId, intervalMs: intervalMs)
+    }
+
     public func sandboxPing(sandboxId: String) async throws -> SandboxPingResult {
         try await underlying.sandboxPing(sandboxId: sandboxId)
     }

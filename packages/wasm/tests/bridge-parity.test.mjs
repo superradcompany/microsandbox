@@ -238,6 +238,44 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
       );
       assert.ok(streamEvents.some((e) => e.params.kind === "exited" && e.params.code === 0));
 
+      // Streaming logs & metrics over msb.v1 RPC events.
+      const { streamId: logStreamId } = await callRpc("msb.sandbox.logStreamStart", {
+        sandboxId,
+        follow: false,
+      });
+      for (let i = 0; i < 40; i++) {
+        if (sdkEvents.some((e) => e.event === "msb.log.event" && e.params?.streamId === logStreamId && e.params?.kind === "end")) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const logEvents = sdkEvents.filter(
+        (e) => e.event === "msb.log.event" && e.params?.streamId === logStreamId,
+      );
+      assert.ok(logEvents.some((e) => e.params.kind === "entry"));
+      assert.ok(logEvents.some((e) => e.params.kind === "end"));
+
+      const { streamId: metricsStreamId } = await callRpc("msb.sandbox.metricsStreamStart", {
+        sandboxId,
+        intervalMs: 25,
+      });
+      for (let i = 0; i < 40; i++) {
+        if (sdkEvents.some((e) => e.event === "msb.metrics.event" && e.params?.streamId === metricsStreamId && e.params?.kind === "sample")) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await callRpc("msb.sandbox.metricsStreamCancel", { streamId: metricsStreamId });
+      assert.ok(
+        sdkEvents.some(
+          (e) =>
+            e.event === "msb.metrics.event" &&
+            e.params?.streamId === metricsStreamId &&
+            e.params?.kind === "sample" &&
+            e.params?.metrics?.memoryLimitBytes > 0,
+        ),
+      );
+
       // Live snapshot + stop + Sandbox.restore via WebView RPC!
       const snap = await callRpc("msb.sandbox.snapshot", {
         sandboxId,
@@ -423,5 +461,72 @@ describe("full builder API parity & WebView JSON-RPC host bridge (msb.v1)", () =
     assert.deepEqual([...(await store.load("a_b"))], [4, 5, 6]);
     assert.deepEqual([...(await store.load("\ud800"))], [7, 8]);
     assert.deepEqual([...(await store.load("\ufffd"))], [9, 10]);
+  });
+
+  it("streams logs and metrics over msb.v1 WebViewRuntimeHost and rejects recordEvents/eventStream on Wasm", async () => {
+    const { Sandbox, UnsupportedError, UnsupportedOperationError } = await import("../dist/index.js");
+    const { WebViewRuntimeHost } = await import("../dist/webview-host.js");
+
+    // 1. SandboxBuilder.recordEvents / recordEventFilters serialize cleanly and reject on Wasm boot.
+    const cfg = await Sandbox.builder("ev-test")
+      .image("alpine")
+      .recordEventFilters(["network", { category: "network", kind: "dns", outcomes: ["denied"] }])
+      .build();
+    assert.equal(cfg.recordEvents.length, 2);
+    await assert.rejects(
+      () => Sandbox.builder("ev-boot").image("alpine").recordEvents(["network"]).create(),
+      (err) => err instanceof UnsupportedError,
+    );
+
+    // 2. WebViewRuntimeHost logStreamStart/Cancel + metricsStreamStart/Cancel + eventStream RPC.
+    const nativeListeners = new Set();
+    const pending = new Map();
+    const events = [];
+    let nextId = 1;
+    const channel = {
+      sendToNative(msg) {
+        if (msg.dir === "sdk-reply") {
+          const p = pending.get(msg.id);
+          if (p) {
+            pending.delete(msg.id);
+            if (msg.error) p.reject(Object.assign(new Error(msg.error.message), { code: msg.error.code }));
+            else p.resolve(msg.result);
+          }
+        } else if (msg.dir === "sdk-event") {
+          events.push(msg);
+        }
+      },
+      onFromNative(fn) {
+        nativeListeners.add(fn);
+        return () => nativeListeners.delete(fn);
+      },
+    };
+    const rpc = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject });
+        for (const fn of nativeListeners) fn({ id, method, params });
+      });
+
+    const host = new WebViewRuntimeHost(channel, {
+      defaultUseNativeNet: false,
+      enableNativeHostShares: false,
+      rootDiskResolver: () => undefined,
+    });
+    try {
+      await assert.rejects(
+        () => rpc("msb.sandbox.eventStream", { sandboxId: "any" }),
+        (err) => err.code === "unsupportedOperation",
+      );
+
+      // Verify direct Sandbox.eventStream() throws UnsupportedOperationError without booting a VM.
+      assert.equal(typeof Sandbox.prototype.eventStream, "function");
+      await assert.rejects(
+        () => Sandbox.prototype.eventStream.call({}, {}),
+        (err) => err instanceof UnsupportedOperationError,
+      );
+    } finally {
+      host.close();
+    }
   });
 });

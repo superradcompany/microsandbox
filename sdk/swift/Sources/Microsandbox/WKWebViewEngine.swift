@@ -212,6 +212,97 @@ private final class ExecStreamRegistry: @unchecked Sendable {
     }
 }
 
+/// Generic synchronously-ordered registry for WebView-pushed event streams (`msb.log.event`, `msb.metrics.event`).
+private final class BufferedStreamRegistry<Element: Sendable>: @unchecked Sendable {
+    private enum PendingOutcome {
+        case finished
+        case failed(any Error)
+    }
+
+    private let lock = NSLock()
+    private var active: [String: AsyncThrowingStream<Element, any Error>.Continuation] = [:]
+    private var buffered: [String: [Element]] = [:]
+    private var bufferedOutcome: [String: PendingOutcome] = [:]
+
+    func register(
+        streamId: String,
+        continuation: AsyncThrowingStream<Element, any Error>.Continuation
+    ) {
+        lock.lock()
+        let queued = buffered.removeValue(forKey: streamId) ?? []
+        let outcome = bufferedOutcome.removeValue(forKey: streamId)
+        if outcome == nil {
+            active[streamId] = continuation
+        }
+        lock.unlock()
+
+        for item in queued {
+            continuation.yield(item)
+        }
+        if let outcome {
+            switch outcome {
+            case .finished:
+                continuation.finish()
+            case .failed(let error):
+                continuation.finish(throwing: error)
+            }
+        }
+    }
+
+    func yield(streamId: String, value: Element) {
+        lock.lock()
+        if let cont = active[streamId] {
+            lock.unlock()
+            cont.yield(value)
+            return
+        }
+        buffered[streamId, default: []].append(value)
+        lock.unlock()
+    }
+
+    func finish(streamId: String) {
+        lock.lock()
+        if let cont = active.removeValue(forKey: streamId) {
+            lock.unlock()
+            cont.finish()
+            return
+        }
+        bufferedOutcome[streamId] = .finished
+        lock.unlock()
+    }
+
+    func fail(streamId: String, error: any Error) {
+        lock.lock()
+        if let cont = active.removeValue(forKey: streamId) {
+            lock.unlock()
+            cont.finish(throwing: error)
+            return
+        }
+        bufferedOutcome[streamId] = .failed(error)
+        lock.unlock()
+    }
+
+    func remove(streamId: String) {
+        lock.lock()
+        active.removeValue(forKey: streamId)
+        buffered.removeValue(forKey: streamId)
+        bufferedOutcome.removeValue(forKey: streamId)
+        lock.unlock()
+    }
+
+    func failAll(error: any Error) {
+        lock.lock()
+        let current = active
+        active.removeAll()
+        buffered.removeAll()
+        bufferedOutcome.removeAll()
+        lock.unlock()
+        for (_, cont) in current {
+            cont.finish(throwing: error)
+        }
+    }
+}
+
 // MARK: - Internal RPC State Actor
 
 private actor WKBridgeState {
@@ -420,6 +511,8 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
 
     private let state = WKBridgeState()
     private let streamRegistry = ExecStreamRegistry()
+    private let logStreamRegistry = BufferedStreamRegistry<LogEntry>()
+    private let metricsStreamRegistry = BufferedStreamRegistry<SandboxMetrics>()
     private let rawEventLock = NSLock()
     private var rawEventListener: (@Sendable (_ event: String, _ paramsJSON: String) -> Void)?
     private let hostWorkQueue = DispatchQueue(label: "dev.microsandbox.host.dispatch", qos: .userInitiated)
@@ -492,6 +585,8 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         filesystemBridge.closeAll()
         let err = MicrosandboxError.runtime("WKWebViewEngine shut down")
         streamRegistry.failAll(error: err)
+        logStreamRegistry.failAll(error: err)
+        metricsStreamRegistry.failAll(error: err)
         await state.failAll(error: err)
         await MainActor.run {
             for observer in lifecycleObservers {
@@ -706,6 +801,44 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
                 case "error":
                     let message = params["message"] as? String ?? "exec stream error"
                     streamRegistry.fail(streamId: streamId, message: message)
+                default:
+                    break
+                }
+
+            case "msb.log.event":
+                guard let streamId = params["streamId"] as? String,
+                      let kind = params["kind"] as? String else { return }
+                switch kind {
+                case "entry":
+                    if let entryObj = params["entry"],
+                       let entryData = try? JSONSerialization.data(withJSONObject: entryObj),
+                       let entry = try? decoder.decode(LogEntry.self, from: entryData) {
+                        logStreamRegistry.yield(streamId: streamId, value: entry)
+                    }
+                case "end":
+                    logStreamRegistry.finish(streamId: streamId)
+                case "error":
+                    let message = params["message"] as? String ?? "log stream error"
+                    logStreamRegistry.fail(streamId: streamId, error: MicrosandboxError.runtime(message))
+                default:
+                    break
+                }
+
+            case "msb.metrics.event":
+                guard let streamId = params["streamId"] as? String,
+                      let kind = params["kind"] as? String else { return }
+                switch kind {
+                case "sample":
+                    if let metricsObj = params["metrics"],
+                       let metricsData = try? JSONSerialization.data(withJSONObject: metricsObj),
+                       let sample = try? decoder.decode(SandboxMetrics.self, from: metricsData) {
+                        metricsStreamRegistry.yield(streamId: streamId, value: sample)
+                    }
+                case "end":
+                    metricsStreamRegistry.finish(streamId: streamId)
+                case "error":
+                    let message = params["message"] as? String ?? "metrics stream error"
+                    metricsStreamRegistry.fail(streamId: streamId, error: MicrosandboxError.runtime(message))
                 default:
                     break
                 }
@@ -1261,16 +1394,56 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
         )
     }
 
+    public func sandboxMetricsStream(
+        sandboxId: String,
+        intervalMs: Int
+    ) async throws -> AsyncThrowingStream<SandboxMetrics, any Error> {
+        struct StartParams: Encodable {
+            let sandboxId: String
+            let intervalMs: Int
+        }
+        struct CancelParams: Encodable {
+            let streamId: String
+        }
+        struct Reply: Decodable { let streamId: String }
+        let reply = try await callRPC(
+            method: "msb.sandbox.metricsStreamStart",
+            params: StartParams(sandboxId: sandboxId, intervalMs: intervalMs),
+            as: Reply.self
+        )
+        let streamId = reply.streamId
+        return AsyncThrowingStream { continuation in
+            self.metricsStreamRegistry.register(streamId: streamId, continuation: continuation)
+            continuation.onTermination = { [weak self] _ in
+                self?.metricsStreamRegistry.remove(streamId: streamId)
+                Task { [weak self] in
+                    _ = try? await self?.callRPC(
+                        method: "msb.sandbox.metricsStreamCancel",
+                        params: CancelParams(streamId: streamId)
+                    )
+                }
+            }
+        }
+    }
+
     public func sandboxLogs(sandboxId: String, options: LogReadOptions) async throws -> [LogEntry] {
         struct Params: Encodable {
             let sandboxId: String
             let tail: Int?
             let since: Int64?
+            let until: Int64?
+            let sources: [LogSource]?
         }
         struct Reply: Decodable { let entries: [LogEntry] }
         let entries = try await callRPC(
             method: "msb.sandbox.logs",
-            params: Params(sandboxId: sandboxId, tail: options.tail, since: options.since),
+            params: Params(
+                sandboxId: sandboxId,
+                tail: options.tail,
+                since: options.since,
+                until: options.until,
+                sources: options.sources
+            ),
             as: Reply.self
         ).entries
         if let sources = options.sources, !sources.isEmpty {
@@ -1278,6 +1451,49 @@ public final class WKWebViewEngine: SandboxEngine, @unchecked Sendable {
             return entries.filter { allowed.contains($0.source) }
         }
         return entries
+    }
+
+    public func sandboxLogStream(
+        sandboxId: String,
+        options: LogStreamOptions
+    ) async throws -> AsyncThrowingStream<LogEntry, any Error> {
+        struct StartParams: Encodable {
+            let sandboxId: String
+            let sources: [LogSource]?
+            let since: Int64?
+            let fromCursor: String?
+            let until: Int64?
+            let follow: Bool
+        }
+        struct CancelParams: Encodable {
+            let streamId: String
+        }
+        struct Reply: Decodable { let streamId: String }
+        let reply = try await callRPC(
+            method: "msb.sandbox.logStreamStart",
+            params: StartParams(
+                sandboxId: sandboxId,
+                sources: options.sources,
+                since: options.since,
+                fromCursor: options.fromCursor,
+                until: options.until,
+                follow: options.follow
+            ),
+            as: Reply.self
+        )
+        let streamId = reply.streamId
+        return AsyncThrowingStream { continuation in
+            self.logStreamRegistry.register(streamId: streamId, continuation: continuation)
+            continuation.onTermination = { [weak self] _ in
+                self?.logStreamRegistry.remove(streamId: streamId)
+                Task { [weak self] in
+                    _ = try? await self?.callRPC(
+                        method: "msb.sandbox.logStreamCancel",
+                        params: CancelParams(streamId: streamId)
+                    )
+                }
+            }
+        }
     }
 
     public func sandboxPing(sandboxId: String) async throws -> SandboxPingResult {

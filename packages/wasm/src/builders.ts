@@ -1665,6 +1665,45 @@ export type SecurityProfile = "default" | "restricted";
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 export type PullPolicy = "if-missing" | "always" | "never";
 
+export type EventCategory = "network";
+export type NetworkEventKind = "dns" | "connection" | "secret";
+export type NetworkEventOutcome =
+  | "allowed"
+  | "denied"
+  | "substituted"
+  | "blocked_and_terminated"
+  | "blocked_and_logged"
+  | "passthrough";
+export type NetworkEventDirection = "ingress" | "egress" | "any";
+
+export interface NetworkEventFilter {
+  readonly category: "network";
+  readonly kind?: NetworkEventKind;
+  readonly outcomes?: readonly NetworkEventOutcome[];
+  readonly directions?: readonly NetworkEventDirection[];
+}
+
+export type EventRecordingSelector = EventCategory | NetworkEventFilter;
+
+export interface EventStreamOptions {
+  readonly categories?: readonly EventCategory[];
+  readonly since?: Date;
+  readonly fromCursor?: string;
+  readonly until?: Date;
+  readonly follow?: boolean;
+}
+
+export interface SandboxEvent {
+  readonly timestampMs: number;
+  readonly sandbox: string;
+  readonly category: EventCategory;
+  readonly kind: NetworkEventKind;
+  readonly outcome: NetworkEventOutcome;
+  readonly direction: NetworkEventDirection;
+  readonly cursor: string;
+  readonly details: Readonly<Record<string, unknown>>;
+}
+
 export interface SandboxConfig {
   readonly name: string;
   readonly image?: string;
@@ -1701,4 +1740,5 @@ export interface SandboxConfig {
   readonly replaceTimeoutMs?: number;
   readonly maxDurationSeconds?: number;
   readonly idleTimeoutSeconds?: number;
+  readonly recordEvents?: readonly EventRecordingSelector[];
 }

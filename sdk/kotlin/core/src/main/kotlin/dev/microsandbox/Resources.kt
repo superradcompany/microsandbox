@@ -800,11 +800,12 @@ enum class LogSource(val wireValue: String) {
     CONSOLE("console"),
     STDOUT("stdout"),
     STDERR("stderr"),
+    OUTPUT("output"),
     SYSTEM("system");
 
     companion object {
         fun fromWire(value: String?): LogSource =
-            entries.firstOrNull { it.wireValue == value } ?: CONSOLE
+            entries.firstOrNull { it.wireValue == value?.lowercase() } ?: CONSOLE
     }
 }
 
@@ -812,12 +813,16 @@ data class LogEntry(
     val timestamp: Long,
     val source: LogSource,
     val line: String,
+    val sessionId: Int? = null,
+    val cursor: String? = null,
 ) {
     companion object {
         fun fromJson(obj: JsonObject): LogEntry = LogEntry(
             timestamp = obj.long("timestamp") ?: 0L,
             source = LogSource.fromWire(obj.string("source")),
-            line = obj.string("line") ?: "",
+            line = obj.string("line") ?: obj.string("text") ?: "",
+            sessionId = obj.int("sessionId"),
+            cursor = obj.string("cursor"),
         )
     }
 }
@@ -825,7 +830,16 @@ data class LogEntry(
 data class LogReadOptions(
     val tail: Int? = null,
     val since: Long? = null,
+    val until: Long? = null,
     val sources: List<LogSource>? = null,
+)
+
+data class LogStreamOptions(
+    val sources: List<LogSource>? = null,
+    val since: Long? = null,
+    val fromCursor: String? = null,
+    val until: Long? = null,
+    val follow: Boolean = false,
 )
 
 data class SandboxMetrics(

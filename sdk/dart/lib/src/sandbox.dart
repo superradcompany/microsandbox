@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'builders.dart';
 import 'errors.dart';
+import 'host_fs_stub.dart' if (dart.library.io) 'host_fs.dart';
 import 'resources.dart';
 import 'rust_ffi_stub.dart' if (dart.library.ffi) 'rust_ffi.dart';
 
@@ -25,7 +26,7 @@ class ExecOutput {
 }
 
 /// Unsolicited server-to-client notification pushed over `msb.v1`
-/// (e.g. `msb.exec.event` for streaming PTY stdout/stderr/exit events).
+/// (e.g. `msb.exec.event`, `msb.log.event`, `msb.metrics.event`).
 class WebViewRpcEvent {
   final String event;
   final Map<String, dynamic> payload;
@@ -39,7 +40,7 @@ class WebViewRpcEvent {
 abstract class WebViewRpcChannel {
   Future<Map<String, dynamic>> call(String method, Map<String, dynamic> params);
 
-  /// Optional push-event stream for streaming PTY execution (`msb.exec.event`).
+  /// Optional push-event stream for streaming PTY, log, and metrics events.
   Stream<WebViewRpcEvent> get events => const Stream.empty();
 }
 
@@ -77,8 +78,8 @@ class ExecHandle {
 }
 
 /// Global default engine holder so callers can use `Sandbox.builder(...).create()`,
-/// `Sandbox.builder(...).create()`, `Sandbox.restore(...)`, and `Volume.builder(...).create()` without
-/// manually threading a [WebViewBridgeEngine] everywhere.
+/// `Sandbox.restore(...)`, and `Volume.builder(...).create()` without manually
+/// threading a [WebViewBridgeEngine] everywhere.
 abstract final class Microsandbox {
   static WebViewBridgeEngine? _defaultEngine;
   static WebViewBridgeEngine Function()? _defaultEngineFactory;
@@ -130,6 +131,56 @@ class WebViewBridgeEngine {
       name: (reply['name'] as String?) ?? config.name,
       engine: this,
       defaultShell: config.shell,
+    );
+  }
+
+  Future<Sandbox> connectOrCreate(SandboxConfig config) async {
+    final running = await getRunningSandbox(config.name);
+    if (running != null) return running;
+    return create(config);
+  }
+
+  Future<Sandbox> getSandbox(String name) async {
+    final info = await sandboxInfo(name);
+    return Sandbox(
+      id: info.id.isNotEmpty ? info.id : name,
+      name: info.name.isNotEmpty ? info.name : name,
+      engine: this,
+    );
+  }
+
+  Future<Sandbox?> getRunningSandbox(String name) async {
+    try {
+      final info = await sandboxInfo(name);
+      if (info.status == SandboxStatus.running || info.status == SandboxStatus.paused) {
+        return Sandbox(
+          id: info.id.isNotEmpty ? info.id : name,
+          name: info.name.isNotEmpty ? info.name : name,
+          engine: this,
+        );
+      }
+      return null;
+    } on MicrosandboxException catch (e) {
+      if (e.code == MicrosandboxErrorCode.sandboxNotFound) return null;
+      rethrow;
+    }
+  }
+
+  Future<Sandbox> startSandbox(String name) async {
+    final reply = await channel.call('msb.sandbox.start', {'name': name});
+    return Sandbox(
+      id: (reply['sandboxId'] as String?) ?? name,
+      name: (reply['name'] as String?) ?? name,
+      engine: this,
+    );
+  }
+
+  Future<Sandbox> restart(String sandboxId) async {
+    final reply = await channel.call('msb.sandbox.restart', {'sandboxId': sandboxId});
+    return Sandbox(
+      id: (reply['sandboxId'] as String?) ?? sandboxId,
+      name: (reply['name'] as String?) ?? sandboxId,
+      engine: this,
     );
   }
 
@@ -193,9 +244,208 @@ class WebViewBridgeEngine {
     return SandboxInfo.fromJson(reply);
   }
 
+  Future<SandboxStatus> sandboxStatus(String sandboxId) async {
+    final reply = await channel.call('msb.sandbox.status', {'sandboxId': sandboxId});
+    return SandboxStatus.fromWire(reply['status'] as String?);
+  }
+
+  Future<Map<String, dynamic>> sandboxConfig(String sandboxId) async {
+    return channel.call('msb.sandbox.config', {'sandboxId': sandboxId});
+  }
+
   Future<SandboxMetrics> sandboxMetrics(String sandboxId) async {
     final reply = await channel.call('msb.sandbox.metrics', {'sandboxId': sandboxId});
     return SandboxMetrics.fromJson(reply);
+  }
+
+  Future<List<LogEntry>> sandboxLogs(
+    String sandboxId, [
+    LogReadOptions options = const LogReadOptions(),
+  ]) async {
+    final reply = await channel.call('msb.sandbox.logs', {
+      'sandboxId': sandboxId,
+      ...options.toJson(),
+    });
+    final items = (reply['entries'] as List<dynamic>?) ?? const [];
+    return items.map((e) => LogEntry.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<Stream<LogEntry>> sandboxLogStream(
+    String sandboxId, [
+    LogStreamOptions options = const LogStreamOptions(),
+  ]) async {
+    final controller = StreamController<LogEntry>();
+    String? activeStreamId;
+    final buffered = <Map<String, dynamic>>[];
+    StreamSubscription<WebViewRpcEvent>? sub;
+
+    void handlePayload(Map<String, dynamic> payload) {
+      final kind = payload['kind'] as String?;
+      if (kind == 'entry' && payload['entry'] is Map<String, dynamic>) {
+        if (!controller.isClosed) {
+          controller.add(LogEntry.fromJson(payload['entry'] as Map<String, dynamic>));
+        }
+      } else if (kind == 'end') {
+        sub?.cancel();
+        if (!controller.isClosed) controller.close();
+      } else if (kind == 'error') {
+        if (!controller.isClosed) {
+          controller.addError(
+            MicrosandboxException(
+              MicrosandboxErrorCode.runtime,
+              (payload['message'] as String?) ?? 'log stream error',
+            ),
+          );
+          controller.close();
+        }
+        sub?.cancel();
+      }
+    }
+
+    sub = channel.events.listen(
+      (msg) {
+        if (msg.event != 'msb.log.event') return;
+        if (activeStreamId == null) {
+          buffered.add(msg.payload);
+          return;
+        }
+        if (msg.payload['streamId'] == activeStreamId) {
+          handlePayload(msg.payload);
+        }
+      },
+      onDone: () {
+        if (!controller.isClosed) controller.close();
+      },
+    );
+
+    try {
+      final reply = await channel.call('msb.sandbox.logStreamStart', {
+        'sandboxId': sandboxId,
+        ...options.toJson(),
+      });
+      final streamId = (reply['streamId'] as String?) ?? '';
+      if (streamId.isEmpty) {
+        throw const MicrosandboxException(
+          MicrosandboxErrorCode.protocol,
+          'msb.sandbox.logStreamStart reply missing streamId',
+        );
+      }
+      activeStreamId = streamId;
+      for (final payload in buffered) {
+        if (payload['streamId'] == streamId) handlePayload(payload);
+      }
+      buffered.clear();
+      controller.onCancel = () async {
+        await sub?.cancel();
+        try {
+          await channel.call('msb.sandbox.logStreamCancel', {'streamId': streamId});
+        } catch (_) {}
+      };
+      return controller.stream;
+    } catch (_) {
+      await sub.cancel();
+      await controller.close();
+      rethrow;
+    }
+  }
+
+  Future<Stream<SandboxMetrics>> sandboxMetricsStream(
+    String sandboxId, {
+    int intervalMs = 1000,
+  }) async {
+    final controller = StreamController<SandboxMetrics>();
+    String? activeStreamId;
+    final buffered = <Map<String, dynamic>>[];
+    StreamSubscription<WebViewRpcEvent>? sub;
+
+    void handlePayload(Map<String, dynamic> payload) {
+      final kind = payload['kind'] as String?;
+      if (kind == 'sample' && payload['metrics'] is Map<String, dynamic>) {
+        if (!controller.isClosed) {
+          controller.add(SandboxMetrics.fromJson(payload['metrics'] as Map<String, dynamic>));
+        }
+      } else if (kind == 'end') {
+        sub?.cancel();
+        if (!controller.isClosed) controller.close();
+      } else if (kind == 'error') {
+        if (!controller.isClosed) {
+          controller.addError(
+            MicrosandboxException(
+              MicrosandboxErrorCode.runtime,
+              (payload['message'] as String?) ?? 'metrics stream error',
+            ),
+          );
+          controller.close();
+        }
+        sub?.cancel();
+      }
+    }
+
+    sub = channel.events.listen(
+      (msg) {
+        if (msg.event != 'msb.metrics.event') return;
+        if (activeStreamId == null) {
+          buffered.add(msg.payload);
+          return;
+        }
+        if (msg.payload['streamId'] == activeStreamId) {
+          handlePayload(msg.payload);
+        }
+      },
+      onDone: () {
+        if (!controller.isClosed) controller.close();
+      },
+    );
+
+    try {
+      final reply = await channel.call('msb.sandbox.metricsStreamStart', {
+        'sandboxId': sandboxId,
+        'intervalMs': intervalMs < 10 ? 10 : intervalMs,
+      });
+      final streamId = (reply['streamId'] as String?) ?? '';
+      if (streamId.isEmpty) {
+        throw const MicrosandboxException(
+          MicrosandboxErrorCode.protocol,
+          'msb.sandbox.metricsStreamStart reply missing streamId',
+        );
+      }
+      activeStreamId = streamId;
+      for (final payload in buffered) {
+        if (payload['streamId'] == streamId) handlePayload(payload);
+      }
+      buffered.clear();
+      controller.onCancel = () async {
+        await sub?.cancel();
+        try {
+          await channel.call('msb.sandbox.metricsStreamCancel', {'streamId': streamId});
+        } catch (_) {}
+      };
+      return controller.stream;
+    } catch (_) {
+      await sub.cancel();
+      await controller.close();
+      rethrow;
+    }
+  }
+
+  Future<Stream<SandboxEvent>> sandboxEventStream(
+    String sandboxId, [
+    EventStreamOptions options = const EventStreamOptions(),
+  ]) {
+    throw const MicrosandboxException(
+      MicrosandboxErrorCode.unsupportedOperation,
+      'Sandbox eventStream requires a local Linux or macOS native runtime.',
+    );
+  }
+
+  Future<SandboxPingResult> sandboxPing(String sandboxId) async {
+    final reply = await channel.call('msb.sandbox.ping', {'sandboxId': sandboxId});
+    return SandboxPingResult.fromJson(reply);
+  }
+
+  Future<SandboxTouchResult> sandboxTouch(String sandboxId) async {
+    final reply = await channel.call('msb.sandbox.touch', {'sandboxId': sandboxId});
+    return SandboxTouchResult.fromJson(reply);
   }
 
   Future<SnapshotMetadata> snapshot(String sandboxId, String group) async {
@@ -204,6 +454,21 @@ class WebViewBridgeEngine {
       'group': group,
     });
     return SnapshotMetadata.fromJson(reply);
+  }
+
+  Future<List<SnapshotMetadata>> listSnapshots() async {
+    final reply = await channel.call('msb.snapshot.list', const {});
+    final items = (reply['items'] as List<dynamic>?) ?? const [];
+    return items.map((e) => SnapshotMetadata.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<SnapshotMetadata> getSnapshot(String nameOrGroup) async {
+    final reply = await channel.call('msb.snapshot.get', {'name': nameOrGroup});
+    return SnapshotMetadata.fromJson(reply);
+  }
+
+  Future<void> removeSnapshot(String nameOrGroup) async {
+    await channel.call('msb.snapshot.remove', {'name': nameOrGroup});
   }
 
   Future<Sandbox> fork(String sandboxId, String newName, {String? defaultShell}) async {
@@ -403,6 +668,21 @@ class WebViewBridgeEngine {
     return Job(info: JobInfo.fromJson(infoJson), sandboxId: sandboxId, engine: this);
   }
 
+  Future<JobPage> listJobs(
+    String sandboxId, {
+    bool includeAll = false,
+    int limit = 50,
+    String? cursor,
+  }) async {
+    final reply = await channel.call('msb.job.list', {
+      'sandboxId': sandboxId,
+      'all': includeAll,
+      'limit': limit,
+      if (cursor != null) 'cursor': cursor,
+    });
+    return JobPage.fromJson(reply);
+  }
+
   Future<JobInfo> inspectJob(String sandboxId, String jobId) async {
     final reply = await channel.call('msb.job.inspect', {'sandboxId': sandboxId, 'jobId': jobId});
     return JobInfo.fromJson(reply);
@@ -419,6 +699,20 @@ class WebViewBridgeEngine {
 
   Future<void> killJob(String sandboxId, String jobId) async {
     await channel.call('msb.job.kill', {'sandboxId': sandboxId, 'jobId': jobId});
+  }
+
+  Future<List<JobLogEntry>> jobLogs(
+    String sandboxId,
+    String jobId, [
+    JobLogOptions options = const JobLogOptions(),
+  ]) async {
+    final reply = await channel.call('msb.job.logs', {
+      'sandboxId': sandboxId,
+      'jobId': jobId,
+      ...options.toJson(),
+    });
+    final items = (reply['entries'] as List<dynamic>?) ?? const [];
+    return items.map((e) => JobLogEntry.fromJson(e as Map<String, dynamic>)).toList();
   }
 
   Future<Uint8List> fsRead(String sandboxId, String path) async {
@@ -476,6 +770,11 @@ class WebViewBridgeEngine {
     return Volume(info: VolumeInfo.fromJson(reply), engine: this);
   }
 
+  Future<Volume> getVolume(String name) async {
+    final reply = await channel.call('msb.volume.get', {'name': name});
+    return Volume(info: VolumeInfo.fromJson(reply), engine: this);
+  }
+
   Future<List<Volume>> listVolumes() async {
     final reply = await channel.call('msb.volume.list', const {});
     final items = (reply['items'] as List<dynamic>?) ?? const [];
@@ -488,8 +787,11 @@ class WebViewBridgeEngine {
     await channel.call('msb.volume.remove', {'name': name});
   }
 
-  Future<void> stop(String sandboxId) async {
-    await channel.call('msb.sandbox.stop', {'sandboxId': sandboxId});
+  Future<void> stop(String sandboxId, {int? timeoutMs}) async {
+    await channel.call('msb.sandbox.stop', {
+      'sandboxId': sandboxId,
+      if (timeoutMs != null) 'timeoutMs': timeoutMs,
+    });
   }
 
   Future<void> destroy(String sandboxId) async {
@@ -507,9 +809,35 @@ class SandboxFsOps {
   Future<Uint8List> read(String path) => _engine.fsRead(_sandboxId, path);
   Future<String> readToString(String path) async =>
       utf8.decode(await read(path), allowMalformed: true);
+  Stream<Uint8List> readStream(String path, {int chunkSize = 65536}) async* {
+    final bytes = await read(path);
+    for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+      final end = offset + chunkSize > bytes.length ? bytes.length : offset + chunkSize;
+      yield Uint8List.sublistView(bytes, offset, end);
+    }
+  }
+
   Future<void> write(String path, Uint8List data) => _engine.fsWrite(_sandboxId, path, data);
   Future<void> writeString(String path, String text) =>
       write(path, Uint8List.fromList(utf8.encode(text)));
+  Future<void> writeStream(String path, Stream<List<int>> chunks) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in chunks) {
+      builder.add(chunk);
+    }
+    await write(path, builder.takeBytes());
+  }
+
+  Future<void> copyFromHost(String hostPath, String guestPath) async {
+    final bytes = await readHostFileBytes(hostPath);
+    await write(guestPath, bytes);
+  }
+
+  Future<void> copyToHost(String guestPath, String hostPath) async {
+    final bytes = await read(guestPath);
+    await writeHostFileBytes(hostPath, bytes);
+  }
+
   Future<List<FsEntry>> list(String path) => _engine.fsList(_sandboxId, path);
   Future<void> mkdir(String path) => _engine.fsMkdir(_sandboxId, path);
   Future<void> remove(String path) => _engine.fsRemove(_sandboxId, path);
@@ -535,6 +863,12 @@ class Sandbox {
   });
 
   static SandboxBuilder builder([String name = 'sandbox']) => SandboxBuilder(name);
+  static Future<Sandbox> get(String name, [WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).getSandbox(name);
+  static Future<Sandbox?> getRunning(String name, [WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).getRunningSandbox(name);
+  static Future<Sandbox> start(String name, [WebViewBridgeEngine? engine]) =>
+      (engine ?? Microsandbox.requireDefaultEngine()).startSandbox(name);
   static Future<List<SandboxInfo>> list([WebViewBridgeEngine? engine]) =>
       (engine ?? Microsandbox.requireDefaultEngine()).listSandboxes();
   static Future<void> remove(String name, [WebViewBridgeEngine? engine]) =>
@@ -571,6 +905,29 @@ class Sandbox {
 
   Future<ExecOutput> execDefault() => engine.execDefault(id);
 
+  Future<ExecOutput> execDefaultWith(
+    ExecOptionsBuilder Function(ExecOptionsBuilder) configure,
+  ) {
+    final opts = configure(ExecOptionsBuilder()).toJson();
+    return engine.execDefault(id, opts);
+  }
+
+  Future<ExecHandle> execDefaultStream() {
+    final configured = defaultShell;
+    final sh = (configured != null && configured.isNotEmpty) ? configured : '/bin/sh';
+    return engine.execStream(id, sh);
+  }
+
+  Future<ExecHandle> execDefaultStreamWith(
+    ExecOptionsBuilder Function(ExecOptionsBuilder) configure,
+  ) {
+    final configured = defaultShell;
+    final sh = (configured != null && configured.isNotEmpty) ? configured : '/bin/sh';
+    final opts = configure(ExecOptionsBuilder()).toJson();
+    final args = (opts['args'] as List<dynamic>?)?.cast<String>() ?? const <String>[];
+    return engine.execStream(id, sh, args, opts);
+  }
+
   Future<ExecHandle> execStream(String cmd, [List<String> args = const []]) =>
       engine.execStream(id, cmd, args);
 
@@ -589,13 +946,59 @@ class Sandbox {
     return engine.exec(id, sh, ['-c', script]);
   }
 
+  Future<ExecHandle> shellStream(String script) {
+    final configured = defaultShell;
+    final sh = (configured != null && configured.isNotEmpty) ? configured : '/bin/sh';
+    return engine.execStream(id, sh, ['-c', script]);
+  }
+
   Future<Job> execDetached(String cmd, [List<String> args = const []]) =>
       engine.startJob(id, cmd, args);
+
+  Future<Job> execDetachedWith(
+    String cmd,
+    ExecOptionsBuilder Function(ExecOptionsBuilder) configure,
+  ) {
+    final opts = configure(ExecOptionsBuilder()).toJson();
+    final args = (opts['args'] as List<dynamic>?)?.cast<String>() ?? const <String>[];
+    return engine.startJob(id, cmd, args, opts);
+  }
+
+  Future<Job> getJob(String jobId) async {
+    final info = await engine.inspectJob(id, jobId);
+    return Job(info: info, sandboxId: id, engine: engine);
+  }
+
+  Future<JobPage> listJobs({bool includeAll = false, int limit = 50, String? cursor}) =>
+      engine.listJobs(id, includeAll: includeAll, limit: limit, cursor: cursor);
+
+  Future<JobPage> listJobsWith(JobListBuilder Function(JobListBuilder) configure) {
+    final b = configure(JobListBuilder());
+    return engine.listJobs(
+      id,
+      includeAll: b.includeAll,
+      limit: b.limitValue,
+      cursor: b.cursorValue,
+    );
+  }
 
   SandboxFsOps fs() => SandboxFsOps(id, engine);
 
   Future<SandboxInfo> info() => engine.sandboxInfo(id);
+  Future<SandboxStatus> status() => engine.sandboxStatus(id);
+  Future<Map<String, dynamic>> config() => engine.sandboxConfig(id);
+  Future<List<LogEntry>> logs([LogReadOptions options = const LogReadOptions()]) =>
+      engine.sandboxLogs(id, options);
+  Future<Stream<LogEntry>> logStream([LogStreamOptions options = const LogStreamOptions()]) =>
+      engine.sandboxLogStream(id, options);
   Future<SandboxMetrics> metrics() => engine.sandboxMetrics(id);
+  Future<Stream<SandboxMetrics>> metricsStream({int intervalMs = 1000}) =>
+      engine.sandboxMetricsStream(id, intervalMs: intervalMs);
+  Future<Stream<SandboxEvent>> eventStream([EventStreamOptions options = const EventStreamOptions()]) =>
+      engine.sandboxEventStream(id, options);
+  Future<SandboxPingResult> ping() => engine.sandboxPing(id);
+  Future<SandboxTouchResult> touch() => engine.sandboxTouch(id);
+
   Future<SnapshotMetadata> snapshot(String group) => engine.snapshot(id, group);
   Future<Sandbox> fork(String newName) => engine.fork(id, newName, defaultShell: defaultShell);
   Future<void> pause() => engine.pause(id);
@@ -603,7 +1006,9 @@ class Sandbox {
   Future<Map<String, dynamic>> modify(Map<String, dynamic> options) =>
       engine.modify(id, options);
 
+  Future<Sandbox> restart() => engine.restart(id);
   Future<void> stop() => engine.stop(id);
+  Future<void> stopWithTimeout(int timeoutMs) => engine.stop(id, timeoutMs: timeoutMs);
   Future<void> kill() => engine.kill(id);
   Future<void> destroy() => engine.destroy(id);
 }

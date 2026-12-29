@@ -46,11 +46,15 @@ import {
   type BuiltPatch,
   type BuiltRegistryConfig,
   type BuiltRootDiskConfig,
+  type EventCategory,
+  type EventRecordingSelector,
+  type EventStreamOptions,
   type HttpConnectProxyBuilder,
   type LogLevel,
   type NetworkConfig,
   type PullPolicy,
   type SandboxConfig,
+  type SandboxEvent,
   type SandboxRuntimeName,
   type SecurityProfile,
   type Socks4ProxyBuilder,
@@ -70,6 +74,7 @@ import {
   SnapshotNotFoundError,
   StopTimeoutError,
   UnsupportedError,
+  UnsupportedOperationError,
 } from "./errors.js";
 import {
   ExecHandle,
@@ -608,6 +613,7 @@ export class SandboxBuilder {
   private _replaceTimeoutMs?: number;
   private _maxDurationSeconds?: number;
   private _idleTimeoutSeconds?: number;
+  private _recordEvents?: EventRecordingSelector[];
   private _entrypoint?: string[];
   private _cmd?: string[];
 
@@ -811,6 +817,18 @@ export class SandboxBuilder {
   maxDurationSeconds(secs: number): this { this._maxDurationSeconds = secs; return this; }
   idleTimeoutSeconds(secs: number): this { this._idleTimeoutSeconds = secs; return this; }
 
+  /** Record structured sandbox events for the specified categories (local Linux/macOS runtimes). */
+  recordEvents(categories: readonly EventCategory[]): this {
+    this._recordEvents = [...categories];
+    return this;
+  }
+
+  /** Record structured sandbox events matching the specified selectors or filters. */
+  recordEventFilters(filters: readonly EventRecordingSelector[]): this {
+    this._recordEvents = [...filters];
+    return this;
+  }
+
   // -- Additive wasm / browser / mobile setters ---------------------------
 
   agentd(source: AgentdSource): this { this.opts.agentd = source; return this; }
@@ -951,6 +969,9 @@ export class SandboxBuilder {
         : {}),
       ...(this._idleTimeoutSeconds !== undefined
         ? { idleTimeoutSeconds: this._idleTimeoutSeconds }
+        : {}),
+      ...(this._recordEvents && this._recordEvents.length > 0
+        ? { recordEvents: [...this._recordEvents] }
         : {}),
     };
   }
@@ -1628,6 +1649,11 @@ export class Sandbox implements AsyncDisposable {
         replace: false,
       };
 
+    if (config.recordEvents && config.recordEvents.length > 0) {
+      throw new UnsupportedError(
+        "recordEvents is only supported on local Linux and macOS native runtimes, not on the Wasm runtime",
+      );
+    }
     validateWasmRootDisk(config, options);
     const snapshotAttachment =
       isRestore && options.restore ? wasmSnapshotAttachments.get(options.restore) : undefined;
@@ -2213,7 +2239,10 @@ export class Sandbox implements AsyncDisposable {
 
   async exec(cmd: string, args: CommandArgs = []): Promise<ExecOutput> {
     const handle = await this.execStream(cmd, args);
-    return handle.collect();
+    const out = await handle.collect();
+    if (out.stdoutBytes().length > 0) this.appendLog("stdout", out.stdout());
+    if (out.stderrBytes().length > 0) this.appendLog("stderr", out.stderr());
+    return out;
   }
 
   async execWith(
@@ -2221,7 +2250,10 @@ export class Sandbox implements AsyncDisposable {
     configure: (b: ExecOptionsBuilder) => ExecOptionsBuilder,
   ): Promise<ExecOutput> {
     const handle = await this.execStreamWith(cmd, configure);
-    return handle.collect();
+    const out = await handle.collect();
+    if (out.stdoutBytes().length > 0) this.appendLog("stdout", out.stdout());
+    if (out.stderrBytes().length > 0) this.appendLog("stderr", out.stderr());
+    return out;
   }
 
   async execStream(cmd: string, args: CommandArgs = []): Promise<ExecHandle> {
@@ -2461,6 +2493,12 @@ export class Sandbox implements AsyncDisposable {
 
   async metricsStream(intervalMs: number): Promise<MetricsStream> {
     return new MetricsStream(() => this.metrics(), intervalMs);
+  }
+
+  async eventStream(_opts: EventStreamOptions = {}): Promise<AsyncIterable<SandboxEvent>> {
+    throw new UnsupportedOperationError(
+      "eventStream is only supported on local Linux and macOS native runtimes",
+    );
   }
 
   async ping(): Promise<SandboxPingResult> {

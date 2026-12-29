@@ -1,6 +1,7 @@
 package dev.microsandbox
 
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import java.io.File
@@ -410,6 +411,49 @@ class SandboxApiTest {
         assertIs<SnapshotNotFoundException>(MicrosandboxException.fromWire("snapshotNotFound", "gone"))
         assertEquals(MicrosandboxErrorCode.CUSTOM, MicrosandboxException.fromWire("somethingNew", "x").code)
         assertFalse(SandboxNotRunningException("demo").message.isEmpty())
+    }
+
+    @Test
+    fun observabilityStreamsAndRecordEventsWork() = runTest {
+        val engine = MockSandboxEngine()
+        val sb = Sandbox.builder("obs-demo")
+            .engine(engine)
+            .image("alpine")
+            .recordEvents(listOf(EventCategory.NETWORK))
+            .recordEventFilters(
+                listOf(
+                    EventRecordingSelector.Category(EventCategory.NETWORK),
+                    EventRecordingSelector.Filter(
+                        NetworkEventFilter(
+                            kind = NetworkEventKind.DNS,
+                            outcomes = listOf(NetworkEventOutcome.DENIED),
+                            directions = listOf(NetworkEventDirection.EGRESS),
+                        ),
+                    ),
+                ),
+            )
+            .create()
+
+        val cfgJson = sb.config().toJson()
+        val recorded = cfgJson.array("recordEvents")
+        assertNotNull(recorded)
+        assertEquals(2, recorded.elements.size)
+
+        val logEntries = sb.logStream(LogStreamOptions(follow = false)).toList()
+        assertTrue(logEntries.isNotEmpty())
+
+        val firstSample = sb.metricsStream(intervalMs = 10L).first()
+        assertTrue(firstSample.memoryLimitBytes >= 0L)
+    }
+
+    @Test
+    fun eventStreamThrowsUnsupportedOnNonLocalEngine() = runTest {
+        val engine = MockSandboxEngine()
+        val sb = Sandbox.builder("ev-demo").engine(engine).image("alpine").create()
+        assertFailsWith<UnsupportedOperationMicrosandboxException> {
+            sb.eventStream().collect {}
+        }
+        Unit
     }
 }
 

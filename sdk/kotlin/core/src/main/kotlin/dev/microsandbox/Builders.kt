@@ -1594,6 +1594,92 @@ class NetworkBuilder {
 // Complete wire-serializable SandboxConfig & SandboxBuilder
 // ---------------------------------------------------------------------------
 
+enum class EventCategory(val wireValue: String) {
+    NETWORK("network");
+
+    companion object {
+        fun fromWire(value: String?): EventCategory =
+            entries.firstOrNull { it.wireValue == value?.lowercase() } ?: NETWORK
+    }
+}
+
+enum class NetworkEventKind(val wireValue: String) {
+    DNS("dns"),
+    CONNECTION("connection"),
+    SECRET("secret");
+
+    companion object {
+        fun fromWire(value: String?): NetworkEventKind =
+            entries.firstOrNull { it.wireValue == value?.lowercase() } ?: CONNECTION
+    }
+}
+
+enum class NetworkEventOutcome(val wireValue: String) {
+    ALLOWED("allowed"),
+    DENIED("denied"),
+    SUBSTITUTED("substituted"),
+    BLOCKED_AND_TERMINATED("blocked_and_terminated"),
+    BLOCKED_AND_LOGGED("blocked_and_logged"),
+    PASSTHROUGH("passthrough");
+
+    companion object {
+        fun fromWire(value: String?): NetworkEventOutcome =
+            entries.firstOrNull { it.wireValue == value?.lowercase() } ?: DENIED
+    }
+}
+
+enum class NetworkEventDirection(val wireValue: String) {
+    INGRESS("ingress"),
+    EGRESS("egress"),
+    ANY("any");
+
+    companion object {
+        fun fromWire(value: String?): NetworkEventDirection =
+            entries.firstOrNull { it.wireValue == value?.lowercase() } ?: EGRESS
+    }
+}
+
+data class NetworkEventFilter(
+    val kind: NetworkEventKind? = null,
+    val outcomes: List<NetworkEventOutcome>? = null,
+    val directions: List<NetworkEventDirection>? = null,
+) {
+    fun toJson(): JsonObject = jsonObject {
+        put("category", EventCategory.NETWORK.wireValue)
+        putIfNotNull("kind", kind?.wireValue)
+        outcomes?.let { putStringList("outcomes", it.map { o -> o.wireValue }) }
+        directions?.let { putStringList("directions", it.map { d -> d.wireValue }) }
+    }
+}
+
+sealed class EventRecordingSelector {
+    data class Category(val category: EventCategory) : EventRecordingSelector()
+    data class Filter(val filter: NetworkEventFilter) : EventRecordingSelector()
+
+    fun toJson(): JsonValue = when (this) {
+        is Category -> JsonString(category.wireValue)
+        is Filter -> filter.toJson()
+    }
+}
+
+data class EventStreamOptions(
+    val categories: List<EventCategory>? = null,
+    val since: Long? = null,
+    val fromCursor: String? = null,
+    val until: Long? = null,
+    val follow: Boolean = false,
+)
+
+data class SandboxEvent(
+    val timestampMs: Long,
+    val sandbox: String,
+    val category: EventCategory,
+    val kind: NetworkEventKind,
+    val outcome: NetworkEventOutcome,
+    val direction: NetworkEventDirection,
+    val cursor: String,
+)
+
 /**
  * Immutable wire-serializable sandbox specification matching `@microsandbox/wasm`
  * (`builders.ts`) and the `msb.v1` JSON-RPC bridge contract verbatim.
@@ -1635,6 +1721,7 @@ data class SandboxConfig(
     val replaceTimeoutMs: Long? = null,
     val maxDurationSeconds: Long? = null,
     val idleTimeoutSeconds: Long? = null,
+    val recordEvents: List<EventRecordingSelector>? = null,
 ) {
     /** Serialize to exact `msb.v1` JSON matching `builders.ts`. */
     fun toJson(): JsonObject = jsonObject {
@@ -1677,6 +1764,9 @@ data class SandboxConfig(
         putIfNotNull("replaceTimeoutMs", replaceTimeoutMs)
         putIfNotNull("maxDurationSeconds", maxDurationSeconds)
         putIfNotNull("idleTimeoutSeconds", idleTimeoutSeconds)
+        if (!recordEvents.isNullOrEmpty()) {
+            put("recordEvents", JsonArray(recordEvents.map { it.toJson() }))
+        }
     }
 
     fun toJsonString(): String = toJson().toJsonString()
@@ -1725,6 +1815,7 @@ class SandboxBuilder(
     private var _replaceTimeoutMs: Long? = null
     private var _maxDurationSeconds: Long? = null
     private var _idleTimeoutSeconds: Long? = null
+    private var _recordEvents: List<EventRecordingSelector>? = null
 
     fun engine(engine: SandboxEngine): SandboxBuilder = apply { _engine = engine }
 
@@ -1861,6 +1952,14 @@ class SandboxBuilder(
     fun maxDurationSeconds(seconds: Long): SandboxBuilder = apply { _maxDurationSeconds = seconds }
     fun idleTimeoutSeconds(seconds: Long): SandboxBuilder = apply { _idleTimeoutSeconds = seconds }
 
+    fun recordEvents(categories: List<EventCategory>): SandboxBuilder = apply {
+        _recordEvents = categories.map { EventRecordingSelector.Category(it) }
+    }
+
+    fun recordEventFilters(filters: List<EventRecordingSelector>): SandboxBuilder = apply {
+        _recordEvents = filters.toList()
+    }
+
     /** Build the immutable wire-serializable [SandboxConfig] without starting a VM. */
     fun build(): SandboxConfig {
         val netCfg = _networkBuilder.build()
@@ -1907,6 +2006,7 @@ class SandboxBuilder(
             replaceTimeoutMs = _replaceTimeoutMs,
             maxDurationSeconds = _maxDurationSeconds,
             idleTimeoutSeconds = _idleTimeoutSeconds,
+            recordEvents = _recordEvents,
         )
     }
 

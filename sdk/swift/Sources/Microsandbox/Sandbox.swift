@@ -348,8 +348,26 @@ public final class Sandbox: Sendable {
         try await engine.sandboxLogs(sandboxId: id, options: options)
     }
 
+    public func logStream(
+        _ options: LogStreamOptions = LogStreamOptions()
+    ) async throws -> AsyncThrowingStream<LogEntry, any Error> {
+        try await engine.sandboxLogStream(sandboxId: id, options: options)
+    }
+
     public func metrics() async throws -> SandboxMetrics {
         try await engine.sandboxMetrics(sandboxId: id)
+    }
+
+    public func metricsStream(
+        intervalMs: Int = 1000
+    ) async throws -> AsyncThrowingStream<SandboxMetrics, any Error> {
+        try await engine.sandboxMetricsStream(sandboxId: id, intervalMs: intervalMs)
+    }
+
+    public func eventStream(
+        _ options: EventStreamOptions = EventStreamOptions()
+    ) async throws -> AsyncThrowingStream<SandboxEvent, any Error> {
+        try await engine.sandboxEventStream(sandboxId: id, options: options)
     }
 
     public func ping() async throws -> SandboxPingResult {

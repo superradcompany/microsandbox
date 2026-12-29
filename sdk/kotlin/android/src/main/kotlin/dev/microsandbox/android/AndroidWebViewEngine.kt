@@ -33,6 +33,7 @@ import dev.microsandbox.JsonString
 import dev.microsandbox.JsonValue
 import dev.microsandbox.LogEntry
 import dev.microsandbox.LogReadOptions
+import dev.microsandbox.LogStreamOptions
 import dev.microsandbox.RustBackedSandboxEngine
 import dev.microsandbox.RustBridgeClient
 import dev.microsandbox.MicrosandboxException
@@ -65,6 +66,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import java.io.File
@@ -132,6 +134,8 @@ class AndroidWebViewEngine(
     private val readyDeferred = CompletableDeferred<HostCapabilities>()
     private val pendingRpcs = ConcurrentHashMap<Int, CompletableDeferred<JsonValue>>()
     private val activeStreams = ConcurrentHashMap<String, WebViewExecStreamSession>()
+    private val activeLogStreams = ConcurrentHashMap<String, Channel<LogEntry>>()
+    private val activeMetricsStreams = ConcurrentHashMap<String, Channel<SandboxMetrics>>()
     private val activeSandboxes = ConcurrentHashMap<String, String>() // sandboxId -> name
     private val sockets = ConcurrentHashMap<Int, ManagedSocket>()
     private val networkSessions = ConcurrentHashMap<Int, NativeNetworkSession>()
@@ -272,6 +276,31 @@ class AndroidWebViewEngine(
         return SandboxMetrics.fromJson(res)
     }
 
+    override fun sandboxMetricsStream(sandboxId: String, intervalMs: Long): Flow<SandboxMetrics> = kotlinx.coroutines.flow.flow {
+        val res = callRpcObject(
+            "msb.sandbox.metricsStreamStart",
+            jsonObject {
+                put("sandboxId", sandboxId)
+                put("intervalMs", intervalMs.coerceAtLeast(10L))
+            },
+        )
+        val streamId = res.requireString("streamId")
+        val channel = activeMetricsStreams.computeIfAbsent(streamId) { Channel(Channel.UNLIMITED) }
+        try {
+            for (sample in channel) {
+                emit(sample)
+            }
+        } finally {
+            activeMetricsStreams.remove(streamId)
+            channel.close()
+            scope.launch {
+                runCatching {
+                    callRpc("msb.sandbox.metricsStreamCancel", jsonObject { put("streamId", streamId) })
+                }
+            }
+        }
+    }
+
     override suspend fun sandboxLogs(sandboxId: String, options: LogReadOptions): List<LogEntry> {
         val res = callRpcObject(
             "msb.sandbox.logs",
@@ -279,11 +308,42 @@ class AndroidWebViewEngine(
                 put("sandboxId", sandboxId)
                 putIfNotNull("tail", options.tail)
                 putIfNotNull("since", options.since)
+                putIfNotNull("until", options.until)
+                options.sources?.let { srcs -> putStringList("sources", srcs.map { it.wireValue }) }
             },
         )
         return res.array("entries")?.elements.orEmpty()
             .mapNotNull { it as? JsonObject }
             .map { LogEntry.fromJson(it) }
+    }
+
+    override fun sandboxLogStream(sandboxId: String, options: LogStreamOptions): Flow<LogEntry> = kotlinx.coroutines.flow.flow {
+        val res = callRpcObject(
+            "msb.sandbox.logStreamStart",
+            jsonObject {
+                put("sandboxId", sandboxId)
+                options.sources?.let { srcs -> putStringList("sources", srcs.map { it.wireValue }) }
+                putIfNotNull("since", options.since)
+                putIfNotNull("fromCursor", options.fromCursor)
+                putIfNotNull("until", options.until)
+                put("follow", options.follow)
+            },
+        )
+        val streamId = res.requireString("streamId")
+        val channel = activeLogStreams.computeIfAbsent(streamId) { Channel(Channel.UNLIMITED) }
+        try {
+            for (entry in channel) {
+                emit(entry)
+            }
+        } finally {
+            activeLogStreams.remove(streamId)
+            channel.close()
+            scope.launch {
+                runCatching {
+                    callRpc("msb.sandbox.logStreamCancel", jsonObject { put("streamId", streamId) })
+                }
+            }
+        }
     }
 
     override suspend fun sandboxPing(sandboxId: String): SandboxPingResult {
@@ -618,6 +678,10 @@ class AndroidWebViewEngine(
 
         for ((_, stream) in activeStreams) stream.channel.close(err)
         activeStreams.clear()
+        for ((_, ch) in activeLogStreams) ch.close(err)
+        activeLogStreams.clear()
+        for ((_, ch) in activeMetricsStreams) ch.close(err)
+        activeMetricsStreams.clear()
         activeSandboxes.clear()
 
         for ((_, sock) in sockets) sock.closeQuietly()
@@ -846,6 +910,26 @@ class AndroidWebViewEngine(
                         val errMsg = params.string("message") ?: "exec stream error"
                         session.channel.close(ExecFailedException(errMsg))
                     }
+                }
+            }
+
+            "msb.log.event" -> {
+                val streamId = params.string("streamId") ?: return
+                val ch = activeLogStreams.computeIfAbsent(streamId) { Channel(Channel.UNLIMITED) }
+                when (params.string("kind")) {
+                    "entry" -> params.obj("entry")?.let { ch.trySend(LogEntry.fromJson(it)) }
+                    "end" -> ch.close()
+                    "error" -> ch.close(SandboxRuntimeException(params.string("message") ?: "log stream error"))
+                }
+            }
+
+            "msb.metrics.event" -> {
+                val streamId = params.string("streamId") ?: return
+                val ch = activeMetricsStreams.computeIfAbsent(streamId) { Channel(Channel.UNLIMITED) }
+                when (params.string("kind")) {
+                    "sample" -> params.obj("metrics")?.let { ch.trySend(SandboxMetrics.fromJson(it)) }
+                    "end" -> ch.close()
+                    "error" -> ch.close(SandboxRuntimeException(params.string("message") ?: "metrics stream error"))
                 }
             }
 
