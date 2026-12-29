@@ -1716,7 +1716,9 @@ class TlsConfig:
     bypass: tuple[str, ...] = ()
     verify_upstream: bool = True
     intercepted_ports: tuple[int, ...] = (443,)
-    block_quic: bool = False
+    block_quic: bool | None = None
+    """Block QUIC on intercepted ports so clients fall back to TCP. ``None`` uses
+    the runtime default, which blocks it."""
     upstream_ca_certs: tuple[str, ...] = ()
     scoped_upstream_ca_certs: tuple[ScopedUpstreamCACert, ...] = ()
     scoped_verify_upstream: tuple[ScopedVerifyUpstream, ...] = ()
@@ -1732,8 +1734,8 @@ class TlsConfig:
             d["verify_upstream"] = False
         if self.intercepted_ports != (443,):
             d["intercepted_ports"] = list(self.intercepted_ports)
-        if self.block_quic:
-            d["block_quic"] = True
+        if self.block_quic is not None:
+            d["block_quic"] = self.block_quic
         if self.upstream_ca_certs:
             d["upstream_ca_certs"] = list(self.upstream_ca_certs)
         if self.scoped_upstream_ca_certs:

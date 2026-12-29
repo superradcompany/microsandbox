@@ -886,7 +886,7 @@ TlsConfig(
     bypass: tuple[str, ...] = (),
     verify_upstream: bool = True,
     intercepted_ports: tuple[int, ...] = (443,),
-    block_quic: bool = False,
+    block_quic: bool | None = None,
     upstream_ca_certs: tuple[str, ...] = (),
     scoped_upstream_ca_certs: tuple[ScopedUpstreamCACert, ...] = (),
     scoped_verify_upstream: tuple[ScopedVerifyUpstream, ...] = (),
@@ -901,7 +901,7 @@ TlsConfig(
 | bypass | `tuple[str, ...]` | `()` | Domains to skip interception. Use for domains with certificate pinning |
 | verify_upstream | `bool` | `True` | Verify upstream server certificates. Set to `False` only for self-signed servers |
 | intercepted_ports | `tuple[int, ...]` | `(443,)` | TCP ports where TLS interception is active |
-| block_quic | `bool` | `False` | Block QUIC/HTTP3 (UDP) on intercepted ports, forcing TCP/TLS fallback |
+| block_quic | `bool \| None` | `None` | Block QUIC/HTTP3 (UDP) on intercepted ports, forcing TCP/TLS fallback. `None` uses the runtime default, which blocks it. Set to `False` to allow QUIC |
 | upstream_ca_certs | `tuple[str, ...]` | `()` | Paths to additional CA bundles trusted for every upstream host |
 | scoped_upstream_ca_certs | `tuple[ScopedUpstreamCACert, ...]` | `()` | Host-pattern-scoped CA bundles trusted only for matching upstream hosts |
 | scoped_verify_upstream | `tuple[ScopedVerifyUpstream, ...]` | `()` | Host-pattern-scoped upstream certificate verification overrides |
