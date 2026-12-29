@@ -32,6 +32,7 @@ Network(
     secret_violation_action: ViolationAction = ViolationAction.BLOCK_AND_LOG,
     allow_secret_placeholders_for: Sequence[str] = (),
     http: HttpConfig | None = None,
+    trust_host_cas: bool = False,
 )
 ```
 
@@ -198,6 +199,14 @@ network = Network(http=HttpConfig(deny_response=True, deny_response_format="json
 ```
 
 </Accordion>
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">trust_host_cas</span>
+
+<Tooltip tip="TLS interception and host-CA trust are not available on our managed cloud."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+
+`bool` · Default: `False`
+
+Copy the host's trusted root CAs into the guest at boot, for hosts behind a corporate proxy that replaces server certificates. Pass this field by keyword. See [Trusting host CAs](/networking/tls#trusting-host-cas).
 
 #### <span className="msb-recv">Network.</span><span className="msb-hn">none()</span>
 
