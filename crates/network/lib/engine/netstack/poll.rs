@@ -47,7 +47,7 @@ use crate::udp::fragments::{
 };
 use crate::udp::relay::UdpRelay;
 
-use super::{device::SmoltcpDevice, shared::SharedState};
+use super::{device::SmoltcpDevice, host_route_monitor, shared::SharedState};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -250,6 +250,8 @@ pub fn smoltcp_poll_loop(
     secrets: SecretsHandle,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
 ) {
+    host_route_monitor::spawn_host_route_monitor(Arc::downgrade(&shared), &tokio_handle);
+
     let mut device = SmoltcpDevice::new(shared.clone(), config.mtu);
     let mut iface = create_interface(&mut device, &config);
     let mut sockets = SocketSet::new(vec![]);
@@ -498,7 +500,13 @@ pub fn smoltcp_poll_loop(
                     // including when both packets arrive in the same batch.
                     conn_tracker.cleanup_closed(&mut sockets);
                     if !conn_tracker.has_socket_for(&src, &dst) {
-                        conn_tracker.create_tcp_socket(src, dst, &mut sockets, accept_mode);
+                        conn_tracker.create_tcp_socket_with_generation(
+                            src,
+                            dst,
+                            &mut sockets,
+                            accept_mode,
+                            shared.host_network_generation(),
+                        );
                         shared.set_outbound_tcp_rejected(conn_tracker.rejected_connections());
                     }
 
@@ -614,6 +622,7 @@ pub fn smoltcp_poll_loop(
         // Relay proxy data INTO smoltcp sockets first, then a single egress
         // pass flushes everything. This eliminates the former "Phase 2b"
         // double-egress pattern.
+        conn_tracker.reset_stale_connections(&mut sockets, shared.host_network_generation());
         conn_tracker.relay_data(&mut sockets);
         dns_interceptor.process(&mut sockets);
 
@@ -663,7 +672,8 @@ pub fn smoltcp_poll_loop(
                     conn.proxy_connect,
                     connection_outbound_proxy,
                     dns_forwarder_handle.clone(),
-                );
+                )
+                .with_network_generation(conn.network_generation);
                 tokio_handle.spawn(proxy.run());
                 continue;
             }
@@ -740,7 +750,8 @@ pub fn smoltcp_poll_loop(
                 conn.proxy_connect,
                 connection_outbound_proxy,
                 dns_forwarder_handle.clone(),
-            );
+            )
+            .with_network_generation(conn.network_generation);
             tokio_handle.spawn(proxy.run());
         }
 
@@ -2775,6 +2786,153 @@ mod tests {
             0,
             "abandoned host socket must close without receiving retry data"
         );
+    }
+
+    #[test]
+    fn host_network_change_resets_established_guest_flow() {
+        const CHILD_ENV: &str = "MSB_TEST_HOST_NETWORK_CHANGE_RESET_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine::netstack::poll::tests::host_network_change_resets_established_guest_flow",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                check_host_network_change_reset(),
+            )
+            .await
+            .expect("host network change reset test timed out");
+        });
+    }
+
+    async fn check_host_network_change_reset() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = Arc::new(SharedState::new(256));
+        let loop_shared = shared.clone();
+        let handle = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            smoltcp_poll_loop(
+                loop_shared,
+                leak_poll_config(),
+                NetworkPolicy::allow_all(),
+                None,
+                DnsConfig::default(),
+                None,
+                BoundPublishedPorts::default(),
+                false,
+                None,
+                None,
+                None,
+                handle,
+                SecretsHandle::new(Default::default()),
+                None,
+            );
+        });
+        let send = |guest_port, control, seq, ack, payload: &[u8]| {
+            let mut frame = build_tcp_frame(guest_port, port, control, seq, ack, payload);
+            let guest = IpAddress::Ipv4(Ipv4Addr::from(GUEST_IP));
+            let gateway = IpAddress::Ipv4(Ipv4Addr::from(GATEWAY_IP));
+            let mut ip = Ipv4Packet::new_unchecked(&mut frame[14..34]);
+            ip.set_dst_addr(Ipv4Addr::from(GATEWAY_IP));
+            ip.fill_checksum();
+            TcpPacket::new_unchecked(&mut frame[34..]).fill_checksum(&guest, &gateway);
+            shared.tx_ring.push(frame).unwrap();
+        };
+        shared
+            .tx_ring
+            .push(build_arp_request_frame(GUEST_MAC, GUEST_IP, GATEWAY_IP))
+            .unwrap();
+        send(40000, TcpControl::Syn, 1000, None, &[]);
+        shared.tx_wake.wake();
+        let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("upstream dial timed out")
+            .unwrap();
+        let server_isn = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((seq, ack, syn, _, rst)) = last_tcp_reply(&shared) {
+                    assert!(!rst, "unexpected reset during handshake");
+                    if syn {
+                        assert_eq!(ack, 1001);
+                        break seq;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("guest handshake timed out");
+        send(
+            40000,
+            TcpControl::None,
+            1001,
+            Some(server_isn.wrapping_add(1)),
+            b"ping",
+        );
+        shared.tx_wake.wake();
+        let mut ping = [0; 4];
+        tokio::time::timeout(Duration::from_secs(5), upstream.read_exact(&mut ping))
+            .await
+            .expect("established flow did not reach upstream")
+            .unwrap();
+        assert_eq!(&ping, b"ping");
+
+        shared.notify_host_network_changed();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((_, _, _, _, rst)) = last_tcp_reply(&shared)
+                    && rst
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("guest did not receive RST after host network change");
+
+        send(40001, TcpControl::Syn, 2000, None, &[]);
+        shared.tx_wake.wake();
+        let (_fresh, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("fresh SYN after reset was not dialed")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some((_, ack, syn, _, rst)) = last_tcp_reply(&shared) {
+                    assert!(!rst, "fresh SYN was unexpectedly reset");
+                    if syn && ack == 2001 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("fresh handshake timed out");
     }
 
     /// Run the real OS-thread loop in a subprocess because it has no shutdown API.
