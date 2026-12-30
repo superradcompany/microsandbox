@@ -156,7 +156,7 @@ libc = "0.2"
 memmap2 = "0.9"
 nix = "0.31"
 notify = "8"
-oci-client = "0.18"
+oci-client = "0.20.0"
 oci-spec = "0.10.0"
 rand = "0.10.1"
 rayon = "1.11"
@@ -241,8 +241,3 @@ parking_lot = "0.13"
 rpassword = "7"
 russh = "0.65.4"
 russh-sftp = "2.3.0"
-
-[patch.crates-io]
-# Temporary 0.18.0 backport for retrying token-service failures on denied pulls.
-# Remove after switching to a published release with compatible pull behavior.
-oci-client = { git = "https://github.com/superradcompany/rust-oci-client", rev = "da5739bc3520efcca8b7f0a1d9cc0bdb87a0a93f" }

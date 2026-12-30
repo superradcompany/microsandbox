@@ -1,11 +1,4 @@
 //! Retry classification for `oci-client` failures.
-//!
-//! `oci-client` reports 4xx responses that carry an OCI error envelope as a
-//! [`OciDistributionError::RegistryError`], which does not retain the HTTP
-//! status. Those responses are classified by envelope code alone: only
-//! `TOOMANYREQUESTS` is retried, and every other 4xx envelope is permanent.
-//! Statuses that reach us as [`OciDistributionError::ServerError`] keep their
-//! code and are classified by status.
 
 use std::{
     error::Error,
@@ -23,18 +16,20 @@ use crate::retry::Retryable;
 impl Retryable for OciDistributionError {
     /// Whether a registry error can reasonably succeed when retried.
     ///
-    /// Authentication, authorization, missing-content, and protocol errors are
-    /// permanent for the same request and must not be retried.
+    /// Invalid credentials, missing content, and protocol errors are permanent.
     fn is_transient(&self) -> bool {
         match self {
-            // 5xx responses and mirror redirects bypass the OCI error envelope.
-            OciDistributionError::ServerError { code, .. } => is_transient_status(*code),
-            // Client errors carry an OCI envelope; throttling is the one that is
-            // worth repeating after a delay.
-            OciDistributionError::RegistryError { envelope, .. } => envelope
-                .errors
-                .iter()
-                .any(|error| error.code == OciErrorCode::Toomanyrequests),
+            OciDistributionError::ServerError { code, .. }
+            | OciDistributionError::AuthenticationFailure { status: code, .. } => {
+                is_transient_status(*code)
+            }
+            OciDistributionError::RegistryError { code, envelope, .. } => {
+                is_transient_status(*code)
+                    || envelope
+                        .errors
+                        .iter()
+                        .any(|error| error.code == OciErrorCode::Toomanyrequests)
+            }
             OciDistributionError::RequestError(source) => {
                 source.is_timeout() || source.is_connect() || has_transient_io_source(source)
             }
@@ -53,13 +48,18 @@ impl Retryable for OciDistributionError {
     fn reason(&self) -> String {
         match self {
             OciDistributionError::ServerError { code, .. } => format!("HTTP {code}"),
-            OciDistributionError::RegistryError { envelope, .. } => {
+            OciDistributionError::AuthenticationFailure { status, .. } => {
+                format!("token endpoint HTTP {status}")
+            }
+            OciDistributionError::RegistryError { code, envelope, .. } => {
                 if envelope
                     .errors
                     .iter()
                     .any(|error| error.code == OciErrorCode::Toomanyrequests)
                 {
                     "OCI TOOMANYREQUESTS".to_string()
+                } else if is_transient_status(*code) {
+                    format!("HTTP {code}")
                 } else {
                     "OCI registry error".to_string()
                 }
@@ -135,6 +135,7 @@ mod tests {
 
     fn envelope_error(code: OciErrorCode) -> OciDistributionError {
         OciDistributionError::RegistryError {
+            code: 400,
             envelope: OciEnvelope {
                 errors: vec![OciError {
                     code,
@@ -172,6 +173,18 @@ mod tests {
     }
 
     #[test]
+    fn retryable_http_status_is_honored_with_an_oci_envelope() {
+        for code in [408, 429] {
+            let error = OciDistributionError::RegistryError {
+                code,
+                envelope: OciEnvelope { errors: Vec::new() },
+                url: "https://registry.example/v2/image/manifests/latest".into(),
+            };
+            assert!(error.is_transient());
+        }
+    }
+
+    #[test]
     fn permanent_envelope_is_not_retried() {
         for code in [
             OciErrorCode::Unauthorized,
@@ -203,7 +216,14 @@ mod tests {
         assert_eq!(reason, "HTTP 503");
         assert!(!reason.contains("secret"), "reason leaked: {reason}");
 
+        let token = OciDistributionError::AuthenticationFailure {
+            status: 503,
+            reason: "secret token response".into(),
+        };
+        assert_eq!(token.reason(), "token endpoint HTTP 503");
+
         let envelope = OciDistributionError::RegistryError {
+            code: 429,
             envelope: OciEnvelope {
                 errors: vec![OciError {
                     code: OciErrorCode::Toomanyrequests,
@@ -219,6 +239,7 @@ mod tests {
 
         // Registry-defined codes are untrusted and can themselves carry a URL.
         let unknown = OciDistributionError::RegistryError {
+            code: 400,
             envelope: OciEnvelope {
                 errors: vec![OciError {
                     code: OciErrorCode::Other(

@@ -1,4 +1,4 @@
-//! IP address helpers shared by network policy and DNS code.
+//! Address and hostname helpers shared by the networking engine.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -36,6 +36,12 @@ pub(crate) fn nat64_embedded_ipv4_addr(
         .iter()
         .any(|prefix| prefix.prefix() == 96 && prefix.contains(addr))
         .then(|| Ipv4Addr::from((u128::from(addr) & u128::from(u32::MAX)) as u32))
+}
+
+/// Remove the optional DNS root dot and reject an additional trailing empty label.
+pub(crate) fn strip_fqdn_dot(host: &str) -> Option<&str> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    (!host.ends_with('.')).then_some(host)
 }
 
 //--------------------------------------------------------------------------------------------------

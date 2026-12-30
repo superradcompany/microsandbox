@@ -20,7 +20,7 @@ use percent_encoding::percent_decode;
 use self::websocket::UpgradeTracker;
 use super::config::SecretsConfigExt;
 use super::hpack::check_header_block;
-use crate::engine::addr::normalize_ip_addr;
+use crate::engine::addr::{normalize_ip_addr, strip_fqdn_dot};
 use crate::engine::http_deny::{classify_http_request, secret_http_forbidden_response};
 use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::shared::SharedState;
@@ -231,7 +231,7 @@ struct SecretHostIdentity<'a> {
 /// Authority rule applied to inspected HTTP metadata.
 #[derive(Clone)]
 enum HttpAuthorityValidator {
-    /// Require every HTTP authority-bearing field to match this TLS SNI.
+    /// Require every HTTP authority-bearing field to match the connection identity.
     Sni(String),
     /// Require every HTTP authority-bearing field to be allowed by egress policy.
     Policy {
@@ -2867,7 +2867,7 @@ fn validate_authority(
     validator: &HttpAuthorityValidator,
 ) -> Result<(), SecretViolationAction> {
     match validator {
-        HttpAuthorityValidator::Sni(sni) => authority_matches_sni(authority, sni)
+        HttpAuthorityValidator::Sni(name) => authority_matches_sni(authority, name)
             .then_some(())
             .ok_or(SecretViolationAction::Block),
         HttpAuthorityValidator::Policy {
@@ -3219,27 +3219,27 @@ fn authority_matches_sni(authority: &str, sni: &str) -> bool {
         if let Ok(address) = sni.parse::<IpAddr>() {
             return hostname.parse::<IpAddr>().is_ok_and(|host| host == address);
         }
-        hostname.eq_ignore_ascii_case(sni.trim_end_matches('.'))
+        strip_fqdn_dot(sni).is_some_and(|name| hostname.eq_ignore_ascii_case(name))
     })
 }
 
 fn authority_hostname(authority: &str) -> Option<&str> {
-    let authority = authority.trim().trim_end_matches('.');
+    let authority = strip_fqdn_dot(authority.trim())?;
     if authority.is_empty() {
         return None;
     }
 
-    if let Some(rest) = authority.strip_prefix('[') {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
         let (host, _port) = rest.split_once(']')?;
-        return Some(host.trim_end_matches('.'));
-    }
-
-    match authority.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => {
-            Some(host.trim_end_matches('.'))
+        host
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') && port.parse::<u16>().is_ok() => host,
+            _ => return Some(authority),
         }
-        _ => Some(authority),
-    }
+    };
+
+    strip_fqdn_dot(host)
 }
 
 fn secret_host_allowed(
@@ -3287,6 +3287,7 @@ fn host_pattern_allowed(
 }
 
 fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
+    let sni = sni.strip_suffix('.').unwrap_or(sni);
     if !sni.eq_ignore_ascii_case(crate::HOST_ALIAS) || !pattern.matches(crate::HOST_ALIAS) {
         return false;
     }
@@ -4326,6 +4327,78 @@ mod tests {
             handler
                 .substitute(b"ple\r\nAuth: $KEY\r\n\r\n")
                 .unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn plain_http_policy_normalizes_trailing_dot_on_secret_host_pattern() {
+        let mut secret = make_secret("$KEY", "real-secret", "a.example.");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let mut handler = plain_http_policy_handler(&config);
+
+        let substituted = handler
+            .substitute(b"GET /one HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&substituted).contains("Auth: real-secret"));
+
+        let substituted_fqdn = handler
+            .substitute(b"GET /one-fqdn HTTP/1.1\r\nHost: a.example.:8080\r\nAuth: $KEY\r\n\r\n")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&substituted_fqdn).contains("Auth: real-secret"));
+
+        for request in [
+            "GET / HTTP/1.1\r\nHost: a.example..\r\nAuth: $KEY\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a.example..:8080\r\nAuth: $KEY\r\n\r\n",
+            "GET http://a.example..:8080/ HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n",
+        ] {
+            let mut handler = plain_http_policy_handler(&config);
+            assert_eq!(
+                handler.substitute(request.as_bytes()).unwrap_err(),
+                SecretViolationAction::Block,
+                "{request:?}"
+            );
+        }
+
+        // Without passthrough_hosts matching `a.example`, sending `$KEY` to `a.example`
+        // when bound to `other.example` returns `Err(SecretViolationAction::Block)`.
+        let mut passthrough_secret = make_secret("$KEY", "real-secret", "other.example");
+        passthrough_secret.passthrough_hosts = vec![HostPattern::Exact("a.example.".into())];
+        let passthrough_config = make_config(vec![passthrough_secret]);
+        let mut passthrough_handler = plain_http_policy_handler(&passthrough_config);
+        let passthrough = b"GET /two HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n";
+        assert_eq!(
+            passthrough_handler
+                .substitute(passthrough)
+                .unwrap()
+                .as_ref(),
+            passthrough
+        );
+
+        // Malformed double trailing dot fails closed instead of substituting.
+        let mut malformed = make_secret("$KEY", "real-secret", "a.example..");
+        malformed.require_tls_identity = false;
+        let malformed_config = make_config(vec![malformed]);
+        let mut malformed_handler = plain_http_policy_handler(&malformed_config);
+        assert_eq!(
+            malformed_handler
+                .substitute(b"GET /bad HTTP/1.1\r\nHost: a.example\r\nAuth: $KEY\r\n\r\n")
+                .unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn plain_http_policy_validates_the_authority_without_secrets() {
+        let config = SecretsConfig::default();
+        let mut handler = plain_http_policy_handler(&config);
+        let valid = b"GET / HTTP/1.1\r\nHost: a.example.:8080\r\n\r\n";
+        let malformed = b"GET / HTTP/1.1\r\nHost: a.example..:8080\r\n\r\n";
+
+        assert_eq!(handler.substitute(valid).unwrap().as_ref(), valid);
+        assert_eq!(
+            handler.substitute(malformed).unwrap_err(),
             SecretViolationAction::Block
         );
     }
@@ -6786,6 +6859,62 @@ mod tests {
             String::from_utf8(output.into_owned())
                 .unwrap()
                 .contains("real-secret")
+        );
+    }
+
+    #[test]
+    fn host_alias_matches_gateway_with_trailing_dot_without_dns_pin() {
+        let gateway = Ipv4Addr::new(192, 0, 2, 1);
+        let shared = SharedState::new(16);
+        shared.set_gateway_ips(Some(gateway), None);
+
+        let fqdn = format!("{}.", crate::HOST_ALIAS);
+        let mut secret = make_secret("$KEY", "real-secret", &fqdn);
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let mut handler =
+            SecretsHandler::new_plain_http(&config, &fqdn, IpAddr::V4(gateway), &shared);
+
+        let input = format!("GET / HTTP/1.1\r\nHost: {fqdn}\r\nAuthorization: Bearer $KEY\r\n\r\n");
+        let output = handler.substitute(input.as_bytes()).unwrap();
+
+        assert!(
+            String::from_utf8(output.into_owned())
+                .unwrap()
+                .contains("real-secret")
+        );
+
+        let malformed = format!(
+            "GET / HTTP/1.1\r\nHost: {}..:8080\r\nAuthorization: Bearer $KEY\r\n\r\n",
+            crate::HOST_ALIAS
+        );
+        assert_eq!(
+            handler.substitute(malformed.as_bytes()).unwrap_err(),
+            SecretViolationAction::Block
+        );
+    }
+
+    #[test]
+    fn exact_ip_secret_cannot_be_bypassed_via_trailing_dot_and_dns_cache() {
+        let allowed_ip = Ipv4Addr::new(192, 0, 2, 1);
+        let attacker_ip = Ipv4Addr::new(198, 51, 100, 99);
+        let shared = SharedState::new(16);
+        // Even if DNS cached the numeric label against an attacker IP, a trailing
+        // dot on the IP literal must never bypass the exact-IP identity check.
+        cache_host(&shared, &allowed_ip.to_string(), attacker_ip);
+
+        let mut secret = make_secret("$KEY", "real-secret", &allowed_ip.to_string());
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+
+        let dotted_ip = format!("{allowed_ip}.");
+        let mut handler =
+            SecretsHandler::new_plain_http(&config, &dotted_ip, IpAddr::V4(attacker_ip), &shared);
+        let input =
+            format!("GET / HTTP/1.1\r\nHost: {dotted_ip}\r\nAuthorization: Bearer $KEY\r\n\r\n");
+        assert_eq!(
+            handler.substitute(input.as_bytes()).unwrap_err(),
+            SecretViolationAction::Block
         );
     }
 
