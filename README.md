@@ -43,7 +43,7 @@
 
 <br />
 
-[**Microsandbox**](https://microsandbox.dev) runs **AI agents and untrusted workloads** inside hardware-isolated microVMs in our [hosted cloud](https://microsandbox.dev/platform/cloud) (from $0.035/hr), in your own VPC, or locally on macOS, Linux, and Windows: coding agents, user code, plugins, CI jobs, dev environments, scrapers, and automation.
+[**Microsandbox**](https://microsandbox.dev) runs **AI agents and untrusted workloads** inside hardware-isolated microVMs in our [hosted cloud](https://microsandbox.dev/platform/cloud), in your own VPC, or locally on macOS, Linux, and Windows: coding agents, user code, plugins, CI jobs, dev environments, scrapers, and automation.
 
 ##
 
