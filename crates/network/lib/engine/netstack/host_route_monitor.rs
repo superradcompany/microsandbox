@@ -89,7 +89,12 @@ pub(crate) async fn run_host_route_monitor<F>(
 
 /// Probe the host default route for IPv4 and IPv6 without sending packets.
 fn probe_host_route_fingerprint() -> HostRouteFingerprint {
-    let interfaces = get_if_addrs().unwrap_or_default();
+    let Ok(interfaces) = get_if_addrs() else {
+        return HostRouteFingerprint {
+            ipv4: None,
+            ipv6: None,
+        };
+    };
     HostRouteFingerprint {
         ipv4: probe_source(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
