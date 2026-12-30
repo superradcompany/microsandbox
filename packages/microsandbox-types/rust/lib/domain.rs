@@ -3804,6 +3804,14 @@ mod tests {
             RlimitResource::try_from("NOFILE").unwrap(),
             RlimitResource::Nofile
         );
+        assert_eq!(
+            "NoFile".parse::<RlimitResource>(),
+            Ok(RlimitResource::Nofile)
+        );
+        assert_eq!(
+            "bogus".parse::<RlimitResource>(),
+            RlimitResource::try_from("bogus")
+        );
         assert!(RlimitResource::try_from("bogus").is_err());
     }
 

@@ -349,16 +349,14 @@ mod tests {
         let writer = DbWriteConnection::open(&path, TIMEOUT, TIMEOUT)
             .await
             .unwrap();
+        // Keep SQLite's WAL and SHM files live while checking their permissions.
         writer
             .execute_unprepared("CREATE TABLE permission_test (value INTEGER)")
             .await
             .unwrap();
-        drop(writer);
 
         let wal_path = path.with_file_name("catalog.db-wal");
         let shm_path = path.with_file_name("catalog.db-shm");
-        std::fs::write(&wal_path, b"legacy wal").unwrap();
-        std::fs::write(&shm_path, b"legacy shm").unwrap();
         for candidate in [&path, &wal_path, &shm_path] {
             std::fs::set_permissions(candidate, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
@@ -366,17 +364,15 @@ mod tests {
         let reader = DbReadConnection::open_read_only(&path, TIMEOUT, TIMEOUT)
             .await
             .unwrap();
-        drop(reader);
 
         for candidate in [&path, &wal_path, &shm_path] {
-            if !candidate.exists() {
-                continue;
-            }
             assert_eq!(
                 std::fs::metadata(candidate).unwrap().permissions().mode() & 0o777,
                 crate::pool::PRIVATE_DATABASE_FILE_MODE
             );
         }
+        drop(reader);
+        drop(writer);
     }
 
     #[tokio::test]
