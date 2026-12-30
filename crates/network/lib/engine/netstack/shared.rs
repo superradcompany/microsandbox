@@ -108,12 +108,16 @@ pub struct SharedState {
 
     /// Whether guest-facing TCP relay sockets enable Nagle batching.
     pub(crate) tcp_nagle: bool,
+
+    /// Largest ethernet frame accepted into `rx_ring`; 0 disables the check.
+    max_rx_frame_len: usize,
 }
 
 /// Builder for [`SharedState`].
 pub struct SharedStateBuilder {
     queue_capacity: usize,
     tcp_nagle: bool,
+    max_rx_frame_len: usize,
 }
 
 /// Aggregate network counters shared with the runtime metrics sampler.
@@ -157,6 +161,7 @@ impl SharedState {
         SharedStateBuilder {
             queue_capacity,
             tcp_nagle: false,
+            max_rx_frame_len: 0,
         }
     }
 
@@ -395,6 +400,14 @@ impl SharedState {
     /// Push a runtime -> guest ethernet frame and update RX metrics on success.
     pub(crate) fn push_rx_frame(&self, frame: Vec<u8>) -> bool {
         let frame_len = frame.len();
+        if self.max_rx_frame_len != 0 && frame_len > self.max_rx_frame_len {
+            tracing::debug!(
+                frame_len,
+                max_rx_frame_len = self.max_rx_frame_len,
+                "dropping oversized frame to protect rx_ring from wedging the guest"
+            );
+            return false;
+        }
         if self.rx_ring.push(frame).is_err() {
             return false;
         }
@@ -467,6 +480,12 @@ impl SharedStateBuilder {
         self
     }
 
+    /// Set the largest ethernet frame accepted into `rx_ring`; 0 disables it.
+    pub fn max_rx_frame_len(mut self, len: usize) -> Self {
+        self.max_rx_frame_len = len;
+        self
+    }
+
     /// Build the configured [`SharedState`].
     pub fn build(self) -> SharedState {
         SharedState {
@@ -487,6 +506,7 @@ impl SharedStateBuilder {
             metrics: NetworkMetrics::default(),
             http: OnceLock::new(),
             tcp_nagle: self.tcp_nagle,
+            max_rx_frame_len: self.max_rx_frame_len,
         }
     }
 }
@@ -596,6 +616,27 @@ mod tests {
 
         assert!(!state.push_rx_frame(vec![4, 5]));
         assert_eq!(state.rx_bytes(), 3);
+    }
+
+    #[test]
+    fn push_rx_frame_drops_frames_over_the_max_len() {
+        let state = SharedState::builder(4).max_rx_frame_len(100).build();
+
+        assert!(state.push_rx_frame(vec![0u8; 100]));
+        assert_eq!(state.rx_ring.len(), 1);
+        assert_eq!(state.rx_bytes(), 100);
+
+        assert!(!state.push_rx_frame(vec![0u8; 101]));
+        assert_eq!(state.rx_ring.len(), 1);
+        assert_eq!(state.rx_bytes(), 100);
+    }
+
+    #[test]
+    fn push_rx_frame_without_a_max_len_accepts_any_size() {
+        let state = SharedState::new(4);
+
+        assert!(state.push_rx_frame(vec![0u8; 100_000]));
+        assert_eq!(state.rx_ring.len(), 1);
     }
 
     #[test]

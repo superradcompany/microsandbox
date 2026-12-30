@@ -32,6 +32,7 @@ use crate::netstack::{
 use crate::policy::{NetworkPolicy, NetworkProfile};
 use crate::ports::{BoundPublishedPorts, PublishedPortBindError};
 use crate::secrets::handle::SecretsHandle;
+use crate::udp::relay::ETH_HDR_LEN;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -395,6 +396,7 @@ impl SmoltcpNetwork {
         let shared = Arc::new(
             SharedState::builder(DEFAULT_QUEUE_CAPACITY)
                 .tcp_nagle(tcp_nagle)
+                .max_rx_frame_len(ETH_HDR_LEN + mtu as usize)
                 .build(),
         );
         shared.set_host_networks(

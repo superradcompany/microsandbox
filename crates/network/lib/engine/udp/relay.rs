@@ -59,7 +59,7 @@ const MAX_IPV6_UDP_PAYLOAD_LEN: usize = 65_527;
 const RECV_BUF_SIZE: usize = MAX_IPV6_UDP_PAYLOAD_LEN;
 
 /// Ethernet header length.
-const ETH_HDR_LEN: usize = 14;
+pub(crate) const ETH_HDR_LEN: usize = 14;
 
 /// IPv4 header length (no options).
 const IPV4_HDR_LEN: usize = 20;
