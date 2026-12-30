@@ -4305,6 +4305,28 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_policy_accepts_dns_search_expanded_short_authority() {
+        let ip = Ipv4Addr::new(203, 0, 113, 10);
+        let shared = Arc::new(SharedState::new(16));
+        cache_host(shared.as_ref(), "sample-api.demo.svc.cluster.local", ip);
+        let policy = Arc::new(
+            NetworkPolicy::none()
+                .allow_domain("sample-api.demo.svc.cluster.local")
+                .unwrap(),
+        );
+        let mut handler = SecretsHandler::new_plain_http_policy(
+            &SecretsConfig::default(),
+            "sample-api",
+            SocketAddr::new(IpAddr::V4(ip), 80),
+            policy,
+            shared,
+        );
+
+        let request = b"GET /health HTTP/1.1\r\nHost: sample-api\r\n\r\n";
+        assert_eq!(handler.substitute(request).unwrap().as_ref(), request);
+    }
+
+    #[test]
     fn plain_http_policy_keeps_secret_identity_across_allowed_host_switch() {
         let mut secret = make_secret("$KEY", "real-secret", "a.example");
         secret.require_tls_identity = false;
