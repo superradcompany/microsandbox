@@ -19,7 +19,7 @@ use super::sni;
 use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
-use crate::netstack::shared::SharedState;
+use crate::netstack::shared::{SharedState, wait_for_host_network_change};
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::SecretViolationAction;
@@ -61,6 +61,7 @@ pub(crate) struct TlsProxy {
     via_connect: bool,
     /// ClientHello bytes already consumed from the guest stream.
     initial_buf: Vec<u8>,
+    network_generation: Option<u64>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -103,7 +104,14 @@ impl TlsProxy {
             expected_sni: None,
             via_connect: false,
             initial_buf: Vec::new(),
+            network_generation: None,
         }
+    }
+
+    /// Associate this proxy with the host network generation it was created for.
+    pub(crate) fn with_network_generation(mut self, generation: u64) -> Self {
+        self.network_generation = Some(generation);
+        self
     }
 
     /// Require the ClientHello SNI to match an HTTP CONNECT authority.
@@ -126,14 +134,32 @@ impl TlsProxy {
     pub(crate) async fn run(self) {
         let guest_dst = self.guest_dst;
         let connect_dst = self.connect_target.primary();
+        let generation = self
+            .network_generation
+            .unwrap_or_else(|| *self.shared.subscribe_host_network_changes().borrow());
+        let mut receiver = self.shared.subscribe_host_network_changes();
+        let inner = self.try_run();
+        tokio::pin!(inner);
 
-        if let Err(error) = self.try_run().await {
-            tracing::debug!(
-                dst = %connect_dst,
-                %guest_dst,
-                %error,
-                "TLS proxy task ended",
-            );
+        tokio::select! {
+            biased;
+            _ = wait_for_host_network_change(&mut receiver, generation) => {
+                tracing::debug!(
+                    dst = %connect_dst,
+                    %guest_dst,
+                    "TLS proxy cancelled after host network change",
+                );
+            }
+            result = inner.as_mut() => {
+                if let Err(error) = result {
+                    tracing::debug!(
+                        dst = %connect_dst,
+                        %guest_dst,
+                        %error,
+                        "TLS proxy task ended",
+                    );
+                }
+            }
         }
     }
 
@@ -155,6 +181,7 @@ impl TlsProxy {
             expected_sni,
             via_connect,
             initial_buf,
+            network_generation: _,
         } = self;
         let connect_dst = connect_target.primary();
 
@@ -2219,5 +2246,44 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), check_http2)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_network_change_cancels_tls_proxy_during_handshake() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let shared = Arc::new(SharedState::new(4));
+        let state = Arc::new(isolated_tls_state(
+            TlsConfig::default(),
+            SecretsHandle::new(SecretsConfig::default()),
+        ));
+        let addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let (from_tx, from_rx) = mpsc::channel(4);
+        let (to_tx, mut to_rx) = mpsc::channel(4);
+        let task = tokio::spawn(
+            TlsProxy::new(
+                None,
+                addr,
+                UpstreamTcpTarget::direct(addr),
+                from_rx,
+                to_tx,
+                shared.clone(),
+                state,
+                Arc::new(NetworkPolicy::allow_all()),
+                false,
+                Arc::new(ProxyConnectState::new()),
+                None,
+                tokio::sync::watch::channel(None).1,
+            )
+            .with_network_generation(0)
+            .run(),
+        );
+        tokio::task::yield_now().await;
+        shared.notify_host_network_changed();
+        tokio::time::timeout(Duration::from_millis(100), task)
+            .await
+            .expect("TLS proxy should cancel promptly")
+            .unwrap();
+        assert!(to_rx.recv().await.is_none(), "guest channel must close");
+        drop(from_tx);
     }
 }
