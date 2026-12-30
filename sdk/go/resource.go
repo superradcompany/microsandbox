@@ -66,6 +66,11 @@ func (s *Sandbox) Config(ctx context.Context) (*SandboxConfigInspection, error) 
 	if config.Kind != "local" && config.Kind != "remote" {
 		return nil, fmt.Errorf("native library returned an unsupported configuration inspection shape; rebuild or upgrade the native provider")
 	}
+	exact, err := decodeInspectedRlimits([]byte(raw))
+	if err != nil {
+		return nil, err
+	}
+	config.Spec.rlimits = exact
 	return &config, nil
 }
 

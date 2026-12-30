@@ -17,6 +17,8 @@ pub mod logging;
 pub mod maintenance;
 #[cfg(target_os = "linux")]
 pub mod memory_handoff;
+#[cfg(unix)]
+pub mod policy_journal;
 pub mod restored_exec_limits;
 pub mod retention;
 pub mod startup_progress;

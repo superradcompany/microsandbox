@@ -26,6 +26,7 @@ napi = { version = "3", default-features = false, features = [
     "async",
     "tokio_rt",
     "napi9",
+    "serde-json",
 ] }
 napi-derive = "3"
 tokio = { workspace = true }

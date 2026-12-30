@@ -65,6 +65,9 @@ pub use crate::launch::{
     STARTUP_FD, StartupCommand,
 };
 use crate::logging::LogLevel;
+use crate::maintenance::{
+    cleanup_managed_secrets, load_superseded_active_managed_refs, terminal_sandbox_update,
+};
 use crate::metrics::{ConfirmedMemoryLimit, run_metrics_sampler};
 use crate::relay::{self, AgentRelay};
 use crate::{RuntimeError, RuntimeResult};
@@ -825,6 +828,20 @@ fn run(
         relay.install_command_bindings(bindings, &boot_id);
         Ok::<_, RuntimeError>((relay, db, run_db_id))
     })?;
+    #[cfg(feature = "net")]
+    microsandbox_network::POLICY_EVENTS.set_run_id(run_db_id);
+    #[cfg(all(unix, feature = "net"))]
+    let policy_recording = if microsandbox_network::POLICY_EVENTS.enabled() {
+        match tokio_rt.block_on(config.install_policy_recording(&db, run_db_id, &boot_id)) {
+            Ok(recording) => Some(recording),
+            Err(error) => {
+                tracing::error!(%error, "could not initialize the sandbox policy journal");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     #[cfg(target_os = "linux")]
     let _run_owner = {
@@ -1046,6 +1063,8 @@ fn run(
         .to_path_buf();
     let exit_retention_boot = retention.record().owner.runtime_boot_id.clone();
     let exit_log_writer = exec_log_writer.clone();
+    #[cfg(all(unix, feature = "net"))]
+    let exit_policy_recording = policy_recording.clone();
     // Capture the activated writer so the exit observer can release the slot
     // without re-opening the registry (saving two mmap syscalls and a
     // potential `wait_for_ready` round-trip on the VMM's exit path).
@@ -1105,6 +1124,11 @@ fn run(
             let reason = termination_reason(reason_tag, exit_code, panicked);
 
             rt_handle.block_on(async {
+                #[cfg(all(unix, feature = "net"))]
+                if let Some(recording) = &exit_policy_recording {
+                    recording.finish().await;
+                }
+
                 let now = chrono::Utc::now().naive_utc();
 
                 // Preserve catalog provenance before terminal_sandbox_update clears it. This
@@ -1159,9 +1183,11 @@ fn run(
                     .await;
 
                 // Preserve old catalogs while releasing current runtime-owned fields.
-                match crate::maintenance::terminal_sandbox_update(&exit_db).await {
+                let superseded_managed_refs =
+                    load_superseded_active_managed_refs(&exit_db, exit_sandbox_id).await;
+                match terminal_sandbox_update(&exit_db).await {
                     Ok(update) => {
-                        let _ = update
+                        if let Ok(result) = update
                             .col_expr(
                                 sandbox_entity::Column::Status,
                                 Expr::value(sandbox_entity::SandboxStatus::Stopped),
@@ -1169,7 +1195,11 @@ fn run(
                             .col_expr(sandbox_entity::Column::UpdatedAt, Expr::value(now))
                             .filter(sandbox_entity::Column::Id.eq(exit_sandbox_id))
                             .exec(&exit_db)
-                            .await;
+                            .await
+                            && result.rows_affected > 0
+                        {
+                            cleanup_managed_secrets(&exit_run_dir, superseded_managed_refs).await;
+                        }
                     }
                     Err(error) => tracing::warn!(%error, "terminal sandbox update failed"),
                 }
@@ -1429,10 +1459,22 @@ fn run(
     if let Some(network_termination_handle) = _network_termination_handle {
         let network_exit_handle = exit_handle.clone();
         let network_reason = Arc::clone(&exit_reason);
+        #[cfg(unix)]
+        let runtime = tokio_rt.handle().clone();
         network_termination_handle.set_hook(Arc::new(move || {
-            tracing::warn!("secret violation requested sandbox termination");
-            network_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
-            network_exit_handle.trigger();
+            let exit = network_exit_handle.clone();
+            let reason = Arc::clone(&network_reason);
+            let terminate = move || {
+                tracing::warn!("secret violation requested sandbox termination");
+                reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+                exit.trigger();
+            };
+            #[cfg(unix)]
+            if let Some(recording) = &policy_recording {
+                recording.request_termination(&runtime, terminate);
+                return;
+            }
+            terminate();
         }));
     }
 
@@ -3095,26 +3137,18 @@ fn build_vm(
 }
 
 /// The bootstrap sent to agentd, before the network adds its secret placeholders.
-///
-/// It always names the placeholders, as an empty list until any are added, so
-/// agentd can tell this runtime from an older one that added them unnamed.
 fn guest_bootstrap(launch: &GuestBootstrap) -> GuestBootstrap {
     let mut bootstrap = launch.clone();
     bootstrap.init_failure_ack = true;
-    bootstrap.secret_env_keys.get_or_insert_with(Vec::new);
     bootstrap
 }
 
-/// Add secret placeholders to the guest's default environment, naming each one.
+/// Add secret placeholders to the guest's default environment.
 #[cfg(feature = "net")]
 fn add_secret_env(
     bootstrap: &mut GuestBootstrap,
     secret_env: Vec<microsandbox_protocol::bootstrap::BootstrapEnvVar>,
 ) {
-    bootstrap
-        .secret_env_keys
-        .get_or_insert_with(Vec::new)
-        .extend(secret_env.iter().map(|variable| variable.key.clone()));
     bootstrap.default_env.extend(secret_env);
 }
 
@@ -5202,16 +5236,15 @@ mod tests {
     }
 
     #[test]
-    fn test_guest_bootstrap_always_names_secret_placeholders() {
+    fn test_guest_bootstrap_enables_init_failure_ack() {
         let bootstrap = guest_bootstrap(&GuestBootstrap::default());
 
         assert!(bootstrap.init_failure_ack);
-        assert_eq!(bootstrap.secret_env_keys, Some(Vec::new()));
     }
 
     #[cfg(feature = "net")]
     #[test]
-    fn test_secret_placeholders_are_named_as_they_are_added() {
+    fn test_secret_placeholders_are_appended_to_default_env() {
         use microsandbox_protocol::bootstrap::BootstrapEnvVar;
 
         let mut bootstrap = guest_bootstrap(&GuestBootstrap {
@@ -5229,7 +5262,6 @@ mod tests {
             }],
         );
 
-        assert_eq!(bootstrap.secret_env_keys, Some(vec!["API_KEY".to_string()]));
         let keys: Vec<_> = bootstrap.default_env.iter().map(|var| &var.key).collect();
         assert_eq!(keys, ["MODE", "API_KEY"]);
     }

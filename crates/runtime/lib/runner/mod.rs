@@ -19,6 +19,8 @@ pub(crate) mod logging;
 pub mod metrics;
 pub(crate) mod metrics_memory;
 pub mod policy;
+#[cfg(all(unix, feature = "net"))]
+mod policy_recording;
 pub(crate) mod progress;
 pub mod relay;
 pub(crate) mod startup;

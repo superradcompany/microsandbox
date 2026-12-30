@@ -12,28 +12,28 @@ use std::path::PathBuf;
 pub struct SnapshotGroupInfo {
     /// Selected group's name.
     pub name: String,
-    /// Group location in the backend's filesystem, not a client-relative path.
-    pub path: PathBuf,
+    /// Group location in a local backend's filesystem, or `None` for remote backends.
+    pub path: Option<PathBuf>,
     /// Selected checkpoint, including an explicitly headless history.
     pub head: Option<super::SnapshotId>,
     /// Number of installed members observed with this head.
     pub checkpoint_count: u64,
-    /// Local capture association; absent for unbound/imported histories.
+    /// Capture association; absent for unbound/imported histories.
     pub source: Option<SnapshotSourceBinding>,
 }
 
-/// A saved local association and the status of that exact sandbox instance.
+/// A saved capture association and the status of that exact sandbox instance.
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotSourceBinding {
-    /// Catalog instance that owns the recorded sandbox row.
-    pub database_uuid: String,
-    /// Stable row identity within that catalog, never resolved by its display name.
-    pub sandbox_id: i32,
+    /// Local catalog instance UUID that owns the recorded sandbox row, or `None` on remote backends.
+    pub database_uuid: Option<String>,
+    /// Stable sandbox identity within the owning backend, or `None` when a remote source sandbox was deleted.
+    pub sandbox_id: Option<String>,
     /// Sandbox name when this association was recorded.
     pub recorded_name: String,
     /// Current name of the same sandbox instance, when available.
     pub current_name: Option<String>,
-    /// Whether the recorded source still belongs to this catalog and exists.
+    /// Whether the recorded source still belongs to this backend and exists.
     pub status: SnapshotSourceStatus,
 }
 
@@ -254,14 +254,14 @@ pub struct SaveOpts {
     pub last_layers: Option<usize>,
 }
 
-/// Outcome of publishing snapshots into a local group or explicitly selecting its head.
+/// Outcome of publishing snapshots into a group or explicitly selecting its head.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeadUpdate {
-    /// Local group name.
+    /// Snapshot group name.
     pub group: String,
-    /// Previously selected stable snapshot ID, if the group had a head.
+    /// Previously selected checkpoint identifier (`snap_...` locally, snapshot UUID on cloud), if the group had a head.
     pub previous: Option<String>,
-    /// Stable snapshot ID selected after the operation, or none for a cleared head.
+    /// Checkpoint identifier selected after the operation (`snap_...` locally, snapshot UUID on cloud), or none for a cleared head.
     pub head: Option<String>,
     /// Explanation for advancing or retaining the selected head.
     pub reason: HeadUpdateReason,

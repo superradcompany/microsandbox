@@ -10,10 +10,12 @@ use docker_credential::{CredentialRetrievalError, DockerCredential};
 use microsandbox_types::ConfigPatch;
 use microsandbox_types::RegistryAuth;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 #[cfg(test)]
 use super::layers::BackendConfig;
-use super::{GlobalConfig, GlobalConfigPatch, keyring::KeyringStore, layers::Overlay};
+use super::{GlobalConfig, GlobalConfigPatch, layers::Overlay};
+use crate::secret_store::{FileSecretStore, keyring::KeyringStore};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -22,6 +24,9 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 
 /// Service name for microsandbox-managed registry credentials in the OS keyring.
 const REGISTRY_KEYRING_SERVICE: &str = "dev.microsandbox.registry";
+
+/// Maximum byte size accepted for a `{home}/secrets/registries/<secret_name>` credential file.
+const MAX_REGISTRY_SECRET_BYTES: usize = 64 * 1024;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -72,6 +77,11 @@ pub struct RegistryEntry {
     /// Access this registry over plain HTTP instead of HTTPS.
     #[serde(default)]
     pub insecure: bool,
+
+    /// Additional HTTPS origins allowed to receive credentials for this registry.
+    /// An empty list disables the Microsandbox default for this registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_token_origins: Option<Vec<String>>,
 }
 
 /// Authentication credentials for a registry entry.
@@ -119,12 +129,24 @@ pub struct RegistryConfig {
     pub ca_certs: Vec<Vec<u8>>,
     /// Registry hosts that use plain HTTP.
     pub insecure_registries: Vec<String>,
+    /// Explicit HTTPS token server origins for the selected registry.
+    /// An omitted list defers to image-client defaults.
+    pub trusted_token_origins: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct KeyringRegistryCredential {
     username: String,
     password: String,
+}
+
+impl std::fmt::Debug for KeyringRegistryCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyringRegistryCredential")
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Default, ConfigPatch)]
@@ -251,16 +273,24 @@ impl RegistryAuthEntry {
                 ))
             })?,
             (None, None, Some(secret_name)) => {
-                let secret_path = secrets_dir.join("registries").join(secret_name);
-                std::fs::read_to_string(&secret_path)
-                    .map_err(|e| {
-                        MicrosandboxError::InvalidConfig(format!(
-                            "registry auth for {hostname}: failed to read secret `{}`: {e}",
-                            secret_path.display()
-                        ))
-                    })?
-                    .trim()
-                    .to_string()
+                let registries_dir = secrets_dir.join("registries");
+                let raw = FileSecretStore::read_verified_private_file(
+                    &registries_dir,
+                    secret_name,
+                    MAX_REGISTRY_SECRET_BYTES,
+                )
+                .map_err(|error| {
+                    MicrosandboxError::InvalidConfig(format!(
+                        "registry auth for {hostname}: {error}"
+                    ))
+                })?;
+
+                let text = Zeroizing::new(String::from_utf8(raw.to_vec()).map_err(|_| {
+                    MicrosandboxError::InvalidConfig(format!(
+                        "registry auth for {hostname}: secret `{secret_name}` is not valid UTF-8"
+                    ))
+                })?);
+                text.trim().to_string()
             }
             (None, None, None) => {
                 return Err(MicrosandboxError::InvalidConfig(format!(
@@ -327,10 +357,16 @@ impl RegistrySettings {
         if self.insecure {
             insecure_registries.push(hostname.to_owned());
         }
+        let trusted_token_origins = config
+            .registries
+            .hosts
+            .get(hostname)
+            .and_then(|host| host.trusted_token_origins.clone());
         Ok(RegistryConfig {
             auth,
             ca_certs,
             insecure_registries,
+            trusted_token_origins,
         })
     }
 }
@@ -518,7 +554,9 @@ fn dedupe_strings(values: &mut Vec<String>) {
 
 #[cfg(all(test, feature = "local"))]
 mod tests {
-    use std::collections::VecDeque;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::{collections::VecDeque, fs};
 
     use super::*;
     use crate::config::PathsConfig;
@@ -682,7 +720,10 @@ mod tests {
             }))
             .build()
             .into_config();
-        std::fs::write(dir.path().join("registries/admin"), b"admin-token").unwrap();
+        let secret_path = dir.path().join("registries/admin");
+        fs::write(&secret_path, b"admin-token").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
         let config = settings
             .resolve("registry.example", layers.resolved_config())
             .await
@@ -949,7 +990,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let secret_dir = temp.path().join("registries");
         std::fs::create_dir_all(&secret_dir).unwrap();
-        std::fs::write(secret_dir.join("ghcr-token"), "secret-token\n").unwrap();
+        let secret_file = secret_dir.join("ghcr-token");
+        fs::write(&secret_file, "secret-token\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600)).unwrap();
 
         let cfg = GlobalConfig {
             home: Some(temp.path().to_path_buf()),
@@ -1145,6 +1189,51 @@ mod tests {
         let entry = cfg.registries.hosts.get("localhost:5050").unwrap();
         assert!(entry.insecure);
         assert!(entry.auth.is_none());
+        assert!(entry.trusted_token_origins.is_none());
+    }
+
+    #[tokio::test]
+    async fn trusted_token_origins_resolve_per_registry_with_managed_precedence() {
+        let user: GlobalConfigPatch = serde_json::from_value(serde_json::json!({
+            "registries": {"hosts": {
+                "registry.gitlab.com": {"trusted_token_origins": ["https://gitlab.com"]},
+                "registry.example": {"trusted_token_origins": ["https://auth.example"]},
+                "another.example": {}
+            }}
+        }))
+        .unwrap();
+        let managed: GlobalConfigPatch = serde_json::from_value(serde_json::json!({
+            "registries": {"hosts": {
+                "registry.gitlab.com": {"trusted_token_origins": []},
+                "registry.example": {"insecure": false}
+            }}
+        }))
+        .unwrap();
+        let backend = BackendConfig::new(user, managed);
+
+        for (host, expected) in [
+            ("registry.gitlab.com", Some(vec![])),
+            ("registry.example", Some(vec!["https://auth.example"])),
+            ("another.example", None),
+        ] {
+            let config = backend
+                .registry_layers(host)
+                .options(RegistrySettingsPatch::from_options(RegistryOptions {
+                    auth: Some(RegistryAuth::Anonymous),
+                    ..Default::default()
+                }))
+                .build()
+                .into_config()
+                .resolve(host, backend.resolved_config())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                config.trusted_token_origins,
+                expected.map(|origins| origins.into_iter().map(str::to_owned).collect()),
+                "{host}"
+            );
+        }
     }
 
     #[test]
@@ -1263,5 +1352,93 @@ mod tests {
 
         let insecure = cfg.insecure_registries();
         assert_eq!(insecure, vec!["localhost:5050"]);
+    }
+
+    #[tokio::test]
+    async fn registry_secret_name_rejects_traversal_symlinks_oversized_and_permissive_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let registries_dir = dir.path().join("registries");
+        fs::create_dir(&registries_dir).unwrap();
+        let outside = dir.path().join("outside-secret");
+        fs::write(&outside, b"outside-token").unwrap();
+
+        let make_cfg = |secret_name: &str| {
+            let managed = serde_json::from_value(serde_json::json!({
+                "paths": {"secrets": dir.path()},
+                "registries": {"hosts": {"registry.example": {
+                    "auth": {"username": "admin", "secret_name": secret_name}
+                }}}
+            }))
+            .unwrap();
+            let layers = BackendConfig::new(Default::default(), managed);
+            let settings = layers
+                .registry_layers("registry.example")
+                .build()
+                .into_config();
+            (layers, settings)
+        };
+
+        // Path traversal, nested paths, absolute paths, and Windows NTFS stream syntax are rejected.
+        for bad in [
+            "../outside-secret",
+            "/etc/passwd",
+            "sub/token",
+            "token:backup",
+            ".",
+            "..",
+            "",
+        ] {
+            let (layers, settings) = make_cfg(bad);
+            let err = settings
+                .resolve("registry.example", layers.resolved_config())
+                .await
+                .err()
+                .expect("invalid secret_name must fail")
+                .to_string();
+            assert!(
+                err.contains("single filename"),
+                "expected single filename error for {bad:?}, got: {err}"
+            );
+        }
+
+        // Oversized secret files are rejected.
+        let oversized = registries_dir.join("too-big");
+        fs::write(&oversized, vec![b'a'; super::MAX_REGISTRY_SECRET_BYTES + 1]).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&oversized, fs::Permissions::from_mode(0o600)).unwrap();
+        let (layers, settings) = make_cfg("too-big");
+        let err = settings
+            .resolve("registry.example", layers.resolved_config())
+            .await
+            .err()
+            .expect("oversized secret file must fail")
+            .to_string();
+        assert!(err.contains("exceeds"), "{err}");
+
+        #[cfg(unix)]
+        {
+            // Symlinks inside registries/ are rejected.
+            symlink(&outside, registries_dir.join("linked")).unwrap();
+            let (layers, settings) = make_cfg("linked");
+            assert!(
+                settings
+                    .resolve("registry.example", layers.resolved_config())
+                    .await
+                    .is_err()
+            );
+
+            // Group/world-readable secret files are rejected with actionable chmod guidance.
+            let permissive = registries_dir.join("permissive");
+            fs::write(&permissive, b"token-value").unwrap();
+            fs::set_permissions(&permissive, fs::Permissions::from_mode(0o644)).unwrap();
+            let (layers, settings) = make_cfg("permissive");
+            let err = settings
+                .resolve("registry.example", layers.resolved_config())
+                .await
+                .err()
+                .expect("permissive secret file must fail")
+                .to_string();
+            assert!(err.contains("chmod 600"), "{err}");
+        }
     }
 }

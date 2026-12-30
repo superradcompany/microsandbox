@@ -937,7 +937,7 @@ fn probe_interface(ipv6: bool) -> InterfaceOverrides {
     }
 }
 
-/// Adding an unrelated secret must not prevent HTTPS to a literal IP.
+/// Exact-IP substitution uses the destination IP and upstream certificate.
 #[msb_test]
 async fn tls_intercept_ip_destination_without_sni() {
     run_tls_intercept_ip_destination_without_sni(false).await;
@@ -1002,7 +1002,7 @@ async fn run_tls_intercept_ip_destination_without_sni(ipv6: bool) {
         "tls-intercept-ip-destination"
     };
 
-    // Share one VM for all three trust_ca=true cases (allow, secret deny, SAN mismatch).
+    // Share one VM for the cases that trust the fixture CA.
     let sb = Sandbox::builder(name)
         .image(CURL_IMAGE)
         .cpus(1)
@@ -1014,6 +1014,7 @@ async fn run_tls_intercept_ip_destination_without_sni(ipv6: bool) {
                 .value("real-secret")
                 .allow("api.allowed.test")
         })
+        .secret(|s| s.env("IP_API_KEY").value("ip-secret").allow(ip))
         .network(|n| {
             n.interface(probe_interface(ipv6))
                 .policy(NetworkPolicy::allow_all())
@@ -1043,7 +1044,34 @@ async fn run_tls_intercept_ip_destination_without_sni(ipv6: bool) {
     assert_eq!(received.peer.is_ipv6(), ipv6, "upstream address family");
     assert_eq!(received.body, b"probe");
 
-    // 2. Trusted CA + matching IP + secret -> 403 and does not reach upstream.
+    // 2. A verified IP destination receives the exact-IP secret without DNS.
+    let out = sb
+        .shell(format!(
+            r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' -H "Authorization: Bearer $IP_API_KEY" https://{authority}:{matching_port}/"#
+        ))
+        .await
+        .expect("curl IP destination with exact-IP secret");
+    if out.stdout().unwrap_or_default().trim() != "200" {
+        teardown(sb, name).await;
+        panic!(
+            "exact-IP secret request failed: status {}, stderr {}",
+            out.stdout().unwrap_or_default().trim(),
+            out.stderr().unwrap_or_default()
+        );
+    }
+    let received = tokio::time::timeout(Duration::from_secs(5), matching_server.received_request())
+        .await
+        .expect("upstream request with exact-IP secret")
+        .expect("valid HTTP request");
+    let headers = String::from_utf8(received.headers).expect("UTF-8 headers");
+    let authorization = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim())
+    });
+    assert_eq!(authorization, Some("Bearer ip-secret"));
+
+    // 3. The same IP cannot receive a secret scoped to a different hostname.
     let out = sb
         .shell(format!(
             r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' -H "Authorization: Bearer $API_KEY" https://{authority}:{matching_port}/"#
@@ -1053,10 +1081,10 @@ async fn run_tls_intercept_ip_destination_without_sni(ipv6: bool) {
     assert!(out.status().success, "{}", out.stderr().unwrap_or_default());
     assert_eq!(out.stdout().unwrap_or_default().trim(), "403");
 
-    // 3. Trusted CA + mismatched IP SAN -> rejected with 000.
+    // 4. A trusted certificate for a different IP still blocks the exact-IP secret.
     let out = sb
         .shell(format!(
-            r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' https://{authority}:{mismatch_port}/"#
+            r#"curl --noproxy '*' -{family} -k --http1.1 -m 15 -sS -o /tmp/response -w '%{{http_code}}\n' --data 'probe' -H "Authorization: Bearer $IP_API_KEY" https://{authority}:{mismatch_port}/"#
         ))
         .await
         .expect("curl mismatched IP destination");
@@ -1074,7 +1102,7 @@ async fn run_tls_intercept_ip_destination_without_sni(ipv6: bool) {
         .assert_no_valid_request("mismatched IP SAN")
         .await;
 
-    // 4. Untrusted CA + matching IP -> rejected with 000.
+    // 5. A matching IP still needs a trusted CA.
     let sb = Sandbox::builder(name)
         .image(CURL_IMAGE)
         .cpus(1)

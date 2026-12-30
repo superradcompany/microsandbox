@@ -94,7 +94,9 @@ fn create_init_file_with(data: &[u8]) -> io::Result<File> {
         use std::os::fd::FromRawFd;
 
         let name = std::ffi::CString::new("init.krun").unwrap();
-        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        let fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -110,6 +112,13 @@ fn create_init_file_with(data: &[u8]) -> io::Result<File> {
                 unsafe { libc::close(fd) };
                 return Err(super::platform::eio());
             }
+        }
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(err);
         }
         Ok(unsafe { File::from_raw_fd(fd) })
     }

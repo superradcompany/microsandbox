@@ -4,7 +4,6 @@
 //! methods for lifecycle management (signals, wait).
 
 use std::fs::File;
-use std::ops::{Deref, DerefMut};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::ExitStatus;
@@ -18,9 +17,6 @@ use nix::{
     sys::signal::{self, Signal},
     unistd::Pid,
 };
-use tokio::process::Child;
-#[cfg(target_os = "linux")]
-use tokio::runtime::Handle;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 #[cfg(windows)]
@@ -35,7 +31,10 @@ use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROC
 use microsandbox_metrics::MetricsRegistry;
 
 #[cfg(target_os = "linux")]
-use super::{child_exit::ChildExit, child_reaper};
+use super::child_exit::ChildExit;
+use super::child_process::Child;
+#[cfg(unix)]
+use super::child_reaper;
 use crate::MicrosandboxResult;
 
 //--------------------------------------------------------------------------------------------------
@@ -54,7 +53,7 @@ pub struct ProcessHandle {
     sandbox_name: String,
 
     /// The sandbox child process handle.
-    child: ReapedChild,
+    child: Child,
 
     /// Retained only until preparation completes. No background reader survives creation.
     pub(crate) startup_reader: Option<Box<dyn tokio::io::AsyncBufRead + Send + Unpin>>,
@@ -80,21 +79,6 @@ pub struct ProcessHandle {
     _disk_locks: Vec<File>,
 }
 
-/// Sandbox child that is still reaped after its [`ProcessHandle`] is dropped.
-///
-/// Dropping a running Tokio child hands it to Tokio's orphan queue, which is drained only
-/// when Tokio's own SIGCHLD handler runs. Host runtimes such as Node.js (libuv) replace or
-/// reset the process-wide SIGCHLD disposition, so a detached or released VM would otherwise
-/// stay `<defunct>` until the creating process exits.
-struct ReapedChild {
-    /// Always `Some` until `Drop` takes it.
-    child: Option<Child>,
-
-    /// Runtime that spawned the child, so the reaper does not depend on the dropping thread.
-    #[cfg(target_os = "linux")]
-    runtime: Option<Handle>,
-}
-
 /// Shared cleanup control independent of the child-process wait lock.
 ///
 /// Only owning resources retain this token. Idle non-owning helpers must not
@@ -102,7 +86,7 @@ struct ReapedChild {
 pub(crate) struct CleanupControl {
     detached: AtomicBool,
     finished: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     reaper_started: AtomicBool,
     transition: std::sync::Mutex<()>,
     #[cfg(unix)]
@@ -113,7 +97,7 @@ pub(crate) struct CleanupControl {
 
 /// Cancellation owner for a process whose startup has not completed.
 ///
-/// Dropping a Tokio child alone does not terminate it. Keep the process and its locks together
+/// Dropping the child alone does not terminate it. Keep the process and its locks together
 /// until either startup hands them off or cancellation has killed and reaped the child.
 pub(crate) struct StartupProcess {
     handle: Option<ProcessHandle>,
@@ -288,7 +272,7 @@ impl ProcessHandle {
         let cleanup = Arc::new(CleanupControl {
             detached: AtomicBool::new(false),
             finished: AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             reaper_started: AtomicBool::new(false),
             transition: std::sync::Mutex::new(()),
             #[cfg(unix)]
@@ -301,7 +285,7 @@ impl ProcessHandle {
             #[cfg(windows)]
             ownership: None,
             sandbox_name,
-            child: ReapedChild::new(child),
+            child,
             startup_reader: None,
             cleanup,
             _disk_locks: disk_locks,
@@ -376,21 +360,6 @@ impl ProcessHandle {
     /// Wait for the sandbox process to exit.
     pub async fn wait(&mut self) -> MicrosandboxResult<ExitStatus> {
         tracing::debug!(pid = self.pid, sandbox = %self.sandbox_name, "waiting for exit");
-        #[cfg(target_os = "linux")]
-        let status = {
-            let mut exit = ChildExit::observe(&self.child);
-            loop {
-                if let Some(status) = self.child.try_wait()? {
-                    break status;
-                }
-                // Child ownership is retained until collection, so this observer cannot
-                // accidentally follow a recycled PID. Cancellation leaves it waitable.
-                if let Some(exit) = &mut exit {
-                    exit.wait().await;
-                }
-            }
-        };
-        #[cfg(not(target_os = "linux"))]
         let status = self.child.wait().await?;
         self.cleanup.finished.store(true, Ordering::Release);
         self._disk_locks.clear();
@@ -401,7 +370,7 @@ impl ProcessHandle {
 
     #[cfg(target_os = "linux")]
     pub(super) fn observe_exit(&self) -> Option<ChildExit> {
-        ChildExit::observe(&self.child)
+        self.child.id().map(ChildExit::observe)
     }
 
     /// Check if the process has exited without blocking.
@@ -467,32 +436,26 @@ impl ProcessHandle {
     }
 }
 
-impl ReapedChild {
-    fn new(child: Child) -> Self {
-        Self {
-            child: Some(child),
-            #[cfg(target_os = "linux")]
-            runtime: Handle::try_current().ok(),
-        }
-    }
-}
-
 impl CleanupControl {
-    /// Start at most one observer for a retained detached run. It never owns cleanup authority.
     pub(crate) fn disarm_retained(
         &self,
         handle: Option<&Arc<tokio::sync::Mutex<ProcessHandle>>>,
     ) -> MicrosandboxResult<()> {
         self.disarm()?;
-        #[cfg(target_os = "linux")]
-        if let Some(handle) = handle
-            && !self.reaper_started.swap(true, Ordering::AcqRel)
-        {
+        if let Some(handle) = handle {
+            self.observe_retained(handle);
+        }
+        Ok(())
+    }
+
+    /// A retained process can be collected even when its caller never waits.
+    pub(crate) fn observe_retained(&self, handle: &Arc<tokio::sync::Mutex<ProcessHandle>>) {
+        #[cfg(unix)]
+        if !self.reaper_started.swap(true, Ordering::AcqRel) {
             child_reaper::retained(Arc::downgrade(handle));
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let _ = handle;
-        Ok(())
     }
 
     pub(crate) fn is_armed(&self) -> bool {
@@ -727,30 +690,6 @@ impl Drop for ProcessHandle {
     }
 }
 
-impl Deref for ReapedChild {
-    type Target = Child;
-
-    fn deref(&self) -> &Child {
-        self.child.as_ref().expect("child is present until drop")
-    }
-}
-
-impl DerefMut for ReapedChild {
-    fn deref_mut(&mut self) -> &mut Child {
-        self.child.as_mut().expect("child is present until drop")
-    }
-}
-
-impl Drop for ReapedChild {
-    /// Runs after `ProcessHandle::drop` has sent any release signal.
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(child) = self.child.take() {
-            reap_in_background(child, self.runtime.take());
-        }
-    }
-}
-
 #[cfg(windows)]
 impl Drop for WindowsJob {
     fn drop(&mut self) {
@@ -791,12 +730,6 @@ fn send_parent_watchdog_detach(fd: &OwnedFd) -> std::io::Result<()> {
     }
 }
 
-/// Transfer the released child to signal-independent collection.
-#[cfg(target_os = "linux")]
-fn reap_in_background(child: Child, runtime: Option<Handle>) {
-    child_reaper::released(child, runtime);
-}
-
 #[cfg(windows)]
 fn terminate_process(pid: u32) -> std::io::Result<()> {
     let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
@@ -834,13 +767,14 @@ mod startup_tests {
         } else {
             "printf 'ready\\n'; read value"
         };
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = crate::runtime::child_process::spawn_kill_on_drop(
+            tokio::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
         // Wait until the signal disposition is installed, without spawning grandchildren.
         let mut ready = String::new();
         BufReader::new(child.stdout.take().unwrap())
@@ -848,7 +782,7 @@ mod startup_tests {
             .await
             .unwrap();
         assert_eq!(ready, "ready\n");
-        // Tokio's Child::wait closes a child-owned stdin to avoid deadlock. Retain the writer
+        // Child::wait closes a child-owned stdin to avoid deadlock. Retain the writer
         // externally so EOF cannot accidentally make our signal-resistant fixture exit.
         let stdin = child.stdin.take().unwrap();
         let handle = ProcessHandle::new(

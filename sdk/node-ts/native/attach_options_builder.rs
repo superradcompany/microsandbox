@@ -5,6 +5,7 @@ use napi_derive::napi;
 
 use microsandbox::sandbox::AttachOptionsBuilder as RustAttachOptionsBuilder;
 
+use crate::error::to_napi_error;
 use crate::exec_options_builder::{JsRlimit, parse_rlimit_resource};
 
 //--------------------------------------------------------------------------------------------------
@@ -145,17 +146,26 @@ impl JsAttachOptionsBuilder {
         Ok(self)
     }
 
-    /// Snapshot the accumulated configuration.
+    /// Snapshot the accumulated configuration after validating rlimits and env pairs.
     #[napi]
-    pub fn build(&self) -> JsAttachOptions {
-        JsAttachOptions {
+    pub fn build(&self) -> Result<JsAttachOptions> {
+        let mut validator = RustAttachOptionsBuilder::default();
+        for (k, v) in &self.env {
+            validator = validator.env(k, v);
+        }
+        for rlimit in &self.rlimits {
+            let res = parse_rlimit_resource(&rlimit.resource)?;
+            validator = validator.rlimit_range(res, rlimit.soft as u64, rlimit.hard as u64);
+        }
+        validator.build().map_err(to_napi_error)?;
+        Ok(JsAttachOptions {
             args: self.args.clone(),
             cwd: self.cwd.clone(),
             user: self.user.clone(),
             env: self.env.iter().cloned().collect(),
             detach_keys: self.detach_keys.clone(),
             rlimits: self.rlimits.clone(),
-        }
+        })
     }
 }
 

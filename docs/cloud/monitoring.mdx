@@ -1,0 +1,33 @@
+---
+title: Monitoring
+description: Inspect cloud sandbox metrics and logs, export metrics, and subscribe to events
+icon: "chart-line"
+---
+
+Use metrics to see how a sandbox uses resources, logs to see what it wrote, and webhooks to notify your system when something changes.
+
+## Inspect a workload
+
+In the dashboard, open a sandbox's **Metrics** tab to see CPU, memory, disk, and network activity. Use the **Logs** tab or [follow logs from the CLI or SDK](/sandboxes/logs) for output from a running sandbox. Save the stream to your own log destination when you need history.
+
+For automation, query [sandbox metrics](/api-reference/endpoints/sandboxes/get-sandbox-metrics) or [volume metrics](/api-reference/endpoints/volumes/get-volume-metrics) for the time range you need.
+
+## Export metrics to OpenTelemetry
+
+Organization admins and owners can send sandbox metrics to an OpenTelemetry backend or Collector.
+
+1. Open **Settings → Observability** in the [dashboard](https://dashboard.microsandbox.dev/settings/observability).
+2. Enter the full OTLP/HTTP metrics URL. Use a public hostname reachable over IPv4 and HTTPS on port 443, such as `https://metrics.example.com/v1/metrics`. Add any authentication headers your receiver requires.
+3. Save, then confirm that metrics from a running sandbox appear in your backend. Saving confirms the configuration. Check the receiving backend to confirm delivery.
+
+When changing the destination URL, enter any authentication headers the new receiver needs. Headers saved for the previous URL are cleared on a URL change unless you supply replacements.
+
+For automation, see [Configure organization metrics export](/api-reference/personal/metrics-export/configure-organization-metrics-export).
+
+## Subscribe to events
+
+If webhooks are enabled for your organization, open **Access → Webhooks** in the [dashboard](https://dashboard.microsandbox.dev/webhooks). Select **Create endpoint**, enter your HTTPS receiver URL, and choose the events to receive. For example, subscribe to `sandbox.failed` to alert on a sandbox failure or `sandbox.stopped` to trigger cleanup after a sandbox stops.
+
+**View sample** shows the payload for each supported event type. On your receiver, verify the signature against the raw request body using the endpoint signing secret and a Standard Webhooks or Svix library. Deduplicate deliveries by event ID. Confirm that your receiver processes an event after it appears under **Messages**.
+
+Webhook capture starts when you add your first endpoint. To investigate earlier organization actions, use [Audit logs](/cloud/audit-logs). For automation, see [Create a webhook endpoint](/api-reference/personal/webhooks/create-a-webhook-endpoint).

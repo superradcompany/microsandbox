@@ -18,9 +18,11 @@ use futures::Stream;
 use futures::future::BoxFuture;
 
 use super::Context;
-use crate::MicrosandboxResult;
 use crate::agent::AgentClient;
-use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
+use crate::logs::{
+    BootError, EventStream, EventStreamOptions, EventStreamScope, LogEntry, LogOptions,
+    LogStreamOptions,
+};
 #[cfg(feature = "local")]
 use crate::runtime::ProcessHandle;
 use crate::sandbox::exec::{ExecHandle, ExecOptions, ExecOutput};
@@ -30,6 +32,7 @@ use crate::sandbox::{
     DEFAULT_STOP_TIMEOUT, RestartOptions, Sandbox, SandboxConfig, SandboxListBuilder,
     SandboxRecord, SandboxStatus,
 };
+use crate::{MicrosandboxError, MicrosandboxResult, Operation, UnsupportedReason};
 
 // Keep the pre-split path `crate::context::sandbox::cloud_status_to_sandbox_status`
 // working for callers like `sandbox/handle.rs`.
@@ -124,6 +127,7 @@ pub enum SandboxIdentity {
 }
 
 /// Local handle state. Snapshot of the database row + active PID, if any.
+#[derive(Clone)]
 pub struct SandboxRecordLocalState {
     /// SQLite row id for this sandbox.
     pub db_id: i32,
@@ -438,6 +442,20 @@ pub trait SandboxOps: Send + Sync {
         name: &'a str,
         opts: &'a LogStreamOptions,
     ) -> BoxFuture<'a, MicrosandboxResult<LogStream>>;
+
+    /// Stream recorded sandbox events from this backend.
+    fn event_stream<'a>(
+        &'a self,
+        _scope: EventStreamScope<'a>,
+        _opts: &'a EventStreamOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<EventStream>> {
+        Box::pin(async {
+            Err(MicrosandboxError::unsupported(
+                Operation::SandboxEventStream,
+                UnsupportedReason::NotAvailable("sandbox events are unavailable".into()),
+            ))
+        })
+    }
 
     /// Replay a filtered snapshot, then follow new log entries.
     ///

@@ -40,8 +40,8 @@ pub const KEEP_HOME_ENV: &str = "MSB_TEST_KEEP_HOME";
 /// [`KEEP_HOME_ENV`] is set).
 ///
 /// Isolation is achieved via the `MSB_HOME` env var, which microsandbox
-/// reads in preference to `$HOME/.microsandbox`. The real installed msb
-/// binary is reused via `MSB_PATH`; libkrunfw is resolved relative to it.
+/// reads in preference to `$HOME/.microsandbox`. Set `MSB_PATH` to use a
+/// specific runtime. Otherwise, reuse the binary installed under `$HOME`.
 /// No symlinks, no `$HOME` mutation, no impact on tooling that reads
 /// `$HOME` (npm cache, ssh keys, etc.).
 ///
@@ -53,15 +53,21 @@ pub fn init_isolated_home() -> IsolatedHome {
         return IsolatedHome(None);
     }
 
-    let real_home = real_home_dir();
-    let real_msb_path = real_home
-        .join(".microsandbox")
-        .join("bin")
-        .join(msb_binary_name());
-    if !real_msb_path.exists() {
+    let msb_path = std::env::var_os("MSB_PATH")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            real_home_dir()
+                .join(".microsandbox")
+                .join("bin")
+                .join(msb_binary_name())
+        });
+    let msb_path = std::path::absolute(&msb_path)
+        .unwrap_or_else(|e| panic!("failed to resolve MSB_PATH {}: {e}", msb_path.display()));
+    if !msb_path.is_file() {
         panic!(
             "required msb binary missing for isolated home: {}",
-            real_msb_path.display()
+            msb_path.display()
         );
     }
 
@@ -86,7 +92,7 @@ pub fn init_isolated_home() -> IsolatedHome {
     // before the first microsandbox API call.
     unsafe {
         std::env::set_var("MSB_HOME", tempdir.path());
-        std::env::set_var("MSB_PATH", &real_msb_path);
+        std::env::set_var("MSB_PATH", &msb_path);
     }
 
     IsolatedHome(Some(tempdir))

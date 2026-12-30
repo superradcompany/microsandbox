@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use microsandbox_db::DbReadConnection;
 use microsandbox_db::catalog::has_table;
+use microsandbox_db::{DbReadConnection, DbWriteConnection};
 use microsandbox_migration::{Migrator, MigratorTrait, schema_metadata};
 use microsandbox_runtime::maintenance;
 use sea_orm::{
@@ -29,9 +29,65 @@ pub(crate) struct CurrentCatalog {
     _migration_lock: MigrationLock,
 }
 
+/// Install-exclusive lease held by a catalog open or schema upgrade.
+///
+/// A caller can drop the open at any await point. The guard then clears the
+/// lease in the background on the captured Tokio runtime and retains the
+/// migration lock until cleanup finishes, so the next opener never observes a
+/// lease stranded by this live process.
+pub(super) struct InstallLeaseGuard {
+    db: DbWriteConnection,
+    lease: Option<maintenance::InstallExclusiveLease>,
+    migration_lock: Arc<MigrationLock>,
+    runtime: tokio::runtime::Handle,
+}
+
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl InstallLeaseGuard {
+    pub(super) async fn acquire(
+        db: &DbWriteConnection,
+        migration_lock: &Arc<MigrationLock>,
+    ) -> MicrosandboxResult<Self> {
+        let db = db.clone();
+        let migration_lock = Arc::clone(migration_lock);
+        let runtime = tokio::runtime::Handle::current();
+        let spawn_runtime = runtime.clone();
+        // The lease row is written before the acquiring future resolves. Run it
+        // as a task so a caller dropped in between still ends up with a guard.
+        spawn_runtime
+            .spawn(async move {
+                let lease = maintenance::acquire_install_exclusive_lease(&db)
+                    .await
+                    .map_err(|err| MicrosandboxError::Runtime(err.to_string()))?;
+                Ok(Self {
+                    db,
+                    lease: Some(lease),
+                    migration_lock,
+                    runtime,
+                })
+            })
+            .await
+            .map_err(|err| {
+                MicrosandboxError::Runtime(format!("install lease task failed: {err}"))
+            })?
+    }
+
+    pub(super) async fn clear(mut self) -> MicrosandboxResult<()> {
+        let Some(lease) = self.lease else {
+            return Ok(());
+        };
+        let result = maintenance::clear_install_exclusive_lease(&self.db, &lease)
+            .await
+            .map_err(|err| MicrosandboxError::Runtime(err.to_string()));
+        if result.is_ok() {
+            self.lease = None;
+        }
+        result
+    }
+}
 
 impl LocalContext {
     /// Finish SQLite worker teardown for a transient binding query before the caller can fork.
@@ -127,6 +183,28 @@ impl LocalContext {
 }
 
 //--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl Drop for InstallLeaseGuard {
+    fn drop(&mut self) {
+        let Some(lease) = self.lease.take() else {
+            return;
+        };
+        let db = self.db.clone();
+        let migration_lock = Arc::clone(&self.migration_lock);
+        self.runtime.spawn(async move {
+            if let Err(err) =
+                maintenance::clear_install_exclusive_lease_idempotent(&db, &lease).await
+            {
+                tracing::warn!(%err, "failed to clear install-exclusive lease after drop");
+            }
+            drop(migration_lock);
+        });
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
@@ -181,14 +259,15 @@ pub(super) async fn requires_initialization<C: ConnectionTrait>(
     Err(newer_schema_error("unrecognized migration history"))
 }
 
-pub(super) async fn upgrade(pools: &microsandbox_db::pool::DbPools) -> MicrosandboxResult<()> {
+pub(super) async fn upgrade(
+    pools: &microsandbox_db::pool::DbPools,
+    migration_lock: &Arc<MigrationLock>,
+) -> MicrosandboxResult<()> {
     // The caller holds the migration file lock. Existing runtimes do not hold
     // that lock throughout their lifetimes, so also exclude installation work
     // while preserving their lifecycle SQL contract. Running VMs are not a
     // reason to preserve an older SDK/CLI's catalog representation.
-    let lease = maintenance::acquire_install_exclusive_lease(pools.write())
-        .await
-        .map_err(|error| MicrosandboxError::Runtime(error.to_string()))?;
+    let lease = InstallLeaseGuard::acquire(pools.write(), migration_lock).await?;
     let result: MicrosandboxResult<()> = async {
         let transaction = begin_upgrade(pools).await?;
         // All pending SQL migrations and their history commit together. A failed
@@ -198,9 +277,7 @@ pub(super) async fn upgrade(pools: &microsandbox_db::pool::DbPools) -> Microsand
         Ok(())
     }
     .await;
-    let cleared = maintenance::clear_install_exclusive_lease(pools.write(), &lease)
-        .await
-        .map_err(|error| MicrosandboxError::Runtime(error.to_string()));
+    let cleared = lease.clear().await;
     result?;
     cleared
 }
@@ -914,7 +991,12 @@ mod tests {
         pools.write().inner().execute_unprepared(
             "INSERT INTO sandbox (name, config, status, ephemeral) VALUES ('active', '{}', 'Starting', 0)",
         ).await.unwrap();
-        upgrade(&pools).await.unwrap();
+        let lock = Arc::new(
+            acquire_migration_lock(&home.path().join("db"))
+                .await
+                .unwrap(),
+        );
+        upgrade(&pools, &lock).await.unwrap();
         assert!(is_current(pools.read()).await.unwrap());
         maintenance::refuse_if_install_exclusive_held(pools.write())
             .await
@@ -935,7 +1017,7 @@ mod tests {
             .execute_unprepared("UPDATE sandbox SET status = 'Stopped'")
             .await
             .unwrap();
-        upgrade(&pools).await.unwrap();
+        upgrade(&pools, &lock).await.unwrap();
         assert!(is_current(pools.read()).await.unwrap());
     }
 
@@ -1018,7 +1100,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(upgrade(&pools).await.is_err());
+        let lock = Arc::new(
+            acquire_migration_lock(&home.path().join("db"))
+                .await
+                .unwrap(),
+        );
+        assert!(upgrade(&pools, &lock).await.is_err());
         assert!(
             !microsandbox_db::catalog::has_column(pools.read(), "snapshot_index", "snapshot_id")
                 .await
@@ -1093,7 +1180,12 @@ mod tests {
         )).await.unwrap();
 
         let expected = serde_json::to_value(test_support::fixtures::decode(raw).unwrap()).unwrap();
-        upgrade(&pools).await.unwrap();
+        let lock = Arc::new(
+            acquire_migration_lock(&home.path().join("db"))
+                .await
+                .unwrap(),
+        );
+        upgrade(&pools, &lock).await.unwrap();
 
         for column in ["config", "active_config"] {
             let row = pools
@@ -1116,7 +1208,7 @@ mod tests {
                 expected
             );
         }
-        upgrade(&pools).await.unwrap();
+        upgrade(&pools, &lock).await.unwrap();
     }
 
     #[tokio::test]
@@ -1158,7 +1250,12 @@ mod tests {
             }
             let expected =
                 serde_json::to_value(test_support::fixtures::decode(raw).unwrap()).unwrap();
-            upgrade(&pools).await.unwrap();
+            let lock = Arc::new(
+                acquire_migration_lock(&home.path().join("db"))
+                    .await
+                    .unwrap(),
+            );
+            upgrade(&pools, &lock).await.unwrap();
             let updated = pools
                 .read()
                 .query_one_raw(sea_orm::Statement::from_string(
@@ -1196,5 +1293,82 @@ mod tests {
             }
             assert!(is_current(pools.read()).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn dropped_catalog_upgrade_releases_install_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let db_dir = home.path().join("db");
+        let pools = previous_version_database(home.path()).await;
+        let probe = DbPools::open(
+            &db_dir.join(microsandbox_utils::DB_FILENAME),
+            1,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let pid = i64::from(std::process::id());
+
+        let mut dropped_while_held = false;
+        for _ in 0..50 {
+            let lock = Arc::new(acquire_migration_lock(&db_dir).await.unwrap());
+            let run = upgrade(&pools, &lock);
+            tokio::pin!(run);
+            while futures::poll!(run.as_mut()).is_pending() {
+                let holder = probe
+                    .read()
+                    .query_one_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        "SELECT holder_pid FROM maintenance_lease WHERE name = 'install_exclusive'",
+                    ))
+                    .await
+                    .unwrap()
+                    .and_then(|row| row.try_get_by_index::<Option<i64>>(0).unwrap());
+                if holder == Some(pid) {
+                    dropped_while_held = true;
+                    break;
+                }
+            }
+            if dropped_while_held {
+                break;
+            }
+        }
+        assert!(
+            dropped_while_held,
+            "upgrade never yielded while holding the install lease"
+        );
+
+        let _next_lock =
+            tokio::time::timeout(Duration::from_secs(30), acquire_migration_lock(&db_dir))
+                .await
+                .expect("dropped upgrade must release the migration lock")
+                .unwrap();
+        maintenance::refuse_if_install_exclusive_held(probe.write())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_lease_guard_clears_when_dropped_outside_runtime_context() {
+        let home = tempfile::tempdir().unwrap();
+        let db_dir = home.path().join("db");
+        let pools = previous_version_database(home.path()).await;
+        let lock = Arc::new(acquire_migration_lock(&db_dir).await.unwrap());
+        let guard = InstallLeaseGuard::acquire(pools.write(), &lock)
+            .await
+            .unwrap();
+        drop(lock);
+
+        std::thread::spawn(move || drop(guard)).join().unwrap();
+
+        let _next_lock =
+            tokio::time::timeout(Duration::from_secs(30), acquire_migration_lock(&db_dir))
+                .await
+                .expect("guard dropped on non-runtime thread must release migration lock")
+                .unwrap();
+        maintenance::refuse_if_install_exclusive_held(pools.write())
+            .await
+            .unwrap();
     }
 }

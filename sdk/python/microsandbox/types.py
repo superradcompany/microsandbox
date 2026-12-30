@@ -94,8 +94,15 @@ class SandboxInfo(TypedDict):
 
 
 class ComputeType(StrEnum):
-    STANDARD = "standard"
     SHARED = "shared"
+    PERFORMANCE = "performance"
+    STANDARD = "performance"
+
+    @classmethod
+    def _missing_(cls, value: object) -> ComputeType | None:
+        if value == "standard":
+            return cls.PERFORMANCE
+        return None
 
 
 class ServiceStatus(StrEnum):
@@ -467,6 +474,32 @@ class LogReadSource(StrEnum):
 # --------------------------------------------------------------------------------------------------
 # Types: API Contracts
 # --------------------------------------------------------------------------------------------------
+
+
+NetworkEventOutcome: TypeAlias = Literal[
+    "allowed",
+    "denied",
+    "substituted",
+    "blocked",
+    "blocked_and_logged",
+    "blocked_and_terminated",
+    "passthrough",
+]
+
+
+class _NetworkEventFilterRequired(TypedDict):
+    category: Literal["network"]
+
+
+class NetworkEventFilter(_NetworkEventFilterRequired, total=False):
+    """Filter for recording network policy events."""
+
+    kind: Literal["dns", "connection", "secret"]
+    outcomes: Sequence[NetworkEventOutcome]
+    directions: Sequence[Literal["egress", "ingress", "any"]]
+
+
+EventRecordingSelector: TypeAlias = Literal["network"] | NetworkEventFilter
 
 
 class _InitOptionsRequired(TypedDict):
@@ -1331,12 +1364,41 @@ class SecretSubstitution:
         return d
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SecretDefaults:
+    """Sandbox-wide defaults for placeholder passthrough and blocking."""
+
+    allow_placeholders_for: Sequence[str] = ()
+    violation_action: ViolationAction | None = None
+
+    def _to_dict(self) -> dict:
+        hosts = _placeholder_hosts(
+            self.allow_placeholders_for, "SecretDefaults.allow_placeholders_for"
+        )
+        options: dict = {}
+        if hosts:
+            options["allow_placeholders_for"] = hosts
+        if self.violation_action is not None:
+            options["violation_action"] = _enum_value(
+                self.violation_action, ViolationAction, "SecretDefaults.violation_action"
+            )
+        return options
+
+
+def _placeholder_hosts(hosts: Sequence[str], field_name: str) -> list[str]:
+    if isinstance(hosts, str) or not isinstance(hosts, Sequence) or any(
+        not isinstance(host, str) for host in hosts
+    ):
+        raise TypeError(f"{field_name} must be a sequence of strings")
+    return list(hosts)
+
+
 @dataclass(frozen=True, slots=True)
 class SecretEntry:
     """A secret entry for the secrets array."""
 
     env_var: str
-    value: str
+    value: str = field(repr=False)
     allow: tuple[str, ...] = ()
     passthrough: tuple[str, ...] = ()
     placeholder: str | None = None
@@ -2011,6 +2073,8 @@ class Network:
     rate_limiter: NetworkRateLimiter | None = None
     """Local egress and ingress rate limits. ``None`` means unlimited."""
     secret_violation_action: ViolationAction = ViolationAction.BLOCK_AND_LOG
+    allow_secret_placeholders_for: Sequence[str] = field(default=(), kw_only=True)
+    """Hosts that may receive unchanged secret placeholders by default."""
     http: HttpConfig | None = None
     """HTTP denial response settings."""
 
@@ -2094,6 +2158,11 @@ class Network:
         )
         if violation != str(ViolationAction.BLOCK_AND_LOG):
             d["secret_violation_action"] = violation
+        hosts = _placeholder_hosts(
+            self.allow_secret_placeholders_for, "Network.allow_secret_placeholders_for"
+        )
+        if hosts:
+            d["allow_secret_placeholders_for"] = hosts
         if self.http is not None:
             if not isinstance(self.http, HttpConfig):
                 raise TypeError("Network.http must be HttpConfig or None")
@@ -2157,12 +2226,12 @@ class RestoreNetwork:
 # --------------------------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class RegistryAuth:
     """Registry credentials for pulling private images."""
 
     username: str
-    password: str
+    password: str = field(repr=False)
 
     @classmethod
     def basic(cls, username: str, password: str) -> RegistryAuth:
@@ -2170,6 +2239,9 @@ class RegistryAuth:
 
     def _to_dict(self) -> dict:
         return {"username": self.username, "password": self.password}
+
+    def __repr__(self) -> str:
+        return f"RegistryAuth(username={self.username!r}, password='<redacted>')"
 
 
 # --------------------------------------------------------------------------------------------------
@@ -2182,8 +2254,8 @@ SnapshotSourceStatus: TypeAlias = Literal["available", "missing_sandbox", "diffe
 class SnapshotSourceBinding(TypedDict):
     """The recorded sandbox instance and its availability at inspection time."""
 
-    database_uuid: str
-    sandbox_id: int
+    database_uuid: str | None
+    sandbox_id: str | None
     recorded_name: str
     current_name: str | None
     status: SnapshotSourceStatus
@@ -2193,7 +2265,7 @@ class SnapshotGroupInfo(TypedDict):
     """One protected metadata read; source=None identifies an unbound history."""
 
     name: str
-    path: str
+    path: str | None
     head: str | None
     checkpoint_count: int
     source: SnapshotSourceBinding | None

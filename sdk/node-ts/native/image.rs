@@ -1,7 +1,7 @@
 #[cfg(feature = "local")]
 use microsandbox::image as msb_image;
 #[cfg(feature = "local")]
-use microsandbox::image::{ImageDetail, ImageHandle, ImagePruneReport};
+use microsandbox::image::{ImageDetail, ImageHandle, ImagePruneOptions, ImagePruneReport};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
@@ -79,6 +79,8 @@ pub struct ImagePruneReportJs {
     pub layers_removed: u32,
     pub fsmeta_removed: u32,
     pub vmdk_removed: u32,
+    pub flat_refs_removed: u32,
+    pub flat_blobs_removed: u32,
     pub skipped_in_use: u32,
     pub bytes_reclaimed: Option<f64>,
 }
@@ -226,20 +228,58 @@ pub async fn image_remove(reference: String, force: Option<bool>) -> Result<()> 
     }
 }
 
+/// Whether this native library supports dangling-only image prune.
+#[napi(js_name = "supportsDanglingOnlyImagePrune")]
+pub fn supports_dangling_only_image_prune() -> bool {
+    true
+}
+
+/// Whether this native library supports isolated `cacheDir` image prune.
+#[napi(js_name = "supportsCacheDirImagePrune")]
+pub fn supports_cache_dir_image_prune() -> bool {
+    true
+}
+
 /// Remove cached image data that is not used by any sandbox or indexed snapshot.
+/// `danglingOnly` removes only manifests with no image reference or pin, and
+/// never removes an image reference. `cacheDir` targets an isolated OCI image
+/// cache directory instead of the default global cache.
 #[napi(js_name = "imagePrune")]
-pub async fn image_prune() -> Result<ImagePruneReportJs> {
+pub async fn image_prune(
+    dangling_only: Option<bool>,
+    cache_dir: Option<String>,
+) -> Result<ImagePruneReportJs> {
     #[cfg(not(feature = "local"))]
     {
+        let _ = (dangling_only, cache_dir);
         Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
             microsandbox::Operation::ImagePrune,
         )))
     }
     #[cfg(feature = "local")]
     {
+        let cache_dir = match cache_dir.map(std::path::PathBuf::from) {
+            Some(path) if path.as_os_str().is_empty() => {
+                return Err(to_napi_error(
+                    microsandbox::MicrosandboxError::InvalidConfig(
+                        "image cache directory must not be empty".into(),
+                    ),
+                ));
+            }
+            Some(path) => Some(
+                std::path::absolute(&path)
+                    .map_err(|e| to_napi_error(microsandbox::MicrosandboxError::Io(e)))?,
+            ),
+            None => None,
+        };
         let backend = resolve_local()?;
         let local = backend.as_local().expect("checked above");
-        msb_image::Image::prune_local(local)
+        let options = ImagePruneOptions {
+            dangling_only: dangling_only.unwrap_or(false),
+            cache_dir,
+            ..Default::default()
+        };
+        msb_image::Image::prune_local_with_options(local, &options)
             .await
             .map(image_prune_report_to_js)
             .map_err(to_napi_error)
@@ -373,6 +413,8 @@ fn image_prune_report_to_js(report: ImagePruneReport) -> ImagePruneReportJs {
         layers_removed: report.layers_removed,
         fsmeta_removed: report.fsmeta_removed,
         vmdk_removed: report.vmdk_removed,
+        flat_refs_removed: report.flat_refs_removed,
+        flat_blobs_removed: report.flat_blobs_removed,
         skipped_in_use: report.skipped_in_use,
         bytes_reclaimed: report.bytes_reclaimed.map(|n| n as f64),
     }

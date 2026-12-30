@@ -286,7 +286,11 @@ Delete a cached image. When `force` is `False`, an image still referenced by one
 
 ```python
 @staticmethod
-async def prune() -> ImagePruneReport
+async def prune(
+    *,
+    dangling_only: bool = False,
+    cache_dir: str | os.PathLike[str] | None = None,
+) -> ImagePruneReport
 ```
 
 <Accordion title="Example">
@@ -294,11 +298,26 @@ async def prune() -> ImagePruneReport
 ```python
 report = await Image.prune()
 print(f"{report.layers_removed} layers, {report.bytes_reclaimed} bytes")
+
+dangling = await Image.prune(dangling_only=True)
 ```
 
 </Accordion>
 
-Remove cached image data that is not used by any sandbox or indexed snapshot. The returned report counts the removed refs, manifests, layers, fsmeta files, and VMDK files, plus any measured bytes reclaimed.
+Remove cached image data that is not used by any sandbox or indexed snapshot. The returned report counts the removed refs, manifests, layers, fsmeta files, and VMDK files, plus any measured bytes reclaimed. With `dangling_only=True`, only manifests with no image reference and no sandbox or snapshot pin are removed, together with their exclusive artifacts; every referenced image is kept and no image reference is removed.
+
+<p className="msb-label">Parameters</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>dangling_only</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Remove only manifests with no image reference and no sandbox or snapshot pin. Default <code>False</code>.</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>cache_dir</code><span className="msb-type">str | os.PathLike[str] | None</span></div>
+    <div className="msb-param-desc">Optional isolated OCI image cache directory to prune instead of the default global cache. Default <code>None</code>.</div>
+  </div>
+</div>
 
 <p className="msb-label">Returns</p>
 
@@ -621,14 +640,42 @@ Metadata for a single image layer.
 
 Summary of cached image data removed by [`Image.prune()`](#image-prune).
 
-| Property | Type | Description |
-|----------|------|-------------|
-| `image_refs_removed` | `int` | Number of image refs removed |
-| `manifests_removed` | `int` | Number of manifests removed |
-| `layers_removed` | `int` | Number of layer blobs removed |
-| `fsmeta_removed` | `int` | Number of fsmeta sidecar files removed |
-| `vmdk_removed` | `int` | Number of VMDK files removed |
-| `bytes_reclaimed` | `int \| None` | Measured bytes reclaimed, or `None` when not measured |
+<p className="msb-label">Properties</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>image_refs_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of image refs removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>manifests_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of manifests removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>layers_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of layer blobs removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>fsmeta_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of fsmeta sidecar files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>vmdk_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of VMDK files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>flat_refs_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of manifest-keyed flat rootfs reference files removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>flat_blobs_removed</code><span className="msb-type">int</span></div>
+    <div className="msb-param-desc">Number of content-addressed flat ext4 rootfs blobs removed</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>bytes_reclaimed</code><span className="msb-type">int | None</span></div>
+    <div className="msb-param-desc">Measured bytes reclaimed, or <code>None</code> when not measured</div>
+  </div>
+</div>
 
 ### DiskImageFormat
 

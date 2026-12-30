@@ -838,6 +838,7 @@ fn from_handle(backend: Arc<dyn Context>, handle: artifact::SnapshotHandle) -> S
         reference: SnapshotReference::path(handle.artifact_path.to_string_lossy()),
         snapshot_id: handle.snapshot_id,
         group: handle.group,
+        group_id: None,
         head_update: handle.head_update,
         digest: handle.digest,
         name: handle.name,

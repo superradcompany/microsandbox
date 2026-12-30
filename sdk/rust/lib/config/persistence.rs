@@ -3,16 +3,20 @@
 use std::{
     collections::BTreeSet,
     fs,
+    num::NonZeroU64,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
+use microsandbox_utils::event_retention::{EventRetention, MIN_EVENT_BUDGET_BYTES};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::GlobalConfigPatch;
+use crate::logs::{EventRecordingSelector, NetworkEventRecording};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
@@ -20,11 +24,53 @@ use crate::{MicrosandboxError, MicrosandboxResult};
 //--------------------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-pub(super) struct ManagedConfig {
+pub(crate) struct ManagedConfig {
     #[serde(default = "ManagedConfig::default_version")]
     version: u64,
     #[serde(default)]
-    pub(super) overrides: GlobalConfigPatch,
+    pub(crate) overrides: GlobalConfigPatch,
+    #[serde(skip)]
+    pub(super) event_settings: FileEventSettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct FileEventSettings {
+    sandbox_defaults: SandboxRecording,
+    events: EventRetentionPatch,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct EventRetentionPatch {
+    #[serde(deserialize_with = "deserialize_event_age")]
+    max_age: Option<Duration>,
+    #[serde(deserialize_with = "deserialize_event_bytes")]
+    max_bytes: Option<NonZeroU64>,
+}
+
+#[derive(Default, Deserialize)]
+struct SandboxRecording {
+    #[serde(default)]
+    events: SandboxEventSettings,
+    #[serde(
+        default,
+        rename = "record_events",
+        deserialize_with = "SandboxRecording::reject_flat_recording"
+    )]
+    _flat_recording: (),
+}
+
+#[derive(Default, Deserialize)]
+struct SandboxEventSettings {
+    #[serde(default, deserialize_with = "deserialize_recording_selectors")]
+    record: Option<Vec<EventRecordingSelector>>,
+}
+
+#[derive(Deserialize)]
+struct ManagedEventSettings {
+    #[serde(default)]
+    overrides: FileEventSettings,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -39,13 +85,27 @@ impl GlobalConfigPatch {
     }
 
     /// Read saved user settings from a specific path, or return an empty patch if it is missing.
-    pub(super) fn load_from(path: &Path) -> MicrosandboxResult<Self> {
-        serde_json::from_value(Self::read_json(path)?).map_err(|error| {
+    pub(crate) fn load_from(path: &Path) -> MicrosandboxResult<Self> {
+        Self::load_with_events(path).map(|(config, _)| config)
+    }
+
+    pub(super) fn load_with_events(path: &Path) -> MicrosandboxResult<(Self, FileEventSettings)> {
+        Self::decode_with_events(path, &Self::read_json(path)?)
+    }
+
+    fn decode_with_events(
+        path: &Path,
+        raw: &Value,
+    ) -> MicrosandboxResult<(Self, FileEventSettings)> {
+        let decode_error = |error: serde_json::Error| {
             MicrosandboxError::InvalidConfig(format!(
                 "failed to parse config `{}`: {error}",
                 path.display()
             ))
-        })
+        };
+        let events = FileEventSettings::deserialize(raw).map_err(decode_error)?;
+        let config = Self::deserialize(raw).map_err(decode_error)?;
+        Ok((config, events))
     }
 
     /// Save this user-config patch to [`super::config_path`].
@@ -55,16 +115,28 @@ impl GlobalConfigPatch {
     }
 
     /// Save this user-config patch as version 1, without filling in defaults.
-    /// Replaces the saved settings with this patch, discarding unrecognized fields.
+    /// Replaces modeled settings, preserving file-only event settings.
     pub(super) fn save_to(&self, path: &Path) -> MicrosandboxResult<()> {
         // Refuse to overwrite an invalid or unsupported saved configuration.
-        Self::load_from(path)?;
+        let raw = Self::read_json(path)?;
+        let (_, events) = Self::decode_with_events(path, &raw)?;
 
         let mut saved = serde_json::to_value(self)?;
         saved
             .as_object_mut()
             .expect("GlobalConfigPatch is an object")
             .insert("version".into(), 1.into());
+        if let Some(selectors) = &events.sandbox_defaults.events.record {
+            let defaults = saved
+                .as_object_mut()
+                .expect("GlobalConfigPatch is an object")
+                .entry("sandbox_defaults")
+                .or_insert_with(|| Value::Object(Map::new()));
+            defaults["events"]["record"] = serde_json::to_value(selectors)?;
+        }
+        if let Some(retention) = raw.get("events") {
+            saved["events"] = retention.clone();
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| {
                 MicrosandboxError::Custom(format!(
@@ -119,7 +191,7 @@ impl GlobalConfigPatch {
 
 impl ManagedConfig {
     /// Internal path injection for tests; production callers use the system path.
-    pub(super) fn load(path: Option<&Path>) -> MicrosandboxResult<Self> {
+    pub(crate) fn load(path: Option<&Path>) -> MicrosandboxResult<Self> {
         let owner_uid = 0;
         // Explicit test paths use the test user's ownership; the system path
         // still requires root. Both paths run the same permission checks.
@@ -143,6 +215,7 @@ impl ManagedConfig {
                 return Ok(Self {
                     version: Self::default_version(),
                     overrides: GlobalConfigPatch::default(),
+                    event_settings: FileEventSettings::default(),
                 });
             }
             Err(error) => {
@@ -157,19 +230,20 @@ impl ManagedConfig {
         Self::validate_permissions(path, _owner_uid)?;
         let mut ignored = BTreeSet::new();
         let mut deserializer = serde_json::Deserializer::from_str(&raw);
-        let config: Self = serde_ignored::deserialize(&mut deserializer, |key| {
+        let invalid_config = |error: serde_json::Error| {
+            MicrosandboxError::InvalidConfig(format!(
+                "invalid managed config `{}`: {error}",
+                path.display()
+            ))
+        };
+        let mut config: Self = serde_ignored::deserialize(&mut deserializer, |key| {
             ignored.insert(key.to_string());
         })
         .and_then(|config| {
             deserializer.end()?;
             Ok(config)
         })
-        .map_err(|error| {
-            MicrosandboxError::InvalidConfig(format!(
-                "invalid managed config `{}`: {error}",
-                path.display()
-            ))
-        })?;
+        .map_err(invalid_config)?;
 
         // Serde also accepts structs as arrays; config files must be objects.
         if !raw.trim_start().starts_with('{') || config.version != 1 {
@@ -178,6 +252,19 @@ impl ManagedConfig {
                 path.display()
             )));
         }
+        ignored.remove("overrides.events");
+        ignored.remove("overrides.sandbox_defaults.events");
+        let mut deserializer = serde_json::Deserializer::from_str(&raw);
+        let events: ManagedEventSettings = serde_ignored::deserialize(&mut deserializer, |key| {
+            let key = key.to_string();
+            if key.starts_with("overrides.events.")
+                || key.starts_with("overrides.sandbox_defaults.events.")
+            {
+                ignored.insert(key);
+            }
+        })
+        .map_err(invalid_config)?;
+        config.event_settings = events.overrides;
         if !ignored.is_empty() {
             tracing::warn!(path = %path.display(), keys = ?ignored,
                 "unrecognized managed config keys were ignored");
@@ -209,7 +296,7 @@ impl ManagedConfig {
         Ok(())
     }
 
-    pub(super) fn path() -> MicrosandboxResult<PathBuf> {
+    pub(crate) fn path() -> MicrosandboxResult<PathBuf> {
         #[cfg(target_os = "macos")]
         {
             Ok(PathBuf::from(
@@ -257,6 +344,72 @@ impl ManagedConfig {
     }
 }
 
+impl FileEventSettings {
+    pub(super) fn network_event_recording(&self) -> Option<NetworkEventRecording> {
+        self.sandbox_defaults
+            .events
+            .record
+            .as_ref()
+            .map(|selectors| NetworkEventRecording::from_selectors(selectors.iter().cloned()))
+    }
+
+    #[cfg(any(all(feature = "local", unix), test))]
+    pub(super) fn retention(&self, managed: &Self) -> EventRetention {
+        let defaults = EventRetention::default();
+        EventRetention {
+            max_age: managed
+                .events
+                .max_age
+                .or(self.events.max_age)
+                .unwrap_or(defaults.max_age),
+            max_bytes: managed
+                .events
+                .max_bytes
+                .or(self.events.max_bytes)
+                .unwrap_or(defaults.max_bytes),
+        }
+    }
+}
+
+impl SandboxRecording {
+    fn reject_flat_recording<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+        Err(serde::de::Error::custom(
+            "sandbox_defaults.record_events has moved to sandbox_defaults.events.record",
+        ))
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+fn deserialize_event_age<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    let age = String::deserialize(deserializer)?;
+    EventRetention::parse_age(&age)
+        .map(Some)
+        .map_err(|error| serde::de::Error::custom(format!("invalid events.max_age: {error}")))
+}
+
+fn deserialize_event_bytes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<NonZeroU64>, D::Error> {
+    let bytes = NonZeroU64::deserialize(deserializer)?;
+    if bytes.get() < MIN_EVENT_BUDGET_BYTES {
+        return Err(serde::de::Error::custom(format!(
+            "events.max_bytes must be at least {MIN_EVENT_BUDGET_BYTES} bytes"
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+fn deserialize_recording_selectors<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<EventRecordingSelector>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -266,6 +419,65 @@ mod tests {
     use crate::config::{GlobalConfig, RegistryAuthEntry, RegistryCredentialStore, RegistryEntry};
 
     use super::*;
+
+    #[test]
+    fn saving_user_preferences_preserves_file_only_event_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        for selectors in [
+            "[]",
+            r#"["network"]"#,
+            r#"[{"category":"network","kind":"secret","outcomes":["blocked_and_terminated","passthrough"]}]"#,
+        ] {
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"sandbox_defaults":{{"events":{{"record":{selectors}}}}},"events":{{"max_age":"12h"}}}}"#
+                ),
+            )
+            .unwrap();
+            let (patch, _) = GlobalConfigPatch::load_with_events(&path).unwrap();
+            patch.save_to(&path).unwrap();
+            let saved = GlobalConfigPatch::read_json(&path).unwrap();
+            assert_eq!(
+                saved["sandbox_defaults"]["events"]["record"],
+                serde_json::from_str::<Value>(selectors).unwrap()
+            );
+            assert_eq!(saved["events"], serde_json::json!({"max_age":"12h"}));
+        }
+    }
+
+    #[test]
+    fn user_and_managed_configs_reject_invalid_event_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        for events in [
+            r#"{"events":{"max_age":"invalid"}}"#,
+            r#"{"events":{"max_bytes":0}}"#,
+            r#"{"events":{"max_bytes":131071}}"#,
+            r#"{"events":{"max_bytes":null}}"#,
+        ] {
+            fs::write(&path, events).unwrap();
+            assert!(GlobalConfigPatch::load_from(&path).is_err(), "{events}");
+
+            fs::write(&path, format!(r#"{{"overrides":{events}}}"#)).unwrap();
+            assert!(ManagedConfig::load(Some(&path)).is_err(), "{events}");
+        }
+    }
+
+    #[test]
+    fn user_and_managed_configs_reject_flat_recording() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        let flat = r#"{"sandbox_defaults":{"record_events":["network"]}}"#;
+        fs::write(&path, flat).unwrap();
+        let error = GlobalConfigPatch::load_from(&path).unwrap_err();
+        assert!(error.to_string().contains("sandbox_defaults.events.record"));
+
+        fs::write(&path, format!(r#"{{"overrides":{flat}}}"#)).unwrap();
+        let error = ManagedConfig::load(Some(&path)).err().unwrap();
+        assert!(error.to_string().contains("sandbox_defaults.events.record"));
+    }
 
     #[cfg(unix)]
     #[test]

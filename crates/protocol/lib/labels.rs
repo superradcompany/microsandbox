@@ -127,6 +127,9 @@ pub enum LabelsResponse {
         /// A compact update can atomically apply live env and workdir changes.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exec_defaults: bool,
+        /// The running runtime can settle exec defaults in both the catalog and guest.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guest_exec_defaults: bool,
     },
     /// Active configuration and its durable confirmation were written.
     Updated {
@@ -204,6 +207,7 @@ mod tests {
             config_delta: true,
             caller_overrides_delta: true,
             exec_defaults: true,
+            guest_exec_defaults: true,
         })
         .unwrap();
         let OriginalResponse::Supported { runtime_boot_id } =

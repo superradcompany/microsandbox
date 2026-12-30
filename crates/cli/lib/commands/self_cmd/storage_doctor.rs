@@ -50,7 +50,7 @@ pub async fn run_doctor_command(mut args: DoctorArgs) -> anyhow::Result<()> {
             args.format.is_none(),
             "provide --sandbox SANDBOX or --all for JSON output"
         );
-        return super::run_doctor(args);
+        return super::run_doctor(args).await;
     }
     anyhow::ensure!(
         !args.fix && !args.yes,

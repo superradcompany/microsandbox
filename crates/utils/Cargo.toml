@@ -15,6 +15,7 @@ http-client = ["dep:ureq"]
 
 [dependencies]
 dirs.workspace = true
+humantime = "2"
 libc.workspace = true
 reflink-copy.workspace = true
 ureq = { workspace = true, optional = true }

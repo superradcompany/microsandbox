@@ -1075,8 +1075,23 @@ mod tests {
         drop(context);
 
         Python::initialize();
+        let globals = {
+            // Python 3.14's asyncio imports can see a partially initialized typing
+            // module while another test imports the SDK types.
+            let _guard = crate::helpers::tests::PYTHON_TYPES_LOCK.lock().unwrap();
+            Python::attach(|py| {
+                let globals = PyDict::new(py);
+                py.run(
+                    c"import asyncio\nfrom pathlib import Path",
+                    Some(&globals),
+                    None,
+                )
+                .unwrap();
+                globals.unbind()
+            })
+        };
         Python::attach(|py| {
-            let globals = PyDict::new(py);
+            let globals = globals.bind(py);
             globals
                 .set_item(
                     "resources",
@@ -1093,8 +1108,6 @@ mod tests {
             globals.set_item("descriptor", descriptor).unwrap();
             let script = CString::new(
                 r#"
-import asyncio
-from pathlib import Path
 async def check():
     document = Path(path) / 'snapshot.json'
     document.unlink()
@@ -1119,7 +1132,7 @@ asyncio.run(check())
 "#,
             )
             .unwrap();
-            py.run(&script, Some(&globals), None).unwrap();
+            py.run(&script, Some(globals), None).unwrap();
         });
     }
 }

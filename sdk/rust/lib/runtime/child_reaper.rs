@@ -1,12 +1,14 @@
-//! Linux child collection that survives replacement of SIGCHLD and Tokio shutdown.
+//! Unix child collection independent of the host signal handler and Tokio shutdown.
 
+use std::io;
+use std::process::Child;
 use std::sync::{OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use tokio::process::Child;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
+#[cfg(target_os = "linux")]
 use super::child_exit::ChildExit;
 use super::handle::ProcessHandle;
 
@@ -15,7 +17,8 @@ use super::handle::ProcessHandle;
 //--------------------------------------------------------------------------------------------------
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-static FALLBACK: OnceLock<Option<mpsc::Sender<Work>>> = OnceLock::new();
+static FALLBACK: OnceLock<mpsc::Sender<Work>> = OnceLock::new();
+static FALLBACK_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -28,6 +31,7 @@ enum Work {
 }
 
 /// Dropping an unpolled or cancelled task must transfer, rather than lose, its responsibility.
+#[cfg(target_os = "linux")]
 struct Handoff(Option<Work>);
 
 //--------------------------------------------------------------------------------------------------
@@ -63,9 +67,10 @@ impl Work {
         }
     }
 
+    #[cfg(target_os = "linux")]
     async fn observe(&self) -> Option<ChildExit> {
         match self {
-            Self::Released(child) => ChildExit::observe(child),
+            Self::Released(child) => Some(ChildExit::observe(child.id())),
             Self::Retained(weak) => {
                 let handle = weak.upgrade()?;
                 let process = handle.lock().await;
@@ -75,6 +80,7 @@ impl Work {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Handoff {
     async fn reap(mut self) {
         let work = self.0.as_mut().expect("pending collection");
@@ -85,6 +91,10 @@ impl Handoff {
             };
             loop {
                 // Never hold the process mutex or a strong resource reference while waiting.
+                if matches!(exit, ChildExit::Poll) {
+                    // Drop hands off to the shared polling thread.
+                    return;
+                }
                 let notified = exit.wait().await;
                 if work.collect() {
                     break;
@@ -104,6 +114,7 @@ impl Handoff {
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 impl Drop for Handoff {
     fn drop(&mut self) {
         if let Some(work) = self.0.take() {
@@ -131,6 +142,7 @@ pub(super) fn retained(handle: Weak<Mutex<ProcessHandle>>) {
     schedule(Work::Retained(handle), Handle::try_current().ok());
 }
 
+#[cfg(target_os = "linux")]
 fn schedule(work: Work, runtime: Option<Handle>) {
     let handoff = Handoff(Some(work));
     let Some(runtime) = runtime.or_else(|| Handle::try_current().ok()) else {
@@ -139,23 +151,32 @@ fn schedule(work: Work, runtime: Option<Handle>) {
     runtime.spawn(handoff.reap());
 }
 
-fn enqueue(work: Work) {
-    let sender = FALLBACK.get_or_init(|| {
+#[cfg(not(target_os = "linux"))]
+fn schedule(work: Work, _runtime: Option<Handle>) {
+    enqueue(work);
+}
+
+/// Ensure drop can always hand off an unreaped child, including after Tokio shuts down.
+pub(super) fn prepare() -> io::Result<()> {
+    if FALLBACK.get().is_some() {
+        return Ok(());
+    }
+    let _init = FALLBACK_INIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if FALLBACK.get().is_none() {
         let (sender, receiver) = mpsc::channel();
-        match std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("msb-reaper".into())
-            .spawn(move || fallback_loop(receiver))
-        {
-            Ok(_) => Some(sender),
-            Err(error) => {
-                tracing::error!(%error, "cannot start child reaper; using Tokio orphan cleanup");
-                None
-            }
-        }
-    });
-    if let Some(sender) = sender
-        && sender.send(work).is_err()
-    {
+            .spawn(move || fallback_loop(receiver))?;
+        let _ = FALLBACK.set(sender);
+    }
+    Ok(())
+}
+
+fn enqueue(work: Work) {
+    let sender = FALLBACK.get().expect("child reaper prepared before spawn");
+    if sender.send(work).is_err() {
         tracing::error!("child reaper stopped unexpectedly");
     }
 }
@@ -190,5 +211,5 @@ fn fallback_loop(receiver: mpsc::Receiver<Work>) {
 // Tests
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

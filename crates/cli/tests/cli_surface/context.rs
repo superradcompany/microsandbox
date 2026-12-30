@@ -176,6 +176,27 @@ fn prohibited_selection_is_visible_but_cannot_be_used() {
 }
 
 #[test]
+fn catalog_commands_report_invalid_database_max_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut command = command(dir.path(), &["ls"]);
+    command.env("MSB_BACKEND", "local");
+
+    std::fs::write(&path, r#"{"database":{"max_connections":1}}"#).unwrap();
+    let valid = command.output().unwrap();
+    assert!(valid.status.success(), "{valid:?}");
+
+    std::fs::write(&path, r#"{"database":{"max_connections":0}}"#).unwrap();
+    let invalid = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert_eq!(invalid.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("invalid config: database.max_connections must be at least 1"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn cloud_context_uses_explicit_selection_without_contacting_the_endpoint() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -262,6 +283,32 @@ fn explicit_flags_override_ambient_selection_without_exposing_credentials() {
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("MSB_API_KEY"));
     assert!(!dir.path().join("runtime").exists());
+}
+
+#[test]
+fn remote_sandbox_events_report_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    for arguments in [
+        &["--remote", "events"][..],
+        &["--remote", "events", "web"],
+        &["sandbox", "--remote", "events"],
+        &["sandbox", "--remote", "events", "web"],
+    ] {
+        let output = command(dir.path(), arguments)
+            .env("MSB_API_KEY", "fixture")
+            .env("MSB_API_URL", "http://127.0.0.1:1")
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("sandbox events are unavailable in the cloud"),
+            "{error}"
+        );
+        assert!(output.stdout.is_empty());
+        assert!(!dir.path().join("runtime").exists());
+    }
 }
 
 #[test]

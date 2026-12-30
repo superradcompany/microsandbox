@@ -2,7 +2,7 @@
 
 use clap::Args;
 
-use super::common::{self, SandboxOpts, apply_sandbox_opts, apply_sandbox_opts_after_config};
+use super::common::{self, SandboxOpts, apply_sandbox_opts};
 use crate::{sandbox_config, ui};
 
 //--------------------------------------------------------------------------------------------------
@@ -44,14 +44,16 @@ pub async fn run(
         args.sandbox.log_level = Some(log_level.to_string());
     }
 
-    let resolved = sandbox_config::resolve(&args.sandbox.config)?;
-    let builder = resolved.apply(common::selected_context()?.sandboxes().builder(&name))?;
+    let resolved = sandbox_config::resolve_for_launch(&args.sandbox)?;
+    let context = common::selected_context()?;
+    let is_local = context.as_local().is_some();
+    let builder = resolved.apply(context.sandboxes().builder(&name))?;
     let (builder, display_label) = args
         .snapshot
         .apply(&resolved, args.image.as_deref(), builder)
         .await?;
     let builder = if resolved.loaded() {
-        apply_sandbox_opts_after_config(builder, &args.sandbox)?
+        resolved.apply_cli_options(builder, &args.sandbox)?
     } else {
         apply_sandbox_opts(builder, &args.sandbox)?
     };
@@ -79,7 +81,13 @@ pub async fn run(
         }
         Ok(Err(e)) => {
             display.finish();
-            return Err(e.into());
+            return Err(common::render_create_sandbox_error(
+                is_local,
+                e,
+                &name,
+                is_named,
+                &args.sandbox,
+            ));
         }
         Err(e) => {
             display.finish();

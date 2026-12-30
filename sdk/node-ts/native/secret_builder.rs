@@ -1,7 +1,9 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use microsandbox_network::builder::SecretBuilder as RustSecretBuilder;
+use microsandbox_network::builder::{
+    SecretBuilder as RustSecretBuilder, SecretsBuilder as RustSecretsBuilder,
+};
 use microsandbox_network::secrets::config::SecretEntry as RustSecretEntry;
 
 //--------------------------------------------------------------------------------------------------
@@ -51,6 +53,12 @@ pub struct JsSecretSubstitution {
 #[napi(js_name = "SecretBuilder")]
 pub struct JsSecretBuilder {
     inner: Option<RustSecretBuilder>,
+}
+
+/// Fluent builder for sandbox-wide secret defaults.
+#[napi(js_name = "SecretsBuilder")]
+pub struct JsSecretsBuilder {
+    inner: Option<RustSecretsBuilder>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -199,6 +207,40 @@ impl JsSecretBuilder {
         })?;
         b.build()
             .map_err(|error| crate::error::to_napi_error(error.into()))
+    }
+}
+
+#[napi]
+impl JsSecretsBuilder {
+    /// Allow a host to receive unchanged secret placeholders by default. Repeated calls add hosts.
+    #[napi(js_name = "allowPlaceholdersFor")]
+    pub fn allow_placeholders_for(&mut self, host: String) -> Result<&Self> {
+        let previous = self.take_inner_builder()?;
+        self.inner = Some(previous.allow_placeholders_for(host));
+        Ok(self)
+    }
+
+    /// Set the default action for placeholders that cannot be substituted or passed through.
+    #[napi(js_name = "violationAction")]
+    pub fn violation_action(&mut self, action: String) -> Result<&Self> {
+        let action = parse_violation_action(&action)?;
+        let previous = self.take_inner_builder()?;
+        self.inner = Some(previous.violation_action(action));
+        Ok(self)
+    }
+}
+
+impl JsSecretsBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Some(RustSecretsBuilder::default()),
+        }
+    }
+
+    pub(crate) fn take_inner_builder(&mut self) -> Result<RustSecretsBuilder> {
+        self.inner
+            .take()
+            .ok_or_else(|| napi::Error::from_reason("SecretsBuilder already consumed"))
     }
 }
 

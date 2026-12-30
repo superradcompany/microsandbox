@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
@@ -311,16 +311,15 @@ fn replace_file(path: &Path, contents: &str) -> io::Result<()> {
     if replaced.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
-    replaced?;
-
-    if let Err(e) = File::open(dir).and_then(|dir| dir.sync_all()) {
-        eprintln!("agentd: failed to sync {}: {e}", dir.display());
-    }
-    Ok(())
+    replaced
 }
 
 /// Writes `contents` to a new file at `tmp_path` with `path`'s owner and mode,
-/// and syncs it.
+/// and flushes its data blocks before rename.
+///
+/// `sync_data()` prevents a VMM crash/kill from committing a zero-length
+/// renamed upper-layer file over the lower-layer system CA bundle when ext4's
+/// `auto_da_alloc` does not trigger (`new.inode == NULL`).
 fn write_temp(tmp_path: &Path, path: &Path, contents: &str) -> io::Result<()> {
     match fs::remove_file(tmp_path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -343,7 +342,7 @@ fn write_temp(tmp_path: &Path, path: &Path, contents: &str) -> io::Result<()> {
         Err(_) => {}
     }
     file.write_all(contents.as_bytes())?;
-    file.sync_all()
+    file.sync_data()
 }
 
 #[cfg(test)]

@@ -36,6 +36,14 @@ pub const MAX_BULK_RECORD_PAYLOAD: u32 = DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD;
 /// Default receive window granted to one bulk flow.
 pub const DEFAULT_BULK_WINDOW: u64 = 8 * 1024 * 1024;
 
+/// Default receive window granted to one filesystem bulk flow.
+///
+/// Doubles [`DEFAULT_BULK_WINDOW`] to keep high bandwidth-delay-product links
+/// (e.g. WAN cloud relays) saturated without letting one flow occupy the entire
+/// 32 MiB aggregate lane budget. TCP retains [`DEFAULT_BULK_WINDOW`] for
+/// interactive latency and fairness.
+pub const DEFAULT_FILESYSTEM_BULK_WINDOW: u64 = 16 * 1024 * 1024;
+
 /// Largest receive window generation 8 permits.
 pub const MAX_BULK_WINDOW: u64 = 32 * 1024 * 1024;
 
@@ -312,8 +320,21 @@ impl BulkFlow {
 
 impl BulkOffer {
     /// Build the default offer for a filesystem read.
+    ///
+    /// Uses [`DEFAULT_BULK_WINDOW`] so callers stay compatible with older peers
+    /// whose per-flow queues are bounded to 8 MiB. Callers that negotiated a
+    /// larger window via `Ready.fs_stream_buffer_bytes` should use
+    /// [`Self::filesystem_read_with_window`].
     pub fn filesystem_read() -> Self {
         Self::new(DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD, DEFAULT_BULK_WINDOW)
+    }
+
+    /// Build a filesystem read offer with an explicit initial receive window.
+    pub fn filesystem_read_with_window(guest_to_host_credit_limit: u64) -> Self {
+        Self::new(
+            DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD,
+            guest_to_host_credit_limit,
+        )
     }
 
     /// Build the default offer for a filesystem write.
@@ -713,12 +734,25 @@ mod tests {
             DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD
         );
         assert_eq!(
+            BulkOffer::filesystem_read().guest_to_host_credit_limit,
+            DEFAULT_BULK_WINDOW
+        );
+        assert_eq!(
+            BulkOffer::filesystem_read_with_window(DEFAULT_FILESYSTEM_BULK_WINDOW)
+                .guest_to_host_credit_limit,
+            DEFAULT_FILESYSTEM_BULK_WINDOW
+        );
+        assert_eq!(
             BulkOffer::filesystem_write().max_record_payload,
             DEFAULT_FILESYSTEM_BULK_RECORD_PAYLOAD
         );
         assert_eq!(
             BulkOffer::tcp().max_record_payload,
             DEFAULT_BULK_RECORD_PAYLOAD
+        );
+        assert_eq!(
+            BulkOffer::tcp().guest_to_host_credit_limit,
+            DEFAULT_BULK_WINDOW
         );
     }
 

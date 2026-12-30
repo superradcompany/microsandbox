@@ -630,9 +630,21 @@ fn check_busy_published_client(
                         }
                         Err(error) => panic!("connecting busy published TCP request: {error}"),
                     };
-                    stream
-                        .set_write_timeout(Some(Duration::from_millis(2)))
-                        .unwrap();
+                    if let Err(error) = stream.set_write_timeout(Some(Duration::from_millis(2))) {
+                        if matches!(
+                            error.kind(),
+                            // macOS returns EINVAL (InvalidInput) from SO_SNDTIMEO when the
+                            // reserved listener resets the socket right after connect_timeout.
+                            std::io::ErrorKind::InvalidInput
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::NotConnected
+                        ) {
+                            continue;
+                        }
+                        panic!("configuring busy published TCP write timeout: {error}");
+                    }
                     if let Err(error) = stream.write_all(b"ping") {
                         if matches!(
                             error.kind(),

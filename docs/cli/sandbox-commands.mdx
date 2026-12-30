@@ -6,7 +6,7 @@ description: Create, run, connect to, and remove microVM sandboxes with the micr
 icon: "cube"
 ---
 
-Use mutually exclusive `--local` / `--remote` to select a destination for this command. Explicit flags override profile/environment selection while preserving managed backend restrictions; see [selection and credentials](/cloud/connect#explicit-cli-selection).
+Use mutually exclusive `--local` / `--remote` to select a destination for this command. Explicit flags override profile/environment selection while preserving managed backend restrictions; see [selection and credentials](/cloud/overview#explicit-cli-selection).
 
 Use the short form, such as `msb run`. `msb sandbox run` and `msb sbx run` accept the same arguments.
 
@@ -55,6 +55,10 @@ msb exec devbox -- python -c "print('hello')"
 
 # Publish on all IPv4 host interfaces instead of the default 127.0.0.1
 msb run --name public-api -p 0.0.0.0:8000:8000 python
+
+# Stream a stdio protocol over piped stdin/stdout (such as an ACP agent launched by an IDE)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+  | msb run --from-snapshot agent-ready --stream -- acp
 ```
 </CodeGroup>
 
@@ -95,6 +99,7 @@ Common flags:
 | `-d`, `--detach` | Run the resolved image command in the background and print the sandbox name |
 | `--no-tty` | Disable PTY allocation and run non-interactively |
 | `--no-stdin` | Leave host input untouched and give the command EOF; disables automatic terminal mode and conflicts with `--tty` |
+| `--stream` | Forward stdin and flush output incrementally without a PTY; requires piped stdin or `--no-stdin`, conflicts with `--tty` and `--detach`, and is unsupported for init-owned workloads (use `msb exec --stream` instead) |
 | `--replace` | Replace an existing sandbox with the same name |
 | `--no-net` | Disable network access |
 | `--deployment-profile` | Select `single-tenant` or `multi-tenant` host-runtime isolation; managed backends may override it |
@@ -102,6 +107,8 @@ Common flags:
 | `--net-rule` | Add a network policy rule |
 | `--net-nat64-prefix` | Add a NAT64 `/96` prefix for network policy classification |
 | `--net-strict[=BOOL]` | Enabled by default; use `--net-strict false` to opt out. Require hostname-based network allows to use inspectable request authority. Non-intercepted HTTPS fails closed when only a hostname rule allows it |
+| `--tls-intercept` | Enable TLS interception for HTTPS traffic |
+| `--tls-intercept-port` | TCP port to apply TLS interception on (default: `443`). Repeatable; enables TLS interception and replaces `network.tls.intercepted_ports` |
 | `--proxy` | Route eligible outbound traffic through an `http://IP:PORT`, `socks4://IP:PORT`, or `socks5://IP:PORT` proxy. Local-only. See [Proxies](#outbound-proxy) |
 | `--socks4-user-id` | Optional SOCKS4 user ID. Requires a `socks4://` proxy |
 | `--socks5-username`, `--socks5-password-env`, `--socks5-password-store` | SOCKS5 username and exactly one password source: a host environment variable or a host secret-store reference |
@@ -219,6 +226,8 @@ The host kernel caps the queue at its own limit: `net.core.somaxconn` on Linux (
 <Tooltip tip="VSock routes connect to IPC on the computer running the local backend and are unavailable on our managed cloud or multi-tenant deployments."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 Use the repeatable `--vsock HOST_PATH:PORT[/stream|/dgram]` flag to expose a host Unix socket or local Windows named pipe on guest host CID `2`. Stream is the default. Datagram routes preserve message boundaries and are unavailable on Windows.
+
+For reusable routes, set [vsock in a Sandboxfile](/cli/configuration#vsock-routes).
 
 See [Host sockets](/networking/host-sockets) for guest connection details, limits, and SDK examples.
 
@@ -347,13 +356,17 @@ msb create --replace-with-timeout 0 python --name worker    # SIGKILL immediatel
 
 ## msb snap restore
 
-This deprecated interface restores into a new sandbox using its existing 0.7.x grammar and flags. Use [create/run with `--from-snapshot`](#start-from-a-snapshot) for the canonical local launch workflow. Disk snapshots boot fresh; full snapshots resume execution. Cloud supports the existing disk restore path. Use `msb exec` to run new commands. The existing `msb restore`, `msb sandbox restore`, and `msb sbx restore` forms accept the same legacy flags.
+This deprecated interface restores into a new sandbox using its existing 0.7.x grammar and flags. Use [create/run with `--from-snapshot`](#start-from-a-snapshot) for the canonical local launch workflow. Disk snapshots boot fresh; full snapshots resume execution. Cloud supports the existing disk restore path. Use `msb exec` to run new commands, or pass `--stream -- COMMAND` to stream one command right after restore. The existing `msb restore`, `msb sandbox restore`, and `msb sbx restore` forms accept the same legacy flags.
 
 <CodeGroup>
 ```bash Shell
 msb snap restore devbox:ready --name worker --cow-mem
 msb exec worker -- echo hello
 msb snap restore ./saved.msb --name disk-copy --disk-only
+
+# Stream a stdio protocol after restore over piped stdin/stdout (e.g., launched by an IDE)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+  | msb snap restore agent:ready --name agent --stream -- acp
 ```
 </CodeGroup>
 
@@ -387,12 +400,14 @@ msb snap restore ./saved.msb --name disk-copy --disk-only
 | `--max-duration` | Destination sandbox lifetime bound, e.g. `10m` |
 | `--idle-timeout` | Destination inactivity bound, e.g. `2m` |
 | `-q`, `--quiet` | Hide progress, but not unavailable-resource warnings |
+| `--stream` | Run the command after `--` in the restored sandbox, forwarding stdin and flushing output incrementally without a PTY; requires a command and piped stdin or `--no-stdin` |
+| `--no-stdin` | Give the streamed command EOF and leave host input untouched; requires `--stream` |
 
 Progress is shown by default. Memory preparation has no fixed timeout and does not consume the activation timeout.
 
 Full restore must keep captured CPU and memory settings and cannot apply a guest security profile. Use `--disk-only` to change them.
 
-Network flags replace the destination policy. `--net-rule` requires `--net-default` or `--no-net`; omitting all policy flags keeps configured defaults. Restore requires a new name and does not accept a startup command.
+Network flags replace the destination policy. `--net-rule` requires `--net-default` or `--no-net`; omitting all policy flags keeps configured defaults. Restore requires a new name. It runs a command only with `--stream`. The restored sandbox keeps running after the streamed command exits, and `msb` exits with the command's exit code.
 
 Supply host resources explicitly when restoring or forking. `-v /host/path:/guest/path` maps a host directory; `-v /guest/path` selects a private captured disk.
 
@@ -762,7 +777,9 @@ msb exec --user 1000:1000 --rlimit memlock=67108864 devbox -- ./worker
 </CodeGroup>
 
 <Tip>
-  The CLI auto-detects whether stdin is a terminal. When interactive, `msb exec` uses `attach` mode (TTY, line editing). When piped, it forwards input while the command runs and captures output until the command exits. Use `--no-tty` to force captured, non-interactive execution even from a terminal; terminal input is not forwarded in that mode.
+  The CLI auto-detects whether stdin is a terminal. When interactive, `msb exec` uses `attach` mode (TTY, line editing). When stdin is piped, it forwards input while the command runs and captures output until the command exits. Use `--no-tty` to capture output in non-interactive mode while leaving terminal input untouched.
+
+  In attach mode, redirect stdout to a file or pipe to capture guest output while keeping terminal input interactive.
 </Tip>
 
 Use `--stream` for an ongoing conversation with a guest process, such as an ACP agent. It returns output as it arrives instead of waiting for command completion. Piped commands can exit or time out while the host input pipe is still open. Commands that read until EOF, such as `cat`, still need their input closed to finish normally.
@@ -874,6 +891,61 @@ The `s` field in JSON output identifies the source:
   If startup failed, logs include the failure stage and a troubleshooting hint.
 </Tip>
 
+<span id="msb-sandbox-events" />
+
+## msb events
+
+Read recorded events from every sandbox in the selected local home. Pass a
+sandbox name to read only its events. Event streaming is available on local
+Linux and macOS hosts. Selecting cloud returns an unsupported-operation error.
+The grouped form `msb sandbox events` is equivalent.
+Use `--record-events network` at creation to record network policy denials.
+See [Network policy events](/sandboxes/events#network-policy-events).
+
+```bash
+msb events web --follow
+msb events --category network --follow
+msb events --since 10m --json
+```
+
+`--follow` replays retained events, then waits for new ones until you press
+Ctrl-C. With no name, it also discovers new sandboxes with recording enabled.
+The combined output can interleave entries from different sandboxes. Retained
+events can be read by name even after the sandbox has been deleted.
+Use `--category network` to view only network events. Repeat `--category` or
+pass a comma-separated list to include multiple categories. Omit the filter to
+see every recorded category.
+
+Use `--since` with an RFC 3339 timestamp or a relative duration such as `10m`.
+`--from-cursor <cursor>` resumes a named sandbox after a retained event. Pass
+the sandbox name and the cursor from `--json` output.
+`--json` emits one event per line. Filter on top-level fields such as
+`category`, `kind`, and `outcome`. Event-specific fields are in `details`.
+`run_id` is present when the runtime recorded it.
+
+<Accordion title="JSON example">
+
+```json
+{
+  "version": 1,
+  "sandbox": "web",
+  "run_id": 42,
+  "timestamp_ms": 1797033600000,
+  "cursor": "<opaque cursor>",
+  "category": "network",
+  "outcome": "denied",
+  "kind": "dns",
+  "details": {
+    "destination": "blocked.example",
+    "direction": "egress",
+    "protocol": "udp",
+    "reason": "query_policy"
+  }
+}
+```
+
+</Accordion>
+
 <a id="msb-ls"></a>
 
 <span id="msb-sandbox-list" />
@@ -925,7 +997,7 @@ msb ps --format json      # JSON output
 | `--format` | Output format (`json`) |
 | `-q`, `--quiet` | Show only sandbox names |
 
-`CPUS` and `MEM` show current allocation / maximum resize capacity. For measured usage, use [`msb metrics`](#msb-metrics).
+For local sandboxes, the `COMMAND` column and the JSON `command` field show the command a running sandbox was launched with, including arguments passed after `--`. Both outputs show `-` when command details are unavailable (such as for cloud sandboxes or sandboxes without a configured command). `CPUS` and `MEM` show current allocation / maximum resize capacity. For measured usage, use [`msb metrics`](#msb-metrics).
 
 <span id="msb-sandbox-metrics" />
 

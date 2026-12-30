@@ -14,7 +14,10 @@ use crate::context::{
     sandbox::{LogStream, MetricsStream, SandboxIdentity, SandboxOps, SandboxRecordPage},
 };
 use crate::error::{Operation, UnsupportedReason};
-use crate::logs::{BootError, LogEntry, LogOptions, LogStreamOptions};
+use crate::logs::{
+    BootError, EventStream, EventStreamOptions, EventStreamScope, LogEntry, LogOptions,
+    LogStreamOptions,
+};
 use crate::sandbox::metrics::SandboxMetrics;
 use crate::sandbox::{
     OciRootfsSource, RestartOptions, RootfsSource, Sandbox, SandboxBuilder, SandboxConfig,
@@ -92,7 +95,7 @@ enum CloudCreateSpec<'a> {
 /// Wire shape of the cloud's registry-credential selection.
 ///
 /// `auto` is expressed by omitting the field.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub(in crate::context) enum CloudRegistrySelection {
     /// Pull anonymously, even when a stored credential matches the registry.
@@ -106,6 +109,19 @@ pub(in crate::context) enum CloudRegistrySelection {
         /// Registry password or access token.
         password: String,
     },
+}
+
+impl std::fmt::Debug for CloudRegistrySelection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloudRegistrySelection::Anonymous => f.write_str("Anonymous"),
+            CloudRegistrySelection::Inline { username, .. } => f
+                .debug_struct("Inline")
+                .field("username", username)
+                .field("password", &"[redacted]")
+                .finish(),
+        }
+    }
 }
 
 /// Fields used by SDK operations from the sandbox's spec as returned by the API.
@@ -239,6 +255,10 @@ impl RemoteContext {
                 ));
             }
             names.insert(name.clone());
+        }
+
+        if let Some(reference) = config.snapshot_reference.take() {
+            config.snapshot_reference = Some(self.resolve_restore_reference(reference).await?);
         }
 
         // Validate the whole request before provisioning anything. Only the default
@@ -591,6 +611,21 @@ impl SandboxOps for RemoteContext {
         Box::pin(async move { RemoteContext::log_stream(self, name, opts).await })
     }
 
+    fn event_stream<'a>(
+        &'a self,
+        _scope: EventStreamScope<'a>,
+        _opts: &'a EventStreamOptions,
+    ) -> BoxFuture<'a, MicrosandboxResult<EventStream>> {
+        Box::pin(async {
+            Err(MicrosandboxError::unsupported(
+                Operation::SandboxEventStream,
+                UnsupportedReason::NotAvailable(
+                    "sandbox events are unavailable in the cloud".into(),
+                ),
+            ))
+        })
+    }
+
     fn follow_logs<'a>(
         &'a self,
         _backend: Arc<dyn Context>,
@@ -743,7 +778,7 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
             Some(reference) => {
                 let CloudCreateSandboxRequest::Oci {
                     sandbox,
-                    resources,
+                    mut resources,
                     pull_policy,
                     ..
                 } = CloudCreateSandboxRequest::from(config.spec)
@@ -754,10 +789,14 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
                     ));
                 };
 
+                if let Some(growth_mib) = config.snapshot_root_growth_mib {
+                    resources.disk_size_mib = Some(growth_mib);
+                }
+
                 CloudCreateSandboxRequest::DiskSnapshot {
                     sandbox,
                     disk_snapshot_ref: cloud_reference(reference)?,
-                    resources: resources.into(),
+                    resources,
                     pull_policy,
                 }
             }
@@ -902,6 +941,9 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         )
     };
 
+    if config.records_network_policy_events() {
+        return Err(unsupported("record_events (local-only)"));
+    }
     if config.spec.resources.nested_virt == Some(true) {
         return Err(unsupported("nested_virt (local-only)"));
     }
@@ -955,6 +997,10 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     }
     if config.spec.network.nat64_prefixes != NetworkSpec::default().nat64_prefixes {
         return Err(unsupported("network.nat64_prefixes"));
+    }
+
+    if config.spec.network.tcp_nagle.is_some() {
+        return Err(unsupported("network.tcp_nagle (local-only)"));
     }
 
     let http = &config.spec.network.http;
@@ -1031,7 +1077,9 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
     }
     if config.snapshot_reference.is_some() {
         match &config.spec.image {
-            RootfsSource::Oci(oci) if oci.reference.is_empty() && oci.root_disk.is_none() => {}
+            RootfsSource::Oci(oci)
+                if oci.reference.is_empty()
+                    && matches!(oci.root_disk, None | Some(RootDisk::Managed { .. })) => {}
             _ => return Err(unsupported("rootfs with from_snapshot")),
         }
     }
@@ -1247,7 +1295,7 @@ mod tests {
   "slug": "spec-decode-abc123",
   "status": "running",
   "compute": {
-    "type": "standard"
+    "type": "performance"
   },
   "status_reason": null,
   "ephemeral": false,
@@ -1311,6 +1359,31 @@ mod tests {
 
         assert_eq!(backend.default_stop_timeout(), Duration::from_secs(360));
         assert!(!backend.should_force_kill_after_stop_timeout());
+    }
+
+    #[tokio::test]
+    async fn cloud_sandbox_handles_report_event_streaming_as_unsupported() {
+        let backend =
+            Arc::new(test_support::cloud_backend("http://127.0.0.1:1", "test-key").unwrap());
+        let cloud: CloudCreateSandboxResponse =
+            serde_json::from_str(CLOUD_SANDBOX_RESPONSE_FIXTURE).unwrap();
+        let config = sandbox_config_from_cloud(&cloud).unwrap();
+        let record = SandboxRecord::from_cloud(backend.clone(), cloud.clone()).unwrap();
+        let sandbox = Sandbox::from_cloud(backend, cloud, config);
+        let opts = EventStreamOptions::default();
+
+        for result in [
+            record.event_stream(&opts).await,
+            sandbox.event_stream(&opts).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(MicrosandboxError::Unsupported {
+                    op: Operation::SandboxEventStream,
+                    reason: UnsupportedReason::NotAvailable(_),
+                })
+            ));
+        }
     }
 
     type ConfigMutation = fn(&mut SandboxConfig);
@@ -1572,6 +1645,12 @@ mod tests {
                 }
                 assert_unsupported_config_field(config, "network.http.deny_response (local-only)");
             }
+        }
+
+        for nagle in [true, false] {
+            let mut config = base_cloud_config();
+            config.spec.network.tcp_nagle = Some(nagle);
+            assert_unsupported_config_field(config, "network.tcp_nagle (local-only)");
         }
     }
 
@@ -2162,7 +2241,12 @@ mod tests {
         .unwrap();
         let retained =
             crate::context::derive_remote_from_options_json(source.as_ref(), "{}").unwrap();
-        let standard = crate::context::derive_remote_from_options_json(
+        let performance = crate::context::derive_remote_from_options_json(
+            retained.as_ref(),
+            r#"{"computeType":"performance"}"#,
+        )
+        .unwrap();
+        let legacy_alias = crate::context::derive_remote_from_options_json(
             retained.as_ref(),
             r#"{"computeType":"standard"}"#,
         )
@@ -2171,7 +2255,8 @@ mod tests {
         for (context, expected) in [
             (&source, "shared"),
             (&retained, "shared"),
-            (&standard, "standard"),
+            (&performance, "performance"),
+            (&legacy_alias, "performance"),
         ] {
             for config in [
                 base_cloud_config(),
@@ -2317,19 +2402,43 @@ mod tests {
     }
 
     #[test]
-    fn cloud_snapshot_restore_rejects_rootfs_overrides_in_manual_configs() {
+    fn cloud_snapshot_restore_allows_managed_disk_grow_and_rejects_other_rootfs_overrides() {
         let mut image_config = base_cloud_config();
         image_config.snapshot_reference = Some(SnapshotReference::id("snapshot-id"));
         assert_unsupported_config_field(image_config, "rootfs with from_snapshot");
 
-        let mut disk_config = base_cloud_config();
-        disk_config.snapshot_reference = Some(SnapshotReference::id("snapshot-id"));
-        let RootfsSource::Oci(oci) = &mut disk_config.spec.image else {
+        let mut grow_config = base_cloud_config();
+        grow_config.snapshot_reference = Some(SnapshotReference::id("snapshot-id"));
+        let RootfsSource::Oci(oci) = &mut grow_config.spec.image else {
             panic!("fixture must use an OCI image");
         };
         oci.reference.clear();
         oci.root_disk = Some(RootDisk::managed(8192));
-        assert_unsupported_config_field(disk_config, "rootfs with from_snapshot");
+        let req = CloudCreateBody::try_from(grow_config).unwrap();
+        assert_eq!(req.spec.snapshot_disk_size_mib(), Some(Some(8192)));
+        let json = serde_json::to_value(req).unwrap();
+        assert_eq!(json["resources"]["disk_size_mib"], 8192);
+
+        let mut root_growth_config =
+            base_snapshot_cloud_config(SnapshotReference::id("snapshot-id"));
+        root_growth_config.snapshot_root_growth_mib = Some(4096);
+        let req = CloudCreateBody::try_from(root_growth_config).unwrap();
+        assert_eq!(req.spec.snapshot_disk_size_mib(), Some(Some(4096)));
+        let json = serde_json::to_value(req).unwrap();
+        assert_eq!(json["resources"]["disk_size_mib"], 4096);
+
+        let mut flat_config = base_cloud_config();
+        flat_config.snapshot_reference = Some(SnapshotReference::id("snapshot-id"));
+        let RootfsSource::Oci(oci) = &mut flat_config.spec.image else {
+            panic!("fixture must use an OCI image");
+        };
+        oci.reference.clear();
+        oci.root_disk = Some(RootDisk::Flat {
+            fstype: None,
+            size_mib: Some(8192),
+            clone: microsandbox_types::FlatClone::default(),
+        });
+        assert_unsupported_config_field(flat_config, "rootfs with from_snapshot");
     }
 
     #[test]
@@ -2539,6 +2648,25 @@ mod tests {
         // The credentials ride only in the registry section of the body.
         let body = serde_json::to_string(&json).unwrap();
         assert_eq!(body.matches("\"p\"").count(), 1);
+    }
+
+    #[test]
+    fn cloud_registry_selection_debug_redacts_password() {
+        let selection = CloudRegistrySelection::Inline {
+            username: "builder".into(),
+            password: "sentinel-cloud-registry-password".into(),
+        };
+
+        let debug = format!("{selection:?}");
+        assert!(debug.contains("builder"));
+        assert!(
+            !debug.contains("sentinel-cloud-registry-password"),
+            "{debug}"
+        );
+
+        let json = serde_json::to_value(&selection).unwrap();
+        assert_eq!(json["mode"], "inline");
+        assert_eq!(json["password"], "sentinel-cloud-registry-password");
     }
 
     #[test]
@@ -2771,9 +2899,10 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[tokio::test]
-    async fn cloud_create_request_accepts_tls_enabled_by_secret_helper() {
+    async fn cloud_create_request_preserves_secret_passthrough_defaults() {
         let config = SandboxBuilder::new("agent-1")
             .image("python:3.12")
+            .secrets(|s| s.allow_placeholders_for("api.anthropic.com"))
             .secret_env("API_KEY", "secret", "api.example.com")
             .build()
             .await
@@ -2781,14 +2910,12 @@ mod tests {
 
         let req = CloudCreateBody::try_from(config).unwrap();
 
+        let secrets = req.spec.sandbox_spec().network.secrets.as_ref().unwrap();
+        assert_eq!(secrets.entries.len(), 1);
+        let hosts = serde_json::to_value(&secrets.passthrough_hosts).unwrap();
         assert_eq!(
-            req.spec
-                .sandbox_spec()
-                .network
-                .secrets
-                .as_ref()
-                .map(|secrets| secrets.entries.len()),
-            Some(1),
+            hosts,
+            serde_json::json!([{ "type": "exact", "value": "api.anthropic.com" }])
         );
     }
 

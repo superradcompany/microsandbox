@@ -33,7 +33,7 @@ impl RuntimeExit {
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if fd < 0 {
             let error = std::io::Error::last_os_error();
-            return if error.raw_os_error() == Some(libc::ESRCH) {
+            return if pidfd_open_absent(error.raw_os_error()) {
                 Ok(None)
             } else {
                 Err(error)
@@ -126,6 +126,23 @@ impl RuntimeExit {
         }
         Ok(true)
     }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Classify `pidfd_open(pid, 0)` failures that mean no pinned process handle is
+/// available: the process exited (`ESRCH`), the PID was recycled to a
+/// non-leader thread (`EINVAL` on Linux < 6.9, `ENOENT` on Linux >= 6.9), the
+/// kernel precedes Linux 5.3 (`ENOSYS`), or seccomp/LSM blocked the syscall
+/// (`EPERM`; `pidfd_open` performs no UID or ptrace check). Callers then fall
+/// back to the lifecycle lock and independent ownership checks.
+fn pidfd_open_absent(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(libc::ESRCH | libc::ENOSYS | libc::EINVAL | libc::ENOENT | libc::EPERM)
+    )
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -358,6 +375,35 @@ mod tests {
         child.stdin.take().unwrap().write_all(b"x").unwrap();
         assert!(wait_child(&mut child).success());
         assert!(!barrier.send_signal(libc::SIGKILL).unwrap());
+    }
+
+    #[test]
+    fn capture_treats_unavailable_pidfd_as_absent() {
+        assert!(super::pidfd_open_absent(Some(libc::ENOSYS)));
+        assert!(super::pidfd_open_absent(Some(libc::ESRCH)));
+        assert!(super::pidfd_open_absent(Some(libc::EINVAL)));
+        assert!(super::pidfd_open_absent(Some(libc::ENOENT)));
+        assert!(super::pidfd_open_absent(Some(libc::EPERM)));
+        assert!(!super::pidfd_open_absent(Some(libc::EMFILE)));
+        assert!(!super::pidfd_open_absent(None));
+    }
+
+    #[test]
+    fn capture_treats_non_leader_tid_as_absent() {
+        let home = tempfile::tempdir().unwrap();
+        let lifecycle = microsandbox_runtime::ipc::lifecycle_lock_path(home.path(), "tid");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+            tx.send(tid).unwrap();
+            let _ = done_rx.recv();
+        });
+        let tid = rx.recv().unwrap();
+        let result = RuntimeExit::capture(Some(tid), &lifecycle);
+        let _ = done_tx.send(());
+        worker.join().unwrap();
+        assert!(result.unwrap().is_none());
     }
 
     #[test]

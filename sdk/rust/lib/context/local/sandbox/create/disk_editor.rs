@@ -321,13 +321,13 @@ pub(super) async fn apply(
             command.arg(lower);
         }
         let stderr = temp.path().join("stderr");
-        let mut vm = command
-            .env_remove("MSB_KRUN_KERNEL_CMDLINE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(File::create_new(&stderr)?)
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut vm = crate::runtime::child_process::spawn_kill_on_drop(
+            command
+                .env_remove("MSB_KRUN_KERNEL_CMDLINE")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(File::create_new(&stderr)?),
+        )?;
         // Child::wait closes any attached stdin. Hold the pipe separately so EOF really
         // means the SDK died, including an abrupt process exit.
         let _owner = vm.stdin.take();

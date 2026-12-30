@@ -225,7 +225,7 @@ async def main():
         "sandbox_id": 99, "name": "original",
     }))
     observed = (await group.inspect())["source"]
-    assert observed["recorded_name"] == "original" and observed["sandbox_id"] == 99
+    assert observed["recorded_name"] == "original" and observed["sandbox_id"] == "99"
     assert observed["current_name"] is None and observed["status"] == "different_catalog"
     db = sqlite3.connect(home / "db/msb.db")
     assert not db.execute(

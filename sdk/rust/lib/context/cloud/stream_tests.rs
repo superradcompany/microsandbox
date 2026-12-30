@@ -54,7 +54,7 @@ fn sandbox_response() -> Value {
 }
 
 fn volume_response() -> Value {
-    json!([{
+    json!({
         "id": VOLUME_ID,
         "name": "stream-test",
         "kind": "managed",
@@ -62,7 +62,7 @@ fn volume_response() -> Value {
         "labels": {},
         "created_at": "2026-11-18T00:00:00Z",
         "updated_at": "2026-11-18T00:00:00Z"
-    }])
+    })
 }
 
 async fn accept_request(listener: &TcpListener) -> (String, BufReader<TcpStream>) {
@@ -126,7 +126,7 @@ async fn read_chunked_body(reader: &mut BufReader<TcpStream>) -> Vec<u8> {
 
 async fn serve_volume_lookup(listener: &TcpListener) {
     let (target, reader) = accept_request(listener).await;
-    assert_eq!(target, "/v1/volumes");
+    assert_eq!(target, "/v1/volumes/by-name/stream-test");
     write_json(reader, volume_response()).await;
 }
 
@@ -226,7 +226,7 @@ async fn upload_to_slow_http2_receiver(streaming: bool) {
             .await
             .unwrap();
         let (request, mut respond) = connection.accept().await.unwrap().unwrap();
-        assert_eq!(request.uri().path(), "/v1/volumes");
+        assert_eq!(request.uri().path(), "/v1/volumes/by-name/stream-test");
         let response = http::Response::builder()
             .header("content-type", "application/json")
             .body(())

@@ -3,8 +3,10 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -532,5 +534,190 @@ func TestCollectedLargeOutputAndRepeatableCompletion(t *testing.T) {
 	}
 	if strings.TrimSpace(count.Stdout()) != "2" {
 		t.Fatalf("execution replayed: %q", count.Stdout())
+	}
+}
+
+// TestExecStdinBytes verifies that collected execution accepts fixed stdin
+// bytes and closes stdin after writing them.
+func TestExecStdinBytes(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+
+	out, err := sb.Exec(ctx, "cat", nil, microsandbox.WithExecStdinBytes([]byte("hello")))
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if got := out.Stdout(); got != "hello" {
+		t.Fatalf("stdout = %q, want %q", got, "hello")
+	}
+}
+
+// TestExecStreamStdinBytes verifies that streaming execution accepts fixed
+// stdin bytes and closes stdin after writing them.
+func TestExecStreamStdinBytes(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+
+	h, err := sb.ExecStream(ctx, "cat", nil, microsandbox.WithExecStdinBytes([]byte("hello")))
+	if err != nil {
+		t.Fatalf("ExecStream: %v", err)
+	}
+	defer h.Close()
+
+	out, err := h.Collect(ctx)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if got := out.Stdout(); got != "hello" {
+		t.Fatalf("stdout = %q, want %q", got, "hello")
+	}
+}
+
+// TestAttachRlimits verifies that an attached session applies typed resource
+// limits to the guest process.
+func TestAttachRlimits(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+
+	// Attach drives a local PTY; it needs a controlling terminal that a plain
+	// `go test` process does not have. Opt in from an interactive shell.
+	if os.Getenv("MSB_TEST_ATTACH_TTY") != "1" {
+		t.Skip("attach requires a controlling terminal; set MSB_TEST_ATTACH_TTY=1")
+	}
+
+	code, err := sb.AttachWith(ctx, "sh", []string{"-c", "ulimit -n > /tmp/msb-rlimit"},
+		microsandbox.WithAttachRlimits(microsandbox.Rlimit{
+			Resource: microsandbox.RlimitNofile,
+			Soft:     128,
+			Hard:     128,
+		}))
+	if err != nil {
+		t.Fatalf("AttachWith: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+
+	got, err := sb.FS().ReadString(ctx, "/tmp/msb-rlimit")
+	if err != nil {
+		t.Fatalf("ReadString: %v", err)
+	}
+	if strings.TrimSpace(got) != "128" {
+		t.Fatalf("ulimit -n = %q, want 128", strings.TrimSpace(got))
+	}
+}
+
+// TestExecRlimitEntryPoints verifies that per-exec limits reach the guest on
+// the collected, streaming, and shell entry points.
+func TestExecRlimitEntryPoints(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+	limits := microsandbox.WithExecRlimits(microsandbox.Rlimit{
+		Resource: microsandbox.RlimitNofile, Soft: 128, Hard: 128,
+	})
+
+	out, err := sb.Exec(ctx, "sh", []string{"-c", "ulimit -n"}, limits)
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if strings.TrimSpace(out.Stdout()) != "128" {
+		t.Fatalf("Exec ulimit -n = %q, want 128", strings.TrimSpace(out.Stdout()))
+	}
+
+	shellOut, err := sb.Shell(ctx, "ulimit -n", limits)
+	if err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+	if strings.TrimSpace(shellOut.Stdout()) != "128" {
+		t.Fatalf("Shell ulimit -n = %q, want 128", strings.TrimSpace(shellOut.Stdout()))
+	}
+
+	handle, err := sb.ExecStream(ctx, "sh", []string{"-c", "ulimit -n"}, limits)
+	if err != nil {
+		t.Fatalf("ExecStream: %v", err)
+	}
+	defer handle.Close()
+	streamOut, err := handle.Collect(ctx)
+	if err != nil {
+		t.Fatalf("ExecStream Collect: %v", err)
+	}
+	if strings.TrimSpace(streamOut.Stdout()) != "128" {
+		t.Fatalf("ExecStream ulimit -n = %q, want 128", strings.TrimSpace(streamOut.Stdout()))
+	}
+
+	shellHandle, err := sb.ShellStream(ctx, "ulimit -n", limits)
+	if err != nil {
+		t.Fatalf("ShellStream: %v", err)
+	}
+	defer shellHandle.Close()
+	shellStreamOut, err := shellHandle.Collect(ctx)
+	if err != nil {
+		t.Fatalf("ShellStream Collect: %v", err)
+	}
+	if strings.TrimSpace(shellStreamOut.Stdout()) != "128" {
+		t.Fatalf("ShellStream ulimit -n = %q, want 128", strings.TrimSpace(shellStreamOut.Stdout()))
+	}
+}
+
+// TestExecDefaultRlimits verifies the default-workload entry points apply
+// per-exec limits.
+func TestExecDefaultRlimits(t *testing.T) {
+	ctx := integrationCtx(t)
+	name := "go-sdk-execdefault-rlimit-" + t.Name()
+
+	sb, err := createSandbox(t, ctx, name,
+		microsandbox.WithImage(goIntegrationImage),
+		microsandbox.WithEntrypoint("/bin/sh"),
+		microsandbox.WithCmd("-c", "ulimit -n"),
+	)
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_ = sb.Stop(stopCtx)
+		_ = sb.Close()
+	})
+
+	limits := microsandbox.WithExecRlimits(microsandbox.Rlimit{
+		Resource: microsandbox.RlimitNofile, Soft: 128, Hard: 128,
+	})
+
+	out, err := sb.ExecDefault(ctx, limits)
+	if err != nil {
+		t.Fatalf("ExecDefault: %v", err)
+	}
+	if strings.TrimSpace(out.Stdout()) != "128" {
+		t.Fatalf("ExecDefault ulimit -n = %q, want 128", strings.TrimSpace(out.Stdout()))
+	}
+
+	handle, err := sb.ExecDefaultStream(ctx, limits)
+	if err != nil {
+		t.Fatalf("ExecDefaultStream: %v", err)
+	}
+	defer handle.Close()
+	streamOut, err := handle.Collect(ctx)
+	if err != nil {
+		t.Fatalf("ExecDefaultStream Collect: %v", err)
+	}
+	if strings.TrimSpace(streamOut.Stdout()) != "128" {
+		t.Fatalf("ExecDefaultStream ulimit -n = %q, want 128", strings.TrimSpace(streamOut.Stdout()))
+	}
+}
+
+// TestExecStdinBytesPreservesBinary verifies that non-UTF-8 stdin bytes
+// round-trip through the base64 FFI field without text conversion.
+func TestExecStdinBytesPreservesBinary(t *testing.T) {
+	sb := sharedTestSandbox(t)
+	ctx := integrationCtx(t)
+
+	payload := []byte{0xff, 0x00, 0xfe, 0x80, 0x01}
+	out, err := sb.Exec(ctx, "cat", nil, microsandbox.WithExecStdinBytes(payload))
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if !bytes.Equal(out.StdoutBytes(), payload) {
+		t.Fatalf("stdout = %v, want %v", out.StdoutBytes(), payload)
 	}
 }

@@ -4,9 +4,10 @@
 //! process and [`spawn_sandbox`] for starting one from a
 //! [`crate::sandbox::SandboxConfig`].
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod child_exit;
-#[cfg(target_os = "linux")]
+pub(crate) mod child_process;
+#[cfg(unix)]
 mod child_reaper;
 pub(crate) mod handle;
 pub(crate) mod launch_contract;

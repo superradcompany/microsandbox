@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::context::{CloudCreateSandboxResponse, SandboxRemoteState};
 #[cfg(feature = "local")]
 use crate::db::entity::sandbox as sandbox_entity;
+use crate::logs::EventStreamScope;
 use crate::{
     MicrosandboxError, MicrosandboxResult,
     context::{
@@ -488,6 +489,46 @@ impl SandboxRecord {
             .await
     }
 
+    /// Subscribe to structured events recorded by this sandbox.
+    ///
+    /// Enable recording when creating the sandbox. A stopped sandbox can replay
+    /// retained events, and a following stream receives events as they are logged.
+    pub async fn event_stream(
+        &self,
+        opts: &crate::logs::EventStreamOptions,
+    ) -> MicrosandboxResult<crate::logs::EventStream> {
+        self.backend
+            .sandbox_ops()
+            .event_stream(
+                EventStreamScope::Identified {
+                    name: &self.name,
+                    identity: &self.identity(),
+                },
+                opts,
+            )
+            .await
+    }
+
+    /// Open a network event stream that shares the registry's filesystem watcher.
+    #[doc(hidden)]
+    pub async fn event_stream_with_registry(
+        &self,
+        opts: &crate::logs::EventStreamOptions,
+        registry: &crate::logs::LogRegistry,
+    ) -> MicrosandboxResult<crate::logs::EventStream> {
+        #[cfg(all(unix, feature = "local"))]
+        if let (Some(local), SandboxRecordInner::Local(state)) =
+            (self.backend.as_local(), &self.inner)
+        {
+            return local
+                .event_stream(&self.name, Some(state.db_id), opts, Some(registry))
+                .await;
+        }
+        #[cfg(not(all(unix, feature = "local")))]
+        let _ = registry;
+        self.event_stream(opts).await
+    }
+
     /// Replay a filtered log snapshot, then follow new entries.
     ///
     /// The backend owns the cursor handoff and transport selection.
@@ -929,6 +970,20 @@ impl SandboxRecord {
             .await
     }
 
+    /// Check recording support before a CLI or SDK restart stops the current run.
+    #[doc(hidden)]
+    pub async fn validate_restart_event_recording(&self) -> MicrosandboxResult<()> {
+        #[cfg(feature = "local")]
+        if let Some(local) = self.backend.as_local() {
+            let config = self.config()?;
+            let recording = local.launch_network_event_recording(&config);
+            local
+                .validate_event_recording_before_start(!recording.is_disabled())
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Stop and remove this exact sandbox using default graceful options.
     pub async fn destroy(&self) -> MicrosandboxResult<()> {
         self.destroy_with(DestroyOptions::default()).await
@@ -1081,6 +1136,7 @@ pub(crate) async fn restart_by_stop_and_start(
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             RestartAction::StopThenStart => {
+                current.validate_restart_event_recording().await?;
                 stop_for_convergence(&current, options.force, options.timeout).await?;
                 break current;
             }

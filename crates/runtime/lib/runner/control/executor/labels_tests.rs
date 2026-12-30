@@ -135,6 +135,166 @@ async fn label_update_commits_desired_active_and_index_with_confirmation() {
 }
 
 #[tokio::test]
+async fn guest_defaults_apply_only_after_the_catalog_commits() {
+    use microsandbox_protocol::core::{CoreError, CoreErrorKind, Ready};
+    use microsandbox_protocol::message::PROTOCOL_VERSION;
+    use microsandbox_protocol::restore_transport::GuestReady;
+
+    for (reject_guest, reject_catalog) in [(true, false), (false, true), (false, false)] {
+        let mut f = Fixture::new().await;
+        f.before = r#"{
+          "env":[{"key":"API_KEY","value":"override"},{"key":"DROP_ME","value":"old"}],
+          "network":{"enabled":true,"secrets":{"secrets":[
+            {"env_var":"API_KEY","placeholder":"$MSB_API_KEY","value":"private"}
+          ]}}
+        }"#
+        .into();
+        f.db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE sandbox SET active_config = ? WHERE id = 1",
+            [f.before.clone().into()],
+        ))
+        .await
+        .unwrap();
+        let digest = f.digest();
+        if reject_catalog {
+            f.db.execute_unprepared(
+                "CREATE TRIGGER refuse_active_config BEFORE UPDATE OF active_config ON sandbox
+                 BEGIN SELECT RAISE(ABORT, 'catalog rejected the write'); END;",
+            )
+            .await
+            .unwrap();
+        }
+        let guest = WorkloadControl::new();
+        guest.install_ready(
+            PROTOCOL_VERSION,
+            GuestReady {
+                private_exec_defaults: true,
+                ..GuestReady::from(Ready::default())
+            },
+            false,
+        );
+        let mut requests = guest.start();
+        let peer = Arc::clone(&guest);
+        let db = f.db.clone();
+        let original = f.before.clone();
+        let exec_defaults = ExecDefaultsUpdate {
+            env_set: vec![EnvVar::new("MODE", "new")],
+            env_remove: vec!["API_KEY".into(), "DROP_ME".into()],
+            ..Default::default()
+        };
+        let labels = BTreeMap::new();
+        let desired = r#"{"env":[{"key":"MODE","value":"new"}]}"#;
+        let guest_task = tokio::spawn(async move {
+            let validation = requests.recv().await.unwrap();
+            let validation = codec::decode_message_frame(&validation.0).unwrap();
+            assert!(
+                validation
+                    .payload::<ExecDefaultsUpdateRequest>()
+                    .unwrap()
+                    .validate_only
+            );
+            let reply = if reject_guest {
+                Message::with_payload(
+                    MessageType::CoreError,
+                    WORKLOAD_CONTROL_ID,
+                    &CoreError {
+                        kind: CoreErrorKind::InvalidSession,
+                        message: "guest rejected the update".into(),
+                        offending_type: Some(validation.t.as_str().into()),
+                        init_failure: None,
+                        workload_failure: None,
+                    },
+                )
+                .unwrap()
+            } else {
+                Message::with_payload(
+                    MessageType::ExecDefaultsUpdated,
+                    WORKLOAD_CONTROL_ID,
+                    &ExecDefaultsUpdated {},
+                )
+                .unwrap()
+            };
+            peer.reply(reply.clone()).unwrap();
+            if !reject_guest {
+                loop {
+                    let changed = peer.changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    if peer.gated() {
+                        peer.park(false);
+                        break;
+                    }
+                    changed.await;
+                }
+            }
+            if !reject_guest && !reject_catalog {
+                let apply = requests.recv().await.unwrap();
+                let apply = codec::decode_message_frame(&apply.0).unwrap();
+                let delta: ExecDefaultsUpdateRequest = apply.payload().unwrap();
+                assert!(!delta.validate_only);
+                assert_eq!(delta.env_set, ["MODE=new", "API_KEY=$MSB_API_KEY"]);
+                assert_eq!(delta.env_remove, ["DROP_ME"]);
+                let stored: String = db
+                    .query_one_raw(Statement::from_string(
+                        DbBackend::Sqlite,
+                        "SELECT active_config FROM sandbox WHERE id = 1",
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .try_get("", "active_config")
+                    .unwrap();
+                assert_ne!(stored, original);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&stored).unwrap()["env"][0]["value"],
+                    "new"
+                );
+                peer.reply(reply).unwrap();
+            }
+            requests
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            update_labels_plan(
+                &mut f.journal,
+                &f.db,
+                &digest,
+                DesiredConfig::Complete(desired),
+                ActiveMetadataUpdate {
+                    labels_set: &labels,
+                    labels_remove: &[],
+                    exec_defaults: Some(&exec_defaults),
+                    guest: Some(&guest),
+                },
+                |journal, source| journal.confirm(source),
+            ),
+        )
+        .await
+        .unwrap();
+        let mut requests = tokio::time::timeout(Duration::from_secs(2), guest_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(requests.try_recv().is_err());
+        assert!(!guest.gated());
+        assert!(!guest.exec_defaults_pending());
+
+        if reject_guest || reject_catalog {
+            assert!(result.is_err());
+            assert_eq!(f.active().await, f.before);
+        } else {
+            result.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&f.active().await).unwrap()["env"][0]["value"],
+                "new"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn label_update_does_not_certify_an_older_writers_other_changes() {
     let mut f = Fixture::new().await;
     f.before = r#"{"labels":{},"private":"OTHER_WRITER"}"#.into();
@@ -311,6 +471,7 @@ async fn compact_label_update_preserves_large_scripts_and_commits_mixed_desired_
             labels_set: &labels_set,
             labels_remove: &["remove".into()],
             exec_defaults: None,
+            guest: None,
         },
         |journal, source| journal.confirm(source),
     )
@@ -361,6 +522,7 @@ async fn compact_label_update_refuses_changed_desired_state_before_journaling() 
             labels_set: &labels_set,
             labels_remove: &[],
             exec_defaults: None,
+            guest: None,
         },
         |journal, source| journal.confirm(source),
     )
@@ -409,6 +571,7 @@ async fn caller_overrides_and_labels_commit_together_only_for_the_selected_docum
                 labels_set: &set,
                 labels_remove: &[],
                 exec_defaults: None,
+                guest: None,
             },
             |journal, source| journal.confirm(source),
         )
@@ -508,6 +671,7 @@ async fn exec_defaults_update_commits_and_preserves_live_retention_evidence() {
             labels_set: &empty_labels,
             labels_remove: &[],
             exec_defaults: Some(&exec_defaults),
+            guest: None,
         },
         |journal, source| journal.confirm(source),
     )
@@ -591,6 +755,7 @@ async fn mixed_label_and_exec_defaults_update_commits_atomically_with_retention(
             labels_set: &labels_set,
             labels_remove: &["remove".into()],
             exec_defaults: Some(&exec_defaults),
+            guest: None,
         },
         |journal, source| journal.confirm(source),
     )
@@ -669,6 +834,7 @@ async fn exec_defaults_update_refuses_invalid_or_mismatched_desired_before_journ
                 labels_set: &empty_labels,
                 labels_remove: &[],
                 exec_defaults: Some(&exec_defaults),
+                guest: None,
             },
             |journal, source| journal.confirm(source),
         )

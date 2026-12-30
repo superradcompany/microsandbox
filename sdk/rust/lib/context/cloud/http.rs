@@ -563,17 +563,36 @@ impl RemoteContext {
         decode_json(resp, "DELETE /v1/volumes/:id").await
     }
 
-    /// Resolve a named volume. The cloud addresses volumes by id, so the SDK's
-    /// name-based calls list and match on the user-facing name.
+    /// `DELETE /v1/volumes/by-name/:name`.
+    pub(in crate::context) async fn delete_volume_by_name(
+        &self,
+        name: &str,
+    ) -> MicrosandboxResult<CloudMessageResponse> {
+        let path = format!("/v1/volumes/by-name/{}", urlencoding(name));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("DELETE {path}");
+        let resp = self
+            .request(Method::DELETE, &url)
+            .send()
+            .await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
+    }
+
+    /// `GET /v1/volumes/by-name/:name`.
     pub(in crate::context) async fn find_volume(
         &self,
         name: &str,
     ) -> MicrosandboxResult<CloudVolume> {
-        let volumes = self.list_volumes().await?;
-        volumes
-            .into_iter()
-            .find(|volume| volume.name.as_deref() == Some(name))
-            .ok_or_else(|| MicrosandboxError::VolumeNotFound(name.to_string()))
+        let path = format!("/v1/volumes/by-name/{}", urlencoding(name));
+        let url = format!("{}{path}", self.inner.url);
+        let op = format!("GET {path}");
+        let resp = self
+            .request(Method::GET, &url)
+            .send()
+            .await
+            .map_err(|e| cloud_io_error(&op, e))?;
+        decode_json(resp, &op).await
     }
 
     /// Send a volume filesystem request and preserve the streaming response.
@@ -749,9 +768,10 @@ pub(super) fn cloud_http_error(
     };
 
     match code.as_deref() {
-        Some("sandbox_not_found") => return MicrosandboxError::SandboxNotFound(message),
-        Some("snapshot_not_found") => return MicrosandboxError::SnapshotNotFound(message),
-        Some("snapshot_operation_not_found") => {
+        Some("sandbox_not_found") | Some("snapshot_source_not_found") => {
+            return MicrosandboxError::SandboxNotFound(message);
+        }
+        Some("snapshot_not_found") | Some("snapshot_operation_not_found") => {
             return MicrosandboxError::SnapshotNotFound(message);
         }
         Some("volume_not_found") => return MicrosandboxError::VolumeNotFound(message),
@@ -799,7 +819,10 @@ pub(super) fn cloud_http_error(
     // A proxy or a misrouted request can also return 400/422. Only the explicit
     // validation codes above establish that the caller's configuration is wrong.
     match status {
-        404 if op.contains("/v1/snapshots") || op.contains("/v1/snapshot-operations") => {
+        404 if op.contains("/v1/snapshots")
+            || op.contains("/v1/snapshot-groups")
+            || op.contains("/v1/snapshot-operations") =>
+        {
             MicrosandboxError::SnapshotNotFound(message)
         }
         404 if op.contains("/v1/volumes") => MicrosandboxError::VolumeNotFound(message),
@@ -1341,5 +1364,24 @@ mod tests {
         };
         assert_eq!(entry.source, LogSource::Output);
         assert_eq!(entry.data, Bytes::from_static(b"pty"));
+    }
+
+    #[test]
+    fn cloud_http_error_maps_snapshot_group_and_orphaned_source_codes() {
+        let orphaned: CloudErrorBody = serde_json::from_str(
+            r#"{"error":{"code":"snapshot_source_not_found","message":"snapshot group 'g' is orphaned"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            cloud_http_error(409, Some(&orphaned), "", "POST /v1/snapshots"),
+            MicrosandboxError::SandboxNotFound(_)
+        ));
+
+        let plain_404: CloudErrorBody =
+            serde_json::from_str(r#"{"error":{"code":"not_found","message":"missing"}}"#).unwrap();
+        assert!(matches!(
+            cloud_http_error(404, Some(&plain_404), "", "GET /v1/snapshot-groups/:group"),
+            MicrosandboxError::SnapshotNotFound(_)
+        ));
     }
 }
