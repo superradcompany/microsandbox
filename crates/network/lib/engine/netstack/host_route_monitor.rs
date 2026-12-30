@@ -159,19 +159,29 @@ fn probe_source(
         return None;
     }
 
-    let mut names: Vec<String> = interfaces
-        .iter()
-        .filter(|interface| match (source, &interface.addr) {
+    let mut names = Vec::new();
+    let mut interface_index = None;
+    for interface in interfaces {
+        let matches = match (source, &interface.addr) {
             (IpAddr::V4(source), IfAddr::V4(addr)) => addr.ip == source,
             (IpAddr::V6(source), IfAddr::V6(addr)) => addr.ip == source,
             _ => false,
-        })
-        .map(|interface| interface.name.clone())
-        .collect();
+        };
+        if !matches {
+            continue;
+        }
+        names.push(interface.name.clone());
+        if interface_index.is_none() {
+            interface_index = interface.index.filter(|index| *index != 0);
+        }
+    }
     names.sort();
     names.dedup();
 
-    let next_hop = record_next_hop(next_hop_cache, default_route_next_hop(target.ip(), &names));
+    let next_hop = record_next_hop(
+        next_hop_cache,
+        default_route_next_hop(target.ip(), &names, interface_index),
+    );
     Some(RouteSource {
         source,
         interfaces: names,
@@ -190,22 +200,26 @@ fn record_next_hop(cache: &mut Option<IpAddr>, probe: NextHopProbe) -> Option<Ip
 }
 
 #[cfg_attr(test, allow(dead_code))]
-fn default_route_next_hop(target: IpAddr, interface_names: &[String]) -> NextHopProbe {
+fn default_route_next_hop(
+    target: IpAddr,
+    interface_names: &[String],
+    interface_index: Option<u32>,
+) -> NextHopProbe {
     #[cfg(target_os = "linux")]
     {
-        linux::default_route_next_hop(target, interface_names)
+        linux::default_route_next_hop(target, interface_names, interface_index)
     }
     #[cfg(target_os = "macos")]
     {
-        macos::default_route_next_hop(target, interface_names)
+        macos::default_route_next_hop(target, interface_names, interface_index)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::default_route_next_hop(target, interface_names)
+        windows::default_route_next_hop(target, interface_names, interface_index)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (target, interface_names);
+        let _ = (target, interface_names, interface_index);
         NextHopProbe::Known(None)
     }
 }

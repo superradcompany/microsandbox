@@ -1,7 +1,7 @@
 //! Windows default-route next-hop discovery via IP Helper.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
@@ -18,14 +18,32 @@ use super::NextHopProbe;
 
 /// Resolve the host's best-route next hop for `target`.
 #[cfg_attr(test, allow(dead_code))]
-pub(super) fn default_route_next_hop(target: IpAddr, _interface_names: &[String]) -> NextHopProbe {
+pub(super) fn default_route_next_hop(
+    target: IpAddr,
+    _interface_names: &[String],
+    interface_index: Option<u32>,
+) -> NextHopProbe {
+    let Some(interface_index) = interface_index.filter(|index| *index != 0) else {
+        return NextHopProbe::Known(None);
+    };
     let destination = sockaddr(target);
     let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut best_source = SOCKADDR_INET::default();
 
-    // SAFETY: all pointers stay live for the call; null optional interface, source, and
-    // best-source arguments request automatic selection by the routing table.
-    let result =
-        unsafe { GetBestRoute2(null(), 0, null(), &destination, 0, &mut route, null_mut()) };
+    // SAFETY: all pointers stay live for the call; `InterfaceLuid` and `SourceAddress`
+    // are null to select the route via `InterfaceIndex`, and `BestSourceAddress` is a
+    // required non-null output pointer.
+    let result = unsafe {
+        GetBestRoute2(
+            null(),
+            interface_index,
+            null(),
+            &destination,
+            0,
+            &mut route,
+            &mut best_source,
+        )
+    };
     if result == ERROR_NOT_FOUND {
         return NextHopProbe::Known(None);
     }

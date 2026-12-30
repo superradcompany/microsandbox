@@ -23,7 +23,11 @@ const DEFAULT_FLAGS: u32 = RTF_UP | RTF_GATEWAY;
 
 /// Read the host's selected default next hop for `target`'s address family.
 #[cfg_attr(test, allow(dead_code))]
-pub(super) fn default_route_next_hop(target: IpAddr, interface_names: &[String]) -> NextHopProbe {
+pub(super) fn default_route_next_hop(
+    target: IpAddr,
+    interface_names: &[String],
+    _interface_index: Option<u32>,
+) -> NextHopProbe {
     let path = match target {
         IpAddr::V4(_) => IPV4_ROUTE_PATH,
         IpAddr::V6(_) => IPV6_ROUTE_PATH,
