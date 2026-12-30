@@ -1,7 +1,5 @@
 //! Portable host route monitoring for outbound connection resets.
 
-#![cfg_attr(test, allow(dead_code))]
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Weak;
 use std::time::Duration;
@@ -24,9 +22,12 @@ mod windows;
 //--------------------------------------------------------------------------------------------------
 
 /// Interval between host route probes.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) const HOST_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+#[cfg_attr(test, allow(dead_code))]
 const IPV4_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+#[cfg_attr(test, allow(dead_code))]
 const IPV6_TARGET: SocketAddr = SocketAddr::new(
     IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
     443,
@@ -57,16 +58,16 @@ pub(crate) struct RouteSource {
 enum NextHopProbe {
     /// Probe succeeded; `None` means no default route or gateway exists.
     Known(Option<IpAddr>),
-    /// The lookup failed or is unavailable; skip this tick.
+    /// The lookup failed or is unavailable; preserve the last known next hop.
     Unavailable,
 }
 
-/// Result of probing one address family's route source and next hop.
-enum SourceProbe {
-    /// Probe succeeded; `None` means no route exists for this family.
-    Complete(Option<RouteSource>),
-    /// A required host lookup failed; skip this tick.
-    Unavailable,
+/// Last known default-route next hop per address family, retained across
+/// transient probe failures.
+#[derive(Debug, Default)]
+struct NextHopCache {
+    ipv4: Option<IpAddr>,
+    ipv6: Option<IpAddr>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -74,11 +75,13 @@ enum SourceProbe {
 //--------------------------------------------------------------------------------------------------
 
 /// Spawn the host route monitor on `runtime`.
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn spawn_host_route_monitor(shared: Weak<SharedState>, runtime: &Handle) {
+    let mut next_hops = NextHopCache::default();
     runtime.spawn(run_host_route_monitor(
         shared,
         HOST_ROUTE_POLL_INTERVAL,
-        probe_host_route_fingerprint,
+        move || probe_host_route_fingerprint(&mut next_hops),
     ));
 }
 
@@ -120,46 +123,40 @@ pub(crate) async fn run_host_route_monitor<F>(
 }
 
 /// Probe the host default route for IPv4 and IPv6 without sending packets.
-/// Returns `None` when interface enumeration or a next-hop lookup fails, so
-/// the tick is skipped.
-fn probe_host_route_fingerprint() -> Option<HostRouteFingerprint> {
+/// Returns `None` when interface enumeration fails, so the tick is skipped.
+/// Next-hop lookup failures preserve the last known next hop for that family.
+#[cfg_attr(test, allow(dead_code))]
+fn probe_host_route_fingerprint(next_hops: &mut NextHopCache) -> Option<HostRouteFingerprint> {
     let interfaces = get_if_addrs().ok()?;
-    let ipv4 = match probe_source(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        IPV4_TARGET,
-        &interfaces,
-    ) {
-        SourceProbe::Complete(source) => source,
-        SourceProbe::Unavailable => return None,
-    };
-    let ipv6 = match probe_source(
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        IPV6_TARGET,
-        &interfaces,
-    ) {
-        SourceProbe::Complete(source) => source,
-        SourceProbe::Unavailable => return None,
-    };
-    Some(HostRouteFingerprint { ipv4, ipv6 })
+    let NextHopCache { ipv4, ipv6 } = next_hops;
+    Some(HostRouteFingerprint {
+        ipv4: probe_source(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            IPV4_TARGET,
+            &interfaces,
+            ipv4,
+        ),
+        ipv6: probe_source(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            IPV6_TARGET,
+            &interfaces,
+            ipv6,
+        ),
+    })
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn probe_source(
     bind_addr: SocketAddr,
     target: SocketAddr,
     interfaces: &[Interface],
-) -> SourceProbe {
-    let Ok(socket) = UdpSocket::bind(bind_addr) else {
-        return SourceProbe::Complete(None);
-    };
-    if socket.connect(target).is_err() {
-        return SourceProbe::Complete(None);
-    }
-    let Ok(local_addr) = socket.local_addr() else {
-        return SourceProbe::Complete(None);
-    };
-    let source = local_addr.ip();
+    next_hop_cache: &mut Option<IpAddr>,
+) -> Option<RouteSource> {
+    let socket = UdpSocket::bind(bind_addr).ok()?;
+    socket.connect(target).ok()?;
+    let source = socket.local_addr().ok()?.ip();
     if source.is_unspecified() {
-        return SourceProbe::Complete(None);
+        return None;
     }
 
     let mut names: Vec<String> = interfaces
@@ -174,17 +171,25 @@ fn probe_source(
     names.sort();
     names.dedup();
 
-    let next_hop = match default_route_next_hop(target.ip(), &names) {
-        NextHopProbe::Known(next_hop) => next_hop,
-        NextHopProbe::Unavailable => return SourceProbe::Unavailable,
-    };
-    SourceProbe::Complete(Some(RouteSource {
+    let next_hop = record_next_hop(next_hop_cache, default_route_next_hop(target.ip(), &names));
+    Some(RouteSource {
         source,
         interfaces: names,
         next_hop,
-    }))
+    })
 }
 
+fn record_next_hop(cache: &mut Option<IpAddr>, probe: NextHopProbe) -> Option<IpAddr> {
+    match probe {
+        NextHopProbe::Known(next_hop) => {
+            *cache = next_hop;
+            next_hop
+        }
+        NextHopProbe::Unavailable => *cache,
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
 fn default_route_next_hop(target: IpAddr, interface_names: &[String]) -> NextHopProbe {
     #[cfg(target_os = "linux")]
     {
@@ -350,17 +355,51 @@ mod tests {
         task.abort();
     }
 
+    #[test]
+    fn next_hop_fallback_preserves_last_known_value() {
+        let mut cache = NextHopCache::default();
+        let gateway = ipv4("192.0.2.1");
+
+        assert_eq!(
+            record_next_hop(&mut cache.ipv4, NextHopProbe::Unavailable),
+            None
+        );
+        assert_eq!(
+            record_next_hop(&mut cache.ipv4, NextHopProbe::Known(Some(gateway))),
+            Some(gateway)
+        );
+        assert_eq!(
+            record_next_hop(&mut cache.ipv4, NextHopProbe::Unavailable),
+            Some(gateway)
+        );
+        assert_eq!(
+            record_next_hop(&mut cache.ipv4, NextHopProbe::Known(None)),
+            None
+        );
+        assert_eq!(
+            record_next_hop(&mut cache.ipv4, NextHopProbe::Unavailable),
+            None
+        );
+        assert_eq!(cache.ipv6, None);
+    }
+
+    #[cfg(target_os = "linux")]
     fn interface_names(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_string()).collect()
     }
 
     #[cfg(target_os = "linux")]
+    fn ipv4_hex(octets: [u8; 4]) -> String {
+        format!("{:08X}", u32::from_ne_bytes(octets))
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn linux_ipv4_default_gateway_decodes_native_endian_hex() {
-        let raw = u32::from_ne_bytes([192, 168, 1, 1]);
+        let gateway = ipv4_hex([192, 168, 1, 1]);
         let routes = format!(
             "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
-             eth0\t00000000\t{raw:08X}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+             eth0\t00000000\t{gateway}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
         );
 
         assert_eq!(
@@ -372,18 +411,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_ipv4_default_gateway_selects_lowest_metric_gateway_route() {
-        let routes = "\
+        let g200 = ipv4_hex([10, 0, 0, 9]);
+        let g50 = ipv4_hex([10, 0, 0, 2]);
+        let g10 = ipv4_hex([10, 0, 0, 3]);
+        let g5 = ipv4_hex([10, 0, 0, 4]);
+        let other = ipv4_hex([10, 0, 0, 5]);
+        let routes = format!(
+            "\
 Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
-eth0 00000000 0900000A 0003 0 0 200 00000000 0 0 0
-eth0 00000000 0200000A 0003 0 0 50 00000000 0 0 0
-eth0 00000000 0300000A 0001 0 0 10 00000000 0 0 0
-eth0 00000000 0400000A 0002 0 0 5 00000000 0 0 0
-eth1 0100000A 0500000A 0003 0 0 0 00000000 0 0 0
+eth0 00000000 {g200} 0003 0 0 200 00000000 0 0 0
+eth0 00000000 {g50} 0003 0 0 50 00000000 0 0 0
+eth0 00000000 {g10} 0001 0 0 10 00000000 0 0 0
+eth0 00000000 {g5} 0002 0 0 5 00000000 0 0 0
+eth1 0100000A {other} 0003 0 0 0 00000000 0 0 0
 malformed row
-";
+"
+        );
 
         assert_eq!(
-            parse_ipv4_default_gateway(routes, &[]),
+            parse_ipv4_default_gateway(&routes, &[]),
             Some(ipv4("10.0.0.2"))
         );
     }
@@ -391,15 +437,20 @@ malformed row
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_ipv4_default_gateway_equal_metric_preserves_kernel_order() {
-        let routes = "\
+        let first = ipv4_hex([10, 0, 0, 9]);
+        let second = ipv4_hex([10, 0, 0, 2]);
+        let third = ipv4_hex([10, 0, 0, 5]);
+        let routes = format!(
+            "\
 Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
-eth0 00000000 0900000A 0003 0 0 50 00000000 0 0 0
-eth0 00000000 0200000A 0003 0 0 50 00000000 0 0 0
-eth0 00000000 0500000A 0003 0 0 50 00000000 0 0 0
-";
+eth0 00000000 {first} 0003 0 0 50 00000000 0 0 0
+eth0 00000000 {second} 0003 0 0 50 00000000 0 0 0
+eth0 00000000 {third} 0003 0 0 50 00000000 0 0 0
+"
+        );
 
         assert_eq!(
-            parse_ipv4_default_gateway(routes, &[]),
+            parse_ipv4_default_gateway(&routes, &[]),
             Some(ipv4("10.0.0.9"))
         );
     }
@@ -407,22 +458,26 @@ eth0 00000000 0500000A 0003 0 0 50 00000000 0 0 0
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_ipv4_default_gateway_filters_selected_interfaces() {
-        let routes = "\
+        let eth0 = ipv4_hex([10, 0, 0, 9]);
+        let eth1 = ipv4_hex([10, 0, 0, 2]);
+        let routes = format!(
+            "\
 Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
-eth0 00000000 0900000A 0003 0 0 50 00000000 0 0 0
-eth1 00000000 0200000A 0003 0 0 10 00000000 0 0 0
-";
+eth0 00000000 {eth0} 0003 0 0 50 00000000 0 0 0
+eth1 00000000 {eth1} 0003 0 0 10 00000000 0 0 0
+"
+        );
 
         assert_eq!(
-            parse_ipv4_default_gateway(routes, &interface_names(&["eth0"])),
+            parse_ipv4_default_gateway(&routes, &interface_names(&["eth0"])),
             Some(ipv4("10.0.0.9"))
         );
         assert_eq!(
-            parse_ipv4_default_gateway(routes, &interface_names(&["eth1"])),
+            parse_ipv4_default_gateway(&routes, &interface_names(&["eth1"])),
             Some(ipv4("10.0.0.2"))
         );
         assert_eq!(
-            parse_ipv4_default_gateway(routes, &interface_names(&["wlan0"])),
+            parse_ipv4_default_gateway(&routes, &interface_names(&["wlan0"])),
             None
         );
     }
@@ -430,18 +485,48 @@ eth1 00000000 0200000A 0003 0 0 10 00000000 0 0 0
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_ipv4_default_gateway_rejects_unspecified_gateway() {
-        let routes = "\
+        let valid = ipv4_hex([10, 0, 0, 2]);
+        let routes = format!(
+            "\
 Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
 eth0 00000000 00000000 0003 0 0 0 00000000 0 0 0
-eth0 00000000 0200000A 0003 0 0 50 00000000 0 0 0
-";
+eth0 00000000 {valid} 0003 0 0 50 00000000 0 0 0
+"
+        );
 
         assert_eq!(
-            parse_ipv4_default_gateway(routes, &[]),
+            parse_ipv4_default_gateway(&routes, &[]),
             Some(ipv4("10.0.0.2"))
         );
         assert_eq!(
             parse_ipv4_default_gateway("eth0 00000000 00000000 0003 0 0 10 00000000 0 0 0\n", &[],),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ipv4_default_gateway_requires_zero_mask_and_full_row() {
+        let nonzero_mask = ipv4_hex([10, 0, 0, 9]);
+        let valid = ipv4_hex([10, 0, 0, 2]);
+        let routes = format!(
+            "\
+Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+eth0 00000000 {nonzero_mask} 0003 0 0 10 00FFFFFF 0 0 0
+eth0 00000000 {nonzero_mask} 0003 0 0 5
+eth0 00000000 {valid} 0003 0 0 50 00000000 0 0 0
+"
+        );
+
+        assert_eq!(
+            parse_ipv4_default_gateway(&routes, &[]),
+            Some(ipv4("10.0.0.2"))
+        );
+        assert_eq!(
+            parse_ipv4_default_gateway(
+                &format!("eth0 00000000 {nonzero_mask} 0003 0 0 10 00FFFFFF 0 0 0\n"),
+                &[],
+            ),
             None
         );
     }

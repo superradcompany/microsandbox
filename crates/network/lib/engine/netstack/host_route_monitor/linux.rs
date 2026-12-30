@@ -9,7 +9,9 @@ use super::NextHopProbe;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
+#[cfg_attr(test, allow(dead_code))]
 const IPV4_ROUTE_PATH: &str = "/proc/net/route";
+#[cfg_attr(test, allow(dead_code))]
 const IPV6_ROUTE_PATH: &str = "/proc/net/ipv6_route";
 const RTF_UP: u32 = 0x0001;
 const RTF_GATEWAY: u32 = 0x0002;
@@ -20,6 +22,7 @@ const DEFAULT_FLAGS: u32 = RTF_UP | RTF_GATEWAY;
 //--------------------------------------------------------------------------------------------------
 
 /// Read the host's selected default next hop for `target`'s address family.
+#[cfg_attr(test, allow(dead_code))]
 pub(super) fn default_route_next_hop(target: IpAddr, interface_names: &[String]) -> NextHopProbe {
     let path = match target {
         IpAddr::V4(_) => IPV4_ROUTE_PATH,
@@ -49,7 +52,7 @@ pub(super) fn parse_ipv4_default_gateway(
     let mut best = None;
     for line in contents.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 7 || !interface_selected(fields[0], interface_names) {
+        if fields.len() < 8 || !interface_selected(fields[0], interface_names) {
             continue;
         }
 
@@ -57,6 +60,13 @@ pub(super) fn parse_ipv4_default_gateway(
             continue;
         };
         if destination != 0 {
+            continue;
+        }
+
+        let Ok(mask) = u32::from_str_radix(fields[7], 16) else {
+            continue;
+        };
+        if mask != 0 {
             continue;
         }
 

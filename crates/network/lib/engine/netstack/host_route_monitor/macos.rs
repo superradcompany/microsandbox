@@ -23,6 +23,7 @@ const ROUTER_PROPERTY: &str = "Router";
 //--------------------------------------------------------------------------------------------------
 
 /// Read the host's selected default router for `target`'s address family.
+#[cfg_attr(test, allow(dead_code))]
 pub(super) fn default_route_next_hop(target: IpAddr, _interface_names: &[String]) -> NextHopProbe {
     let store_key = match target {
         IpAddr::V4(_) => IPV4_GLOBAL_ROUTE,
@@ -34,6 +35,7 @@ pub(super) fn default_route_next_hop(target: IpAddr, _interface_names: &[String]
     NextHopProbe::Known(read_router(&store, store_key))
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn read_router(store: &SCDynamicStore, store_key: &'static str) -> Option<IpAddr> {
     let key = CFString::from_static_string(store_key);
     let dict = store

@@ -3,7 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::NO_ERROR;
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN_ADDR_0_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN,
@@ -17,6 +17,7 @@ use super::NextHopProbe;
 //--------------------------------------------------------------------------------------------------
 
 /// Resolve the host's best-route next hop for `target`.
+#[cfg_attr(test, allow(dead_code))]
 pub(super) fn default_route_next_hop(target: IpAddr, _interface_names: &[String]) -> NextHopProbe {
     let destination = sockaddr(target);
     let mut route = MIB_IPFORWARD_ROW2::default();
@@ -25,6 +26,9 @@ pub(super) fn default_route_next_hop(target: IpAddr, _interface_names: &[String]
     // best-source arguments request automatic selection by the routing table.
     let result =
         unsafe { GetBestRoute2(null(), 0, null(), &destination, 0, &mut route, null_mut()) };
+    if result == ERROR_NOT_FOUND {
+        return NextHopProbe::Known(None);
+    }
     if result != NO_ERROR {
         return NextHopProbe::Unavailable;
     }
@@ -32,6 +36,7 @@ pub(super) fn default_route_next_hop(target: IpAddr, _interface_names: &[String]
     NextHopProbe::Known(next_hop(&route.NextHop))
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
     match address {
         IpAddr::V4(ip) => {
@@ -65,6 +70,7 @@ fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
     }
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn next_hop(sockaddr: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: `si_family` is the union's leading family tag.
     let address = match unsafe { sockaddr.si_family } {
