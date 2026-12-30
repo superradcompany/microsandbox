@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use super::Context;
-use crate::logs::{EventStream, EventStreamOptions, EventStreamScope};
 use crate::sandbox::SandboxBuilder;
 use crate::snapshot::{HeadUpdate, SnapshotId};
 use crate::volume::VolumeBuilder;
@@ -45,20 +44,6 @@ pub struct Checkpoints {
 //--------------------------------------------------------------------------------------------------
 
 impl Sandboxes {
-    /// Replay or follow events on this destination, including retained events after deletion.
-    /// Omit `name` to read all retained journals.
-    pub async fn event_stream(
-        &self,
-        name: Option<&str>,
-        options: &EventStreamOptions,
-    ) -> MicrosandboxResult<EventStream> {
-        let scope = name.map_or(EventStreamScope::All, EventStreamScope::Named);
-        self.context
-            .sandbox_ops()
-            .event_stream(scope, options)
-            .await
-    }
-
     /// Restore onto this destination; the deferred builder retains it through progress tasks.
     pub fn restore(&self, reference: impl Into<String>) -> crate::sandbox::RestoreBuilder {
         self.restore_ref(SnapshotReference::auto(reference))

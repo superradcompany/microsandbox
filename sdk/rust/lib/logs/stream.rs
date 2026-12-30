@@ -179,10 +179,11 @@ pub struct LogStreamOptions {
 // LogEngine
 //--------------------------------------------------------------------------------------------------
 
-/// Outcome of reading the currently available data.
+/// Outcome of one engine step: keep going, end the stream cleanly,
+/// or surface a terminal error to the consumer.
 enum StepResult {
     Continue,
-    Idle,
+    Terminate,
     Error(MicrosandboxError),
 }
 
@@ -346,7 +347,7 @@ impl LogEngine {
             }
             match self.step().await {
                 StepResult::Continue => continue,
-                StepResult::Idle => break,
+                StepResult::Terminate => break,
                 StepResult::Error(e) => return Err(e),
             }
         }
@@ -366,6 +367,8 @@ impl LogEngine {
 
     /// Drive every reader once: parse any newly-available entries,
     /// stamp them with a fresh cursor, and queue them in `pending`.
+    /// If nothing parsed and `follow` is on, await a filesystem
+    /// event (or a poll fallback) before signaling `Continue`.
     async fn step(&mut self) -> StepResult {
         let mut any_progress = false;
 
@@ -396,7 +399,15 @@ impl LogEngine {
             return StepResult::Continue;
         }
 
-        StepResult::Idle
+        if !self.follow.is_following() {
+            return StepResult::Terminate;
+        }
+
+        let follow = &mut self.follow;
+        tokio::select! {
+            _ = follow.wait() => StepResult::Continue,
+            _ = tokio::time::sleep(FALLBACK_POLL_INTERVAL) => StepResult::Continue,
+        }
     }
 
     /// Consume the engine and yield its entries as a [`futures::Stream`].
@@ -420,13 +431,7 @@ impl LogEngine {
                 }
                 match state.step().await {
                     StepResult::Continue => continue,
-                    StepResult::Idle if !state.follow.is_following() => return None,
-                    StepResult::Idle => {
-                        tokio::select! {
-                            _ = state.follow.wait() => {}
-                            _ = tokio::time::sleep(FALLBACK_POLL_INTERVAL) => {}
-                        }
-                    }
+                    StepResult::Terminate => return None,
                     StepResult::Error(e) => {
                         state.finished = true;
                         return Some((Err(e), state));

@@ -221,11 +221,6 @@ impl LocalContext {
         self.inner.config.resolved_config()
     }
 
-    /// Return the managed recording selectors, including an explicit empty selection.
-    pub fn managed_event_selectors(&self) -> Option<&[crate::logs::EventRecordingSelector]> {
-        self.config_sources().managed_event_selectors()
-    }
-
     /// Borrow the captured settings to obtain operation layers with managed policy included.
     pub(crate) fn config_sources(&self) -> &BackendConfig {
         &self.inner.config
@@ -879,8 +874,6 @@ fn reject_symlinks_in_existing_components(path: &Path) -> MicrosandboxResult<()>
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(unix, feature = "net"))]
-    use microsandbox_runtime::retention::RetentionJournal;
     use microsandbox_types::snapshot::Manifest;
     use microsandbox_types::{
         CpuPlacement, MemoryPlacement, NumaPlacement, PlacementProfile, SandboxResourcesPatch,
@@ -1779,12 +1772,6 @@ mod tests {
     #[test_utils::msb_test]
     async fn live_managed_files_control_creation_and_preserve_existing_sandboxes() {
         use futures::FutureExt;
-        #[cfg(all(unix, feature = "net"))]
-        use futures::StreamExt;
-        #[cfg(all(unix, feature = "net"))]
-        use microsandbox_network::policy::{Action, NetworkPolicy};
-
-        let supports_events = cfg!(all(unix, feature = "net"));
 
         let binary =
             PathBuf::from(std::env::var_os("MSB_PATH").expect("explicit candidate runtime"));
@@ -1807,27 +1794,19 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({
                 "paths": {"msb": binary, "libkrunfw": firmware},
                 "runtime": {"block_writeback": {"mode": "off"}},
-                "sandbox_defaults": {"cpus": 3, "memory_mib": 512, "workdir": "/",
-                    "events": {"record": if supports_events { vec!["network"] } else { vec![] }}}
+                "sandbox_defaults": {"cpus": 3, "memory_mib": 512, "workdir": "/"}
             }))
             .unwrap(),
         )
         .unwrap();
-        let policy = |cpus, memory, require_recording| {
-            let mut defaults = serde_json::json!({
-                "cpus": cpus, "memory_mib": memory, "workdir": "/tmp"
-            });
-            if supports_events && require_recording {
-                defaults["events"]["record"] = serde_json::json!([
-                    {"category": "network", "kind": "dns", "outcomes": ["allowed"], "directions": ["egress"]},
-                    {"category": "network", "kind": "secret", "outcomes": ["blocked"]},
-                ]);
-            }
+        let policy = |cpus, memory| {
             std::fs::write(
                 &managed,
                 serde_json::to_vec(&serde_json::json!({
                     "version": 1,
-                    "overrides": {"sandbox_defaults": defaults}
+                    "overrides": {"sandbox_defaults": {
+                        "cpus": cpus, "memory_mib": memory, "workdir": "/tmp"
+                    }}
                 }))
                 .unwrap(),
             )
@@ -1845,78 +1824,16 @@ mod tests {
             )
         };
         let request = |context: &dyn crate::Context, name| {
-            let builder = context
+            context
                 .sandboxes()
                 .builder(name)
                 .image("ghcr.io/superradcompany/ci/alpine")
                 .cpus(8)
                 .memory(768u32)
                 .workdir("/")
-                .disable_event_recording()
-                .max_duration(std::time::Duration::from_secs(120));
-            #[cfg(all(unix, feature = "net"))]
-            let builder = builder
-                .network(|network| {
-                    let policy = NetworkPolicy::builder()
-                        .default_egress(Action::Allow)
-                        .build()
-                        .unwrap();
-                    network.policy(policy)
-                })
-                .secret(|secret| {
-                    secret
-                        .env("MANAGED_POLICY_TOKEN")
-                        .placeholder("$MANAGED_POLICY_TOKEN")
-                        .value("managed-policy-test-value")
-                        .allow("other.invalid")
-                        .require_tls_identity(false)
-                        .violation_action(microsandbox_types::SecretViolationAction::Block)
-                });
-            builder
+                .max_duration(std::time::Duration::from_secs(120))
         };
-        #[cfg(all(unix, feature = "net"))]
-        async fn recorded_policy_events(sandbox: &crate::Sandbox) -> (bool, bool) {
-            let name = "host.microsandbox.internal";
-            let lookup = sandbox.exec("nslookup", ["-type=A", name]).await.unwrap();
-            assert!(lookup.status().success, "{lookup:?}");
-
-            let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{name}:{}/", origin.local_addr().unwrap().port());
-            let request = sandbox
-                .exec(
-                    "wget",
-                    [
-                        "-T",
-                        "3",
-                        "-qO-",
-                        "--header",
-                        "Authorization: Bearer $MANAGED_POLICY_TOKEN",
-                        &url,
-                    ],
-                )
-                .await
-                .unwrap();
-            assert!(!request.status().success, "{request:?}");
-
-            let options = crate::logs::EventStreamOptions::default();
-            let mut events = sandbox.event_stream(&options).await.unwrap();
-            let mut dns = false;
-            let mut secret = false;
-            while let Some(event) = events.next().await {
-                let event = event.unwrap();
-                let details = event.json_details().unwrap();
-                match (event.kind(), event.outcome()) {
-                    ("dns", "allowed") => dns |= details["destination"] == name,
-                    ("secret", "blocked") => {
-                        secret |= details["secret_env_var"] == "MANAGED_POLICY_TOKEN"
-                    }
-                    decision => panic!("unexpected managed policy event: {decision:?}"),
-                }
-            }
-            (dns, secret)
-        }
-
-        policy(1, 256, false);
+        policy(1, 256);
         let captured = build();
         let result = std::panic::AssertUnwindSafe(async {
             let first = async {
@@ -1950,11 +1867,9 @@ mod tests {
             let output = first.exec("sh", ["-c", "nproc; pwd"]).await.unwrap();
             assert!(output.status().success);
             assert_eq!(output.stdout().unwrap().trim(), "1\n/tmp");
-            #[cfg(all(unix, feature = "net"))]
-            assert_eq!(recorded_policy_events(&first).await, (false, false));
             first.stop().await.unwrap();
 
-            policy(2, 384, true);
+            policy(2, 384);
             let retained = async {
                 let destination: std::sync::Arc<dyn crate::Context> = captured.clone();
                 request(destination.as_ref(), "policy-retained")
@@ -2005,13 +1920,12 @@ mod tests {
                     .memory_mib,
                 384
             );
-            #[cfg(all(unix, feature = "net"))]
-            assert_eq!(recorded_policy_events(&fresh).await, (true, true));
             fresh.stop().await.unwrap();
 
-            // Restart keeps the saved resources and applies the managed recording policy.
+            // New policy governs new creates. Restart keeps the existing
+            // sandbox's persisted resources, as documented before this change.
             let handle = async {
-                let destination: std::sync::Arc<dyn crate::Context> = updated.clone();
+                let destination: std::sync::Arc<dyn crate::Context> = updated;
                 destination
                     .sandbox_ops()
                     .get(destination.clone(), "policy-first")
@@ -2027,124 +1941,6 @@ mod tests {
                 .unwrap();
             assert!(output.status().success);
             assert_eq!(output.stdout().unwrap().trim(), "1");
-            #[cfg(all(unix, feature = "net"))]
-            {
-                let local = updated.as_local().unwrap();
-                let running = handle.refresh().await.unwrap();
-                let saved = running.config().unwrap();
-                let active = running.active_config().unwrap().unwrap();
-                let selectors = local.config_sources().event_selectors(&saved).unwrap();
-                assert_eq!(saved.spec.events.record.as_deref(), Some(&[][..]));
-                assert_eq!(active.spec.events.record.as_deref(), Some(selectors));
-
-                let directory = local.sandboxes_dir().join(running.name());
-                let journal = RetentionJournal::read(&directory).unwrap().unwrap();
-                let active_json =
-                    serde_json::from_str(running.active_config_json().unwrap()).unwrap();
-                let retained = journal.current(&journal.owner).unwrap();
-                assert!(retained.source.as_ref() == Some(&active_json));
-                assert_eq!(recorded_policy_events(&restarted).await, (true, true));
-
-                running
-                    .modify()
-                    .label("team", "platform")
-                    .apply()
-                    .await
-                    .unwrap();
-                let edited = running.refresh().await.unwrap();
-                let active = edited.active_config().unwrap().unwrap();
-                let saved = edited.config().unwrap();
-                assert_eq!(
-                    active.spec.labels.get("team").map(String::as_str),
-                    Some("platform")
-                );
-                assert_eq!(saved.spec.events.record.as_deref(), Some(&[][..]));
-                assert_eq!(active.spec.events.record.as_deref(), Some(selectors));
-
-                let journal = RetentionJournal::read(&directory).unwrap().unwrap();
-                let active_json =
-                    serde_json::from_str(edited.active_config_json().unwrap()).unwrap();
-                let retained = journal.current(&journal.owner).unwrap();
-                assert!(retained.source.as_ref() == Some(&active_json));
-
-                // A saved setting overridden by managed policy can be edited without rebooting.
-                edited
-                    .modify()
-                    .record_events([crate::logs::EventCategory::Network])
-                    .apply()
-                    .await
-                    .unwrap();
-                edited
-                    .modify()
-                    .disable_event_recording()
-                    .restart()
-                    .apply()
-                    .await
-                    .unwrap();
-                let disabled = edited.refresh().await.unwrap();
-                assert_eq!(
-                    disabled.config().unwrap().spec.events.record.as_deref(),
-                    Some(&[][..])
-                );
-                assert!(disabled.active_config_json() == edited.active_config_json());
-                let after_edit = RetentionJournal::read(&directory).unwrap().unwrap();
-                assert_eq!(after_edit.owner.run_id, journal.owner.run_id);
-
-                if let Some(older) = std::env::var_os("MSB_TEST_OLDER_EVENT_RUNTIME") {
-                    std::fs::write(
-                        &managed,
-                        serde_json::to_vec(&serde_json::json!({
-                            "overrides": {
-                                "paths": {"msb": PathBuf::from(older), "libkrunfw": firmware},
-                                "sandbox_defaults": {"events": {"record": ["network"]}}
-                            }
-                        }))
-                        .unwrap(),
-                    )
-                    .unwrap();
-                    let older = build();
-                    let existing = older
-                        .sandbox_ops()
-                        .get(older.clone(), "policy-first")
-                        .await
-                        .unwrap();
-                    let error = existing
-                        .modify()
-                        .max_cpus(2)
-                        .restart()
-                        .apply()
-                        .await
-                        .expect_err("a restart-backed modification requires recording support");
-                    assert!(
-                        error.to_string().contains("network policy event recording"),
-                        "{error}"
-                    );
-                    assert_eq!(
-                        restarted.status().await.unwrap(),
-                        crate::sandbox::SandboxStatus::Running
-                    );
-                    let result = restarted
-                        .exec("true", std::iter::empty::<&str>())
-                        .await
-                        .unwrap();
-                    assert!(result.status().success);
-
-                    let error = existing
-                        .restart()
-                        .await
-                        .err()
-                        .expect("the older runtime cannot record events");
-                    assert!(
-                        error.to_string().contains("network policy event recording"),
-                        "{error}"
-                    );
-                    let result = restarted
-                        .exec("true", std::iter::empty::<&str>())
-                        .await
-                        .unwrap();
-                    assert!(result.status().success);
-                }
-            }
             restarted.stop().await.unwrap();
         })
         .catch_unwind()
@@ -2349,7 +2145,6 @@ mod tests {
                 thp: microsandbox_types::TransparentHugePagePolicy::Always,
                 nested_virt: None,
                 oci: crate::config::OciSandboxDefaults::default(),
-                events: Default::default(),
                 shell: "/bin/zsh".into(),
                 workdir: Some("/work".into()),
                 outbound_proxy: None,

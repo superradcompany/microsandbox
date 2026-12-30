@@ -320,8 +320,7 @@ impl RemoteContextBuilder {
         let config = match self.config {
             Some(config) => config,
             None => Arc::new(BackendConfig::load()?),
-        }
-        .for_cloud();
+        };
 
         config.require_backend(super::ContextKind::Remote, None)?;
         let url = self.url.unwrap_or_else(Self::environment_url);

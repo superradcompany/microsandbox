@@ -246,12 +246,6 @@ impl TcpProxy {
         let sni = match raw_sni.as_deref().map(sni::canonical_hostname).transpose() {
             Ok(sni) => sni,
             Err(error) => {
-                shared.policy_events().connection(
-                    guest_dst,
-                    Protocol::Tcp,
-                    None,
-                    Some("domain_policy"),
-                );
                 proxy_connect.mark_policy_denied();
                 shared.proxy_wake.wake();
                 return Err(error);
@@ -282,12 +276,6 @@ impl TcpProxy {
                             dst = %guest_dst,
                             "TCP egress denied by strict hostname policy",
                         );
-                        shared.policy_events().connection(
-                            guest_dst,
-                            Protocol::Tcp,
-                            sni.as_deref(),
-                            Some("strict_hostname_policy"),
-                        );
                         proxy_connect.mark_policy_denied();
                         shared.proxy_wake.wake();
                         return Ok(());
@@ -295,12 +283,6 @@ impl TcpProxy {
                     require_http
                 }
                 EgressEvaluation::Deny => {
-                    shared.policy_events().connection(
-                        guest_dst,
-                        Protocol::Tcp,
-                        sni.as_deref(),
-                        Some("domain_policy"),
-                    );
                     tracing::debug!(
                         dst = %guest_dst,
                         source = source.label(),
@@ -326,12 +308,6 @@ impl TcpProxy {
                     .await;
                 }
                 EgressEvaluation::DeferUntilHostname => {
-                    shared.policy_events().connection(
-                        guest_dst,
-                        Protocol::Tcp,
-                        sni.as_deref(),
-                        Some("domain_policy"),
-                    );
                     debug_assert!(false, "DeferUntilHostname leaked into TCP proxy task");
                     if shared.http_deny_response_enabled() {
                         initial_buf = peek_for_http_request(
@@ -380,12 +356,6 @@ impl TcpProxy {
                 dns_forwarder.clone(),
             )
             .await;
-        }
-
-        if upstream.is_none() {
-            shared
-                .policy_events()
-                .connection(guest_dst, Protocol::Tcp, sni.as_deref(), None);
         }
 
         // Connect upstream *before* finishing the secrets-side classification. A
@@ -506,17 +476,14 @@ impl TcpProxy {
                     network_policy.clone(),
                     shared.clone(),
                 )
-                .with_guest_dst(guest_dst)
                 .with_require_http(strict_hostname_only),
             )
         } else if !secrets.secrets.is_empty() {
             Some(match http_host {
                 Some(host) => {
                     SecretsHandler::new_plain_http(&secrets, &host, guest_dst.ip(), &shared)
-                        .with_guest_dst(guest_dst)
                 }
-                None => SecretsHandler::invalid_host(&secrets, shared.policy_events().clone())
-                    .with_guest_dst(guest_dst),
+                None => SecretsHandler::new_plain_http_invalid_host(&secrets),
             })
         } else {
             None
@@ -792,19 +759,16 @@ async fn handle_connect_tunnel(
     let connect_req =
         parse_connect_request(buffer_connect_request(initial_buf, &mut from_smoltcp).await?)?;
 
-    let connect_headers = match sanitize_connect_headers(
-        connect_req.header_bytes(),
-        &tls_state.secrets.load(),
-        shared.policy_events().clone(),
-    ) {
-        Ok(headers) => headers,
-        Err(action) => {
-            if matches!(action, SecretViolationAction::BlockAndTerminate) {
-                shared.trigger_termination();
+    let connect_headers =
+        match sanitize_connect_headers(connect_req.header_bytes(), &tls_state.secrets.load()) {
+            Ok(headers) => headers,
+            Err(action) => {
+                if matches!(action, SecretViolationAction::BlockAndTerminate) {
+                    shared.trigger_termination();
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-    };
+        };
 
     // Dial the proxy and forward the CONNECT request so it opens the tunnel.
     let mut proxy_stream = match preconnected_proxy {
@@ -827,12 +791,6 @@ async fn handle_connect_tunnel(
                 HostnameSource::Sni(expected_sni),
             )
         {
-            shared.policy_events().connection(
-                tunnel_dst,
-                Protocol::Tcp,
-                Some(expected_sni),
-                Some("strict_hostname_policy"),
-            );
             tracing::debug!(
                 sni = %expected_sni,
                 dst = %tunnel_dst,
@@ -842,12 +800,6 @@ async fn handle_connect_tunnel(
             shared.proxy_wake.wake();
             return Ok(());
         }
-        shared.policy_events().connection(
-            tunnel_dst,
-            Protocol::Tcp,
-            connect_req.target.expected_sni.as_deref(),
-            None,
-        );
         proxy_stream.write_all(&connect_headers).await?;
         proxy_stream.flush().await?;
         let (proxy_resp, header_end) = read_connect_response_headers(&mut proxy_stream).await?;
@@ -1067,13 +1019,12 @@ async fn read_connect_response_headers(stream: &mut TcpStream) -> io::Result<(Ve
 fn sanitize_connect_headers<'a>(
     header_bytes: &'a [u8],
     secrets: &SecretsConfig,
-    policy_events: crate::PolicyEventPublisher,
 ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
     if secrets.secrets.is_empty() {
         return Ok(Cow::Borrowed(header_bytes));
     }
 
-    let mut handler = SecretsHandler::new_plain_http_untrusted_metadata(secrets, policy_events);
+    let mut handler = SecretsHandler::new_plain_http_untrusted_metadata(secrets);
     handler.substitute(header_bytes)
 }
 
@@ -2412,7 +2363,7 @@ mod tests {
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\nUser-Agent: curl\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets, Default::default()),
+            sanitize_connect_headers(headers, &secrets),
             Err(SecretViolationAction::BlockAndLog)
         );
     }
@@ -2424,7 +2375,7 @@ mod tests {
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets, Default::default()),
+            sanitize_connect_headers(headers, &secrets),
             Err(SecretViolationAction::BlockAndTerminate)
         );
     }
@@ -2435,7 +2386,7 @@ mod tests {
         secrets.secrets[0].passthrough_hosts = vec![HostPattern::Any];
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\n\r\n";
 
-        let sanitized = sanitize_connect_headers(headers, &secrets, Default::default()).unwrap();
+        let sanitized = sanitize_connect_headers(headers, &secrets).unwrap();
 
         assert_eq!(sanitized.as_ref(), headers);
         assert!(
@@ -2450,7 +2401,7 @@ mod tests {
         let headers =
             b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nUser-Agent: curl\r\n\r\n";
 
-        let sanitized = sanitize_connect_headers(headers, &secrets, Default::default()).unwrap();
+        let sanitized = sanitize_connect_headers(headers, &secrets).unwrap();
 
         assert_eq!(sanitized.as_ref(), headers);
     }
@@ -2461,7 +2412,7 @@ mod tests {
         let headers = b"CONNECT $MSB_KEY:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets, Default::default()),
+            sanitize_connect_headers(headers, &secrets),
             Err(SecretViolationAction::BlockAndLog)
         );
     }

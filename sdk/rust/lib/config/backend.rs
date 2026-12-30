@@ -90,14 +90,14 @@ impl BackendSelection {
         user_path: &Path,
         managed_path: Option<&Path>,
     ) -> MicrosandboxResult<(BackendSelection, ContextSelectionSource, BackendConfig)> {
-        let managed = ManagedConfig::load(managed_path)?;
+        let managed = ManagedConfig::load(managed_path)?.overrides;
         let backend = std::env::var("MSB_BACKEND").ok();
         let profile = std::env::var("MSB_PROFILE").ok();
         let api_key = std::env::var("MSB_API_KEY").ok();
         Self::resolve_from(
             user_path,
             managed_path,
-            managed.overrides,
+            managed,
             backend,
             profile,
             api_key.as_deref(),

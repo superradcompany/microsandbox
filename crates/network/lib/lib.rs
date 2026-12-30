@@ -25,9 +25,6 @@ pub mod proxy;
 #[cfg(feature = "engine")]
 pub(crate) use engine::addr;
 #[cfg(feature = "engine")]
-#[doc(hidden)]
-pub use engine::policy_event::PolicyEventPublisher;
-#[cfg(feature = "engine")]
 pub use engine::{http_deny, icmp, netstack, network, ports, tcp, udp};
 pub use model::{config, dns, policy, secrets, tls};
 

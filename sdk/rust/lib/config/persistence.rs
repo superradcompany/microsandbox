@@ -16,13 +16,6 @@ use super::GlobalConfigPatch;
 use crate::{MicrosandboxError, MicrosandboxResult};
 
 //--------------------------------------------------------------------------------------------------
-// Constants
-//--------------------------------------------------------------------------------------------------
-
-const FLAT_RECORDING_ERROR: &str =
-    "sandbox_defaults.record_events has moved to sandbox_defaults.events.record";
-
-//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -47,18 +40,7 @@ impl GlobalConfigPatch {
 
     /// Read saved user settings from a specific path, or return an empty patch if it is missing.
     pub(crate) fn load_from(path: &Path) -> MicrosandboxResult<Self> {
-        let raw = Self::read_json(path)?;
-        if raw
-            .get("sandbox_defaults")
-            .is_some_and(|defaults| defaults.get("record_events").is_some())
-        {
-            return Err(MicrosandboxError::InvalidConfig(format!(
-                "invalid config `{}`: {FLAT_RECORDING_ERROR}",
-                path.display()
-            )));
-        }
-
-        Self::deserialize(raw).map_err(|error| {
+        serde_json::from_value(Self::read_json(path)?).map_err(|error| {
             MicrosandboxError::InvalidConfig(format!(
                 "failed to parse config `{}`: {error}",
                 path.display()
@@ -73,6 +55,7 @@ impl GlobalConfigPatch {
     }
 
     /// Save this user-config patch as version 1, without filling in defaults.
+    /// Replaces the saved settings with this patch, discarding unrecognized fields.
     pub(super) fn save_to(&self, path: &Path) -> MicrosandboxResult<()> {
         // Refuse to overwrite an invalid or unsupported saved configuration.
         Self::load_from(path)?;
@@ -174,12 +157,6 @@ impl ManagedConfig {
         Self::validate_permissions(path, _owner_uid)?;
         let mut ignored = BTreeSet::new();
         let mut deserializer = serde_json::Deserializer::from_str(&raw);
-        let invalid_config = |error: serde_json::Error| {
-            MicrosandboxError::InvalidConfig(format!(
-                "invalid managed config `{}`: {error}",
-                path.display()
-            ))
-        };
         let config: Self = serde_ignored::deserialize(&mut deserializer, |key| {
             ignored.insert(key.to_string());
         })
@@ -187,18 +164,17 @@ impl ManagedConfig {
             deserializer.end()?;
             Ok(config)
         })
-        .map_err(invalid_config)?;
+        .map_err(|error| {
+            MicrosandboxError::InvalidConfig(format!(
+                "invalid managed config `{}`: {error}",
+                path.display()
+            ))
+        })?;
 
         // Serde also accepts structs as arrays; config files must be objects.
         if !raw.trim_start().starts_with('{') || config.version != 1 {
             return Err(MicrosandboxError::InvalidConfig(format!(
                 "invalid managed config `{}`: requires an object with version 1 (defaults to 1 when omitted)",
-                path.display()
-            )));
-        }
-        if ignored.contains("overrides.sandbox_defaults.record_events") {
-            return Err(MicrosandboxError::InvalidConfig(format!(
-                "invalid managed config `{}`: {FLAT_RECORDING_ERROR}",
                 path.display()
             )));
         }
@@ -290,82 +266,6 @@ mod tests {
     use crate::config::{GlobalConfig, RegistryAuthEntry, RegistryCredentialStore, RegistryEntry};
 
     use super::*;
-
-    #[test]
-    fn saving_user_preferences_preserves_event_settings() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        for selectors in [
-            "[]",
-            r#"["network"]"#,
-            r#"[{"category":"network","kind":"secret","outcomes":["blocked_and_terminated","passthrough"]}]"#,
-        ] {
-            fs::write(
-                &path,
-                format!(
-                    r#"{{"sandbox_defaults":{{"events":{{"record":{selectors}}}}},"events":{{"max_age":"12h"}}}}"#
-                ),
-            )
-            .unwrap();
-            let mut patch = GlobalConfigPatch::load_from(&path).unwrap();
-            patch.active_profile_mut("work".into());
-            patch.save_to(&path).unwrap();
-            let saved = GlobalConfigPatch::read_json(&path).unwrap();
-
-            assert_eq!(saved["active_profile"], "work");
-            assert_eq!(
-                saved["sandbox_defaults"]["events"]["record"],
-                serde_json::from_str::<Value>(selectors).unwrap()
-            );
-            assert_eq!(saved["events"], serde_json::json!({"max_age":"12h"}));
-        }
-    }
-
-    #[test]
-    fn user_and_managed_configs_reject_invalid_event_limits() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        for events in [
-            r#"{"events":{"max_age":"invalid"}}"#,
-            r#"{"events":{"max_age":null}}"#,
-            r#"{"events":{"max_bytes":0}}"#,
-            r#"{"events":{"max_bytes":131071}}"#,
-            r#"{"events":{"max_bytes":null}}"#,
-        ] {
-            fs::write(&path, events).unwrap();
-            assert!(GlobalConfigPatch::load_from(&path).is_err(), "{events}");
-
-            fs::write(&path, format!(r#"{{"overrides":{events}}}"#)).unwrap();
-            assert!(ManagedConfig::load(Some(&path)).is_err(), "{events}");
-        }
-    }
-
-    #[test]
-    fn user_and_managed_configs_reject_null_recording() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        let config = r#"{"sandbox_defaults":{"events":{"record":null}}}"#;
-
-        fs::write(&path, config).unwrap();
-        assert!(GlobalConfigPatch::load_from(&path).is_err());
-
-        fs::write(&path, format!(r#"{{"overrides":{config}}}"#)).unwrap();
-        assert!(ManagedConfig::load(Some(&path)).is_err());
-    }
-
-    #[test]
-    fn user_and_managed_configs_reject_flat_recording() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.json");
-        let flat = r#"{"sandbox_defaults":{"record_events":["network"]}}"#;
-        fs::write(&path, flat).unwrap();
-        let error = GlobalConfigPatch::load_from(&path).unwrap_err();
-        assert!(error.to_string().contains("sandbox_defaults.events.record"));
-
-        fs::write(&path, format!(r#"{{"overrides":{flat}}}"#)).unwrap();
-        let error = ManagedConfig::load(Some(&path)).err().unwrap();
-        assert!(error.to_string().contains("sandbox_defaults.events.record"));
-    }
 
     #[cfg(unix)]
     #[test]

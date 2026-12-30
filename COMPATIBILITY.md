@@ -596,78 +596,7 @@ Operational artifacts are consumed across process boundaries and can influence l
 
 Heartbeat semantics are compatibility-sensitive: missing or stale data alone is not proof that a sandbox has died, while active sessions affect idle shutdown. Boot errors must remain available before agent readiness. Log schemas and rotation ordering must remain readable by current SDK consumers.
 
-Network policy recording is unreleased. This revision replaces the draft
-boolean, filtered-recording sidecar, runtime-log replay, and mixed-source
-cursor. `SandboxSpec.events.record` holds a typed category/filter list.
-Omission inherits configuration and an explicit empty list disables recording.
-Existing released configurations omit the entire `events` field. Cloud create
-and restore warn when they ignore an explicit `events.record` list, including
-an empty list. Local recording defaults do not apply to Cloud. Cloud modify
-still rejects explicit recording changes and Cloud event reads are unsupported.
-
-The SDK sends structured recording settings in the existing private
-`LaunchConfig` handoff. The optional `recording` object is omitted for ordinary
-launches. Requested event recording and structured label support must be
-advertised by the runtime. Legacy launch encoders reject explicit recording
-rather than dropping it. The guest, control, and supervisor message shapes
-are unaffected.
-
-The earlier `network_policy_event_filters` capability and the hidden
-`--network-policy-events` and `--network-policy-event-filters` flags appeared
-after the v0.9.0-rc.2 tag. None of the upstream `v*` tags at the time of this
-change contain those flags or capabilities. A launcher requires both
-`network_policy_events` and `label_recording_policy` before sending network
-selectors in the structured `recording` handoff. If an older runtime advertises
-only the previous network capability, the launcher returns an upgrade-required
-error before starting it.
-
-The active catalog and retained launch configuration include the effective
-managed recording selectors. A restart preserves the saved sandbox configuration.
-
-Events live under the host home outside the guest export and survive sandbox
-deletion. Event log segments and opt-in ordinary log mirrors share the structured
-JSONL envelope. A label snapshot is either present on the record or refers to
-an earlier record in the same segment. Readers treat missing snapshots as
-unknown. Live edits update the snapshot used for future capture after the
-existing catalog transaction.
-
-Each VM owns its network event publisher. A worker performs event writes and
-retention work off the network loop. It reserves queue space for the first
-terminating violation and syncs that event before requesting teardown, or
-reports a storage error or a timeout after two seconds and proceeds with
-teardown. Queue overflow, write failure, or timeout can lose events.
-A runtime that cannot open the requested event store fails the launch. During
-independent shutdown the drain is bounded.
-
-The host applies `events.max_age` and `events.max_bytes` after layering local
-and managed configuration. The next recording launch publishes the limits
-under the event store allocation lock. A writer lease preserves the open file
-reservation across budget changes. Expired and oversized histories are
-trimmed by removing closed segments. A cursor into an evicted segment expires.
-Existing followers can continue through eviction. Unrecognized run layouts
-are accounted for by file size and preserved. Labels are available to
-collectors and do not establish organization ownership.
-
-`logs.structured` enables the independently rotated `exec.v1.jsonl`,
-`runtime.v1.jsonl`, and `kernel.v1.jsonl` mirrors. Runtime and kernel mirrors
-use Unix capture paths. Legacy filenames, ordinary log cursors, and SDK entry
-points remain usable. Unix kernel console output falls back to the legacy
-file when the structured pipe cannot be installed and the file is safe.
-On Windows readers that share delete access can finish a rotated private
-segment after its name is reused. Private segment creation supports Win32
-long paths.
-
-Only managed configuration supplies explicit label selection. For multi-tenant
-runs without a managed exclusion list, structured recording retains only
-explicitly permitted platform keys. Current SDKs preserve settings using
-sparse patches. Rust callers using exhaustive literals for `GlobalConfig`,
-`SandboxDefaults`, or `SandboxSpec` need to include the new fields.
-
-`msb events --json` has its own output version. Its `category` and
-`kind` identify the event, and `details` contains their specific fields. CLI
-output versioning is independent of the runtime's stored record format.
-
-Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/logging/exec.rs`](crates/runtime/lib/logging/exec.rs).
+Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/runner/exec_log.rs`](crates/runtime/lib/runner/exec_log.rs).
 
 Add optional fields where readers are tolerant. Rename files or fields only with dual-read or migration behavior for the supported horizon.
 

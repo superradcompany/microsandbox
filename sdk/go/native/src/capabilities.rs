@@ -57,12 +57,6 @@ pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
     true
 }
 
-/// Capability marker for explicit event recording filters in the Go bindings.
-#[unsafe(no_mangle)]
-pub extern "C" fn msb_supports_event_recording() -> bool {
-    true
-}
-
 /// Capability marker for owned filesystem handles in the Go bindings.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_fs_handles() -> bool {

@@ -519,7 +519,6 @@ fn project_secrets(
         mounts_remove,
         secrets,
         secrets_remove,
-        events,
     } = patch;
 
     if cpus.is_some() {
@@ -563,10 +562,6 @@ fn project_secrets(
     }
     if !mounts_remove.is_empty() {
         return unsupported("mounts_remove");
-    }
-
-    if !events.is_unset() {
-        return unsupported("events.record");
     }
 
     let secrets = secrets

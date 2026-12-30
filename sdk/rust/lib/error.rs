@@ -656,8 +656,6 @@ pub enum Operation {
     SandboxLogs,
     /// `Sandbox::log_stream`.
     SandboxLogStream,
-    /// `Sandbox::event_stream`.
-    SandboxEventStream,
     /// `Sandbox::log_stream` with `follow: false`.
     SandboxLogStreamNoFollow,
     /// `Sandbox::log_stream` with `follow: true`.
@@ -856,7 +854,6 @@ impl Operation {
             Operation::SandboxWait => "Sandbox::wait",
             Operation::SandboxLogs => "Sandbox::logs",
             Operation::SandboxLogStream => "Sandbox::log_stream",
-            Operation::SandboxEventStream => "Sandbox::event_stream",
             Operation::SandboxLogStreamNoFollow => "Sandbox::log_stream(follow=false)",
             Operation::SandboxLogStreamFollow => "Sandbox::log_stream(follow=true)",
             Operation::SandboxFollowLogs => "Sandbox::follow_logs",

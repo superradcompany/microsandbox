@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 #[cfg(feature = "net")]
 use microsandbox::HostSecretStore;
-use microsandbox::logs::EventRecordingSelector;
 use microsandbox::sandbox::{
     DiskImageFormat, EnvVar, GuestClockPolicy, HandoffInit, HostPermissions, ImageBuilder,
     IntoImage, MountBuilder, Patch, PullPolicy, Rlimit, RlimitResource, RootfsSource,
@@ -129,8 +128,6 @@ struct SandboxConfigInput {
     user: Option<String>,
     hostname: Option<String>,
     guest_clock: Option<GuestClockPolicy>,
-    #[config_patch(nested)]
-    events: Option<SandboxEventInput>,
     security: Option<SecurityInput>,
     entrypoint: Option<Vec<String>>,
     cmd: Option<Vec<String>>,
@@ -182,7 +179,6 @@ struct RuntimeConfigInput {
     user: Option<String>,
     hostname: Option<String>,
     guest_clock: Option<GuestClockPolicy>,
-    events: Option<SandboxEventInput>,
     security: Option<SecurityInput>,
     entrypoint: Option<Vec<String>>,
     cmd: Option<Vec<String>>,
@@ -255,12 +251,6 @@ struct InitInput {
     args: Option<Vec<String>>,
     #[config_patch(merge)]
     env: Option<BTreeMap<String, String>>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, ConfigPatch)]
-#[serde(default, deny_unknown_fields)]
-struct SandboxEventInput {
-    record: Option<Vec<EventRecordingSelector>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -958,7 +948,6 @@ fn resolve_config(
                     user: scoped.user,
                     hostname: scoped.hostname,
                     guest_clock: scoped.guest_clock,
-                    events: scoped.events,
                     security: scoped.security,
                     entrypoint: scoped.entrypoint,
                     cmd: scoped.cmd,
@@ -1025,11 +1014,7 @@ fn resolve_config(
     }
 
     let inspect_host_sources = !matches!(mode, ConfigResolution::Check);
-    let mut config_patch = materialize_config_patch(&input, inspect_host_sources)?;
-    config_patch.events.record = input
-        .events
-        .as_ref()
-        .and_then(|events| events.record.clone());
+    let config_patch = materialize_config_patch(&input, inspect_host_sources)?;
     #[cfg(feature = "net")]
     let config_patch = {
         let network = materialize_network_patch(
@@ -1040,14 +1025,7 @@ fn resolve_config(
         config_patch.network(network)
     };
     #[cfg(not(feature = "net"))]
-    if input.network.is_some()
-        || input.secrets.is_some()
-        || input.secret_violation_action.is_some()
-        || config_patch
-            .events
-            .record
-            .as_ref()
-            .is_some_and(|categories| !categories.is_empty())
+    if input.network.is_some() || input.secrets.is_some() || input.secret_violation_action.is_some()
     {
         anyhow::bail!("network and secret config require an msb build with networking enabled");
     }
@@ -2756,8 +2734,6 @@ shell: "/bin/sh"
 user: "lower"
 hostname: "lower"
 guest_clock: sync
-events:
-  record: [network]
 security: default
 entrypoint: ["lower-entrypoint"]
 cmd: ["lower-command"]
@@ -2794,8 +2770,6 @@ shell: "/bin/bash"
 user: "higher"
 hostname: "higher"
 guest_clock: "off"
-events:
-  record: []
 security: restricted
 entrypoint: ["higher-entrypoint"]
 cmd: ["higher-command"]
@@ -2818,7 +2792,6 @@ patches:
 image: "python:3.12"
 pull_policy: always
 registry: { username: higher, password_env: PATH }
-events: {}
 "#,
         );
 
@@ -2858,7 +2831,6 @@ events: {}
             user,
             hostname,
             guest_clock,
-            events,
             security,
             entrypoint,
             cmd,
@@ -2881,7 +2853,6 @@ events: {}
         let registry = registry.unwrap();
         assert_eq!(registry.username.as_deref(), Some("higher"));
         assert_eq!(registry.password_env.as_deref(), Some("PATH"));
-        assert_eq!(events.unwrap().record, Some(vec![]));
         assert_eq!(cpus, Some(2));
         assert!(max_cpus.is_none());
         assert_eq!(memory.as_deref(), Some("2G"));
@@ -4140,10 +4111,7 @@ secrets:
             r#"
 image: alpine
 resources: { cpus: 2, max_cpus: 8, memory: "1G" }
-runtime:
-  workdir: "/app"
-  env: { KEEP: "yes", MODE: "before" }
-  events: { record: [] }
+runtime: { workdir: "/app", env: { KEEP: "yes", MODE: "before" } }
 filesystem:
   mounts:
     - bind: "./data"
@@ -4165,7 +4133,6 @@ filesystem:
         let builder = resolved.apply(SandboxBuilder::new("nested")).unwrap();
         let config = builder.build().await.unwrap();
 
-        assert_eq!(resolved.config_patch.events.record, Some(vec![]));
         assert_eq!(config.spec.resources.cpus, 4);
         assert_eq!(config.spec.resources.max_cpus, 8);
         assert_eq!(config.spec.resources.memory_mib, 2048);

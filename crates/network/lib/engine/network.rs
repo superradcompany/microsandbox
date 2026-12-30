@@ -23,7 +23,6 @@ use msb_krun::backends::net::NetBackend;
 
 use crate::config::{ConnectionLimit, IpFamilies, MultiTenantConfig, ResolvedNetworkConfig};
 use crate::dns::Nameserver;
-use crate::engine::policy_event::PolicyEventPublisher;
 use crate::engine::tls::state::{TlsState, TlsStateError};
 use crate::netstack::{
     backend::SmoltcpBackend,
@@ -318,58 +317,21 @@ impl SmoltcpNetwork {
         deployment_profile: DeploymentProfile,
         multi_tenant: &MultiTenantConfig,
     ) -> Result<Self, NetworkInitError> {
-        Self::new_with_policy_events(
-            config,
-            slot,
-            deployment_profile,
-            multi_tenant,
-            PolicyEventPublisher::default(),
-        )
-    }
-
-    /// Construct a network with its run-scoped policy publisher installed.
-    pub fn new_with_policy_events(
-        config: ResolvedNetworkConfig,
-        slot: u16,
-        deployment_profile: DeploymentProfile,
-        multi_tenant: &MultiTenantConfig,
-        policy_events: PolicyEventPublisher,
-    ) -> Result<Self, NetworkInitError> {
-        Self::build_with_policy_events(
+        Self::build(
             config,
             slot,
             deployment_profile,
             multi_tenant,
             HostRoutes::detect(),
-            policy_events,
         )
     }
 
-    #[cfg(test)]
     fn build(
-        config: ResolvedNetworkConfig,
-        slot: u16,
-        deployment_profile: DeploymentProfile,
-        multi_tenant: &MultiTenantConfig,
-        host_routes: HostRoutes,
-    ) -> Result<Self, NetworkInitError> {
-        Self::build_with_policy_events(
-            config,
-            slot,
-            deployment_profile,
-            multi_tenant,
-            host_routes,
-            PolicyEventPublisher::default(),
-        )
-    }
-
-    fn build_with_policy_events(
         mut config: ResolvedNetworkConfig,
         slot: u16,
         deployment_profile: DeploymentProfile,
         multi_tenant: &MultiTenantConfig,
         host_routes: HostRoutes,
-        policy_events: PolicyEventPublisher,
     ) -> Result<Self, NetworkInitError> {
         enforce_deployment_profile(&mut config, deployment_profile, multi_tenant)?;
         let platform_policy = Self::platform_policy(deployment_profile);
@@ -433,7 +395,6 @@ impl SmoltcpNetwork {
         let shared = Arc::new(
             SharedState::builder(DEFAULT_QUEUE_CAPACITY)
                 .tcp_nagle(tcp_nagle)
-                .policy_events(policy_events)
                 .build(),
         );
         shared.set_host_networks(

@@ -32,7 +32,6 @@ use tracing::{Event, Level, Metadata, Subscriber};
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<Mutex<Vec<CapturedEvent>>>);
 
-#[derive(Clone)]
 struct CapturedEvent {
     level: Level,
     fields: BTreeMap<String, String>,
@@ -258,10 +257,7 @@ fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
                     };
                     assert_eq!(result.unwrap().as_ref(), expected.as_bytes());
                     assert!(
-                        events.iter().all(|event| event
-                            .fields
-                            .get("message")
-                            .is_none_or(|message| !message.contains("secret violation"))),
+                        events.is_empty(),
                         "permitted requests must not log violations"
                     );
                     continue;

@@ -15,7 +15,6 @@ use crate::MicrosandboxResult;
 use crate::context::{Context, SandboxIdentity};
 #[cfg(not(feature = "local"))]
 use crate::error::{Operation, UnsupportedReason};
-use crate::logs::EventRecordingSelector;
 use crate::size::Mebibytes;
 
 //--------------------------------------------------------------------------------------------------
@@ -116,21 +115,6 @@ impl SandboxModificationBuilder {
         }
         #[cfg(not(feature = "cloud"))]
         let _ = identity;
-        self
-    }
-
-    /// Replace the event selectors for the next start of a local sandbox.
-    pub fn record_events(
-        mut self,
-        selectors: impl IntoIterator<Item = impl Into<EventRecordingSelector>>,
-    ) -> Self {
-        self.patch.events.record = Some(selectors.into_iter().map(Into::into).collect());
-        self
-    }
-
-    /// Disable event recording for the next start of a local sandbox unless managed configuration requires it.
-    pub fn disable_event_recording(mut self) -> Self {
-        self.patch.events.record = Some(Vec::new());
         self
     }
 
@@ -540,7 +524,6 @@ mod tests {
     use super::*;
     use crate::MicrosandboxError;
     use crate::error::{Operation, UnsupportedReason};
-    use crate::logs::EventCategory;
 
     const SANDBOX_ID: &str = "6f1c1f7e-3b8a-4c2e-9d55-0a1b2c3d4e5f";
 
@@ -620,36 +603,6 @@ mod tests {
                 "{error:?}"
             );
         }
-        assert!(lines.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn cloud_event_recording_changes_are_unsupported_before_dispatch() {
-        let (url, lines) = cloud_server("{}").await;
-        let sandbox = cloud_sandbox(&url);
-
-        let modify = sandbox.modify().remove_secret("OLD_KEY");
-        for modify in [
-            modify.clone().record_events([EventCategory::Network]),
-            modify.disable_event_recording(),
-        ] {
-            for error in [
-                modify.clone().dry_run().await.unwrap_err(),
-                modify.apply().await.unwrap_err(),
-            ] {
-                assert!(
-                    matches!(
-                        &error,
-                        MicrosandboxError::Unsupported {
-                            op: Operation::SandboxModify,
-                            reason: UnsupportedReason::NotAvailable(message),
-                        } if message.starts_with("events.record:")
-                    ),
-                    "{error:?}"
-                );
-            }
-        }
-
         assert!(lines.lock().unwrap().is_empty());
     }
 

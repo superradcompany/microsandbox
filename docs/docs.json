@@ -55,7 +55,6 @@
               "sandboxes/tuning",
               "sandboxes/labels",
               "sandboxes/logs",
-              "sandboxes/events",
               "sandboxes/metrics",
               "sandboxes/bootstrap"
             ]

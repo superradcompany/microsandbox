@@ -2,10 +2,7 @@
 
 use std::{cell::RefCell, sync::Arc};
 
-use magnus::{
-    Error, RHash, RModule, Ruby, Value, function, method, prelude::*, scan_args::scan_args,
-    typed_data,
-};
+use magnus::{Error, RModule, Ruby, Value, function, method, prelude::*, typed_data};
 use microsandbox_core::snapshot::HeadUpdateReason;
 use microsandbox_core::{Context, SnapshotBuilder};
 
@@ -110,21 +107,6 @@ impl RubyContext {
 }
 
 impl RubySandboxes {
-    fn event_stream(
-        ruby: &Ruby,
-        this: typed_data::Obj<Self>,
-        args: &[Value],
-    ) -> Result<super::events::RubyEventStream, Error> {
-        let args = scan_args::<(), (Option<String>,), (), (), RHash, ()>(args)?;
-        let name = args.optional.0;
-        let options = super::events::stream_options(ruby, args.keywords)?;
-        let collection = this.inner.sandboxes();
-        let stream = super::run(ruby, async move {
-            collection.event_stream(name.as_deref(), &options).await
-        })?;
-        Ok(super::events::RubyEventStream::new(stream))
-    }
-
     fn context(&self) -> RubyContext {
         RubyContext {
             inner: self.inner.clone(),
@@ -466,7 +448,6 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     collection.define_method("get_running", method!(RubySandboxes::get_running, -1))?;
     collection.define_method("remove", method!(RubySandboxes::remove, -1))?;
     collection.define_method("list", method!(RubySandboxes::list, -1))?;
-    collection.define_method("event_stream", method!(RubySandboxes::event_stream, -1))?;
     let resource: magnus::RClass = module.const_get("Sandbox")?;
     resource.define_singleton_method("ctx", function!(sandbox_ctx, 1))?;
     resource.define_method("context", method!(sandbox_context, 0))?;

@@ -71,7 +71,7 @@ use std::{
     os::raw::{c_char, c_uchar},
     path::PathBuf,
     sync::{
-        Arc, OnceLock, RwLock,
+        OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -1125,8 +1125,6 @@ struct SandboxCreateOpts {
     init: Option<InitOpts>,
     /// Sandbox log level: trace/debug/info/warn/error.
     log_level: Option<String>,
-    record_events: Option<Vec<microsandbox::logs::EventRecordingSelector>>,
-
     #[serde(default)]
     quiet_logs: bool,
     /// Named scripts that can be invoked via the agent.
@@ -1230,35 +1228,6 @@ struct LogStreamOpts {
     from_cursor: Option<String>,
     until_ms: Option<i64>,
     #[serde(default)]
-    follow: bool,
-}
-
-impl LogStreamOpts {
-    fn until(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, FfiError> {
-        self.until_ms
-            .map(|ms| {
-                chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
-                    FfiError::invalid_argument(format!("invalid until_ms timestamp: {ms}"))
-                })
-            })
-            .transpose()
-    }
-
-    fn log_sources(&self) -> Result<Vec<microsandbox::logs::LogSource>, FfiError> {
-        self.sources
-            .iter()
-            .map(|source| parse_log_source(source))
-            .collect()
-    }
-}
-
-#[derive(serde::Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-struct EventStreamOpts {
-    categories: Vec<microsandbox::logs::EventCategory>,
-    since_ms: Option<i64>,
-    until_ms: Option<i64>,
-    from_cursor: Option<String>,
     follow: bool,
 }
 
@@ -2662,9 +2631,6 @@ pub unsafe extern "C" fn msb_sandbox_create(
             }
             if let Some(level) = log_level {
                 builder = builder.log_level(level);
-            }
-            if let Some(selectors) = opts.record_events {
-                builder = builder.record_events(selectors);
             }
             if opts.quiet_logs {
                 builder = builder.quiet_logs();
@@ -4190,7 +4156,11 @@ fn parse_log_options(opts_json: *const c_char) -> Result<LogOptions, FfiError> {
     })
 }
 
-fn parse_stream_options_json(opts_json: *const c_char) -> Result<LogStreamOpts, FfiError> {
+fn parse_log_stream_options(
+    opts_json: *const c_char,
+) -> Result<microsandbox::logs::LogStreamOptions, FfiError> {
+    use microsandbox::logs::{LogCursor, LogCursorParseError, LogStreamStart};
+
     let raw = if opts_json.is_null() {
         "{}".to_string()
     } else {
@@ -4203,66 +4173,18 @@ fn parse_stream_options_json(opts_json: *const c_char) -> Result<LogStreamOpts, 
             "since_ms and from_cursor are mutually exclusive",
         ));
     }
-    Ok(opts)
-}
-
-fn parse_log_stream_options(
-    opts_json: *const c_char,
-) -> Result<microsandbox::logs::LogStreamOptions, FfiError> {
-    use microsandbox::logs::{LogCursorParseError, LogStreamStart};
-
-    let opts = parse_stream_options_json(opts_json)?;
     let start = if let Some(ms) = opts.since_ms {
         let ts = chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
             FfiError::invalid_argument(format!("invalid since_ms timestamp: {ms}"))
         })?;
         LogStreamStart::Since(ts)
     } else if let Some(token) = opts.from_cursor.as_deref() {
-        let cursor = token.parse().map_err(|e: LogCursorParseError| {
+        let cursor: LogCursor = token.parse().map_err(|e: LogCursorParseError| {
             FfiError::invalid_argument(format!("invalid from_cursor: {e}"))
         })?;
         LogStreamStart::From(cursor)
     } else {
         LogStreamStart::Beginning
-    };
-    let until = opts.until()?;
-    let sources = opts.log_sources()?;
-    Ok(microsandbox::logs::LogStreamOptions {
-        sources,
-        start,
-        until,
-        follow: opts.follow,
-    })
-}
-
-fn parse_event_stream_options(
-    opts_json: *const c_char,
-) -> Result<microsandbox::logs::EventStreamOptions, FfiError> {
-    use microsandbox::logs::{EventCursorParseError, EventStreamOptions, EventStreamStart};
-
-    let opts: EventStreamOpts = if opts_json.is_null() {
-        EventStreamOpts::default()
-    } else {
-        let raw = unsafe { cstr(opts_json) }?;
-        serde_json::from_str(&raw).map_err(|error| {
-            FfiError::invalid_argument(format!("invalid event stream options: {error}"))
-        })?
-    };
-    if opts.since_ms.is_some() && opts.from_cursor.is_some() {
-        return Err(FfiError::invalid_argument(
-            "since_ms and from_cursor are mutually exclusive",
-        ));
-    }
-    let start = if let Some(ms) = opts.since_ms {
-        EventStreamStart::Since(chrono::DateTime::from_timestamp_millis(ms).ok_or_else(|| {
-            FfiError::invalid_argument(format!("invalid since_ms timestamp: {ms}"))
-        })?)
-    } else if let Some(cursor) = opts.from_cursor.as_deref() {
-        EventStreamStart::From(cursor.parse().map_err(|error: EventCursorParseError| {
-            FfiError::invalid_argument(format!("invalid from_cursor: {error}"))
-        })?)
-    } else {
-        EventStreamStart::Beginning
     };
     let until = opts
         .until_ms
@@ -4272,7 +4194,17 @@ fn parse_event_stream_options(
             })
         })
         .transpose()?;
-    Ok(EventStreamOptions::new(start, until, opts.follow).categories(opts.categories))
+    let sources = opts
+        .sources
+        .iter()
+        .map(|s| parse_log_source(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(microsandbox::logs::LogStreamOptions {
+        sources,
+        start,
+        until,
+        follow: opts.follow,
+    })
 }
 
 fn log_entry_json(entry: microsandbox::logs::LogEntry) -> serde_json::Value {
@@ -5531,33 +5463,25 @@ pub unsafe extern "C" fn msb_metrics_close(
 
 static NEXT_LOG_STREAM_HANDLE: AtomicU64 = AtomicU64::new(1);
 
-enum LogStreamRecord {
-    Log(microsandbox::logs::LogEntry),
-    Event(Box<microsandbox::logs::SandboxEvent>),
-}
+type LogStreamItem = Result<microsandbox::logs::LogEntry, microsandbox::MicrosandboxError>;
+type LogStreamEntry =
+    std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<LogStreamItem>>>;
 
-type LogStreamItem = Result<LogStreamRecord, microsandbox::MicrosandboxError>;
-
-struct LogStreamEntry {
-    receiver: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<LogStreamItem>>,
-    closed: CancellationToken,
-}
-
-fn log_stream_registry() -> &'static RwLock<HashMap<Handle, Arc<LogStreamEntry>>> {
-    static REG: OnceLock<RwLock<HashMap<Handle, Arc<LogStreamEntry>>>> = OnceLock::new();
+fn log_stream_registry() -> &'static RwLock<HashMap<Handle, LogStreamEntry>> {
+    static REG: OnceLock<RwLock<HashMap<Handle, LogStreamEntry>>> = OnceLock::new();
     REG.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn register_log_stream(entry: LogStreamEntry) -> Result<Handle, FfiError> {
+fn register_log_stream(rx: tokio::sync::mpsc::Receiver<LogStreamItem>) -> Result<Handle, FfiError> {
     let h = NEXT_LOG_STREAM_HANDLE.fetch_add(1, Ordering::Relaxed);
     log_stream_registry()
         .write()
         .map_err(|_| FfiError::internal("log stream registry lock poisoned"))?
-        .insert(h, Arc::new(entry));
+        .insert(h, std::sync::Arc::new(tokio::sync::Mutex::new(rx)));
     Ok(h)
 }
 
-fn get_log_stream(handle: Handle) -> Result<Arc<LogStreamEntry>, FfiError> {
+fn get_log_stream(handle: Handle) -> Result<LogStreamEntry, FfiError> {
     log_stream_registry()
         .read()
         .map_err(|_| FfiError::internal("log stream registry lock poisoned"))?
@@ -5566,33 +5490,34 @@ fn get_log_stream(handle: Handle) -> Result<Arc<LogStreamEntry>, FfiError> {
         .ok_or_else(|| FfiError::invalid_handle(handle))
 }
 
-/// Register an asynchronous log reader behind the FFI stream handle.
-fn start_log_stream_from_stream<T: Send + 'static>(
-    mut stream: impl tokio_stream::Stream<Item = microsandbox::MicrosandboxResult<T>>
-    + Unpin
-    + Send
-    + 'static,
-    wrap: fn(T) -> LogStreamRecord,
+fn remove_log_stream(handle: Handle) {
+    let _ = log_stream_registry().write().map(|mut r| r.remove(&handle));
+}
+
+/// Spawn a forwarder that drives the engine stream into an unbounded mpsc
+/// channel, register the receiver, and return the handle.
+async fn start_log_stream_from_stream(
+    mut stream: std::pin::Pin<
+        Box<
+            dyn tokio_stream::Stream<
+                    Item = microsandbox::MicrosandboxResult<microsandbox::logs::LogEntry>,
+                > + Send
+                + 'static,
+        >,
+    >,
 ) -> Result<Handle, FfiError> {
     let (tx, rx) = tokio::sync::mpsc::channel::<LogStreamItem>(16);
-    let closed = CancellationToken::new();
-    let handle = register_log_stream(LogStreamEntry {
-        receiver: tokio::sync::Mutex::new(rx),
-        closed: closed.clone(),
-    })?;
-
+    // The forwarder task is moved off the foreground future so the caller
+    // can return the stream handle immediately. The task stops naturally
+    // when the receiver is dropped (msb_log_close).
     tokio::spawn(async move {
-        closed
-            .run_until_cancelled(async move {
-                while let Some(item) = stream.next().await {
-                    if tx.send(item.map(wrap)).await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await;
+        while let Some(item) = stream.next().await {
+            if tx.send(item).await.is_err() {
+                break;
+            }
+        }
     });
-    Ok(handle)
+    register_log_stream(rx)
 }
 
 /// Start a log stream against a live sandbox handle. Returns
@@ -5610,7 +5535,7 @@ pub unsafe extern "C" fn msb_sandbox_log_stream(
         Ok(Box::pin(async move {
             let sb = get(handle)?;
             let stream = sb.log_stream(&opts).await.map_err(FfiError::from)?;
-            let sh = start_log_stream_from_stream(stream, LogStreamRecord::Log)?;
+            let sh = start_log_stream_from_stream(stream).await?;
             Ok(format!(r#"{{"stream_handle":{sh}}}"#))
         }))
     })
@@ -5632,73 +5557,10 @@ pub unsafe extern "C" fn msb_sandbox_handle_log_stream(
         Ok(Box::pin(async move {
             let handle = sandbox_record(&name).await.map_err(FfiError::from)?;
             let stream = handle.log_stream(&opts).await.map_err(FfiError::from)?;
-            let sh = start_log_stream_from_stream(stream, LogStreamRecord::Log)?;
+            let sh = start_log_stream_from_stream(stream).await?;
             Ok(format!(r#"{{"stream_handle":{sh}}}"#))
         }))
     })
-}
-
-/// Open a local sandbox's typed event stream.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn msb_sandbox_event_stream(
-    cancel_id: u64,
-    handle: Handle,
-    opts_json: *const c_char,
-    buf: *mut c_uchar,
-    buf_len: usize,
-) -> *mut c_char {
-    run_c(cancel_id, buf, buf_len, || {
-        let opts = parse_event_stream_options(opts_json)?;
-        Ok(Box::pin(async move {
-            let sandbox = get(handle)?;
-            let stream = sandbox.event_stream(&opts).await.map_err(FfiError::from)?;
-            let sh = start_log_stream_from_stream(stream, |event| {
-                LogStreamRecord::Event(Box::new(event))
-            })?;
-            Ok(format!(r#"{{"stream_handle":{sh}}}"#))
-        }))
-    })
-}
-
-/// Stream events by name or across every journal in this context.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn msb_context_event_stream(
-    cancel_id: u64,
-    context_handle: Handle,
-    name: *const c_char,
-    opts_json: *const c_char,
-    buf: *mut c_uchar,
-    buf_len: usize,
-) -> *mut c_char {
-    let published = Arc::new(AtomicU64::new(0));
-    let publication = Arc::clone(&published);
-    let result = run_c(cancel_id, buf, buf_len, || {
-        let name = if name.is_null() {
-            None
-        } else {
-            Some(unsafe { cstr(name) }?)
-        };
-        let context = context::get(context_handle)?;
-        let opts = parse_event_stream_options(opts_json)?;
-        Ok(Box::pin(async move {
-            let stream = context
-                .sandboxes()
-                .event_stream(name.as_deref(), &opts)
-                .await?;
-            let handle = start_log_stream_from_stream(stream, |event| {
-                LogStreamRecord::Event(Box::new(event))
-            })?;
-            publication.store(handle, Ordering::Release);
-            Ok(format!(r#"{{"stream_handle":{handle}}}"#))
-        }))
-    });
-    if !result.is_null() {
-        let handle = published.load(Ordering::Acquire);
-        if handle != 0 {
-            let _ = close_log_stream(handle);
-        }
-    }
-    result
 }
 
 /// Block for the next log entry on this stream. Returns a single log-entry
@@ -5714,19 +5576,15 @@ pub unsafe extern "C" fn msb_log_recv(
         let token = lookup_cancel_token(cancel_id)?;
         let entry = get_log_stream(stream_handle)?;
         let mut recv = entry
-            .receiver
             .try_lock()
             .map_err(|_| FfiError::internal("log stream mutex busy"))?;
         let json = rt().block_on(async {
             tokio::select! {
-                _ = entry.closed.cancelled() => Ok(r#"{"done":true}"#.to_string()),
                 item = recv.recv() => {
                     match item {
                         None => Ok(r#"{"done":true}"#.to_string()),
-                        Some(Ok(LogStreamRecord::Log(e))) => serde_json::to_string(&log_entry_json(e))
+                        Some(Ok(e)) => serde_json::to_string(&log_entry_json(e))
                             .map_err(|e| FfiError::internal(format!("serialise log entry: {e}"))),
-                        Some(Ok(LogStreamRecord::Event(e))) => serde_json::to_string(&e)
-                            .map_err(|e| FfiError::internal(format!("serialise sandbox event: {e}"))),
                         Some(Err(e)) => Err(FfiError::from(e)),
                     }
                 }
@@ -5742,18 +5600,8 @@ pub unsafe extern "C" fn msb_log_recv(
     }
 }
 
-fn close_log_stream(handle: Handle) -> Result<(), FfiError> {
-    let entry = log_stream_registry()
-        .write()
-        .map_err(|_| FfiError::internal("log stream registry lock poisoned"))?
-        .remove(&handle);
-    if let Some(entry) = entry {
-        entry.closed.cancel();
-    }
-    Ok(())
-}
-
-/// Close a log stream, waking a pending read and stopping its driver task.
+/// Close (drop) a log stream. The background driver task exits when the
+/// channel receiver is dropped.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msb_log_close(
     stream_handle: Handle,
@@ -5761,7 +5609,7 @@ pub unsafe extern "C" fn msb_log_close(
     buf_len: usize,
 ) -> *mut c_char {
     run(buf, buf_len, || {
-        close_log_stream(stream_handle)?;
+        remove_log_stream(stream_handle);
         Ok(r#"{"ok":true}"#.into())
     })
 }
@@ -8211,68 +8059,6 @@ mod tests {
     use microsandbox::{MicrosandboxError, RestoreKind};
 
     use super::FfiError;
-
-    #[tokio::test]
-    async fn closing_idle_event_stream_wakes_blocked_ffi_read_and_stops_driver() {
-        use std::ffi::CStr;
-        use std::time::Duration;
-
-        use tokio::sync::mpsc;
-        use tokio::time::timeout;
-        use tokio_stream::wrappers::ReceiverStream;
-
-        use super::{
-            LogStreamRecord, cancel_trigger, get_log_stream, msb_cancel_alloc, msb_free_string,
-            msb_log_close, msb_log_recv, start_log_stream_from_stream,
-        };
-
-        let (source, events) = mpsc::channel(1);
-        let handle = start_log_stream_from_stream(ReceiverStream::new(events), |event| {
-            LogStreamRecord::Event(Box::new(event))
-        })
-        .unwrap_or_else(|error| panic!("start event stream: {}", error.message));
-        let entry = get_log_stream(handle)
-            .unwrap_or_else(|error| panic!("look up event stream: {}", error.message));
-        let cancel_id = unsafe { msb_cancel_alloc() };
-        let mut read = tokio::task::spawn_blocking(move || {
-            let mut output = [0; 128];
-            let error =
-                unsafe { msb_log_recv(cancel_id, handle, output.as_mut_ptr(), output.len()) };
-            if !error.is_null() {
-                let error_message = unsafe { CStr::from_ptr(error) }
-                    .to_string_lossy()
-                    .into_owned();
-                unsafe { msb_free_string(error) };
-                panic!("recv failed: {error_message}");
-            }
-            output
-        });
-
-        let limit = Duration::from_secs(2);
-        let waiting = timeout(limit, async {
-            while entry.receiver.try_lock().is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        let mut output = [0; 128];
-        let error = unsafe { msb_log_close(handle, output.as_mut_ptr(), output.len()) };
-        let response = timeout(limit, &mut read).await;
-        if response.is_err() {
-            cancel_trigger(cancel_id);
-            let _ = read.await;
-        }
-
-        assert!(error.is_null());
-        waiting.expect("the FFI read must be waiting before close");
-        let response = response.expect("close must wake the read").unwrap();
-        let json = CStr::from_bytes_until_nul(&response).unwrap();
-        assert_eq!(json.to_bytes(), br#"{"done":true}"#);
-        timeout(limit, source.closed())
-            .await
-            .expect("close must stop the driver even while a reader holds the entry");
-        assert!(get_log_stream(handle).is_err());
-    }
 
     #[cfg(unix)]
     #[tokio::test]
