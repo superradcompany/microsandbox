@@ -1232,7 +1232,6 @@ async fn run_fs_cleanup(
     file: Option<Arc<super::fs_handle::FsHandleState>>,
 ) -> MicrosandboxResult<()> {
     let _retained = (runtime, file);
-    let owned_handle = close_handle.is_some();
     let mut error = None;
     if bulk {
         let cancel = BulkCancel {
@@ -1249,15 +1248,9 @@ async fn run_fs_cleanup(
     {
         error.get_or_insert(close_error);
     }
-    match error {
-        Some(error) => Err(error),
-        None => {
-            if owned_handle {
-                client.finish();
-            }
-            Ok(())
-        }
-    }
+    // Closing the handle does not mean the stream reached its terminal reply.
+    // Let an unfinished pooled connection close so the guest can clean up.
+    error.map_or(Ok(()), Err)
 }
 
 async fn close_fs_read_cleanup(
