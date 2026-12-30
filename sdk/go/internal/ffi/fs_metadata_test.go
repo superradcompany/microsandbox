@@ -2,6 +2,7 @@ package ffi
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -95,5 +96,30 @@ func TestFsStatDecodesLegacyResponse(t *testing.T) {
 	}
 	if stat.ModTime().IsZero() {
 		t.Fatal("legacy modified_unix should still populate ModTime")
+	}
+}
+
+func TestDecodeFsHandleAcceptsARegisteredId(t *testing.T) {
+	handle, err := decodeFsHandle(`{"handle":41}`, "fs_open_file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handle != 41 {
+		t.Fatalf("handle = %d, want 41", handle)
+	}
+}
+
+// TestDecodeFsHandleRejectsZeroAndMalformedResponses covers the two ways an
+// open response cannot be trusted: an id the registry never allocates (ids
+// start at 1) and a payload that does not decode.
+func TestDecodeFsHandleRejectsZeroAndMalformedResponses(t *testing.T) {
+	_, err := decodeFsHandle(`{"handle":0}`, "fs_open_file")
+	if err == nil || !strings.Contains(err.Error(), "invalid handle") {
+		t.Fatalf("zero handle err = %v, want an invalid-handle error", err)
+	}
+
+	_, err = decodeFsHandle(`{"handle":`, "fs_open_dir")
+	if err == nil || !strings.Contains(err.Error(), "parse fs_open_dir") {
+		t.Fatalf("malformed err = %v, want a parse error for fs_open_dir", err)
 	}
 }
