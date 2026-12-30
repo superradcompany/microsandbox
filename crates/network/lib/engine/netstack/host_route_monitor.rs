@@ -119,6 +119,9 @@ fn probe_source(
     let socket = UdpSocket::bind(bind_addr).ok()?;
     socket.connect(target).ok()?;
     let source = socket.local_addr().ok()?.ip();
+    if source.is_unspecified() {
+        return None;
+    }
 
     let mut names: Vec<String> = interfaces
         .iter()
@@ -154,12 +157,20 @@ mod tests {
         addr.parse().unwrap()
     }
 
+    fn ipv6(addr: &str) -> IpAddr {
+        addr.parse().unwrap()
+    }
+
+    fn route_source(source: IpAddr, interfaces: &[&str]) -> RouteSource {
+        RouteSource {
+            source,
+            interfaces: interfaces.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+
     fn fp(ipv4: Option<(IpAddr, Vec<&str>)>) -> HostRouteFingerprint {
         HostRouteFingerprint {
-            ipv4: ipv4.map(|(source, interfaces)| RouteSource {
-                source,
-                interfaces: interfaces.into_iter().map(str::to_string).collect(),
-            }),
+            ipv4: ipv4.map(|(source, interfaces)| route_source(source, &interfaces)),
             ipv6: None,
         }
     }
@@ -188,6 +199,45 @@ mod tests {
         assert_eq!(shared.host_network_generation(), 1);
         advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await; // no-route tick
+        assert_eq!(shared.host_network_generation(), 2);
+        drop(shared);
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(task.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interface_change_and_ipv6_transition_notify() {
+        let shared = Arc::new(SharedState::new(4));
+        let baseline = HostRouteFingerprint {
+            ipv4: Some(route_source(ipv4("192.0.2.10"), &["eth0"])),
+            ipv6: None,
+        };
+        let interface_changed = HostRouteFingerprint {
+            ipv4: Some(route_source(ipv4("192.0.2.10"), &["wlan0"])),
+            ipv6: None,
+        };
+        let ipv6_added = HostRouteFingerprint {
+            ipv4: interface_changed.ipv4.clone(),
+            ipv6: Some(route_source(ipv6("2001:db8::10"), &["eth0"])),
+        };
+        let probes = Arc::new(Mutex::new(VecDeque::from([
+            Some(baseline),
+            Some(interface_changed),
+            Some(ipv6_added),
+        ])));
+        let probe_values = probes.clone();
+        let task = tokio::spawn(run_host_route_monitor(
+            Arc::downgrade(&shared),
+            Duration::from_secs(1),
+            move || probe_values.lock().unwrap().pop_front().unwrap(),
+        ));
+        tokio::task::yield_now().await; // baseline
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await; // interface name changed only
+        assert_eq!(shared.host_network_generation(), 1);
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await; // IPv6 route added
         assert_eq!(shared.host_network_generation(), 2);
         drop(shared);
         advance(Duration::from_secs(1)).await;

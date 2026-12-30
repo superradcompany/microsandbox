@@ -197,7 +197,7 @@ impl TcpProxy {
         let connect_dst = self.connect_target.primary();
         let generation = self
             .network_generation
-            .unwrap_or_else(|| *self.shared.subscribe_host_network_changes().borrow());
+            .unwrap_or_else(|| self.shared.host_network_generation());
         let mut receiver = self.shared.subscribe_host_network_changes();
         let inner = self.try_run();
         tokio::pin!(inner);
@@ -4186,13 +4186,22 @@ mod tests {
             .with_network_generation(0)
             .run(),
         );
-        let (_accepted, _) = listener.accept().await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
         shared.notify_host_network_changed();
         tokio::time::timeout(std::time::Duration::from_millis(100), task)
             .await
             .expect("proxy should cancel promptly")
             .unwrap();
         assert!(to_rx.recv().await.is_none(), "guest channel must close");
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            accepted.read(&mut buf),
+        )
+        .await
+        .expect("host socket should close promptly")
+        .unwrap();
+        assert_eq!(read, 0, "host socket should reach EOF");
         drop(from_tx);
     }
 

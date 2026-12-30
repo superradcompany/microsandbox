@@ -432,7 +432,7 @@ impl TcpConnectionTracker {
         true
     }
 
-    /// Abort guest sockets created before `current_generation`.
+    /// Abort guest sockets created under a different generation than `current_generation`.
     pub fn reset_stale_connections(
         &mut self,
         sockets: &mut SocketSet<'_>,
@@ -442,11 +442,11 @@ impl TcpConnectionTracker {
             if conn.network_generation == current_generation {
                 continue;
             }
+            conn.upstream = UpstreamConnection::Finished;
             let socket = sockets.get_mut::<tcp::Socket>(handle);
             if matches!(socket.state(), tcp::State::Closed) {
                 continue;
             }
-            conn.upstream = UpstreamConnection::Finished;
             socket.abort();
         }
     }
@@ -820,7 +820,13 @@ mod tests {
             network.poll();
         }
         tracker.reset_stale_connections(&mut network.sockets, 1);
-        for _ in 0..4 {
+        network.poll();
+        let flags = network.take_emitted_tcp_flags();
+        assert!(
+            flags.iter().any(|&(_, fin, rst)| rst && !fin),
+            "stale generation must emit RST, not FIN: {flags:?}"
+        );
+        for _ in 0..3 {
             network.poll();
         }
         assert_eq!(network.guest_state(), smoltcp::socket::tcp::State::Closed);

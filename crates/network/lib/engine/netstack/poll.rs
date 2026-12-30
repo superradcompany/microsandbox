@@ -2903,9 +2903,10 @@ mod tests {
         shared.notify_host_network_changed();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some((_, _, _, _, rst)) = last_tcp_reply(&shared)
+                if let Some((_, _, _, fin, rst)) = last_tcp_reply(&shared)
                     && rst
                 {
+                    assert!(!fin, "host network change must emit RST, not FIN");
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;

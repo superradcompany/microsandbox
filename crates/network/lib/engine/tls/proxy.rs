@@ -136,7 +136,7 @@ impl TlsProxy {
         let connect_dst = self.connect_target.primary();
         let generation = self
             .network_generation
-            .unwrap_or_else(|| *self.shared.subscribe_host_network_changes().borrow());
+            .unwrap_or_else(|| self.shared.host_network_generation());
         let mut receiver = self.shared.subscribe_host_network_changes();
         let inner = self.try_run();
         tokio::pin!(inner);

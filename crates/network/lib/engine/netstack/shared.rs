@@ -474,17 +474,17 @@ impl SharedState {
     }
 
     /// Current host network routing generation.
-    pub fn host_network_generation(&self) -> u64 {
+    pub(crate) fn host_network_generation(&self) -> u64 {
         *self.host_network_changes.borrow()
     }
 
     /// Subscribe to host network routing generation changes.
-    pub fn subscribe_host_network_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub(crate) fn subscribe_host_network_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.host_network_changes.subscribe()
     }
 
     /// Advance the host network routing generation and wake the poll loop.
-    pub fn notify_host_network_changed(&self) -> u64 {
+    pub(crate) fn notify_host_network_changed(&self) -> u64 {
         let mut generation = 0;
         self.host_network_changes.send_modify(|current| {
             *current += 1;
@@ -558,7 +558,7 @@ pub(crate) async fn wait_for_host_network_change(
     }
 
     while receiver.changed().await.is_ok() {
-        if *receiver.borrow() != start_generation {
+        if *receiver.borrow_and_update() != start_generation {
             return;
         }
     }
@@ -716,11 +716,14 @@ mod tests {
         let state = SharedState::new(4);
         assert_eq!(state.host_network_generation(), 0);
         let mut rx = state.subscribe_host_network_changes();
-        let waiter = tokio::spawn(async move {
+        let mut waiter = tokio::spawn(async move {
             wait_for_host_network_change(&mut rx, 0).await;
         });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
+        let pending = tokio::time::timeout(Duration::from_millis(50), &mut waiter).await;
+        assert!(
+            pending.is_err(),
+            "waiter should stay pending until notified"
+        );
         assert_eq!(state.notify_host_network_changed(), 1);
         waiter.await.unwrap();
         assert_eq!(state.host_network_generation(), 1);
