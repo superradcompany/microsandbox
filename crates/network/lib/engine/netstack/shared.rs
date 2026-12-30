@@ -112,6 +112,9 @@ pub struct SharedState {
 
     /// Whether guest-facing TCP relay sockets enable Nagle batching.
     pub(crate) tcp_nagle: bool,
+
+    /// Host network routing generation; advanced when the host route changes.
+    host_network_changes: tokio::sync::watch::Sender<u64>,
 }
 
 /// Builder for [`SharedState`].
@@ -469,6 +472,27 @@ impl SharedState {
     pub fn rx_bytes(&self) -> u64 {
         self.metrics.rx_bytes.load(Ordering::Relaxed)
     }
+
+    /// Current host network routing generation.
+    pub fn host_network_generation(&self) -> u64 {
+        *self.host_network_changes.borrow()
+    }
+
+    /// Subscribe to host network routing generation changes.
+    pub fn subscribe_host_network_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.host_network_changes.subscribe()
+    }
+
+    /// Advance the host network routing generation and wake the poll loop.
+    pub fn notify_host_network_changed(&self) -> u64 {
+        let mut generation = 0;
+        self.host_network_changes.send_modify(|current| {
+            *current += 1;
+            generation = *current;
+        });
+        self.proxy_wake.wake();
+        generation
+    }
 }
 
 impl SharedStateBuilder {
@@ -504,6 +528,7 @@ impl SharedStateBuilder {
             metrics: NetworkMetrics::default(),
             http: OnceLock::new(),
             tcp_nagle: self.tcp_nagle,
+            host_network_changes: tokio::sync::watch::channel(0).0,
         }
     }
 }
@@ -516,6 +541,25 @@ impl Default for NetworkMetrics {
             inbound_tcp_rejected: AtomicU64::new(0),
             outbound_tcp_rejected: AtomicU64::new(0),
             outbound_udp_evicted: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Wait until the host network generation differs from `start_generation`.
+///
+/// Returns immediately if the current generation already differs, and returns
+/// when the sender closes.
+pub(crate) async fn wait_for_host_network_change(
+    receiver: &mut tokio::sync::watch::Receiver<u64>,
+    start_generation: u64,
+) {
+    if *receiver.borrow_and_update() != start_generation {
+        return;
+    }
+
+    while receiver.changed().await.is_ok() {
+        if *receiver.borrow() != start_generation {
+            return;
         }
     }
 }
@@ -665,6 +709,34 @@ mod tests {
         state.clear_resolved_hostname("fonts.example", ResolvedHostnameFamily::Ipv4);
         assert!(!state.any_resolved_hostname(first, |h| h == "fonts.example"));
         assert!(!state.any_resolved_hostname(second, |h| h == "fonts.example"));
+    }
+
+    #[tokio::test]
+    async fn host_network_generation_advances_and_wakes_waiter() {
+        let state = SharedState::new(4);
+        assert_eq!(state.host_network_generation(), 0);
+        let mut rx = state.subscribe_host_network_changes();
+        let waiter = tokio::spawn(async move {
+            wait_for_host_network_change(&mut rx, 0).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        assert_eq!(state.notify_host_network_changed(), 1);
+        waiter.await.unwrap();
+        assert_eq!(state.host_network_generation(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_waiter_returns_immediately() {
+        let state = SharedState::new(4);
+        state.notify_host_network_changed();
+        let mut rx = state.subscribe_host_network_changes();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            wait_for_host_network_change(&mut rx, 0),
+        )
+        .await;
+        assert!(result.is_ok());
     }
 
     #[test]
