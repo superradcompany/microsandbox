@@ -161,7 +161,8 @@ See [Managed deployment](/enterprise/managed-configuration) for deployment, prec
 | `registries` | [reference](#registries) | Container registry authentication |
 | `ssh` | [reference](#ssh) | Host-side SSH session defaults |
 | `metrics` | [reference](#metrics) | Live metrics shared-memory registry settings |
-| `events` | [reference](#events) | Local sandbox event journal retention |
+| `logs` | [reference](#logs) | Host-local structured log copies |
+| `events` | [reference](#events) | Local sandbox event retention |
 | `snapshots` | [reference](#snapshots) | Full snapshot capture and restore limits |
 | `dns` | [reference](#dns) | Host-owned multi-tenant DNS resolvers |
 | `network` | [reference](#network) | Host-owned network settings |
@@ -551,9 +552,15 @@ For local pulls without managed `auth`, microsandbox resolves credentials in thi
 |-------|---------|-------------|
 | `capacity` | `0` | Number of slots reserved in the live metrics shared-memory registry. `0` uses the built-in default. Stop all sandboxes for the same home before changing this value. |
 
+## `logs`
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `structured` | `false` | Write versioned JSONL copies of ordinary sandbox logs at the next launch. See [versioned logs for collectors](/sandboxes/logs#versioned-logs-for-collectors). |
+
 ## `events`
 
-These settings apply to the event journal for the whole local Microsandbox home on Linux and macOS.
+These settings apply to the event store for the whole local Microsandbox home on Linux and macOS.
 Set `sandbox_defaults.events.record` to choose which events to record.
 [Network policy events](/sandboxes/events#network-policy-events)
 
@@ -571,7 +578,7 @@ Set `sandbox_defaults.events.record` to choose which events to record.
 }
 ```
 
-Put the same `events` object under `overrides` in [`managed.json`](/enterprise/managed-configuration#limit-event-journal-retention) to enforce either setting.
+Put the same `events` object under `overrides` in [`managed.json`](/enterprise/managed-configuration#limit-event-retention) to enforce either setting.
 
 ## `snapshots`
 

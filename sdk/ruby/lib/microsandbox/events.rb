@@ -4,13 +4,13 @@ require "json"
 
 module Microsandbox
   SandboxEvent = Data.define(:version, :sandbox, :run_id, :timestamp_ms, :cursor,
-                             :category, :kind, :outcome, :details) do
+                             :category, :kind, :outcome, :details, :labels) do
     def self.from_hash(value)
       new(version: value.fetch("version"), sandbox: value.fetch("sandbox"),
           run_id: value["run_id"], timestamp_ms: value.fetch("timestamp_ms"),
           cursor: value.fetch("cursor"), category: value.fetch("category"),
           kind: value.fetch("kind"), outcome: value.fetch("outcome"),
-          details: value.fetch("details"))
+          details: value.fetch("details"), labels: value["labels"])
     end
   end
 

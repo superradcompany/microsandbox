@@ -281,9 +281,7 @@ impl LocalContext {
         creation::require_complete(write_db, model.id, name).await?;
         let mut config =
             SandboxConfig::from_stored(&model.config, model.caller_config_overrides.as_deref())?;
-        config.network_event_recording = self.launch_network_event_recording(&config).clone();
-        self.validate_event_recording_before_start(config.records_network_policy_events())
-            .await?;
+        self.validate_runtime_config(&config).await?;
         // Also cover starts after crashes or a stop performed by an older SDK. Lifecycle
         // ownership alone can become available during Linux's deferred disk/KVM teardown.
         // Observe only this sandbox's owned markers; actual shared-disk conflicts still fail
@@ -378,7 +376,7 @@ impl LocalContext {
                 if let Err(err) = Self::update_sandbox_active_config(
                     write_db,
                     model.id,
-                    &sandbox.prepared_runtime()?.config.clone_for_persistence(),
+                    &self.active_launch_config(&sandbox.prepared_runtime()?.config),
                 )
                 .await
                 {
@@ -1791,10 +1789,10 @@ impl SandboxOps for LocalContext {
         #[cfg(unix)]
         return Box::pin(async move {
             match scope {
-                EventStreamScope::Named(name) => self.event_stream(name, None, opts, None).await,
+                EventStreamScope::Named(name) => self.event_stream(name, None, opts).await,
                 EventStreamScope::Identified { name, identity } => {
                     let id = local_identity(identity.clone())?;
-                    self.event_stream(name, Some(id), opts, None).await
+                    self.event_stream(name, Some(id), opts).await
                 }
                 EventStreamScope::All => self.all_event_stream(opts).await,
             }

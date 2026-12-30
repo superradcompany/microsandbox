@@ -135,10 +135,10 @@ func TestSandboxRlimitsConnectOrCreateRejectedBeforeMarker(t *testing.T) {
 
 func TestEventRecordingFiltersRefuseOlderNativeLibrary(t *testing.T) {
 	requireOlderSurfaceLibrary(t)
-	filters := []EventRecordingFilter{{Category: "network", Kind: "secret"}}
-	_, err := CreateSandbox(context.Background(), "event-filter-compat", CreateOptions{RecordEventFilters: &filters})
+	filters := []any{EventRecordingFilter{Category: "network", Kind: "secret"}}
+	_, err := CreateSandbox(context.Background(), "event-filter-compat", CreateOptions{RecordEvents: &filters})
 	expectUnsupported(t, err)
-	_, err = RestoreSandbox(context.Background(), "event-filter-compat", RestoreOptions{RecordEventFilters: &filters})
+	_, err = RestoreSandbox(context.Background(), "event-filter-compat", RestoreOptions{RecordEvents: &filters})
 	expectUnsupported(t, err)
 }
 
@@ -250,7 +250,7 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	if err := library.requireSandboxRlimits(); err != nil {
 		t.Errorf("sandbox rlimit marker missing: %v", err)
 	}
-	if err := library.RequireEventRecordingFilters(); err != nil {
+	if err := library.RequireEventRecording(); err != nil {
 		t.Errorf("event recording filters marker missing: %v", err)
 	}
 	if err := library.CheckSandboxSecretPassthrough([]string{"api.anthropic.com"}); err != nil {

@@ -1,4 +1,4 @@
-//! Account for one home under a lock shared by journal creation and rotation.
+//! Account for one home under a lock shared by event log creation and rotation.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use microsandbox_utils::event_retention::EventRetention;
+use microsandbox_types::events::EventRetention;
 
 use super::{
     LEASE, MAX_RECORD_BYTES, METADATA, SEGMENT_BYTES, cap_fs, directory, is_run_directory,
@@ -69,11 +69,11 @@ impl RunUsage {
         let run = directory(sandbox, name, false)?;
         // Validate the manifest before interpreting any lease or segment files.
         let usage = read_metadata(&run, sandbox_id, name)
-            .and_then(|_| Self::read_v1(&run, sandbox_id, name, rotating));
+            .and_then(|_| Self::read_run(&run, sandbox_id, name, rotating));
         match usage {
             Ok(usage) => Ok(usage),
             Err(error) if !rotating => {
-                tracing::warn!(sandbox_id, run = name, %error, "preserving unrecognized event journal");
+                tracing::warn!(sandbox_id, run = name, %error, "preserving unrecognized event run");
                 let base_charge = ENTRY_CHARGE + protected_charge(&run, 0)?;
                 Ok(Self {
                     sandbox_id,
@@ -89,20 +89,17 @@ impl RunUsage {
         }
     }
 
-    fn read_v1(run: &File, sandbox_id: i32, name: &str, rotating: bool) -> io::Result<Self> {
+    fn read_run(run: &File, sandbox_id: i32, name: &str, rotating: bool) -> io::Result<Self> {
         let mut lease = open_file(run, LEASE, false)?;
         let lease_len = lease.metadata()?.len();
-        if !matches!(lease_len, 0 | 16) {
+        if lease_len != 16 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid event journal writer lease",
+                "invalid event log writer lease",
             ));
         }
         let reservation = if process_lock::try_lock_exclusive(&lease)? {
             None
-        } else if lease_len == 0 {
-            // A journal from before the shared budget has an empty lock file.
-            Some(SEGMENT_BYTES)
         } else {
             let mut value = [0; 16];
             lease.read_exact(&mut value)?;
@@ -110,7 +107,7 @@ impl RunUsage {
             if !(MAX_RECORD_BYTES..=SEGMENT_BYTES).contains(&bytes) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid event journal segment reservation",
+                    "invalid event log segment reservation",
                 ));
             }
             Some(bytes)
@@ -123,7 +120,7 @@ impl RunUsage {
             let Some(filename) = name.to_str() else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid event journal filename",
+                    "invalid event log filename",
                 ));
             };
             if matches!(filename, LEASE | METADATA) {
@@ -132,7 +129,7 @@ impl RunUsage {
             let Some(number) = segment_number(filename) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "unrecognized event journal file",
+                    "unrecognized event log file",
                 ));
             };
             let metadata = open_file(run, filename, false)?.metadata()?;
@@ -372,7 +369,7 @@ fn protected_charge(run: &File, depth: usize) -> io::Result<u64> {
     if depth == MAX_PROTECTED_DEPTH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "unrecognized event journal is too deeply nested to account for",
+            "unrecognized event log is too deeply nested to account for",
         ));
     }
     let mut charge = ENTRY_CHARGE;
@@ -400,9 +397,7 @@ fn protected_charge(run: &File, depth: usize) -> io::Result<u64> {
 }
 
 fn budget_exhausted(limit: u64) -> io::Error {
-    io::Error::other(format!(
-        "policy event journal has reached its {limit}-byte budget"
-    ))
+    io::Error::other(format!("event store has reached its {limit}-byte budget"))
 }
 
 fn remove_empty_sandbox(root: &File, sandbox_id: i32) -> io::Result<()> {

@@ -97,7 +97,7 @@ async def sandbox(name, *, record_events=None, **options):
         image=os.environ.get("MSB_TEST_IMAGE", "mirror.gcr.io/library/alpine:latest"),
         memory=256,
         max_duration=120,
-        record_events=None if record_events is None else ["network"] if record_events else [],
+        record_events=["network"] if record_events is True else [] if record_events is False else record_events,
         **options,
     )
     try:
@@ -261,7 +261,7 @@ async def check_network_rules(default):
 
 
 async def check_secret(
-    case, *, permitted=False, passthrough=False, violation=None, record_events=None, record_event_filters=None
+    case, *, permitted=False, passthrough=False, violation=None, record_events=None
 ):
     secret = Secret.env(
         TOKEN_NAME,
@@ -278,7 +278,6 @@ async def check_secret(
     async with sandbox(
         f"secret-{case}",
         record_events=record_events,
-        record_event_filters=record_event_filters,
         network=Network(policy=policy),
         secrets=[secret],
         secret_violation_action=violation,
@@ -408,20 +407,10 @@ async def check_recording_filters():
             assert decisions == expected, events
 
             log = root / "sandboxes" / name / "logs" / "runtime.log"
-            prefix = "DEBUG microsandbox_network::policy_event: "
-            raw = [
-                json.loads(line.split(prefix, 1)[1])
-                for line in log.read_text().splitlines()
-                if prefix in line
-            ]
-            assert all(event["journaled"] for event in raw), raw
-            assert {(event["kind"], event["outcome"], event["destination"]) for event in raw} == {
-                (event["kind"], event["outcome"], event["details"]["destination"])
-                for event in events
-            }
+            assert "DEBUG microsandbox_network::policy_event:" not in log.read_text()
         finally:
             await instance.destroy(force=True, timeout=15)
-    print("PASS recording filters for the journal and runtime log")
+    print("PASS recording filters and retained event replay")
 
 
 async def check_ephemeral_policy_replay():
@@ -499,10 +488,10 @@ async def check_ephemeral_policy_replay():
             _, stderr = await asyncio.wait_for(follower.communicate(), timeout=5)
             assert follower.returncode == 0, stderr.decode()
 
-        journal_metadata = [json.loads(path.read_text()) for path in (home / "events").glob("*/*/metadata.json")]
-        owner, = [item for item in journal_metadata if item["sandbox"] == name]
+        run_metadata = [json.loads(path.read_text()) for path in (home / "events").glob("*/*/metadata.json")]
+        owner, = [item for item in run_metadata if item["sandbox"] == name]
         assert owner["run_id"] == violation["run_id"]
-        assert owner["labels"] == labels
+        assert violation["labels"] == labels
     print("PASS ephemeral policy replay and cursor resume after deletion")
 
 
@@ -612,7 +601,7 @@ async def main():
     await check_secret(
         "allowed",
         permitted=True,
-        record_event_filters=[
+        record_events=[
             {"category": "network", "kind": "dns"},
             {"category": "network", "kind": "secret", "outcomes": ["substituted"]},
         ],

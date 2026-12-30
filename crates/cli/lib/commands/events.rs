@@ -1,8 +1,11 @@
 //! The `msb events` command.
 
 use std::io::{self, Write};
+use std::ops::ControlFlow;
+use std::time::Duration;
 
-use clap::Args;
+use chrono::{DateTime, SecondsFormat};
+use clap::{Args, ValueEnum};
 use futures::StreamExt;
 use microsandbox::SandboxOps;
 use microsandbox::logs::{
@@ -30,17 +33,40 @@ pub struct EventsArgs {
     #[arg(long)]
     since: Option<String>,
 
+    /// Stop before this RFC 3339 time or relative duration.
+    #[arg(long)]
+    until: Option<String>,
+
     /// Resume a named sandbox's event stream from an earlier event cursor.
     #[arg(long, requires = "name", conflicts_with = "since")]
     from_cursor: Option<String>,
 
     /// Show events from these categories. Repeat or comma-separate them.
-    #[arg(long = "category", value_name = "CATEGORY", value_delimiter = ',')]
-    categories: Vec<EventCategory>,
+    #[arg(long = "category", value_enum, value_delimiter = ',')]
+    categories: Vec<EventCategoryArg>,
 
     /// Emit one JSON object per line.
     #[arg(long)]
     json: bool,
+}
+
+/// Event category accepted by the CLI.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EventCategoryArg {
+    /// Network policy decisions.
+    Network,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+impl From<EventCategoryArg> for EventCategory {
+    fn from(category: EventCategoryArg) -> Self {
+        match category {
+            EventCategoryArg::Network => Self::Network,
+        }
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -56,8 +82,9 @@ pub async fn run(args: EventsArgs) -> anyhow::Result<()> {
             .map(EventStreamStart::Since)
             .unwrap_or_default(),
     };
-    let options = EventStreamOptions::new(start, None, args.follow)
-        .categories(args.categories.iter().copied());
+    let until = logs::parse_time_arg(args.until.as_deref())?;
+    let options = EventStreamOptions::new(start, until, args.follow)
+        .categories(args.categories.iter().copied().map(Into::into));
     let mut output = io::stdout();
     let read = read_events(backend.sandbox_ops(), &args, &options, &mut output);
     let result = if options.follow {
@@ -91,6 +118,20 @@ async fn read_events(
         .as_deref()
         .map_or(EventStreamScope::All, EventStreamScope::Named);
     let mut events = backend.event_stream(scope, options).await?;
+    if let Some(name) = args.name.as_deref().filter(|_| options.follow) {
+        // The journal follower polls once per second. Give it time for a final refresh.
+        return logs::follow_until_stopped(
+            events,
+            logs::wait_for_sandbox_stop(name),
+            Duration::from_millis(1200),
+            |event| {
+                write_event(output, &event?, args.json)?;
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .await;
+    }
+
     while let Some(event) = events.next().await {
         write_event(output, &event?, args.json)?;
     }
@@ -114,10 +155,13 @@ fn write_event(output: &mut impl Write, event: &SandboxEvent, json: bool) -> any
         };
         let run_id = event.run_id.map_or_else(|| "-".into(), |id| id.to_string());
         let direction = common.direction.as_str();
+        let timestamp = DateTime::from_timestamp_millis(event.timestamp_ms)
+            .ok_or_else(|| anyhow::anyhow!("invalid event timestamp"))?
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
         write!(
             output,
             "{} {} run={} {} {} {} {} {:?}",
-            event.timestamp_ms,
+            timestamp,
             event.sandbox,
             run_id,
             event.kind(),

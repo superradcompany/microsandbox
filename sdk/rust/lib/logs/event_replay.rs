@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Utc;
-use futures::{StreamExt, stream};
-use microsandbox_runtime::policy_journal::{Journal, Run, SegmentReader};
+use futures::stream;
+use microsandbox_runtime::logging::event_store::{EventStore, Run, RunReader};
 
-use super::event::{EventCategory, EventSource, EventStream, EventStreamOptions, SandboxEvent};
-use super::stream::SourceItem;
+use super::EventCategory;
+use super::event::{EventStream, EventStreamOptions, SandboxEvent};
 use super::{EventCursor, EventStreamStart};
 use crate::{MicrosandboxError, MicrosandboxResult};
 
@@ -24,7 +24,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 // Types
 //--------------------------------------------------------------------------------------------------
 
-pub(super) struct JournalReplay {
+pub(super) struct EventReplay {
     home: PathBuf,
     name: Option<String>,
     sandbox_id: Option<i32>,
@@ -33,16 +33,14 @@ pub(super) struct JournalReplay {
     positions: HashMap<String, (u64, u64)>,
     pending: VecDeque<SandboxEvent>,
     first_run_id: Option<i32>,
-    segment: Option<(u64, SegmentReader)>,
-    anchor: Option<(i32, i64)>,
-    runtime_anchor: Option<(Option<i32>, i64)>,
+    segment: Option<(u64, RunReader)>,
 }
 
 //--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
 
-impl JournalReplay {
+impl EventReplay {
     pub(super) fn from_snapshot(
         home: PathBuf,
         name: Option<&str>,
@@ -60,8 +58,6 @@ impl JournalReplay {
             pending: VecDeque::new(),
             first_run_id: None,
             segment: None,
-            anchor: None,
-            runtime_anchor: None,
         }
     }
 
@@ -74,9 +70,8 @@ impl JournalReplay {
         let mut replay = Self::from_snapshot(home, name, sandbox_id, options, VecDeque::new());
         replay = tokio::task::spawn_blocking(move || {
             replay.refresh()?;
-            if let EventStreamStart::From(cursor) = &replay.options.start
-                && let Some((boot, segment, offset)) = cursor.journal_position()
-            {
+            if let EventStreamStart::From(cursor) = &replay.options.start {
+                let (boot, segment, offset) = cursor.position();
                 let Some(run) = replay.runs.iter().find(|run| run.metadata.boot_id == boot) else {
                     return Err(MicrosandboxError::InvalidCursor(
                         "policy event run was not retained for this sandbox".into(),
@@ -85,10 +80,9 @@ impl JournalReplay {
                 let mut reader = run
                     .open_segment(&replay.home, segment)
                     .map_err(|error| MicrosandboxError::InvalidCursor(error.to_string()))?;
-                let timestamp = reader
-                    .cursor_timestamp(offset)
+                reader
+                    .validate_cursor(offset)
                     .map_err(|error| MicrosandboxError::InvalidCursor(error.to_string()))?;
-                replay.anchor = Some((run.metadata.run_id, timestamp));
                 replay.first_run_id = Some(run.metadata.run_id);
                 replay.positions.insert(boot, (segment, offset));
                 replay
@@ -106,73 +100,50 @@ impl JournalReplay {
         self.runs.is_empty()
     }
 
-    pub(super) fn anchor(&self) -> Option<(i32, i64)> {
-        self.anchor
-    }
-
-    pub(super) fn after_runtime(&mut self, anchor: (Option<i32>, i64)) {
-        self.runtime_anchor = Some(anchor);
-    }
-
     pub(super) fn into_stream(self) -> EventStream {
-        Box::pin(
-            self.into_source()
-                .filter_map(|item| std::future::ready(item.into_entry())),
-        )
-    }
-
-    pub(super) fn into_source(self) -> EventSource {
         if !self.options.categories.is_empty()
             && !self.options.categories.contains(&EventCategory::Network)
         {
             return Box::pin(stream::empty());
         }
-        Box::pin(stream::unfold(
-            (Some(self), false),
-            |(replay, mut caught_up)| async move {
-                let mut replay = replay?;
-                loop {
-                    if let Some(event) = replay.pending.pop_front() {
-                        return Some((SourceItem::Entry(Ok(event)), (Some(replay), caught_up)));
-                    }
-                    let step = if replay.runs.is_empty() {
-                        if !replay.options.follow
-                            || replay.options.until.is_some_and(|end| Utc::now() >= end)
-                        {
-                            return None;
-                        }
-                        if !caught_up {
-                            caught_up = true;
-                            return Some((SourceItem::CaughtUp, (Some(replay), caught_up)));
-                        }
-                        tokio::time::sleep(POLL_INTERVAL).await;
-                        tokio::task::spawn_blocking(move || {
-                            replay.refresh()?;
-                            Ok::<_, MicrosandboxError>(replay)
-                        })
-                        .await
-                    } else {
-                        tokio::task::spawn_blocking(move || {
-                            replay.read_batch()?;
-                            Ok::<_, MicrosandboxError>(replay)
-                        })
-                        .await
-                    };
-                    match step.map_err(worker_error).and_then(|step| step) {
-                        Ok(next) => replay = next,
-                        Err(error) => {
-                            return Some((SourceItem::Entry(Err(error)), (None, caught_up)));
-                        }
-                    }
+        Box::pin(stream::try_unfold(self, |mut replay| async move {
+            loop {
+                if let Some(event) = replay.pending.pop_front() {
+                    return Ok(Some((event, replay)));
                 }
-            },
-        ))
+
+                let caught_up = replay.runs.is_empty();
+                if caught_up {
+                    if !replay.options.follow {
+                        return Ok(None);
+                    }
+                    let delay = match replay.options.until {
+                        Some(until) => match (until - Utc::now()).to_std() {
+                            Ok(remaining) => remaining.min(POLL_INTERVAL),
+                            Err(_) => return Ok(None),
+                        },
+                        None => POLL_INTERVAL,
+                    };
+                    tokio::time::sleep(delay).await;
+                }
+                replay = tokio::task::spawn_blocking(move || {
+                    if caught_up {
+                        replay.refresh()?;
+                    } else {
+                        replay.read_batch()?;
+                    }
+                    Ok::<_, MicrosandboxError>(replay)
+                })
+                .await
+                .map_err(worker_error)??;
+            }
+        }))
     }
 
     fn refresh(&mut self) -> MicrosandboxResult<()> {
         let name = self.name.as_deref().filter(|_| self.sandbox_id.is_none());
-        let runs = match Journal::open(&self.home)? {
-            Some(journal) => journal.discover(name, self.sandbox_id)?,
+        let runs = match EventStore::open(&self.home)? {
+            Some(store) => store.discover(name, self.sandbox_id)?,
             None => Vec::new(),
         };
         self.runs = runs
@@ -212,7 +183,7 @@ impl JournalReplay {
                 run_id = run.metadata.run_id,
                 previous,
                 segment,
-                "policy journal advanced past the last read segment"
+                "event store advanced past the last read segment"
             );
             self.positions
                 .insert(run.metadata.boot_id.clone(), (segment, 0));
@@ -232,7 +203,7 @@ impl JournalReplay {
                         sandbox = run.metadata.sandbox,
                         run_id = run.metadata.run_id,
                         segment,
-                        "policy journal segment expired during replay"
+                        "event store segment expired during replay"
                     );
                     self.runs.front_mut().unwrap().segments.remove(&segment);
                     return Ok(());
@@ -243,8 +214,8 @@ impl JournalReplay {
         let (_, reader) = self
             .segment
             .as_mut()
-            .expect("opened the current journal segment");
-        let entries = reader.read(offset)?;
+            .expect("opened the current event log segment");
+        let entries = reader.read_labeled(offset)?;
         if entries.is_empty() {
             // A partial active line will be retried after refreshing its length.
             self.segment = None;
@@ -252,13 +223,11 @@ impl JournalReplay {
             return Ok(());
         }
         let since_ms = self.options.since_ms();
-        for (offset, entry) in entries {
+        for (offset, row) in entries {
+            let entry = row.entry;
             self.positions
                 .insert(run.metadata.boot_id.clone(), (segment, offset));
-            if self
-                .runtime_anchor
-                .is_some_and(|anchor| (entry.event.run_id, entry.timestamp_ms) < anchor)
-                || since_ms.is_some_and(|since| entry.timestamp_ms < since)
+            if since_ms.is_some_and(|since| entry.timestamp_ms < since)
                 || self
                     .options
                     .until
@@ -266,12 +235,14 @@ impl JournalReplay {
             {
                 continue;
             }
-            let cursor = EventCursor::for_journal(&run.metadata.boot_id, segment, offset);
+            let cursor =
+                EventCursor::for_position(&run.metadata.boot_id, segment, offset, since_ms);
             self.pending.push_back(SandboxEvent::from_record(
                 run.metadata.sandbox.clone(),
                 entry.timestamp_ms,
                 cursor,
                 entry.event,
+                row.labels,
             )?);
         }
         Ok(())
@@ -283,5 +254,5 @@ impl JournalReplay {
 //--------------------------------------------------------------------------------------------------
 
 pub(super) fn worker_error(error: tokio::task::JoinError) -> MicrosandboxError {
-    MicrosandboxError::Runtime(format!("policy journal reader task: {error}"))
+    MicrosandboxError::Runtime(format!("event store reader task: {error}"))
 }

@@ -19,7 +19,6 @@ use super::sni;
 use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
-use crate::engine::policy_event::POLICY_EVENTS;
 use crate::netstack::shared::SharedState;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
@@ -184,7 +183,7 @@ impl TlsProxy {
                 dst = %connect_dst,
                 "TLS SNI did not match CONNECT authority",
             );
-            POLICY_EVENTS.connection(
+            shared.policy_events().connection(
                 guest_dst,
                 Protocol::Tcp,
                 event_hostname,
@@ -211,7 +210,7 @@ impl TlsProxy {
                 dst = %guest_dst,
                 "TLS egress denied by domain policy",
             );
-            POLICY_EVENTS.connection(
+            shared.policy_events().connection(
                 guest_dst,
                 Protocol::Tcp,
                 event_hostname,
@@ -246,7 +245,7 @@ impl TlsProxy {
                 dst = %guest_dst,
                 "TLS bypass denied by strict hostname policy",
             );
-            POLICY_EVENTS.connection(
+            shared.policy_events().connection(
                 guest_dst,
                 Protocol::Tcp,
                 event_hostname,
@@ -257,7 +256,9 @@ impl TlsProxy {
             return Ok(());
         }
 
-        POLICY_EVENTS.connection(guest_dst, Protocol::Tcp, event_hostname, None);
+        shared
+            .policy_events()
+            .connection(guest_dst, Protocol::Tcp, event_hostname, None);
 
         if should_bypass {
             tracing::debug!(sni = %sni_name, dst = %connect_dst, guest_dst = %guest_dst, "TLS bypass");
@@ -505,7 +506,7 @@ pub(crate) async fn intercept_relay(
     // Per-connection snapshot: live secret updates apply to later connections.
     let secrets = tls_state.secrets.load();
     let mut secrets_handler = if via_connect {
-        SecretsHandler::new_tls_intercepted_via_connect(&secrets, sni_name)
+        SecretsHandler::new_tls_intercepted_via_connect(&secrets, sni_name, &shared)
     } else {
         SecretsHandler::new_tls_intercepted(&secrets, sni_name, guest_dst.ip(), &shared)
     }

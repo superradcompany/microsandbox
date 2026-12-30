@@ -8,12 +8,15 @@
 //! network config and secret-bearing env out of `ps` and `/proc/<pid>/cmdline`
 //! — see issue #997.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::compat;
 
 use microsandbox_protocol::bootstrap::GuestBootstrap;
 use microsandbox_protocol::{FS_STATE_LIMIT_MAX_MIB, FS_STATE_LIMIT_MIN_MIB};
+use microsandbox_types::events::EventRetention;
+use microsandbox_types::network_event::NetworkEventFilter;
 use microsandbox_types::{CpuPlacement, PlacementProfile, VsockRouteSpec};
 use serde::{Deserialize, Serialize};
 
@@ -143,14 +146,52 @@ pub struct LaunchCapabilities {
     #[serde(default)]
     pub restored_exec_limits: bool,
 
-    /// The runtime can record network policy events independently of log level.
+    /// Records network policy events with explicit filters, independently of log level.
     /// Older runtimes omit this capability.
     #[serde(default)]
     pub network_policy_events: bool,
 
-    /// The runtime accepts an explicit set of network event recording filters.
+    /// The runtime applies the host's label recording policy to structured logs and policy events.
+    /// This also identifies support for the structured `recording` launch handoff.
     #[serde(default)]
-    pub network_policy_event_filters: bool,
+    pub label_recording_policy: bool,
+}
+
+/// Host-managed label selection supplied with the typed launch configuration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LabelRecordingPolicy {
+    /// Label prefixes excluded from structured records. When omitted, uses the deployment default.
+    pub exclude_label_prefixes: Option<BTreeSet<String>>,
+    /// Specific platform keys retained at launch, including under an excluded prefix.
+    pub retain_platform_label_keys: BTreeSet<String>,
+}
+
+/// Host-owned structured output settings for one launch.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecordingConfig {
+    /// Network decisions to retain in the host journal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkRecordingConfig>,
+    /// Write versioned JSONL copies of ordinary sandbox logs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub structured_logs: bool,
+    /// Host-managed selection of labels included in recorded output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<LabelRecordingPolicy>,
+}
+
+/// Host journal configuration for one sandbox run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkRecordingConfig {
+    /// Absolute path to the host-owned policy journals.
+    pub directory: PathBuf,
+    /// Home-wide retention limits.
+    pub retention: EventRetention,
+    /// Decisions to record for this run.
+    pub filters: Vec<NetworkEventFilter>,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.
@@ -187,6 +228,10 @@ pub struct StartupCommand {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchConfig {
+    /// Structured output requested by a capable launcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<RecordingConfig>,
+
     /// Send only after explicit capability discovery; older launch decoders reject unknown fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_source: Option<crate::retention::RetentionSource>,
