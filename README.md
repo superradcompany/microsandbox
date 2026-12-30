@@ -43,7 +43,7 @@
 
 <br />
 
-**Microsandbox** runs **untrusted workloads** inside fast, local microVMs: AI agents, user code, plugins, CI jobs, dev environments, scrapers, and automation.
+[**Microsandbox**](https://microsandbox.dev) runs **AI agents and untrusted workloads** inside hardware-isolated microVMs locally (macOS, Linux, Windows) or in our [hosted cloud](https://microsandbox.dev/platform/cloud): coding agents, user code, plugins, CI jobs, dev environments, scrapers, and automation.
 
 ##
 
