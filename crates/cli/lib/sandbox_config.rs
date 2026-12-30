@@ -624,11 +624,13 @@ impl ResolvedSandboxConfig {
             return Ok(ResolvedImage::Image(image.to_string()));
         }
 
-        self.image.clone().ok_or_else(|| {
+        let image = self.image.clone().ok_or_else(|| {
             anyhow::anyhow!(
                 "missing required sandbox field `image`; provide an image argument or set `image` in a file passed with --file"
             )
-        })
+        })?;
+        image.validate_host_paths()?;
+        Ok(image)
     }
 
     /// Apply the typed sparse patch to an SDK builder.
@@ -674,8 +676,22 @@ impl ResolvedSandboxConfig {
 }
 
 impl ResolvedImage {
+    /// Reject empty host paths that would otherwise resolve to the config directory.
+    fn validate_host_paths(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Disk { path, .. } if path.as_os_str().is_empty() => {
+                anyhow::bail!("image.disk path must not be empty")
+            }
+            Self::Bind(path) if path.as_os_str().is_empty() => {
+                anyhow::bail!("image.bind path must not be empty")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Apply this rootfs source to a builder.
     pub fn apply(&self, builder: SandboxBuilder) -> anyhow::Result<SandboxBuilder> {
+        self.validate_host_paths()?;
         Ok(match self {
             Self::Image(image) => builder.override_image(image.as_str()),
             Self::Snapshot(snapshot) => builder.override_snapshot(snapshot),
@@ -694,6 +710,7 @@ impl ResolvedImage {
     }
 
     fn image_builder(&self) -> anyhow::Result<ImageBuilder> {
+        self.validate_host_paths()?;
         let image = ImageBuilder::new();
         Ok(match self {
             Self::Oci {
@@ -1480,7 +1497,9 @@ fn absolutize_patch_inputs(patches: &mut [PatchInput], base: &Path) {
 }
 
 fn absolutize(path: &mut PathBuf, base: &Path) {
-    if path.is_relative() {
+    // Keep empty values empty so validation reports the missing path instead of
+    // silently selecting the configuration directory.
+    if !path.as_os_str().is_empty() && path.is_relative() {
         *path = base.join(&*path);
     }
 }
@@ -1829,6 +1848,10 @@ fn materialize_mount_object(object: &MountObject) -> anyhow::Result<VolumeMount>
             mount = mount.size(size);
         }
     } else if let Some(path) = object.disk {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty(),
+            "mount.disk path must not be empty"
+        );
         mount = mount.disk(path);
         if let Some(format) = object.format {
             mount = mount.format(format.into());
@@ -1868,6 +1891,10 @@ fn materialize_patch_files(
 ) -> anyhow::Result<Vec<Patch>> {
     let mut patches = Vec::new();
     for path in paths {
+        anyhow::ensure!(
+            !path.as_os_str().is_empty(),
+            "patch_files entries must not be empty"
+        );
         let mut patch_file = load_typed::<PatchFileInput>(path, "rootfs patch file")?;
         let base = config_base(path)?;
         absolutize_patch_inputs(&mut patch_file.patches, &base);
@@ -1895,6 +1922,10 @@ fn materialize_patch(input: &PatchInput, inspect_host_sources: bool) -> anyhow::
             replace: input.replace,
         }),
         PatchInput::CopyFile(input) => {
+            anyhow::ensure!(
+                !input.src.as_os_str().is_empty(),
+                "patch.copy_file.src path must not be empty"
+            );
             if inspect_host_sources {
                 validate_host_patch_source("patch.copy_file.src", &input.src, false)?;
             }
@@ -1906,6 +1937,10 @@ fn materialize_patch(input: &PatchInput, inspect_host_sources: bool) -> anyhow::
             })
         }
         PatchInput::CopyDir(input) => {
+            anyhow::ensure!(
+                !input.src.as_os_str().is_empty(),
+                "patch.copy_dir.src path must not be empty"
+            );
             if inspect_host_sources {
                 validate_host_patch_source("patch.copy_dir.src", &input.src, true)?;
             }
@@ -3339,6 +3374,59 @@ patches:
         };
         assert_eq!(host, &expected_host);
         assert_eq!(guest, "/x");
+    }
+
+    #[test]
+    fn empty_config_paths_are_rejected_instead_of_resolving_to_the_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "image.bind",
+                "image: { bind: '' }\n",
+                "image.bind path must not be empty",
+            ),
+            (
+                "image.disk",
+                "image: { disk: '' }\n",
+                "image.disk path must not be empty",
+            ),
+            (
+                "mount.disk",
+                "image: alpine\nmounts: [{ disk: '', target: /data }]\n",
+                "mount.disk path must not be empty",
+            ),
+            (
+                "patch.copy_file.src",
+                "image: alpine\npatches: [{ copy_file: { src: '', dst: /app } }]\n",
+                "patch.copy_file.src path must not be empty",
+            ),
+            (
+                "patch.copy_dir.src",
+                "image: alpine\npatches: [{ copy_dir: { src: '', dst: /app } }]\n",
+                "patch.copy_dir.src path must not be empty",
+            ),
+            (
+                "patch_files",
+                "image: alpine\npatch_files: ['']\n",
+                "patch_files entries must not be empty",
+            ),
+        ];
+
+        for (name, yaml, expected) in cases {
+            let file = write_config(dir.path(), &format!("{name}.yaml"), yaml);
+            let sources = SandboxConfigSources::default().source(SandboxConfigKind::Root, file);
+            let error = match resolve(&sources) {
+                Ok(resolved) => match resolved.apply(SandboxBuilder::new("empty-paths")) {
+                    Ok(_) => panic!("{name}: expected empty path to be rejected"),
+                    Err(error) => error,
+                },
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains(expected),
+                "{name}: expected `{expected}`, got {error}"
+            );
+        }
     }
 
     #[test]
