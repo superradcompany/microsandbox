@@ -10,6 +10,13 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::netstack::shared::SharedState;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
@@ -34,11 +41,12 @@ pub(crate) struct HostRouteFingerprint {
     pub(crate) ipv6: Option<RouteSource>,
 }
 
-/// Source address used to reach an external target and the interfaces owning it.
+/// Source address, interfaces owning it, and selected next hop for an external target.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RouteSource {
     pub(crate) source: IpAddr,
     pub(crate) interfaces: Vec<String>,
+    pub(crate) next_hop: Option<IpAddr>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -136,7 +144,28 @@ fn probe_source(
     Some(RouteSource {
         source,
         interfaces: names,
+        next_hop: default_route_next_hop(target.ip()),
     })
+}
+
+fn default_route_next_hop(target: IpAddr) -> Option<IpAddr> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::default_route_next_hop(target)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::default_route_next_hop(target)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::default_route_next_hop(target)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = target;
+        None
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -152,6 +181,8 @@ mod tests {
     use tokio::task::yield_now;
     use tokio::time::advance;
 
+    #[cfg(target_os = "linux")]
+    use super::linux::{parse_ipv4_default_gateway, parse_ipv6_default_gateway};
     use super::*;
 
     fn ipv4(addr: &str) -> IpAddr {
@@ -166,6 +197,7 @@ mod tests {
         RouteSource {
             source,
             interfaces: interfaces.iter().map(|name| (*name).to_string()).collect(),
+            next_hop: None,
         }
     }
 
@@ -244,6 +276,102 @@ mod tests {
         advance(Duration::from_secs(1)).await;
         yield_now().await;
         assert!(task.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_hop_change_notifies() {
+        let shared = Arc::new(SharedState::new(4));
+        let source = route_source(ipv4("192.0.2.10"), &["eth0"]);
+        let baseline = HostRouteFingerprint {
+            ipv4: Some(RouteSource {
+                next_hop: Some(ipv4("192.168.1.1")),
+                ..source.clone()
+            }),
+            ipv6: None,
+        };
+        let changed = HostRouteFingerprint {
+            ipv4: Some(RouteSource {
+                next_hop: Some(ipv4("192.168.1.254")),
+                ..source
+            }),
+            ipv6: None,
+        };
+        assert_ne!(baseline, changed);
+
+        let probes = Arc::new(Mutex::new(VecDeque::from([Some(baseline), Some(changed)])));
+        let probe_values = probes.clone();
+        let task = spawn(run_host_route_monitor(
+            Arc::downgrade(&shared),
+            Duration::from_secs(1),
+            move || probe_values.lock().unwrap().pop_front().unwrap(),
+        ));
+        yield_now().await; // baseline
+        advance(Duration::from_secs(1)).await;
+        yield_now().await; // next hop changed only
+        assert_eq!(shared.host_network_generation(), 1);
+        drop(shared);
+        task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ipv4_default_gateway_decodes_little_endian_hex() {
+        let routes = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+";
+
+        assert_eq!(
+            parse_ipv4_default_gateway(routes),
+            Some(ipv4("192.168.1.1"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ipv4_default_gateway_selects_lowest_metric_gateway_route() {
+        let routes = "\
+Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+eth0 00000000 0900000A 0003 0 0 200 00000000 0 0 0
+eth0 00000000 0200000A 0003 0 0 50 00000000 0 0 0
+eth0 00000000 0300000A 0001 0 0 10 00000000 0 0 0
+eth0 00000000 0400000A 0002 0 0 5 00000000 0 0 0
+eth1 0100000A 0500000A 0003 0 0 0 00000000 0 0 0
+malformed row
+";
+
+        assert_eq!(parse_ipv4_default_gateway(routes), Some(ipv4("10.0.0.2")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ipv4_default_gateway_tie_breaks_deterministically() {
+        let routes = "\
+Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+eth0 00000000 0900000A 0003 0 0 50 00000000 0 0 0
+eth0 00000000 0200000A 0003 0 0 50 00000000 0 0 0
+eth0 00000000 0500000A 0003 0 0 50 00000000 0 0 0
+";
+
+        assert_eq!(parse_ipv4_default_gateway(routes), Some(ipv4("10.0.0.2")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ipv6_default_gateway_selects_lowest_metric_gateway_route() {
+        let routes = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db8000000000000000000000001 00000010 00000000 00000000 00000003 eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db8000000000000000000000002 00000005 00000000 00000000 00000003 eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db8000000000000000000000003 00000001 00000000 00000000 00000002 eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db8000000000000000000000004 00000001 00000000 00000000 00000001 eth0
+fd426d73006200010000000000000000 40 00000000000000000000000000000000 00 20010db8000000000000000000000005 00000000 00000000 00000000 00000003 eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db8000000000000000000000006 00000000 00000000 00000000 80200001 lo
+";
+
+        assert_eq!(
+            parse_ipv6_default_gateway(routes),
+            Some(ipv6("2001:db8::2"))
+        );
     }
 
     #[tokio::test(start_paused = true)]

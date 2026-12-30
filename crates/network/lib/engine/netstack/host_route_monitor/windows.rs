@@ -1,0 +1,83 @@
+//! Windows default-route next-hop discovery via IP Helper.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::NO_ERROR;
+use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN_ADDR_0_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN,
+    SOCKADDR_IN6, SOCKADDR_INET,
+};
+
+//--------------------------------------------------------------------------------------------------
+// Functions
+//--------------------------------------------------------------------------------------------------
+
+/// Resolve the host's best-route next hop for `target`.
+pub(super) fn default_route_next_hop(target: IpAddr) -> Option<IpAddr> {
+    let destination = sockaddr(target);
+    let mut route = MIB_IPFORWARD_ROW2::default();
+
+    // SAFETY: all pointers stay live for the call; null optional interface, source, and
+    // best-source arguments request automatic selection by the routing table.
+    let result =
+        unsafe { GetBestRoute2(null(), 0, null(), &destination, 0, &mut route, null_mut()) };
+    if result != NO_ERROR {
+        return None;
+    }
+
+    next_hop(&route.NextHop)
+}
+
+fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
+    match address {
+        IpAddr::V4(ip) => {
+            let [s_b1, s_b2, s_b3, s_b4] = ip.octets();
+            SOCKADDR_INET {
+                Ipv4: SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_un_b: IN_ADDR_0_0 {
+                                s_b1,
+                                s_b2,
+                                s_b3,
+                                s_b4,
+                            },
+                        },
+                    },
+                    ..Default::default()
+                },
+            }
+        }
+        IpAddr::V6(ip) => SOCKADDR_INET {
+            Ipv6: SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: ip.octets() },
+                },
+                ..Default::default()
+            },
+        },
+    }
+}
+
+fn next_hop(sockaddr: &SOCKADDR_INET) -> Option<IpAddr> {
+    // SAFETY: `si_family` is the union's leading family tag.
+    match unsafe { sockaddr.si_family } {
+        AF_INET => {
+            // SAFETY: the family tag confirms the IPv4 member is active.
+            let addr = unsafe { sockaddr.Ipv4.sin_addr.S_un.S_un_b };
+            Some(IpAddr::V4(Ipv4Addr::new(
+                addr.s_b1, addr.s_b2, addr.s_b3, addr.s_b4,
+            )))
+        }
+        AF_INET6 => {
+            // SAFETY: the family tag confirms the IPv6 member is active.
+            let bytes = unsafe { sockaddr.Ipv6.sin6_addr.u.Byte };
+            Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+        }
+        _ => None,
+    }
+}
