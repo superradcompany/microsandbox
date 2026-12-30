@@ -62,7 +62,7 @@ pub(crate) async fn run_host_route_monitor<F>(
     interval: Duration,
     mut probe: F,
 ) where
-    F: FnMut() -> HostRouteFingerprint,
+    F: FnMut() -> Option<HostRouteFingerprint>,
 {
     let mut previous = probe();
     let mut ticker = interval_at(Instant::now() + interval, interval);
@@ -74,28 +74,30 @@ pub(crate) async fn run_host_route_monitor<F>(
             break;
         };
 
-        let current = probe();
-        if current != previous {
-            tracing::info!(
-                old = ?previous,
-                new = ?current,
-                "host route changed; resetting outbound connections"
-            );
-            shared.notify_host_network_changed();
-            previous = current;
+        let Some(current) = probe() else {
+            continue;
+        };
+        match previous {
+            Some(prev) if prev != current => {
+                tracing::info!(
+                    old = ?prev,
+                    new = ?current,
+                    "host route changed; resetting outbound connections"
+                );
+                shared.notify_host_network_changed();
+                previous = Some(current);
+            }
+            Some(_) => {}
+            None => previous = Some(current),
         }
     }
 }
 
 /// Probe the host default route for IPv4 and IPv6 without sending packets.
-fn probe_host_route_fingerprint() -> HostRouteFingerprint {
-    let Ok(interfaces) = get_if_addrs() else {
-        return HostRouteFingerprint {
-            ipv4: None,
-            ipv6: None,
-        };
-    };
-    HostRouteFingerprint {
+/// Returns `None` when interface enumeration fails, so the tick is skipped.
+fn probe_host_route_fingerprint() -> Option<HostRouteFingerprint> {
+    let interfaces = get_if_addrs().ok()?;
+    Some(HostRouteFingerprint {
         ipv4: probe_source(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             IPV4_TARGET,
@@ -106,7 +108,7 @@ fn probe_host_route_fingerprint() -> HostRouteFingerprint {
             IPV6_TARGET,
             &interfaces,
         ),
-    }
+    })
 }
 
 fn probe_source(
@@ -166,10 +168,10 @@ mod tests {
     async fn stable_fingerprint_does_not_notify_and_change_advances() {
         let shared = Arc::new(SharedState::new(4));
         let probes = Arc::new(Mutex::new(VecDeque::from([
-            fp(Some((ipv4("192.0.2.10"), vec!["eth0"]))),
-            fp(Some((ipv4("192.0.2.10"), vec!["eth0"]))),
-            fp(Some((ipv4("192.0.2.20"), vec!["wlan0"]))),
-            fp(None),
+            Some(fp(Some((ipv4("192.0.2.10"), vec!["eth0"])))),
+            Some(fp(Some((ipv4("192.0.2.10"), vec!["eth0"])))),
+            Some(fp(Some((ipv4("192.0.2.20"), vec!["wlan0"])))),
+            Some(fp(None)),
         ])));
         let probe_values = probes.clone();
         let task = tokio::spawn(run_host_route_monitor(
@@ -191,5 +193,36 @@ mod tests {
         advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         assert!(task.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_probe_skips_tick_and_preserves_fingerprint() {
+        let shared = Arc::new(SharedState::new(4));
+        let baseline = fp(Some((ipv4("192.0.2.10"), vec!["eth0"])));
+        let changed = fp(Some((ipv4("192.0.2.20"), vec!["wlan0"])));
+        let probes = Arc::new(Mutex::new(VecDeque::from([
+            Some(baseline.clone()),
+            None,
+            Some(baseline),
+            Some(changed),
+        ])));
+        let probe_values = probes.clone();
+        let task = tokio::spawn(run_host_route_monitor(
+            Arc::downgrade(&shared),
+            Duration::from_secs(1),
+            move || probe_values.lock().unwrap().pop_front().unwrap(),
+        ));
+        tokio::task::yield_now().await; // baseline
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await; // failed probe skipped
+        assert_eq!(shared.host_network_generation(), 0);
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await; // same fingerprint preserved
+        assert_eq!(shared.host_network_generation(), 0);
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await; // changed fingerprint
+        assert_eq!(shared.host_network_generation(), 1);
+        drop(shared);
+        task.abort();
     }
 }
