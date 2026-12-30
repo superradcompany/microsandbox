@@ -68,6 +68,7 @@ vi.mock("../../dist/internal/napi.js", () => {
             maxTcpConnections: (value: number) => { native.controls("maxTcpConnections", value); return scope; },
             maxUdpConnections: (value: number) => { native.controls("maxUdpConnections", value); return scope; },
             dnsRebindProtection: (value: boolean) => { native.controls("dnsRebindProtection", value); return scope; },
+            dnsNameservers: (value: string[]) => { native.controls("dnsNameservers", value); return scope; },
           };
           configure(scope);
           return this;
@@ -197,15 +198,16 @@ describe("creation result lifecycle ownership", () => {
       ]);
       expect(native.create).not.toHaveBeenCalled();
     });
-    it(`${method} applies the network scope as the flat setters do and forwards DNS rebind protection`, async () => {
+    it(`${method} applies the network scope as the flat setters do and forwards DNS settings`, async () => {
       const policy = { defaultEgress: "deny" as const, defaultIngress: "deny" as const, rules: [] };
       const builder = Sandbox.restore("baseline").name("destination")
-        .network((n) => n.policy(policy).maxTcpConnections(0).maxUdpConnections(7).dnsRebindProtection(false));
+        .network((n) => n.policy(policy).maxTcpConnections(0).maxUdpConnections(7).dnsRebindProtection(false)
+          .dnsNameservers(["192.0.2.53"]));
       if (method === "restore") await builder.restore();
       else await (await builder.restoreWithProgress()).awaitSandbox();
       expect(native.controls.mock.calls).toEqual([
         ["networkPolicy", policy], ["maxTcpConnections", 0], ["maxUdpConnections", 7],
-        ["dnsRebindProtection", false],
+        ["dnsRebindProtection", false], ["dnsNameservers", ["192.0.2.53"]],
       ]);
     });
     for (const tcpMethod of ["maxTcpConnections", "maxConnections"] as const) {

@@ -1306,12 +1306,13 @@ RestoreNetwork(
     max_tcp_connections: int | None = None,
     max_udp_connections: int | None = None,
     dns_rebind_protection: bool | None = None,
+    dns_nameservers: tuple[str, ...] | None = None,
 )
 ```
 
 Keyword option for `Sandbox.restore()` and `restore_with_progress()`. Set destination network overrides in one scope. `RestoreNetwork` holds only the settings a restore can change; `None` leaves a setting unset. `network_policy`, `max_tcp_connections`, `max_connections` and `max_udp_connections` set the same values. Giving a setting both as one of these keywords and in `network` raises `ValueError`.
 
-The DNS rebind protection override is available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot.
+The DNS overrides are available for local restores. A DNS-only override preserves the firewall policy recorded by a portable disk snapshot. `dns_nameservers` are the destination resolver's upstream nameservers, as `IP`, `IP:PORT`, `HOST` or `HOST:PORT`. An empty tuple selects the host's own.
 
 <Accordion title="Example">
 
