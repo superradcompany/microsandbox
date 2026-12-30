@@ -152,6 +152,13 @@ impl LocalContext {
         }
     }
 
+    /// Attempt a start under sandbox transition and runtime ownership.
+    ///
+    /// An ordinary start tries the named-volume locks without waiting and keeps
+    /// them until the catalog records `Starting`. If a volume is busy, this
+    /// returns its name and the sandbox identity before claiming the start. The
+    /// guards are released so the caller can wait and retry with fresh catalog
+    /// state. During modify restart, the caller already owns the volume locks.
     async fn try_start_sandbox(
         &self,
         backend: &Arc<dyn Context>,
