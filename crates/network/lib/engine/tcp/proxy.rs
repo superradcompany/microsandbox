@@ -4162,12 +4162,17 @@ mod tests {
 
     #[tokio::test]
     async fn host_network_change_cancels_established_tcp_proxy() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        use tokio::net::TcpListener;
+        use tokio::spawn;
+        use tokio::sync::watch;
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = listener.local_addr().unwrap();
         let shared = Arc::new(SharedState::new(4));
         let (from_tx, from_rx) = mpsc::channel(4);
         let (to_tx, mut to_rx) = mpsc::channel(4);
-        let task = tokio::spawn(
+        let task = spawn(
             TcpProxy::new(
                 None,
                 dst,
@@ -4181,39 +4186,41 @@ mod tests {
                 false,
                 Arc::new(ProxyConnectState::new()),
                 None,
-                tokio::sync::watch::channel(None).1,
+                watch::channel(None).1,
             )
             .with_network_generation(0)
             .run(),
         );
         let (mut accepted, _) = listener.accept().await.unwrap();
         shared.notify_host_network_changed();
-        tokio::time::timeout(std::time::Duration::from_millis(100), task)
+        timeout(Duration::from_millis(100), task)
             .await
             .expect("proxy should cancel promptly")
             .unwrap();
         assert!(to_rx.recv().await.is_none(), "guest channel must close");
         let mut buf = [0u8; 1];
-        let read = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            accepted.read(&mut buf),
-        )
-        .await
-        .expect("host socket should close promptly")
-        .unwrap();
+        let read = timeout(Duration::from_millis(100), accepted.read(&mut buf))
+            .await
+            .expect("host socket should close promptly")
+            .unwrap();
         assert_eq!(read, 0, "host socket should reach EOF");
         drop(from_tx);
     }
 
     #[tokio::test]
     async fn stale_tcp_proxy_does_not_dial() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        use tokio::net::TcpListener;
+        use tokio::spawn;
+        use tokio::sync::watch;
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = listener.local_addr().unwrap();
         let shared = Arc::new(SharedState::new(4));
         shared.notify_host_network_changed(); // generation 1
         let (from_tx, from_rx) = mpsc::channel(4);
         let (to_tx, mut to_rx) = mpsc::channel(4);
-        let task = tokio::spawn(
+        let task = spawn(
             TcpProxy::new(
                 None,
                 dst,
@@ -4227,18 +4234,18 @@ mod tests {
                 false,
                 Arc::new(ProxyConnectState::new()),
                 None,
-                tokio::sync::watch::channel(None).1,
+                watch::channel(None).1,
             )
             .with_network_generation(0)
             .run(),
         );
-        tokio::time::timeout(std::time::Duration::from_millis(100), task)
+        timeout(Duration::from_millis(100), task)
             .await
             .expect("stale proxy should cancel immediately")
             .unwrap();
         assert!(to_rx.recv().await.is_none(), "guest channel must close");
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            timeout(Duration::from_millis(50), listener.accept())
                 .await
                 .is_err(),
             "stale proxy must not dial upstream"

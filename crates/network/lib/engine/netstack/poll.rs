@@ -1323,7 +1323,10 @@ fn classify_transport(
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::process::Command;
     use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -1337,8 +1340,8 @@ mod tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
-    use tokio::runtime::Handle;
-    use tokio::time::timeout;
+    use tokio::runtime::{Builder, Handle};
+    use tokio::time::{sleep, timeout};
 
     use crate::HOST_ALIAS;
     use crate::dns::Nameserver;
@@ -2791,8 +2794,8 @@ mod tests {
     #[test]
     fn host_network_change_resets_established_guest_flow() {
         const CHILD_ENV: &str = "MSB_TEST_HOST_NETWORK_CHANGE_RESET_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+        if env::var_os(CHILD_ENV).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "engine::netstack::poll::tests::host_network_change_resets_established_guest_flow",
@@ -2809,31 +2812,21 @@ mod tests {
             );
             return;
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                check_host_network_change_reset(),
-            )
-            .await
-            .expect("host network change reset test timed out");
+            timeout(Duration::from_secs(10), check_host_network_change_reset())
+                .await
+                .expect("host network change reset test timed out");
         });
     }
 
     async fn check_host_network_change_reset() {
-        use std::time::Duration;
-        use tokio::io::AsyncReadExt;
-        use tokio::net::TcpListener;
-
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(SharedState::new(256));
         let loop_shared = shared.clone();
-        let handle = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
+        let handle = Handle::current();
+        thread::spawn(move || {
             smoltcp_poll_loop(
                 loop_shared,
                 leak_poll_config(),
@@ -2867,11 +2860,11 @@ mod tests {
             .unwrap();
         send(40000, TcpControl::Syn, 1000, None, &[]);
         shared.tx_wake.wake();
-        let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        let (mut upstream, _) = timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("upstream dial timed out")
             .unwrap();
-        let server_isn = tokio::time::timeout(Duration::from_secs(5), async {
+        let server_isn = timeout(Duration::from_secs(5), async {
             loop {
                 if let Some((seq, ack, syn, _, rst)) = last_tcp_reply(&shared) {
                     assert!(!rst, "unexpected reset during handshake");
@@ -2880,7 +2873,7 @@ mod tests {
                         break seq;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -2894,14 +2887,14 @@ mod tests {
         );
         shared.tx_wake.wake();
         let mut ping = [0; 4];
-        tokio::time::timeout(Duration::from_secs(5), upstream.read_exact(&mut ping))
+        timeout(Duration::from_secs(5), upstream.read_exact(&mut ping))
             .await
             .expect("established flow did not reach upstream")
             .unwrap();
         assert_eq!(&ping, b"ping");
 
         shared.notify_host_network_changed();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(5), async {
             loop {
                 if let Some((_, _, _, fin, rst)) = last_tcp_reply(&shared)
                     && rst
@@ -2909,7 +2902,7 @@ mod tests {
                     assert!(!fin, "host network change must emit RST, not FIN");
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                sleep(Duration::from_millis(1)).await;
             }
         })
         .await
@@ -2917,11 +2910,11 @@ mod tests {
 
         send(40001, TcpControl::Syn, 2000, None, &[]);
         shared.tx_wake.wake();
-        let (_fresh, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        let (_fresh, _) = timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("fresh SYN after reset was not dialed")
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(5), async {
             loop {
                 if let Some((_, ack, syn, _, rst)) = last_tcp_reply(&shared) {
                     assert!(!rst, "fresh SYN was unexpectedly reset");
@@ -2929,7 +2922,7 @@ mod tests {
                         break;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                sleep(Duration::from_millis(1)).await;
             }
         })
         .await

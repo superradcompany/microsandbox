@@ -5,6 +5,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use if_addrs::{IfAddr, Interface, get_if_addrs};
+use tokio::runtime::Handle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::netstack::shared::SharedState;
@@ -45,10 +46,7 @@ pub(crate) struct RouteSource {
 //--------------------------------------------------------------------------------------------------
 
 /// Spawn the host route monitor on `runtime`.
-pub(crate) fn spawn_host_route_monitor(
-    shared: Weak<SharedState>,
-    runtime: &tokio::runtime::Handle,
-) {
+pub(crate) fn spawn_host_route_monitor(shared: Weak<SharedState>, runtime: &Handle) {
     runtime.spawn(run_host_route_monitor(
         shared,
         HOST_ROUTE_POLL_INTERVAL,
@@ -150,8 +148,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    use super::*;
+    use tokio::spawn;
+    use tokio::task::yield_now;
     use tokio::time::advance;
+
+    use super::*;
 
     fn ipv4(addr: &str) -> IpAddr {
         addr.parse().unwrap()
@@ -185,24 +186,24 @@ mod tests {
             Some(fp(None)),
         ])));
         let probe_values = probes.clone();
-        let task = tokio::spawn(run_host_route_monitor(
+        let task = spawn(run_host_route_monitor(
             Arc::downgrade(&shared),
             Duration::from_secs(1),
             move || probe_values.lock().unwrap().pop_front().unwrap(),
         ));
-        tokio::task::yield_now().await; // consumes baseline
+        yield_now().await; // consumes baseline
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await; // equal tick
+        yield_now().await; // equal tick
         assert_eq!(shared.host_network_generation(), 0);
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await; // changed tick
+        yield_now().await; // changed tick
         assert_eq!(shared.host_network_generation(), 1);
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await; // no-route tick
+        yield_now().await; // no-route tick
         assert_eq!(shared.host_network_generation(), 2);
         drop(shared);
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
+        yield_now().await;
         assert!(task.is_finished());
     }
 
@@ -227,21 +228,21 @@ mod tests {
             Some(ipv6_added),
         ])));
         let probe_values = probes.clone();
-        let task = tokio::spawn(run_host_route_monitor(
+        let task = spawn(run_host_route_monitor(
             Arc::downgrade(&shared),
             Duration::from_secs(1),
             move || probe_values.lock().unwrap().pop_front().unwrap(),
         ));
-        tokio::task::yield_now().await; // baseline
+        yield_now().await; // baseline
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await; // interface name changed only
+        yield_now().await; // interface name changed only
         assert_eq!(shared.host_network_generation(), 1);
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await; // IPv6 route added
+        yield_now().await; // IPv6 route added
         assert_eq!(shared.host_network_generation(), 2);
         drop(shared);
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
+        yield_now().await;
         assert!(task.is_finished());
     }
 
@@ -257,20 +258,20 @@ mod tests {
             Some(changed),
         ])));
         let probe_values = probes.clone();
-        let task = tokio::spawn(run_host_route_monitor(
+        let task = spawn(run_host_route_monitor(
             Arc::downgrade(&shared),
             Duration::from_secs(1),
             move || probe_values.lock().unwrap().pop_front().unwrap(),
         ));
-        tokio::task::yield_now().await; // baseline
+        yield_now().await; // baseline
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await; // failed probe skipped
+        yield_now().await; // failed probe skipped
         assert_eq!(shared.host_network_generation(), 0);
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await; // same fingerprint preserved
+        yield_now().await; // same fingerprint preserved
         assert_eq!(shared.host_network_generation(), 0);
         advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await; // changed fingerprint
+        yield_now().await; // changed fingerprint
         assert_eq!(shared.host_network_generation(), 1);
         drop(shared);
         task.abort();

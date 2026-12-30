@@ -709,9 +709,12 @@ fn write_proxy_data(socket: &mut tcp::Socket<'_>, conn: &mut Connection) {
 
 #[cfg(test)]
 mod tests {
-    use tokio::time::{Duration, advance};
+    use tokio::runtime::Handle;
+    use tokio::time::{Duration, advance, timeout};
 
+    use crate::netstack::shared::SharedState;
     use crate::tcp::test_support::TestNetwork;
+    use crate::tcp::upstream::UpstreamTcpTarget;
 
     use super::*;
 
@@ -829,7 +832,7 @@ mod tests {
         for _ in 0..3 {
             network.poll();
         }
-        assert_eq!(network.guest_state(), smoltcp::socket::tcp::State::Closed);
+        assert_eq!(network.guest_state(), tcp::State::Closed);
         assert!(
             tracker
                 .take_new_connections(&mut network.sockets)
@@ -879,18 +882,12 @@ mod tests {
         }
         let requests = tracker.poll_connects(&mut network.sockets);
         assert_eq!(requests.len(), 1);
-        let shared = Arc::new(crate::netstack::shared::SharedState::new(4));
-        let handle = tokio::runtime::Handle::current();
-        let pending = PendingConnect::start(
-            super::super::upstream::UpstreamTcpTarget::direct(addr),
-            None,
-            shared,
-            &handle,
-        );
+        let shared = Arc::new(SharedState::new(4));
+        let handle = Handle::current();
+        let pending = PendingConnect::start(UpstreamTcpTarget::direct(addr), None, shared, &handle);
         tracker.track_connect(requests[0].0, pending);
         tracker.reset_stale_connections(&mut network.sockets, 1);
-        let accepted =
-            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+        let accepted = timeout(Duration::from_millis(50), listener.accept()).await;
         assert!(accepted.is_err(), "cancelled dial must not reach listener");
     }
 }

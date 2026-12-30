@@ -2250,7 +2250,13 @@ mod tests {
 
     #[tokio::test]
     async fn host_network_change_cancels_tls_proxy_during_handshake() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        use rustls::crypto::ring;
+        use tokio::spawn;
+        use tokio::sync::watch;
+        use tokio::task::yield_now;
+        use tokio::time::timeout;
+
+        let _ = ring::default_provider().install_default();
         let shared = Arc::new(SharedState::new(4));
         let state = Arc::new(isolated_tls_state(
             TlsConfig::default(),
@@ -2259,7 +2265,7 @@ mod tests {
         let addr: SocketAddr = "203.0.113.10:443".parse().unwrap();
         let (from_tx, from_rx) = mpsc::channel(4);
         let (to_tx, mut to_rx) = mpsc::channel(4);
-        let task = tokio::spawn(
+        let task = spawn(
             TlsProxy::new(
                 None,
                 addr,
@@ -2272,14 +2278,14 @@ mod tests {
                 false,
                 Arc::new(ProxyConnectState::new()),
                 None,
-                tokio::sync::watch::channel(None).1,
+                watch::channel(None).1,
             )
             .with_network_generation(0)
             .run(),
         );
-        tokio::task::yield_now().await;
+        yield_now().await;
         shared.notify_host_network_changed();
-        tokio::time::timeout(Duration::from_millis(100), task)
+        timeout(Duration::from_millis(100), task)
             .await
             .expect("TLS proxy should cancel promptly")
             .unwrap();

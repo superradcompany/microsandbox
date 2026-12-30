@@ -18,6 +18,7 @@ use microsandbox_types::HttpConfig;
 use microsandbox_utils::ttl_reverse_index::TtlReverseIndex;
 pub use microsandbox_utils::wake_pipe::WakePipe;
 use parking_lot::RwLock;
+use tokio::sync::watch::{self, Receiver, Sender};
 
 use crate::addr::{normalize_ip_addr, strip_fqdn_dot};
 use crate::engine::http_deny::{
@@ -114,7 +115,7 @@ pub struct SharedState {
     pub(crate) tcp_nagle: bool,
 
     /// Host network routing generation; advanced when the host route changes.
-    host_network_changes: tokio::sync::watch::Sender<u64>,
+    host_network_changes: Sender<u64>,
 }
 
 /// Builder for [`SharedState`].
@@ -479,7 +480,7 @@ impl SharedState {
     }
 
     /// Subscribe to host network routing generation changes.
-    pub(crate) fn subscribe_host_network_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub(crate) fn subscribe_host_network_changes(&self) -> Receiver<u64> {
         self.host_network_changes.subscribe()
     }
 
@@ -528,7 +529,7 @@ impl SharedStateBuilder {
             metrics: NetworkMetrics::default(),
             http: OnceLock::new(),
             tcp_nagle: self.tcp_nagle,
-            host_network_changes: tokio::sync::watch::channel(0).0,
+            host_network_changes: watch::channel(0).0,
         }
     }
 }
@@ -550,7 +551,7 @@ impl Default for NetworkMetrics {
 /// Returns immediately if the current generation already differs, and returns
 /// when the sender closes.
 pub(crate) async fn wait_for_host_network_change(
-    receiver: &mut tokio::sync::watch::Receiver<u64>,
+    receiver: &mut Receiver<u64>,
     start_generation: u64,
 ) {
     if *receiver.borrow_and_update() != start_generation {
@@ -576,6 +577,9 @@ fn normalize_hostname(domain: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use tokio::spawn;
+    use tokio::time::timeout;
+
     use super::*;
 
     #[test]
@@ -716,10 +720,10 @@ mod tests {
         let state = SharedState::new(4);
         assert_eq!(state.host_network_generation(), 0);
         let mut rx = state.subscribe_host_network_changes();
-        let mut waiter = tokio::spawn(async move {
+        let mut waiter = spawn(async move {
             wait_for_host_network_change(&mut rx, 0).await;
         });
-        let pending = tokio::time::timeout(Duration::from_millis(50), &mut waiter).await;
+        let pending = timeout(Duration::from_millis(50), &mut waiter).await;
         assert!(
             pending.is_err(),
             "waiter should stay pending until notified"
@@ -734,8 +738,8 @@ mod tests {
         let state = SharedState::new(4);
         state.notify_host_network_changed();
         let mut rx = state.subscribe_host_network_changes();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
+        let result = timeout(
+            Duration::from_millis(50),
             wait_for_host_network_change(&mut rx, 0),
         )
         .await;
