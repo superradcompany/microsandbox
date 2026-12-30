@@ -476,6 +476,32 @@ class LogReadSource(StrEnum):
 # --------------------------------------------------------------------------------------------------
 
 
+NetworkEventOutcome: TypeAlias = Literal[
+    "allowed",
+    "denied",
+    "substituted",
+    "blocked",
+    "blocked_and_logged",
+    "blocked_and_terminated",
+    "passthrough",
+]
+
+
+class _NetworkEventFilterRequired(TypedDict):
+    category: Literal["network"]
+
+
+class NetworkEventFilter(_NetworkEventFilterRequired, total=False):
+    """Filter for recording network policy events."""
+
+    kind: Literal["dns", "connection", "secret"]
+    outcomes: Sequence[NetworkEventOutcome]
+    directions: Sequence[Literal["egress", "ingress", "any"]]
+
+
+EventRecordingSelector: TypeAlias = Literal["network"] | NetworkEventFilter
+
+
 class _InitOptionsRequired(TypedDict):
     cmd: str
 
@@ -1372,7 +1398,7 @@ class SecretEntry:
     """A secret entry for the secrets array."""
 
     env_var: str
-    value: str
+    value: str = field(repr=False)
     allow: tuple[str, ...] = ()
     passthrough: tuple[str, ...] = ()
     placeholder: str | None = None
@@ -2200,12 +2226,12 @@ class RestoreNetwork:
 # --------------------------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class RegistryAuth:
     """Registry credentials for pulling private images."""
 
     username: str
-    password: str
+    password: str = field(repr=False)
 
     @classmethod
     def basic(cls, username: str, password: str) -> RegistryAuth:
@@ -2213,6 +2239,9 @@ class RegistryAuth:
 
     def _to_dict(self) -> dict:
         return {"username": self.username, "password": self.password}
+
+    def __repr__(self) -> str:
+        return f"RegistryAuth(username={self.username!r}, password='<redacted>')"
 
 
 # --------------------------------------------------------------------------------------------------

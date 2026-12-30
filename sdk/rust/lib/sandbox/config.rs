@@ -469,6 +469,7 @@ impl SandboxConfigPatch {
             outbound_proxy,
             metrics_sample_interval_ms,
             disable_metrics_sample,
+            events,
             // Resolved by OciSandboxDefaultsPatch::from_managed() and SandboxConfig::apply_rootfs_defaults().
             oci: _,
         } = sandbox_defaults;
@@ -522,7 +523,7 @@ impl SandboxConfigPatch {
         if let Some(deployment_profile) = deployment_profile.flatten() {
             spec.deployment_profile_mut(deployment_profile);
         }
-        SandboxConfigPatch::new().spec(spec)
+        Self::new().spec(spec.events(events.clone()))
     }
 
     /// Resolve the rootfs choice needed before pulling an image.
@@ -635,6 +636,11 @@ impl OciSandboxDefaultsPatch {
 }
 
 impl SandboxConfig {
+    /// Whether the sandbox is configured to record network policy events.
+    pub fn records_network_policy_events(&self) -> bool {
+        self.spec.events.is_enabled()
+    }
+
     /// Return the resolved OCI manifest digest pinned at sandbox creation, if any.
     pub fn manifest_digest(&self) -> Option<&str> {
         self.manifest_digest.as_deref()
@@ -3288,6 +3294,8 @@ mod layering_tests {
             dns: _,
             network: _,
             secrets: _,
+            events: _,
+            logs: _,
         } = crate::config::GlobalConfig::default();
         // Every global field is mapped here, excluded below, or handled separately.
         // Each mapped field has its own null semantics; omission always stays sparse.
@@ -3358,6 +3366,12 @@ mod layering_tests {
                 json!(false),
                 false,
             ),
+            (
+                "sandbox_defaults.events.record",
+                "spec.events.record",
+                json!(["network"]),
+                false,
+            ),
             ("log_level", "spec.runtime.log_level", json!("debug"), true),
             (
                 "deployment_profile",
@@ -3423,6 +3437,7 @@ mod layering_tests {
             json!({"dns":{"nameservers":["9.9.9.9"]}}),
             json!({"network":{"tcp":{"nagle":true}}}),
             json!({"secrets":{"store":"file"}}),
+            json!({"events":{"max_age":"12h"}}),
             json!({"sandbox_defaults":{"oci":{"root_disk":{"kind":"tmpfs"},"upper_size_mib":null}}}),
         ] {
             let global: GlobalConfigPatch = serde_json::from_value(input.clone()).unwrap();
@@ -3544,6 +3559,7 @@ mod layering_tests {
             "spec.runtime.log_level" => value(&patch.spec.runtime.log_level),
             "spec.network.outbound_proxy" => value(&patch.spec.network.outbound_proxy),
             "spec.deployment_profile" => value(&patch.spec.deployment_profile),
+            "spec.events.record" => value(&patch.spec.events.record),
             _ => panic!("unclassified field {path}"),
         }
     }

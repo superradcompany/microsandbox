@@ -45,6 +45,7 @@ use crate::config::layers::BackendConfig;
 #[cfg(feature = "local")]
 use crate::config::{GlobalConfig, GlobalConfigPatch};
 use crate::context::configured_context;
+use crate::logs::EventRecordingSelector;
 #[cfg(feature = "local")]
 use crate::runtime::SpawnMode;
 #[cfg(feature = "local")]
@@ -55,6 +56,12 @@ use crate::{LogLevel, MicrosandboxError, MicrosandboxResult, Operation, size::Me
 //--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
+
+/// Starting allocations available for checking the ceilings.
+pub(super) struct StartingResources {
+    pub cpus: Option<u8>,
+    pub memory_mib: Option<u32>,
+}
 
 /// Builder for constructing a [`SandboxConfig`] with a fluent API.
 pub struct SandboxBuilder {
@@ -729,6 +736,24 @@ impl SandboxBuilder {
     /// This controls the verbosity of the `msb machine` process.
     pub fn log_level(mut self, level: LogLevel) -> Self {
         self.config.spec.runtime.log_level = Some(Some(sandbox_log_level_from_runtime(level)));
+        self
+    }
+
+    /// Record events matching any selector. Pass categories, filters, or explicit selectors.
+    ///
+    /// A category selects its default decisions. Call [`Self::disable_event_recording`] to
+    /// turn off recording. Managed configuration can override either choice.
+    pub fn record_events(
+        mut self,
+        selectors: impl IntoIterator<Item = impl Into<EventRecordingSelector>>,
+    ) -> Self {
+        self.config.spec.events.record = Some(selectors.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Disable event recording for this sandbox unless managed configuration requires it.
+    pub fn disable_event_recording(mut self) -> Self {
+        self.config.spec.events.record = Some(Vec::new());
         self
     }
 
@@ -1879,7 +1904,6 @@ impl SandboxBuilder {
 
         let mut sandbox = SandboxConfig::default();
         sandbox.apply_layers(backend_config, options, image_defaults)?;
-
         if let Some(captured) = captured_root
             && sandbox.spec.image.oci_root_disk().is_none_or(|effective| {
                 std::mem::discriminant(effective) != std::mem::discriminant(&captured)
@@ -2507,7 +2531,11 @@ impl SandboxBuilder {
             return Err(err);
         }
 
-        Self::validate_contents(sandbox)?;
+        let starting = StartingResources {
+            cpus: Some(sandbox.spec.resources.cpus),
+            memory_mib: Some(sandbox.spec.resources.memory_mib),
+        };
+        Self::validate_contents(sandbox, starting)?;
 
         // Reject any two DiskImage mounts pointing at the same host file.
         // Each virtio-blk device caches independently on the host, so any
@@ -2534,7 +2562,10 @@ impl SandboxBuilder {
     }
 
     /// Validate configuration values without inspecting host resources.
-    pub(super) fn validate_contents(sandbox: &mut SandboxConfig) -> MicrosandboxResult<()> {
+    pub(super) fn validate_contents(
+        sandbox: &mut SandboxConfig,
+        starting: StartingResources,
+    ) -> MicrosandboxResult<()> {
         if sandbox.resumed_from_full_snapshot {
             let mut boot = sandbox.restore_boot_overrides;
             boot.new_command |= !matches!(sandbox.launch_intent, super::config::LaunchIntent::None);
@@ -2580,16 +2611,20 @@ impl SandboxBuilder {
                 "max_memory must be greater than 0".into(),
             ));
         }
-        if sandbox.spec.resources.max_cpus < sandbox.spec.resources.cpus {
+        if let Some(cpus) = starting.cpus
+            && sandbox.spec.resources.max_cpus < cpus
+        {
             return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                "max_cpus {} must be greater than or equal to cpus {}",
-                sandbox.spec.resources.max_cpus, sandbox.spec.resources.cpus
+                "max_cpus {} must be greater than or equal to cpus {cpus}",
+                sandbox.spec.resources.max_cpus
             )));
         }
-        if sandbox.spec.resources.max_memory_mib < sandbox.spec.resources.memory_mib {
+        if let Some(memory_mib) = starting.memory_mib
+            && sandbox.spec.resources.max_memory_mib < memory_mib
+        {
             return Err(crate::MicrosandboxError::InvalidConfig(format!(
-                "max_memory {} MiB must be greater than or equal to memory {} MiB",
-                sandbox.spec.resources.max_memory_mib, sandbox.spec.resources.memory_mib
+                "max_memory {} MiB must be greater than or equal to memory {memory_mib} MiB",
+                sandbox.spec.resources.max_memory_mib
             )));
         }
 
@@ -3365,11 +3400,37 @@ mod tests {
         SandboxConfigPatch, SecurityProfile, checkpoint_network_override_conflicts,
     };
     use crate::config::GlobalConfigPatch;
+    use crate::logs::{
+        EventCategory, EventRecordingFilter, EventRecordingSelector, NetworkEventFilter,
+    };
     #[cfg(feature = "local")]
     use crate::sandbox::{GuestClockPolicy, require_recorded_mounts};
     use crate::sandbox::{MAX_HOSTNAME_BYTES, MAX_SANDBOX_NAME_BYTES, RlimitResource};
     use crate::{LogLevel, MicrosandboxError, MicrosandboxResult, RestoreKind};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn event_recording_builder_converts_items_and_preserves_explicit_disable() {
+        let category = EventCategory::Network;
+        let filter = EventRecordingFilter::Network(NetworkEventFilter::new());
+        let builder = SandboxBuilder::new("event-recording").image("alpine");
+        assert!(builder.config.spec.events.record.is_none());
+
+        let builder = builder.record_events([category]);
+        assert_eq!(
+            builder.config.spec.events.record,
+            Some(vec![EventRecordingSelector::Category(category)])
+        );
+
+        let builder = builder.record_events([filter.clone()]);
+        assert_eq!(
+            builder.config.spec.events.record,
+            Some(vec![EventRecordingSelector::Filter(filter)])
+        );
+
+        let builder = builder.disable_event_recording();
+        assert_eq!(builder.config.spec.events.record, Some(Vec::new()));
+    }
 
     #[test]
     fn rebuild_preserves_resolved_init_and_honors_new_init_edits() {

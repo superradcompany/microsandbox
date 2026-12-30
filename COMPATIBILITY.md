@@ -100,9 +100,21 @@ PTY completion follows the tracked process's exit rather than waiting for every 
 
 No wire fields, protocol versions, SDK signatures, or persisted layouts change. Older SDKs can observe the corrected completion through the existing event; newer SDKs still encounter the bug when the running guest uses an unpatched agent. Deploying the corrected guest agent requires a new guest boot; replacing the SDK alone or restoring a memory snapshot containing the old agent does not apply the fix. Validation includes the released 0.7.15 SDK/runtime with the patched agent and the revamp SDK with that runtime, plus legacy and flow-controlled agent tests. `scripts/smoke/managed-job-pty-exit.mjs` verifies normal exit, explicit kill, repeatable waits, exact final output, and descendant survival in a disposable local home.
 
+### Filesystem metadata in generation 15
+
+Generation 15 identifies three guest filesystem fixes through the existing `core.ready` envelope generation. Path `SetStat` resizes with `follow_symlink = false` use `O_NOFOLLOW`. Directory handles report metadata through the opened directory, and handle timestamp updates use the file descriptor and preserve omitted times. The v0.8.7 relay forwards the guest generation, including when relaying a patched guest. `Ready` and the filesystem payloads retain their existing shapes.
+
+As an approved compatibility exception, the Rust SDK refuses path resizes with `follow_symlink = false` before dispatch on guests below generation 15, including regular files. Older guests cannot enforce that option atomically during resize. Other path attributes and following resizes continue to work. The new Go `OpenDir` and handle timestamp updates require generation 15, while file handles, ordinary listing, and non-timestamp handle updates remain available on supported older guests. Released Rust directory and handle timestamp APIs keep their existing admission behavior. Upgrade the runtime and restart the sandbox to use the corrected guest behaviors. Restoring memory captured with an older agent retains that agent's generation.
+
+Full-memory checkpoints captured with a generation-15 guest require a runtime that can resume generation 15. Older runtimes refuse full-memory restore before resuming the guest. Disk-only restore boots a fresh guest with the selected runtime.
+
 ### Inline small-file filesystem RPCs
 
 Generation 12 adds `core.fs.read_file` and `core.fs.write_file` with `FLAG_SESSION_START`. Both reply with `core.fs.response` carrying `FsResponseData::Data` or `FsResponseData::TooLarge`, and generation-2 `FsOp` does not change. `agentd` advertises its 256 KiB byte cap in the optional `Ready.fs_inline_max_bytes` field. Clients send inline requests only when the negotiated generation is at least 12 and `fs_inline_max_bytes` is nonzero. Older guests and relays cause newer SDKs to fall back to handle-based streaming. Older SDKs ignore the optional `Ready` field and keep using handle-based streaming against newer guests. `core.fs.write_file` charges workload bulk credit instead of control credit so queued writes cannot block control-lane commands. While a sandbox is paused, the relay rejects `core.fs.read_file` and `core.fs.write_file` with `CoreError` without forwarding them to the guest. Oversized inline writes return an error without touching the target file. Disk and catalog formats do not change. Full-memory restores keep the captured `Ready` payload verbatim so restored older guests stay on handle-based streaming.
+
+### Negotiated filesystem bulk read window
+
+Generation 14 adds the optional `Ready.fs_stream_buffer_bytes` field so `agentd` can advertise its per-flow receive buffer (`16 MiB`) for filesystem bulk streams. Newer SDKs offer up to `min(Ready.fs_stream_buffer_bytes, DEFAULT_FILESYSTEM_BULK_WINDOW)` on filesystem bulk reads and fall back to `DEFAULT_BULK_WINDOW` (`8 MiB`) when talking to older guests or restored older full-memory snapshots where `fs_stream_buffer_bytes` is absent. Older SDKs ignore the optional `Ready` field and continue requesting `8 MiB` reads while accepting `16 MiB` write grants within generation-8 `MAX_BULK_WINDOW` (`32 MiB`).
 
 ## 2. Bootstrap, Init, and Guest Runtime Contract
 
@@ -358,6 +370,14 @@ Unix FUSE initialization preserves the runtime process umask. Guest creation mod
 
 The optional SDK setting `snapshots.copy_files` (also enabled automatically when `deployment_profile` is `"multi-tenant"`) changes host materialization only: files that new capture, restore, and local-branch results keep receive independent inodes, with copies requested by this setting made owner-only on Unix. Transient local-branch handoff closures stay hardlinked because runtime disk receipts bind exact inodes, and files already private to a restoring child are not copied again. The default keeps hardlinks. Reflinks may still share copy-on-write extents. Descriptors, payload bytes, launch requests, and runtime/guest protocols are unchanged; existing stored artifacts are not rewritten. Downgrade aliases within one artifact retain their existing behavior.
 
+### Registry token origins
+
+In configuration schema version 1, `config.json` and `managed.json` accept an optional `registries.hosts.<host>.trusted_token_origins` list for local OCI pulls. A user list replaces the Microsandbox default for its registry, and a managed list takes precedence over both. An explicit empty list clears the Microsandbox approval. The official HTTPS GitLab registry has a built-in approval for `https://gitlab.com`. Docker Hub uses the approval supplied by `oci-client`.
+
+Older CLIs and SDKs ignore this field and can discard it when they rewrite `config.json`. That can remove a custom approval or restore the GitLab default on the next pull with a newer client. Rules in administrator-managed `managed.json` survive user-config rewrites and are applied by newer clients.
+
+Exhaustive Rust struct literals for `RegistryEntry` and `RegistryConfig` must supply the new field. Exhaustive matches on `ImageError` must account for `InvalidTokenOrigin`.
+
 ## 8. Disk and Filesystem Image Formats
 
 Disk-image bytes outlive the binary that produced them. ext4 compatibility includes superblock feature flags, group descriptors, checksums, inode size and reserved inodes, 64-bit layouts, JBD2 journal state, resize-inode behavior, clean/dirty state, and replay requirements. EROFS and VMDK constants, descriptors, block sizes, extents, device tables, adapters, and alignment rules are likewise durable formats.
@@ -383,6 +403,8 @@ Archive build scans descriptors and checkpoint metadata without extracting paylo
 Snapshot descriptors carry a stable random `snap_...` ID; their canonical bytes determine the descriptor digest, not that ID. Compatibility-sensitive elements include field order, required `null` values, map ordering, duplicate-key handling, tag spellings, schema and integrity identifiers, payload names, parent identities, state/scope/format variants, extension requirements, and translation-graph behavior.
 
 Archive compatibility includes compression detection, `archive.json`, canonical inventory order, transport digests, accepted path grammar, legacy paths, cache-closure entries, and rejection of duplicate, missing, or escaping paths.
+
+Encrypted snapshot archives and their embedded TLS credential receipts use the classic age v1 X25519 recipient format. The age 0.13 dependency keeps classic encryption enabled so readers using age 0.11 can open new archives. The SDK accepts both uppercase and lowercase Bech32 forms of classic recipients and identities, and rejects mixed-case strings. The Rust SDK import test includes an encrypted disk snapshot exported by released `msb` v0.8.5 with age 0.11.5.
 
 Installed snapshots now live under `snapshots/<group>/<snapshot_id>/`. `group.json` selects a head; `group-member.json` stores a local friendly name without changing descriptor identity. Bare selectors mean a group head, and `group:member` selects an exact member. Existing flat artifacts remain readable by explicit path; this change does not silently move their directories. The index keys local artifact paths rather than globally unique portable IDs/digests, so importing the same snapshot into two groups preserves both copies. Downgrade refuses grouped state before rewriting artifacts or rolling back the index.
 
@@ -470,6 +492,8 @@ Released SDKs and CLIs through v0.8.1 ignore both additions. Before rewriting lo
 
 `ImageConfig::parse` sorts the unordered OCI map-derived fields `exposed_ports` and `volumes` so newly written cached manifest entries are deterministic, and `image_metadata_json_equivalent` normalizes those two string arrays before comparison. New readers accept either sorted entries or pre-existing unsorted entries already on disk without clearing the cache; older readers keep order-sensitive array comparison on those two fields. Stored fields, ordered arrays (`env`, `cmd`, `entrypoint`, `layers`), and image digests are unchanged.
 
+Cancellable archive loads use a distinct name for each layer's spool and partial EROFS file. Later loads reclaim these work files only while holding the existing per-layer materializer lock. Older releases used different scratch names and could release the lock before a blocking writer completed, so recovery leaves those names alone. Published cache paths, layer identities, and archive formats stay the same.
+
 Sources: [`crates/image/MATERIALIZATION.md`](crates/image/MATERIALIZATION.md), [`crates/image/lib/config.rs`](crates/image/lib/config.rs), [`crates/image/lib/cache/store.rs`](crates/image/lib/cache/store.rs), and [`crates/image/lib/flat.rs`](crates/image/lib/flat.rs).
 
 ## 11. Host Filesystem Metadata
@@ -492,6 +516,8 @@ Sources: [`Cargo.toml`](Cargo.toml), [`crates/filesystem/build.rs`](crates/files
 
 Do not independently substitute or upgrade one component because its upstream ABI appears compatible. Verify the release bundle as a unit on every supported OS and architecture, including the embedded matching agentd, firmware/kernel, library soname, device behavior, and package-version checks.
 
+The `msb_krun` and `msb_krun_utils` 0.1.48 crates publish the guest-memory observation and block capacity APIs already used by the runtime through its Git overrides. The runtime resolves both crates from crates.io and uses them with the existing firmware, guest protocol, and checkpoint encoding. Reattaching an admitted block backend makes its capacity observable while preserving the saved device state.
+
 The bundled Linux 6.12.118 kernel requires the virtio-fs completion-length fix in `msb_krun` 0.1.46. Ship the runtime and firmware together: older hosts report zero used-ring lengths and fail the kernel's response validation before guest initialization. The updated host also supports the previous 6.12.117 kernel. Full memory snapshots retain their captured kernel; installing new firmware does not add multigrain timestamps to those snapshots or already-running guests. A fresh guest boot uses the updated kernel. The backport improves observed nanosecond mtime/ctime updates on guest tmpfs, ext4, XFS and Btrfs without changing the timer frequency; it does not guarantee unique millisecond-rounded timestamps or change host-shared virtio-fs timestamp behavior.
 
 Normal x86 boot now declares `krun.poweroff=i8042` in libkrun's default kernel command line. Matching libkrunfw registers a low-priority final poweroff handler that sends the existing i8042 exit byte after orderly Linux shutdown. Generic KVM identity is not enough to enable it. Without both the host declaration and the new kernel, Linux may halt without releasing VMM ownership; StopWithTimeout reports expiry without killing. Existing running guests and full snapshots retain their captured kernel and require a fresh boot/recapture to acquire the handler. ARM platform poweroff, explicit custom command-line replacement and SEV/TDX built-in overrides are unchanged; they are not implicitly qualified by the normal Linux x86 test.
@@ -509,6 +535,8 @@ Observable network behavior is an effective compatibility contract. It includes 
 TLS reconnects may use SNI to revalidate an expired DNS binding. A fresh policy-filtered answer must contain the chosen IP before connection policy is rechecked; no prior guest lookup is required. Deferring SYN admission never dials upstream. Non-SNI connections, UDP, ICMP, and ingress still require live bindings. No launch fields, persisted formats, protocols, SDK contracts, or agent/kernel requirements change. Older runtimes retain their previous TTL-expiry behavior.
 
 For local secret substitution on direct plain HTTP or intercepted HTTPS connections, an exact IP allow entry requires the request host to match the original guest destination IP. DNS cache entries cannot authorize a different IP. Plain HTTP still requires per-secret opt-in. Intercepted HTTPS follows the configured upstream certificate verification policy. This check runs in `msb` and uses existing secret configuration. Running sandboxes pick it up when restarted with the updated runtime.
+
+Local proxy hostname inspection accepts one trailing DNS root dot. Requests with multiple trailing dots are rejected before hostname policy, TLS verification, or secret substitution can use the name. Existing policy and TLS configuration use their established parsing rules. Running sandboxes pick up request validation when restarted with the updated runtime.
 
 Omitted HTTP denial settings now default to enabled + JSON, including in older payloads and saved configs. Denied requests may return `403` instead of a connection error; callers must check status. Set `deny_response: false` for silent closure or `deny_response_format: text` for legacy bodies and `{host}` substitution. JSON requires the `http_deny_json` runtime capability. Cloud behavior is unchanged. See [denial responses](docs/networking/overview.mdx#what-a-denied-http-request-sees) for message settings and protocol limits.
 
@@ -568,7 +596,78 @@ Operational artifacts are consumed across process boundaries and can influence l
 
 Heartbeat semantics are compatibility-sensitive: missing or stale data alone is not proof that a sandbox has died, while active sessions affect idle shutdown. Boot errors must remain available before agent readiness. Log schemas and rotation ordering must remain readable by current SDK consumers.
 
-Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/runner/exec_log.rs`](crates/runtime/lib/runner/exec_log.rs).
+Network policy recording is unreleased. This revision replaces the draft
+boolean, filtered-recording sidecar, runtime-log replay, and mixed-source
+cursor. `SandboxSpec.events.record` holds a typed category/filter list.
+Omission inherits configuration and an explicit empty list disables recording.
+Existing released configurations omit the entire `events` field. Cloud create
+and restore warn when they ignore an explicit `events.record` list, including
+an empty list. Local recording defaults do not apply to Cloud. Cloud modify
+still rejects explicit recording changes and Cloud event reads are unsupported.
+
+The SDK sends structured recording settings in the existing private
+`LaunchConfig` handoff. The optional `recording` object is omitted for ordinary
+launches. Requested event recording and structured label support must be
+advertised by the runtime. Legacy launch encoders reject explicit recording
+rather than dropping it. The guest, control, and supervisor message shapes
+are unaffected.
+
+The earlier `network_policy_event_filters` capability and the hidden
+`--network-policy-events` and `--network-policy-event-filters` flags appeared
+after the v0.9.0-rc.2 tag. None of the upstream `v*` tags at the time of this
+change contain those flags or capabilities. A launcher requires both
+`network_policy_events` and `label_recording_policy` before sending network
+selectors in the structured `recording` handoff. If an older runtime advertises
+only the previous network capability, the launcher returns an upgrade-required
+error before starting it.
+
+The active catalog and retained launch configuration include the effective
+managed recording selectors. A restart preserves the saved sandbox configuration.
+
+Events live under the host home outside the guest export and survive sandbox
+deletion. Event log segments and opt-in ordinary log mirrors share the structured
+JSONL envelope. A label snapshot is either present on the record or refers to
+an earlier record in the same segment. Readers treat missing snapshots as
+unknown. Live edits update the snapshot used for future capture after the
+existing catalog transaction.
+
+Each VM owns its network event publisher. A worker performs event writes and
+retention work off the network loop. It reserves queue space for the first
+terminating violation and syncs that event before requesting teardown, or
+reports a storage error or a timeout after two seconds and proceeds with
+teardown. Queue overflow, write failure, or timeout can lose events.
+A runtime that cannot open the requested event store fails the launch. During
+independent shutdown the drain is bounded.
+
+The host applies `events.max_age` and `events.max_bytes` after layering local
+and managed configuration. The next recording launch publishes the limits
+under the event store allocation lock. A writer lease preserves the open file
+reservation across budget changes. Expired and oversized histories are
+trimmed by removing closed segments. A cursor into an evicted segment expires.
+Existing followers can continue through eviction. Unrecognized run layouts
+are accounted for by file size and preserved. Labels are available to
+collectors and do not establish organization ownership.
+
+`logs.structured` enables the independently rotated `exec.v1.jsonl`,
+`runtime.v1.jsonl`, and `kernel.v1.jsonl` mirrors. Runtime and kernel mirrors
+use Unix capture paths. Legacy filenames, ordinary log cursors, and SDK entry
+points remain usable. Unix kernel console output falls back to the legacy
+file when the structured pipe cannot be installed and the file is safe.
+On Windows readers that share delete access can finish a rotated private
+segment after its name is reused. Private segment creation supports Win32
+long paths.
+
+Only managed configuration supplies explicit label selection. For multi-tenant
+runs without a managed exclusion list, structured recording retains only
+explicitly permitted platform keys. Current SDKs preserve settings using
+sparse patches. Rust callers using exhaustive literals for `GlobalConfig`,
+`SandboxDefaults`, or `SandboxSpec` need to include the new fields.
+
+`msb events --json` has its own output version. Its `category` and
+`kind` identify the event, and `details` contains their specific fields. CLI
+output versioning is independent of the runtime's stored record format.
+
+Sources: [`crates/protocol/lib/heartbeat.rs`](crates/protocol/lib/heartbeat.rs), [`crates/runtime/lib/runner/heartbeat.rs`](crates/runtime/lib/runner/heartbeat.rs), [`crates/runtime/lib/client/boot_error.rs`](crates/runtime/lib/client/boot_error.rs), and [`crates/runtime/lib/logging/exec.rs`](crates/runtime/lib/logging/exec.rs).
 
 Add optional fields where readers are tolerant. Rename files or fields only with dual-read or migration behavior for the supported horizon.
 

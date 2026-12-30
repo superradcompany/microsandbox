@@ -166,6 +166,10 @@ fn build(config: &mut Config) -> RuntimeResult<VmBuildOutput> {
         VmBuildRuntime {
             tokio_handle: tokio::runtime::Handle::current(),
             startup_progress: Arc::new(|_| {}),
+            #[cfg(feature = "net")]
+            policy_events: Default::default(),
+            #[cfg(unix)]
+            kernel_output: None,
         },
         HostPlacement {
             vcpu_targets: None,
@@ -183,6 +187,7 @@ fn config(directory: &Path) -> Config {
         agent_transport: AgentTransportProfile::Combined,
         sandbox_name: "custom-backends".into(),
         retention_source: None,
+        recording: Default::default(),
         sandbox_id: 1,
         log_level: None,
         sandbox_db_path: directory.join("unused.db"),

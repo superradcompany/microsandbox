@@ -43,6 +43,7 @@ type RestoreOptions struct {
 	SnapshotBase                string                `json:"snapshot_base,omitempty"`
 	User                        string                `json:"user,omitempty"`
 	LogLevel                    string                `json:"log_level,omitempty"`
+	RecordEvents                *[]any                `json:"record_events,omitempty"`
 	ExternalMountPolicy         string                `json:"external_mount_policy,omitempty"`
 	DangerouslyInheritResources bool                  `json:"dangerously_inherit_resources,omitempty"`
 	AllowMissingResources       bool                  `json:"allow_missing_resources,omitempty"`
@@ -96,6 +97,14 @@ func CheckRestoreBootOptions(ctx context.Context, options RestoreOptions) error 
 }
 
 func (library *Library) CheckRestoreBootOptions(ctx context.Context, options RestoreOptions) error {
+	if options.RecordEvents != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := library.RequireEventRecording(); err != nil {
+			return err
+		}
+	}
 	var requested []string
 	if options.PullPolicy != "" {
 		requested = append(requested, "pull_policy")

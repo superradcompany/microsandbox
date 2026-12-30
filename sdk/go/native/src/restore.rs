@@ -56,6 +56,8 @@ pub(super) struct RestoreOptions {
     snapshot_base: Option<String>,
     user: Option<String>,
     log_level: Option<String>,
+    record_events: Option<Vec<microsandbox::logs::EventRecordingSelector>>,
+
     external_mount_policy: Option<ExternalMountRestorePolicy>,
     #[serde(default)]
     dangerously_inherit_resources: bool,
@@ -230,6 +232,9 @@ pub(super) fn builder(name: String, opts: &RestoreOptions) -> Result<RestoreBuil
     }
     if let Some(level) = &opts.log_level {
         builder = builder.log_level(parse_log_level(level)?);
+    }
+    if let Some(selectors) = &opts.record_events {
+        builder = builder.record_events(selectors.iter().cloned());
     }
     if let Some(policy) = opts.external_mount_policy {
         builder = builder.external_mount_policy(policy);

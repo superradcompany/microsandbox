@@ -1,0 +1,61 @@
+name: Deploy / Install Edge
+# Deploys https://install.microsandbox.dev with scripts/install.sh and
+# scripts/install.ps1 bundled directly into the Cloudflare Worker.
+# Called by release.yml after stable GitHub Releases are published (GitHub
+# suppresses `release: published` events emitted with GITHUB_TOKEN), or run
+# manually via workflow_dispatch.
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: "Git ref or commit SHA to bundle and deploy"
+        type: string
+        required: false
+        default: ""
+      attach_custom_domain:
+        description: "Attach install.microsandbox.dev custom domain route"
+        type: boolean
+        required: false
+        default: true
+  workflow_dispatch:
+    inputs:
+      attach_custom_domain:
+        description: "Attach install.microsandbox.dev custom domain route (remove legacy CF redirect rule first)"
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: install-edge-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-22.04
+    environment: install-edge-production
+    defaults:
+      run:
+        working-directory: packaging/install-edge
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.9.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: packaging/install-edge/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - name: Deploy Worker
+        run: |
+          if [[ "${{ inputs.attach_custom_domain }}" == "true" ]]; then
+            pnpm exec wrangler deploy --env production
+          else
+            pnpm exec wrangler deploy --env=""
+          fi

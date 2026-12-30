@@ -11,6 +11,8 @@ pub mod checkpoint;
 #[cfg(feature = "client")]
 mod client;
 mod error;
+#[cfg(feature = "client")]
+pub mod logging;
 #[cfg(feature = "runner")]
 mod runner;
 
@@ -24,11 +26,13 @@ pub use client::disk_lock_handoff;
 pub use client::memory_handoff;
 #[cfg(feature = "client")]
 pub use client::{
-    boot_error, command_bindings, compat, control, ipc, jobs, launch, logging, maintenance,
+    boot_error, command_bindings, compat, control, ipc, jobs, launch, maintenance,
     restored_exec_limits, retention, startup_progress, writeback_recovery,
 };
 #[cfg(feature = "runner")]
-pub use runner::{console, cpu, exec_log, heartbeat, metrics, policy, relay, vm};
+pub use logging::exec as exec_log;
+#[cfg(feature = "runner")]
+pub use runner::{console, cpu, heartbeat, metrics, policy, relay, vm};
 #[cfg(all(feature = "client", not(feature = "runner")))]
 /// Backward-compatible access to the process-launch contract without the VM runner.
 pub mod vm {

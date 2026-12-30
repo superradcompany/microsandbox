@@ -9,7 +9,7 @@ use std::{
 use microsandbox_protocol::{
     codec,
     core::Ready,
-    message::{Message, MessageType},
+    message::{Message, MessageType, PROTOCOL_VERSION},
 };
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
@@ -83,12 +83,20 @@ pub(crate) fn cloud_backend(
 ///
 /// The peer reads and writes the frames a relay would, so a test can play the guest.
 pub(crate) async fn agent_client_pair() -> (AgentClient, DuplexStream) {
+    agent_client_pair_with_generation(PROTOCOL_VERSION).await
+}
+
+/// Connect an in-memory agent client to a peer advertising the supplied generation.
+pub(crate) async fn agent_client_pair_with_generation(
+    generation: u8,
+) -> (AgentClient, DuplexStream) {
     let (host, mut peer) = tokio::io::duplex(64 * 1024);
     let connect = AgentClient::connect_stream_with_timeout(host, Duration::from_secs(3));
     let handshake = async {
         peer.write_all(&1u32.to_be_bytes()).await.unwrap();
         peer.write_all(&1024u32.to_be_bytes()).await.unwrap();
-        let ready = Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+        let mut ready = Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+        ready.v = generation;
         codec::write_message(&mut peer, &ready).await.unwrap();
 
         peer

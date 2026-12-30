@@ -34,6 +34,11 @@ func TestImagePruneOptionsWithOlderNativeLibrary(t *testing.T) {
 		t.Fatalf("old-native call did not refuse before dispatch: %v", err)
 	}
 
+	_, err = ImagePruneWithOptions(ctx, ImagePruneOptions{CacheDir: filepath.Join(home, "orgs", "org-a")})
+	if !errors.As(err, &nativeError) || nativeError.Kind != KindUnsupportedOperation {
+		t.Fatalf("old-native cache_dir call did not refuse before dispatch: %v", err)
+	}
+
 	report, err := ImagePruneWithOptions(ctx, ImagePruneOptions{DanglingOnly: false})
 	if err != nil {
 		t.Fatalf("old-native default prune failed: %v", err)

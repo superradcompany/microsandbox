@@ -13,13 +13,13 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::num::NonZero;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use microsandbox_db::DbWriteConnection;
-use microsandbox_db::entity::run as run_entity;
+use microsandbox_db::entity::{run as run_entity, sandbox as sandbox_entity};
 #[cfg(unix)]
 use microsandbox_filesystem::{BindIdentityMap, BindIdentityMapHandle};
 use microsandbox_filesystem::{
@@ -29,7 +29,7 @@ use microsandbox_filesystem::{
 use microsandbox_metrics::{ActivateSlot, MetricsRegistry, ReleaseMode};
 #[cfg(feature = "net")]
 use microsandbox_network::{
-    ResolvedNetworkConfig, config::MultiTenantConfig, network::SmoltcpNetwork,
+    PolicyEventPublisher, ResolvedNetworkConfig, config::MultiTenantConfig, network::SmoltcpNetwork,
 };
 use microsandbox_protocol::{
     FS_STATE_LIMIT_MAX_MIB, FS_STATE_LIMIT_MIN_MIB,
@@ -38,7 +38,6 @@ use microsandbox_protocol::{
     message::{Message, MessageType},
 };
 use microsandbox_types::CpuPlacement;
-#[cfg(feature = "net")]
 use microsandbox_types::DeploymentProfile;
 #[cfg(windows)]
 use microsandbox_vsock::WindowsNamedPipePortBackend;
@@ -46,7 +45,7 @@ use microsandbox_vsock::WindowsNamedPipePortBackend;
 use microsandbox_vsock::{UnixDatagramPortBackend, UnixStreamPortBackend};
 use msb_krun::VmBuilder;
 use sea_orm::{ColumnTrait, EntityTrait, Set};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
 use crate::bootstrap_fs::AgentBootstrapFs;
@@ -57,14 +56,15 @@ use crate::heartbeat::{self, HeartbeatDecision, HeartbeatReader};
 use crate::ipc::RuntimeSocketPaths;
 #[cfg(unix)]
 use crate::launch::BOOTSTRAP_ROOTFS_DIR;
-use crate::launch::FileMountConfig;
 #[cfg(unix)]
 pub use crate::launch::LIFECYCLE_LOCK_FD;
 pub use crate::launch::{
     BRANCH_MEMORY_FD, CONFIG_FD, MetricsSlotHandoff, PARENT_WATCH_DETACH, PARENT_WATCH_FD,
     STARTUP_FD, StartupCommand,
 };
+use crate::launch::{FileMountConfig, RecordingConfig};
 use crate::logging::LogLevel;
+use crate::logging::capture::{ActiveLabels, SavedLabels};
 use crate::maintenance::{
     cleanup_managed_secrets, load_superseded_active_managed_refs, terminal_sandbox_update,
 };
@@ -131,6 +131,9 @@ struct AgentConsoleBackends {
 pub struct Config {
     /// Optional private source from a capable launcher; never trusted as guest resource completion.
     pub retention_source: Option<crate::retention::RetentionSource>,
+
+    /// Host-owned structured output settings.
+    pub recording: RecordingConfig,
 
     /// Internal per-boot agent transport policy.
     #[doc(hidden)]
@@ -702,7 +705,7 @@ pub fn enter(config: Config) -> ! {
                 eprintln!("failed to write boot-error.json: {write_err}");
             }
             eprintln!("sandbox error: {e}");
-            // `run` has already dropped its telemetry task/runtime. Keep preparation
+            // `run` has already dropped its startup progress task. Keep preparation
             // readers blocked until the structured cause (or stderr fallback) is written.
             failure_channel.release();
             std::process::exit(1);
@@ -743,7 +746,31 @@ fn run(
     let startup_writer = startup_writer
         .map(|writer| failure_channel.retain(writer))
         .transpose()?;
-    setup_log_capture(&config.log_dir, config.forward_output)?;
+    #[cfg(feature = "net")]
+    let profile = config.vm.deployment_profile;
+    #[cfg(not(feature = "net"))]
+    let profile = DeploymentProfile::default();
+    let policy = config.recording.labels.take().unwrap_or_default();
+    let active_labels = Arc::new(ActiveLabels::new(profile, policy));
+    if let Some(source) = &config.retention_source
+        && let Ok(saved) = SavedLabels::deserialize(&source.configuration)
+    {
+        active_labels.initialize(saved.labels);
+    }
+    #[cfg(unix)]
+    let runtime_capture = setup_log_capture(
+        &config.log_dir,
+        config.forward_output,
+        config
+            .recording
+            .structured_logs
+            .then(|| Arc::clone(&active_labels)),
+    )?;
+    let log_level = config.log_level.unwrap_or(LogLevel::Info);
+    #[cfg(unix)]
+    runtime_capture.install_tracing(log_level);
+    #[cfg(not(unix))]
+    crate::logging::capture::install_tracing(log_level);
 
     tracing::info!(sandbox = %config.sandbox_name, "sandbox starting");
 
@@ -828,6 +855,61 @@ fn run(
         relay.install_command_bindings(bindings, &boot_id);
         Ok::<_, RuntimeError>((relay, db, run_db_id))
     })?;
+    if active_labels.snapshot().is_none()
+        && (config.recording.structured_logs || config.recording.network.is_some())
+    {
+        let loaded = tokio_rt.block_on(async {
+            let sandbox = sandbox_entity::Entity::find_by_id(config.sandbox_id)
+                .one(&db)
+                .await?
+                .ok_or_else(|| RuntimeError::Custom("sandbox labels have no catalog row".into()))?;
+            serde_json::from_str::<SavedLabels>(&sandbox.config)
+                .map_err(|error| RuntimeError::Custom(format!("decode sandbox labels: {error}")))
+        });
+        match loaded {
+            Ok(saved) => active_labels.initialize(saved.labels),
+            Err(error) => tracing::warn!(%error, "could not initialize recorded sandbox labels"),
+        }
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    let policy_recording = match config
+        .recording
+        .network
+        .as_ref()
+        .map(|recording| {
+            crate::logging::event_recording::EventRecorder::open(
+                recording,
+                &config.sandbox_name,
+                config.sandbox_id,
+                run_db_id,
+                &boot_id,
+                Arc::clone(&active_labels),
+            )
+        })
+        .transpose()
+    {
+        Ok(recorder) => recorder,
+        Err(error) => {
+            let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
+            return Err(RuntimeError::Custom(format!(
+                "cannot open the network policy event store: {error}"
+            )));
+        }
+    };
+    #[cfg(all(unix, feature = "net"))]
+    let policy_events = policy_recording
+        .as_ref()
+        .zip(config.recording.network.as_ref())
+        .map(|(recorder, recording)| {
+            let recorder = Arc::clone(recorder);
+            PolicyEventPublisher::new(run_db_id, recording.filters.clone(), move |event| {
+                recorder.enqueue(event);
+            })
+        })
+        .unwrap_or_default();
+    #[cfg(all(not(unix), feature = "net"))]
+    let policy_events = PolicyEventPublisher::default();
 
     #[cfg(target_os = "linux")]
     let _run_owner = {
@@ -984,6 +1066,11 @@ fn run(
     let exec_log_writer: Option<Arc<crate::exec_log::LogWriter>> =
         match crate::exec_log::LogWriter::open(&config.log_dir) {
             Ok(writer) => {
+                let writer = if config.recording.structured_logs {
+                    writer.with_structured_capture(&config.log_dir, Arc::clone(&active_labels))
+                } else {
+                    writer
+                };
                 let arc = Arc::new(writer);
                 relay = relay.with_log_writer(Arc::clone(&arc));
                 Some(arc)
@@ -1049,6 +1136,8 @@ fn run(
         .to_path_buf();
     let exit_retention_boot = retention.record().owner.runtime_boot_id.clone();
     let exit_log_writer = exec_log_writer.clone();
+    #[cfg(all(unix, feature = "net"))]
+    let exit_policy_recording = policy_recording.clone();
     // Capture the activated writer so the exit observer can release the slot
     // without re-opening the registry (saving two mmap syscalls and a
     // potential `wait_for_ready` round-trip on the VMM's exit path).
@@ -1090,6 +1179,25 @@ fn run(
     let mut trampoline_rootfs = TrampolineRootfsGuard {
         rootfs_dirs: Vec::new(),
     };
+    #[cfg(unix)]
+    let kernel_capture = config
+        .recording
+        .structured_logs
+        .then(|| {
+            crate::logging::capture::KernelCapture::open(
+                &config.log_dir,
+                Arc::clone(&active_labels),
+            )
+            .inspect_err(
+                |error| tracing::warn!(%error, "structured kernel console capture is unavailable"),
+            )
+            .ok()
+        })
+        .flatten();
+    #[cfg(unix)]
+    let kernel_drain = kernel_capture.as_ref().map(|capture| capture.drain());
+    #[cfg(unix)]
+    let exit_runtime_capture = Arc::clone(&runtime_capture);
     let build_result = build_vm(
         &mut config,
         console_backends,
@@ -1107,7 +1215,16 @@ fn run(
             }
             let reason = termination_reason(reason_tag, exit_code, panicked);
 
+            #[cfg(unix)]
+            if let Some(drain) = &kernel_drain {
+                drain.finish();
+            }
             rt_handle.block_on(async {
+                #[cfg(all(unix, feature = "net"))]
+                if let Some(recording) = &exit_policy_recording {
+                    recording.finish().await;
+                }
+
                 let now = chrono::Utc::now().naive_utc();
 
                 // Preserve catalog provenance before terminal_sandbox_update clears it. This
@@ -1211,6 +1328,7 @@ fn run(
             // it because _exit() bypasses task cleanup.
             if let Some(ref writer) = exit_log_writer {
                 writer.write_system("--- sandbox stopped ---");
+                writer.flush_structured();
             }
 
             // Release the metrics slot. `Stale` preserves the last sample
@@ -1224,6 +1342,8 @@ fn run(
             {
                 tracing::debug!(error = %err, slot = writer.slot(), "metrics slot release at exit");
             }
+            #[cfg(unix)]
+            exit_runtime_capture.finish();
         },
         move |report: &msb_krun::PlacementReport| {
             let pinned = report
@@ -1249,6 +1369,12 @@ fn run(
         VmBuildRuntime {
             tokio_handle: tokio_rt.handle().clone(),
             startup_progress: startup_progress.clone(),
+            #[cfg(feature = "net")]
+            policy_events,
+            #[cfg(unix)]
+            kernel_output: kernel_capture
+                .as_ref()
+                .map(|capture| capture.output.clone()),
         },
         host_placement,
         writeback_limit.as_ref(),
@@ -1364,7 +1490,10 @@ fn run(
         );
         let context = super::control::ControlContext {
             executor: match executor {
-                Ok(executor) => Arc::new(executor),
+                Ok(executor) => {
+                    let executor = executor.with_active_labels(Some(Arc::clone(&active_labels)));
+                    Arc::new(executor)
+                }
                 Err(error) => {
                     let _ = tokio_rt.block_on(mark_run_failed(&db, run_db_id));
                     return Err(RuntimeError::Custom(format!(
@@ -1438,10 +1567,22 @@ fn run(
     if let Some(network_termination_handle) = _network_termination_handle {
         let network_exit_handle = exit_handle.clone();
         let network_reason = Arc::clone(&exit_reason);
+        #[cfg(unix)]
+        let runtime = tokio_rt.handle().clone();
         network_termination_handle.set_hook(Arc::new(move || {
-            tracing::warn!("secret violation requested sandbox termination");
-            network_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
-            network_exit_handle.trigger();
+            let exit = network_exit_handle.clone();
+            let reason = Arc::clone(&network_reason);
+            let terminate = move || {
+                tracing::warn!("secret violation requested sandbox termination");
+                reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+                exit.trigger();
+            };
+            #[cfg(unix)]
+            if let Some(recording) = &policy_recording {
+                recording.request_termination(&runtime, terminate);
+                return;
+            }
+            terminate();
         }));
     }
 
@@ -1819,7 +1960,10 @@ fn run(
     let cleanup_rt_handle = tokio_rt.handle().clone();
     std::mem::forget(tokio_rt);
 
-    // Enter the VM (never returns).
+    // Enter opens the console path. Keep the pipe's write descriptor alive
+    // across the call, until libkrun has finished using it.
+    #[cfg(unix)]
+    let _kernel_capture = kernel_capture;
     tracing::info!(sandbox = %config.sandbox_name, "entering VM");
     match vm.enter() {
         Ok(infallible) => match infallible {},
@@ -2090,6 +2234,10 @@ struct HostPlacement<'a> {
 struct VmBuildRuntime {
     tokio_handle: tokio::runtime::Handle,
     startup_progress: crate::startup_progress::StartupProgressCallback,
+    #[cfg(feature = "net")]
+    policy_events: PolicyEventPublisher,
+    #[cfg(unix)]
+    kernel_output: Option<PathBuf>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2106,6 +2254,10 @@ fn build_vm(
     let VmBuildRuntime {
         tokio_handle,
         startup_progress,
+        #[cfg(feature = "net")]
+        policy_events,
+        #[cfg(unix)]
+        kernel_output,
     } = runtime;
     let AgentConsoleBackends {
         control: console_backend,
@@ -2883,11 +3035,12 @@ fn build_vm(
             .map_err(|err| RuntimeError::Custom(format!("invalid network secrets: {err}")))?;
         let rate_limiters = to_krun_network_rate_limiters(vm.network.config());
 
-        let mut network = SmoltcpNetwork::new(
+        let mut network = SmoltcpNetwork::new_with_policy_events(
             vm.network.clone(),
             vm.sandbox_slot,
             vm.deployment_profile,
             &vm.multi_tenant,
+            policy_events,
         )
         .map_err(|err| RuntimeError::Custom(format!("initialize network: {err}")))?;
 
@@ -2983,7 +3136,17 @@ fn build_vm(
 
     // Console — ring-buffer-based custom backend for agent protocol, plus
     // console output routed to kernel.log for kernel/init logs.
+    #[cfg(windows)]
     let kernel_log_path = config.log_dir.join("kernel.log");
+    #[cfg(unix)]
+    let kernel_log_path = kernel_output.unwrap_or_else(|| {
+        crate::logging::capture::KernelCapture::legacy_path(&config.log_dir).unwrap_or_else(
+            |error| {
+                tracing::warn!(%error, "could not open the legacy kernel log");
+                PathBuf::from("/dev/null")
+            },
+        )
+    });
     #[cfg(unix)]
     {
         builder = builder.console(|c| {
@@ -3550,39 +3713,32 @@ fn bind_identity_map_for_mount(
 ///
 /// If `forward` is true, stderr is also tee'd to the original fd.
 #[cfg(unix)]
-fn setup_log_capture(log_dir: &std::path::Path, forward: bool) -> RuntimeResult<()> {
-    // Redirect stdout to /dev/null — kernel console goes to kernel.log
-    // via console_output, so nothing useful writes to stdout after the
-    // startup JSON. This prevents SIGPIPE when the parent drops the pipe.
+fn setup_log_capture(
+    log_dir: &Path,
+    forward: bool,
+    labels: Option<Arc<ActiveLabels>>,
+) -> RuntimeResult<Arc<crate::logging::capture::RuntimeCapture>> {
     let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
-    unsafe {
-        libc::dup2(devnull.as_raw_fd(), libc::STDOUT_FILENO);
+    if unsafe { libc::dup2(devnull.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    drop(devnull);
 
-    // Capture stderr → runtime.log (rotating).
     let (stderr_read, stderr_write) = create_pipe()?;
-
-    let orig_stderr: Option<std::fs::File> = if forward {
-        Some(unsafe { std::fs::File::from_raw_fd(libc::dup(libc::STDERR_FILENO)) })
+    let original = if forward {
+        let fd = unsafe { libc::dup(libc::STDERR_FILENO) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Some(unsafe { std::fs::File::from_raw_fd(fd) })
     } else {
         None
     };
-
-    unsafe {
-        libc::dup2(stderr_write.as_raw_fd(), libc::STDERR_FILENO);
+    let capture =
+        crate::logging::capture::RuntimeCapture::open(log_dir, original, labels, stderr_read)?;
+    if unsafe { libc::dup2(stderr_write.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    drop(stderr_write);
-
-    spawn_log_thread("log-runtime", stderr_read, log_dir, "runtime", orig_stderr)?;
-
-    Ok(())
-}
-
-/// Set up host log capture.
-#[cfg(windows)]
-fn setup_log_capture(_log_dir: &std::path::Path, _forward: bool) -> RuntimeResult<()> {
-    Ok(())
+    Ok(capture)
 }
 
 /// Write startup info JSON to the dedicated startup fd when supplied,
@@ -3855,62 +4011,9 @@ fn read_parent_watchdog_signal(file: &mut std::fs::File) -> std::io::Result<Pare
 
 /// Create a pipe pair, returning `(read_end, write_end)` as `OwnedFd`.
 #[cfg(unix)]
-fn create_pipe() -> RuntimeResult<(OwnedFd, OwnedFd)> {
-    let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(RuntimeError::Io(std::io::Error::last_os_error()));
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-/// Spawn a background thread that reads from a pipe and writes to a
-/// rotating log file. If `forward` is `Some`, also tees to that file
-/// (typically the original stdout/stderr saved before redirect).
-#[cfg(unix)]
-fn spawn_log_thread(
-    name: &str,
-    pipe_read: OwnedFd,
-    log_dir: &std::path::Path,
-    log_prefix: &str,
-    forward: Option<std::fs::File>,
-) -> RuntimeResult<()> {
-    use crate::logging::RotatingLog;
-    use std::io::Read;
-
-    const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
-
-    let log_dir = log_dir.to_path_buf();
-    let log_prefix = log_prefix.to_string();
-
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            let mut log = match RotatingLog::new(&log_dir, &log_prefix, MAX_LOG_BYTES) {
-                Ok(log) => log,
-                Err(e) => {
-                    let _ = writeln!(std::io::stderr(), "failed to create {log_prefix} log: {e}");
-                    return;
-                }
-            };
-            let mut reader = unsafe { std::fs::File::from_raw_fd(pipe_read.into_raw_fd()) };
-            let mut fwd = forward;
-            let mut buf = [0u8; 4096];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let _ = log.write(&buf[..n]);
-                        if let Some(ref mut f) = fwd {
-                            let _ = std::io::Write::write_all(f, &buf[..n]);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-        .map_err(|e| RuntimeError::Custom(format!("spawn {name} thread: {e}")))?;
-
-    Ok(())
+pub(crate) fn create_pipe() -> RuntimeResult<(OwnedFd, OwnedFd)> {
+    let (read, write) = std::io::pipe()?;
+    Ok((read.into(), write.into()))
 }
 
 /// Parsed `--mount` spec: tag, host path, plus optional policies.
@@ -4745,6 +4848,7 @@ mod tests {
         shape_rootfs(&mut vm);
         super::Config {
             retention_source: None,
+            recording: Default::default(),
             agent_transport: AgentTransportProfile::default(),
             sandbox_name: "trampoline-test".into(),
             sandbox_id: 1,
@@ -4829,6 +4933,10 @@ mod tests {
             super::VmBuildRuntime {
                 tokio_handle: tokio_rt.handle().clone(),
                 startup_progress: Arc::new(|_| {}),
+                #[cfg(feature = "net")]
+                policy_events: Default::default(),
+                #[cfg(unix)]
+                kernel_output: None,
             },
             super::HostPlacement {
                 vcpu_targets: None,
@@ -4900,6 +5008,10 @@ mod tests {
             super::VmBuildRuntime {
                 tokio_handle: tokio_rt.handle().clone(),
                 startup_progress: Arc::new(|_| {}),
+                #[cfg(feature = "net")]
+                policy_events: Default::default(),
+                #[cfg(unix)]
+                kernel_output: None,
             },
             super::HostPlacement {
                 vcpu_targets: None,

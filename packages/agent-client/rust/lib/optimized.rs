@@ -84,8 +84,10 @@ const WINDOWS_PIPE_CONNECT_RETRY: Duration = Duration::from_millis(10);
 /// Eight maximum-sized generation-6 frames bound queued writes at 32 MiB.
 const WRITER_QUEUE_CAPACITY: usize = 8;
 const REQUEST_QUEUE_CAPACITY: usize = 1;
-/// Two maximum-sized frames keep each correlation stream at or below 8 MiB.
-const STREAM_QUEUE_CAPACITY: usize = 2;
+/// Four slots per channel (9 total across inbound + decode task + typed channel) hold a full
+/// 16 MiB filesystem bulk read window (6 × 3 MiB records + finish + response) without stalling
+/// the shared client reader loop on unread streams.
+const STREAM_QUEUE_CAPACITY: usize = 4;
 
 const LEGACY_PROTOCOL_VERSION: u8 = 1;
 // TODO(upgrade-0.6): Remove in 0.6.x or later once live-sandbox

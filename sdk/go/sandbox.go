@@ -256,6 +256,9 @@ func buildFFICreateOptions(o SandboxConfig) ffi.CreateOptions {
 
 		AllowSecretPlaceholdersFor: o.secretDefaults.AllowPlaceholdersFor,
 	}
+	if o.recordEvents != nil {
+		ffiOpts.RecordEvents = &o.recordEvents
+	}
 	if o.Entrypoint != nil {
 		entrypoint := append([]string{}, o.Entrypoint...)
 		ffiOpts.Entrypoint = &entrypoint

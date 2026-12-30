@@ -72,9 +72,15 @@ jobs:
             code:
               - '**'
               - '!docs/**'
+              - '!packaging/install-edge/**'
+              - '!.github/workflows/check-install-edge.yml'
+              - '!.github/workflows/deploy-install-edge.yml'
             core:
               - '**'
               - '!docs/**'
+              - '!packaging/install-edge/**'
+              - '!.github/workflows/check-install-edge.yml'
+              - '!.github/workflows/deploy-install-edge.yml'
               - '!README.md'
               - '!AGENTS.md'
               - '!COMPATIBILITY.md'
@@ -651,12 +657,15 @@ jobs:
           mold -run cargo nextest archive -p microsandbox --lib --test integration \
             --no-default-features --features keyring,local,net,ssh \
             --archive-file artifacts/rust-integration-tests.tar.zst
+          cp "$(command -v cargo-nextest)" artifacts/cargo-nextest
 
       - name: Upload nextest archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-integration-tests-linux-x86_64
-          path: artifacts/rust-integration-tests.tar.zst
+          path: |
+            artifacts/rust-integration-tests.tar.zst
+            artifacts/cargo-nextest
           compression-level: 0
 
   check:
@@ -2090,15 +2099,6 @@ jobs:
       - name: Clean runner disk
         run: scripts/ci/clean-runner-disk.sh
 
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2
-        env:
-          # install-action uses fixed temporary filenames under HOME. Other
-          # KVM jobs on the same host must have their own download directory.
-          HOME: ${{ runner.temp }}/msb-nextest-home
-          CARGO_HOME: ${{ runner.temp }}/msb-nextest-home/.cargo
-        with:
-          tool: cargo-nextest@0.9.143
-
       # -- Download pre-built artifacts --
       - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -2112,15 +2112,16 @@ jobs:
           name: rust-integration-tests-linux-x86_64
           path: build/
 
-      - name: Prepare runtime artifacts
+      - name: Prepare integration binaries
         id: integration_ready
-        # Keep the runtime in the job workspace. Other jobs clean the shared
-        # runner home. Artifact uploads normalize executable bits.
+        # Keep the runtime and nextest in the workspace. Self-hosted runner
+        # processes can share a user and clean that user's home concurrently.
         run: |
-          chmod +x build/msb build/agentd
+          chmod +x build/msb build/agentd build/cargo-nextest
           test -f "build/libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}"
           ln -sf "libkrunfw.so.${{ env.LIBKRUNFW_VERSION }}" "build/libkrunfw.so.${{ env.LIBKRUNFW_ABI }}"
           ln -sf "libkrunfw.so.${{ env.LIBKRUNFW_ABI }}" build/libkrunfw.so
+          printf '%s\n' "$GITHUB_WORKSPACE/build" >> "$GITHUB_PATH"
 
       # -- Run integration tests --
       # MSB_TEST_ISOLATE_HOME=1 turns on per-test ~/.microsandbox isolation
@@ -2142,7 +2143,6 @@ jobs:
           RUNNER_ENV: ${{ runner.environment }}
           SUITE_NAME: ${{ matrix.suite }}
         run: |
-          export PATH="$GITHUB_WORKSPACE/build:$PATH"
           export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build"
           # Share one OCI image cache across per-test isolated homes so tests do not
           # re-pull Alpine, curl, and Python images from scratch on every test.

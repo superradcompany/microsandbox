@@ -13,7 +13,6 @@ pub mod disk_lock_handoff;
 pub mod ipc;
 pub mod jobs;
 pub mod launch;
-pub mod logging;
 pub mod maintenance;
 #[cfg(target_os = "linux")]
 pub mod memory_handoff;

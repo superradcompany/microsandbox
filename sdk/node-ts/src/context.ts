@@ -3,6 +3,7 @@ import { binding, defaultBinding, nativeOwner } from "./internal/provider.js";
 import { type NapiSnapshotSeed, type NapiContext } from "./internal/napi.js";
 import { mapNapiError, withMappedErrors } from "./internal/error-mapping.js";
 import { Sandbox, SandboxListBuilder, sandboxPageFromNapi, type RestoreBuilder, type SandboxBuilder, type SandboxPage } from "./sandbox.js";
+import { EventStream, eventStreamOptionsToNapi, type EventStreamOptions } from "./logs.js";
 import { Volume, type VolumeBuilder } from "./volume.js";
 import { Snapshot as Group, SnapshotLoadOptions, wrapImportResult, type SnapshotImportResult } from "./snapshot-group.js";
 import { Snapshot, wrapBuilder, type SnapshotBuilder, type HeadUpdate } from "./snapshot.js";
@@ -136,6 +137,17 @@ export class RemoteContextBuilder {
 
 /** Factories retain this destination, including asynchronous creation and progress. */
 export class Sandboxes {
+  /** Replay or follow retained events. Omit the name to read the selected home. */
+  async eventStream(name?: string, opts?: EventStreamOptions): Promise<EventStream> {
+    const native = this.context.native;
+    const open = native.sandboxEventStream;
+    if (!open) {
+      throw new UnsupportedError("Sandbox event streams require a newer Microsandbox native SDK.");
+    }
+    const stream = await withMappedErrors(() => open.call(native, name, eventStreamOptionsToNapi(opts)));
+    return new EventStream(stream);
+  }
+
   restore(snapshot: NapiSnapshotSeed): RestoreBuilder {
     const builder = typeof snapshot === "string"
       ? this.context.native.sandboxRestore(snapshot)

@@ -255,7 +255,7 @@ pub async fn run(args: LogsArgs) -> anyhow::Result<()> {
 }
 
 /// Resolve once the sandbox has stopped or no longer exists.
-async fn wait_for_sandbox_stop(name: &str) -> anyhow::Result<()> {
+pub(super) async fn wait_for_sandbox_stop(name: &str) -> anyhow::Result<()> {
     // Only local status is cheap enough to poll for the whole life of a follow.
     if crate::commands::common::selected_context()?
         .as_local()
@@ -279,7 +279,7 @@ async fn wait_for_sandbox_stop(name: &str) -> anyhow::Result<()> {
 ///
 /// Entries a stopping sandbox already wrote may still be queued, so once `stopped` resolves
 /// this keeps reading until the stream stays quiet for `drain_idle`.
-async fn follow_until_stopped<S, F, H>(
+pub(super) async fn follow_until_stopped<S, F, H>(
     stream: S,
     stopped: F,
     drain_idle: Duration,
@@ -516,7 +516,7 @@ fn grep_matches(re: Option<&Regex>, body: &str) -> bool {
 // Functions: Helpers — time parsing
 //--------------------------------------------------------------------------------------------------
 
-fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> {
+pub(super) fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>> {
     let Some(raw) = input else {
         return Ok(None);
     };

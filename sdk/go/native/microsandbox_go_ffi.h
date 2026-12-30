@@ -595,14 +595,32 @@ char *msb_sandbox_handle_log_stream(uint64_t cancel_id,
                                     uintptr_t buf_len);
 
 /**
+ * Open a local sandbox's typed event stream.
+ */
+char *msb_sandbox_event_stream(uint64_t cancel_id,
+                               Handle handle,
+                               const char *opts_json,
+                               unsigned char *buf,
+                               uintptr_t buf_len);
+
+/**
+ * Stream events by name or across every journal in this context.
+ */
+char *msb_context_event_stream(uint64_t cancel_id,
+                               Handle context_handle,
+                               const char *name,
+                               const char *opts_json,
+                               unsigned char *buf,
+                               uintptr_t buf_len);
+
+/**
  * Block for the next log entry on this stream. Returns a single log-entry
  * JSON object, or `{"done":true}` when the stream has ended.
  */
 char *msb_log_recv(uint64_t cancel_id, Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
 /**
- * Close (drop) a log stream. The background driver task exits when the
- * channel receiver is dropped.
+ * Close a log stream, waking a pending read and stopping its driver task.
  */
 char *msb_log_close(Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
@@ -789,7 +807,11 @@ char *msb_image_prune(uint64_t cancel_id, unsigned char *buf, uintptr_t buf_len)
  * Prune cached image data with explicit options. `options_json` selects the
  * prune mode; `{"dangling_only":true}` removes only unpinned, unreferenced
  * manifests and never removes an image reference.
+ * Capability probe: whether this native library supports `cache_dir` in
+ * `msb_image_prune_with_options`.
  */
+bool msb_image_prune_supports_cache_dir(void);
+
 char *msb_image_prune_with_options(uint64_t cancel_id,
                                    const char *options_json,
                                    unsigned char *buf,
@@ -953,7 +975,9 @@ char *msb_fs_read_stream_recv(uint64_t cancel_id,
                               uintptr_t buf_len);
 
 /**
- * Close (drop) a read stream. Synchronous. Returns `{"ok":true}`.
+ * Close a read stream, cancelling guest work on the Tokio runtime.
+ *
+ * Synchronous. Returns `{"ok":true}`.
  */
 char *msb_fs_read_stream_close(Handle stream_handle, unsigned char *buf, uintptr_t buf_len);
 
@@ -1110,6 +1134,37 @@ bool msb_supports_exec_rlimits(void);
 bool msb_supports_sandbox_rlimits(void);
 
 /**
+ * Capability marker for explicit event recording filters in the Go bindings.
+ */
+bool msb_supports_event_recording(void);
+
+/**
+ * Capability marker for owned filesystem handles in the Go bindings.
+ */
+bool msb_supports_fs_handles(void);
+
+/**
+ * Capability marker for positional filesystem reads and writes in the Go
+ * bindings.
+ */
+bool msb_supports_fs_handle_io(void);
+
+/**
+ * Capability marker for filesystem handle streams in the Go bindings.
+ */
+bool msb_supports_fs_handle_streams(void);
+
+/**
+ * Capability marker for directory handle reads in the Go bindings.
+ */
+bool msb_supports_fs_handle_dir_reads(void);
+
+/**
+ * Capability marker for path and handle metadata mutation in the Go bindings.
+ */
+bool msb_supports_fs_set_stat(void);
+
+/**
  * Advertise enforcement of the snapshot import byte limit.
  */
 void msb_supports_snapshot_import_budget(void);
@@ -1170,6 +1225,172 @@ char *msb_execution_result(uint64_t cancel_id,
                            const char *options,
                            unsigned char **out_ptr,
                            uintptr_t *out_len);
+
+/**
+ * Open a guest file and register an owned handle for it.
+ *
+ * `opts_json` decodes the open options; a null pointer takes the all-unset
+ * default. Success writes `{"handle":<u64>}`. The caller must eventually
+ * release the returned id with `msb_fs_handle_close`. Local-owned sandboxes
+ * only: the core rejects other backends with an unsupported-operation error.
+ */
+char *msb_fs_open_file(uint64_t cancel_id,
+                       Handle handle,
+                       const char *path,
+                       const char *opts_json,
+                       unsigned char *buf,
+                       uintptr_t buf_len);
+
+/**
+ * Open a guest directory and register an owned handle for it.
+ *
+ * Success writes `{"handle":<u64>}`. The caller must eventually release the
+ * returned id with `msb_fs_handle_close`. Local-owned sandboxes only: the
+ * core rejects other backends and guests without descriptor-based directory
+ * metadata with an unsupported-operation error.
+ */
+char *msb_fs_open_dir(uint64_t cancel_id,
+                      Handle handle,
+                      const char *path,
+                      unsigned char *buf,
+                      uintptr_t buf_len);
+
+/**
+ * Update metadata for a guest path.
+ *
+ * `follow_symlink` selects the final symlink itself when false and its target
+ * when true. `attrs_json` decodes the requested attributes; absent fields are
+ * left unchanged, and a null pointer requests no attribute changes. The guest
+ * still receives a `SetStat` with no attributes; the public Go zero-value
+ * no-op shortcut is what avoids the call. Success writes `{"ok":true}`. Path
+ * support and rejected values are the backend's decision; the guest error is
+ * surfaced unchanged.
+ */
+char *msb_fs_set_stat(uint64_t cancel_id,
+                      Handle handle,
+                      const char *path,
+                      bool follow_symlink,
+                      const char *attrs_json,
+                      unsigned char *buf,
+                      uintptr_t buf_len);
+
+/**
+ * Close an owned filesystem handle. Synchronous, not cancellable.
+ *
+ * The registry entry is removed even when the guest close fails, so the id
+ * is invalid afterwards either way. An emptied slot (a concurrent close took
+ * the handle first) reports success without contacting the guest. Success
+ * writes `{"ok":true}`.
+ */
+char *msb_fs_handle_close(Handle fs_handle, unsigned char *buf, uintptr_t buf_len);
+
+/**
+ * Stat the open entry of an owned filesystem handle.
+ *
+ * Success writes the same metadata JSON as `msb_fs_stat`. The handle stays
+ * registered.
+ */
+char *msb_fs_handle_stat(uint64_t cancel_id,
+                         Handle fs_handle,
+                         unsigned char *buf,
+                         uintptr_t buf_len);
+
+/**
+ * Update metadata for an owned filesystem handle.
+ *
+ * `attrs_json` decodes the requested attributes; absent fields are left
+ * unchanged, and a null pointer requests no attribute changes. The guest
+ * still receives a `SetStat` with no attributes; the public Go zero-value
+ * no-op shortcut is what avoids the call. The handle stays registered.
+ * Timestamp updates require a guest that applies them through the descriptor.
+ * Success writes `{"ok":true}` and surfaces any guest rejection unchanged.
+ */
+char *msb_fs_handle_set_stat(uint64_t cancel_id,
+                             Handle fs_handle,
+                             const char *attrs_json,
+                             unsigned char *buf,
+                             uintptr_t buf_len);
+
+/**
+ * Read bytes from an owned filesystem handle at an explicit offset.
+ *
+ * `has_len == false` reads to EOF; any supplied length (including zero) is a
+ * bounded read. The base64-encoded bytes are transferred through an
+ * exact-size owned allocation so ranges larger than the legacy fixed buffer
+ * work, and the caller must release them with `msb_agent_free_bytes`.
+ */
+char *msb_fs_handle_read_owned(uint64_t cancel_id,
+                               Handle fs_handle,
+                               uint64_t offset,
+                               uint64_t len,
+                               bool has_len,
+                               unsigned char **out_ptr,
+                               uintptr_t *out_len);
+
+/**
+ * Read the next directory entries from an owned directory handle.
+ *
+ * `has_limit == false` uses the guest default batch size; any supplied limit,
+ * including zero, is passed through unchanged. Entries are serialized with
+ * their full metadata and transferred through an exact-size owned allocation,
+ * so a batch larger than the legacy fixed buffer still arrives intact. The
+ * caller must release a successful response with `msb_agent_free_bytes`.
+ */
+char *msb_fs_handle_read_dir_owned(uint64_t cancel_id,
+                                   Handle fs_handle,
+                                   uint32_t limit,
+                                   bool has_limit,
+                                   unsigned char **out_ptr,
+                                   uintptr_t *out_len);
+
+/**
+ * Write bytes to an owned filesystem handle at an explicit offset.
+ *
+ * The base64 payload is decoded before the handle is looked up, so malformed
+ * input is an invalid-argument error rather than a registry miss. Success
+ * writes `{"ok":true}` and does not move a shared file position.
+ */
+char *msb_fs_handle_write(uint64_t cancel_id,
+                          Handle fs_handle,
+                          uint64_t offset,
+                          const char *data_b64,
+                          unsigned char *buf,
+                          uintptr_t buf_len);
+
+/**
+ * Open a streaming read from an owned filesystem handle at an explicit
+ * offset.
+ *
+ * `has_len == false` reads to EOF; any supplied length (including zero) bounds
+ * the stream. The returned stream joins the existing read-stream registry, so
+ * `msb_fs_read_stream_recv` and `msb_fs_read_stream_close` operate on it
+ * unchanged. Success writes `{"stream_handle":<u64>}`.
+ */
+char *msb_fs_handle_read_stream(uint64_t cancel_id,
+                                Handle fs_handle,
+                                uint64_t offset,
+                                uint64_t len,
+                                bool has_len,
+                                unsigned char *buf,
+                                uintptr_t buf_len);
+
+/**
+ * Open a streaming write from an owned filesystem handle at an explicit
+ * offset.
+ *
+ * `has_len == false` is unbounded; any supplied length (including zero) is a
+ * bound. The returned sink joins the existing write-stream registry, so
+ * `msb_fs_write_stream_write` and `msb_fs_write_stream_close` operate on it
+ * unchanged. Success writes `{"stream_handle":<u64>}`; the caller must close
+ * the stream to finalize the write.
+ */
+char *msb_fs_handle_write_stream(uint64_t cancel_id,
+                                 Handle fs_handle,
+                                 uint64_t offset,
+                                 uint64_t len,
+                                 bool has_len,
+                                 unsigned char *buf,
+                                 uintptr_t buf_len);
 
 /**
  * List a guest directory and transfer an exact-size JSON response.

@@ -248,9 +248,33 @@ pub(super) async fn index_upsert(
     let cache_dir = local.resolve_image_cache_dir(image_cache_dir.as_deref())?;
     let cache = microsandbox_image::GlobalCache::new_async(&cache_dir).await?;
     let digest_id: microsandbox_image::Digest = manifest.image.manifest_digest.parse()?;
-    let _image_lease = cache
-        .lease_paths_async(vec![cache.fsmeta_erofs_path(&digest_id)])
-        .await?;
+    let mut lease_paths = vec![
+        cache.fsmeta_erofs_path(&digest_id),
+        cache.vmdk_path(&digest_id),
+        cache.flat_ref_path(&digest_id),
+    ];
+    if let Ok(reference) = manifest
+        .image
+        .reference
+        .parse::<microsandbox_image::Reference>()
+    {
+        let meta_path = cache.image_metadata_path(&reference);
+        if let Ok(Some(cached_meta)) = cache.read_image_metadata_async(&reference).await
+            && let Ok(paths) = cache.metadata_paths(&cached_meta)
+        {
+            lease_paths.extend(paths);
+        }
+        lease_paths.push(meta_path);
+    }
+    if let Ok(Some(flat_ref)) =
+        microsandbox_image::GlobalCache::read_flat_ref_file(&cache.flat_ref_path(&digest_id))
+        && let Ok(blob_digest) = flat_ref
+            .artifact_digest
+            .parse::<microsandbox_image::Digest>()
+    {
+        lease_paths.push(cache.flat_blob_path(&blob_digest));
+    }
+    let _image_lease = cache.lease_paths_async(lease_paths).await?;
     index_write(
         local.db().await?.write(),
         artifact_path,
@@ -337,7 +361,28 @@ async fn write_index_rows(
                     .exec(&transaction)
                     .await?;
             }
-            for (row, supersede) in rows {
+            for (mut row, supersede) in rows {
+                // Preserve an existing isolated-cache marker for the same snapshot generation
+                // across reindexing and recovery when its binding file is missing, using the
+                // canonical/requested `supersede` condition inside the replacement transaction.
+                if matches!(row.storage_binding_id, Set(None))
+                    && let Set(ref row_digest) = row.digest
+                {
+                    let had_bound_cache = snapshot_entity::Entity::find()
+                        .filter(supersede.clone())
+                        .filter(snapshot_entity::Column::Digest.eq(row_digest.as_str()))
+                        .all(&transaction)
+                        .await?
+                        .into_iter()
+                        .any(|existing| {
+                            existing.storage_binding_id.as_deref()
+                                == Some(super::cache_binding::INDEX_BINDING)
+                        });
+                    if had_bound_cache {
+                        row.storage_binding_id =
+                            Set(Some(super::cache_binding::INDEX_BINDING.to_owned()));
+                    }
+                }
                 snapshot_entity::Entity::delete_many()
                     .filter(supersede)
                     .exec(&transaction)

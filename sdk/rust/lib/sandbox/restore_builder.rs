@@ -16,6 +16,7 @@ use super::{
     ExternalMountRestorePolicy, InitOptionsBuilder, MountBuilder, PullPolicy, Sandbox,
     SandboxBuilder, SecurityProfile,
 };
+use crate::logs::EventRecordingSelector;
 use crate::size::Mebibytes;
 use crate::snapshot::SnapshotReference;
 use crate::{MicrosandboxError, MicrosandboxResult, Operation, UnsupportedReason};
@@ -420,6 +421,21 @@ impl RestoreBuilder {
         self
     }
 
+    /// Record events matching these categories or filters on the restored sandbox.
+    pub fn record_events(
+        mut self,
+        selectors: impl IntoIterator<Item = impl Into<EventRecordingSelector>>,
+    ) -> Self {
+        self.inner = self.inner.record_events(selectors);
+        self
+    }
+
+    /// Disable event recording on the restored sandbox unless managed configuration requires it.
+    pub fn disable_event_recording(mut self) -> Self {
+        self.inner = self.inner.disable_event_recording();
+        self
+    }
+
     /// Set host runtime logging for the restored sandbox.
     pub fn log_level(mut self, level: crate::LogLevel) -> Self {
         self.inner = self.inner.log_level(level);
@@ -647,9 +663,19 @@ resource_methods!(super::branch::ForkManyBuilder, config.inner);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logs::EventCategory;
 
     fn config(builder: &RestoreBuilder) -> crate::SandboxConfig {
         builder.inner.config.clone().into_config()
+    }
+
+    #[test]
+    fn restored_sandbox_can_override_event_recording() {
+        let builder = Sandbox::restore("saved").record_events([EventCategory::Network]);
+        assert!(config(&builder).records_network_policy_events());
+
+        let builder = builder.disable_event_recording();
+        assert_eq!(config(&builder).spec.events.record, Some(Vec::new()));
     }
 
     #[test]

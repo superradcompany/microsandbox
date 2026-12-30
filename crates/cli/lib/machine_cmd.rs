@@ -175,6 +175,18 @@ pub fn run(args: MachineArgs) -> ! {
             std::process::exit(2);
         }
     };
+    if let Some(journal) = launch
+        .recording
+        .as_ref()
+        .and_then(|recording| recording.network.as_ref())
+        && (!cfg!(all(unix, feature = "net"))
+            || !journal.directory.is_absolute()
+            || !journal.retention.has_valid_budget()
+            || journal.filters.is_empty())
+    {
+        eprintln!("invalid or unsupported network policy journal configuration");
+        std::process::exit(2);
+    }
     #[cfg(unix)]
     let parent_watchdog = match args
         .parent_watch_fd
@@ -382,6 +394,7 @@ pub fn run(args: MachineArgs) -> ! {
 
     let config = Config {
         retention_source: launch.retention_source,
+        recording: launch.recording.unwrap_or_default(),
         agent_transport: args.agent_transport,
         sandbox_name: args.sandbox_name,
         sandbox_id: args.sandbox_id,
