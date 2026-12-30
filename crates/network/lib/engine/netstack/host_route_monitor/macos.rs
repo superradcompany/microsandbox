@@ -6,7 +6,9 @@ use core_foundation::base::{CFType, TCFType};
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::propertylist::CFPropertyList;
 use core_foundation::string::CFString;
-use system_configuration::dynamic_store::SCDynamicStoreBuilder;
+use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder};
+
+use super::NextHopProbe;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -21,16 +23,18 @@ const ROUTER_PROPERTY: &str = "Router";
 //--------------------------------------------------------------------------------------------------
 
 /// Read the host's selected default router for `target`'s address family.
-pub(super) fn default_route_next_hop(target: IpAddr) -> Option<IpAddr> {
-    let key = match target {
+pub(super) fn default_route_next_hop(target: IpAddr, _interface_names: &[String]) -> NextHopProbe {
+    let store_key = match target {
         IpAddr::V4(_) => IPV4_GLOBAL_ROUTE,
         IpAddr::V6(_) => IPV6_GLOBAL_ROUTE,
     };
-    read_router(key)
+    let Some(store) = SCDynamicStoreBuilder::new("microsandbox-route-probe").build() else {
+        return NextHopProbe::Unavailable;
+    };
+    NextHopProbe::Known(read_router(&store, store_key))
 }
 
-fn read_router(store_key: &'static str) -> Option<IpAddr> {
-    let store = SCDynamicStoreBuilder::new("microsandbox-route-probe").build()?;
+fn read_router(store: &SCDynamicStore, store_key: &'static str) -> Option<IpAddr> {
     let key = CFString::from_static_string(store_key);
     let dict = store
         .get(key)
@@ -47,5 +51,8 @@ fn read_router(store_key: &'static str) -> Option<IpAddr> {
     let address = router
         .split_once('%')
         .map_or(router.as_str(), |(address, _)| address);
-    address.parse::<IpAddr>().ok()
+    address
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|address| !address.is_unspecified())
 }

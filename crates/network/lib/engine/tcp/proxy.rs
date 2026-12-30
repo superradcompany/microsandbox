@@ -94,7 +94,7 @@ pub(crate) struct TcpProxy {
     proxy_connect: Arc<ProxyConnectState>,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
     dns_forwarder: DnsForwarderHandle,
-    network_generation: Option<u64>,
+    network_generation: u64,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -167,6 +167,7 @@ impl TcpProxy {
         outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
         dns_forwarder: DnsForwarderHandle,
     ) -> Self {
+        let network_generation = shared.host_network_generation();
         Self {
             upstream,
             guest_dst,
@@ -181,13 +182,13 @@ impl TcpProxy {
             proxy_connect,
             outbound_proxy,
             dns_forwarder,
-            network_generation: None,
+            network_generation,
         }
     }
 
     /// Associate this proxy with the host network generation it was created for.
     pub(crate) fn with_network_generation(mut self, generation: u64) -> Self {
-        self.network_generation = Some(generation);
+        self.network_generation = generation;
         self
     }
 
@@ -195,16 +196,18 @@ impl TcpProxy {
     pub(crate) async fn run(self) {
         let guest_dst = self.guest_dst;
         let connect_dst = self.connect_target.primary();
-        let generation = self
-            .network_generation
-            .unwrap_or_else(|| self.shared.host_network_generation());
-        let mut receiver = self.shared.subscribe_host_network_changes();
+        let generation = self.network_generation;
+        let proxy_connect = self.proxy_connect.clone();
+        let shared = self.shared.clone();
+        let mut receiver = shared.subscribe_host_network_changes();
         let inner = self.try_run();
         tokio::pin!(inner);
 
         tokio::select! {
             biased;
             _ = wait_for_host_network_change(&mut receiver, generation) => {
+                proxy_connect.mark_upstream_connect_failed();
+                shared.proxy_wake.wake();
                 tracing::debug!(
                     dst = %connect_dst,
                     %guest_dst,
@@ -1532,6 +1535,10 @@ pub(crate) async fn peek_for_sni(
 
 #[cfg(test)]
 mod tests {
+    use tokio::spawn;
+    use tokio::sync::watch;
+    use tokio::time::timeout;
+
     use super::*;
 
     /// Synthetic TLS ClientHello carrying SNI `example.com`. Bytes
@@ -1584,8 +1591,6 @@ mod tests {
 
     #[tokio::test]
     async fn connect_upstream_dials_target_directly_without_outbound_proxy() {
-        use tokio::net::TcpListener;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept = tokio::spawn(async move {
@@ -3768,8 +3773,6 @@ mod tests {
 
     #[tokio::test]
     async fn server_first_http_like_binary_first_flight_is_forwarded() {
-        use tokio::net::TcpListener;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -4162,16 +4165,12 @@ mod tests {
 
     #[tokio::test]
     async fn host_network_change_cancels_established_tcp_proxy() {
-        use tokio::net::TcpListener;
-        use tokio::spawn;
-        use tokio::sync::watch;
-        use tokio::time::timeout;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = listener.local_addr().unwrap();
         let shared = Arc::new(SharedState::new(4));
         let (from_tx, from_rx) = mpsc::channel(4);
         let (to_tx, mut to_rx) = mpsc::channel(4);
+        let proxy_connect = Arc::new(ProxyConnectState::new());
         let task = spawn(
             TcpProxy::new(
                 None,
@@ -4184,7 +4183,7 @@ mod tests {
                 Arc::new(SecretsConfig::default()),
                 None,
                 false,
-                Arc::new(ProxyConnectState::new()),
+                proxy_connect.clone(),
                 None,
                 watch::channel(None).1,
             )
@@ -4197,6 +4196,10 @@ mod tests {
             .await
             .expect("proxy should cancel promptly")
             .unwrap();
+        assert_eq!(
+            proxy_connect.status(),
+            ProxyConnectStatus::UpstreamConnectFailed
+        );
         assert!(to_rx.recv().await.is_none(), "guest channel must close");
         let mut buf = [0u8; 1];
         let read = timeout(Duration::from_millis(100), accepted.read(&mut buf))
@@ -4209,17 +4212,13 @@ mod tests {
 
     #[tokio::test]
     async fn stale_tcp_proxy_does_not_dial() {
-        use tokio::net::TcpListener;
-        use tokio::spawn;
-        use tokio::sync::watch;
-        use tokio::time::timeout;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst = listener.local_addr().unwrap();
         let shared = Arc::new(SharedState::new(4));
         shared.notify_host_network_changed(); // generation 1
         let (from_tx, from_rx) = mpsc::channel(4);
         let (to_tx, mut to_rx) = mpsc::channel(4);
+        let proxy_connect = Arc::new(ProxyConnectState::new());
         let task = spawn(
             TcpProxy::new(
                 None,
@@ -4232,7 +4231,7 @@ mod tests {
                 Arc::new(SecretsConfig::default()),
                 None,
                 false,
-                Arc::new(ProxyConnectState::new()),
+                proxy_connect.clone(),
                 None,
                 watch::channel(None).1,
             )
@@ -4243,6 +4242,10 @@ mod tests {
             .await
             .expect("stale proxy should cancel immediately")
             .unwrap();
+        assert_eq!(
+            proxy_connect.status(),
+            ProxyConnectStatus::UpstreamConnectFailed
+        );
         assert!(to_rx.recv().await.is_none(), "guest channel must close");
         assert!(
             timeout(Duration::from_millis(50), listener.accept())

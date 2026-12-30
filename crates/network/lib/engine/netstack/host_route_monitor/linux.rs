@@ -3,6 +3,8 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use super::NextHopProbe;
+
 //--------------------------------------------------------------------------------------------------
 // Constants
 //--------------------------------------------------------------------------------------------------
@@ -18,28 +20,36 @@ const DEFAULT_FLAGS: u32 = RTF_UP | RTF_GATEWAY;
 //--------------------------------------------------------------------------------------------------
 
 /// Read the host's selected default next hop for `target`'s address family.
-pub(super) fn default_route_next_hop(target: IpAddr) -> Option<IpAddr> {
-    match target {
-        IpAddr::V4(_) => default_ipv4_gateway(),
-        IpAddr::V6(_) => default_ipv6_gateway(),
-    }
+pub(super) fn default_route_next_hop(target: IpAddr, interface_names: &[String]) -> NextHopProbe {
+    let path = match target {
+        IpAddr::V4(_) => IPV4_ROUTE_PATH,
+        IpAddr::V6(_) => IPV6_ROUTE_PATH,
+    };
+    default_route_next_hop_from(path, target, interface_names)
 }
 
-fn default_ipv4_gateway() -> Option<IpAddr> {
-    let contents = fs::read_to_string(IPV4_ROUTE_PATH).ok()?;
-    parse_ipv4_default_gateway(&contents)
+fn default_route_next_hop_from(
+    path: &str,
+    target: IpAddr,
+    interface_names: &[String],
+) -> NextHopProbe {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return NextHopProbe::Unavailable;
+    };
+    NextHopProbe::Known(match target {
+        IpAddr::V4(_) => parse_ipv4_default_gateway(&contents, interface_names),
+        IpAddr::V6(_) => parse_ipv6_default_gateway(&contents, interface_names),
+    })
 }
 
-fn default_ipv6_gateway() -> Option<IpAddr> {
-    let contents = fs::read_to_string(IPV6_ROUTE_PATH).ok()?;
-    parse_ipv6_default_gateway(&contents)
-}
-
-pub(super) fn parse_ipv4_default_gateway(contents: &str) -> Option<IpAddr> {
+pub(super) fn parse_ipv4_default_gateway(
+    contents: &str,
+    interface_names: &[String],
+) -> Option<IpAddr> {
     let mut best = None;
     for line in contents.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 7 {
+        if fields.len() < 7 || !interface_selected(fields[0], interface_names) {
             continue;
         }
 
@@ -60,6 +70,9 @@ pub(super) fn parse_ipv4_default_gateway(contents: &str) -> Option<IpAddr> {
         let Some(gateway) = parse_ipv4_hex(fields[2]) else {
             continue;
         };
+        if gateway.is_unspecified() {
+            continue;
+        }
         let Ok(metric) = fields[6].parse::<u32>() else {
             continue;
         };
@@ -70,11 +83,14 @@ pub(super) fn parse_ipv4_default_gateway(contents: &str) -> Option<IpAddr> {
     best.map(|(_, gateway)| gateway)
 }
 
-pub(super) fn parse_ipv6_default_gateway(contents: &str) -> Option<IpAddr> {
+pub(super) fn parse_ipv6_default_gateway(
+    contents: &str,
+    interface_names: &[String],
+) -> Option<IpAddr> {
     let mut best = None;
     for line in contents.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 9 {
+        if fields.len() < 10 || !interface_selected(fields[9], interface_names) {
             continue;
         }
 
@@ -102,6 +118,9 @@ pub(super) fn parse_ipv6_default_gateway(contents: &str) -> Option<IpAddr> {
         let Some(gateway) = parse_ipv6_hex(fields[4]) else {
             continue;
         };
+        if gateway.is_unspecified() {
+            continue;
+        }
         let Ok(metric) = u32::from_str_radix(fields[5], 16) else {
             continue;
         };
@@ -112,19 +131,21 @@ pub(super) fn parse_ipv6_default_gateway(contents: &str) -> Option<IpAddr> {
     best.map(|(_, gateway)| gateway)
 }
 
-/// Prefer the lowest metric, breaking ties on the gateway address so equal-metric
-/// routes cannot make the fingerprint oscillate between probes.
+fn interface_selected(interface: &str, interface_names: &[String]) -> bool {
+    interface_names.is_empty() || interface_names.iter().any(|name| name == interface)
+}
+
+/// Prefer the lowest metric, preserving kernel row order when metrics tie.
 fn consider_default(best: &mut Option<(u32, IpAddr)>, metric: u32, gateway: IpAddr) {
-    let candidate = (metric, gateway);
-    if best.is_none_or(|current| candidate < current) {
-        *best = Some(candidate);
+    if best.is_none_or(|(best_metric, _)| metric < best_metric) {
+        *best = Some((metric, gateway));
     }
 }
 
-/// Decode the little-endian hexadecimal IPv4 address used by `/proc/net/route`.
+/// Decode the host-endian hexadecimal IPv4 address used by `/proc/net/route`.
 fn parse_ipv4_hex(hex: &str) -> Option<Ipv4Addr> {
     let raw = u32::from_str_radix(hex, 16).ok()?;
-    Some(Ipv4Addr::from(raw.to_le_bytes()))
+    Some(Ipv4Addr::from(raw.to_ne_bytes()))
 }
 
 /// Decode the big-endian 32-hex-digit IPv6 address used by `/proc/net/ipv6_route`.
@@ -134,4 +155,25 @@ fn parse_ipv6_hex(hex: &str) -> Option<Ipv6Addr> {
     }
     let raw = u128::from_str_radix(hex, 16).ok()?;
     Some(Ipv6Addr::from(raw))
+}
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_route_file_is_unavailable() {
+        assert_eq!(
+            default_route_next_hop_from(
+                "/nonexistent/microsandbox-route-file",
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                &[],
+            ),
+            NextHopProbe::Unavailable
+        );
+    }
 }

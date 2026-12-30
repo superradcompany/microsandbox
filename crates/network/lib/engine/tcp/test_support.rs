@@ -1,13 +1,10 @@
 //! Packet-level fixtures for relay shutdown tests.
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, Loopback, Medium, RxToken, TxToken};
+use smoltcp::phy::{Loopback, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as StackInstant;
-use smoltcp::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
-    IpProtocol, Ipv4Packet, TcpPacket,
-};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 use tokio::time::{Duration, Instant, advance};
 
 //--------------------------------------------------------------------------------------------------
@@ -84,41 +81,6 @@ impl TestNetwork {
 
     pub(crate) fn guest_recv_queue(&self) -> usize {
         self.sockets.get::<tcp::Socket>(self.guest).recv_queue()
-    }
-
-    /// Inspect frames emitted by the last poll and return TCP flags for each,
-    /// re-enqueuing the frames so the loopback peer still receives them.
-    pub(crate) fn take_emitted_tcp_flags(&mut self) -> Vec<(bool, bool, bool)> {
-        let now = StackInstant::from_millis(self.started.elapsed().as_millis() as i64);
-        let mut frames = Vec::new();
-        let mut flags = Vec::new();
-        while let Some((rx, _tx)) = self.device.receive(now) {
-            rx.consume(|frame| {
-                frames.push(frame.to_vec());
-                let Ok(eth) = EthernetFrame::new_checked(frame) else {
-                    return;
-                };
-                if eth.ethertype() != EthernetProtocol::Ipv4 {
-                    return;
-                }
-                let Ok(ipv4) = Ipv4Packet::new_checked(eth.payload()) else {
-                    return;
-                };
-                if ipv4.next_header() != IpProtocol::Tcp {
-                    return;
-                }
-                let Ok(tcp) = TcpPacket::new_checked(ipv4.payload()) else {
-                    return;
-                };
-                flags.push((tcp.syn(), tcp.fin(), tcp.rst()));
-            });
-        }
-        for frame in frames {
-            if let Some(tx) = self.device.transmit(now) {
-                tx.consume(frame.len(), |buf| buf.copy_from_slice(&frame));
-            }
-        }
-        flags
     }
 
     /// Exercise actual TCP flow control, payload delivery, FIN, and timeout RST.

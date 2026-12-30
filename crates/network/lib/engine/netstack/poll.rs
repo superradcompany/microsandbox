@@ -47,7 +47,9 @@ use crate::udp::fragments::{
 };
 use crate::udp::relay::UdpRelay;
 
-use super::{device::SmoltcpDevice, host_route_monitor, shared::SharedState};
+#[cfg(not(test))]
+use super::host_route_monitor;
+use super::{device::SmoltcpDevice, shared::SharedState};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -250,6 +252,7 @@ pub fn smoltcp_poll_loop(
     secrets: SecretsHandle,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
 ) {
+    #[cfg(not(test))]
     host_route_monitor::spawn_host_route_monitor(Arc::downgrade(&shared), &tokio_handle);
 
     let mut device = SmoltcpDevice::new(shared.clone(), config.mtu);
@@ -1357,6 +1360,27 @@ mod tests {
 
     const UDP_HOSTNAME: &str = "quic.example";
 
+    /// Re-run the current test in an isolated subprocess because the real poll
+    /// loop has no shutdown API. Returns `true` in the parent after the child
+    /// succeeds; the child sees `child_env` set and returns `false` to run its body.
+    fn run_in_poll_loop_child(child_env: &str, test_name: &str) -> bool {
+        if env::var_os(child_env).is_some() {
+            return false;
+        }
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(child_env, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "poll-loop child {test_name} failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        true
+    }
+
     struct UdpEgressFixture {
         config: PollLoopConfig,
         shared: Arc<SharedState>,
@@ -1654,22 +1678,10 @@ mod tests {
     #[test]
     fn strict_udp_poll_loop_enforces_policy_and_intercepts_fragmented_dns() {
         const CHILD_ENV: &str = "MSB_TEST_STRICT_UDP_POLL_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::netstack::poll::tests::strict_udp_poll_loop_enforces_policy_and_intercepts_fragmented_dns",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "poll-loop child failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+        if run_in_poll_loop_child(
+            CHILD_ENV,
+            "engine::netstack::poll::tests::strict_udp_poll_loop_enforces_policy_and_intercepts_fragmented_dns",
+        ) {
             return;
         }
 
@@ -2659,22 +2671,10 @@ mod tests {
     #[test]
     fn reset_before_guest_ack_requires_a_fresh_host_connection() {
         const CHILD_ENV: &str = "MSB_TEST_RESET_PRECONNECTED_HANDSHAKE";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::netstack::poll::tests::reset_before_guest_ack_requires_a_fresh_host_connection",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_in_poll_loop_child(
+            CHILD_ENV,
+            "engine::netstack::poll::tests::reset_before_guest_ack_requires_a_fresh_host_connection",
+        ) {
             return;
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2794,22 +2794,10 @@ mod tests {
     #[test]
     fn host_network_change_resets_established_guest_flow() {
         const CHILD_ENV: &str = "MSB_TEST_HOST_NETWORK_CHANGE_RESET_CHILD";
-        if env::var_os(CHILD_ENV).is_none() {
-            let output = Command::new(env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::netstack::poll::tests::host_network_change_resets_established_guest_flow",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if run_in_poll_loop_child(
+            CHILD_ENV,
+            "engine::netstack::poll::tests::host_network_change_resets_established_guest_flow",
+        ) {
             return;
         }
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
@@ -2933,22 +2921,10 @@ mod tests {
     #[test]
     fn stalled_drain_wakes_poll_loop_without_network_events() {
         const CHILD_ENV: &str = "MSB_TEST_STALLED_DRAIN_WAKE_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "engine::netstack::poll::tests::stalled_drain_wakes_poll_loop_without_network_events",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "poll-loop child failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+        if run_in_poll_loop_child(
+            CHILD_ENV,
+            "engine::netstack::poll::tests::stalled_drain_wakes_poll_loop_without_network_events",
+        ) {
             return;
         }
 

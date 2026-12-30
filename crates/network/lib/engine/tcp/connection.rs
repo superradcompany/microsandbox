@@ -484,9 +484,9 @@ impl TcpConnectionTracker {
             // Detect proxy task exit: when the proxy drops its channel
             // ends, close the smoltcp socket so the guest gets a FIN.
             //
-            // If the proxy attempted and failed to reach upstream,
-            // an RST via `abort()` reports the upstream error. For flows
-            // that required a hostname before dialing, the guest handshake
+            // If the proxy failed to reach upstream or was cancelled after a
+            // host network change, an RST via `abort()` reports the failure. For
+            // flows that required a hostname before dialing, the guest handshake
             // already succeeded, so this cannot guarantee address fallback.
             let proxy_exited = match &conn.to_proxy {
                 Some(to_proxy) => to_proxy.is_closed(),
@@ -503,7 +503,7 @@ impl TcpConnectionTracker {
                     tracing::debug!(
                         src = %conn.src,
                         dst = %conn.dst,
-                        "upstream connect failed; aborting smoltcp socket (RST to guest)"
+                        "proxy upstream connection failed or was reset; aborting smoltcp socket (RST to guest)"
                     );
                     socket.abort();
                     continue;
@@ -709,6 +709,7 @@ fn write_proxy_data(socket: &mut tcp::Socket<'_>, conn: &mut Connection) {
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpListener;
     use tokio::runtime::Handle;
     use tokio::time::{Duration, advance, timeout};
 
@@ -822,14 +823,11 @@ mod tests {
         for _ in 0..16 {
             network.poll();
         }
+        assert_eq!(network.guest_state(), tcp::State::Established);
         tracker.reset_stale_connections(&mut network.sockets, 1);
-        network.poll();
-        let flags = network.take_emitted_tcp_flags();
-        assert!(
-            flags.iter().any(|&(_, fin, rst)| rst && !fin),
-            "stale generation must emit RST, not FIN: {flags:?}"
-        );
-        for _ in 0..3 {
+        // A graceful close would leave the guest in CloseWait; an abort emits RST
+        // and returns the guest socket to Closed.
+        for _ in 0..4 {
             network.poll();
         }
         assert_eq!(network.guest_state(), tcp::State::Closed);
@@ -865,7 +863,6 @@ mod tests {
 
     #[tokio::test]
     async fn stale_pending_dial_is_cancelled() {
-        use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut network = TestNetwork::new(true);

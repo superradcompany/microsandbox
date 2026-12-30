@@ -10,12 +10,14 @@ use windows_sys::Win32::Networking::WinSock::{
     SOCKADDR_IN6, SOCKADDR_INET,
 };
 
+use super::NextHopProbe;
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
 /// Resolve the host's best-route next hop for `target`.
-pub(super) fn default_route_next_hop(target: IpAddr) -> Option<IpAddr> {
+pub(super) fn default_route_next_hop(target: IpAddr, _interface_names: &[String]) -> NextHopProbe {
     let destination = sockaddr(target);
     let mut route = MIB_IPFORWARD_ROW2::default();
 
@@ -24,10 +26,10 @@ pub(super) fn default_route_next_hop(target: IpAddr) -> Option<IpAddr> {
     let result =
         unsafe { GetBestRoute2(null(), 0, null(), &destination, 0, &mut route, null_mut()) };
     if result != NO_ERROR {
-        return None;
+        return NextHopProbe::Unavailable;
     }
 
-    next_hop(&route.NextHop)
+    NextHopProbe::Known(next_hop(&route.NextHop))
 }
 
 fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
@@ -65,19 +67,18 @@ fn sockaddr(address: IpAddr) -> SOCKADDR_INET {
 
 fn next_hop(sockaddr: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: `si_family` is the union's leading family tag.
-    match unsafe { sockaddr.si_family } {
+    let address = match unsafe { sockaddr.si_family } {
         AF_INET => {
             // SAFETY: the family tag confirms the IPv4 member is active.
             let addr = unsafe { sockaddr.Ipv4.sin_addr.S_un.S_un_b };
-            Some(IpAddr::V4(Ipv4Addr::new(
-                addr.s_b1, addr.s_b2, addr.s_b3, addr.s_b4,
-            )))
+            IpAddr::V4(Ipv4Addr::new(addr.s_b1, addr.s_b2, addr.s_b3, addr.s_b4))
         }
         AF_INET6 => {
             // SAFETY: the family tag confirms the IPv6 member is active.
             let bytes = unsafe { sockaddr.Ipv6.sin6_addr.u.Byte };
-            Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+            IpAddr::V6(Ipv6Addr::from(bytes))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    (!address.is_unspecified()).then_some(address)
 }

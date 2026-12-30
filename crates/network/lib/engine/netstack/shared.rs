@@ -485,14 +485,11 @@ impl SharedState {
     }
 
     /// Advance the host network routing generation and wake the poll loop.
-    pub(crate) fn notify_host_network_changed(&self) -> u64 {
-        let mut generation = 0;
-        self.host_network_changes.send_modify(|current| {
-            *current += 1;
-            generation = *current;
+    pub(crate) fn notify_host_network_changed(&self) {
+        self.host_network_changes.send_modify(|generation| {
+            *generation += 1;
         });
         self.proxy_wake.wake();
-        generation
     }
 }
 
@@ -558,11 +555,7 @@ pub(crate) async fn wait_for_host_network_change(
         return;
     }
 
-    while receiver.changed().await.is_ok() {
-        if *receiver.borrow_and_update() != start_generation {
-            return;
-        }
-    }
+    let _ = receiver.changed().await;
 }
 
 fn normalize_hostname(domain: &str) -> String {
@@ -728,7 +721,7 @@ mod tests {
             pending.is_err(),
             "waiter should stay pending until notified"
         );
-        assert_eq!(state.notify_host_network_changed(), 1);
+        state.notify_host_network_changed();
         waiter.await.unwrap();
         assert_eq!(state.host_network_generation(), 1);
     }
