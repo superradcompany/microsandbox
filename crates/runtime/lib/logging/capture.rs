@@ -15,6 +15,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
@@ -26,6 +28,8 @@ use chrono::Utc;
 use microsandbox_types::DeploymentProfile;
 use microsandbox_utils::private_file;
 use serde::Deserialize;
+#[cfg(unix)]
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tracing_subscriber::EnvFilter;
 #[cfg(unix)]
 use tracing_subscriber::fmt::MakeWriter;
@@ -118,9 +122,17 @@ struct TextCapture {
 #[cfg(unix)]
 pub(crate) struct RuntimeCapture {
     trace: mpsc::SyncSender<PendingTrace>,
+    trace_capacity: Arc<TraceCapacity>,
     dropped_traces: AtomicU64,
     pipe: PipeDrain,
     structured: Option<Capture>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct TraceCapacity {
+    shutdown_deadline: Mutex<Option<Instant>>,
+    changed: Condvar,
 }
 
 #[cfg(unix)]
@@ -559,11 +571,14 @@ impl RuntimeCapture {
             needs_newline: false,
         }));
         let (trace, receiver) = mpsc::sync_channel(QUEUED_RECORDS);
+        let trace_capacity = Arc::new(TraceCapacity::default());
+        let worker_capacity = Arc::clone(&trace_capacity);
         let trace_output = Arc::clone(&output);
         std::thread::Builder::new()
             .name("log-tracing".into())
             .spawn(move || {
                 for message in receiver {
+                    worker_capacity.notify_space();
                     match message {
                         PendingTrace::Write(bytes) => trace_output
                             .lock()
@@ -616,6 +631,7 @@ impl RuntimeCapture {
         })?;
         Ok(Arc::new(Self {
             trace,
+            trace_capacity,
             dropped_traces: AtomicU64::new(0),
             pipe,
             structured,
@@ -630,6 +646,10 @@ impl RuntimeCapture {
             .try_init();
     }
 
+    pub(crate) fn start_shutdown(&self) {
+        self.trace_capacity.start_shutdown();
+    }
+
     pub(crate) fn finish(&self) {
         self.pipe.finish();
         if let Some(capture) = &self.structured {
@@ -640,9 +660,74 @@ impl RuntimeCapture {
     }
 
     fn write_trace(&self, bytes: Vec<u8>) {
-        // A stalled diagnostic writer must not block network policy or exit.
-        if self.trace.try_send(PendingTrace::Write(bytes)).is_err() {
+        let dropped = match self.trace.try_send(PendingTrace::Write(bytes)) {
+            Ok(()) => false,
+            Err(mpsc::TrySendError::Disconnected(_)) => true,
+            Err(mpsc::TrySendError::Full(record)) => {
+                let wait = || self.trace_capacity.send_when_ready(&self.trace, record);
+                match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+                    // Let a replacement worker drive lifecycle timers and termination.
+                    Ok(RuntimeFlavor::MultiThread) => !tokio::task::block_in_place(wait),
+                    // The control listener shares this thread with every request.
+                    Ok(_) => true,
+                    Err(_) => !wait(),
+                }
+            }
+        };
+        if dropped {
             self.dropped_traces.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl TraceCapacity {
+    fn start_shutdown(&self) {
+        let mut deadline = self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        deadline.get_or_insert_with(|| Instant::now() + FLUSH_TIMEOUT);
+        self.changed.notify_all();
+    }
+
+    fn notify_space(&self) {
+        // Synchronize with a producer checking the queue before it waits.
+        let _deadline = self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.changed.notify_one();
+    }
+
+    fn send_when_ready(
+        &self,
+        sender: &mpsc::SyncSender<PendingTrace>,
+        mut message: PendingTrace,
+    ) -> bool {
+        let mut deadline = self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match sender.try_send(message) {
+                Ok(()) => return true,
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+                Err(mpsc::TrySendError::Full(pending)) => message = pending,
+            }
+
+            // Periodically recheck the channel even if the receiver exits
+            // unexpectedly without sending a notification.
+            let remaining = deadline.map_or(Duration::from_secs(1), |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if remaining.is_zero() {
+                return false;
+            }
+            (deadline, _) = self
+                .changed
+                .wait_timeout(deadline, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -829,14 +914,16 @@ fn flush_queue<T>(
 ) -> bool {
     let deadline = Instant::now() + FLUSH_TIMEOUT;
     let (done, wait) = mpsc::sync_channel(1);
-    let mut pending = barrier(done);
+    send_before(sender, barrier(done), deadline)
+        && wait
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+}
+
+fn send_before<T>(sender: &mpsc::SyncSender<T>, mut pending: T, deadline: Instant) -> bool {
     loop {
         match sender.try_send(pending) {
-            Ok(()) => {
-                return wait
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .is_ok();
-            }
+            Ok(()) => return true,
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
             Err(mpsc::TrySendError::Full(message)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1074,6 +1161,144 @@ mod tests {
         let (end, record) = reader.read(0).unwrap().unwrap();
         assert!(matches!(record.data, Data::Exec { text, .. } if text == "still recording"));
         assert!(reader.read(end).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_trace_waits_for_capacity() {
+        let (read, _write) = crate::runner::vm::create_pipe().unwrap();
+        let (trace, receiver) = mpsc::sync_channel(1);
+        let capture = Arc::new(RuntimeCapture {
+            trace,
+            trace_capacity: Arc::new(TraceCapacity::default()),
+            dropped_traces: AtomicU64::new(0),
+            pipe: PipeDrain::spawn("test-runtime-stderr", read, |_| {}).unwrap(),
+            structured: None,
+        });
+        capture.write_trace(b"first\n".to_vec());
+
+        let (done, wait) = mpsc::channel();
+        let producer = Arc::clone(&capture);
+        let thread = std::thread::spawn(move || {
+            producer.write_trace(b"second\n".to_vec());
+            done.send(()).unwrap();
+        });
+
+        assert_eq!(
+            wait.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let first = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+        capture.trace_capacity.notify_space();
+        assert!(matches!(first, PendingTrace::Write(bytes) if bytes == b"first\n"));
+        wait.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread.join().unwrap();
+        assert_eq!(capture.dropped_traces.load(Ordering::Relaxed), 0);
+
+        let second = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(second, PendingTrace::Write(bytes) if bytes == b"second\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_thread_trace_cannot_stall_the_executor() {
+        let (read, _write) = crate::runner::vm::create_pipe().unwrap();
+        let (trace, receiver) = mpsc::sync_channel(1);
+        let capture = Arc::new(RuntimeCapture {
+            trace,
+            trace_capacity: Arc::new(TraceCapacity::default()),
+            dropped_traces: AtomicU64::new(0),
+            pipe: PipeDrain::spawn("test-runtime-stderr", read, |_| {}).unwrap(),
+            structured: None,
+        });
+        let writer = Arc::clone(&capture);
+        let (ready, wait_ready) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (logged, wait_logged) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    writer.write_trace(b"queued\n".to_vec());
+                    writer.write_trace(b"saturated\n".to_vec());
+                    let _ = logged.send(());
+                });
+                wait_logged.await.unwrap();
+                ready.send(()).unwrap();
+            });
+        });
+
+        let responsive = wait_ready.recv_timeout(Duration::from_secs(2));
+        let queued = receiver.try_recv();
+        drop(receiver);
+        thread.join().unwrap();
+
+        assert_eq!(responsive, Ok(()));
+        assert!(matches!(queued, Ok(PendingTrace::Write(bytes)) if bytes == b"queued\n"));
+        assert_eq!(capture.dropped_traces.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_trace_writers_keep_timers_running_and_wake_on_shutdown() {
+        let (read, _write) = crate::runner::vm::create_pipe().unwrap();
+        let (trace, receiver) = mpsc::sync_channel(1);
+        let capture = Arc::new(RuntimeCapture {
+            trace,
+            trace_capacity: Arc::new(TraceCapacity::default()),
+            dropped_traces: AtomicU64::new(0),
+            pipe: PipeDrain::spawn("test-runtime-stderr", read, |_| {}).unwrap(),
+            structured: None,
+        });
+        capture.write_trace(b"queued\n".to_vec());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        let (started, wait_started) = mpsc::channel();
+        let (done, wait_done) = mpsc::channel();
+        for _ in 0..2 {
+            let capture = Arc::clone(&capture);
+            let started = started.clone();
+            let done = done.clone();
+            runtime.spawn(async move {
+                started.send(()).unwrap();
+                capture.write_trace(b"waiting for space\n".to_vec());
+                let _ = done.send(());
+            });
+        }
+        drop(started);
+        drop(done);
+
+        for _ in 0..2 {
+            wait_started.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let before_shutdown = wait_done.recv_timeout(Duration::from_millis(50));
+        let (timer, wait_timer) = mpsc::channel();
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = timer.send(());
+        });
+        let timer_result = wait_timer.recv_timeout(Duration::from_secs(2));
+
+        // Start shutdown while the sink remains stalled and the queue stays full.
+        capture.start_shutdown();
+        let after_shutdown = [
+            wait_done.recv_timeout(Duration::from_secs(2)),
+            wait_done.recv_timeout(Duration::from_secs(2)),
+        ];
+        let queued = receiver.try_recv();
+        drop(receiver);
+        runtime.shutdown_timeout(Duration::from_secs(1));
+
+        assert_eq!(before_shutdown, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(timer_result, Ok(()));
+        assert_eq!(after_shutdown, [Ok(()), Ok(())]);
+        assert_eq!(capture.dropped_traces.load(Ordering::Relaxed), 2);
+        assert!(matches!(queued, Ok(PendingTrace::Write(bytes)) if bytes == b"queued\n"));
     }
 
     #[cfg(unix)]

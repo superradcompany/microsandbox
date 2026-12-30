@@ -64,6 +64,8 @@ pub use crate::launch::{
 };
 use crate::launch::{FileMountConfig, RecordingConfig};
 use crate::logging::LogLevel;
+#[cfg(unix)]
+use crate::logging::capture::RuntimeCapture;
 use crate::logging::capture::{ActiveLabels, SavedLabels};
 use crate::maintenance::{
     cleanup_managed_secrets, load_superseded_active_managed_refs, terminal_sandbox_update,
@@ -88,6 +90,8 @@ const EXIT_REASON_PARENT_EXIT: u8 = 4;
 const EXIT_REASON_AGENT_UNRESPONSIVE: u8 = 5;
 const EXIT_REASON_SHUTDOWN_REQUESTED: u8 = 6;
 const EXIT_REASON_STARTUP_COMMAND_FAILED: u8 = 7;
+#[cfg(feature = "net")]
+const EXIT_REASON_NETWORK_POLICY: u8 = 8;
 
 /// Bounds how long an existing VMM can retain an obsolete fair share after membership changes.
 const WRITEBACK_PRESSURE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -885,6 +889,7 @@ fn run(
                 run_db_id,
                 &boot_id,
                 Arc::clone(&active_labels),
+                tokio_rt.handle().clone(),
             )
         })
         .transpose()
@@ -1206,7 +1211,15 @@ fn run(
             use sea_orm::QueryFilter;
             use sea_orm::sea_query::Expr;
 
+            #[cfg(unix)]
+            exit_runtime_capture.start_shutdown();
+
             let reason_tag = exit_reason_for_observer.load(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(feature = "net")]
+            if reason_tag == EXIT_REASON_NETWORK_POLICY {
+                tracing::warn!("secret violation requested sandbox termination");
+            }
+
             let panicked = observed_exit
                 .get()
                 .is_some_and(msb_krun::MetricsHandle::guest_panicked);
@@ -1541,6 +1554,7 @@ fn run(
             && let Err(e) = spawn_parent_watchdog(
                 parent_watchdog,
                 Arc::clone(&shared),
+                Arc::clone(&runtime_capture),
                 Arc::clone(&exit_reason),
                 exit_handle.clone(),
                 config.sandbox_name.clone(),
@@ -1568,18 +1582,24 @@ fn run(
         let network_exit_handle = exit_handle.clone();
         let network_reason = Arc::clone(&exit_reason);
         #[cfg(unix)]
-        let runtime = tokio_rt.handle().clone();
+        let policy_runtime_capture = Arc::clone(&runtime_capture);
         network_termination_handle.set_hook(Arc::new(move || {
+            // The proxy logs this decision after calling the hook. Allow it
+            // to return even if the log queue is full and the event is pending.
+            #[cfg(unix)]
+            policy_runtime_capture.start_shutdown();
             let exit = network_exit_handle.clone();
             let reason = Arc::clone(&network_reason);
             let terminate = move || {
-                tracing::warn!("secret violation requested sandbox termination");
-                reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
+                reason.store(
+                    EXIT_REASON_NETWORK_POLICY,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
                 exit.trigger();
             };
             #[cfg(unix)]
             if let Some(recording) = &policy_recording {
-                recording.request_termination(&runtime, terminate);
+                recording.request_termination(terminate);
                 return;
             }
             terminate();
@@ -1655,6 +1675,8 @@ fn run(
     // so it runs on a background thread, not blocking the main thread.
     let relay_exit_handle = exit_handle.clone();
     let relay_exit_reason = Arc::clone(&exit_reason);
+    #[cfg(unix)]
+    let relay_runtime_capture = Arc::clone(&runtime_capture);
     let restore_control = restored_agent.as_ref().map(|_| vm.control_handle());
     let metrics_vm_control = vm.control_handle();
     let restore_runtime_dir = config.runtime_dir.clone();
@@ -1689,6 +1711,8 @@ fn run(
                 if let Some(publication) = restore_endpoint_publication
                     && let Err(error) = publication.publish(&mut relay)
                 {
+                    #[cfg(unix)]
+                    relay_runtime_capture.start_shutdown();
                     tracing::error!(%error, "publish restored runtime endpoints");
                     super::progress::publish_failure(&relay_boot_log_dir, &error);
                     relay_exit_reason.store(
@@ -1702,6 +1726,8 @@ fn run(
                 if let Some(network_activation) = network_activation_handle
                     && let Err(error) = network_activation.activate()
                 {
+                    #[cfg(unix)]
+                    relay_runtime_capture.start_shutdown();
                     let error = RuntimeError::Custom(format!(
                         "activate published network endpoints: {error}"
                     ));
@@ -1743,6 +1769,8 @@ fn run(
                     }));
                 }
                 if let Err(e) = relay.run(relay_shutdown_rx, relay_drain_tx).await {
+                    #[cfg(unix)]
+                    relay_runtime_capture.start_shutdown();
                     tracing::error!("agent relay error: {e}");
                     relay_exit_reason.store(
                         EXIT_REASON_AGENT_UNRESPONSIVE,
@@ -1752,6 +1780,8 @@ fn run(
                 }
             }
             Ok(Err(e)) => {
+                #[cfg(unix)]
+                relay_runtime_capture.start_shutdown();
                 tracing::error!("agent relay wait_ready failed: {e}");
                 super::progress::publish_failure(&relay_boot_log_dir, &e);
                 // agentd never signalled readiness within the relay's boot window
@@ -1766,6 +1796,8 @@ fn run(
                 relay_exit_handle.trigger();
             }
             Err(e) => {
+                #[cfg(unix)]
+                relay_runtime_capture.start_shutdown();
                 tracing::error!("agent relay wait_ready task panicked: {e}");
                 super::progress::publish_failure(
                     &relay_boot_log_dir,
@@ -1805,6 +1837,8 @@ fn run(
         let startup_shared = Arc::clone(&shared);
         let startup_exit_handle = exit_handle.clone();
         let startup_reason = Arc::clone(&exit_reason);
+        #[cfg(unix)]
+        let startup_runtime_capture = Arc::clone(&runtime_capture);
         let startup_shutdown_flush_timeout = shutdown_flush_timeout;
         tokio_rt.spawn(async move {
             tracing::info!(
@@ -1813,9 +1847,12 @@ fn run(
                 "starting startup command"
             );
 
-            match crate::startup::run_startup_command(&startup_agent_sock_path, startup_command)
-                .await
-            {
+            let result =
+                crate::startup::run_startup_command(&startup_agent_sock_path, startup_command)
+                    .await;
+            #[cfg(unix)]
+            startup_runtime_capture.start_shutdown();
+            match result {
                 Ok(crate::startup::StartupCommandExit::Exited(0)) => {
                     tracing::info!("startup command exited successfully");
                 }
@@ -1875,6 +1912,8 @@ fn run(
         let heartbeat_exit_handle = exit_handle.clone();
         let heartbeat_reason = Arc::clone(&exit_reason);
         let heartbeat_shared = Arc::clone(&shared);
+        #[cfg(unix)]
+        let heartbeat_runtime_capture = Arc::clone(&runtime_capture);
         let heartbeat_shutdown_flush_timeout = shutdown_flush_timeout;
         tokio_rt.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -1904,6 +1943,8 @@ fn run(
                             continue;
                         }
                         let idle_secs = idle_timeout.map(|timeout| timeout.as_secs()).unwrap_or(0);
+                        #[cfg(unix)]
+                        heartbeat_runtime_capture.start_shutdown();
                         tracing::info!(
                             idle_secs,
                             heartbeat_seq = ?status.heartbeat_seq,
@@ -1945,8 +1986,12 @@ fn run(
     if let Some(max_secs) = config.max_duration_secs {
         let max_exit_handle = exit_handle.clone();
         let max_reason = Arc::clone(&exit_reason);
+        #[cfg(unix)]
+        let max_runtime_capture = Arc::clone(&runtime_capture);
         tokio_rt.spawn(async move {
             tokio::time::sleep(Duration::from_secs(max_secs)).await;
+            #[cfg(unix)]
+            max_runtime_capture.start_shutdown();
             tracing::info!("max duration {max_secs}s exceeded, triggering exit");
             max_reason.store(
                 EXIT_REASON_MAX_DURATION,
@@ -3717,7 +3762,7 @@ fn setup_log_capture(
     log_dir: &Path,
     forward: bool,
     labels: Option<Arc<ActiveLabels>>,
-) -> RuntimeResult<Arc<crate::logging::capture::RuntimeCapture>> {
+) -> RuntimeResult<Arc<RuntimeCapture>> {
     let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     if unsafe { libc::dup2(devnull.as_raw_fd(), libc::STDOUT_FILENO) } < 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -3733,8 +3778,7 @@ fn setup_log_capture(
     } else {
         None
     };
-    let capture =
-        crate::logging::capture::RuntimeCapture::open(log_dir, original, labels, stderr_read)?;
+    let capture = RuntimeCapture::open(log_dir, original, labels, stderr_read)?;
     if unsafe { libc::dup2(stderr_write.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -3822,6 +3866,8 @@ fn termination_reason(
         EXIT_REASON_MAX_DURATION => run_entity::TerminationReason::MaxDurationExceeded,
         EXIT_REASON_PARENT_EXIT => run_entity::TerminationReason::Signal,
         EXIT_REASON_SIGNAL => run_entity::TerminationReason::Signal,
+        #[cfg(feature = "net")]
+        EXIT_REASON_NETWORK_POLICY => run_entity::TerminationReason::Signal,
         _ if exit_code == 0 => run_entity::TerminationReason::Completed,
         _ => run_entity::TerminationReason::Failed,
     }
@@ -3949,6 +3995,7 @@ fn guest_shutdown_flush_timeout_with_override(
 fn spawn_parent_watchdog(
     parent_watchdog: OwnedFd,
     shared: Arc<ConsoleSharedState>,
+    runtime_capture: Arc<RuntimeCapture>,
     exit_reason: Arc<std::sync::atomic::AtomicU8>,
     exit_handle: msb_krun::ExitHandle,
     sandbox_name: String,
@@ -3961,6 +4008,7 @@ fn spawn_parent_watchdog(
 
             match read_parent_watchdog_signal(&mut file) {
                 Ok(ParentWatchdogSignal::ParentExited) => {
+                    runtime_capture.start_shutdown();
                     tracing::info!("creator process exited; stopping attached sandbox");
                     exit_reason.store(EXIT_REASON_PARENT_EXIT, std::sync::atomic::Ordering::SeqCst);
                     // A suspended guest cannot process shutdown. Release the resident VM
@@ -3983,6 +4031,7 @@ fn spawn_parent_watchdog(
                     tracing::debug!("attached-parent watchdog detached; leaving sandbox running");
                 }
                 Err(err) => {
+                    runtime_capture.start_shutdown();
                     tracing::warn!(error = %err, "parent-watch read failed; stopping sandbox");
                     exit_reason.store(EXIT_REASON_SIGNAL, std::sync::atomic::Ordering::SeqCst);
                     exit_handle.trigger();

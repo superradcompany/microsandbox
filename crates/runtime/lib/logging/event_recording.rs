@@ -29,6 +29,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) struct EventRecorder {
     queue: Mutex<RecordingQueue>,
     worker: watch::Receiver<bool>,
+    runtime: Handle,
     warned_of_overflow: AtomicBool,
     termination_requested: AtomicBool,
     labels: Arc<ActiveLabels>,
@@ -57,6 +58,7 @@ impl EventRecorder {
         run_id: i32,
         boot_id: &str,
         labels: Arc<ActiveLabels>,
+        runtime: Handle,
     ) -> io::Result<Arc<Self>> {
         let metadata = RunMetadata::new(
             sandbox_name.to_owned(),
@@ -65,10 +67,10 @@ impl EventRecorder {
             boot_id.to_owned(),
         );
         let writer = Writer::create_at(&config.directory, metadata, Some(config.retention))?;
-        Self::start(writer, labels).map(Arc::new)
+        Self::start(writer, labels, runtime).map(Arc::new)
     }
 
-    fn start(mut writer: Writer, labels: Arc<ActiveLabels>) -> io::Result<Self> {
+    fn start(mut writer: Writer, labels: Arc<ActiveLabels>, runtime: Handle) -> io::Result<Self> {
         let (sender, mut receiver) = mpsc::channel::<QueuedEvent>(MAX_QUEUED_EVENTS + 1);
         // Reserve capacity at startup so ordinary traffic cannot crowd out the
         // event that initiates policy-driven termination.
@@ -82,13 +84,13 @@ impl EventRecorder {
             .name("sandbox-event-writer".into())
             .spawn(move || {
                 while let Some(QueuedEvent { entry, labels }) = receiver.blocking_recv() {
-                    if let Err(error) = writer.append_labeled(&entry, labels) {
-                        tracing::error!(%error, "failed to persist sandbox policy event");
-                    }
+                    let result = writer.append_labeled(&entry, labels);
                     if entry.event.outcome == NetworkEventOutcome::BlockedAndTerminated {
-                        // Once append returns, the event is synced or its error
-                        // has been reported.
+                        // Acknowledge the completed attempt before reporting any error.
                         terminating_write.send_replace(true);
+                    }
+                    if let Err(error) = result {
+                        tracing::error!(%error, "failed to persist sandbox policy event");
                     }
                 }
                 drop(writer);
@@ -102,6 +104,7 @@ impl EventRecorder {
                 termination_queued: false,
             }),
             worker,
+            runtime,
             warned_of_overflow: AtomicBool::new(false),
             termination_requested: AtomicBool::new(false),
             labels,
@@ -141,24 +144,26 @@ impl EventRecorder {
         if let Err(error) = &result
             && !self.warned_of_overflow.swap(true, Ordering::Relaxed)
         {
-            tracing::warn!(%error, "policy event recording queue is full or unavailable");
+            let error = error.to_string();
+            self.runtime.spawn_blocking(move || {
+                tracing::warn!(%error, "policy event recording queue is full or unavailable");
+            });
         }
         result.is_ok()
     }
 
     /// Give the terminating decision a bounded write window away from the network loop.
-    pub(crate) fn request_termination(
-        self: &Arc<Self>,
-        runtime: &Handle,
-        terminate: impl FnOnce() + Send + 'static,
-    ) {
+    pub(crate) fn request_termination(self: &Arc<Self>, terminate: impl FnOnce() + Send + 'static) {
         if self.termination_requested.swap(true, Ordering::Relaxed) {
             return;
         }
         let recording = Arc::clone(self);
-        runtime.spawn(async move {
-            recording.wait_for_terminating_write().await;
+        self.runtime.spawn(async move {
+            let result = recording.wait_for_terminating_write().await;
             terminate();
+            if let Err(message) = result {
+                tracing::error!("{message}");
+            }
         });
     }
 
@@ -181,14 +186,14 @@ impl EventRecorder {
         }
     }
 
-    async fn wait_for_terminating_write(&self) {
+    async fn wait_for_terminating_write(&self) -> Result<(), &'static str> {
         let queued = self
             .queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .termination_queued;
         if !queued {
-            return;
+            return Ok(());
         }
 
         let mut worker = self.worker.clone();
@@ -198,13 +203,9 @@ impl EventRecorder {
         )
         .await
         {
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) => {
-                tracing::error!("event store worker stopped before the terminating write finished");
-            }
-            Err(_) => {
-                tracing::error!("timed out waiting for the terminating policy event to be saved");
-            }
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err("event store worker stopped before the terminating write finished"),
+            Err(_) => Err("timed out waiting for the terminating policy event to be saved"),
         }
     }
 }
@@ -264,7 +265,8 @@ mod tests {
 
         let lock = File::open(home.path().join("events/retention.lock")).unwrap();
         process_lock::lock_exclusive(&lock).unwrap();
-        let recording = EventRecorder::start(writer, Arc::clone(&active)).unwrap();
+        let recording =
+            EventRecorder::start(writer, Arc::clone(&active), Handle::current()).unwrap();
         assert!(recording.enqueue(&event));
         event.destination = "before.example".into();
         for _ in 0..2 {
@@ -335,6 +337,7 @@ mod tests {
                     DeploymentProfile::default(),
                     LabelRecordingPolicy::default(),
                 )),
+                Handle::current(),
             )
             .unwrap(),
         );
@@ -380,7 +383,7 @@ mod tests {
             );
             terminal.run_id = Some(1);
             assert!(publisher.enqueue(&terminal));
-            publisher.request_termination(&runtime, move || {
+            publisher.request_termination(move || {
                 let _ = stop.send(());
             });
         });
@@ -452,13 +455,14 @@ mod tests {
             DeploymentProfile::default(),
             LabelRecordingPolicy::default(),
         );
-        let recording = Arc::new(EventRecorder::start(writer, Arc::new(labels)).unwrap());
+        let recording =
+            Arc::new(EventRecorder::start(writer, Arc::new(labels), Handle::current()).unwrap());
         let (stop, stopped) = oneshot::channel();
 
         event.outcome = NetworkEventOutcome::BlockedAndTerminated;
         assert!(recording.enqueue(&event));
         let start = tokio::time::Instant::now();
-        recording.request_termination(&Handle::current(), move || {
+        recording.request_termination(move || {
             let _ = stop.send(());
         });
 

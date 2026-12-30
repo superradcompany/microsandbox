@@ -520,7 +520,8 @@ impl TcpProxy {
             })
         } else {
             None
-        };
+        }
+        .map(|handler| handler.with_termination(Arc::clone(&shared)));
 
         // Replay the buffered first flight — run through secrets handler first.
         if !initial_buf.is_empty() {
@@ -530,9 +531,8 @@ impl TcpProxy {
                     // that actually carries a placeholder is reallocated.
                     Ok(cow) => cow,
                     Err(action) => {
-                        if matches!(action, SecretViolationAction::BlockAndTerminate) {
-                            shared.trigger_termination();
-                        } else if shared.secret_deny_response_enabled()
+                        if action != SecretViolationAction::BlockAndTerminate
+                            && shared.secret_deny_response_enabled()
                             && !upstream_response_started
                             && let Some(response) =
                                 h.http1_violation_response(shared.secret_deny_message())
@@ -590,10 +590,8 @@ impl TcpProxy {
                                 Some(h) => match h.substitute(&bytes) {
                                     Ok(cow) => cow,
                                     Err(action) => {
-                                        if matches!(action, SecretViolationAction::BlockAndTerminate)
-                                        {
-                                            shared.trigger_termination();
-                                        } else if shared.secret_deny_response_enabled()
+                                        if action != SecretViolationAction::BlockAndTerminate
+                                            && shared.secret_deny_response_enabled()
                                             && !upstream_response_started
                                             && let Some(response) = h.http1_violation_response(shared.secret_deny_message())
                                         {
@@ -795,15 +793,10 @@ async fn handle_connect_tunnel(
     let connect_headers = match sanitize_connect_headers(
         connect_req.header_bytes(),
         &tls_state.secrets.load(),
-        shared.policy_events().clone(),
+        Arc::clone(&shared),
     ) {
         Ok(headers) => headers,
-        Err(action) => {
-            if matches!(action, SecretViolationAction::BlockAndTerminate) {
-                shared.trigger_termination();
-            }
-            return Ok(());
-        }
+        Err(_) => return Ok(()),
     };
 
     // Dial the proxy and forward the CONNECT request so it opens the tunnel.
@@ -1067,13 +1060,15 @@ async fn read_connect_response_headers(stream: &mut TcpStream) -> io::Result<(Ve
 fn sanitize_connect_headers<'a>(
     header_bytes: &'a [u8],
     secrets: &SecretsConfig,
-    policy_events: crate::PolicyEventPublisher,
+    shared: Arc<SharedState>,
 ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
     if secrets.secrets.is_empty() {
         return Ok(Cow::Borrowed(header_bytes));
     }
 
-    let mut handler = SecretsHandler::new_plain_http_untrusted_metadata(secrets, policy_events);
+    let mut handler =
+        SecretsHandler::new_plain_http_untrusted_metadata(secrets, shared.policy_events().clone())
+            .with_termination(shared);
     handler.substitute(header_bytes)
 }
 
@@ -2412,7 +2407,7 @@ mod tests {
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\nUser-Agent: curl\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets, Default::default()),
+            sanitize_connect_headers(headers, &secrets, Arc::new(SharedState::new(16))),
             Err(SecretViolationAction::BlockAndLog)
         );
     }
@@ -2424,7 +2419,7 @@ mod tests {
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets, Default::default()),
+            sanitize_connect_headers(headers, &secrets, Arc::new(SharedState::new(16))),
             Err(SecretViolationAction::BlockAndTerminate)
         );
     }
@@ -2435,7 +2430,8 @@ mod tests {
         secrets.secrets[0].passthrough_hosts = vec![HostPattern::Any];
         let headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Bearer $MSB_KEY\r\n\r\n";
 
-        let sanitized = sanitize_connect_headers(headers, &secrets, Default::default()).unwrap();
+        let sanitized =
+            sanitize_connect_headers(headers, &secrets, Arc::new(SharedState::new(16))).unwrap();
 
         assert_eq!(sanitized.as_ref(), headers);
         assert!(
@@ -2450,7 +2446,8 @@ mod tests {
         let headers =
             b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nUser-Agent: curl\r\n\r\n";
 
-        let sanitized = sanitize_connect_headers(headers, &secrets, Default::default()).unwrap();
+        let sanitized =
+            sanitize_connect_headers(headers, &secrets, Arc::new(SharedState::new(16))).unwrap();
 
         assert_eq!(sanitized.as_ref(), headers);
     }
@@ -2461,7 +2458,7 @@ mod tests {
         let headers = b"CONNECT $MSB_KEY:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
 
         assert_eq!(
-            sanitize_connect_headers(headers, &secrets, Default::default()),
+            sanitize_connect_headers(headers, &secrets, Arc::new(SharedState::new(16))),
             Err(SecretViolationAction::BlockAndLog)
         );
     }

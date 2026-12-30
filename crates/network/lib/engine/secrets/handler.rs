@@ -88,6 +88,7 @@ const HTTP2_FLAG_PRIORITY: u8 = 0x20;
 /// secrets are eligible for this connection based on host matching.
 pub struct SecretsHandler {
     policy_events: PolicyEventPublisher,
+    termination: Option<Arc<SharedState>>,
     /// Secrets eligible for substitution on this connection.
     eligible_for_substitution: Vec<EligibleSecret>,
     /// Secret placeholders that should trigger an effective blocking action.
@@ -864,6 +865,7 @@ impl SecretsHandler {
 
         Self {
             policy_events,
+            termination: None,
             eligible_for_substitution,
             ineligible_for_substitution,
             observed_passthrough,
@@ -1080,6 +1082,11 @@ impl SecretsHandler {
     /// Attach the original guest destination for structured violation logs.
     pub fn with_guest_dst(mut self, guest_dst: SocketAddr) -> Self {
         self.guest_dst = Some(guest_dst);
+        self
+    }
+
+    pub(crate) fn with_termination(mut self, shared: Arc<SharedState>) -> Self {
+        self.termination = Some(shared);
         self
     }
 
@@ -2252,11 +2259,11 @@ impl SecretsHandler {
         self.http1_violation = matches!(report.protocol, RequestProtocol::Http1)
             && matches!(report.method.as_deref(), Some(method) if method != "HEAD" && method != "CONNECT");
 
-        self.log_violation(&report);
+        self.report_violation(&report);
         Err(action.into_violation_action())
     }
 
-    fn log_violation(&self, report: &SecretViolationReport) {
+    fn report_violation(&self, report: &SecretViolationReport) {
         let outcome = match report.action {
             BlockingAction::Block => NetworkEventOutcome::Blocked,
             BlockingAction::BlockAndLog => NetworkEventOutcome::BlockedAndLogged,
@@ -2278,6 +2285,14 @@ impl SecretsHandler {
             record.secret = Some(secret);
             record
         });
+
+        // Publish the event before requesting termination so the runtime can
+        // wait for that write. The human-readable diagnostic may block.
+        if outcome == NetworkEventOutcome::BlockedAndTerminated
+            && let Some(shared) = &self.termination
+        {
+            shared.trigger_termination();
+        }
 
         let host = report.host.as_deref().unwrap_or("");
         let method = report.method.as_deref().unwrap_or("");

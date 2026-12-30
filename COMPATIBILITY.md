@@ -671,6 +671,14 @@ Add optional fields where readers are tolerant. Rename files or fields only with
 
 On Unix, the SDK reads the runtime's existing `runtime.log.1` through `runtime.log.4` rotation chain and joins lines across consecutive files. A joined line uses the first file's timestamp fallback and the last file's newline position. Windows continues to read the append-only `runtime.log`.
 
+While the sandbox runs, Unix runtime diagnostics normally wait for space when
+the legacy log writer falls behind. Diagnostics on a single-threaded executor,
+such as the control listener, can be skipped when the queue is full so other
+requests can proceed. Starting shutdown wakes waiting writers and bounds how
+long they can wait. Policy-driven termination schedules teardown before
+writing its diagnostic and allows up to two seconds for the triggering policy
+event to reach disk.
+
 Serialized log cursors keep the existing base64 encoding unless their runtime position was read from a rotated file. Those cursors use a `v2:` prefix so older SDKs reject them before applying the rotated file's offset to the active file. The current SDK reads both encodings. A legacy cursor can resume from its original runtime inode while that file remains in the rotation chain.
 
 ## 17. Lifecycle, Locks, Leases, and Ordering

@@ -1,5 +1,6 @@
 //! Secret policy decision coverage at the publisher boundary.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -127,13 +128,32 @@ fn secret_violations_publish_the_configured_outcome() {
         config.violation_action = action.clone();
         let mut filter = NetworkEventFilter::default();
         filter.outcomes = Some(vec![outcome]);
-        let mut handler = events.handler(&config, "api.example.com", false, filter);
+        let shared = Arc::new(SharedState::new(16));
+        let termination_requested = Arc::new(AtomicBool::new(false));
+        let requested = Arc::clone(&termination_requested);
+        let queued_records = Arc::clone(&events.0);
+        shared.set_termination_hook(Arc::new(move || {
+            let records = queued_records.lock().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].outcome,
+                NetworkEventOutcome::BlockedAndTerminated
+            );
+            assert!(!requested.swap(true, Ordering::Relaxed));
+        }));
+        let mut handler = events
+            .handler(&config, "api.example.com", false, filter)
+            .with_termination(shared);
 
         let result = handler.substitute(
             b"GET / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer $KEY\r\n\r\n",
         );
 
         assert_eq!(result.unwrap_err(), action);
+        assert_eq!(
+            termination_requested.load(Ordering::Relaxed),
+            action == SecretViolationAction::BlockAndTerminate
+        );
         let records = events.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].outcome, outcome);

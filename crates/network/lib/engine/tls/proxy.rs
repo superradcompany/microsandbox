@@ -511,6 +511,7 @@ pub(crate) async fn intercept_relay(
         SecretsHandler::new_tls_intercepted(&secrets, sni_name, guest_dst.ip(), &shared)
     }
     .with_guest_dst(guest_dst)
+    .with_termination(Arc::clone(&shared))
     .with_require_http(require_http);
 
     // Get or generate per-domain certificate (includes cached ServerConfig).
@@ -748,9 +749,8 @@ async fn forward_plaintext(
                 // Stop upstream forwarding. Only answer before any upstream
                 // response bytes have reached the guest; the caller flushes
                 // the denial and close_notify before dropping the connection.
-                if matches!(action, SecretViolationAction::BlockAndTerminate) {
-                    shared.trigger_termination();
-                } else if shared.secret_deny_response_enabled()
+                if action != SecretViolationAction::BlockAndTerminate
+                    && shared.secret_deny_response_enabled()
                     && !upstream_response_started
                     && let Some(response) =
                         secrets_handler.http1_violation_response(shared.secret_deny_message())
