@@ -1159,6 +1159,9 @@ struct SandboxCreateOpts {
     #[serde(default)]
     registry_ca_certs: Vec<String>,
     network: Option<NetworkOpts>,
+    /// Create the sandbox without a network device.
+    #[serde(default)]
+    disable_network: bool,
     /// Hosts that may receive unchanged placeholders by default.
     #[serde(default)]
     allow_secret_placeholders_for: Vec<String>,
@@ -2741,6 +2744,9 @@ pub unsafe extern "C" fn msb_sandbox_create(
             // Network (policy, DNS, TLS, ports-in-network).
             if let Some(ref net) = opts.network {
                 builder = apply_network(builder, net)?;
+            }
+            if opts.disable_network {
+                builder = builder.disable_network();
             }
             if let Some(proxy) = opts.proxy {
                 builder = apply_outbound_proxy(builder, proxy)?;
@@ -8752,6 +8758,16 @@ mod tests {
             serde_json::from_str(r#"{"image":"python:3.12","oci_upper_size_mib":0}"#).unwrap();
 
         assert_eq!(opts.oci_upper_size_mib, Some(0));
+    }
+
+    #[test]
+    fn sandbox_create_opts_disables_network_only_on_request() {
+        let opts: SandboxCreateOpts =
+            serde_json::from_str(r#"{"image":"alpine","disable_network":true}"#).unwrap();
+        assert!(opts.disable_network);
+
+        let opts: SandboxCreateOpts = serde_json::from_str(r#"{"image":"alpine"}"#).unwrap();
+        assert!(!opts.disable_network);
     }
 
     #[test]

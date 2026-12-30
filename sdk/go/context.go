@@ -145,6 +145,9 @@ func (s *Sandboxes) create(ctx context.Context, name string, connectOrCreate boo
 	if err := validateConnectOrCreateRlimits(connectOrCreate, config.Rlimits); err != nil {
 		return nil, err
 	}
+	if err := validateConnectOrCreateDisableNetwork(connectOrCreate, config.DisableNetwork); err != nil {
+		return nil, err
+	}
 	destination, err := nativeDestination(s.selected)
 	if err != nil {
 		return nil, err

@@ -1406,6 +1406,9 @@ bool provider_has_exec_rlimits(msb_library *library) {
 bool provider_has_sandbox_rlimits(msb_library *library) {
     return library->handle && dlsym(library->handle, "msb_supports_sandbox_rlimits") != NULL;
 }
+bool provider_has_disable_network(msb_library *library) {
+    return library->handle && dlsym(library->handle, "msb_supports_disable_network") != NULL;
+}
 char *provider_call_execution_result(msb_library *library, uint64_t cancel, uint64_t handle, const char *op, const char *command, const char *options, uint8_t **output, size_t *len) {
     return library->ptr_msb_execution_result(cancel, handle, op, command, options, output, len);
 }
@@ -2384,6 +2387,7 @@ type CreateOptions struct {
 	PortBindings    []PortBindingOptions  `json:"port_bindings,omitempty"`
 	Vsock           []VsockRouteOptions   `json:"vsock,omitempty"`
 	Network         *NetworkOptions       `json:"network,omitempty"`
+	DisableNetwork  bool                  `json:"disable_network,omitempty"`
 	Proxy           *OutboundProxyOptions `json:"proxy,omitempty"`
 	Secrets         []SecretOptions       `json:"secrets,omitempty"`
 	Patches         []PatchOptions        `json:"patches,omitempty"`
@@ -6514,6 +6518,26 @@ func (library *Library) RequireSandboxRlimits() error {
 	return library.requireSandboxRlimits()
 }
 
+func (library *Library) requireDisableNetwork() error {
+	if !bool(C.provider_has_disable_network(library.table)) {
+		return &Error{
+			Kind:    KindUnsupportedOperation,
+			Message: "disabling the network device requires an updated microsandbox native library",
+		}
+	}
+	return nil
+}
+
+// RequireDisableNetwork refuses creation without a network device on a native
+// library that predates the capability marker. Creation-progress helpers probe
+// it before opening a progress handle.
+func (library *Library) RequireDisableNetwork() error {
+	if err := library.ensureLoaded(); err != nil {
+		return err
+	}
+	return library.requireDisableNetwork()
+}
+
 // RequireEventRecordingFilters refuses requested filters on an older native library.
 func (library *Library) RequireEventRecordingFilters() error {
 	if err := library.ensureLoaded(); err != nil {
@@ -6563,6 +6587,12 @@ func (library *Library) createSandbox(ctx context.Context, name string, opts Cre
 			Message: "sandbox-wide rlimits cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
 		}
 	}
+	if connectOrCreate && opts.DisableNetwork {
+		return nil, &Error{
+			Kind:    KindInvalidConfig,
+			Message: "disabling the network device cannot be used with connect-or-create; use CreateSandbox or inspect and re-create",
+		}
+	}
 	if len(opts.Rlimits) > 0 {
 		if err := library.requireSandboxRlimits(); err != nil {
 			return nil, err
@@ -6570,6 +6600,11 @@ func (library *Library) createSandbox(ctx context.Context, name string, opts Cre
 	}
 	if opts.MetricsSampleIntervalMs != nil || opts.DisableMetricsSample {
 		if err := library.requireMetricsSampleOptions(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.DisableNetwork {
+		if err := library.requireDisableNetwork(); err != nil {
 			return nil, err
 		}
 	}

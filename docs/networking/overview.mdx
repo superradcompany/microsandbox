@@ -42,7 +42,7 @@ sb = await Sandbox.create("isolated", image="python", network=Network.none())
 ```go Go
 sb, err := m.CreateSandbox(ctx, "isolated",
     m.WithImage("python"),
-    m.WithNetwork(m.NetworkPolicy.None()),
+    m.WithDisableNetwork(),
 )
 ```
 

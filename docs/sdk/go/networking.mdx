@@ -240,7 +240,7 @@ m.WithNetwork(m.NetworkPolicy.None())
 
 </Accordion>
 
-Block all network traffic in both directions. The network interface remains present; `Exec` and `FS` still work because they use the host-guest channel.
+Block all network traffic in both directions. The network interface remains present; `Exec` and `FS` still work because they use the host-guest channel. To create the sandbox without an interface, use [`WithDisableNetwork()`](/sdk/go/sandbox#withdisablenetwork).
 
 <p className="msb-label">Returns</p>
 

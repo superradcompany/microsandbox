@@ -57,6 +57,12 @@ pub extern "C" fn msb_supports_sandbox_rlimits() -> bool {
     true
 }
 
+/// Capability marker for creating a sandbox without a network device in the Go bindings.
+#[unsafe(no_mangle)]
+pub extern "C" fn msb_supports_disable_network() -> bool {
+    true
+}
+
 /// Capability marker for explicit event recording filters in the Go bindings.
 #[unsafe(no_mangle)]
 pub extern "C" fn msb_supports_event_recording_filters() -> bool {

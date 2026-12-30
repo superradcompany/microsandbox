@@ -1124,6 +1124,11 @@ bool msb_supports_exec_rlimits(void);
 bool msb_supports_sandbox_rlimits(void);
 
 /**
+ * Capability marker for creating a sandbox without a network device in the Go bindings.
+ */
+bool msb_supports_disable_network(void);
+
+/**
  * Capability marker for explicit event recording filters in the Go bindings.
  */
 bool msb_supports_event_recording_filters(void);

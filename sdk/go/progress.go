@@ -199,6 +199,11 @@ func (s *Sandboxes) createWithProgress(ctx context.Context, name string, config 
 			return failedCreationProgress(wrapFFI(err))
 		}
 	}
+	if config.DisableNetwork {
+		if err := destination.Library().RequireDisableNetwork(); err != nil {
+			return failedCreationProgress(wrapFFI(err))
+		}
+	}
 	if err := destination.Library().CheckSandboxSecretPassthrough(config.secretDefaults.AllowPlaceholdersFor); err != nil {
 		return failedCreationProgress(wrapFFI(err))
 	}

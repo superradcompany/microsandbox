@@ -86,10 +86,13 @@ type SandboxConfig struct {
 	PortBindings        []PortBinding     // explicit bind address host→guest ports
 	Vsock               []VsockRoute      // host local IPC → guest host-CID port
 	Network             *NetworkConfig
-	Proxy               *OutboundProxy
-	Secrets             []SecretEntry
-	Patches             []PatchConfig
-	Volumes             map[string]MountConfig // guest path → mount config
+	// DisableNetwork creates the sandbox without a network device. It cannot be
+	// combined with Network or published ports, or used with connect-or-create.
+	DisableNetwork bool
+	Proxy          *OutboundProxy
+	Secrets        []SecretEntry
+	Patches        []PatchConfig
+	Volumes        map[string]MountConfig // guest path → mount config
 
 	secretDefaults SecretDefaults
 }
@@ -1122,6 +1125,14 @@ func WithVsock(routes ...VsockRoute) SandboxOption {
 // WithNetwork sets the network configuration for the sandbox.
 func WithNetwork(net *NetworkConfig) SandboxOption {
 	return func(o *SandboxConfig) { o.Network = net }
+}
+
+// WithDisableNetwork creates the sandbox without a network device. Exec, file
+// access and vsock routes keep working. CreateSandbox fails if it is combined
+// with WithNetwork or published ports. ConnectOrCreateSandbox rejects it, because
+// an existing sandbox would keep its network device.
+func WithDisableNetwork() SandboxOption {
+	return func(o *SandboxConfig) { o.DisableNetwork = true }
 }
 
 // WithInterceptTLS enables TLS interception while preserving existing network and

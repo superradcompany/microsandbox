@@ -123,6 +123,23 @@ func TestSandboxRlimitsRefuseOlderNativeLibrary(t *testing.T) {
 	expectUnsupported(t, err)
 }
 
+func TestDisableNetworkRefusesOlderNativeLibrary(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	opts := CreateOptions{DisableNetwork: true}
+	_, err := CreateSandbox(context.Background(), "disable-network-compat", opts)
+	expectUnsupported(t, err)
+}
+
+func TestDisableNetworkConnectOrCreateRejectedBeforeMarker(t *testing.T) {
+	requireOlderSurfaceLibrary(t)
+	opts := CreateOptions{DisableNetwork: true}
+	_, err := ConnectOrCreateSandbox(context.Background(), "disable-network-compat", opts)
+	var nativeError *Error
+	if !errors.As(err, &nativeError) || nativeError.Kind != KindInvalidConfig {
+		t.Fatalf("err = %v, want KindInvalidConfig before the marker", err)
+	}
+}
+
 func TestSandboxRlimitsConnectOrCreateRejectedBeforeMarker(t *testing.T) {
 	requireOlderSurfaceLibrary(t)
 	opts := CreateOptions{Rlimits: []Rlimit{{Resource: "nofile", Soft: 1, Hard: 2}}}
@@ -249,6 +266,9 @@ func TestSurfaceMarkersPresentInCurrentNativeLibrary(t *testing.T) {
 	}
 	if err := library.requireSandboxRlimits(); err != nil {
 		t.Errorf("sandbox rlimit marker missing: %v", err)
+	}
+	if err := library.requireDisableNetwork(); err != nil {
+		t.Errorf("disable network marker missing: %v", err)
 	}
 	if err := library.RequireEventRecordingFilters(); err != nil {
 		t.Errorf("event recording filters marker missing: %v", err)
