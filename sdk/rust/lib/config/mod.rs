@@ -725,7 +725,7 @@ impl PathsConfigPatch {
         // runtime. Higher-priority environment or managed values can replace it.
         let runtime_path =
             |name: &str, managed: bool, sdk: fn() -> MicrosandboxResult<Option<PathBuf>>| {
-                match std::env::var(name).ok() {
+                match std::env::var(name).ok().filter(|path| !path.is_empty()) {
                     Some(path) => Ok(Some(PathBuf::from(path))),
                     None if managed => Ok(None),
                     None => sdk(),
@@ -744,7 +744,7 @@ impl PathsConfigPatch {
         if let Some(libkrunfw) = libkrunfw {
             patch.libkrunfw_mut(libkrunfw);
         }
-        if let Some(agentd) = std::env::var_os("MSB_AGENTD_PATH") {
+        if let Some(agentd) = std::env::var_os("MSB_AGENTD_PATH").filter(|path| !path.is_empty()) {
             patch.agentd_mut(PathBuf::from(agentd));
         }
         Ok(patch)

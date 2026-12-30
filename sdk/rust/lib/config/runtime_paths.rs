@@ -152,9 +152,15 @@ fn resolve_fields<'a>(
 ) -> MicrosandboxResult<()> {
     let mut base: Option<PathBuf> = None;
     for (field, path) in fields {
-        if let Some(path) = path
-            && path.is_relative()
-        {
+        let Some(path) = path else {
+            continue;
+        };
+        if path.as_os_str().is_empty() {
+            return Err(MicrosandboxError::InvalidConfig(format!(
+                "local backend `{field}` path must not be empty"
+            )));
+        }
+        if path.is_relative() {
             // Read cwd at most once so every field shares one base. Do not canonicalize:
             // missing destinations and OS symlink/.. traversal remain valid inputs.
             if base.is_none() {
