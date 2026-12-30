@@ -152,6 +152,8 @@ struct Connection {
     /// Egress policy already denied this flow at SYN time; the connection
     /// was accepted only so an HTTP/HTTPS client can be answered with 403.
     policy_denied: bool,
+    /// Network generation when this connection was created.
+    network_generation: u64,
 }
 
 /// Proxy-side channel ends, created at socket creation time and taken when
@@ -182,6 +184,8 @@ pub struct NewConnection {
     /// Egress policy already denied this flow at SYN time. The dispatcher
     /// must answer it (HTTP 403) and never dial upstream.
     pub policy_denied: bool,
+    /// Network generation when this connection was created.
+    pub network_generation: u64,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -340,6 +344,18 @@ impl TcpConnectionTracker {
         sockets: &mut SocketSet<'_>,
         mode: TcpAcceptMode,
     ) -> bool {
+        self.create_tcp_socket_with_generation(src, dst, sockets, mode, 0)
+    }
+
+    /// Create a destination-bound socket tagged with the current network generation.
+    pub fn create_tcp_socket_with_generation(
+        &mut self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        sockets: &mut SocketSet<'_>,
+        mode: TcpAcceptMode,
+        network_generation: u64,
+    ) -> bool {
         if matches!(mode, TcpAcceptMode::Reject) {
             return false;
         }
@@ -409,10 +425,30 @@ impl TcpConnectionTracker {
                 read_buf: None,
                 deferred_close: DeferredClose::default(),
                 policy_denied,
+                network_generation,
             },
         );
 
         true
+    }
+
+    /// Abort guest sockets created before `current_generation`.
+    pub fn reset_stale_connections(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        current_generation: u64,
+    ) {
+        for (&handle, conn) in &mut self.connections {
+            if conn.network_generation == current_generation {
+                continue;
+            }
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            if matches!(socket.state(), tcp::State::Closed) {
+                continue;
+            }
+            conn.upstream = UpstreamConnection::Finished;
+            socket.abort();
+        }
     }
 
     /// Earliest pending drain deadline for the network poll loop.
@@ -558,6 +594,7 @@ impl TcpConnectionTracker {
                         to_smoltcp: channels.to_smoltcp,
                         proxy_connect: conn.proxy_connect.clone(),
                         policy_denied: conn.policy_denied,
+                        network_generation: conn.network_generation,
                     });
                 }
             }
@@ -766,5 +803,88 @@ mod tests {
             ));
         }
         assert_eq!(tracker.connections.len(), 300);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_aborts_guest_socket_with_reset() {
+        let mut network = TestNetwork::new(true);
+        let mut tracker = TcpConnectionTracker::new(None);
+        assert!(tracker.create_tcp_socket_with_generation(
+            "10.0.0.1:12345".parse().unwrap(),
+            "10.0.0.2:8099".parse().unwrap(),
+            &mut network.sockets,
+            TcpAcceptMode::AcceptImmediately,
+            0,
+        ));
+        for _ in 0..16 {
+            network.poll();
+        }
+        tracker.reset_stale_connections(&mut network.sockets, 1);
+        for _ in 0..4 {
+            network.poll();
+        }
+        assert_eq!(network.guest_state(), smoltcp::socket::tcp::State::Closed);
+        assert!(
+            tracker
+                .take_new_connections(&mut network.sockets)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_generation_connection_is_untouched() {
+        let mut network = TestNetwork::new(true);
+        let mut tracker = TcpConnectionTracker::new(None);
+        assert!(tracker.create_tcp_socket_with_generation(
+            "10.0.0.1:12345".parse().unwrap(),
+            "10.0.0.2:8099".parse().unwrap(),
+            &mut network.sockets,
+            TcpAcceptMode::AcceptImmediately,
+            1,
+        ));
+        for _ in 0..16 {
+            network.poll();
+        }
+        tracker.reset_stale_connections(&mut network.sockets, 1);
+        for _ in 0..4 {
+            network.poll();
+        }
+        let connections = tracker.take_new_connections(&mut network.sockets);
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].network_generation, 1);
+    }
+
+    #[tokio::test]
+    async fn stale_pending_dial_is_cancelled() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut network = TestNetwork::new(true);
+        let mut tracker = TcpConnectionTracker::new(None);
+        assert!(tracker.create_tcp_socket_with_generation(
+            "10.0.0.1:12345".parse().unwrap(),
+            "10.0.0.2:8099".parse().unwrap(),
+            &mut network.sockets,
+            TcpAcceptMode::WaitForUpstream,
+            0,
+        ));
+        for _ in 0..16 {
+            network.poll();
+        }
+        let requests = tracker.poll_connects(&mut network.sockets);
+        assert_eq!(requests.len(), 1);
+        let shared = Arc::new(crate::netstack::shared::SharedState::new(4));
+        let handle = tokio::runtime::Handle::current();
+        let pending = PendingConnect::start(
+            super::super::upstream::UpstreamTcpTarget::direct(addr),
+            None,
+            shared,
+            &handle,
+        );
+        tracker.track_connect(requests[0].0, pending);
+        tracker.reset_stale_connections(&mut network.sockets, 1);
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+        assert!(accepted.is_err(), "cancelled dial must not reach listener");
     }
 }
