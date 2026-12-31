@@ -468,7 +468,7 @@ fmt.Printf("%d bytes, dir=%v\n", info.Size, info.IsDir)
 
 Return metadata for a path in the volume. Input paths are relative in Go: local calls reject absolute, drive-qualified, and leading-separator paths before dispatch, while cloud calls interpret the path in the backend. Every returned [`FsStat`](/sdk/go/filesystem#fsstat) reports the caller's path in `Path`.
 
-Local volumes report a final symlink without following it, so `Kind` is the symlink kind. Returns `ErrUnsupportedOperation` when the loaded native library lacks the owned response symbol.
+Local volumes report a final symlink without following it, so `Kind` is the symlink kind. Cloud volumes follow the backend's metadata contract. Returns `ErrUnsupportedOperation` when the loaded native library lacks the owned response symbol.
 
 <p className="msb-label">Parameters</p>
 
