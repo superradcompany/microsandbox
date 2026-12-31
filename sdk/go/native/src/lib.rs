@@ -558,6 +558,7 @@ struct FfiError {
     resize_wait: Option<Box<microsandbox::ResizeWaitError>>,
     service: Option<Box<service::ServiceErrorDetails>>,
     os_error: Option<i32>,
+    volume_path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

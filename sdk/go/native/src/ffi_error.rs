@@ -23,6 +23,7 @@ impl FfiError {
             resize_status: None,
             resize_wait: None,
             os_error: None,
+            volume_path: None,
         }
     }
 
@@ -70,6 +71,9 @@ impl FfiError {
         }
         if let Some(os_error) = self.os_error {
             payload["os_error"] = os_error.into();
+        }
+        if let Some(volume_path) = &self.volume_path {
+            payload["volume_path"] = volume_path.as_str().into();
         }
         if let Some(recovery) = &self.recovery
             && let Ok(recovery) = serde_json::to_value(recovery)

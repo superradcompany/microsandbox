@@ -1928,6 +1928,8 @@ type Error struct {
 	ResizeStatus json.RawMessage                `json:"resize_status,omitempty"`
 	// Local volume errors retain host errno/Win32 identity. Older libraries omit it.
 	OSError *int32 `json:"os_error,omitempty"`
+	// Local volume errors identify the failing side path. Older libraries omit it.
+	VolumePath string `json:"volume_path,omitempty"`
 }
 
 // SnapshotImportDetails keeps publication certainty across the native boundary.

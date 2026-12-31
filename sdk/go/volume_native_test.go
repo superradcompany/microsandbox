@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -427,6 +428,11 @@ func TestVolumeFsListStatCopyRenameNative(t *testing.T) {
 	}
 	if err := fs.Copy(ctx, "missing.txt", "dest-missing.txt"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Copy(missing) = %v, want not exist", err)
+	} else {
+		var pathErr *os.PathError
+		if !errors.As(err, &pathErr) || pathErr.Path != "missing.txt" {
+			t.Fatalf("Copy(missing) path error = %+v, want path missing.txt", pathErr)
+		}
 	}
 
 	if err := fs.Rename(ctx, "nested/deep/dest.txt", "moved/renamed.txt"); err != nil {
@@ -455,6 +461,11 @@ func TestVolumeFsListStatCopyRenameNative(t *testing.T) {
 	}
 	if err := fs.Rename(ctx, "missing.txt", "other.txt"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Rename(missing) = %v, want not exist", err)
+	} else {
+		var pathErr *os.PathError
+		if !errors.As(err, &pathErr) || pathErr.Path != "missing.txt" {
+			t.Fatalf("Rename(missing) path error = %+v, want path missing.txt", pathErr)
+		}
 	}
 
 	if err := fs.Mkdir(ctx, "café"); err != nil {
@@ -519,6 +530,7 @@ func TestVolumeFsCopyRenameValidateBothPaths(t *testing.T) {
 		"source.txt":    "source",
 		"config":        "A",
 		"nested/config": "B",
+		"blocker":       "not a directory",
 	} {
 		if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(path)), []byte(data), 0o644); err != nil {
 			t.Fatal(err)
@@ -570,6 +582,52 @@ func TestVolumeFsCopyRenameValidateBothPaths(t *testing.T) {
 			}
 		})
 	}
+	pathErrorCases := []struct {
+		name      string
+		operation func() error
+		wantPath  string
+		wantErr   error
+	}{
+		{
+			name:      "copy missing source",
+			operation: func() error { return fs.Copy(ctx, "missing-source.txt", "dest.txt") },
+			wantPath:  "missing-source.txt",
+			wantErr:   os.ErrNotExist,
+		},
+		{
+			name:      "rename missing source",
+			operation: func() error { return fs.Rename(ctx, "missing-source.txt", "dest.txt") },
+			wantPath:  "missing-source.txt",
+			wantErr:   os.ErrNotExist,
+		},
+		{
+			name:      "copy destination parent not directory",
+			operation: func() error { return fs.Copy(ctx, "source.txt", "blocker/child.txt") },
+			wantPath:  "blocker/child.txt",
+			wantErr:   syscall.ENOTDIR,
+		},
+		{
+			name:      "rename destination parent not directory",
+			operation: func() error { return fs.Rename(ctx, "source.txt", "blocker/child.txt") },
+			wantPath:  "blocker/child.txt",
+			wantErr:   os.ErrExist,
+		},
+	}
+	for _, tc := range pathErrorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.operation()
+			var pathErr *os.PathError
+			if !errors.As(err, &pathErr) {
+				t.Fatalf("want *os.PathError, got %T %v", err, err)
+			}
+			if pathErr.Path != tc.wantPath {
+				t.Fatalf("Path = %q, want %q (err: %v)", pathErr.Path, tc.wantPath, err)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
 	if after := snapshotVolumeTree(t, root); after != before {
 		t.Fatalf("failed copy/rename mutated root:\nbefore:\n%s\nafter:\n%s", before, after)
 	}
@@ -578,6 +636,48 @@ func TestVolumeFsCopyRenameValidateBothPaths(t *testing.T) {
 	}
 	if _, err := os.Stat(absolute); !os.IsNotExist(err) {
 		t.Fatalf("failed copy/rename created absolute destination: %v", err)
+	}
+}
+
+func TestVolumeFsRetainedCopyRenamePathError(t *testing.T) {
+	setupNative(t)
+	selected, err := NewLocalContext(LocalOptions{Home: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewLocalContext: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := selected.Volumes().Create(ctx, "retained-paths")
+	if err != nil {
+		t.Fatalf("Create volume: %v", err)
+	}
+	fs := volume.FS()
+	if err := fs.WriteString(ctx, "source.txt", "source"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteString(ctx, "blocker", "not a directory"); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name      string
+		operation func() error
+		wantPath  string
+	}{
+		{"copy missing source", func() error { return fs.Copy(ctx, "missing.txt", "dest.txt") }, "missing.txt"},
+		{"rename missing source", func() error { return fs.Rename(ctx, "missing.txt", "dest.txt") }, "missing.txt"},
+		{"copy destination parent", func() error { return fs.Copy(ctx, "source.txt", "blocker/child.txt") }, "blocker/child.txt"},
+		{"rename destination parent", func() error { return fs.Rename(ctx, "source.txt", "blocker/child.txt") }, "blocker/child.txt"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.operation()
+			var pathErr *os.PathError
+			if !errors.As(err, &pathErr) {
+				t.Fatalf("want *os.PathError, got %T %v", err, err)
+			}
+			if pathErr.Path != tc.wantPath {
+				t.Fatalf("Path = %q, want %q (err: %v)", pathErr.Path, tc.wantPath, err)
+			}
+		})
 	}
 }
 

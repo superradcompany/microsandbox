@@ -30,6 +30,66 @@ use crate::fs_metadata::{fs_list_metadata_json, fs_metadata_json};
 const ERROR_PATH_NOT_FOUND: i32 = 3;
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "local")]
+struct LocalOperationError {
+    error: MicrosandboxError,
+    volume_path: Option<String>,
+}
+
+//--------------------------------------------------------------------------------------------------
+// Methods
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "local")]
+impl LocalOperationError {
+    fn at(error: MicrosandboxError, path: &str) -> Self {
+        Self {
+            error,
+            volume_path: Some(path.to_owned()),
+        }
+    }
+
+    fn from_io(error: std::io::Error, path: &str) -> Self {
+        Self::at(MicrosandboxError::from(error), path)
+    }
+
+    fn into_ffi(self) -> FfiError {
+        let mut native = local_error(self.error);
+        if let Some(path) = self.volume_path {
+            native.volume_path = Some(path);
+        }
+        native
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
+// Trait Implementations
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(feature = "local")]
+impl From<MicrosandboxError> for LocalOperationError {
+    fn from(error: MicrosandboxError) -> Self {
+        Self {
+            error,
+            volume_path: None,
+        }
+    }
+}
+
+#[cfg(feature = "local")]
+impl From<std::io::Error> for LocalOperationError {
+    fn from(error: std::io::Error) -> Self {
+        Self {
+            error: MicrosandboxError::from(error),
+            volume_path: None,
+        }
+    }
+}
+
+//--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
 
@@ -132,7 +192,7 @@ fn local_dispatch(target: &str, op: &str, args: &Value) -> Result<String, FfiErr
         } else {
             None
         };
-        let operation = || -> MicrosandboxResult<Value> {
+        let operation = || -> Result<Value, LocalOperationError> {
             let opened = if op == "mkdir" {
                 RootedVolumeFs::open_or_create(Path::new(target))
             } else {
@@ -152,13 +212,13 @@ fn local_dispatch(target: &str, op: &str, args: &Value) -> Result<String, FfiErr
                 {
                     return Ok(json!({"ok": true}));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
             local_operation(root, op, args, data)
         };
         operation()
             .map(|value| value.to_string())
-            .map_err(local_error)
+            .map_err(LocalOperationError::into_ffi)
     }
 }
 
@@ -177,12 +237,19 @@ pub(crate) async fn dispatch_volume(
         };
         let op = op.to_owned();
         let args = args.clone();
-        return volume
+        let outcome = volume
             .fs()
-            .with_local_root(move |root| local_operation(root, &op, &args, data))
-            .await
-            .map(|v| v.to_string())
-            .map_err(local_error);
+            .with_local_root(
+                move |root| -> MicrosandboxResult<Result<Value, LocalOperationError>> {
+                    Ok(local_operation(root, &op, &args, data))
+                },
+            )
+            .await;
+        return match outcome {
+            Ok(Ok(value)) => Ok(value.to_string()),
+            Ok(Err(error)) => Err(error.into_ffi()),
+            Err(error) => Err(local_error(error)),
+        };
     }
     dispatch_fs(volume.fs(), op, args).await
 }
@@ -193,7 +260,7 @@ fn local_operation(
     op: &str,
     args: &Value,
     data: Option<Vec<u8>>,
-) -> MicrosandboxResult<Value> {
+) -> Result<Value, LocalOperationError> {
     let path = args["path"]
         .as_str()
         .ok_or_else(|| MicrosandboxError::InvalidConfig("missing volume fs path".into()))?;
@@ -203,22 +270,39 @@ fn local_operation(
         })?;
         let clean_path = args["clean_path"].as_str().unwrap_or(path);
         let clean_dst = args["clean_dst"].as_str().unwrap_or(dst);
-        let source = checked_local_path(&root, op, path, clean_path)?;
-        let destination = checked_local_path(&root, op, dst, clean_dst)?;
+        let source = checked_local_path(&root, op, path, clean_path)
+            .map_err(|error| LocalOperationError::at(error, path))?;
+        let destination = checked_local_path(&root, op, dst, clean_dst)
+            .map_err(|error| LocalOperationError::at(error, dst))?;
         if op == "rename" {
-            ensure_not_volume_root(&source, "rename")?;
-            ensure_not_volume_root(&destination, "rename")?;
+            ensure_not_volume_root(&source, "rename")
+                .map_err(|error| LocalOperationError::at(error, path))?;
+            ensure_not_volume_root(&destination, "rename")
+                .map_err(|error| LocalOperationError::at(error, dst))?;
         }
-        root.ensure_parent(&destination)
-            .map_err(|error| local_side_error(&root, &destination, error, true))?;
+        // Attribute a missing source before creating parents or touching either side.
+        if let Err(error) = root.dir.symlink_metadata(&source) {
+            let error = go_io_error(&root, &source, error, false);
+            return Err(LocalOperationError::from_io(error, path));
+        }
+        root.ensure_parent(&destination).map_err(|error| {
+            LocalOperationError::at(local_side_error(&root, &destination, error, true), dst)
+        })?;
         if op == "copy" {
             root.dir
                 .copy(&source, &root.dir, &destination)
-                .map_err(|error| go_io_error(&root, &destination, error, true))?;
+                .map_err(|error| {
+                    LocalOperationError::from_io(go_io_error(&root, &destination, error, true), dst)
+                })?;
         } else {
             root.dir
                 .rename(&source, &root.dir, &destination)
-                .map_err(|error| go_io_error(&root, &destination, error, false))?;
+                .map_err(|error| {
+                    LocalOperationError::from_io(
+                        go_io_error(&root, &destination, error, false),
+                        dst,
+                    )
+                })?;
         }
         return Ok(json!({"ok": true}));
     }
@@ -237,7 +321,8 @@ fn local_operation(
             }
             return Ok(json!({"ok": true}));
         }
-        return remove(&root, clean, args["recursive"].as_bool().unwrap_or(false));
+        return remove(&root, clean, args["recursive"].as_bool().unwrap_or(false))
+            .map_err(LocalOperationError::from);
     }
     match op {
         "read" => Ok(
@@ -316,9 +401,9 @@ fn local_operation(
                 .map_err(|error| go_io_error(&root, &path, error, false))?;
             Ok(fs_metadata_json(&std_metadata_to_fs(&metadata)))
         }
-        _ => Err(MicrosandboxError::InvalidConfig(
-            "unknown local volume fs operation".into(),
-        )),
+        _ => {
+            Err(MicrosandboxError::InvalidConfig("unknown local volume fs operation".into()).into())
+        }
     }
 }
 

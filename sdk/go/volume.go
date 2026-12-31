@@ -456,6 +456,9 @@ func validateVolumePath(path string) error {
 func wrapLocalVolumeError(err error, op, path string) error {
 	var native *ffi.Error
 	if errors.As(err, &native) {
+		if native.VolumePath != "" {
+			path = native.VolumePath
+		}
 		// Older native libraries reject the new local operation names before
 		// touching a filesystem. Never fall back to unconfined host operations.
 		if native.Kind == ffi.KindInvalidArgument && native.Message == "unknown volume fs operation" {
