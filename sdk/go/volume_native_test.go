@@ -5,10 +5,19 @@ package microsandbox
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // Sanity: legitimate paths still work end-to-end.
@@ -312,5 +321,504 @@ func TestVolumeFsRejectsAmbiguousParentAfterLink(t *testing.T) {
 	}
 	if got, err := fs.ReadString(ctx, "alternate"); err != nil || got != "A" {
 		t.Fatalf("alternate link: %q, %v", got, err)
+	}
+}
+
+func TestVolumeFsListStatCopyRenameNative(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	fs := &VolumeFs{root: root}
+
+	if err := fs.Mkdir(ctx, "dir"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteString(ctx, "dir/file.txt", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Mkdir(ctx, "empty"); err != nil {
+		t.Fatal(err)
+	}
+	hasSymlink := os.Symlink("file.txt", filepath.Join(root, "dir", "link")) == nil
+
+	entries, err := fs.List(ctx, "empty")
+	if err != nil {
+		t.Fatalf("List(empty): %v", err)
+	}
+	if entries == nil {
+		t.Fatal("List(empty) returned a nil slice")
+	}
+	if len(entries) != 0 {
+		t.Fatalf("List(empty) = %d entries, want 0", len(entries))
+	}
+
+	entries, err = fs.List(ctx, "dir")
+	if err != nil {
+		t.Fatalf("List(dir): %v", err)
+	}
+	byPath := make(map[string]FsEntry, len(entries))
+	for _, entry := range entries {
+		byPath[entry.Path] = entry
+	}
+	file, ok := byPath["/dir/file.txt"]
+	if !ok {
+		t.Fatalf("List(dir) missing /dir/file.txt: %+v", entries)
+	}
+	if file.Kind != FsEntryKindFile || file.Size != 5 || file.Mode == 0 || file.ModTime.IsZero() {
+		t.Fatalf("file entry metadata = %+v", file)
+	}
+	if hasSymlink {
+		link, ok := byPath["/dir/link"]
+		if !ok {
+			t.Fatalf("List(dir) missing /dir/link: %+v", entries)
+		}
+		if link.Kind != FsEntryKindSymlink {
+			t.Fatalf("link entry kind = %v, want symlink", link.Kind)
+		}
+	}
+
+	stat, err := fs.Stat(ctx, "dir/file.txt")
+	if err != nil {
+		t.Fatalf("Stat(file): %v", err)
+	}
+	if stat.Path != "dir/file.txt" || stat.Kind != FsEntryKindFile || stat.Size != 5 || stat.IsDir || stat.Readonly || stat.ModTime.IsZero() {
+		t.Fatalf("file stat = %+v", stat)
+	}
+	dirStat, err := fs.Stat(ctx, "dir")
+	if err != nil {
+		t.Fatalf("Stat(dir): %v", err)
+	}
+	if dirStat.Path != "dir" || dirStat.Kind != FsEntryKindDirectory || !dirStat.IsDir {
+		t.Fatalf("dir stat = %+v", dirStat)
+	}
+	if hasSymlink {
+		linkStat, err := fs.Stat(ctx, "dir/link")
+		if err != nil {
+			t.Fatalf("Stat(link): %v", err)
+		}
+		if linkStat.Kind != FsEntryKindSymlink || linkStat.IsDir {
+			t.Fatalf("link stat = %+v", linkStat)
+		}
+	}
+	if _, err := fs.Stat(ctx, "missing"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Stat(missing) = %v, want not exist", err)
+	}
+
+	if err := fs.WriteString(ctx, "source.txt", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Copy(ctx, "source.txt", "nested/deep/dest.txt"); err != nil {
+		t.Fatalf("Copy create parents: %v", err)
+	}
+	if got, err := fs.ReadString(ctx, "nested/deep/dest.txt"); err != nil || got != "first" {
+		t.Fatalf("copied content = %q, %v", got, err)
+	}
+	if err := fs.WriteString(ctx, "source.txt", "second"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Copy(ctx, "source.txt", "nested/deep/dest.txt"); err != nil {
+		t.Fatalf("Copy overwrite: %v", err)
+	}
+	if got, err := fs.ReadString(ctx, "nested/deep/dest.txt"); err != nil || got != "second" {
+		t.Fatalf("overwritten content = %q, %v", got, err)
+	}
+	if err := fs.Copy(ctx, "dir", "copied-dir"); err == nil {
+		t.Fatal("Copy of a directory succeeded")
+	}
+	if err := fs.Copy(ctx, "missing.txt", "dest-missing.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Copy(missing) = %v, want not exist", err)
+	}
+
+	if err := fs.Rename(ctx, "nested/deep/dest.txt", "moved/renamed.txt"); err != nil {
+		t.Fatalf("Rename file: %v", err)
+	}
+	if exists, err := fs.Exists(ctx, "nested/deep/dest.txt"); err != nil || exists {
+		t.Fatalf("renamed source still exists: %v, %v", exists, err)
+	}
+	if got, err := fs.ReadString(ctx, "moved/renamed.txt"); err != nil || got != "second" {
+		t.Fatalf("renamed content = %q, %v", got, err)
+	}
+	if err := fs.Rename(ctx, "empty", "moved/empty-moved"); err != nil {
+		t.Fatalf("Rename directory: %v", err)
+	}
+	if exists, err := fs.Exists(ctx, "moved/empty-moved"); err != nil || !exists {
+		t.Fatalf("renamed directory missing: %v, %v", exists, err)
+	}
+	if err := fs.Rename(ctx, ".", "root-copy"); err == nil {
+		t.Fatal("Rename moved the volume root")
+	}
+	if err := fs.Rename(ctx, "moved/renamed.txt", "."); err == nil {
+		t.Fatal("Rename targeted the volume root")
+	}
+	if got, err := fs.ReadString(ctx, "moved/renamed.txt"); err != nil || got != "second" {
+		t.Fatalf("failed root rename changed source: %q, %v", got, err)
+	}
+	if err := fs.Rename(ctx, "missing.txt", "other.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Rename(missing) = %v, want not exist", err)
+	}
+
+	if err := fs.Mkdir(ctx, "café"); err != nil {
+		t.Fatalf("Mkdir UTF-8 path: %v", err)
+	}
+	if err := fs.WriteString(ctx, "café/文件.txt", "utf8"); err != nil {
+		t.Fatalf("Write UTF-8 path: %v", err)
+	}
+	if err := fs.Copy(ctx, "café/文件.txt", "naïve/日本語.txt"); err != nil {
+		t.Fatalf("Copy UTF-8 path: %v", err)
+	}
+	if got, err := fs.ReadString(ctx, "naïve/日本語.txt"); err != nil || got != "utf8" {
+		t.Fatalf("UTF-8 copy = %q, %v", got, err)
+	}
+	if stat, err := fs.Stat(ctx, "café/文件.txt"); err != nil || stat.Path != "café/文件.txt" {
+		t.Fatalf("Stat UTF-8 path = %+v, %v", stat, err)
+	}
+	if entries, err := fs.List(ctx, "café"); err != nil || len(entries) != 1 || entries[0].Path != "/café/文件.txt" {
+		t.Fatalf("List UTF-8 path = %+v, %v", entries, err)
+	}
+	if err := fs.Rename(ctx, "naïve/日本語.txt", "résumé/新しい.txt"); err != nil {
+		t.Fatalf("Rename UTF-8 path: %v", err)
+	}
+	if got, err := fs.ReadString(ctx, "résumé/新しい.txt"); err != nil || got != "utf8" {
+		t.Fatalf("UTF-8 rename = %q, %v", got, err)
+	}
+}
+
+func TestVolumeFsListStatOwnedLarge(t *testing.T) {
+	setupNative(t)
+	root := t.TempDir()
+	name := strings.Repeat("a", 200)
+	const count = 4000
+	for i := 0; i < count; i++ {
+		path := filepath.Join(root, fmt.Sprintf("%s-%05d", name, i))
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fs := &VolumeFs{root: root}
+	entries, err := fs.List(context.Background(), ".")
+	if err != nil {
+		t.Fatalf("List large: %v", err)
+	}
+	if len(entries) != count {
+		t.Fatalf("List large returned %d entries, want %d", len(entries), count)
+	}
+	if entries[0].Kind != FsEntryKindFile {
+		t.Fatalf("large list entry metadata = %+v", entries[0])
+	}
+}
+
+func TestVolumeFsCopyRenameValidateBothPaths(t *testing.T) {
+	setupNative(t)
+	ctx := context.Background()
+	base := t.TempDir()
+	root := filepath.Join(base, "volume")
+	if err := os.MkdirAll(filepath.Join(root, "nested", "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{
+		"source.txt":    "source",
+		"config":        "A",
+		"nested/config": "B",
+	} {
+		if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(path)), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("nested/deep", filepath.Join(root, "link")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	before := snapshotVolumeTree(t, root)
+	fs := &VolumeFs{root: root}
+	absolute := filepath.Join(t.TempDir(), "absolute.txt")
+	for name, operation := range map[string]func() error{
+		"copy source escape": func() error { return fs.Copy(ctx, "../escape.txt", "source.txt") },
+		"copy dest escape":   func() error { return fs.Copy(ctx, "source.txt", "../escape.txt") },
+		"rename source escape": func() error {
+			return fs.Rename(ctx, "../escape.txt", "source.txt")
+		},
+		"rename dest escape": func() error { return fs.Rename(ctx, "source.txt", "../escape.txt") },
+		"copy absolute destination": func() error {
+			return fs.Copy(ctx, "source.txt", absolute)
+		},
+		"rename absolute source": func() error {
+			return fs.Rename(ctx, absolute, "source.txt")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := operation(); !errors.Is(err, ErrPathEscape) {
+				t.Fatalf("want ErrPathEscape, got %v", err)
+			}
+		})
+	}
+	for name, operation := range map[string]func() error{
+		"copy ambiguous destination": func() error {
+			return fs.Copy(ctx, "source.txt", "link/../config")
+		},
+		"rename ambiguous destination": func() error {
+			return fs.Rename(ctx, "source.txt", "link/../config")
+		},
+		"copy ambiguous source": func() error {
+			return fs.Copy(ctx, "link/../config", "dest.txt")
+		},
+		"rename ambiguous source": func() error {
+			return fs.Rename(ctx, "link/../config", "dest.txt")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := operation(); !IsKind(err, ErrInvalidConfig) {
+				t.Fatalf("want ErrInvalidConfig, got %v", err)
+			}
+		})
+	}
+	if after := snapshotVolumeTree(t, root); after != before {
+		t.Fatalf("failed copy/rename mutated root:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+	if entries, err := os.ReadDir(base); err != nil || len(entries) != 1 {
+		t.Fatalf("failed copy/rename escaped root: %v, %v", entries, err)
+	}
+	if _, err := os.Stat(absolute); !os.IsNotExist(err) {
+		t.Fatalf("failed copy/rename created absolute destination: %v", err)
+	}
+}
+
+func snapshotVolumeTree(t *testing.T, root string) string {
+	t.Helper()
+	var out strings.Builder
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(&out, "link:%s:%s\n", rel, target)
+			return nil
+		}
+		if entry.IsDir() {
+			fmt.Fprintf(&out, "dir:%s\n", rel)
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&out, "file:%s:%s\n", rel, data)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+func TestCloudVolumeFsRouting(t *testing.T) {
+	setupNative(t)
+	const (
+		originalID    = "11111111-1111-1111-1111-111111111111"
+		replacementID = "22222222-2222-2222-2222-222222222222"
+	)
+	type recordedRequest struct {
+		method        string
+		path          string
+		authorization string
+		filePath      string
+		contentType   string
+		body          string
+	}
+	var mu sync.Mutex
+	lookupID := originalID
+	requests := []recordedRequest{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		mu.Lock()
+		currentID := lookupID
+		requests = append(requests, recordedRequest{
+			method:        r.Method,
+			path:          r.URL.Path,
+			authorization: r.Header.Get("Authorization"),
+			filePath:      r.Header.Get("x-msb-file-path"),
+			contentType:   r.Header.Get("Content-Type"),
+			body:          string(body),
+		})
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/volumes/by-name/vol":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         currentID,
+				"name":       "vol",
+				"kind":       "managed",
+				"status":     "active",
+				"created_at": "2026-01-01T00:00:00Z",
+				"updated_at": "2026-01-01T00:00:00Z",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"entries": []map[string]any{{
+					"path":        "listed.txt",
+					"kind":        "file",
+					"size":        12,
+					"mode":        0o644,
+					"uid":         1000,
+					"gid":         1001,
+					"readonly":    false,
+					"accessed_at": "2026-01-01T00:00:00Z",
+					"modified_at": "2026-01-02T00:00:00Z",
+				}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files/stat"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{
+					"path":        "target.txt",
+					"kind":        "file",
+					"size":        7,
+					"mode":        0o600,
+					"uid":         42,
+					"gid":         43,
+					"readonly":    true,
+					"accessed_at": "2026-01-03T00:00:00Z",
+					"modified_at": "2026-01-04T00:00:00Z",
+					"created_at":  "2026-01-05T00:00:00Z",
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/copy"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/files/rename"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	remote, err := NewRemoteContextWithURL(server.URL, "cloud-key")
+	if err != nil {
+		t.Fatalf("NewRemoteContextWithURL: %v", err)
+	}
+	ctx := context.Background()
+	volume, err := remote.Volumes().Get(ctx, "vol")
+	if err != nil {
+		t.Fatalf("Get volume: %v", err)
+	}
+	fs := volume.FS()
+
+	mu.Lock()
+	lookupID = replacementID
+	mu.Unlock()
+	if _, err := remote.Volumes().Get(ctx, "vol"); err != nil {
+		t.Fatalf("Get replacement volume: %v", err)
+	}
+
+	entries, err := fs.List(ctx, ".")
+	if err != nil {
+		t.Fatalf("cloud List: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("cloud List returned %d entries", len(entries))
+	}
+	entry := entries[0]
+	if entry.Path != "listed.txt" || entry.Kind != FsEntryKindFile || entry.Size != 12 || entry.Mode != 0o644 || entry.UID != 1000 || entry.GID != 1001 {
+		t.Fatalf("cloud list entry = %+v", entry)
+	}
+	if !entry.AccessTime.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) || !entry.ModTime.Equal(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("cloud list times = %v, %v", entry.AccessTime, entry.ModTime)
+	}
+
+	stat, err := fs.Stat(ctx, "target.txt")
+	if err != nil {
+		t.Fatalf("cloud Stat: %v", err)
+	}
+	if stat.Path != "target.txt" || stat.Kind != FsEntryKindFile || stat.Size != 7 || stat.Mode != 0o600 || stat.UID != 42 || stat.GID != 43 || !stat.Readonly || stat.IsDir {
+		t.Fatalf("cloud stat = %+v", stat)
+	}
+	if !stat.AccessTime.Equal(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)) ||
+		!stat.ModTime.Equal(time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)) ||
+		!stat.CreateTime.Equal(time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("cloud stat times = %v, %v, %v", stat.AccessTime, stat.ModTime, stat.CreateTime)
+	}
+
+	if err := fs.Copy(ctx, "from.txt", "to.txt"); err != nil {
+		t.Fatalf("cloud Copy: %v", err)
+	}
+	if err := fs.Rename(ctx, "from.txt", "to.txt"); err != nil {
+		t.Fatalf("cloud Rename: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	lookups := 0
+	fileRequests := []recordedRequest{}
+	for _, request := range requests {
+		if request.authorization != "Bearer cloud-key" {
+			t.Errorf("%s %s authorization = %q", request.method, request.path, request.authorization)
+		}
+		if request.path == "/v1/volumes/by-name/vol" {
+			lookups++
+			continue
+		}
+		if strings.Contains(request.path, "/files") {
+			fileRequests = append(fileRequests, request)
+		}
+	}
+	if lookups != 2 {
+		t.Fatalf("volume lookups = %d, want 2", lookups)
+	}
+	if len(fileRequests) != 4 {
+		t.Fatalf("file requests = %d, want 4: %+v", len(fileRequests), fileRequests)
+	}
+	originalPrefix := "/v1/volumes/" + originalID + "/files"
+	want := []struct {
+		method      string
+		path        string
+		filePath    string
+		contentType string
+		body        map[string]any
+	}{
+		{http.MethodGet, originalPrefix, base64.RawURLEncoding.EncodeToString([]byte(".")), "", nil},
+		{http.MethodGet, originalPrefix + "/stat", base64.RawURLEncoding.EncodeToString([]byte("target.txt")), "", nil},
+		{http.MethodPost, originalPrefix + "/copy", "", "application/json", map[string]any{"from": "from.txt", "to": "to.txt"}},
+		{http.MethodPost, originalPrefix + "/rename", "", "application/json", map[string]any{"from": "from.txt", "to": "to.txt"}},
+	}
+	for i, expected := range want {
+		got := fileRequests[i]
+		if got.method != expected.method || got.path != expected.path {
+			t.Errorf("request %d = %s %s, want %s %s", i, got.method, got.path, expected.method, expected.path)
+		}
+		if got.filePath != expected.filePath {
+			t.Errorf("request %d x-msb-file-path = %q, want %q", i, got.filePath, expected.filePath)
+		}
+		if expected.contentType != "" && !strings.HasPrefix(got.contentType, expected.contentType) {
+			t.Errorf("request %d Content-Type = %q, want %q", i, got.contentType, expected.contentType)
+		}
+		if expected.body != nil {
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(got.body), &decoded); err != nil {
+				t.Errorf("request %d decode body %q: %v", i, got.body, err)
+			} else {
+				for key, value := range expected.body {
+					if decoded[key] != value {
+						t.Errorf("request %d body[%q] = %v, want %v", i, key, decoded[key], value)
+					}
+				}
+			}
+		}
 	}
 }

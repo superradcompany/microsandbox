@@ -35,6 +35,10 @@ func TestVolumeFsRefusesOlderNative(t *testing.T) {
 		"exists":     func() error { _, err := fs.Exists(ctx, "marker"); return err },
 		"remove":     func() error { return fs.Remove(ctx, "marker") },
 		"remove all": func() error { return fs.RemoveAll(ctx, "marker") },
+		"list":       func() error { _, err := fs.List(ctx, "."); return err },
+		"stat":       func() error { _, err := fs.Stat(ctx, "marker"); return err },
+		"copy":       func() error { return fs.Copy(ctx, "marker", "copy") },
+		"rename":     func() error { return fs.Rename(ctx, "marker", "renamed") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := operation(); !IsKind(err, ErrUnsupportedOperation) {

@@ -3,6 +3,7 @@ package microsandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -84,5 +85,33 @@ func TestDefaultVolumeCannotBeRemoved(t *testing.T) {
 	err := handle.Destroy(context.Background())
 	if !IsKind(err, ErrUnsupportedOperation) {
 		t.Fatalf("Remove() = %v, want ErrUnsupportedOperation", err)
+	}
+}
+
+func TestUnknownVolumeFsOperation(t *testing.T) {
+	unknownArgument := &ffi.Error{Kind: ffi.KindInvalidArgument, Message: "unknown volume fs operation"}
+	unknownLocalConfig := &ffi.Error{Kind: ffi.KindInvalidConfig, Message: "invalid config: unknown local volume fs operation"}
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"cloud unknown argument", unknownArgument, true},
+		{"local pre-confined unknown argument", unknownArgument, true},
+		{"local current unknown config", unknownLocalConfig, true},
+		{"wrapped unknown argument", fmt.Errorf("dispatch: %w", unknownArgument), true},
+		{"wrapped unknown config", fmt.Errorf("dispatch: %w", unknownLocalConfig), true},
+		{"cloud wrapped sdk error", &Error{Kind: ErrInvalidArgument, Message: "unknown volume fs operation"}, true},
+		{"local wrapped sdk error", &Error{Kind: ErrInvalidConfig, Message: "invalid config: unknown local volume fs operation"}, true},
+		{"unrelated invalid argument", &ffi.Error{Kind: ffi.KindInvalidArgument, Message: "missing volume fs destination"}, false},
+		{"unrelated invalid config", &ffi.Error{Kind: ffi.KindInvalidConfig, Message: "invalid config: ambiguous symlink/.. volume path"}, false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := unknownVolumeFsOperation(tc.err); got != tc.want {
+				t.Fatalf("unknownVolumeFsOperation(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }

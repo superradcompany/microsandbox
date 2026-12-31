@@ -272,6 +272,138 @@ func (fs *VolumeFs) Exists(ctx context.Context, relPath string) (bool, error) {
 	return result.Exists, err
 }
 
+// List returns the immediate children of a directory in the volume.
+// Entry paths are whatever the backend reports; local volumes return
+// volume-absolute paths that start with "/".
+func (fs *VolumeFs) List(ctx context.Context, relPath string) ([]FsEntry, error) {
+	var raw []ffi.FsEntry
+	if err := fs.owned(ctx, "list", relPath, &raw); err != nil {
+		return nil, err
+	}
+	entries := make([]FsEntry, len(raw))
+	for i, entry := range raw {
+		entries[i] = fsEntryFromFFI(entry)
+	}
+	return entries, nil
+}
+
+// Stat returns metadata for a path in the volume. Path is the caller's
+// relPath. Local volumes report a final symlink without following it,
+// matching the core volume implementation.
+func (fs *VolumeFs) Stat(ctx context.Context, relPath string) (*FsStat, error) {
+	var raw ffi.FsStat
+	if err := fs.owned(ctx, "stat", relPath, &raw); err != nil {
+		return nil, err
+	}
+	return fsStatFromFFI(relPath, &raw), nil
+}
+
+// Copy copies one file within the volume. Parent directories for dst are
+// created. The destination is overwritten if it exists.
+func (fs *VolumeFs) Copy(ctx context.Context, src, dst string) error {
+	return fs.twoPath(ctx, "copy", src, dst)
+}
+
+// Rename moves a file or directory within the volume. Parent directories for
+// dst are created. The volume root cannot be renamed.
+func (fs *VolumeFs) Rename(ctx context.Context, src, dst string) error {
+	return fs.twoPath(ctx, "rename", src, dst)
+}
+
+// owned dispatches a metadata operation through the exact-size response symbol.
+func (fs *VolumeFs) owned(ctx context.Context, op, relPath string, result any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target := fs.target
+	if fs.root != "" {
+		if err := validateVolumePath(relPath); err != nil {
+			return err
+		}
+		target = fs.root
+		op = "local_" + op
+	}
+	args := map[string]any{"path": relPath}
+	if fs.root != "" {
+		args["clean_path"] = filepath.Clean(relPath)
+	}
+	err := ffi.VolumeFsOpOwned(ctx, fs.resource, target, op, args, result)
+	if fs.root != "" {
+		return wrapLocalVolumeError(err, strings.TrimPrefix(op, "local_"), relPath)
+	}
+	return wrapFFI(err)
+}
+
+// twoPath validates and dispatches copy/rename against both paths.
+func (fs *VolumeFs) twoPath(ctx context.Context, op, src, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target := fs.target
+	if fs.root != "" {
+		if err := validateVolumePath(src); err != nil {
+			return err
+		}
+		if err := validateVolumePath(dst); err != nil {
+			return err
+		}
+		target = fs.root
+	}
+	args := map[string]any{
+		"path":       src,
+		"dst":        dst,
+		"clean_path": filepath.Clean(src),
+		"clean_dst":  filepath.Clean(dst),
+	}
+	var err error
+	if fs.resource != nil {
+		err = fs.resource.Operation(ctx, "fs_"+op, args, nil)
+	} else {
+		nativeOp := op
+		if fs.root != "" {
+			nativeOp = "local_" + op
+		}
+		err = ffi.VolumeFsOp(ctx, target, nativeOp, args, nil)
+	}
+	if fs.root != "" {
+		err = wrapLocalVolumeError(err, op, dst)
+	} else {
+		err = wrapFFI(err)
+	}
+	if unknownVolumeFsOperation(err) {
+		return &Error{Kind: ErrUnsupportedOperation, Message: fmt.Sprintf("native SDK does not support volume filesystem %s; update the native SDK", op)}
+	}
+	return err
+}
+
+// unknownVolumeFsOperation recognizes both older-native unknown-operation
+// shapes for copy/rename without masking unrelated errors.
+func unknownVolumeFsOperation(err error) bool {
+	const (
+		cloudUnknown = "unknown volume fs operation"
+		localUnknown = "invalid config: unknown local volume fs operation"
+	)
+	var native *ffi.Error
+	if errors.As(err, &native) {
+		if native.Kind == ffi.KindInvalidArgument && native.Message == cloudUnknown {
+			return true
+		}
+		if native.Kind == ffi.KindInvalidConfig && native.Message == localUnknown {
+			return true
+		}
+	}
+	var sdkErr *Error
+	if errors.As(err, &sdkErr) {
+		if sdkErr.Kind == ErrInvalidArgument && sdkErr.Message == cloudUnknown {
+			return true
+		}
+		if sdkErr.Kind == ErrInvalidConfig && sdkErr.Message == localUnknown {
+			return true
+		}
+	}
+	return false
+}
+
 // call uses the native capability-based implementation for local volumes too.
 // Passing the retained root avoids looking up the volume through a different
 // default backend after environment or backend selection changes.
