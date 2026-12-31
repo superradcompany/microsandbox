@@ -18,6 +18,16 @@
     "background": "/images/og-background.png"
   },
   "navbar": {
+    "links": [
+      {
+        "label": "microsandbox.dev",
+        "href": "https://microsandbox.dev"
+      },
+      {
+        "label": "Pricing",
+        "href": "https://microsandbox.dev/pricing"
+      }
+    ],
     "primary": {
       "type": "github",
       "href": "https://github.com/superradcompany/microsandbox"
