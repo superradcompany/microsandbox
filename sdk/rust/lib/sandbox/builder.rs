@@ -2723,9 +2723,14 @@ impl SandboxBuilder {
             network.dns.validate().map_err(|err| {
                 crate::MicrosandboxError::InvalidConfig(format!("invalid network dns: {err}"))
             })?;
-            network.interface.validate().map_err(|err| {
-                crate::MicrosandboxError::InvalidConfig(format!("invalid network interface: {err}"))
-            })?;
+            // The runtime creates no guest interface while networking is disabled.
+            if network.enabled {
+                network.interface.validate().map_err(|err| {
+                    crate::MicrosandboxError::InvalidConfig(format!(
+                        "invalid network interface: {err}"
+                    ))
+                })?;
+            }
         }
 
         Ok(())
@@ -7533,5 +7538,40 @@ mod tests {
                 assert!(err.to_string().contains("between 68 and 65535"), "{err}");
             }
         }
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
+    async fn builder_ignores_interface_mtu_while_network_is_disabled() {
+        let base = SandboxBuilder::new("mtu-offline")
+            .image("alpine")
+            .build()
+            .await
+            .unwrap();
+        let mut spec_json = serde_json::to_value(&base.spec).unwrap();
+        spec_json["network"]["interface"] = serde_json::json!({ "mtu": 67 });
+        let enabled = spec_json.to_string();
+        spec_json["network"]["enabled"] = false.into();
+        let disabled = spec_json.to_string();
+
+        for builder in [
+            SandboxBuilder::from_spec_json(&disabled).unwrap(),
+            SandboxBuilder::from_spec_json(&enabled)
+                .unwrap()
+                .disable_network(),
+        ] {
+            let network = builder.build().await.unwrap().spec.network;
+            assert!(!network.enabled);
+            assert_eq!(network.interface.unwrap().mtu, Some(67));
+        }
+
+        let err = SandboxBuilder::from_spec_json(&disabled)
+            .unwrap()
+            .network(|n| n.enabled(true))
+            .build()
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("between 68 and 65535"), "{err}");
     }
 }
