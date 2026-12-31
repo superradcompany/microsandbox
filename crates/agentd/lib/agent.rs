@@ -3804,6 +3804,7 @@ fn private_lifecycle_message(message: &Message) -> bool {
             MessageType::WorkloadFreeze
                 | MessageType::WorkloadThaw
                 | MessageType::ExecDefaultsUpdate
+                | MessageType::TlsTrustUpdate
         )
         && message.flags == message.t.flags()
 }
@@ -4927,6 +4928,18 @@ mod tests {
         request.id = u32::MAX;
         request.t = MessageType::ClockSync;
         assert!(!private_lifecycle_message(&request));
+
+        // A trust update must not advance the guest's next freeze boundary.
+        let mut trust = Message::with_payload(
+            MessageType::TlsTrustUpdate,
+            u32::MAX,
+            &TlsTrustUpdate::default(),
+        )
+        .unwrap();
+        assert!(private_lifecycle_message(&trust));
+        trust.id = 1;
+        assert!(!private_lifecycle_message(&trust));
+
         let record = BulkRecord {
             id: 1,
             kind: BulkKind::Tcp,

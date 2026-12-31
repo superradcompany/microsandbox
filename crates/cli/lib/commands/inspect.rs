@@ -569,10 +569,20 @@ fn pending_settings_changes(
             changes.extend(pending_settings_changes(&field, before, after));
             continue;
         }
-        let effect = if field == "network.ports" {
-            "next start or live port replacement when supported"
-        } else {
-            "requires restart"
+        let effect = match field.as_str() {
+            "network.ports" => "next start or live port replacement when supported",
+            "network.dns"
+            | "network.tls"
+            | "network.http"
+            | "network.strict"
+            | "network.max_tcp_connections"
+            | "network.max_inbound_tcp_connections"
+            | "network.max_udp_connections"
+            | "network.nat64_prefixes"
+            | "network.trust_host_cas"
+            | "network.outbound_proxy"
+            | "network.secrets.violation_action" => "next start or live update when supported",
+            _ => "requires restart",
         };
 
         changes.push(PendingConfigChange {
@@ -749,6 +759,28 @@ mod tests {
         let changes = pending_config_changes(SandboxStatus::Running, Some(&desired), Some(&active));
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].field, "network.dns");
+        assert_eq!(
+            changes[0].effect,
+            "next start or live update when supported"
+        );
+    }
+
+    #[test]
+    fn pending_network_device_changes_still_require_restart() {
+        let desired = serde_json::json!({
+            "enabled": false,
+            "interface": {},
+            "rate_limiter": {},
+            "tcp_accept_queue_size": 256,
+        });
+        let changes = pending_settings_changes("network", &serde_json::json!({}), &desired);
+
+        assert_eq!(changes.len(), 4);
+        assert!(
+            changes
+                .iter()
+                .all(|change| change.effect == "requires restart")
+        );
     }
 
     #[test]
